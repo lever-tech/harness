@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "fallback": "ask",
+  "fragments": [
+    {
+      "name": "working-directory-only",
+      "rules": [{ "pattern": "\\Apwd\\z", "action": "allow" }]
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+//! Public diagnostics are names, never response bodies, URLs or credentials.
+use std::{fmt, io};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Error(&'static str);
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self(match error.kind() {
+            io::ErrorKind::NotFound => "FileNotFound",
+            io::ErrorKind::AlreadyExists => "PathAlreadyExists",
+            io::ErrorKind::PermissionDenied => "AccessDenied",
+            io::ErrorKind::BrokenPipe => "BrokenPipe",
+            io::ErrorKind::TimedOut => "Timeout",
+            _ => "IoError",
+        })
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(_: serde_json::Error) -> Self {
+        Self("InvalidJson")
+    }
+}
