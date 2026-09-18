@@ -1,0 +1,10 @@
+/target/
+/.cargo-home/
+/result
+/.direnv/
+
+# Explicitly owned user data never belongs in the source tree.
+/chatgpt.json
+/chatgpt.json.policy.json
+/session-*/
+/.harness-chatgpt/
