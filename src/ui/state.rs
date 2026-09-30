@@ -344,13 +344,14 @@ pub enum Command {
     Effort(Option<String>),
     Sessions,
     Resume(usize),
+    Rewind(usize),
     Out(Option<usize>),
     Reasoning(bool),
     Help,
     Quit,
 }
-const COMMANDS: [&str; 9] = [
-    "new", "profile", "effort", "sessions", "resume", "out", "set", "help", "q",
+const COMMANDS: [&str; 10] = [
+    "new", "profile", "effort", "sessions", "resume", "rewind", "out", "set", "help", "q",
 ];
 pub const HELP: &str = "\
 enter sends · alt-enter newline · esc normal mode · ctrl-c cancels, clears, or exits
@@ -359,6 +360,7 @@ normal: h l w b e 0 $ x D C dd cc i a I A o O u, j k lines or history, v $EDITOR
 :profile [NAME]     switch profile, or list
 :effort [VALUE]     set reasoning effort, or list
 :sessions           list sessions; :resume N opens one
+:rewind [N]         drop the last N prompts (default 1) and edit the first
 :out [N]            open tool output N (default last) in $PAGER
 :set [no]reasoning  show or hide reasoning
 :q                  quit";
@@ -384,6 +386,8 @@ pub fn parse(text: &str) -> Result<Command> {
         "effort" => Ok(Command::Effort(arg)),
         "sessions" => bare(Command::Sessions, &arg),
         "resume" => Ok(Command::Resume(number(arg)?)),
+        "rewind" if arg.is_none() => Ok(Command::Rewind(1)),
+        "rewind" => Ok(Command::Rewind(number(arg)?)),
         "out" if arg.is_none() => Ok(Command::Out(None)),
         "out" => Ok(Command::Out(Some(number(arg)?))),
         "set" => match arg.as_deref() {
@@ -541,6 +545,21 @@ impl State {
         } else if let Err(error) = self.editor.insert(text) {
             self.message = error.name().into();
         }
+    }
+    /// The session dropped `count` prompts; the first of them returns to the
+    /// editor. A draft there moves to prompt history.
+    pub fn rewound(&mut self, count: usize, prompt: String, usage: UsageTotal) {
+        if !self.editor.text.trim().is_empty() {
+            self.remember(&self.editor.text.clone());
+        }
+        self.editor.set(prompt);
+        self.mode = Mode::Insert;
+        self.recall = None;
+        self.usage = usage;
+        let s = if count == 1 { "" } else { "s" };
+        self.note(&format!(
+            "rewound {count} prompt{s}; the model no longer sees them"
+        ));
     }
     /// Text back from an external editor. One trailing newline is dropped.
     pub fn edited(&mut self, text: String) {
@@ -1308,12 +1327,15 @@ mod tests {
         assert_eq!(parse("profile x"), Ok(Command::Profile(Some("x".into()))));
         assert_eq!(parse("resume 2"), Ok(Command::Resume(2)));
         assert_eq!(parse("out"), Ok(Command::Out(None)));
+        assert_eq!(parse("rewind"), Ok(Command::Rewind(1)));
+        assert_eq!(parse("rewind 3"), Ok(Command::Rewind(3)));
         assert_eq!(parse("set noreasoning"), Ok(Command::Reasoning(false)));
         for bad in [
             "new x",
             "resume",
             "resume x",
             "out y",
+            "rewind x",
             "set",
             "q q",
             "profile a b",
@@ -1445,6 +1467,23 @@ mod tests {
         }));
         ui.mode = Mode::Normal;
         assert_eq!(ui.status(), "NORMAL · fast · ctx 1.1k/10k · ~$0.0012");
+    }
+
+    #[test]
+    fn rewind_returns_the_prompt_and_keeps_the_draft() {
+        let mut ui = state();
+        press(&mut ui, "draft\x1b");
+        ui.rewound(2, "earlier".into(), UsageTotal::default());
+        assert_eq!(
+            (ui.editor.text.as_str(), ui.mode),
+            ("earlier", Mode::Insert)
+        );
+        assert_eq!(
+            texts(&ui.take()),
+            ["rewound 2 prompts; the model no longer sees them"]
+        );
+        ui.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(ui.editor.text, "draft");
     }
 
     #[test]

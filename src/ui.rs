@@ -596,7 +596,7 @@ impl Ui<'_> {
     fn run(&mut self, command: Command, term: &mut Terminal) -> Result<bool> {
         let changes_session = matches!(
             command,
-            Command::New | Command::Profile(Some(_)) | Command::Resume(_)
+            Command::New | Command::Profile(Some(_)) | Command::Resume(_) | Command::Rewind(_)
         );
         if self.worker.is_some() && changes_session {
             self.state.message = "Busy".into();
@@ -648,6 +648,12 @@ impl Ui<'_> {
                 }),
             Command::Sessions => self.sessions(),
             Command::Resume(number) => self.resume(number),
+            Command::Rewind(count) => turn::header(&self.cfg).and_then(|header| {
+                let (prompt, history) =
+                    session::rewind(&self.path, &header, count, &cancel::CANCELLED)?;
+                self.state.rewound(count, prompt, history.usage);
+                Ok(())
+            }),
             Command::Out(number) => match number.or(self.state.last_artifact) {
                 None => Err(Error::new("NoOutput")),
                 Some(number) => {

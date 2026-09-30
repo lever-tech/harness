@@ -607,6 +607,45 @@ fn profile_command_switches_models_and_sessions() {
 }
 
 #[test]
+fn rewind_drops_the_last_prompt_and_returns_it_for_editing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(None, "beta reply"),
+        chat(None, "gamma reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b":rewind\r");
+    tui.until("NothingToRewind");
+    tui.turn("alpha", "alpha reply");
+    tui.turn("beta", "beta reply");
+    tui.send(b":rewind\r");
+    tui.until("rewound 1 prompt");
+    // The prompt holds "beta"; Ctrl-U clears it before the edited one.
+    tui.send(b"\x15");
+    tui.turn("gamma", "gamma reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    let last = String::from_utf8_lossy(&requests[2].body);
+    assert!(last.contains("alpha reply") && last.contains("gamma"));
+    assert!(
+        !last.contains("beta"),
+        "the dropped prompt was sent: {last}"
+    );
+    let session = session_path(tmp.path());
+    assert!(
+        log(&session)
+            .iter()
+            .any(|r| r == &json!({"type":"rewind","turns":1}))
+    );
+    assert!(String::from_utf8_lossy(&inspect(&session).stdout).contains("\"turns\":2"));
+}
+
+#[test]
 fn new_command_starts_a_fresh_session_in_the_same_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
