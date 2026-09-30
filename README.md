@@ -64,12 +64,19 @@ shows as `$ COMMAND` with its exit status, line count, and last 3 lines.
 | Key | Action |
 | --- | --- |
 | Enter / Alt-Enter | Send / newline |
-| Esc | Normal mode: `h l w b e 0 $ x D C dd cc i a I A o O u`, Enter sends |
+| Esc | Normal mode: vim keys with counts (below); Enter sends |
 | Up, Down (`k`, `j`) | Move a line, or step through sent prompts |
+| `/TEXT`, `n`, `N` | Find the newest sent prompt holding TEXT; older, newer |
 | `v` | Edit the prompt in `$VISUAL` or `$EDITOR` |
 | Ctrl-C | Cancel the turn; else clear the prompt; else exit |
 | Ctrl-D on an empty prompt | Exit |
 | `:` (or a prompt starting with `:`) | Command; Tab completes |
+
+Normal mode keeps vim's grammar: motions `h l w b e W B E 0 ^ $ f t F T ; ,
+gg G j k`; operators `d c y` with a motion, a text object (`iw aw iW aW`,
+quotes, brackets: `i( a" iB ...`), or doubled for whole lines; `x X s S D C Y
+r J ~ p P`; `u`, Ctrl-R redo, `.` repeat; `i a I A o O`. Deleted and yanked
+text stays in one register for the whole session. Undo keeps 32 steps.
 
 | Command | Action |
 | --- | --- |

@@ -1,5 +1,6 @@
 //! Pure UI state: the prompt editor, `:` commands, and the lines a turn adds
 //! to the scrollback. Nothing here touches the terminal.
+use super::editor::{self, Act, Command as Normal, Editor, Effect, INPUT_LIMIT, Parsed, clean};
 use crate::{
     config::{Cost, Effort},
     conversation::{Message, Role, Usage, UsageTotal},
@@ -11,10 +12,10 @@ use serde_json::Value;
 use std::{collections::VecDeque, fmt::Write};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const INPUT_LIMIT: usize = 256 * 1024;
 const COMMAND_LIMIT: usize = 4096;
 const HISTORY_LIMIT: usize = 1024 * 1024;
-const UNDO_LIMIT: usize = 32;
+/// Normal-mode keys waiting for the rest of a command, like `d2f`.
+const PENDING_LIMIT: usize = 16;
 /// Messages shown when a session is opened; older ones stay in the log.
 const REPLAY_LIMIT: usize = 64;
 const TAIL_LINES: usize = 3;
@@ -125,183 +126,7 @@ pub enum Mode {
     Normal,
 }
 
-fn class(ch: char) -> u8 {
-    if ch.is_whitespace() {
-        0
-    } else if ch.is_alphanumeric() || ch == '_' {
-        1
-    } else {
-        2
-    }
-}
-
-/// Keep multiline text, never terminal escape sequences.
-fn clean(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
-}
-
-#[derive(Default)]
-pub struct Editor {
-    pub text: String,
-    pub cursor: usize,
-    undo: Vec<(String, usize)>,
-    /// Insert-mode typing since the last mode change is one undo step.
-    grouped: bool,
-}
 impl Editor {
-    fn change(&mut self, group: bool) {
-        if !(group && self.grouped) {
-            if self.undo.len() == UNDO_LIMIT {
-                self.undo.remove(0);
-            }
-            self.undo.push((self.text.clone(), self.cursor));
-        }
-        self.grouped = group;
-    }
-    fn undo(&mut self) {
-        if let Some((text, cursor)) = self.undo.pop() {
-            self.text = text;
-            self.cursor = cursor;
-        }
-        self.grouped = false;
-    }
-    pub fn set(&mut self, text: String) {
-        self.change(false);
-        self.cursor = text.len();
-        self.text = text;
-    }
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-    pub fn insert(&mut self, text: &str) -> Result<()> {
-        if text.len() > INPUT_LIMIT.saturating_sub(self.text.len()) {
-            return Err(Error::new("InputLimit"));
-        }
-        let text = clean(text);
-        self.change(true);
-        self.text.insert_str(self.cursor, &text);
-        self.cursor += text.len();
-        Ok(())
-    }
-    fn delete(&mut self, start: usize, end: usize, group: bool) {
-        if start < end {
-            self.change(group);
-            self.text.drain(start..end);
-        }
-        self.cursor = start;
-    }
-    fn before(&self, at: usize) -> usize {
-        self.text[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-    fn after(&self, at: usize) -> usize {
-        at + self.text[at..].chars().next().map_or(0, char::len_utf8)
-    }
-    fn start(&self) -> usize {
-        self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
-    }
-    fn end(&self) -> usize {
-        self.text[self.cursor..]
-            .find('\n')
-            .map_or(self.text.len(), |i| self.cursor + i)
-    }
-    fn left(&mut self) {
-        if self.cursor > self.start() {
-            self.cursor = self.before(self.cursor);
-        }
-    }
-    fn right(&mut self) {
-        if self.cursor < self.end() {
-            self.cursor = self.after(self.cursor);
-        }
-    }
-    /// Normal mode rests on a character, never past the end of a line.
-    fn settle(&mut self) {
-        if self.cursor == self.end() && self.cursor > self.start() {
-            self.cursor = self.before(self.cursor);
-        }
-    }
-    fn word_forward(&mut self) {
-        let mut chars = self.text[self.cursor..].char_indices().peekable();
-        let first = chars.peek().map_or(0, |(_, c)| class(*c));
-        let mut at = self.text.len();
-        let mut in_word = first != 0;
-        for (i, ch) in chars {
-            let kind = class(ch);
-            if in_word && kind == first {
-                continue;
-            }
-            in_word = false;
-            if kind != 0 {
-                at = self.cursor + i;
-                break;
-            }
-        }
-        self.cursor = at;
-    }
-    fn word_start(&self) -> usize {
-        let mut at = self.cursor;
-        let mut kind = None;
-        for (i, ch) in self.text[..self.cursor].char_indices().rev() {
-            match kind {
-                None if class(ch) == 0 => {}
-                None => kind = Some(class(ch)),
-                Some(k) if class(ch) != k => break,
-                Some(_) => {}
-            }
-            at = i;
-        }
-        if kind.is_none() { 0 } else { at }
-    }
-    fn word_end(&mut self) {
-        let mut chars = self.text[self.cursor..].char_indices().skip(1);
-        let mut kind = None;
-        let mut at = self.cursor;
-        for (i, ch) in chars.by_ref() {
-            match kind {
-                None if class(ch) == 0 => continue,
-                None => kind = Some(class(ch)),
-                Some(k) if class(ch) != k => break,
-                Some(_) => {}
-            }
-            at = self.cursor + i;
-        }
-        self.cursor = at;
-    }
-    fn column(&self) -> usize {
-        self.text[self.start()..self.cursor].chars().count()
-    }
-    /// Move to the same column on the line above or below. False at the edge.
-    fn vertical(&mut self, down: bool) -> bool {
-        let column = self.column();
-        let start = if down {
-            let end = self.end();
-            if end == self.text.len() {
-                return false;
-            }
-            end + 1
-        } else {
-            let start = self.start();
-            if start == 0 {
-                return false;
-            }
-            self.text[..start - 1].rfind('\n').map_or(0, |i| i + 1)
-        };
-        let line = &self.text[start..];
-        let line = &line[..line.find('\n').unwrap_or(line.len())];
-        self.cursor = start
-            + line
-                .char_indices()
-                .nth(column)
-                .map_or(line.len(), |(i, _)| i);
-        true
-    }
     /// Rows under a `> ` prompt, wrapped to `width`, and the cursor cell.
     fn rows(&self, width: usize) -> (Vec<String>, usize, usize) {
         let mut rows = vec![String::from("> ")];
@@ -355,7 +180,10 @@ const COMMANDS: [&str; 10] = [
 ];
 pub const HELP: &str = "\
 enter sends · alt-enter newline · esc normal mode · ctrl-c cancels, clears, or exits
-normal: h l w b e 0 $ x D C dd cc i a I A o O u, j k lines or history, v $EDITOR
+normal: vim keys with counts · h l w b e W B E 0 ^ $ f t F T ; , gg G
+  d c y with a motion, a text object (iw aw i( a\" ...), or doubled
+  x X s S D C Y r J ~ p P u ctrl-r . · i a I A o O · v edits in $EDITOR
+  j k past the first or last line, and /TEXT n N, step through sent prompts
 :new                new session here
 :profile [NAME]     switch profile, or list
 :effort [VALUE]     set reasoning effort, or list
@@ -425,6 +253,19 @@ pub struct Meta {
     pub http: bool,
 }
 
+/// The last change, for `.`: its command and the input typed after it.
+#[derive(Clone)]
+struct Change {
+    command: Normal,
+    typed: Vec<Typed>,
+    bytes: usize,
+}
+#[derive(Clone)]
+enum Typed {
+    Key(KeyEvent),
+    Paste(String),
+}
+
 /// A tool call waiting for its result.
 struct Call {
     id: String,
@@ -435,9 +276,14 @@ pub struct State {
     pub width: usize,
     pub mode: Mode,
     pub editor: Editor,
-    /// The `:` line opened from normal mode.
+    /// The `:` command or `/` search line, with its first character.
     pub command: Option<String>,
-    operator: Option<char>,
+    pending: String,
+    /// The change being typed in insert mode, and the last finished one.
+    recording: Option<Change>,
+    last_change: Option<Change>,
+    /// The last `/` text, for `n` and `N`.
+    pattern: String,
     history: VecDeque<String>,
     history_bytes: usize,
     recall: Option<usize>,
@@ -474,7 +320,10 @@ impl State {
             mode: Mode::Insert,
             editor: Editor::default(),
             command: None,
-            operator: None,
+            pending: String::new(),
+            recording: None,
+            last_change: None,
+            pattern: String::new(),
             history: VecDeque::new(),
             history_bytes: 0,
             recall: None,
@@ -544,6 +393,8 @@ impl State {
             command.extend(line.chars().filter(|c| !c.is_control()).take(room));
         } else if let Err(error) = self.editor.insert(text) {
             self.message = error.name().into();
+        } else {
+            self.record(Typed::Paste(text.into()), text.len());
         }
     }
     /// The session dropped `count` prompts; the first of them returns to the
@@ -583,6 +434,7 @@ impl State {
                 } else if !self.editor.text.is_empty() {
                     self.editor.clear();
                     self.recall = None;
+                    self.pending.clear();
                     Action::None
                 } else {
                     Action::Quit
@@ -626,6 +478,7 @@ impl State {
         };
         self.remember(&text);
         self.recall = None;
+        self.recording = None;
         self.editor.clear();
         self.mode = Mode::Insert;
         action
@@ -633,29 +486,26 @@ impl State {
     fn insert_key(&mut self, key: KeyEvent) -> Action {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if !(key.code == KeyCode::Esc || alt && matches!(key.code, KeyCode::Char(_))) {
+            self.record(Typed::Key(key), 1);
+        }
         let editor = &mut self.editor;
         let mut result = Ok(());
         match key.code {
             KeyCode::Enter if alt => result = editor.insert("\n"),
             KeyCode::Enter => return self.submit(),
-            KeyCode::Esc => {
-                self.mode = Mode::Normal;
-                editor.grouped = false;
-                editor.left();
-            }
+            KeyCode::Esc => self.normal_mode(),
             // A terminal sends Alt-x as Esc x: leave insert mode, then run x.
             KeyCode::Char(ch) if alt && !control => {
-                self.mode = Mode::Normal;
-                editor.grouped = false;
-                editor.left();
+                self.normal_mode();
                 return self.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
             }
             KeyCode::Char('w') if control => {
-                let start = editor.word_start();
+                let start = editor.word_back(editor.cursor, false);
                 editor.delete(start, editor.cursor, true);
             }
             KeyCode::Char('u') if control => {
-                let start = editor.start();
+                let start = editor.start(editor.cursor);
                 editor.delete(start, editor.cursor, true);
             }
             KeyCode::Tab if editor.text.starts_with(':') && !editor.text.contains('\n') => {
@@ -675,10 +525,15 @@ impl State {
             }
             KeyCode::Left => editor.cursor = editor.before(editor.cursor),
             KeyCode::Right => editor.cursor = editor.after(editor.cursor),
-            KeyCode::Home => editor.cursor = editor.start(),
-            KeyCode::End => editor.cursor = editor.end(),
-            KeyCode::Up if !editor.vertical(false) => self.recall(true),
-            KeyCode::Down if !editor.vertical(true) => self.recall(false),
+            KeyCode::Home => editor.cursor = editor.start(editor.cursor),
+            KeyCode::End => editor.cursor = editor.end(editor.cursor),
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
+                match editor.vertical(editor.cursor, down) {
+                    Some(at) => editor.cursor = at,
+                    None => self.recall(!down),
+                }
+            }
             _ => {}
         }
         if let Err(error) = result {
@@ -687,100 +542,149 @@ impl State {
         Action::None
     }
     fn normal_key(&mut self, key: KeyEvent) -> Action {
-        let KeyCode::Char(ch) = key.code else {
-            let ch = match key.code {
-                KeyCode::Left | KeyCode::Backspace => 'h',
-                KeyCode::Right => 'l',
-                KeyCode::Up => 'k',
-                KeyCode::Down => 'j',
-                KeyCode::Home => '0',
-                KeyCode::End => '$',
-                KeyCode::Delete => 'x',
-                KeyCode::Enter => return self.submit(),
-                _ => {
-                    self.operator = None;
-                    return Action::None;
-                }
-            };
-            return self.normal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        let ch = match key.code {
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.pending.clear();
+                self.editor.undo(true);
+                return Action::None;
+            }
+            KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => '\0',
+            KeyCode::Char(ch) => ch,
+            KeyCode::Left | KeyCode::Backspace => 'h',
+            KeyCode::Right => 'l',
+            KeyCode::Up => 'k',
+            KeyCode::Down => 'j',
+            KeyCode::Home => '0',
+            KeyCode::End => '$',
+            KeyCode::Delete => 'x',
+            KeyCode::Enter => {
+                self.pending.clear();
+                return self.submit();
+            }
+            _ => '\0',
         };
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if ch == '\0' {
+            self.pending.clear();
             return Action::None;
         }
-        let editor = &mut self.editor;
-        if let Some(operator) = self.operator.take() {
-            if ch == operator {
-                let (start, end) = (editor.start(), editor.end());
-                if operator == 'd' {
-                    // Take one newline with the line, if there is one.
-                    let (start, end) = if end < editor.text.len() {
-                        (start, end + 1)
-                    } else {
-                        (start.saturating_sub(1), end)
-                    };
-                    editor.delete(start, end, false);
-                    editor.cursor = editor.start();
-                } else {
-                    editor.delete(start, end, false);
-                    self.insert(true);
-                }
+        self.pending.push(ch);
+        match editor::parse(&self.pending) {
+            Parsed::Pending if self.pending.len() < PENDING_LIMIT => Action::None,
+            Parsed::Done(command) => {
+                self.pending.clear();
+                self.normal(command, true)
             }
-            return Action::None;
+            _ => {
+                self.pending.clear();
+                Action::None
+            }
         }
-        match ch {
-            'h' => editor.left(),
-            'l' => editor.right(),
-            'w' => editor.word_forward(),
-            'b' => editor.cursor = editor.word_start(),
-            'e' => editor.word_end(),
-            '0' => editor.cursor = editor.start(),
-            '$' => editor.cursor = editor.end(),
-            'x' if editor.cursor < editor.end() => {
-                let end = editor.after(editor.cursor);
-                editor.delete(editor.cursor, end, false);
+    }
+    /// Run a parsed normal-mode command. `record` keeps a change for `.`.
+    fn normal(&mut self, command: Normal, record: bool) -> Action {
+        let changes = match command.act {
+            Act::Key('v') => return Action::Edit,
+            Act::Key(key @ (':' | '/')) => {
+                self.command = Some(key.into());
+                return Action::None;
             }
-            'D' | 'C' => {
-                let end = editor.end();
-                editor.delete(editor.cursor, end, false);
-                if ch == 'C' {
-                    self.insert(true);
+            Act::Key(key @ ('n' | 'N')) => {
+                self.search(key == 'n');
+                return Action::None;
+            }
+            Act::Key('.') => {
+                self.repeat(command.count);
+                return Action::None;
+            }
+            Act::Move(_) | Act::Operate('y', _) | Act::Key('u') => false,
+            _ => true,
+        };
+        match self.editor.apply(command) {
+            Err(error) => self.message = error.name().into(),
+            Ok(Effect::Edge(down)) => {
+                for _ in 0..command.count.unwrap_or(1).min(self.history.len()) {
+                    self.recall(!down);
                 }
             }
-            'd' | 'c' => self.operator = Some(ch),
-            'i' => self.insert(false),
-            'a' => {
-                editor.right();
-                self.insert(false);
+            Ok(Effect::Insert(continued)) => self.insert(continued),
+            Ok(Effect::None) => {}
+        }
+        if changes && record {
+            let change = Change {
+                command,
+                typed: Vec::new(),
+                bytes: 0,
+            };
+            if self.mode == Mode::Insert {
+                self.recording = Some(change);
+            } else {
+                self.last_change = Some(change);
             }
-            'I' => {
-                editor.cursor = editor.start();
-                self.insert(false);
-            }
-            'A' => {
-                editor.cursor = editor.end();
-                self.insert(false);
-            }
-            'o' | 'O' => {
-                if editor.text.len() < INPUT_LIMIT {
-                    editor.change(false);
-                    let at = if ch == 'o' {
-                        editor.end()
-                    } else {
-                        editor.start()
-                    };
-                    editor.text.insert(at, '\n');
-                    editor.cursor = if ch == 'o' { at + 1 } else { at };
-                    self.insert(true);
-                }
-            }
-            'u' => editor.undo(),
-            'j' if !editor.vertical(true) => self.recall(false),
-            'k' if !editor.vertical(false) => self.recall(true),
-            'v' => return Action::Edit,
-            ':' => self.command = Some(String::new()),
-            _ => {}
         }
         Action::None
+    }
+    /// Keep insert-mode input for `.`, within the prompt limit.
+    fn record(&mut self, typed: Typed, bytes: usize) {
+        if let Some(change) = &mut self.recording {
+            change.bytes += bytes;
+            if change.bytes > INPUT_LIMIT {
+                self.recording = None;
+            } else {
+                change.typed.push(typed);
+            }
+        }
+    }
+    fn normal_mode(&mut self) {
+        self.mode = Mode::Normal;
+        self.editor.grouped = false;
+        self.editor.left();
+        if let Some(change) = self.recording.take() {
+            self.last_change = Some(change);
+        }
+    }
+    /// Repeat the last change; a count replaces its count.
+    fn repeat(&mut self, count: Option<usize>) {
+        let Some(mut change) = self.last_change.clone() else {
+            return;
+        };
+        if count.is_some() {
+            change.command.count = count;
+        }
+        self.normal(change.command, false);
+        if self.mode == Mode::Insert {
+            for typed in &change.typed {
+                match typed {
+                    Typed::Key(key) => {
+                        self.insert_key(*key);
+                    }
+                    Typed::Paste(text) => self.paste(text),
+                }
+            }
+            self.normal_mode();
+        }
+        self.last_change = Some(change);
+    }
+    /// Show the next older (or newer) sent prompt that holds the `/` text.
+    fn search(&mut self, older: bool) {
+        if self.pattern.is_empty() {
+            self.message = "NoSearch".into();
+            return;
+        }
+        let holds = |i: &usize| self.history[*i].contains(&self.pattern);
+        let found = match (older, self.recall) {
+            (true, at) => (0..at.unwrap_or(self.history.len())).rev().find(holds),
+            (false, Some(at)) => (at + 1..self.history.len()).find(holds),
+            (false, None) => None,
+        };
+        let Some(index) = found else {
+            self.message = "NotFound".into();
+            return;
+        };
+        if self.recall.is_none() {
+            self.draft = self.editor.text.clone();
+        }
+        self.recall = Some(index);
+        self.editor.set(self.history[index].clone());
     }
     /// Enter insert mode. `continued` joins the typing to the change that led here.
     fn insert(&mut self, continued: bool) {
@@ -792,22 +696,31 @@ impl State {
         let command = self.command.as_mut().unwrap();
         match key.code {
             KeyCode::Esc => self.command = None,
-            KeyCode::Backspace if command.is_empty() => self.command = None,
+            KeyCode::Backspace if command.len() == 1 => self.command = None,
             KeyCode::Backspace => {
                 command.pop();
             }
-            KeyCode::Char('u') if control => command.clear(),
+            KeyCode::Char('u') if control => command.truncate(1),
             KeyCode::Enter => {
-                let text = self.command.take().unwrap();
-                match parse(&text) {
+                let line = self.command.take().unwrap();
+                let (kind, text) = line.split_at(1);
+                if kind == "/" {
+                    if !text.is_empty() {
+                        self.pattern = text.into();
+                    }
+                    self.search(true);
+                    return Action::None;
+                }
+                match parse(text) {
                     Ok(command) => return Action::Run(command),
                     Err(error) if !text.trim().is_empty() => self.message = error.name().into(),
                     Err(_) => {}
                 }
             }
-            KeyCode::Tab => {
-                let text = self.complete(&self.command.clone().unwrap());
-                self.command = Some(text);
+            KeyCode::Tab if command.starts_with(':') => {
+                let typed = command[1..].to_owned();
+                let text = self.complete(&typed);
+                self.command = Some(format!(":{text}"));
             }
             KeyCode::Char(ch) if !control && command.len() < COMMAND_LIMIT => command.push(ch),
             _ => {}
@@ -1156,7 +1069,7 @@ impl State {
             let column = text.width();
             (vec![Line::new(Style::Bold, &text)], 0, column)
         } else if let Some(command) = &self.command {
-            let text = clip(&safe(&format!(":{command}")), width);
+            let text = clip(&safe(command), width);
             let column = text.width();
             (vec![Line::new(Style::Plain, &text)], 0, column)
         } else {
@@ -1297,13 +1210,46 @@ mod tests {
     }
 
     #[test]
-    fn undo_and_history_are_bounded() {
+    fn dot_repeats_changes_and_slash_searches_sent_prompts() {
         let mut ui = state();
-        ui.mode = Mode::Normal;
-        for _ in 0..40 {
-            press(&mut ui, "ax\x1b");
+        press(&mut ui, "one two three four\x1b0dw.");
+        assert_eq!(ui.editor.text, "three four");
+        press(&mut ui, "ciwTHREE\x1bw.");
+        assert_eq!(ui.editor.text, "THREE THREE");
+        press(&mut ui, "0x2.");
+        assert_eq!(ui.editor.text, "EE THREE", "a count replaces the count");
+        press(&mut ui, "u");
+        assert_eq!(ui.editor.text, "HREE THREE");
+        control(&mut ui, 'r');
+        assert_eq!(ui.editor.text, "EE THREE");
+        press(&mut ui, "d\x1bx");
+        assert_eq!(ui.editor.text, "E THREE", "esc drops a pending operator");
+
+        ui.editor.clear();
+        ui.mode = Mode::Insert;
+        for prompt in ["fix alpha", "beta", "fix gamma"] {
+            press(&mut ui, &format!("{prompt}\r"));
         }
-        assert_eq!(ui.editor.undo.len(), UNDO_LIMIT);
+        press(&mut ui, "draft\x1b/fix\r");
+        assert_eq!(ui.editor.text, "fix gamma");
+        press(&mut ui, "n");
+        assert_eq!(ui.editor.text, "fix alpha");
+        press(&mut ui, "n");
+        assert_eq!(
+            (ui.editor.text.as_str(), ui.message.as_str()),
+            ("fix alpha", "NotFound")
+        );
+        press(&mut ui, "N");
+        assert_eq!(ui.editor.text, "fix gamma");
+        press(&mut ui, "jj");
+        assert_eq!(ui.editor.text, "draft", "j past the end returns the draft");
+        press(&mut ui, "/zzz\r");
+        assert_eq!(ui.message, "NotFound");
+    }
+
+    #[test]
+    fn history_and_input_are_bounded() {
+        let mut ui = state();
         let big = "x".repeat(HISTORY_LIMIT / 3);
         for n in 0..5 {
             ui.remember(&format!("{n}{big}"));
@@ -1346,12 +1292,12 @@ mod tests {
 
         let mut ui = state();
         press(&mut ui, "\x1b:pr\t");
-        assert_eq!(ui.command.as_deref(), Some("profile "));
+        assert_eq!(ui.command.as_deref(), Some(":profile "));
         press(&mut ui, "f\t");
-        assert_eq!(ui.command.as_deref(), Some("profile fa"));
+        assert_eq!(ui.command.as_deref(), Some(":profile fa"));
         assert_eq!(ui.message, "fast fable");
         press(&mut ui, "s\t");
-        assert_eq!(ui.command.as_deref(), Some("profile fast"));
+        assert_eq!(ui.command.as_deref(), Some(":profile fast"));
         assert_eq!(
             press(&mut ui, "\r"),
             Action::Run(Command::Profile(Some("fast".into())))
