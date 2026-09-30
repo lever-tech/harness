@@ -13,8 +13,11 @@ must justify its code, context, and maintenance cost.
 - Concrete types, narrow modules, explicit state, owned resources, RAII. No
   registries, factories, speculative traits, plugins, daemons, or widget or
   async app frameworks. Tokio stays inside HTTP.
-- Keep token refresh, session append, and setup writes separate: their
+- Keep token refresh, session append, and `init` writes separate: their
   guarantees differ.
+- The UI is inline: the terminal owns scrollback, search, and copy. Keep its
+  logic in plain state (`ui/state.rs`: keys in, lines out) tested without a
+  terminal; pty tests cover only what needs one.
 - Validate external data with errors; assert only internal invariants. Bound
   every retained buffer and operation, and test each limit.
 - Never leak credentials through errors, logs, argv, or child environments.
