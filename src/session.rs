@@ -2,7 +2,7 @@
 use crate::{
     cancel::{self, Flag},
     config::{self, Wire},
-    conversation::{self, Call, Message, Role, Transcript, Usage},
+    conversation::{self, Message, Role, Transcript, Usage},
     error::{Error, Result},
     json, output,
     policy::{self, Approval, Decision},
@@ -19,12 +19,17 @@ use std::{
 };
 
 const LOG: &str = "conversation.jsonl";
+const VERSION: u64 = 2;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
+const DEBUG: &str = "debug.jsonl";
+const DEBUG_OLD: &str = "debug.1.jsonl";
+/// Two files of this size: the current debug log and the one before it.
+const DEBUG_LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +41,6 @@ pub struct Header {
     pub cwd: PathBuf,
     pub shell: PathBuf,
     pub instructions: String,
-    pub policy_file: PathBuf,
 }
 impl Header {
     fn validate(&self) -> Result<()> {
@@ -55,11 +59,10 @@ impl Header {
             || self.instructions.len() > 256 * 1024
             || !self.cwd.is_absolute()
             || !self.shell.is_absolute()
-            || !self.policy_file.is_absolute()
         {
             return Err(Error::new("InvalidSession"));
         }
-        for path in [&self.cwd, &self.shell, &self.policy_file] {
+        for path in [&self.cwd, &self.shell] {
             if config::resolve(Path::new("/"), path)? != *path {
                 return Err(Error::new("InvalidSession"));
             }
@@ -74,13 +77,13 @@ impl Header {
             && self.cwd == other.cwd
             && self.shell == other.shell
             && self.instructions == other.instructions
-        // The old policy path is provenance, never current authority.
     }
 }
 
 pub struct Session {
     pub dir: Directory,
     log: File,
+    debug: Option<File>,
     pub failed: bool,
     bytes: usize,
     records: usize,
@@ -101,6 +104,7 @@ impl Session {
             Self {
                 dir,
                 log,
+                debug: None,
                 failed: false,
                 bytes: 0,
                 records: 0,
@@ -110,15 +114,7 @@ impl Session {
     }
     pub fn load(&mut self, expected: &Header, flag: &Flag) -> Result<History> {
         let history = scan(&self.dir, &mut self.log, None, flag)?;
-        history.report.check()?;
-        if !history
-            .header
-            .as_ref()
-            .ok_or(Error::new("InvalidSession"))?
-            .matches(expected)
-        {
-            return Err(Error::new("SessionConfigMismatch"));
-        }
+        history.check(expected)?;
         self.bytes = history.bytes;
         self.records = history.records;
         // The exclusive lock covers both scanning and appending. Never truncate.
@@ -128,7 +124,7 @@ impl Session {
     pub fn start(&mut self, header: &Header) -> Result<()> {
         header.validate()?;
         let mut record = serde_json::to_value(header)?;
-        record["version"] = 1.into();
+        record["version"] = VERSION.into();
         record["type"] = "session".into();
         self.append(&record)
     }
@@ -150,16 +146,44 @@ impl Session {
         self.failed = false;
         Ok(())
     }
+    /// Best effort: the debug log never stops a turn. Oversized lines are dropped.
+    pub fn debug(&mut self, value: &impl Serialize) {
+        let _ = self.try_debug(value);
+    }
+    fn try_debug(&mut self, value: &impl Serialize) -> Result<()> {
+        let mut line = json::encode(value, 64 * 1024)?;
+        line.push(b'\n');
+        let size = match &self.debug {
+            Some(file) => file.metadata()?.len(),
+            None => 0,
+        };
+        if self.debug.is_none() || size + line.len() as u64 > DEBUG_LIMIT {
+            if self.debug.take().is_some() {
+                self.dir.rename(DEBUG, DEBUG_OLD)?;
+            }
+            let mut file = match self.dir.file(DEBUG, false, true) {
+                Err(error) if error.name() == "FileNotFound" => self.dir.file(DEBUG, true, true)?,
+                file => file?,
+            };
+            let end = file.seek(SeekFrom::End(0))?;
+            if end + line.len() as u64 > DEBUG_LIMIT {
+                drop(file);
+                self.dir.rename(DEBUG, DEBUG_OLD)?;
+                file = self.dir.file(DEBUG, true, true)?;
+            }
+            self.debug = Some(file);
+        }
+        self.debug.as_mut().unwrap().write_all(&line)?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
-    Session(Header),
     Message {
         message: Message,
         usage: Option<Usage>,
-        policy_file: Option<PathBuf>,
     },
     Policy {
         tool_call_id: String,
@@ -169,66 +193,40 @@ enum Record {
         approval: Option<Approval>,
         not_executed: Option<String>,
     },
-    Partial {
-        content: String,
-        http_status: u16,
-        error_name: String,
-        executable: bool,
-    },
-    Final {
-        outcome: Outcome,
-        error_name: Option<String>,
-    },
-}
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Completed,
-    ApprovalRequired,
-    StepLimit,
-    Failed,
 }
 
-#[derive(Default)]
-struct Report {
-    missing_header: bool,
-    incomplete_tail: bool,
-    missing_final: bool,
-    missing_tool_results: usize,
-    missing_artifacts: usize,
-    turns: usize,
-}
-impl Report {
-    fn check(&self) -> Result<()> {
-        let error = if self.incomplete_tail {
-            Some("IncompleteRecord")
-        } else if self.missing_header {
-            Some("InvalidSession")
-        } else if self.missing_final {
-            Some("MissingFinal")
-        } else if self.missing_tool_results != 0 {
-            Some("MissingToolResult")
-        } else if self.missing_artifacts != 0 {
-            Some("MissingArtifact")
-        } else {
-            None
-        };
-        error.map_or(Ok(()), |name| Err(Error::new(name)))
-    }
-}
 pub struct History {
     header: Option<Header>,
     pub messages: Vec<Message>,
+    /// Calls of the last assistant message that have no result yet: the
+    /// process stopped mid-batch. The next turn records them as interrupted.
+    pub pending: Vec<String>,
     pub tool_index: usize,
     pub usage: conversation::UsageTotal,
-    /// Recorded assistant responses and failed requests in the log.
-    pub responses: usize,
-    pub failures: usize,
-    report: Report,
+    turns: usize,
+    responses: usize,
+    incomplete_tail: bool,
+    missing_artifacts: usize,
     bytes: usize,
     records: usize,
 }
-enum ExpectedResult {
+impl History {
+    fn check(&self, expected: &Header) -> Result<()> {
+        if self.incomplete_tail {
+            return Err(Error::new("IncompleteRecord"));
+        }
+        if self.missing_artifacts != 0 {
+            return Err(Error::new("MissingArtifact"));
+        }
+        let header = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
+        if !header.matches(expected) {
+            return Err(Error::new("SessionConfigMismatch"));
+        }
+        Ok(())
+    }
+}
+/// What the policy record allowed for the next tool result.
+enum Expected {
     Execution,
     Skipped(&'static str),
 }
@@ -243,27 +241,22 @@ fn scan(
         return Err(Error::new("HistoryLimit"));
     }
     let mut reader = BufReader::new(log);
-    let mut header: Option<Header> = None;
-    let mut messages = Vec::new();
-    let mut transcript = Transcript::default();
-    let mut pending = VecDeque::<Call>::new();
-    let mut expected_result = None;
-    let mut report = Report {
-        missing_header: true,
-        missing_final: true,
-        ..Report::default()
+    let mut history = History {
+        header: None,
+        messages: Vec::new(),
+        pending: Vec::new(),
+        tool_index: 0,
+        usage: conversation::UsageTotal::default(),
+        turns: 0,
+        responses: 0,
+        incomplete_tail: false,
+        missing_artifacts: 0,
+        bytes: 0,
+        records: 0,
     };
-    let mut turn_open = false;
-    let mut answered = false;
-    let mut partial = false;
-    let mut approval = false;
-    let mut last_role = Role::System;
-    let mut tool_index = 0;
-    let mut usage_total = conversation::UsageTotal::default();
-    let mut responses = 0;
-    let mut failures = 0;
-    let mut bytes = 0;
-    let mut records = 0;
+    let mut transcript = Transcript::default();
+    let mut pending = VecDeque::new();
+    let mut expected = None;
     loop {
         cancel::check(flag)?;
         let mut line = Vec::new();
@@ -274,56 +267,36 @@ fn scan(
         if count == 0 {
             break;
         }
-        bytes += count;
-        records += 1;
-        if bytes > HISTORY_LIMIT || records > RECORD_COUNT_LIMIT {
+        history.bytes += count;
+        history.records += 1;
+        if history.bytes > HISTORY_LIMIT || history.records > RECORD_COUNT_LIMIT {
             return Err(Error::new("HistoryLimit"));
         }
         if count > RECORD_LIMIT {
             return Err(Error::new("RecordLimit"));
         }
         if line.last() != Some(&b'\n') {
-            report.incomplete_tail = true;
+            history.incomplete_tail = true;
             break;
         }
-        let mut value = json::value(&line)?;
-        let object = value.as_object_mut().ok_or(Error::new("InvalidRecord"))?;
-        if object.remove("version").and_then(|v| v.as_u64()) != Some(1) {
-            return Err(Error::new("UnsupportedVersion"));
+        if let Some(out) = out.as_mut() {
+            out.write_all(&line)?;
         }
-        let record: Record = serde_json::from_value(value)?;
-        if header.is_none() && !matches!(record, Record::Session(_)) {
-            return Err(Error::new("InvalidSession"));
-        }
-        match record {
-            Record::Session(value) => {
-                if header.is_some() {
-                    return Err(Error::new("InvalidSession"));
-                }
-                value.validate()?;
-                let system = Message::text(Role::System, value.instructions.clone());
-                messages.push(system);
-                header = Some(value);
-                report.missing_header = false;
-            }
-            Record::Message {
-                message,
-                usage,
-                policy_file,
-            } => {
-                let header = header.as_ref().unwrap();
+        let Some(header) = &history.header else {
+            let header = parse_header(&line)?;
+            history
+                .messages
+                .push(Message::text(Role::System, header.instructions.clone()));
+            history.header = Some(header);
+            continue;
+        };
+        match json::parse(&line)? {
+            Record::Message { message, usage } => {
                 if (usage.is_some() && message.role != Role::Assistant)
-                    || (policy_file.is_some() && message.role != Role::User)
-                    || policy_file.is_some_and(|p| !p.is_absolute())
                     || message
                         .content
                         .as_ref()
                         .is_some_and(|s| s.len() > conversation::TEXT_LIMIT)
-                    || message
-                        .reasoning
-                        .as_ref()
-                        .is_some_and(|s| s.len() > conversation::TEXT_LIMIT)
-                    || (message.reasoning.is_some() && message.role != Role::Assistant)
                 {
                     return Err(Error::new("InvalidRecord"));
                 }
@@ -337,35 +310,24 @@ fn scan(
                 match message.role {
                     Role::System => return Err(Error::new("InvalidRecord")),
                     Role::User => {
-                        if turn_open
-                            || !pending.is_empty()
-                            || message
-                                .content
-                                .as_ref()
-                                .is_none_or(|s| s.is_empty() || s.len() > 256 * 1024)
+                        if message
+                            .content
+                            .as_ref()
+                            .is_none_or(|s| s.is_empty() || s.len() > 256 * 1024)
                         {
                             return Err(Error::new("InvalidRecord"));
                         }
-                        turn_open = true;
-                        report.missing_final = true;
-                        answered = false;
-                        partial = false;
-                        approval = false;
+                        history.turns += 1;
                     }
                     Role::Assistant => {
-                        usage_total.add(usage);
-                        responses += 1;
-                        if !turn_open || answered || partial || approval || !pending.is_empty() {
+                        if history.turns == 0 {
                             return Err(Error::new("InvalidRecord"));
                         }
-                        pending.extend(message.tool_calls.iter().cloned());
-                        answered = pending.is_empty();
+                        history.usage.add(usage);
+                        history.responses += 1;
+                        pending.extend(message.tool_calls.iter().map(|c| c.id.clone()));
                     }
                     Role::Tool => {
-                        if !turn_open {
-                            return Err(Error::new("InvalidRecord"));
-                        }
-                        let expected = expected_result.take().ok_or(Error::new("InvalidRecord"))?;
                         let result: Value = json::parse(
                             message
                                 .content
@@ -373,29 +335,28 @@ fn scan(
                                 .ok_or(Error::new("InvalidRecord"))?
                                 .as_bytes(),
                         )?;
-                        validate_result(&result, expected)?;
-                        approval |= result["status"] == "approval_required";
+                        validate_result(&result, expected.take())?;
                         if let Some(artifact) = result.get("artifact") {
                             let artifact =
                                 artifact.as_str().ok_or(Error::new("InvalidArtifact"))?;
-                            if artifact_index(artifact) != Some(tool_index) {
+                            if artifact_index(artifact) != Some(history.tool_index) {
                                 return Err(Error::new("InvalidArtifact"));
                             }
-                            tool_index += 1;
+                            history.tool_index += 1;
                             match dir.file(artifact, false, false) {
                                 Ok(_) => {}
                                 Err(error) if error.name() == "FileNotFound" => {
-                                    report.missing_artifacts += 1
+                                    history.missing_artifacts += 1
                                 }
                                 Err(error) => return Err(error),
                             }
                         }
-                        pending.pop_front().ok_or(Error::new("InvalidRecord"))?;
+                        pending.pop_front();
                     }
                 }
+                // Checks result order, call IDs, and that results follow calls.
                 transcript.push(&message)?;
-                last_role = message.role;
-                messages.push(message);
+                history.messages.push(message);
             }
             Record::Policy {
                 tool_call_id,
@@ -405,13 +366,21 @@ fn scan(
                 approval,
                 not_executed,
             } => {
-                let call = pending.front().ok_or(Error::new("InvalidRecord"))?;
+                if pending.front() != Some(&tool_call_id) {
+                    return Err(Error::new("InvalidRecord"));
+                }
+                // Pending calls always belong to the latest assistant message.
+                let call = history
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::Assistant)
+                    .and_then(|m| m.tool_calls.iter().find(|c| c.id == tool_call_id))
+                    .ok_or(Error::new("InvalidRecord"))?;
                 let args = conversation::arguments(&call.function.arguments)?;
-                if !turn_open
-                    || expected_result.is_some()
-                    || tool_call_id != call.id
+                if expected.is_some()
                     || command != args.command
-                    || cwd != config::resolve(&header.as_ref().unwrap().cwd, Path::new(&args.cwd))?
+                    || cwd != config::resolve(&header.cwd, Path::new(&args.cwd))?
                 {
                     return Err(Error::new("InvalidRecord"));
                 }
@@ -419,70 +388,25 @@ fn scan(
                 if not_executed.as_deref() != skip {
                     return Err(Error::new("InvalidRecord"));
                 }
-                expected_result =
-                    Some(skip.map_or(ExpectedResult::Execution, ExpectedResult::Skipped));
+                expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
             }
-            Record::Partial {
-                content,
-                http_status,
-                error_name,
-                executable,
-            } => {
-                usage_total.complete = false;
-                failures += 1;
-                if !turn_open
-                    || answered
-                    || partial
-                    || !pending.is_empty()
-                    || executable
-                    || content.len() > conversation::TEXT_LIMIT
-                    || (http_status != 0 && !(100..=599).contains(&http_status))
-                    || !config::valid_text(&error_name, 256)
-                {
-                    return Err(Error::new("InvalidRecord"));
-                }
-                partial = true;
-            }
-            Record::Final {
-                outcome,
-                error_name,
-            } => {
-                if outcome == Outcome::Failed {
-                    usage_total.complete = false;
-                }
-                if !turn_open
-                    || (outcome == Outcome::Failed) != error_name.is_some()
-                    || error_name
-                        .as_ref()
-                        .is_some_and(|e| !config::valid_text(e, 256))
-                    || (outcome != Outcome::Failed && (partial || !pending.is_empty()))
-                    || (outcome == Outcome::Completed && !answered)
-                    || (outcome == Outcome::ApprovalRequired && !approval)
-                    || (outcome == Outcome::StepLimit && (last_role != Role::Tool || approval))
-                {
-                    return Err(Error::new("InvalidRecord"));
-                }
-                turn_open = false;
-                report.missing_final = false;
-                report.turns += 1;
-            }
-        }
-        if let Some(out) = out.as_mut() {
-            out.write_all(&line)?;
         }
     }
-    report.missing_tool_results = transcript.pending();
-    Ok(History {
-        header,
-        messages,
-        tool_index,
-        usage: usage_total,
-        responses,
-        failures,
-        report,
-        bytes,
-        records,
-    })
+    history.pending = pending.into();
+    Ok(history)
+}
+fn parse_header(line: &[u8]) -> Result<Header> {
+    let mut value = json::value(line)?;
+    let object = value.as_object_mut().ok_or(Error::new("InvalidSession"))?;
+    if object.remove("type").as_ref().and_then(Value::as_str) != Some("session") {
+        return Err(Error::new("InvalidSession"));
+    }
+    if object.remove("version").and_then(|v| v.as_u64()) != Some(VERSION) {
+        return Err(Error::new("UnsupportedVersion"));
+    }
+    let header: Header = serde_json::from_value(value)?;
+    header.validate()?;
+    Ok(header)
 }
 
 #[derive(Deserialize)]
@@ -498,17 +422,28 @@ struct RecordedExecution {
     artifact: String,
     complete: bool,
 }
-fn validate_result(value: &Value, expected: ExpectedResult) -> Result<()> {
+/// A result without a policy record can only be `interrupted`: the process
+/// stopped before or while the call ran. It names the artifact if one exists.
+fn validate_result(value: &Value, expected: Option<Expected>) -> Result<()> {
     let invalid = || Error::new("InvalidToolResult");
     let fields = value.as_object().ok_or_else(invalid)?;
     let status = value["status"].as_str().ok_or_else(invalid)?;
-    match expected {
-        ExpectedResult::Skipped(expected) => {
+    if status == "interrupted" {
+        let artifact = value.get("artifact");
+        if fields.len() != 1 + artifact.is_some() as usize
+            || artifact.is_some_and(|a| a.as_str().is_none_or(|s| !artifact_name(s)))
+        {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
+    match expected.ok_or_else(invalid)? {
+        Expected::Skipped(expected) => {
             if status != expected || fields.len() != 1 {
                 return Err(invalid());
             }
         }
-        ExpectedResult::Execution if status == "execution_failed" => {
+        Expected::Execution if status == "execution_failed" => {
             if fields.len() != 4
                 || value["complete"] != false
                 || value["error_name"]
@@ -519,7 +454,7 @@ fn validate_result(value: &Value, expected: ExpectedResult) -> Result<()> {
                 return Err(invalid());
             }
         }
-        ExpectedResult::Execution => {
+        Expected::Execution => {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let result: RecordedExecution = serde_json::from_value(value.clone())?;
             if !matches!(
@@ -557,48 +492,37 @@ fn validate_result(value: &Value, expected: ExpectedResult) -> Result<()> {
     Ok(())
 }
 
-/// Validated, read-only snapshot. Never creates or repairs a session.
-pub fn history(path: &Path, expected: &Header, flag: &Flag) -> Result<History> {
+fn read(path: &Path, out: Option<&mut dyn Write>, flag: &Flag) -> Result<History> {
     let dir = Directory::open(path)?;
     let mut log = dir.file(LOG, false, false)?;
     if !private::lock(&log, false)? {
         return Err(Error::new("SessionBusy"));
     }
-    let history = scan(&dir, &mut log, None, flag)?;
-    history.report.check()?;
-    if !history
-        .header
-        .as_ref()
-        .ok_or(Error::new("InvalidSession"))?
-        .matches(expected)
-    {
-        return Err(Error::new("SessionConfigMismatch"));
-    }
+    scan(&dir, &mut log, out, flag)
+}
+/// Validated, read-only snapshot. Never creates or repairs a session.
+pub fn history(path: &Path, expected: &Header, flag: &Flag) -> Result<History> {
+    let history = read(path, None, flag)?;
+    history.check(expected)?;
     Ok(history)
 }
 
 pub fn inspect(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
-    let dir = Directory::open(path)?;
-    let mut log = dir.file(LOG, false, false)?;
-    if !private::lock(&log, false)? {
-        return Err(Error::new("SessionBusy"));
-    }
-    let history = scan(&dir, &mut log, Some(out), flag)?;
-    let report = &history.report;
+    let history = read(path, Some(out), flag)?;
     let usage = &history.usage;
     output::json(
         out,
-        &json!({"version":1,"type":"inspection","turns":report.turns,
-        "responses":history.responses,"failures":history.failures,
-        "missing_header":report.missing_header,"incomplete_tail":report.incomplete_tail,"missing_final":report.missing_final,
-        "missing_tool_results":report.missing_tool_results,"missing_artifacts":report.missing_artifacts,
-        "history_complete":report.check().is_ok(),
+        &json!({"type":"inspection","turns":history.turns,"responses":history.responses,
+        "incomplete_tail":history.incomplete_tail,"interrupted_calls":history.pending.len(),
+        "missing_artifacts":history.missing_artifacts,
         "usage":{"prompt":usage.prompt,"completion":usage.completion,"cached":usage.cached,"cache_write":usage.cache_write,
         "complete":usage.complete,"reported_cost_usd":usage.cost_seen.then_some(usage.cost_usd),
         "provider_cost_usd":usage.provider_cost()}}),
     )?;
-    if report.incomplete_tail {
+    if history.incomplete_tail {
         Err(Error::new("IncompleteRecord"))
+    } else if history.header.is_none() {
+        Err(Error::new("InvalidSession"))
     } else {
         Ok(())
     }
@@ -620,18 +544,7 @@ pub fn header(path: &Path) -> Result<Header> {
     if count == 0 || count > HEADER_LIMIT || line.last() != Some(&b'\n') {
         return Err(Error::new("InvalidSession"));
     }
-    let mut value = json::value(&line)?;
-    let object = value.as_object_mut().ok_or(Error::new("InvalidSession"))?;
-    if object.remove("version").and_then(|v| v.as_u64()) != Some(1) {
-        return Err(Error::new("UnsupportedVersion"));
-    }
-    match serde_json::from_value(value)? {
-        Record::Session(header) => {
-            header.validate()?;
-            Ok(header)
-        }
-        _ => Err(Error::new("InvalidSession")),
-    }
+    parse_header(&line)
 }
 
 /// One picker row. Deliberately not a full `Header`: instructions are bounded
@@ -712,6 +625,7 @@ pub fn artifact_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::Call;
     use std::{fs, sync::atomic::AtomicBool};
 
     fn header() -> Header {
@@ -723,7 +637,6 @@ mod tests {
             cwd: "/fixture".into(),
             shell: "/bin/sh".into(),
             instructions: "fixture instructions".into(),
-            policy_file: "/fixture/policy".into(),
         }
     }
     fn flag() -> Flag {
@@ -735,18 +648,30 @@ mod tests {
         session.start(&header()).unwrap();
         session
     }
-    fn message(session: &mut Session, role: Role, text: &str) {
+    fn message(session: &mut Session, message: Message) {
         session
-            .append(
-                &json!({"version":1,"type":"message","message":Message::text(role, text.into())}),
-            )
+            .append(&json!({"type":"message","message":message}))
             .unwrap();
     }
-    fn finish(session: &mut Session) {
-        message(session, Role::Assistant, "answer");
-        session
-            .append(&json!({"version":1,"type":"final","outcome":"completed"}))
-            .unwrap();
+    fn text(session: &mut Session, role: Role, text: &str) {
+        message(session, Message::text(role, text.into()));
+    }
+    fn turn(session: &mut Session, prompt: &str) {
+        text(session, Role::User, prompt);
+        text(session, Role::Assistant, "answer");
+    }
+    fn called(session: &mut Session, id: &str) {
+        let mut assistant = Message::text(Role::Assistant, String::new());
+        assistant.tool_calls.push(Call::shell(
+            id.into(),
+            r#"{"command":"printf unsafe >> counter","cwd":"."}"#.into(),
+        ));
+        message(session, assistant);
+    }
+    fn result(session: &mut Session, id: &str, content: Value) {
+        let mut tool = Message::text(Role::Tool, content.to_string());
+        tool.tool_call_id = Some(id.into());
+        message(session, tool);
     }
     fn inspect_report(path: &Path) -> Value {
         let mut out = Vec::new();
@@ -769,13 +694,12 @@ mod tests {
             inspect(&path, &mut Vec::new(), &flag()).unwrap_err().name(),
             "SessionBusy"
         );
-        message(&mut session, Role::User, "one");
-        finish(&mut session);
+        turn(&mut session, "one");
         drop(session);
         let dir = Directory::open(&path).unwrap();
         let reader = dir.file(LOG, false, false).unwrap();
         assert!(private::lock(&reader, false).unwrap());
-        assert!(inspect_report(&path)["history_complete"].as_bool().unwrap());
+        assert_eq!(inspect_report(&path)["interrupted_calls"], 0);
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
         drop(reader);
         let empty = tmp.path().join("empty");
@@ -785,34 +709,33 @@ mod tests {
     }
 
     #[test]
-    fn repeated_turns_preserve_prefix_and_policy_is_not_identity() {
+    fn repeated_turns_preserve_prefix() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        message(&mut session, Role::User, "one");
-        finish(&mut session);
+        turn(&mut session, "one");
         drop(session);
         let original = fs::read(path.join(LOG)).unwrap();
         let (mut session, created) = Session::open(&path).unwrap();
         assert!(!created);
-        let mut expected = header();
-        expected.policy_file = "/different-policy".into();
-        let history = session.load(&expected, &flag()).unwrap();
+        let history = session.load(&header(), &flag()).unwrap();
         assert_eq!(history.messages.len(), 3);
         assert_eq!(
             history.messages[0].content.as_deref(),
             Some("fixture instructions")
         );
+        assert!(history.pending.is_empty());
         assert_eq!(history.tool_index, 0);
-        message(&mut session, Role::User, "two");
-        finish(&mut session);
+        // Text kept from a broken stream is an ordinary assistant message.
+        text(&mut session, Role::User, "two");
+        text(&mut session, Role::Assistant, "kept part");
+        text(&mut session, Role::Assistant, "rest");
         drop(session);
         assert!(fs::read(path.join(LOG)).unwrap().starts_with(&original));
         let report = inspect_report(&path);
         assert_eq!(report["turns"], 2);
-        assert_eq!(report["responses"], 2);
-        assert_eq!(report["failures"], 0);
-        assert_eq!(report["history_complete"], true);
+        assert_eq!(report["responses"], 3);
+        assert_eq!(report["interrupted_calls"], 0);
         // The fixture records no usage, so cost must stay unknown, not zero.
         assert_eq!(report["usage"]["complete"], false);
         assert!(report["usage"]["reported_cost_usd"].is_null());
@@ -825,44 +748,29 @@ mod tests {
         let path = tmp.path().join("session");
         let mut session = start(&path);
         session.log = session.dir.file(LOG, false, false).unwrap();
-        assert!(session.append(&json!({"version":1})).is_err());
-        assert_eq!(
-            session.append(&json!({"version":1})).unwrap_err().name(),
-            "LogFailed"
-        );
+        assert!(session.append(&json!({})).is_err());
+        assert_eq!(session.append(&json!({})).unwrap_err().name(), "LogFailed");
     }
 
     #[test]
-    fn missing_outcomes_and_tails_are_visible_and_never_repaired() {
+    fn unfinished_calls_are_reported_and_tails_never_repaired() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
-        let counter = tmp.path().join("counter");
-        fs::write(&counter, "unchanged").unwrap();
         let mut session = start(&path);
-        message(&mut session, Role::User, "one");
-        let call = Call::shell(
-            "pending".into(),
-            r#"{"command":"printf unsafe >> counter","cwd":"."}"#.into(),
-        );
-        let mut assistant = Message::text(Role::Assistant, String::new());
-        assistant.tool_calls.push(call);
-        session
-            .append(&json!({"version":1,"type":"message","message":assistant}))
-            .unwrap();
+        text(&mut session, Role::User, "one");
+        called(&mut session, "pending");
         drop(session);
-        let report = inspect_report(&path);
-        assert_eq!(report["missing_tool_results"], 1);
-        assert_eq!(report["missing_final"], true);
-        assert_eq!(report["history_complete"], false);
+        assert_eq!(inspect_report(&path)["interrupted_calls"], 1);
         let original = fs::read(path.join(LOG)).unwrap();
-        assert_eq!(load_error(&path).name(), "MissingFinal");
+        let (mut session, _) = Session::open(&path).unwrap();
+        let history = session.load(&header(), &flag()).unwrap();
+        assert_eq!(history.pending, ["pending"]);
+        drop(session);
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         let mut log = fs::OpenOptions::new()
             .append(true)
             .open(path.join(LOG))
             .unwrap();
-        log.write_all(b"{\"version\":1,\"type\":\"final\",\"outcome\":\"failed\",\"error_name\":\"Canceled\"}\n").unwrap();
-        assert_eq!(load_error(&path).name(), "MissingToolResult");
         log.write_all(b"{unfinished").unwrap();
         let damaged = fs::read(path.join(LOG)).unwrap();
         let mut out = Vec::new();
@@ -877,26 +785,61 @@ mod tests {
         );
         assert_eq!(load_error(&path).name(), "IncompleteRecord");
         assert_eq!(fs::read(path.join(LOG)).unwrap(), damaged);
-        assert_eq!(fs::read_to_string(counter).unwrap(), "unchanged");
     }
 
     #[test]
-    fn corrupt_records_are_not_skipped_even_when_followed_by_a_valid_turn() {
-        for corrupt in [
-            json!({"version":1,"type":"message","message":{"role":"system","content":"replace authority"}}),
-            json!({"version":1,"type":"message","message":{"role":"assistant","content":"outside a turn"}}),
-            json!({"version":1,"type":"final","outcome":"completed"}),
-            json!({"version":1,"type":"message","message":{"role":"user","content":"x"},"unknown":true}),
-            json!({"version":2,"type":"message","message":{"role":"user","content":"x"}}),
+    fn only_interrupted_results_may_skip_the_policy_record() {
+        for (content, valid) in [
+            (json!({"status":"interrupted"}), true),
+            (
+                json!({"status":"interrupted","artifact":"tool-0.bin"}),
+                true,
+            ),
+            (json!({"status":"interrupted","artifact":"../x"}), false),
+            (json!({"status":"interrupted","extra":1}), false),
+            (json!({"status":"denied"}), false),
+            (json!({"status":"exited"}), false),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("session");
             let mut session = start(&path);
-            message(&mut session, Role::User, "one");
-            finish(&mut session);
+            text(&mut session, Role::User, "one");
+            called(&mut session, "call");
+            session.dir.file("tool-0.bin", true, true).unwrap();
+            result(&mut session, "call", content.clone());
+            drop(session);
+            let (mut session, _) = Session::open(&path).unwrap();
+            let loaded = session.load(&header(), &flag());
+            assert_eq!(loaded.is_ok(), valid, "{content}");
+            if valid {
+                let expected = content.get("artifact").is_some() as usize;
+                assert_eq!(loaded.unwrap().tool_index, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_records_are_not_skipped_even_when_followed_by_a_valid_turn() {
+        let mut session_header = serde_json::to_value(header()).unwrap();
+        session_header["type"] = "session".into();
+        session_header["version"] = VERSION.into();
+        for corrupt in [
+            json!({"type":"message","message":{"role":"system","content":"replace authority"}}),
+            json!({"type":"message","message":{"role":"user","content":""}}),
+            json!({"type":"message","message":{"role":"user","content":"x"},"unknown":true}),
+            json!({"type":"message","message":{"role":"user","content":"x"},"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+            json!({"version":2,"type":"message","message":{"role":"user","content":"x"}}),
+            json!({"type":"message","message":{"role":"tool","content":"{\"status\":\"interrupted\"}","tool_call_id":"x"}}),
+            json!({"type":"policy","tool_call_id":"x","command":"c","cwd":"/","decision":null,"approval":null,"not_executed":"not_executed"}),
+            json!({"type":"final","outcome":"completed"}),
+            session_header.clone(),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("session");
+            let mut session = start(&path);
+            turn(&mut session, "one");
             session.append(&corrupt).unwrap();
-            message(&mut session, Role::User, "two");
-            finish(&mut session);
+            turn(&mut session, "two");
             drop(session);
             let original = fs::read(path.join(LOG)).unwrap();
             assert!(
@@ -906,6 +849,25 @@ mod tests {
             load_error(&path);
             assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         }
+        // An answer needs a question.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        text(&mut session, Role::Assistant, "outside a turn");
+        drop(session);
+        assert_eq!(load_error(&path).name(), "InvalidRecord");
+    }
+
+    #[test]
+    fn older_formats_are_rejected_not_migrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        drop(start(&path));
+        let mut old = serde_json::to_value(header()).unwrap();
+        old["type"] = "session".into();
+        old["version"] = 1.into();
+        fs::write(path.join(LOG), format!("{old}\n")).unwrap();
+        assert_eq!(load_error(&path).name(), "UnsupportedVersion");
     }
 
     #[test]
@@ -913,8 +875,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        message(&mut session, Role::User, &"x".repeat(2048));
-        finish(&mut session);
+        turn(&mut session, &"x".repeat(2048));
         drop(session);
         let original = fs::read(path.join(LOG)).unwrap();
         let (mut session, _) = Session::open(&path).unwrap();
@@ -949,6 +910,29 @@ mod tests {
     }
 
     #[test]
+    fn debug_log_keeps_two_bounded_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        // Too large for one line: dropped, never truncated.
+        session.debug(&"x".repeat(64 * 1024));
+        assert!(!path.join(DEBUG).exists() || fs::read(path.join(DEBUG)).unwrap().is_empty());
+        let line = "y".repeat(60 * 1024);
+        for _ in 0..80 {
+            session.debug(&line);
+        }
+        let current = fs::metadata(path.join(DEBUG)).unwrap().len();
+        let old = fs::metadata(path.join(DEBUG_OLD)).unwrap().len();
+        assert!(current <= DEBUG_LIMIT && old <= DEBUG_LIMIT);
+        assert!(current + old > DEBUG_LIMIT);
+        // A new process appends to the current file.
+        drop(session);
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.debug(&"z");
+        assert_eq!(fs::metadata(path.join(DEBUG)).unwrap().len(), current + 4);
+    }
+
+    #[test]
     fn artifacts_are_canonical_bounded_single_components() {
         for name in [
             "../tool-0.bin",
@@ -965,15 +949,17 @@ mod tests {
     }
 
     #[test]
-    fn empty_logs_and_interrupted_headers_are_visible_but_not_continuable() {
+    fn empty_logs_and_interrupted_headers_are_not_continuable() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let (session, _) = Session::open(&path).unwrap();
         drop(session);
-        assert_eq!(inspect_report(&path)["missing_header"], true);
-        assert_eq!(inspect_report(&path)["history_complete"], false);
+        assert_eq!(
+            inspect(&path, &mut Vec::new(), &flag()).unwrap_err().name(),
+            "InvalidSession"
+        );
         assert_eq!(load_error(&path).name(), "InvalidSession");
-        fs::write(path.join(LOG), b"{\"version\":1").unwrap();
+        fs::write(path.join(LOG), b"{\"type\":\"session\"").unwrap();
         let mut out = Vec::new();
         assert_eq!(
             inspect(&path, &mut out, &flag()).unwrap_err().name(),
@@ -982,10 +968,10 @@ mod tests {
         assert!(
             String::from_utf8(out)
                 .unwrap()
-                .contains("\"missing_header\":true")
+                .contains("\"incomplete_tail\":true")
         );
         assert_eq!(load_error(&path).name(), "IncompleteRecord");
-        assert_eq!(fs::read(path.join(LOG)).unwrap(), b"{\"version\":1");
+        assert_eq!(fs::read(path.join(LOG)).unwrap(), b"{\"type\":\"session\"");
     }
 
     #[test]
@@ -994,8 +980,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        message(&mut session, Role::User, "one");
-        finish(&mut session);
+        turn(&mut session, "one");
         drop(session);
         let original = fs::read(path.join(LOG)).unwrap();
         symlink(&path, tmp.path().join("alias")).unwrap();
@@ -1018,11 +1003,10 @@ mod tests {
     fn header_only_read_and_bounded_inventory_are_newest_first() {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let tmp = tempfile::tempdir().unwrap();
-        for (name, text, modified) in [("older", "one", 100), ("newer", "two", 200)] {
+        for (name, prompt, modified) in [("older", "one", 100), ("newer", "two", 200)] {
             let path = tmp.path().join(name);
             let mut session = start(&path);
-            message(&mut session, Role::User, text);
-            finish(&mut session);
+            turn(&mut session, prompt);
             drop(session);
             let log = fs::OpenOptions::new()
                 .write(true)
@@ -1062,7 +1046,7 @@ mod tests {
             .open(not_a_session.join(LOG))
             .unwrap();
         file.write_all(
-            b"{\"version\":1,\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n",
+            b"{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n",
         )
         .unwrap();
         assert_eq!(

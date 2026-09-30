@@ -2,7 +2,6 @@
 //! This package is not a stable library API.
 #![cfg(unix)]
 
-pub mod app;
 pub mod auth;
 pub mod cancel;
 pub mod chat;
@@ -13,7 +12,6 @@ pub mod credentials;
 pub mod error;
 pub mod executor;
 pub mod http;
-pub mod inference;
 pub mod json;
 pub mod login;
 pub mod models;
@@ -25,6 +23,7 @@ pub mod session;
 pub mod setup;
 pub mod tui;
 pub mod tui_config;
+pub mod turn;
 
 pub mod sse;
 #[cfg(test)]

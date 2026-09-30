@@ -1,6 +1,5 @@
 //! Small explicit grammar; help and validation share the same command table.
 use crate::{
-    app::{self, Presentation},
     auth,
     cancel::{self, Signals},
     config::{self, Config, Effort},
@@ -10,6 +9,7 @@ use crate::{
     models, output,
     policy::{Action, Policy},
     session, setup, tui, tui_config,
+    turn::{self, Event, Outcome, Sink},
 };
 use serde_json::json;
 use std::{
@@ -22,7 +22,6 @@ use std::{
 enum Command {
     Tui,
     Run,
-    Infer,
     Policy,
     Inspect,
     Login,
@@ -69,13 +68,6 @@ const SPECS: &[Spec] = &[
         ],
         required: &["config", "session"],
         usage: "--config FILE --session DIR (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--json]",
-    },
-    Spec {
-        command: Command::Infer,
-        words: &["infer"],
-        options: &["config", "request", "model", "profile", "effort", "json"],
-        required: &["config", "request"],
-        usage: "--config FILE --request FILE [--profile NAME] [--model ID] [--effort VALUE] [--json]",
     },
     Spec {
         command: Command::Policy,
@@ -301,11 +293,11 @@ pub fn main() -> u8 {
         .collect::<Result<Vec<_>>>()
     {
         Ok(args) => args,
-        Err(error) => return failure(error, false),
+        Err(error) => return failure(error),
     };
     let mut out = match output::Stdout::new() {
         Ok(out) => out,
-        Err(error) => return failure(error, false),
+        Err(error) => return failure(error),
     };
     let standalone = match args.as_slice() {
         [arg] if arg == "--help" => Some(help(&mut out)),
@@ -317,28 +309,81 @@ pub fn main() -> u8 {
     if let Some(result) = standalone {
         return match result {
             Ok(()) => 0,
-            Err(error) => failure(error, false),
+            Err(error) => failure(error),
         };
     }
     let invocation = match parse(&args) {
         Ok(invocation) => invocation,
-        Err(error) => return failure(error, false),
+        Err(error) => return failure(error),
     };
-    let machine = invocation.has("json");
     match execute(&invocation, &mut out) {
         Ok(code) => code,
-        Err(error) => {
-            if machine {
-                let _ = output::json(
-                    &mut out,
-                    &json!({"version":1,"type":"final","outcome":"failed","error_name":error.name()}),
-                );
-            }
-            failure(error, machine)
-        }
+        Err(error) => failure(error),
     }
 }
-fn failure(error: Error, _machine: bool) -> u8 {
+fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<Outcome> {
+    let limit = 256 * 1024;
+    // Stdin remains under ordinary signal behavior until we own actual work.
+    let bytes = if let Some(prompt) = invocation.get("prompt") {
+        prompt.as_bytes().to_vec()
+    } else if invocation.has("stdin") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        bytes
+    } else {
+        config::read(Path::new(invocation.required("prompt-file")), limit)?
+    };
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(Error::new("InvalidPrompt"));
+    }
+    let prompt = std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
+    let _signals = Signals::install()?;
+    let mut cfg = Config::load(
+        Path::new(invocation.required("config")),
+        invocation.get("profile"),
+        invocation.get("model"),
+    )?;
+    if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
+        cfg.set_effort(effort)?;
+    }
+    // Text mode: the answer on stdout, anything the caller must act on
+    // as JSON lines on stderr.
+    let mut emit = |event: &Event| -> Result<()> {
+        if json {
+            return output::json(out, event);
+        }
+        match event {
+            Event::Text { content } => output::text(out, content),
+            Event::Started { .. }
+            | Event::ApprovalRequired { .. }
+            | Event::Warning { .. }
+            | Event::Attempt { error: Some(_), .. } => output::json(&mut std::io::stderr(), event),
+            _ => Ok(()),
+        }
+    };
+    let outcome = turn::run(
+        &cfg,
+        prompt,
+        Path::new(invocation.required("session")),
+        &mut Sink {
+            emit: &mut emit,
+            approve: None,
+        },
+        &cancel::CANCELLED,
+    )?;
+    if !json {
+        writeln!(out)?;
+        out.flush()?;
+        if outcome == Outcome::ApprovalRequired {
+            writeln!(std::io::stderr(), "harness: approval_required")?;
+        }
+    }
+    Ok(outcome)
+}
+fn failure(error: Error) -> u8 {
     let _ = writeln!(std::io::stderr(), "harness: {}", error.name());
     if cancel::check(&cancel::CANCELLED).is_err() {
         return 130;
@@ -401,74 +446,20 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             )?;
             Ok(0)
         }
-        Command::Run | Command::Infer => {
-            let limit = if invocation.command == Command::Run {
-                256 * 1024
-            } else {
-                1024 * 1024
-            };
-            // Stdin remains under ordinary signal behavior until we own actual work.
-            let bytes = if let Some(prompt) = invocation.get("prompt") {
-                prompt.as_bytes().to_vec()
-            } else if invocation.has("stdin") {
-                let mut bytes = Vec::new();
-                std::io::stdin()
-                    .lock()
-                    .take((limit + 1) as u64)
-                    .read_to_end(&mut bytes)?;
-                bytes
-            } else {
-                config::read(
-                    Path::new(
-                        invocation
-                            .get("prompt-file")
-                            .or(invocation.get("request"))
-                            .unwrap(),
-                    ),
-                    limit,
-                )?
-            };
-            if bytes.is_empty() || bytes.len() > limit {
-                return Err(Error::new("InvalidPrompt"));
+        Command::Run => {
+            let json = invocation.has("json");
+            let result = run(invocation, out, json);
+            // Exactly one `done` ends every JSON run, even one that never started.
+            if json {
+                let (outcome, error) = match &result {
+                    Ok(outcome) => (Some(*outcome), None),
+                    Err(error) => (None, Some(error.name())),
+                };
+                output::json(out, &Event::Done { outcome, error })?;
             }
-            let prompt = std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
-            let _signals = Signals::install()?;
-            let mut cfg = Config::load(
-                Path::new(invocation.required("config")),
-                invocation.get("profile"),
-                invocation.get("model"),
-            )?;
-            if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
-                cfg.set_effort(effort)?;
-            }
-            let mut presentation = if invocation.has("json") {
-                Presentation::Json(out)
-            } else {
-                Presentation::Text(out)
-            };
-            let outcome = if invocation.command == Command::Run {
-                app::run(
-                    &cfg,
-                    prompt,
-                    Path::new(invocation.required("session")),
-                    &mut presentation,
-                    &cancel::CANCELLED,
-                )?
-            } else {
-                app::infer(&cfg, &bytes, &mut presentation, &cancel::CANCELLED)?
-            };
-            if presentation.machine() {
-                presentation.emit(&json!({"version":1,"type":"final","outcome":outcome}))?;
-            } else {
-                writeln!(out)?;
-                out.flush()?;
-                if outcome != "completed" {
-                    writeln!(std::io::stderr(), "harness: {outcome}")?;
-                }
-            }
-            Ok(match outcome {
-                "approval_required" => 4,
-                _ => 0,
+            Ok(match result? {
+                Outcome::ApprovalRequired => 4,
+                Outcome::Completed => 0,
             })
         }
         Command::Policy => {
@@ -606,15 +597,6 @@ mod tests {
                 "--prompt",
                 "a",
                 "--stdin",
-            ],
-            vec![
-                "infer",
-                "--config",
-                "x",
-                "--request",
-                "r",
-                "--json",
-                "--json",
             ],
             vec!["auth", "login", "--method", "device"],
             vec!["auth", "add"],

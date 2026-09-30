@@ -450,10 +450,9 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         assert_eq!(policies.len(), 2);
         assert_eq!(policies[0]["approval"], "cancelled");
         assert!(policies.iter().all(|v| v["not_executed"] == "not_executed"));
-        assert_eq!(records.last().unwrap()["outcome"], "failed");
         let report = inspect(&path);
         assert!(report.status.success());
-        assert!(String::from_utf8_lossy(&report.stdout).contains("\"history_complete\":true"));
+        assert!(String::from_utf8_lossy(&report.stdout).contains("\"interrupted_calls\":0"));
         assert_eq!(peer.finish().len(), 1);
     }
 }
@@ -898,7 +897,7 @@ fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
 }
 
 #[test]
-fn failed_stream_remains_visible_but_is_not_replayed_on_next_turn() {
+fn broken_stream_text_stays_visible_and_is_continued() {
     let tmp = tempfile::tempdir().unwrap();
     let partial = response(&events(&[
         json!({"choices":[{"index":0,"delta":{"content":"provisional-only"},"finish_reason":null}]}),
@@ -908,17 +907,13 @@ fn failed_stream_remains_visible_but_is_not_replayed_on_next_turn() {
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until("Session:");
     tui.send(b"first\r");
-    tui.until("Turn failed: IncompleteStream");
-    assert!(tui.frame().contains("provisional-only"));
-    assert!(tui.frame().contains("cost: unavailable"));
-    tui.output.clear();
-    tui.send(b"second\r");
     tui.until("recovered reply");
+    assert!(tui.frame().contains("provisional-only"));
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
-    assert!(!String::from_utf8_lossy(&requests[1].body).contains("provisional-only"));
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("provisional-only"));
 }
 
 #[test]
@@ -944,11 +939,10 @@ fn reasoning_streams_dim_above_the_answer_and_is_replayed() {
         "{frame}"
     );
     // The trace is stored with the assistant message and echoed back on the
-    // next request; the refreshed view does not render stored reasoning yet.
+    // next request.
     tui.output.clear();
     tui.send(b"next\r");
     tui.until("second reply");
-    assert!(!tui.frame().contains("weighing options"), "{}", tui.frame());
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();

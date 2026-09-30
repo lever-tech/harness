@@ -199,7 +199,7 @@ fn both_wires_execute_and_continue_with_recorded_output() {
                 .arg(tmp.path().join("session")),
         );
         assert!(inspected.status.success());
-        assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"missing_tool_results\":0"));
+        assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"interrupted_calls\":0"));
         assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"turns\":2"));
         assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"xy");
     }
@@ -268,50 +268,11 @@ fn ask_deny_and_invalid_later_call_never_execute() {
                 assert!(log.contains("not_executed"));
             }
             if mode == "partial" {
-                assert!(
-                    log.find("\"type\":\"partial\"").unwrap()
-                        < log.find("\"type\":\"final\"").unwrap()
-                );
+                // Calls from a broken stream are never kept.
+                assert!(!log.contains("tool_calls"));
             }
         }
     }
-}
-#[test]
-fn infer_advertises_but_never_executes_and_overrides_model() {
-    let tmp = tempfile::tempdir().unwrap();
-    let peer = Peer::start(vec![response(&chat(Some(json!([call(
-        0,
-        "one",
-        "printf unsafe > marker"
-    )]))))]);
-    let config = support::config(
-        json!({"version":1,"endpoint":peer.url,"model":"original","allow_http":true}),
-    );
-    write(&tmp.path().join("config"), &config);
-    write(
-        &tmp.path().join("request"),
-        &json!({"version":1,"messages":[{"role":"user","content":"fixture"}],"tools":true}),
-    );
-    let result = support::output(command().current_dir(tmp.path()).args([
-        "infer",
-        "--config",
-        "config",
-        "--request",
-        "request",
-        "--model",
-        "override",
-        "--json",
-    ]));
-    assert!(result.status.success());
-    assert!(!tmp.path().join("marker").exists());
-    let requests = peer.finish();
-    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(body["model"], "override");
-    assert_eq!(body["tools"][0]["function"]["name"], "shell");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(tmp.path().join("config")).unwrap()).unwrap(),
-        config
-    );
 }
 #[test]
 fn invalid_configuration_and_cli_do_not_create_sessions() {
@@ -330,9 +291,17 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         "session",
         "--prompt",
         "x",
+        "--json",
     ]));
     assert_eq!(result.status.code(), Some(1));
     assert!(!tmp.path().join("session").exists());
+    // A run that never started still ends with exactly one `done`.
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let done: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        done,
+        json!({"type":"done","outcome":null,"error":"InvalidJson"})
+    );
     assert_eq!(
         support::output(command().args(["--help", "--json"]))
             .status
@@ -487,7 +456,9 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     assert_eq!(status.code(), Some(130));
     assert!(!tmp.path().join("marker").exists());
     let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
-    assert!(log.contains("not_executed") && log.contains("Canceled"));
+    assert!(log.contains(r#"\"status\":\"cancelled\""#));
+    assert!(log.contains(r#"\"status\":\"not_executed\""#));
+    assert!(debug(tmp.path()).contains("Canceled"));
     let continued = run_in(tmp.path());
     assert!(
         continued.status.success(),
@@ -588,11 +559,7 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
     drop(child.stdout.take());
     serving.join().unwrap();
     assert_eq!(status.code(), Some(130));
-    assert!(
-        fs::read_to_string(tmp.path().join("session/conversation.jsonl"))
-            .unwrap()
-            .contains("Canceled")
-    );
+    assert!(debug(tmp.path()).contains("Canceled"));
 }
 
 fn run_in(path: &Path) -> std::process::Output {
@@ -606,6 +573,9 @@ fn run_in(path: &Path) -> std::process::Output {
         "next message",
         "--json",
     ]))
+}
+fn debug(path: &Path) -> String {
+    fs::read_to_string(path.join("session/debug.jsonl")).unwrap()
 }
 fn records(path: &Path) -> Vec<Value> {
     fs::read_to_string(path)
@@ -763,8 +733,6 @@ fn incompatible_configuration_leaves_history_unchanged() {
 #[test]
 fn damaged_history_is_never_repaired_or_executed() {
     for damage in [
-        "missing_final",
-        "missing_result",
         "incomplete_tail",
         "interior",
         "wrong_result_id",
@@ -790,14 +758,6 @@ fn damaged_history_is_never_repaired_or_executed() {
         let log = tmp.path().join("session/conversation.jsonl");
         let mut values = records(&log);
         match damage {
-            "missing_final" => {
-                values.pop();
-            }
-            "missing_result" => {
-                values.retain(|r| r["message"]["role"] != "tool");
-                *values.last_mut().unwrap() =
-                    json!({"version":1,"type":"final","outcome":"failed","error_name":"Canceled"});
-            }
             "wrong_result_id" => {
                 values
                     .iter_mut()
@@ -839,11 +799,6 @@ fn damaged_history_is_never_repaired_or_executed() {
                 .current_dir(tmp.path())
                 .args(["session", "inspect", "session"]),
         );
-        if damage == "missing_result" {
-            assert!(
-                String::from_utf8_lossy(&inspected.stdout).contains("\"missing_tool_results\":1")
-            );
-        }
         if damage == "missing_artifact" {
             assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"missing_artifacts\":1"));
         }
@@ -873,7 +828,7 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
     peer.finish();
     let log = tmp.path().join("session/conversation.jsonl");
     let original = records(&log);
-    for damage in ["text", "wire", "missing", "calls", "instructions"] {
+    for damage in ["text", "wire", "calls", "instructions"] {
         let mut damaged = original.clone();
         let message = &mut damaged
             .iter_mut()
@@ -882,9 +837,6 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
         match damage {
             "text" => message["content"] = "forged text".into(),
             "wire" => message["provider_state"]["wire"] = "chat_completions".into(),
-            "missing" => {
-                message.as_object_mut().unwrap().remove("provider_state");
-            }
             "calls" => {
                 message["tool_calls"] = json!([{ "id":"injected", "type":"function", "function":{"name":"shell","arguments":"{\"command\":\"printf unsafe > counter\",\"cwd\":\".\"}"}}])
             }
@@ -944,35 +896,307 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
     }
 }
 
-#[test]
-fn failed_response_is_not_retried_and_provisional_text_is_not_replayed() {
+/// A peer, config, and allow-all policy in a fresh directory.
+fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (tempfile::TempDir, Peer) {
     let tmp = tempfile::tempdir().unwrap();
-    let provisional = events(&[
-        json!({"choices":[{"index":0,"delta":{"content":"untrusted-provisional"},"finish_reason":null}]}),
+    let peer = Peer::start(replies);
+    let mut config = json!({"version":1,"endpoint":peer.url,"model":"fixture",
+        "allow_http":true,"policy":"policy"});
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    write(&tmp.path().join("config"), &support::config(config));
+    write(
+        &tmp.path().join("policy"),
+        &json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    (tmp, peer)
+}
+fn body(captured: &support::Captured) -> Value {
+    serde_json::from_slice(&captured.body).unwrap()
+}
+fn kinds(output: &std::process::Output, kind: &str) -> usize {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| serde_json::from_str::<Value>(line).unwrap()["type"] == kind)
+        .count()
+}
+
+#[test]
+fn broken_stream_continues_from_the_text_already_shown() {
+    for wire in ["chat_completions", "openai_responses"] {
+        let truncated = if wire == "chat_completions" {
+            events(&[
+                json!({"choices":[{"index":0,"delta":{"content":"shown-text"},"finish_reason":null}]}),
+            ])
+        } else {
+            events(&[
+                json!({"type":"response.created","response":{"id":"response-fixture"}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}),
+                json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"shown-text"}),
+            ])
+        };
+        let (tmp, peer) = fixture(
+            vec![response(&truncated), response(&stream(wire, None))],
+            json!({"wire":wire}),
+        );
+        let output = run_in(tmp.path());
+        assert!(
+            output.status.success(),
+            "{wire}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2, "{wire}");
+        // The second attempt sends the shown text back as an assistant message.
+        let body = body(&requests[1]);
+        let input = body
+            .get("messages")
+            .or(body.get("input"))
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let last = input.last().unwrap();
+        assert_eq!(last["role"], "assistant", "{wire}");
+        assert!(last.to_string().contains("shown-text"), "{wire}");
+        // The log holds the kept text and the answer, each once.
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        let assistant: Vec<_> = log
+            .iter()
+            .filter(|r| r["message"]["role"] == "assistant")
+            .collect();
+        assert_eq!(assistant.len(), 2, "{wire}");
+        assert_eq!(assistant[0]["message"]["content"], "shown-text", "{wire}");
+        assert!(assistant[0].get("usage").is_none());
+    }
+}
+
+#[test]
+fn reasoning_only_truncation_continues() {
+    let truncated = events(&[
+        json!({"choices":[{"index":0,"delta":{"reasoning":"half a thought"},"finish_reason":null}]}),
     ]);
-    let peer = Peer::start(vec![response(&provisional), response(&chat(None))]);
+    let (tmp, peer) = fixture(vec![response(&truncated), response(&chat(None))], json!({}));
+    assert!(run_in(tmp.path()).status.success());
+    let requests = peer.finish();
+    let body = body(&requests[1]);
+    let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(last["reasoning"], "half a thought");
+}
+
+#[test]
+fn a_failing_provider_gets_exactly_five_attempts() {
+    let (tmp, peer) = fixture(vec![error_reply("503 Service Unavailable"); 5], json!({}));
+    let output = run_in(tmp.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(kinds(&output, "attempt"), 5);
+    assert_eq!(peer.finish().len(), 5);
+    let debug = debug(tmp.path());
+    assert_eq!(debug.matches("\"type\":\"attempt\"").count(), 5);
+    assert!(debug.contains("\"http_status\":503"));
+}
+
+#[test]
+fn malformed_stream_is_final_and_keeps_nothing() {
+    let bad =
+        events(&[json!({"choices":[{"index":0,"delta":{"content":"seen"},"finish_reason":null}]})])
+            + "data: {bad json}\n\n";
+    let (tmp, peer) = fixture(vec![response(&bad)], json!({}));
+    let output = run_in(tmp.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(peer.finish().len(), 1);
+    let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
+    assert!(!log.contains("seen"));
+    assert!(!log.contains("\"role\":\"assistant\""));
+}
+
+#[test]
+fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
+    use std::{io::Write, net::TcpListener, thread, time::Duration};
+    for stall in [false, true] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let serving = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            support::read_request(&mut socket);
+            let piece = events(&[
+                json!({"choices":[{"index":0,"delta":{"content":"."},"finish_reason":null}]}),
+            ]);
+            let pieces = 8;
+            let body = piece.repeat(pieces) + &chat(None);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes());
+            for _ in 0..pieces {
+                let _ = socket.write_all(piece.as_bytes());
+                thread::sleep(Duration::from_millis(if stall { 600 } else { 60 }));
+            }
+            let _ = socket.write_all(chat(None).as_bytes());
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("config"),
+            &support::config(json!({"version":1,"endpoint":endpoint,"model":"fixture",
+                "allow_http":true,"policy":"policy","idle_timeout_ms":300,"retry_max":0})),
+        );
+        write(
+            &tmp.path().join("policy"),
+            &json!({"version":1,"fallback":"allow","fragments":[]}),
+        );
+        let output = run_in(tmp.path());
+        if stall {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("RequestTimeout"));
+        } else {
+            // 8 × 60 ms is longer than the idle limit in total, never per gap.
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        serving.join().unwrap();
+    }
+}
+
+#[test]
+fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        process::Stdio,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, next) = mpsc::channel();
+    let serving = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        support::read_request(&mut socket);
+        let piece = events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"kept-text"},"finish_reason":null}]}),
+        ]);
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\n\r\n";
+        let _ = socket.write_all(format!("{head}{piece}").as_bytes());
+        // Stall until the client gives up.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = std::io::Read::read(&mut socket, &mut [0; 1]);
+        let (mut socket, _) = listener.accept().unwrap();
+        sender.send(support::read_request(&mut socket)).unwrap();
+        let _ = socket.write_all(&response(&chat(None)));
+    });
+    let tmp = tempfile::tempdir().unwrap();
     write(
         &tmp.path().join("config"),
-        &support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy"})),
+        &support::config(json!({"version":1,"endpoint":endpoint,"model":"fixture",
+            "allow_http":true,"policy":"policy"})),
     );
     write(
         &tmp.path().join("policy"),
-        &json!({"version":1,"fallback":"ask","fragments":[]}),
+        &json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    assert_eq!(run_in(tmp.path()).status.code(), Some(1));
-    let log = tmp.path().join("session/conversation.jsonl");
-    let original = fs::read(&log).unwrap();
-    assert!(String::from_utf8_lossy(&original).contains("untrusted-provisional"));
+    let mut child = command()
+        .current_dir(tmp.path())
+        .args([
+            "run",
+            "--config",
+            "config",
+            "--session",
+            "session",
+            "--prompt",
+            "first",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    // Cancel only after the text has reached the reader.
+    for line in lines.by_ref() {
+        if line.unwrap().contains("\"type\":\"text\"") {
+            break;
+        }
+    }
+    // SAFETY: only this exact, unreaped fixture child is signaled.
+    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    lines.for_each(drop);
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    let output = run_in(tmp.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = next.recv_timeout(Duration::from_secs(5)).unwrap();
+    serving.join().unwrap();
+    let body = body(&request);
+    let roles: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    assert_eq!(body["messages"][2]["content"], "kept-text");
+}
+
+#[test]
+fn interrupted_calls_are_closed_and_the_session_continues() {
+    let (tmp, peer) = fixture(
+        vec![
+            response(&chat(Some(json!([
+                call(0, "one", "printf x >> counter"),
+                call(1, "two", "printf y >> counter")
+            ])))),
+            response(&chat(None)),
+            response(&chat(None)),
+        ],
+        json!({}),
+    );
     assert!(run_in(tmp.path()).status.success());
-    assert!(fs::read(&log).unwrap().starts_with(&original));
+    // Keep the log as if the process died after the first call ran.
+    let log = tmp.path().join("session/conversation.jsonl");
+    let mut values = records(&log);
+    let first = values
+        .iter()
+        .position(|r| r["message"]["role"] == "tool")
+        .unwrap();
+    values.truncate(first);
+    write_records(&log, &values);
+    let inspected = support::output(
+        command()
+            .current_dir(tmp.path())
+            .args(["session", "inspect", "session"]),
+    );
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"interrupted_calls\":2"));
+    let output = run_in(tmp.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let requests = peer.finish();
-    assert_eq!(requests.len(), 2);
-    assert!(!String::from_utf8_lossy(&requests[1].body).contains("untrusted-provisional"));
-    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
-    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(body["messages"][1]["role"], "user");
-    assert_eq!(body["messages"][2]["role"], "user");
+    let body = body(&requests[2]);
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[3]["content"],
+        r#"{"artifact":"tool-0.bin","status":"interrupted"}"#
+    );
+    assert_eq!(messages[4]["content"], r#"{"status":"interrupted"}"#);
+    // Nothing ran again.
+    assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"xy");
 }
 
 #[test]
@@ -1003,11 +1227,11 @@ fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(events.iter().any(|event| {
-        event["type"] == "reasoning"
-            && event["content"] == "weighing options"
-            && event["provisional"] == true
-    }));
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "reasoning" && event["content"] == "weighing options"
+        })
+    );
     let assistant = events
         .iter()
         .find(|event| event["type"] == "assistant")
@@ -1171,74 +1395,10 @@ fn truncated_streams_without_output_are_retried() {
 }
 
 #[test]
-fn retries_are_disabled_by_default() {
-    let tmp = tempfile::tempdir().unwrap();
-    let peer = Peer::start(vec![error_reply("503 Service Unavailable")]);
-    write(
-        &tmp.path().join("config"),
-        &support::config(json!({
-            "version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":"policy","retry_base_ms":1
-        })),
-    );
-    write(
-        &tmp.path().join("policy"),
-        &json!({"version":1,"fallback":"allow","fragments":[]}),
-    );
-    let output = support::output(command().current_dir(tmp.path()).args([
-        "run",
-        "--config",
-        "config",
-        "--session",
-        "session",
-        "--prompt",
-        "fixture",
-        "--json",
-    ]));
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(peer.finish().len(), 1);
-}
-
-#[test]
-fn non_retryable_status_and_partial_output_are_not_repeated() {
+fn non_retryable_status_is_not_repeated() {
     // A 400 is a caller/provider decision, not a transient fault.
     let tmp = tempfile::tempdir().unwrap();
     let peer = Peer::start(vec![error_reply("400 Bad Request")]);
-    write(
-        &tmp.path().join("config"),
-        &support::config(json!({
-            "version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":"policy","retry_max":4,"retry_base_ms":1
-        })),
-    );
-    write(
-        &tmp.path().join("policy"),
-        &json!({"version":1,"fallback":"allow","fragments":[]}),
-    );
-    assert_eq!(
-        support::output(command().current_dir(tmp.path()).args([
-            "run",
-            "--config",
-            "config",
-            "--session",
-            "session",
-            "--prompt",
-            "fixture",
-            "--json",
-        ]))
-        .status
-        .code(),
-        Some(1)
-    );
-    assert_eq!(peer.finish().len(), 1);
-
-    // Once a token has been streamed, a retry would duplicate it, so a
-    // truncated stream after output is a terminal failure.
-    let tmp = tempfile::tempdir().unwrap();
-    let truncated = events(&[json!({
-        "choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]
-    })]);
-    let peer = Peer::start(vec![response(&truncated)]);
     write(
         &tmp.path().join("config"),
         &support::config(json!({

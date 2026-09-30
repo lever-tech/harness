@@ -166,13 +166,14 @@ pub struct File {
     pub allow_http_credentials: bool,
     #[serde(default)]
     pub proxy_env: bool,
-    #[serde(default = "request_timeout")]
-    pub request_timeout_ms: u32,
+    /// Longest silence allowed while waiting for a response or its next chunk.
+    #[serde(default = "idle_timeout")]
+    pub idle_timeout_ms: u32,
     #[serde(default = "command_timeout")]
     pub command_timeout_ms: u32,
-    /// Automatic retries after the first attempt. `0` (default) disables
-    /// retries entirely, preserving the single-attempt contract.
-    #[serde(default)]
+    /// Further attempts per model call after the first. Retries and
+    /// continuations after a broken stream share this budget.
+    #[serde(default = "retry_max")]
     pub retry_max: u32,
     /// First backoff delay; each further retry doubles it.
     #[serde(default = "retry_base")]
@@ -206,7 +207,7 @@ pub struct Config {
     pub reasoning_efforts: Option<Vec<Effort>>,
     pub cost: Option<Cost>,
     pub extra_body: Option<Map<String, Value>>,
-    pub request_timeout_ms: u32,
+    pub idle_timeout_ms: u32,
     pub command_timeout_ms: u32,
     pub retry_max: u32,
     pub retry_base_ms: u32,
@@ -215,8 +216,11 @@ pub struct Config {
 fn default_cwd() -> PathBuf {
     PathBuf::from(".")
 }
-fn request_timeout() -> u32 {
+fn idle_timeout() -> u32 {
     120_000
+}
+fn retry_max() -> u32 {
+    4
 }
 fn command_timeout() -> u32 {
     60_000
@@ -271,7 +275,7 @@ impl Config {
             reasoning_efforts: entry.reasoning_efforts.clone(),
             cost: entry.cost,
             extra_body: entry.extra_body.clone(),
-            request_timeout_ms: file.request_timeout_ms,
+            idle_timeout_ms: file.idle_timeout_ms,
             command_timeout_ms: file.command_timeout_ms,
             retry_max: file.retry_max,
             retry_base_ms: file.retry_base_ms,
@@ -303,9 +307,9 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if !valid_text(&self.model, 256)
             || self.cwd.as_os_str().is_empty()
-            || !(1..=600_000).contains(&self.request_timeout_ms)
+            || !(1..=600_000).contains(&self.idle_timeout_ms)
             || !(1..=300_000).contains(&self.command_timeout_ms)
-            || self.retry_max > 8
+            || self.retry_max > 16
             || !(1..=60_000).contains(&self.retry_base_ms)
             || !(self.retry_base_ms..=600_000).contains(&self.retry_max_ms)
             || self.max_tokens.is_some_and(|n| !(1..=65536).contains(&n))

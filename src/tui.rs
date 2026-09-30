@@ -1,6 +1,5 @@
 //! A plain transcript, one editor line, one status line. No widget framework.
 use crate::{
-    app::{self, ApprovalRequest, Presentation},
     cancel::{self, Flag},
     config::{Config, Effort},
     conversation::{self, Message, Role, UsageTotal},
@@ -8,6 +7,7 @@ use crate::{
     policy::Approval,
     session,
     tui_config::{Field, Settings},
+    turn::{self, ApprovalRequest, Outcome, Sink},
 };
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -89,7 +89,7 @@ impl Drop for Terminal {
 enum Update {
     Event(Value),
     Approval(ApprovalRequest, SyncSender<Approval>),
-    Finished(Result<&'static str>),
+    Finished(Result<Outcome>),
 }
 struct Worker {
     receiver: Option<Receiver<Update>>,
@@ -102,13 +102,15 @@ impl Worker {
         let flag = Arc::new(Flag::new(false));
         let cancel = flag.clone();
         let thread = thread::Builder::new().name("turn".into()).spawn(move || {
-            let result = app::run(
+            let result = turn::run(
                 &cfg,
                 &prompt,
                 &path,
-                &mut Presentation::Events {
-                    emit: &mut |event| send(&sender, Update::Event(event.clone()), &flag),
-                    approve: &mut |request| await_approval(&sender, request, &flag),
+                &mut Sink {
+                    emit: &mut |event| {
+                        send(&sender, Update::Event(serde_json::to_value(event)?), &flag)
+                    },
+                    approve: Some(&mut |request| await_approval(&sender, request, &flag)),
                 },
                 &flag,
             );
@@ -302,6 +304,7 @@ impl View {
             }),
             Role::Assistant => {
                 let text = message.content.clone().unwrap_or_default();
+                self.reasoning = None;
                 if let Some(index) = self.partial.take() {
                     self.entries[index].text = text;
                 } else if !text.is_empty() {
@@ -381,30 +384,12 @@ impl View {
     }
     fn event(&mut self, event: &Value) -> Result<()> {
         match event["type"].as_str() {
-            Some("history") => {
-                let open: std::collections::HashSet<_> = self
-                    .entries
-                    .iter()
-                    .filter_map(|e| e.tool.as_ref().filter(|t| t.open).map(|t| t.id.clone()))
-                    .collect();
-                self.entries.clear();
-                self.partial = None;
-                self.reasoning = None;
-                self.selected = None;
-                self.usage = serde_json::from_value(event["usage"].clone())?;
-                for message in event["messages"]
-                    .as_array()
-                    .ok_or(Error::new("InvalidHistory"))?
-                {
-                    self.message(&serde_json::from_value(message.clone())?)?;
-                }
-                for entry in &mut self.entries {
-                    if let Some(tool) = &mut entry.tool {
-                        tool.open = open.contains(&tool.id);
-                    }
-                }
+            // Notes and old reasoning traces give way once a turn starts.
+            Some("started") => {
+                self.entries
+                    .retain(|e| e.style != Style::Dim || e.tool.is_some());
             }
-            Some("delta") => {
+            Some("text") => {
                 let index = *self.partial.get_or_insert_with(|| {
                     self.entries.push(Entry {
                         style: Style::Plain,
@@ -944,7 +929,7 @@ fn switch(
     if !next.cwd.is_dir() {
         return Err(Error::new("InvalidDirectory"));
     }
-    let same = app::header(cfg)?.matches(&app::header(&next)?);
+    let same = turn::header(cfg)?.matches(&turn::header(&next)?);
     let sessions = path.parent().ok_or(Error::new("InvalidPath"))?;
     *cfg = next;
     if same {
@@ -997,7 +982,7 @@ fn resume(
     if !candidate.cwd.is_dir() {
         return Err(Error::new("InvalidDirectory"));
     }
-    let header = app::header(&candidate)?;
+    let header = turn::header(&candidate)?;
     let history = session::history(&listing.path, &header, &cancel::CANCELLED)?;
     *cfg = candidate;
     *path = listing.path.clone();
@@ -1196,9 +1181,10 @@ pub fn run(
             return Err(Error::new("InvalidDirectory"));
         }
     }
-    let header = app::header(&cfg)?;
+    let header = turn::header(&cfg)?;
     // Validate policy before entering raw mode, even before the first submission.
-    crate::policy::Policy::new(&crate::config::read(&header.policy_file, 1024 * 1024)?)?;
+    let policy = cfg.policy.as_ref().ok_or(Error::new("MissingPolicy"))?;
+    crate::policy::Policy::new(&crate::config::read(policy, 1024 * 1024)?)?;
     let mut view = View {
         cwd: Some(cfg.cwd.clone()),
         ..View::default()
@@ -1309,17 +1295,14 @@ fn interact(
                         approval = None;
                         active.join()?;
                         status = match result {
-                            Ok("completed") => String::new(),
-                            Ok(outcome) => {
-                                view.note(outcome);
-                                outcome.into()
+                            Ok(Outcome::Completed) => String::new(),
+                            Ok(Outcome::ApprovalRequired) => {
+                                view.note("approval_required");
+                                "approval_required".into()
                             }
                             Err(error) => {
                                 view.usage.complete = false;
-                                view.note(format!(
-                                    "Turn failed: {} (partial text is not replayed)",
-                                    error.name()
-                                ));
+                                view.note(format!("Turn failed: {}", error.name()));
                                 error.name().into()
                             }
                         };
@@ -1789,9 +1772,8 @@ mod tests {
     #[test]
     fn deltas_are_replaced_not_duplicated_and_usage_is_accounted_once() {
         let mut view = View::default();
-        view.event(&json!({"type":"delta","content":"hel"}))
-            .unwrap();
-        view.event(&json!({"type":"delta","content":"lo"})).unwrap();
+        view.event(&json!({"type":"text","content":"hel"})).unwrap();
+        view.event(&json!({"type":"text","content":"lo"})).unwrap();
         view.event(&json!({"type":"assistant","message":{"role":"assistant","content":"hello"},"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})).unwrap();
         assert_eq!(view.entries.len(), 1);
         assert_eq!(view.entries[0].text, "hello");
@@ -1803,11 +1785,10 @@ mod tests {
         let mut view = View::default();
         view.event(&json!({"type":"reasoning","content":"think"}))
             .unwrap();
-        view.event(&json!({"type":"delta","content":"hel"}))
-            .unwrap();
+        view.event(&json!({"type":"text","content":"hel"})).unwrap();
         view.event(&json!({"type":"reasoning","content":"ing"}))
             .unwrap();
-        view.event(&json!({"type":"delta","content":"lo"})).unwrap();
+        view.event(&json!({"type":"text","content":"lo"})).unwrap();
         view.event(&json!({"type":"assistant","message":{"role":"assistant","content":"hello"},"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})).unwrap();
         assert_eq!(view.entries.len(), 2);
         assert_eq!(view.entries[0].style, Style::Dim);
@@ -1821,18 +1802,13 @@ mod tests {
         );
         // A trace that arrives after content still lands above it.
         let mut view = View::default();
-        view.event(&json!({"type":"delta","content":"answer"}))
+        view.event(&json!({"type":"text","content":"answer"}))
             .unwrap();
         view.event(&json!({"type":"reasoning","content":"late"}))
             .unwrap();
         assert_eq!(view.entries[0].text, "late");
         assert_eq!(view.entries[0].style, Style::Dim);
         assert_eq!(view.entries[1].text, "answer");
-        // The next turn's history refresh drops the provisional trace.
-        view.event(&json!({"type":"history","messages":[{"role":"assistant","content":"next"}],"usage":{"prompt":0,"completion":0,"cached":0,"cache_write":0,"last":null,"complete":true,"cost_usd":0.0,"cost_seen":false,"cost_complete":true}})).unwrap();
-        assert_eq!(view.entries.len(), 1);
-        assert_eq!(view.entries[0].text, "next");
-        assert!(view.reasoning.is_none());
     }
     #[test]
     fn unicode_editor_paste_limits_and_terminal_injection() {
