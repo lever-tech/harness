@@ -139,28 +139,20 @@ impl Session {
     fn try_debug(&mut self, value: &impl Serialize) -> Result<()> {
         let mut line = json::encode(value, 64 * 1024)?;
         line.push(b'\n');
-        let size = match &self.debug {
-            Some(file) => file.metadata()?.len(),
-            None => 0,
-        };
-        if self.debug.is_none() || size + line.len() as u64 > DEBUG_LIMIT {
-            if self.debug.take().is_some() {
-                self.dir.rename(DEBUG, DEBUG_OLD)?;
-            }
+        if self.debug.is_none() {
             let mut file = match self.dir.file(DEBUG, false, true) {
                 Err(error) if error.name() == "FileNotFound" => self.dir.file(DEBUG, true, true)?,
                 file => file?,
             };
-            let end = file.seek(SeekFrom::End(0))?;
-            if end + line.len() as u64 > DEBUG_LIMIT {
-                drop(file);
-                self.dir.rename(DEBUG, DEBUG_OLD)?;
-                file = self.dir.file(DEBUG, true, true)?;
-            }
+            file.seek(SeekFrom::End(0))?;
             self.debug = Some(file);
         }
-        self.debug.as_mut().unwrap().write_all(&line)?;
-        Ok(())
+        let file = self.debug.as_mut().unwrap();
+        if file.metadata()?.len() + line.len() as u64 > DEBUG_LIMIT {
+            self.dir.rename(DEBUG, DEBUG_OLD)?;
+            *file = self.dir.file(DEBUG, true, true)?;
+        }
+        Ok(file.write_all(&line)?)
     }
 }
 
