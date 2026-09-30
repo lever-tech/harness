@@ -215,7 +215,7 @@ nonzero exit is data for the model; timeouts and capture failures stop the run.
 
 ## Sessions
 
-A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the TUI)
+A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the UI)
 with a log, `conversation.jsonl`, and output files, locked to one writer. The log
 starts with `{"type":"session","version":2,...}`, then holds `message` and
 `policy` records. Other versions are rejected, not migrated. A failed write
@@ -239,6 +239,6 @@ timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB 
 | Command output file | 16 MiB (stops the run) |
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
 | Debug log line / file | 64 KiB / 2 MiB, two files |
-| TUI prompt / sent prompts kept | 256 KiB / 1 MiB |
+| UI prompt / sent prompts kept | 256 KiB / 1 MiB |
 
 Limits bound work; they are not exact memory or time guarantees.
