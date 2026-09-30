@@ -337,7 +337,7 @@ fn fresh(sessions: &Path) -> Result<PathBuf> {
         .mode(0o700)
         .create(sessions)?;
     crate::private::Directory::open(sessions)?;
-    Ok(sessions.join(crate::auth::random()?))
+    Ok(sessions.join(crate::private::random()?))
 }
 
 struct Ui<'a> {
@@ -763,7 +763,7 @@ impl Ui<'_> {
     }
     /// Edit the prompt in `$VISUAL` or `$EDITOR` through a private file.
     fn edit(&mut self, term: &mut Terminal) -> Result<()> {
-        let path = std::env::temp_dir().join(format!("harness-{}.md", crate::auth::random()?));
+        let path = std::env::temp_dir().join(format!("harness-{}.md", crate::private::random()?));
         let result = self.edit_file(term, &path);
         let _ = std::fs::remove_file(&path);
         match result? {

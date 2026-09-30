@@ -1,14 +1,91 @@
 //! Small Unix file primitives. Auth and session stores retain distinct guarantees.
-use crate::error::{Error, Result};
+use crate::{
+    cancel::{self, Flag},
+    error::{Error, Result},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    time::{Duration, Instant},
 };
+
+/// A private directory of whole-file records, held under an exclusive lock.
+/// Each write replaces its file atomically; one cooperating writer at a time.
+pub struct Store {
+    dir: Directory,
+    _lock: File,
+}
+impl Store {
+    pub fn open(path: &Path, create: bool, flag: &Flag) -> Result<Self> {
+        cancel::check(flag)?;
+        if create {
+            let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let dir = Directory::open(path)?;
+        let held = match dir.file("lock", create, true) {
+            Ok(file) => file,
+            Err(e) if create && e.name() == "PathAlreadyExists" => dir.file("lock", false, true)?,
+            Err(e) => return Err(e),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock(&held, true)? {
+            if Instant::now() >= deadline {
+                return Err(Error::new("StoreBusy"));
+            }
+            cancel::sleep(flag, Duration::from_millis(5))?;
+        }
+        cancel::check(flag)?;
+        Ok(Self { dir, _lock: held })
+    }
+    /// The file's bytes, or `None` if it does not exist.
+    pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        let file = match self.dir.file(name, false, false) {
+            Ok(file) => file,
+            Err(e) if e.name() == "FileNotFound" => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(Error::new("CredentialLimit"));
+        }
+        Ok(Some(bytes))
+    }
+    pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let temporary = format!("{name}-{}.tmp", random()?);
+        let mut file = self.dir.file(&temporary, true, true)?;
+        let result: Result<()> = (|| {
+            file.write_all(bytes)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            self.dir.rename(&temporary, name)?;
+            self.dir.sync()
+        })();
+        let _ = self.dir.remove(&temporary);
+        result
+    }
+}
+pub fn random() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| Error::new("RandomFailed"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
 
 pub struct Directory(File);
 impl Directory {

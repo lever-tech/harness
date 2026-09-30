@@ -44,14 +44,9 @@ pub struct Header {
 }
 impl Header {
     fn validate(&self) -> Result<()> {
-        let endpoint = url::Url::parse(&self.endpoint).map_err(|_| Error::new("InvalidSession"))?;
-        if self.endpoint.len() > 4096
-            || !matches!(endpoint.scheme(), "http" | "https")
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
+        let endpoint =
+            config::endpoint_url(&self.endpoint).map_err(|_| Error::new("InvalidSession"))?;
+        if !matches!(endpoint.scheme(), "http" | "https")
             || !config::valid_text(&self.model, 256)
             || !matches!(self.auth_mode.as_str(), "external" | "chatgpt")
             || (self.auth_mode == "chatgpt"
