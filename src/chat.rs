@@ -4,7 +4,7 @@ use crate::{
     json::{self, field},
     sse,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 #[derive(Default)]
 struct Partial {
@@ -261,36 +261,25 @@ pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
         .map(|v| v.as_str().ok_or(Error::new("InvalidResponse")))
         .transpose()
 }
+/// The request body without `extra_body`, which the caller merges.
 pub fn request(
     model: &str,
     messages: &[Message],
-    tools: bool,
     max_tokens: Option<u32>,
-    extra: Option<&Map<String, Value>>,
     effort: Option<crate::config::Effort>,
-) -> Result<Vec<u8>> {
+) -> Result<Value> {
     if messages.iter().any(|m| m.provider_state.is_some()) {
         return Err(Error::new("IncompatibleContinuation"));
     }
-    let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true}});
+    let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true},
+        "tools":[{"type":"function","function":conversation::shell_schema()}]});
     if let Some(count) = max_tokens {
         request["max_tokens"] = count.into();
     }
     if let Some(value) = effort.and_then(crate::config::Effort::wire) {
         request["reasoning_effort"] = value.into();
     }
-    if tools {
-        request["tools"] = json!([{"type":"function","function":conversation::shell_schema()}]);
-    }
-    if let Some(extra) = extra {
-        let body = request
-            .as_object_mut()
-            .ok_or(Error::new("InvalidExtraBody"))?;
-        for (key, value) in extra {
-            body.insert(key.clone(), value.clone());
-        }
-    }
-    json::encode(&request, 4 * 1024 * 1024)
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -303,29 +292,25 @@ mod tests {
         let body = request(
             "m",
             std::slice::from_ref(&message),
-            false,
             Some(16),
-            None,
             Some(Effort::Low),
         )
         .unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
+        let value = body;
         assert_eq!(value["reasoning_effort"], "low");
         let body = request(
             "m",
             std::slice::from_ref(&message),
-            false,
             Some(16),
-            None,
             Some(Effort::Disabled),
         )
         .unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
+        let value = body;
         assert_eq!(value["reasoning_effort"], "none");
-        let body = request("m", &[message], false, None, None, Some(Effort::Default)).unwrap();
-        assert!(!String::from_utf8_lossy(&body).contains("reasoning_effort"));
+        let body = request("m", &[message], None, Some(Effort::Default)).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
         // No limit is sent unless the profile sets one.
-        assert!(!String::from_utf8_lossy(&body).contains("max_tokens"));
+        assert!(body.get("max_tokens").is_none());
     }
     #[test]
     fn usage_cache_details_are_recorded_as_a_prompt_breakdown() {
@@ -395,16 +380,8 @@ mod tests {
         assert_eq!(d.reasoning(), "thinking more");
         assert_eq!(result.message.content.as_deref(), Some("answer"));
         assert_eq!(result.message.reasoning.as_deref(), Some("thinking more"));
-        let body = request(
-            "m",
-            std::slice::from_ref(&result.message),
-            false,
-            Some(16),
-            None,
-            None,
-        )
-        .unwrap();
-        let value: Value = serde_json::from_slice(&body).unwrap();
+        let body = request("m", std::slice::from_ref(&result.message), Some(16), None).unwrap();
+        let value = body;
         assert_eq!(value["messages"][0]["reasoning"], "thinking more");
     }
     #[test]

@@ -61,9 +61,6 @@ impl<'de> Visitor<'de> for Node {
     fn visit_str<E: de::Error>(self, x: &str) -> std::result::Result<Value, E> {
         Ok(x.into())
     }
-    fn visit_string<E: de::Error>(self, x: String) -> std::result::Result<Value, E> {
-        Ok(x.into())
-    }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
         let mut items = Vec::new();
         while let Some(value) = seq.next_element_seed(Node(self.0 - 1))? {

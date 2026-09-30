@@ -11,6 +11,7 @@ use crate::{
     error::{Error, Result},
     executor::{self, Options},
     http::{Client, Exchange, Request},
+    json,
     policy::{self, Action, Approval, Decision, Policy},
     private, responses,
     session::{Header, Session},
@@ -337,24 +338,20 @@ impl Turn<'_, '_> {
         exchange: &mut Exchange,
     ) -> Result<(Result<ModelResult>, String, String)> {
         let cfg = self.cfg;
-        let body = match cfg.wire {
-            Wire::ChatCompletions => chat::request(
-                &cfg.model,
-                &self.messages,
-                true,
-                cfg.max_tokens,
-                cfg.extra_body.as_ref(),
-                cfg.reasoning_effort,
-            )?,
-            Wire::OpenaiResponses => responses::request(
-                &cfg.model,
-                &self.messages,
-                true,
-                cfg.max_tokens,
-                cfg.extra_body.as_ref(),
-                cfg.reasoning_effort,
-            )?,
+        let (model, messages, tokens, effort) = (
+            &cfg.model,
+            &self.messages,
+            cfg.max_tokens,
+            cfg.reasoning_effort,
+        );
+        let mut body = match cfg.wire {
+            Wire::ChatCompletions => chat::request(model, messages, tokens, effort)?,
+            Wire::OpenaiResponses => responses::request(model, messages, tokens, effort)?,
         };
+        if let (Some(extra), Some(body)) = (&cfg.extra_body, body.as_object_mut()) {
+            body.extend(extra.clone());
+        }
+        let body = json::encode(&body, 4 * 1024 * 1024)?;
         let mut decoder = match cfg.wire {
             Wire::ChatCompletions => Decoder::Chat(chat::Decoder::default()),
             Wire::OpenaiResponses => Decoder::Responses(responses::Decoder::default()),

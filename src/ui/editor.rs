@@ -329,6 +329,16 @@ impl Editor {
         }
         end
     }
+    /// Up to `n` lines on from `at`, stopping at the first or last.
+    fn lines(&self, mut at: usize, n: usize, down: bool) -> usize {
+        for _ in 0..n {
+            match self.vertical(at, down) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        at
+    }
     /// The same column on the line below or above, if there is one.
     pub fn vertical(&self, at: usize, down: bool) -> Option<usize> {
         let column = self.text[self.start(at)..at].chars().count();
@@ -420,45 +430,36 @@ impl Editor {
             Motion::Key('^') => (self.first(at), Span::Exclusive),
             Motion::Key('$') => (end, Span::Exclusive),
             Motion::Key(key @ ('j' | 'k')) => {
-                let mut to = self.vertical(at, key == 'j')?;
-                for _ in 1..n {
-                    match self.vertical(to, key == 'j') {
-                        Some(next) => to = next,
-                        None => break,
-                    }
-                }
-                (to, Span::Lines)
+                let to = self.vertical(at, key == 'j')?;
+                (self.lines(to, n - 1, key == 'j'), Span::Lines)
             }
             Motion::Key('G') => (
                 count.map_or(self.start(self.text.len()), |n| self.line(n)),
                 Span::Lines,
             ),
             Motion::Top => (self.line(n), Span::Lines),
-            Motion::Find(kind, target) => {
-                self.last_find = Some((kind, target));
-                let span = if matches!(kind, 'f' | 't') {
-                    Span::Inclusive
-                } else {
-                    Span::Exclusive
+            Motion::Find(..) | Motion::Again(_) => {
+                let (kind, target, again) = match motion {
+                    Motion::Again(reverse) => {
+                        let (kind, target) = self.last_find?;
+                        // Lower case finds forward, upper case backward.
+                        let flip = match kind.is_ascii_lowercase() {
+                            true => kind.to_ascii_uppercase(),
+                            false => kind.to_ascii_lowercase(),
+                        };
+                        (if reverse { flip } else { kind }, target, true)
+                    }
+                    Motion::Find(kind, target) => {
+                        self.last_find = Some((kind, target));
+                        (kind, target, false)
+                    }
+                    _ => unreachable!(),
                 };
-                (self.find(kind, target, n, false)?, span)
-            }
-            Motion::Again(reverse) => {
-                let (mut kind, target) = self.last_find?;
-                if reverse {
-                    kind = match kind {
-                        'f' => 'F',
-                        'F' => 'f',
-                        't' => 'T',
-                        _ => 't',
-                    };
-                }
-                let span = if matches!(kind, 'f' | 't') {
-                    Span::Inclusive
-                } else {
-                    Span::Exclusive
+                let span = match kind.is_ascii_lowercase() {
+                    true => Span::Inclusive,
+                    false => Span::Exclusive,
                 };
-                (self.find(kind, target, n, true)?, span)
+                (self.find(kind, target, n, again)?, span)
             }
             Motion::Key(_) => return None,
         })
@@ -624,15 +625,9 @@ impl Editor {
         };
         self.change(false);
         if lines {
-            let at = if before {
-                self.start(self.cursor)
-            } else {
-                self.end(self.cursor)
-            };
-            let body = if before {
-                format!("{body}\n")
-            } else {
-                format!("\n{body}")
+            let (at, body) = match before {
+                true => (self.start(self.cursor), format!("{body}\n")),
+                false => (self.end(self.cursor), format!("\n{body}")),
             };
             self.text.insert_str(at, &body);
             self.cursor = self.first(if before { at } else { at + 1 });
@@ -649,13 +644,9 @@ impl Editor {
     }
     /// Replace `count` characters, or none if the line is shorter.
     fn replace(&mut self, ch: char, count: usize) -> Result<()> {
-        let end = self.end(self.cursor);
-        let mut stop = self.cursor;
-        for _ in 0..count {
-            if stop == end {
-                return Ok(());
-            }
-            stop = self.after(stop);
+        let (stop, short) = self.reach(count);
+        if short {
+            return Ok(());
         }
         self.swap(stop, ch.to_string().repeat(count))?;
         self.cursor = self.before(self.cursor);
@@ -663,14 +654,7 @@ impl Editor {
     }
     /// Swap the case of `count` characters and move past them.
     fn toggle(&mut self, count: usize) -> Result<()> {
-        let end = self.end(self.cursor);
-        let mut stop = self.cursor;
-        for _ in 0..count {
-            if stop == end {
-                break;
-            }
-            stop = self.after(stop);
-        }
+        let stop = self.reach(count).0;
         let mut swapped = String::new();
         for c in self.text[self.cursor..stop].chars() {
             if c.is_uppercase() {
@@ -680,6 +664,19 @@ impl Editor {
             }
         }
         self.swap(stop, swapped)
+    }
+    /// Up to `count` characters on from the cursor within the line, and
+    /// whether the line ended first.
+    fn reach(&self, count: usize) -> (usize, bool) {
+        let end = self.end(self.cursor);
+        let mut stop = self.cursor;
+        for _ in 0..count {
+            if stop == end {
+                return (stop, true);
+            }
+            stop = self.after(stop);
+        }
+        (stop, false)
     }
     /// Replace `cursor..stop` with `with` and move past it.
     fn swap(&mut self, stop: usize, with: String) -> Result<()> {
@@ -728,14 +725,7 @@ impl Editor {
             Act::Operate(operator, target) => {
                 let range = match target {
                     Target::Lines => {
-                        let mut end = self.cursor;
-                        for _ in 1..count {
-                            match self.vertical(end, true) {
-                                Some(next) => end = next,
-                                None => break,
-                            }
-                        }
-                        Some((self.cursor, end, true))
+                        Some((self.cursor, self.lines(self.cursor, count - 1, true), true))
                     }
                     Target::Object(inner, object) => self
                         .object(inner, object, count)
@@ -785,28 +775,23 @@ impl Editor {
                         }
                     }
                 }
-                'i' => return Ok(Effect::Insert(false)),
-                'a' => {
-                    self.right();
-                    return Ok(Effect::Insert(false));
-                }
-                'I' => {
-                    self.cursor = self.first(self.cursor);
-                    return Ok(Effect::Insert(false));
-                }
-                'A' => {
-                    self.cursor = self.end(self.cursor);
+                'i' | 'a' | 'I' | 'A' => {
+                    match key {
+                        'a' => self.right(),
+                        'I' => self.cursor = self.first(self.cursor),
+                        'A' => self.cursor = self.end(self.cursor),
+                        _ => {}
+                    }
                     return Ok(Effect::Insert(false));
                 }
                 'o' | 'O' if self.text.len() < INPUT_LIMIT => {
                     self.change(false);
-                    let at = if key == 'o' {
-                        self.end(self.cursor)
-                    } else {
-                        self.start(self.cursor)
+                    let (at, cursor) = match key == 'o' {
+                        true => (self.end(self.cursor), self.end(self.cursor) + 1),
+                        false => (self.start(self.cursor), self.start(self.cursor)),
                     };
                     self.text.insert(at, '\n');
-                    self.cursor = if key == 'o' { at + 1 } else { at };
+                    self.cursor = cursor;
                     return Ok(Effect::Insert(true));
                 }
                 _ => {}
