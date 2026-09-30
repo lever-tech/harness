@@ -25,14 +25,18 @@ CARGO_HOME="$PWD/.cargo-home" nix develop --no-update-lock-file
 Inside that shell:
 
 ```text
-cargo fetch --locked
-cargo fmt --all -- --check
-cargo clippy --offline --locked --all-targets -- -D warnings
-cargo test --offline --locked
-cargo test --release --offline --locked
-cargo build --release --offline --locked
-target/release/harness --help
+cargo fetch --locked     # provision dependencies once (explicit step)
+mk                       # default: check (fmt-check + clippy + test)
+mk build                 # cargo build --release --offline --locked
+mk run                   # start the TUI (needs an existing config)
+mk run -- auth login     # one-time guided config
+mk run -- --help         # arguments after -- go to the harness
+mk --list                # every task
 ```
+
+`mk` is the task runner (`axseem.task`, installed by the dotfiles); this
+repository ships only `Taskfile.lua`, where every command is an argv list with
+no shell. Arguments after `--` fill the selected task's `args()` placeholder.
 
 Fetching is an explicit development step. Once provisioned, add `--offline` to
 `nix develop` too. Nix offline mode does not put Cargo offline. Missing tools or
@@ -53,14 +57,19 @@ rendering are needed.
 
 ```text
 harness
-harness --config examples/config.json
+harness --config examples/config.json --profile local
+harness --profile ds-inference-net
 harness --session /path/to/existing/session
+harness --session-id SESSION_ID
 ```
 
 Assistant messages are plain text. User messages start with `>` on a gray
-background. Shell commands are dim and collapsed; click a command to show its
-command, cwd, status, and captured output tail. Expansion is display-only: it
-never approves or reruns anything. The input and metadata stay below the history.
+background. A reasoning model's trace streams dim directly above the answer; it
+is provisional display data, not conversation: it is never recorded in the
+session or replayed. Shell commands are dim and collapsed; click a command to
+show its command, cwd, status, and captured output tail. Expansion is
+display-only: it never approves or reruns anything. The input and metadata stay
+below the history.
 
 | Input | Action |
 | --- | --- |
@@ -70,9 +79,34 @@ never approves or reruns anything. The input and metadata stay below the history
 | Escape | Return to input; cancel an active turn |
 | PgUp/PgDn, mouse wheel | Scroll history |
 | Ctrl-End | Follow the latest output |
+| Ctrl-P | Open the profile/session/effort menu; Enter opens an item, Esc closes |
+| `/profile NAME` | Switch profile; `/profile` alone opens the picker |
+| Ctrl-E | Choose reasoning effort; Enter selects, Esc cancels |
+| `/effort VALUE` | Set reasoning effort (`default`/`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | Left/Right, Home/End, Backspace/Delete, Ctrl-U | Edit input |
 | Ctrl-C | Cancel the active turn; exit when idle |
 | Ctrl-D on empty input | Exit, canceling and joining active work |
+
+Trimmed input that is exactly `/profile` or `/effort` or starts with either plus
+a space is a command, not a prompt. Switching profiles reloads the configuration
+file, so edits apply without a restart. The working directory belongs to the
+session, not the profile: a reload never moves it, and a switch that changes the
+session identity (endpoint, model, wire, instructions, or shell) starts a new
+session in the current directory; the previous one stays on disk. Reasoning
+effort is per request: changing it continues the current session, and an explicit
+`--effort` or picker choice outlives a profile switch unless the new profile does
+not offer it. A profile may declare `reasoning_efforts` to match the model's
+accepted values; the picker, `/effort`, and `--effort` then accept only those.
+
+**Session** in the Ctrl-P menu lists the newest sessions under the sessions
+directory: working directory, model, and ID. Older valid entries and unreadable
+directories are counted in the picker line, never read or listed. Enter resumes
+the selected session: its recorded working directory replaces the configured one
+and the transcript is reloaded, without running anything or writing to the log.
+The same adoption applies to `--session DIR` and to `--session-id ID`, which
+resolves one directory name under `$XDG_STATE_HOME/harness/sessions/`. Other
+identity mismatches still fail as `SessionConfigMismatch`; a session ID that does
+not resolve fails as `UnknownSession` before the terminal changes.
 
 When a policy rule says `ask`, the TUI pauses for a command review:
 
@@ -111,18 +145,23 @@ uses the existing bounded tail; full output remains in session artifacts.
 
 | File/directory | Purpose |
 | --- | --- |
-| `$XDG_CONFIG_HOME/harness/config.json` | Existing inference/config format; endpoint, model and policy remain explicit |
+| `$XDG_CONFIG_HOME/harness/config.json` | Shared settings and named provider/model profiles |
 | `$XDG_CONFIG_HOME/harness/tui.json` | Optional status bar settings |
 | `$XDG_STATE_HOME/harness/sessions/` | Private sessions, with a fresh random name per launch |
+| `$XDG_STATE_HOME/harness/credentials/` | API keys and their bound endpoint origins saved by `harness auth add`; never read into configuration or session data |
 
 Unset, empty or relative XDG variables fall back to `$HOME/.config` and
-`$HOME/.local/state`. `--config`, `--session`, and `--model` override the respective
-TUI defaults. Paths inside `config.json`, **including cwd**, remain relative to
-that file; set an explicit working directory for a global config. Nothing
-automatically reads project configuration or third-party credentials. Sessions
-are created on first submission, not merely by viewing the empty UI. The session
-path is shown on opening and printed on exit. Reopening a session validates it without running tools;
-each submitted turn refreshes the view from its locked on-disk history.
+`$HOME/.local/state`. `--config`, `--session`, `--session-id`, `--profile`, and
+`--model` override the respective TUI defaults. Paths inside `config.json`,
+**including cwd**, remain relative to that file; set an explicit working
+directory for a global config. Nothing automatically reads project configuration
+or third-party credentials. Sessions are created on first submission, not merely
+by viewing the empty UI. The session path is shown on opening and printed on
+exit. Reopening a session validates it without running tools and adopts its
+recorded working directory; each submitted turn refreshes the view from its
+locked on-disk history. Switching to a profile with a different endpoint, model,
+wire, instructions, or shell starts a new session; the old one stays on disk.
+Routing-only changes (`extra_body`, credential) continue the current session.
 
 For ChatGPT, `harness auth login` now defaults to the XDG configuration path and
 creates the default config directory after confirmation. It also publishes
@@ -131,32 +170,34 @@ creates the default config directory after confirmation. It also publishes
 configuration produces setup instructions, not a guessed model or network request.
 
 `tui.json` is strict version-1 JSON. Start with `examples/tui.json`. Fields may be
-reordered or omitted; `"status_bar": []` hides metadata but not activity/errors.
-This example uses **illustrative rates, not a model price catalog**:
+reordered or omitted; `"status_bar": []` hides metadata but not activity/errors:
 
 ```json
 {
   "version": 1,
-  "status_bar": ["model", "context", "cost"],
+  "status_bar": ["profile", "context", "cost"],
   "models": {
-    "your-exact-model-id": {
-      "context_tokens": 128000,
-      "input_usd_per_million": 1.0,
-      "output_usd_per_million": 2.0
-    }
+    "your-exact-model-id": {"context_tokens": 128000}
   }
 }
 ```
 
-- Context defaults to the configured `context_bytes` budget used. With a configured
-  token capacity and provider usage, `context (last)` shows the last response's
-  input plus output tokens against that capacity—not a tokenizer estimate of the
-  next request.
-- Cost is a session-wide **estimate**, using recorded token counts and your paired
-  input/output rates. It is not a provider bill or ChatGPT subscription charge;
-  caching, discounts and provider-specific billing are not modeled. Missing rates,
-  missing usage, or a failed recorded turn show `cost: unavailable`, never guessed
-  zero. Reopening recomputes estimates with the current rates.
+- `profile` shows the selected profile's name only; `model` is still accepted as
+  the old spelling of this field.
+- `context` shows the last response's input plus output tokens and the configured
+  token capacity, in thousands (e.g. `context: 1.1k/128k`), never bytes. `?`
+  marks unknown usage. This is not a tokenizer estimate of the next request;
+  the serialized-request bound below remains the hard wire limit.
+- Cost prefers the provider-reported `usage.cost` when every recorded response
+  carried one (OpenRouter), shown as `cost: $0.0042`. Otherwise it is a
+  session-wide **estimate** from recorded token counts and the selected profile's
+  `cost` rates (see Configuration), including cached input when the provider
+  reports it. It is not a provider bill or ChatGPT subscription charge; caching
+  beyond the reported counts, discounts, and provider-specific billing are not
+  modeled. Missing rates, missing usage, a reported cache count with no matching
+  rate, mixed cost reporting, or a failed recorded turn show
+  `cost: unavailable`, never guessed zero. Reopening recomputes estimates with
+  the current rates.
 - Settings never alter policy, context limits, credentials or model requests.
   Changes apply on the next launch. No arbitrary templates or shell interpolation.
 
@@ -177,8 +218,10 @@ not install or serve models. `run` accepts exactly one of `--prompt TEXT`,
 `--prompt-file FILE`, or `--stdin`. `infer` takes a normalized JSON request with
 `version:1`, 1–256 `messages`, and optional `tools:false`. `tools:true` requires
 `--json`: it advertises the shell schema but **never executes** a call.
-Both commands accept `--model ID` for that invocation only. For an existing
-session, the effective model must match its recorded model.
+Both commands accept `--profile NAME` to select a profile, `--model ID` to
+override its model, and `--effort VALUE` to override its reasoning effort, for
+that invocation only. For an existing session, the effective endpoint and model
+must match the recorded session header.
 
 `run` submits one new user message. An absent session directory is created; an
 existing session is locked, validated, and continued. Use the same path to
@@ -193,12 +236,14 @@ incompatible existing sessions are rejected without appending a new message or
 starting inference/tools. No fallback to a fresh conversation or silent repair.
 
 Endpoint, model, wire, auth mode, resolved cwd/shell paths, and instruction text
-must match the session header. Policy, credential source, transport settings,
-and resource bounds come from the current caller configuration. Stored policy
-paths are provenance only. Context overflow rejects continuation without dropping
-history. Conversation is restored, not files, processes, or approvals. The loader
-never runs historical tools; a new model response may request the same command
-again, subject to current policy. Recovery and compaction are not implemented.
+must match the session header. (The TUI adopts a resumed session's recorded
+working directory before this comparison; `run` uses the configuration as
+resolved.) Policy, credential source, transport settings, and resource bounds
+come from the current caller configuration. Stored policy paths are provenance
+only. Context overflow rejects continuation without dropping history. Conversation
+is restored, not files, processes, or approvals. The loader never runs historical
+tools; a new model response may request the same command again, subject to current
+policy. Recovery and compaction are not implemented.
 
 Messages have `role` (`system`, `user`, `assistant`, `tool`), nullable `content`,
 optional `tool_calls`, optional `tool_call_id`, and optional `provider_state`.
@@ -214,9 +259,11 @@ IDs cannot be reused within a transcript.
 harness auth login
 ```
 
-Guided setup previews paths and requires `yes`, signs in, fetches the account's
-model catalog, and offers a numbered picker. Without an existing policy it
-creates an ask-only policy. Configuration is saved only after model selection;
+`harness auth login` prompts for the login method and a private auth directory,
+then signs in. Creating a configuration is a separate step: `harness config init
+--profile NAME --auth-dir DIR` previews paths and requires `yes`, fetches the
+account's model catalog, and offers a numbered picker. Without an existing policy
+it creates an ask-only policy. Configuration is saved only after model selection;
 generated runs allow two model requests. Start with nonexecuting `infer` when
 qualifying a provider, or bare `harness` for the TUI.
 No browser is automatically opened. Keep printed login URLs/codes private.
@@ -231,14 +278,15 @@ harness auth login --auth-dir /absolute/private/auth --method browser
 harness auth login --auth-dir /absolute/private/auth --method device
 harness auth status --auth-dir /absolute/private/auth
 harness models --auth-dir /absolute/private/auth --json
-harness auth setup --auth-dir /absolute/private/auth
+harness config init --profile chatgpt --auth-dir /absolute/private/auth
 ```
 
-Explicit login without `--method` uses device authorization. `auth setup` reuses
-the selected login to create a **new** configuration. Discovery failure retains
-the saved login; no guessed model or API-billing fallback is used. Catalog
-membership proves neither entitlement nor successful inference. Backend model
-instructions and tool metadata never change the harness's permissions.
+Explicit login without `--method` uses device authorization. `config init
+--profile NAME --auth-dir DIR` reuses the selected login to create or replace that
+profile. Discovery failure retains the saved login; no guessed model or API-billing
+fallback is used. Catalog membership proves neither entitlement nor successful
+inference. Backend model instructions and tool metadata never change the
+harness's permissions.
 
 These commands perform real account operations when **you** run them. Tests use
 synthetic credentials and owned loopback peers only. The harness never discovers
@@ -262,32 +310,197 @@ and no-clobber, not a multi-file transaction or power-loss guarantee. A late fai
 can leave the reported ask-only policy. EOF or a partial line never confirms.
 No credential lock or network operation survives a model-selection prompt.
 
+### Guided setup (OpenAI-compatible endpoints)
+
+Credentials and configuration are separate operations:
+
+```text
+harness auth add NAME --endpoint URL
+harness config init --profile NAME (--credential NAME | --endpoint URL) --model ID [--extra-body JSON] [--default]
+```
+
+`auth add` prompts for the API key on the controlling terminal with echo
+disabled — no stdin fallback, so piped input cannot supply a credential — and
+stores it under `$XDG_STATE_HOME/harness/credentials/` (mode-0700 directory,
+mode-0600 files, one cooperating writer), bound to the endpoint's origin
+(scheme, host, port). `URL` is the full request URL, not a base URL: for
+OpenRouter, `https://openrouter.ai/api/v1/chat/completions`. HTTPS and loopback
+HTTP are accepted; plaintext non-loopback endpoints are refused. It contacts no
+provider, so the key is stored unvalidated; re-running replaces the stored key.
+Run it once per provider, not once per model. A store file from an incompatible
+format is rejected as `UnsupportedCredentialStore`; remove it and re-run
+`auth add`.
+
+`config init` prompts for the configuration file (default
+`$XDG_CONFIG_HOME/harness/config.json`) and, only when the file is new, an
+optional existing policy (blank creates ask-only). It never prompts for a secret.
+It adds or replaces one profile and leaves other profiles and shared settings
+alone; a new file sets `default` to the written profile, and `--default` promotes
+an existing profile. The written entry comes from the command inputs. Replacing a
+profile retains the fields this command cannot express (`max_tokens`,
+`reasoning_effort`, `reasoning_efforts`, `cost`); `extra_body` is replaced by
+`--extra-body` and dropped from that profile when the flag is omitted. With `--credential NAME` the endpoint comes from that store
+entry, and the generated profile references the credential; configuration,
+sessions, and logs never contain the key. Inference refuses to send a stored key
+to another origin (`CredentialEndpointMismatch`); use `api_key_env` for a proxy
+that fronts the service at a different host. With `--endpoint URL` the profile
+carries no credential, which is the path for local or unauthenticated endpoints.
+Adding another provider or model for the same file is another `config init
+--profile NAME ...`, and `--profile NAME` selects it at runtime; `--model ID`
+overrides the selected profile's model for one invocation. Neither asks for the
+key again. Endpoints beginning with `http://` are written with `allow_http`. There
+is no `auth list`/`auth forget` verb yet: remove the store file to delete a key.
+`config init --profile NAME --auth-dir DIR` instead reuses a ChatGPT login, and
+`auth login` alone only acquires those credentials.
+
+### OpenRouter (experimental)
+
+OpenRouter is an OpenAI-compatible Chat Completions endpoint; configure it with
+the steps above:
+
+```text
+harness auth add openrouter --endpoint https://openrouter.ai/api/v1/chat/completions
+harness config init --profile ds-inference-net --credential openrouter \
+  --model deepseek/deepseek-v4.1-flash \
+  --extra-body '{"provider":{"only":["inference-net"],"allow_fallbacks":false}}'
+harness config init --profile ds-novita --credential novita \
+  --model deepseek/deepseek-v4.1-flash
+```
+
+Model IDs are used verbatim, so routing variants such as `:nitro`, `:floor`, and
+`:free`, and presets referenced as `@preset/<slug>`, work without harness
+support. Provider routing is available per profile through `extra_body`
+(see Configuration):
+
+```json
+"extra_body": { "provider": { "only": ["inference-net"], "allow_fallbacks": false } }
+```
+
+Use `order` instead of `only` to prefer a provider while keeping fallbacks. Swap
+profiles with `--profile ds-inference-net` / `--profile ds-novita`, or with
+`/profile` in the TUI. Presets remain an alternative that keeps routing
+server-side. `models` fallbacks, web search/plugins, catalog access, and
+attribution headers (`HTTP-Referer`, `X-OpenRouter-Title`) are not implemented.
+
+For `api_key_env` instead of the store, start from `examples/config.openrouter.json`:
+
+```json
+{
+  "profiles": {
+    "openrouter": {
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "anthropic/claude-sonnet-4",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "reasoning_efforts": ["default", "low", "medium", "high"]
+    }
+  },
+  "policy": "policy.json",
+  "cwd": ".."
+}
+```
+
+Set `OPENROUTER_API_KEY` before launching, or supply it through a wrapper that
+reads it from your password manager. Model IDs are used verbatim, so routing
+variants such as `:nitro`, `:floor`, and `:free` work without further support.
+
+Reasoning-model streams are accepted; the trace streams dim above the answer in
+the TUI (and as provisional `reasoning` events under `--json`), is recorded with
+the assistant message, and is echoed back on later requests for the same
+conversation, so models that require their reasoning to be preserved keep it.
+Reasoning effort is selectable per profile
+(`reasoning_effort`), per invocation (`--effort`), or in the TUI picker; declare
+`reasoning_efforts` to match the model's accepted values. Provider-reported
+`usage.cost` is shown when every recorded response reports it; otherwise set the
+profile's `cost` block for an estimate. Provider routing preferences, model
+fallbacks, web search and plugins, the OpenRouter catalog, and attribution
+headers (`HTTP-Referer`, `X-OpenRouter-Title`) are not implemented.
+
 ## Configuration
 
-Strict JSON: `version:1`, a complete `endpoint`, and an explicit `model` are
-required. `run` also requires `policy`. Paths resolve relative to the config;
-CLI paths resolve relative to invocation cwd. Tool cwd resolves from configured
-cwd, lexically, not as a containment restriction.
+Strict JSON: one `profiles` object with at least one named profile, each with a
+complete `endpoint` and an explicit `model`. Shared settings stay at the top
+level; `run` also requires `policy`. Paths resolve relative to the config; CLI
+paths resolve relative to invocation cwd. Tool cwd resolves from configured cwd,
+lexically, not as a containment restriction.
 
-Optional fields:
+`--profile NAME` selects a profile. Without it, `default` applies, or the only
+profile when there is exactly one. Several profiles without a `default` fail as
+`MissingProfile`; a requested or defaulted name that does not exist fails as
+`UnknownProfile`. Profile names use the credential-name alphabet (letters,
+digits, `-`, `_`, `.`; up to 64 bytes). Unknown fields are rejected, including
+provider fields at the top level. `--model ID` still overrides the selected
+profile's model for that invocation.
 
-- `wire`: `chat_completions` (default) or `openai_responses`.
-- `api_key_env`: caller-owned environment variable name; never written to logs.
-- `auth_dir`: owned ChatGPT credentials. Requires Responses and exactly
-  `https://chatgpt.com/backend-api/codex/responses`; cannot combine with an API
-  key, HTTP allowances, or `max_tokens`.
+Shared top-level fields:
+
 - `cwd` (default `.`), `shell` (default `/bin/bash`, otherwise `/bin/sh`),
   `instructions` (rendered UTF-8 file), `policy`, `ca_file`.
 - `allow_http` (default false); credential-bearing non-loopback HTTP also needs
   `allow_http_credentials`. HTTP emits a warning.
 - `proxy_env` (default false): explicitly enables Reqwest's environment proxy
   handling, including its `NO_PROXY` behavior. Broad proxy coverage is unqualified.
+- `retry_max` (default 0, maximum 8): automatic retries after the first attempt,
+  only for transient faults. `retry_base_ms` (default 500, 1–60000) is the first
+  backoff delay; each further retry doubles it, capped by `retry_max_ms`
+  (default 8000, between `retry_base_ms` and 600000). Retries stop once any
+  content or reasoning has been emitted, so streamed output is never duplicated;
+  the provider may still bill a failed attempt even though it reports no usage,
+  so the recorded cost is a lower bound whenever a turn retried or failed.
 - Resource bounds listed below.
 
+Per-profile fields:
+
+- `endpoint` and `model` (required).
+- `wire`: `chat_completions` (default) or `openai_responses`.
+- `api_key_env`: caller-owned environment variable name; never written to logs.
+- `credential`: name in the private credential store (see `harness auth add`).
+  The endpoint must share the stored entry's origin; inference refuses to send
+  the key elsewhere (`CredentialEndpointMismatch`). Mutually exclusive with
+  `api_key_env` and `auth_dir`; plaintext non-loopback HTTP requires
+  `allow_http_credentials` here too.
+- `auth_dir`: owned ChatGPT credentials. Requires Responses and exactly
+  `https://chatgpt.com/backend-api/codex/responses`; cannot combine with an API
+  key, HTTP allowances, `max_tokens`, or `extra_body`.
+- `max_tokens`: optional response cap, 1–65536.
+- `reasoning_effort`: optional `default` (`off` is an accepted alias), `none`,
+  `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. `default` (or omitting
+  the field) sends nothing; `none` is an explicit disable and may be rejected by
+  models with mandatory reasoning. Chat Completions sends `reasoning_effort`;
+  Responses sends `reasoning: {"effort": ...}`. `--effort VALUE` overrides the
+  profile for one invocation; the TUI picker overrides it until exit, and a
+  profile switch drops an override the new profile does not offer. It is not part
+  of session identity.
+- `reasoning_efforts`: optional non-empty subset of the values above, in picker
+  order. When present it is the allowlist for `reasoning_effort`, `--effort`,
+  `/effort`, and the picker; when absent all eight values are offered. Use it to
+  match the model (OpenRouter advertises `reasoning.supported_efforts` per
+  model).
+- `cost`: optional local rates for the TUI estimate, used only when the provider
+  reports no `usage.cost`. `input_usd_per_million` and
+  `output_usd_per_million` are required together; `cache_read_usd_per_million`
+  and `cache_write_usd_per_million` are optional. Rates are finite and
+  0–1000000. A reported cache count with no matching rate makes the estimate
+  unavailable rather than mispriced. Illustrative shape, not a price catalog:
+  `{"input_usd_per_million": 1.0, "output_usd_per_million": 2.0, "cache_read_usd_per_million": 0.1}`.
+- `extra_body`: JSON object (≤ 4 KiB, ≤ 64-byte keys) merged into the wire
+  request body. `config init --extra-body JSON` writes it; it can also be added
+  by editing the file. Keys harness writes itself are rejected (`model`,
+  `messages`, `stream`, `stream_options`, `max_tokens`, `tools`,
+  `reasoning_effort`; Responses equivalents including `reasoning`). Harness
+  validates shape and bounds, not provider semantics.
+  Example OpenRouter provider pin:
+  `{"provider": {"only": ["inference-net"], "allow_fallbacks": false}}`.
+
 HTTPS verifies hostnames and system roots, or exclusively the supplied CA bundle.
-Endpoint user-info, query strings, and fragments are rejected. Redirects and
-automatic inference retries are disabled. There is no model/endpoint guessing,
-provider failover, account fallback, or implicit switch to API billing.
+Endpoint user-info, query strings, and fragments are rejected. Redirects are
+disabled, and inference retries are off by default. `retry_max` opts into
+bounded retries of transient faults only: transport failures, streams that end
+before their terminal event, and HTTP 408/425/429/5xx. Each retry re-sends the
+same prepared request after a growing, bounded delay; a retry never follows
+emitted content or reasoning, so streamed output cannot duplicate. Every attempt
+is a separate provider request and is billed like any other. There is no
+model/endpoint guessing, provider failover, account fallback, or implicit switch
+to API billing.
 
 ## Policy and execution
 
@@ -333,28 +546,37 @@ stalled DNS/kernel/filesystem operations remain best-effort boundaries.
 
 Human output streams assistant text with terminal control characters escaped;
 diagnostics use stderr. `--json` produces version-1 JSONL events: `accepted`,
-provisional `delta`, `assistant`, `approval_required`, `tool`, `transport_error`,
+provisional `delta`, provisional `reasoning` (trace; recorded for chat
+continuation, omitted from plain text output), `assistant`, `approval_required`, `tool`, `transport_error`,
 and `final`. `accepted.continued` distinguishes a new session from an existing
 conversation. A delta is not completion. Only a complete, valid **whole batch**
 may reach policy/execution.
-`accepted`, run `assistant`, and `tool` events also report current `context_bytes`.
 
 Chat requires an accepted finish reason and `[DONE]`. Responses requires created,
-added/done item lifecycles and `response.completed`. EOF is not proof. Calls,
-IDs, streamed/final arguments, and terminal snapshots are checked before execution.
+added/done item lifecycles and `response.completed`. EOF is not proof. A stream
+that ends before its terminal event fails as `IncompleteStream`; a terminal
+event that is semantically incomplete (provider truncation or refusal, or an
+unsupported finish reason) fails as `IncompleteResponse`. Only
+`IncompleteStream` is a transient fault eligible for `retry_max`.
+Calls, IDs, streamed/final arguments, and terminal snapshots are checked before execution.
 Chat requests include `stream_options.include_usage:true`; a compatible server may
-still omit usage, in which case the TUI does not estimate cost.
+still omit usage, in which case the TUI does not estimate cost. A reported
+`usage.cost` is recorded in the session and preferred over profile rate
+estimates; reported cache token counts (`prompt_tokens_details` /
+`input_tokens_details`) are recorded and priced only when matching rates exist.
 Responses stores opaque output items in `provider_state:{wire,output}`. Preserve
 the returned assistant message unchanged for continuation; replay is checked
-against normalized text/calls and cannot be sent to Chat. Provider built-in tools,
-Chat reasoning extensions, images/audio, and cross-wire history conversion are
-unsupported. Usage is null when unknown.
+against normalized text/calls and cannot be sent to Chat. A Chat reasoning trace
+is recorded with the assistant message and echoed back on later requests;
+Responses reasoning stays inside the opaque replay and is never split out. Provider built-in tools,
+images/audio, and cross-wire history conversion are unsupported. Usage is null
+when unknown.
 
 | Bound | Default / maximum |
 | --- | --- |
 | `max_steps` | 16 / 128 model requests |
+| `retry_max` / backoff | 0 / 8 retries; 1–600000 ms, capped per step |
 | `max_tokens` | Chat 4096 / 65536; optional for API/local Responses; forbidden for ChatGPT auth |
-| `context_bytes` | 2 MiB / 4 MiB, minimum 1 KiB; text/calls/replay, not tokens |
 | `request_timeout_ms` | 120000 / 600000 |
 | `command_timeout_ms` | 60000 / 300000; tool override up to 300000 |
 | Prompt / instructions / infer input | 256 KiB / 256 KiB / 1 MiB |
@@ -397,8 +619,15 @@ validated against normalized messages and preserved unchanged for replay.
 
 Inspection and continuation share the same streaming log validator. Inspection
 uses a read lock and discards message bodies after validation. It reports closed
-turn count, missing header/results/artifacts/final record, and incomplete tails,
-without executing anything or loading credentials/policy. `history_complete` describes
+turn count, recorded `responses`, failed requests (`failures`), missing
+header/results/artifacts/final record, and incomplete tails, plus a
+`usage` summary (`prompt`, `completion`, `cached`, `cache_write`, `complete`,
+`reported_cost_usd`, and `provider_cost_usd`). `reported_cost_usd` sums the
+provider-reported costs of the responses that reported one; it is a lower bound
+when `complete` is false and null when nothing reported cost.
+`provider_cost_usd` is non-null only when every recorded response reported cost.
+Inspection executes nothing and loads no credentials/policy.
+`history_complete` describes
 log structure and artifact presence, not current configuration, context capacity,
 provider readiness, or unchanged artifact contents. Corrupt interior records fail;
 inspection never repairs or prunes. Continuation retains only bounded active

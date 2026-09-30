@@ -13,13 +13,13 @@ const MAX_SETTINGS_BYTES: usize = 1024 * 1024;
 const MAX_MODELS: usize = 128;
 const MAX_MODEL_NAME: usize = 256;
 const MAX_CONTEXT_TOKENS: u64 = 1_000_000_000;
-const MAX_RATE: f64 = 1_000_000.0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Paths {
     pub config: PathBuf,
     pub ui: PathBuf,
     pub sessions: PathBuf,
+    pub credentials: PathBuf,
 }
 
 impl Paths {
@@ -56,19 +56,22 @@ fn discover_from(
         config: config_root.join("harness/config.json"),
         ui: config_root.join("harness/tui.json"),
         sessions: state_root.join("harness/sessions"),
+        credentials: state_root.join("harness/credentials"),
     })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
-    Model,
+    /// Selected profile's name. `model` was the old spelling of this field.
+    #[serde(rename = "profile", alias = "model")]
+    Profile,
     Context,
     Cost,
 }
 
 fn default_status_bar() -> Vec<Field> {
-    vec![Field::Model, Field::Context, Field::Cost]
+    vec![Field::Profile, Field::Context, Field::Cost]
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -76,10 +79,6 @@ fn default_status_bar() -> Vec<Field> {
 pub struct ModelMetadata {
     #[serde(default)]
     pub context_tokens: Option<u64>,
-    #[serde(default)]
-    pub input_usd_per_million: Option<f64>,
-    #[serde(default)]
-    pub output_usd_per_million: Option<f64>,
 }
 
 impl ModelMetadata {
@@ -87,18 +86,6 @@ impl ModelMetadata {
         if self
             .context_tokens
             .is_some_and(|tokens| !(1..=MAX_CONTEXT_TOKENS).contains(&tokens))
-        {
-            return Err(Error::new("InvalidTuiSettings"));
-        }
-
-        let rates_are_present = self.input_usd_per_million.is_some();
-        if rates_are_present != self.output_usd_per_million.is_some()
-            || self
-                .input_usd_per_million
-                .is_some_and(|rate| !rate.is_finite() || !(0.0..=MAX_RATE).contains(&rate))
-            || self
-                .output_usd_per_million
-                .is_some_and(|rate| !rate.is_finite() || !(0.0..=MAX_RATE).contains(&rate))
         {
             return Err(Error::new("InvalidTuiSettings"));
         }
@@ -181,6 +168,10 @@ mod tests {
             paths.sessions,
             PathBuf::from("/home/test/.local/state/harness/sessions")
         );
+        assert_eq!(
+            paths.credentials,
+            PathBuf::from("/home/test/.local/state/harness/credentials")
+        );
     }
 
     #[test]
@@ -194,6 +185,10 @@ mod tests {
             paths.sessions,
             PathBuf::from("/home/test/.local/state/harness/sessions")
         );
+        assert_eq!(
+            paths.credentials,
+            PathBuf::from("/home/test/.local/state/harness/credentials")
+        );
         assert!(discover_from(None, None, Some(Path::new("relative"))).is_err());
     }
 
@@ -201,19 +196,24 @@ mod tests {
     fn valid_settings_and_defaults() {
         let value = serde_json::json!({
             "version": 1,
-            "status_bar": ["model", "cost"],
-            "models": {"demo": {
-                "context_tokens": 8192,
-                "input_usd_per_million": 1.25,
-                "output_usd_per_million": 2.5
-            }}
+            "status_bar": ["profile", "cost"],
+            "models": {"demo": {"context_tokens": 8192}}
         });
         let directory = tempdir().unwrap();
         let path = directory.path().join("tui.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let settings = Settings::load(&path).unwrap();
-        assert_eq!(settings.status_bar, vec![Field::Model, Field::Cost]);
+        assert_eq!(settings.status_bar, vec![Field::Profile, Field::Cost]);
         assert_eq!(settings.models["demo"].context_tokens, Some(8192));
+    }
+
+    #[test]
+    fn model_is_still_accepted_as_the_old_name_of_the_profile_field() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("tui.json");
+        std::fs::write(&path, br#"{"version":1,"status_bar":["model","context"]}"#).unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.status_bar, vec![Field::Profile, Field::Context]);
     }
 
     #[test]
@@ -222,12 +222,11 @@ mod tests {
             serde_json::json!({"version": 2}),
             serde_json::json!({"version": 1, "status_bar": ["model", "model"]}),
             serde_json::json!({"version": 1, "unknown": true}),
+            serde_json::json!({"version": 1, "models": {"demo": {"context_tokens": 0}}}),
+            // Rates moved to the profile; the old location is no longer accepted.
             serde_json::json!({"version": 1, "models": {"demo": {
-                "input_usd_per_million": -1.0,
+                "input_usd_per_million": 1.0,
                 "output_usd_per_million": 1.0
-            }}}),
-            serde_json::json!({"version": 1, "models": {"demo": {
-                "input_usd_per_million": 1.0
             }}}),
         ] {
             let directory = tempdir().unwrap();
@@ -247,20 +246,10 @@ mod tests {
         let overflow = directory.path().join("overflow.json");
         std::fs::write(
             &overflow,
-            br#"{"version":1,"models":{"demo":{"input_usd_per_million":1e999,"output_usd_per_million":1.0}}}"#,
+            br#"{"version":1,"models":{"demo":{"context_tokens":1e999}}}"#,
         )
         .unwrap();
         assert!(Settings::load(&overflow).is_err());
-    }
-
-    #[test]
-    fn nonfinite_metadata_is_rejected() {
-        let metadata = ModelMetadata {
-            input_usd_per_million: Some(f64::NAN),
-            output_usd_per_million: Some(1.0),
-            ..ModelMetadata::default()
-        };
-        assert!(metadata.validate().is_err());
     }
 
     #[test]

@@ -3,7 +3,8 @@ use crate::{
     app::{self, Presentation},
     auth,
     cancel::{self, Signals},
-    config::{self, Config},
+    config::{self, Config, Effort},
+    credentials,
     error::{Error, Result},
     login::{self, Method},
     models, output,
@@ -25,7 +26,8 @@ enum Command {
     Policy,
     Inspect,
     Login,
-    Setup,
+    AuthAdd,
+    ConfigInit,
     Status,
     Models,
 }
@@ -40,9 +42,16 @@ const SPECS: &[Spec] = &[
     Spec {
         command: Command::Tui,
         words: &[],
-        options: &["config", "session", "model"],
+        options: &[
+            "config",
+            "session",
+            "session-id",
+            "model",
+            "profile",
+            "effort",
+        ],
         required: &[],
-        usage: "[--config FILE] [--session DIR] [--model ID]",
+        usage: "[--config FILE] [--session DIR | --session-id ID] [--profile NAME] [--model ID] [--effort VALUE]",
     },
     Spec {
         command: Command::Run,
@@ -54,17 +63,19 @@ const SPECS: &[Spec] = &[
             "prompt-file",
             "stdin",
             "model",
+            "profile",
+            "effort",
             "json",
         ],
         required: &["config", "session"],
-        usage: "--config FILE --session DIR (--prompt TEXT | --prompt-file FILE | --stdin) [--model ID] [--json]",
+        usage: "--config FILE --session DIR (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--json]",
     },
     Spec {
         command: Command::Infer,
         words: &["infer"],
-        options: &["config", "request", "model", "json"],
+        options: &["config", "request", "model", "profile", "effort", "json"],
         required: &["config", "request"],
-        usage: "--config FILE --request FILE [--model ID] [--json]",
+        usage: "--config FILE --request FILE [--profile NAME] [--model ID] [--effort VALUE] [--json]",
     },
     Spec {
         command: Command::Policy,
@@ -88,11 +99,26 @@ const SPECS: &[Spec] = &[
         usage: "[--auth-dir DIR [--method browser|device]]",
     },
     Spec {
-        command: Command::Setup,
-        words: &["auth", "setup"],
-        options: &["auth-dir"],
-        required: &["auth-dir"],
-        usage: "--auth-dir DIR",
+        command: Command::AuthAdd,
+        words: &["auth", "add"],
+        options: &["endpoint"],
+        required: &["endpoint"],
+        usage: "NAME --endpoint URL",
+    },
+    Spec {
+        command: Command::ConfigInit,
+        words: &["config", "init"],
+        options: &[
+            "auth-dir",
+            "endpoint",
+            "model",
+            "credential",
+            "extra-body",
+            "profile",
+            "default",
+        ],
+        required: &["profile"],
+        usage: "--profile NAME (--auth-dir DIR | (--endpoint URL | --credential NAME) --model ID) [--extra-body JSON] [--default]",
     },
     Spec {
         command: Command::Status,
@@ -151,12 +177,23 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         result.positional = Some(&rest[0]);
         return Ok(result);
     }
+    if spec.command == Command::AuthAdd {
+        let name = rest
+            .first()
+            .filter(|arg| !arg.starts_with("--"))
+            .ok_or(Error::new("InvalidInvocation"))?;
+        if !credentials::valid_name(name) {
+            return Err(Error::new("InvalidInvocation"));
+        }
+        result.positional = Some(name);
+        rest = &rest[1..];
+    }
     while let Some(arg) = rest.first() {
         let name = arg
             .strip_prefix("--")
             .filter(|name| spec.options.contains(name))
             .ok_or(Error::new("InvalidInvocation"))?;
-        let boolean = matches!(name, "json" | "stdin");
+        let boolean = matches!(name, "json" | "stdin" | "default");
         let value = if boolean {
             ""
         } else {
@@ -185,9 +222,51 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     if spec.command == Command::Login && result.has("method") && !result.has("auth-dir") {
         return Err(Error::new("InvalidInvocation"));
     }
+    if spec.command == Command::AuthAdd && result.positional.is_none() {
+        return Err(Error::new("InvalidInvocation"));
+    }
+    if spec.command == Command::ConfigInit {
+        let chatgpt = result.has("auth-dir");
+        let named = result.has("credential");
+        let explicit = result.has("endpoint");
+        if chatgpt {
+            if named || explicit || result.has("model") || result.has("extra-body") {
+                return Err(Error::new("InvalidInvocation"));
+            }
+        } else if !result.has("model") || named == explicit {
+            return Err(Error::new("InvalidInvocation"));
+        }
+        if result
+            .get("credential")
+            .is_some_and(|name| !credentials::valid_name(name))
+        {
+            return Err(Error::new("InvalidInvocation"));
+        }
+        if result
+            .get("profile")
+            .is_some_and(|name| !credentials::valid_name(name))
+        {
+            return Err(Error::new("InvalidInvocation"));
+        }
+    }
     if result
         .get("model")
         .is_some_and(|model| !config::valid_text(model, 256))
+    {
+        return Err(Error::new("InvalidInvocation"));
+    }
+    if result
+        .get("effort")
+        .is_some_and(|effort| Effort::parse(effort).is_none())
+    {
+        return Err(Error::new("InvalidInvocation"));
+    }
+    if result.has("session") && result.has("session-id") {
+        return Err(Error::new("InvalidInvocation"));
+    }
+    if result
+        .get("session-id")
+        .is_some_and(|id| !session::valid_id(id))
     {
         return Err(Error::new("InvalidInvocation"));
     }
@@ -210,7 +289,7 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  harness --help\n  harness --version\n\nBare harness opens the TUI using XDG configuration and a new private session.\nrun submits one new message: create DIR if absent, otherwise continue its closed conversation.\nThe TUI offers approve-once/deny for ask rules; headless run stops with approval_required.\nNo retries, provider fallback, or implicit credentials.\nPolicy is command-text matching, not a sandbox. See README.md."
+        "  harness --help\n  harness --version\n\nBare harness opens the TUI using XDG configuration and a new private session;\n--session DIR or --session-id ID resumes an existing one.\nrun submits one new message: create DIR if absent, otherwise continue its closed conversation.\nThe TUI offers approve-once/deny for ask rules; headless run stops with approval_required.\nNo retries, provider fallback, or implicit credentials.\nPolicy is command-text matching, not a sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -279,14 +358,16 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 .get("config")
                 .map(Path::new)
                 .unwrap_or(&paths.config);
-            let cfg = match Config::load(path, invocation.get("model")) {
+            let path = config::resolve(&std::env::current_dir()?, path)?;
+            let cfg = match Config::load(&path, invocation.get("profile"), invocation.get("model"))
+            {
                 Err(error)
                     if error.name() == "FileNotFound" && invocation.get("config").is_none() =>
                 {
                     output::text(
                         &mut std::io::stderr(),
                         &format!(
-                            "Create {} with your endpoint, model, and policy; see examples/config.json.\nFor ChatGPT guided setup, run: harness auth login\n",
+                            "Create {} with profiles; see examples/config.json.\nSetup: harness auth add NAME --endpoint URL; harness config init --profile NAME --credential NAME --model ID; ChatGPT: harness auth login then harness config init --profile NAME --auth-dir DIR\n",
                             path.display()
                         ),
                     )?;
@@ -295,12 +376,28 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 result => result?,
             };
             let settings = tui_config::Settings::load(&paths.ui)?;
+            let session = match (invocation.get("session"), invocation.get("session-id")) {
+                (Some(dir), None) => {
+                    Some(config::resolve(&std::env::current_dir()?, Path::new(dir))?)
+                }
+                (None, Some(id)) => {
+                    let path = paths.sessions.join(id);
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                        return Err(Error::new("UnknownSession"));
+                    }
+                    Some(path)
+                }
+                (None, None) => None,
+                (Some(_), Some(_)) => return Err(Error::new("InvalidInvocation")),
+            };
             let _signals = Signals::install()?;
             tui::run(
                 cfg,
+                &path,
                 settings,
                 &paths.sessions,
-                invocation.get("session").map(Path::new),
+                session.as_deref(),
+                invocation.get("effort").and_then(Effort::parse),
             )?;
             Ok(0)
         }
@@ -336,10 +433,14 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             }
             let prompt = std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
             let _signals = Signals::install()?;
-            let cfg = Config::load(
+            let mut cfg = Config::load(
                 Path::new(invocation.required("config")),
+                invocation.get("profile"),
                 invocation.get("model"),
             )?;
+            if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
+                cfg.set_effort(effort)?;
+            }
             let mut presentation = if invocation.has("json") {
                 Presentation::Json(out)
             } else {
@@ -395,20 +496,67 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             Ok(0)
         }
         Command::Login => {
+            let _signals = Signals::install()?;
             if let Some(path) = invocation.get("auth-dir") {
                 let method = Method::parse(invocation.get("method").unwrap_or("device"))?;
-                let _signals = Signals::install()?;
                 login::login(Path::new(path), out, &cancel::CANCELLED, method)?;
             } else {
-                setup::guided(&mut std::io::stdin().lock(), out, None)?;
+                setup::login_prompted(&mut std::io::stdin().lock(), out)?;
             }
             Ok(0)
         }
-        Command::Setup => {
-            setup::guided(
+        Command::AuthAdd => {
+            let paths = tui_config::Paths::discover()?;
+            let _signals = Signals::install()?;
+            setup::add_credential(
+                out,
+                &mut |label| credentials::prompt_secret(label),
+                invocation
+                    .positional
+                    .ok_or(Error::new("InvalidInvocation"))?,
+                invocation.required("endpoint"),
+                &paths,
+            )?;
+            Ok(0)
+        }
+        Command::ConfigInit => {
+            let paths = tui_config::Paths::discover()?;
+            let extra_body = match invocation.get("extra-body") {
+                Some(text) => {
+                    let value = crate::json::value(text.as_bytes())
+                        .map_err(|_| Error::new("InvalidInvocation"))?;
+                    Some(
+                        value
+                            .as_object()
+                            .cloned()
+                            .ok_or(Error::new("InvalidInvocation"))?,
+                    )
+                }
+                None => None,
+            };
+            let source = if let Some(dir) = invocation.get("auth-dir") {
+                setup::Source::ChatGpt(Path::new(dir))
+            } else if let Some(name) = invocation.get("credential") {
+                setup::Source::Credential {
+                    name,
+                    model: invocation.required("model"),
+                }
+            } else {
+                setup::Source::Endpoint {
+                    endpoint: invocation.required("endpoint"),
+                    model: invocation.required("model"),
+                }
+            };
+            setup::guided_config(
                 &mut std::io::stdin().lock(),
                 out,
-                Some(Path::new(invocation.required("auth-dir"))),
+                setup::ProfileSpec {
+                    name: invocation.required("profile"),
+                    extra_body: extra_body.as_ref(),
+                    default: invocation.has("default"),
+                },
+                source,
+                &paths,
             )?;
             Ok(0)
         }
@@ -436,6 +584,7 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const ENDPOINT: &str = "https://provider.invalid/v1/chat/completions";
     #[test]
     fn default_invocation_is_tui_without_changing_headless_grammar() {
         assert!(parse(&[]).unwrap().command == Command::Tui);
@@ -469,9 +618,163 @@ mod tests {
                 "--json",
             ],
             vec!["auth", "login", "--method", "device"],
+            vec!["auth", "add"],
+            vec!["auth", "add", "bad name", "--endpoint", ENDPOINT],
+            vec!["auth", "add", "provider"],
+            vec!["auth", "add", "--endpoint", ENDPOINT],
+            vec!["config", "init"],
+            vec!["config", "init", "--endpoint", ENDPOINT],
+            vec!["config", "init", "--model", "m"],
+            vec!["config", "init", "--credential", "provider"],
+            vec!["config", "init", "--auth-dir", "x", "--extra-body", "{}"],
+            vec![
+                "config",
+                "init",
+                "--auth-dir",
+                "x",
+                "--endpoint",
+                ENDPOINT,
+                "--model",
+                "m",
+            ],
+            vec!["config", "init", "--auth-dir", "x", "--model", "m"],
+            vec![
+                "config",
+                "init",
+                "--endpoint",
+                ENDPOINT,
+                "--credential",
+                "provider",
+                "--model",
+                "m",
+            ],
+            vec![
+                "config",
+                "init",
+                "--credential",
+                "provider",
+                "--model",
+                "m",
+                "--credential",
+                "other",
+            ],
+            vec!["config", "init", "--credential", "bad name", "--model", "m"],
+            vec!["config", "init", "--profile", "bad name", "--model", "m"],
+            vec!["config", "init", "--profile", "p", "--model", "m"],
+            vec!["config", "init", "--profile", "p", "--endpoint", ENDPOINT],
+            vec![
+                "config",
+                "init",
+                "--profile",
+                "p",
+                "--credential",
+                "provider",
+            ],
+            vec!["--effort", "extreme"],
+            vec!["--session", "x", "--session-id", "y"],
+            vec!["--session-id", "a/b"],
+            vec!["--session-id", ".."],
+            vec![
+                "run",
+                "--config",
+                "x",
+                "--session",
+                "s",
+                "--prompt",
+                "a",
+                "--effort",
+                "maximum",
+            ],
             vec!["--help", "--json"],
         ] {
             assert!(parse(&words.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+        }
+        for (words, expected) in [
+            (
+                vec!["auth", "add", "provider", "--endpoint", ENDPOINT],
+                Command::AuthAdd,
+            ),
+            (vec!["--profile", "p"], Command::Tui),
+            (
+                vec!["config", "init", "--profile", "p", "--auth-dir", "x"],
+                Command::ConfigInit,
+            ),
+            (
+                vec![
+                    "config",
+                    "init",
+                    "--profile",
+                    "p",
+                    "--endpoint",
+                    ENDPOINT,
+                    "--model",
+                    "m",
+                ],
+                Command::ConfigInit,
+            ),
+            (
+                vec![
+                    "config",
+                    "init",
+                    "--profile",
+                    "p",
+                    "--credential",
+                    "provider",
+                    "--model",
+                    "m",
+                ],
+                Command::ConfigInit,
+            ),
+            (
+                vec![
+                    "config",
+                    "init",
+                    "--profile",
+                    "p",
+                    "--credential",
+                    "provider",
+                    "--model",
+                    "m",
+                    "--extra-body",
+                    "{\"provider\":{\"only\":[\"inference-net\"]}}",
+                    "--default",
+                ],
+                Command::ConfigInit,
+            ),
+            (
+                vec![
+                    "config",
+                    "init",
+                    "--profile",
+                    "p",
+                    "--endpoint",
+                    ENDPOINT,
+                    "--model",
+                    "m",
+                    "--extra-body",
+                    "{}",
+                ],
+                Command::ConfigInit,
+            ),
+            (vec!["--effort", "high"], Command::Tui),
+            (vec!["--session-id", "abc_DEF-123"], Command::Tui),
+            (
+                vec![
+                    "run",
+                    "--config",
+                    "x",
+                    "--session",
+                    "s",
+                    "--prompt",
+                    "a",
+                    "--effort",
+                    "off",
+                ],
+                Command::Run,
+            ),
+        ] {
+            let args = words.into_iter().map(String::from).collect::<Vec<_>>();
+            assert!(parse(&args).unwrap().command == expected);
         }
     }
 }

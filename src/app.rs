@@ -47,10 +47,22 @@ impl Presentation<'_> {
             Self::Events { emit, .. } => emit(value),
         }
     }
-    fn delta(&mut self, text: &str) -> Result<()> {
+    fn delta(&mut self, channel: inference::Channel, text: &str) -> Result<()> {
         match self {
-            Self::Text(out) => output::text(*out, text),
-            _ => self.emit(&json!({"version":1,"type":"delta","content":text,"provisional":true})),
+            // Reasoning is not assistant output: plain text stays answer-only.
+            Self::Text(out) => match channel {
+                inference::Channel::Content => output::text(*out, text),
+                inference::Channel::Reasoning => Ok(()),
+            },
+            _ => self.emit(&json!({
+                "version":1,
+                "type": match channel {
+                    inference::Channel::Content => "delta",
+                    inference::Channel::Reasoning => "reasoning",
+                },
+                "content": text,
+                "provisional": true,
+            })),
         }
     }
 }
@@ -77,8 +89,8 @@ fn request(
     presentation: &mut Presentation<'_>,
     mut session: Option<&mut Session>,
 ) -> Result<conversation::ModelResult> {
-    let attempt = inference::perform(cfg, client, messages, tools, flag, &mut |text| {
-        presentation.delta(text)
+    let attempt = inference::perform(cfg, client, messages, tools, flag, &mut |channel, text| {
+        presentation.delta(channel, text)
     })?;
     match attempt.result {
         Ok(result) => Ok(result),
@@ -149,25 +161,19 @@ pub fn run(
         Message::text(Role::System, header.instructions.clone()),
         Message::text(Role::User, prompt.into()),
     ];
-    if conversation::size(&messages)? > cfg.context_bytes {
-        return Err(Error::new("ContextLimit"));
-    }
     let client = client(cfg, presentation)?;
     cancel::check(flag)?;
     let (mut session, created) = Session::open(&path)?;
     let (tool_index, usage) = if created {
         (0, conversation::UsageTotal::default())
     } else {
-        let history = session.load(&header, cfg.context_bytes, flag)?;
+        let history = session.load(&header, flag)?;
         let prompt = messages.pop().unwrap();
         messages = history.messages;
         messages.push(prompt);
         (history.tool_index, history.usage)
     };
     conversation::validate(&messages)?;
-    if conversation::size(&messages)? > cfg.context_bytes {
-        return Err(Error::new("ContextLimit"));
-    }
     cancel::check(flag)?;
     if created {
         session.start(&header)?;
@@ -193,7 +199,7 @@ pub fn run(
             )?;
         }
         run.presentation.emit(
-            &json!({"version":1,"type":"accepted","session":path,"continued":!created,"cwd":cfg.cwd,"shell":run.shell,"context_bytes":conversation::size(&run.messages)?}),
+            &json!({"version":1,"type":"accepted","session":path,"continued":!created,"cwd":cfg.cwd,"shell":run.shell}),
         )?;
         // Refresh the UI from the exact locked history used for this turn. An
         // idle UI must not hide turns written by another process. Opaque provider
@@ -291,10 +297,7 @@ impl Run<'_, '_> {
             // second copy of potentially large opaque provider continuation.
             let calls = response.message.tool_calls.clone();
             self.messages.push(response.message);
-            if conversation::size(&self.messages)? > self.cfg.context_bytes {
-                return Err(Error::new("ContextLimit"));
-            }
-            self.presentation.emit(&json!({"version":1,"type":"assistant","message":self.messages.last(),"usage":response.usage,"context_bytes":conversation::size(&self.messages)?}))?;
+            self.presentation.emit(&json!({"version":1,"type":"assistant","message":self.messages.last(),"usage":response.usage}))?;
             if calls.is_empty() {
                 return Ok("completed");
             }
@@ -416,14 +419,13 @@ impl Run<'_, '_> {
             self.session
                 .append(&json!({"version":1,"type":"message","message":message}))?;
             self.messages.push(message);
-            if let Err(error) = self.presentation
-                .emit(&json!({"version":1,"type":"tool","message":self.messages.last(),"context_bytes":conversation::size(&self.messages)?})) {
+            if let Err(error) = self
+                .presentation
+                .emit(&json!({"version":1,"type":"tool","message":self.messages.last()}))
+            {
                 // Losing the UI must stop execution, but still reconcile the rest
                 // of the immutable batch as not executed in the private log.
                 halt.get_or_insert(error);
-            }
-            if halt.is_none() && conversation::size(&self.messages)? > self.cfg.context_bytes {
-                halt = Some(Error::new("ContextLimit"));
             }
         }
         match halt {

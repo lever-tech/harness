@@ -22,6 +22,9 @@ const LOG: &str = "conversation.jsonl";
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
+/// The session record itself is far smaller than a general record; bound the
+/// header-only read independently so listing many sessions stays cheap.
+const HEADER_LIMIT: usize = 512 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +66,7 @@ impl Header {
         }
         Ok(())
     }
-    fn matches(&self, other: &Self) -> bool {
+    pub fn matches(&self, other: &Self) -> bool {
         self.endpoint == other.endpoint
             && self.model == other.model
             && self.wire == other.wire
@@ -105,13 +108,8 @@ impl Session {
             created,
         ))
     }
-    pub fn load(
-        &mut self,
-        expected: &Header,
-        context_bytes: usize,
-        flag: &Flag,
-    ) -> Result<History> {
-        let history = scan(&self.dir, &mut self.log, None, Some(context_bytes), flag)?;
+    pub fn load(&mut self, expected: &Header, flag: &Flag) -> Result<History> {
+        let history = scan(&self.dir, &mut self.log, None, flag)?;
         history.report.check()?;
         if !history
             .header
@@ -223,6 +221,9 @@ pub struct History {
     pub messages: Vec<Message>,
     pub tool_index: usize,
     pub usage: conversation::UsageTotal,
+    /// Recorded assistant responses and failed requests in the log.
+    pub responses: usize,
+    pub failures: usize,
     report: Report,
     bytes: usize,
     records: usize,
@@ -236,7 +237,6 @@ fn scan(
     dir: &Directory,
     log: &mut File,
     mut out: Option<&mut dyn Write>,
-    context_limit: Option<usize>,
     flag: &Flag,
 ) -> Result<History> {
     if log.metadata()?.len() > HISTORY_LIMIT as u64 {
@@ -260,7 +260,8 @@ fn scan(
     let mut last_role = Role::System;
     let mut tool_index = 0;
     let mut usage_total = conversation::UsageTotal::default();
-    let mut context_bytes = 0;
+    let mut responses = 0;
+    let mut failures = 0;
     let mut bytes = 0;
     let mut records = 0;
     loop {
@@ -301,7 +302,7 @@ fn scan(
                 }
                 value.validate()?;
                 let system = Message::text(Role::System, value.instructions.clone());
-                retain(&mut messages, system, &mut context_bytes, context_limit)?;
+                messages.push(system);
                 header = Some(value);
                 report.missing_header = false;
             }
@@ -318,6 +319,11 @@ fn scan(
                         .content
                         .as_ref()
                         .is_some_and(|s| s.len() > conversation::TEXT_LIMIT)
+                    || message
+                        .reasoning
+                        .as_ref()
+                        .is_some_and(|s| s.len() > conversation::TEXT_LIMIT)
+                    || (message.reasoning.is_some() && message.role != Role::Assistant)
                 {
                     return Err(Error::new("InvalidRecord"));
                 }
@@ -348,6 +354,7 @@ fn scan(
                     }
                     Role::Assistant => {
                         usage_total.add(usage);
+                        responses += 1;
                         if !turn_open || answered || partial || approval || !pending.is_empty() {
                             return Err(Error::new("InvalidRecord"));
                         }
@@ -388,7 +395,7 @@ fn scan(
                 }
                 transcript.push(&message)?;
                 last_role = message.role;
-                retain(&mut messages, message, &mut context_bytes, context_limit)?;
+                messages.push(message);
             }
             Record::Policy {
                 tool_call_id,
@@ -422,6 +429,7 @@ fn scan(
                 executable,
             } => {
                 usage_total.complete = false;
+                failures += 1;
                 if !turn_open
                     || answered
                     || partial
@@ -469,26 +477,12 @@ fn scan(
         messages,
         tool_index,
         usage: usage_total,
+        responses,
+        failures,
         report,
         bytes,
         records,
     })
-}
-
-fn retain(
-    messages: &mut Vec<Message>,
-    message: Message,
-    bytes: &mut usize,
-    limit: Option<usize>,
-) -> Result<()> {
-    if let Some(limit) = limit {
-        *bytes += conversation::size(std::slice::from_ref(&message))?;
-        if *bytes > limit {
-            return Err(Error::new("ContextLimit"));
-        }
-        messages.push(message);
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -564,18 +558,13 @@ fn validate_result(value: &Value, expected: ExpectedResult) -> Result<()> {
 }
 
 /// Validated, read-only snapshot. Never creates or repairs a session.
-pub fn history(
-    path: &Path,
-    expected: &Header,
-    context_limit: usize,
-    flag: &Flag,
-) -> Result<History> {
+pub fn history(path: &Path, expected: &Header, flag: &Flag) -> Result<History> {
     let dir = Directory::open(path)?;
     let mut log = dir.file(LOG, false, false)?;
     if !private::lock(&log, false)? {
         return Err(Error::new("SessionBusy"));
     }
-    let history = scan(&dir, &mut log, None, Some(context_limit), flag)?;
+    let history = scan(&dir, &mut log, None, flag)?;
     history.report.check()?;
     if !history
         .header
@@ -594,14 +583,19 @@ pub fn inspect(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
     if !private::lock(&log, false)? {
         return Err(Error::new("SessionBusy"));
     }
-    let history = scan(&dir, &mut log, Some(out), None, flag)?;
-    let report = history.report;
+    let history = scan(&dir, &mut log, Some(out), flag)?;
+    let report = &history.report;
+    let usage = &history.usage;
     output::json(
         out,
         &json!({"version":1,"type":"inspection","turns":report.turns,
+        "responses":history.responses,"failures":history.failures,
         "missing_header":report.missing_header,"incomplete_tail":report.incomplete_tail,"missing_final":report.missing_final,
         "missing_tool_results":report.missing_tool_results,"missing_artifacts":report.missing_artifacts,
-        "history_complete":report.check().is_ok()}),
+        "history_complete":report.check().is_ok(),
+        "usage":{"prompt":usage.prompt,"completion":usage.completion,"cached":usage.cached,"cache_write":usage.cache_write,
+        "complete":usage.complete,"reported_cost_usd":usage.cost_seen.then_some(usage.cost_usd),
+        "provider_cost_usd":usage.provider_cost()}}),
     )?;
     if report.incomplete_tail {
         Err(Error::new("IncompleteRecord"))
@@ -609,6 +603,103 @@ pub fn inspect(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
         Ok(())
     }
 }
+/// Read only the first record. Never validates or repairs the rest of the log,
+/// so a damaged tail cannot hide a resumable header from the picker.
+pub fn header(path: &Path) -> Result<Header> {
+    let dir = Directory::open(path)?;
+    let mut log = dir.file(LOG, false, false)?;
+    if !private::lock(&log, false)? {
+        return Err(Error::new("SessionBusy"));
+    }
+    let mut reader = BufReader::new(&mut log);
+    let mut line = Vec::new();
+    let count = reader
+        .by_ref()
+        .take((HEADER_LIMIT + 1) as u64)
+        .read_until(b'\n', &mut line)?;
+    if count == 0 || count > HEADER_LIMIT || line.last() != Some(&b'\n') {
+        return Err(Error::new("InvalidSession"));
+    }
+    let mut value = json::value(&line)?;
+    let object = value.as_object_mut().ok_or(Error::new("InvalidSession"))?;
+    if object.remove("version").and_then(|v| v.as_u64()) != Some(1) {
+        return Err(Error::new("UnsupportedVersion"));
+    }
+    match serde_json::from_value(value)? {
+        Record::Session(header) => {
+            header.validate()?;
+            Ok(header)
+        }
+        _ => Err(Error::new("InvalidSession")),
+    }
+}
+
+/// One picker row. Deliberately not a full `Header`: instructions are bounded
+/// but large, and a bounded list must not retain one copy per session.
+pub struct Listing {
+    pub id: String,
+    pub path: PathBuf,
+    pub cwd: PathBuf,
+    pub model: String,
+}
+pub struct Inventory {
+    pub entries: Vec<Listing>,
+    /// Directories under the sessions root that could not be read (busy,
+    /// damaged, or not a session).
+    pub unavailable: usize,
+    /// Valid candidates beyond `limit`, newest first.
+    pub hidden: usize,
+}
+
+/// Bounded, read-only session inventory for the picker, newest first.
+pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(sessions)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        let modified = std::fs::metadata(path.join(LOG))
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        candidates.push((modified, id, path));
+    }
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let hidden = candidates.len().saturating_sub(limit);
+    candidates.truncate(limit);
+    let mut entries = Vec::new();
+    let mut unavailable = 0;
+    for (_, id, path) in candidates {
+        match header(&path) {
+            Ok(header) => entries.push(Listing {
+                id,
+                path,
+                cwd: header.cwd,
+                model: header.model,
+            }),
+            Err(_) => unavailable += 1,
+        }
+    }
+    Ok(Inventory {
+        entries,
+        unavailable,
+        hidden,
+    })
+}
+
+/// A session ID names one directory under the sessions root, never a path.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !matches!(id, "." | "..")
+        && !id.contains(['/', '\\'])
+        && !id.chars().any(char::is_control)
+}
+
 fn artifact_index(name: &str) -> Option<usize> {
     let digits = name.strip_prefix("tool-")?.strip_suffix(".bin")?;
     let index: usize = digits.parse().ok()?;
@@ -665,10 +756,7 @@ mod tests {
     fn load_error(path: &Path) -> Error {
         let (mut session, created) = Session::open(path).unwrap();
         assert!(!created);
-        session
-            .load(&header(), 4 * 1024 * 1024, &flag())
-            .err()
-            .unwrap()
+        session.load(&header(), &flag()).err().unwrap()
     }
 
     #[test]
@@ -709,7 +797,7 @@ mod tests {
         assert!(!created);
         let mut expected = header();
         expected.policy_file = "/different-policy".into();
-        let history = session.load(&expected, 4096, &flag()).unwrap();
+        let history = session.load(&expected, &flag()).unwrap();
         assert_eq!(history.messages.len(), 3);
         assert_eq!(
             history.messages[0].content.as_deref(),
@@ -720,8 +808,15 @@ mod tests {
         finish(&mut session);
         drop(session);
         assert!(fs::read(path.join(LOG)).unwrap().starts_with(&original));
-        assert_eq!(inspect_report(&path)["turns"], 2);
-        assert_eq!(inspect_report(&path)["history_complete"], true);
+        let report = inspect_report(&path);
+        assert_eq!(report["turns"], 2);
+        assert_eq!(report["responses"], 2);
+        assert_eq!(report["failures"], 0);
+        assert_eq!(report["history_complete"], true);
+        // The fixture records no usage, so cost must stay unknown, not zero.
+        assert_eq!(report["usage"]["complete"], false);
+        assert!(report["usage"]["reported_cost_usd"].is_null());
+        assert!(report["usage"]["provider_cost_usd"].is_null());
     }
 
     #[test]
@@ -814,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn scanning_appending_and_context_are_bounded_and_cancellable() {
+    fn scanning_appending_and_history_are_bounded_and_cancellable() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let mut session = start(&path);
@@ -824,13 +919,8 @@ mod tests {
         let original = fs::read(path.join(LOG)).unwrap();
         let (mut session, _) = Session::open(&path).unwrap();
         assert_eq!(
-            session.load(&header(), 1024, &flag()).err().unwrap().name(),
-            "ContextLimit"
-        );
-        session.log.rewind().unwrap();
-        assert_eq!(
             session
-                .load(&header(), 4096, &AtomicBool::new(true))
+                .load(&header(), &AtomicBool::new(true))
                 .err()
                 .unwrap()
                 .name(),
@@ -922,5 +1012,74 @@ mod tests {
             "UnsafePermissions"
         );
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
+    }
+
+    #[test]
+    fn header_only_read_and_bounded_inventory_are_newest_first() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, text, modified) in [("older", "one", 100), ("newer", "two", 200)] {
+            let path = tmp.path().join(name);
+            let mut session = start(&path);
+            message(&mut session, Role::User, text);
+            finish(&mut session);
+            drop(session);
+            let log = fs::OpenOptions::new()
+                .write(true)
+                .open(path.join(LOG))
+                .unwrap();
+            log.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
+                .unwrap();
+        }
+        let found = super::header(&tmp.path().join("newer")).unwrap();
+        assert_eq!(found.cwd, PathBuf::from("/fixture"));
+        assert_eq!(found.model, "fixture");
+        let listed = inventory(tmp.path(), 1).unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].id, "newer");
+        assert_eq!(listed.entries[0].cwd, PathBuf::from("/fixture"));
+        assert_eq!(listed.hidden, 1);
+        assert_eq!(listed.unavailable, 0);
+        // Directories without a session record are counted, never listed.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(tmp.path().join("broken"))
+            .unwrap();
+        let listed = inventory(tmp.path(), 8).unwrap();
+        assert_eq!(listed.entries.len(), 2);
+        assert_eq!(listed.hidden, 0);
+        assert_eq!(listed.unavailable, 1);
+        // A first record that is not a session header is not a resumable header.
+        let not_a_session = tmp.path().join("not-a-session");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&not_a_session)
+            .unwrap();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(not_a_session.join(LOG))
+            .unwrap();
+        file.write_all(
+            b"{\"version\":1,\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::header(&not_a_session).err().unwrap().name(),
+            "InvalidSession"
+        );
+        let listed = inventory(tmp.path(), 8).unwrap();
+        assert_eq!(listed.unavailable, 2);
+    }
+
+    #[test]
+    fn session_ids_are_single_directory_names() {
+        assert!(valid_id("a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY"));
+        assert!(valid_id("session-1"));
+        for id in ["", ".", "..", "a/b", "a\\b", "a\nb", "a\0b"] {
+            assert!(!valid_id(id), "{id:?}");
+        }
+        assert!(!valid_id(&"x".repeat(129)));
     }
 }

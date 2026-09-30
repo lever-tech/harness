@@ -94,6 +94,34 @@ pub fn events(values: &[Value]) -> String {
         .map(|value| format!("data: {value}\n\n"))
         .collect()
 }
+/// Convert a flat, single-model test configuration into the profile schema:
+/// provider fields move into the `fixture` profile, everything else stays
+/// shared. Tests may still pass one-profile configurations this way.
+pub fn config(value: Value) -> Value {
+    let mut map = value.as_object().unwrap().clone();
+    map.remove("version");
+    let mut profile = serde_json::Map::new();
+    for key in [
+        "endpoint",
+        "model",
+        "wire",
+        "api_key_env",
+        "credential",
+        "auth_dir",
+        "max_tokens",
+        "reasoning_effort",
+        "reasoning_efforts",
+        "cost",
+        "extra_body",
+    ] {
+        if let Some(field) = map.remove(key) {
+            profile.insert(key.into(), field);
+        }
+    }
+    map.insert("profiles".into(), serde_json::json!({"fixture": profile}));
+    Value::Object(map)
+}
+
 pub fn output(command: &mut Command) -> Output {
     let mut child = command
         .stdout(Stdio::piped())
