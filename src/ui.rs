@@ -420,10 +420,15 @@ pub fn run(
         result
     })();
     std::panic::set_hook(previous_hook);
-    let summary = crate::output::text(
-        &mut io::stdout(),
-        &format!("Session: {}\n", ui.path.display()),
-    );
+    // Nothing sent means nothing saved: name only a session that exists.
+    let summary = if ui.path.exists() {
+        crate::output::text(
+            &mut io::stdout(),
+            &format!("Session: {}\n", ui.path.display()),
+        )
+    } else {
+        Ok(())
+    };
     result?;
     summary
 }
