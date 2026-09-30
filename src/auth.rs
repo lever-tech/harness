@@ -4,7 +4,6 @@ use crate::{
     error::{Error, Result},
     http::{Client, Exchange, Request},
     json::{self, text},
-    output,
     private::{self, Directory},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -294,14 +293,6 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
         .map_err(|_| Error::new("AuthSaveUncertain"))?;
     Ok(fresh)
 }
-pub fn status(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
-    let store = Store::open(path, false, flag)?;
-    let record = store.load()?;
-    output::json(
-        out,
-        &json!({"version":1,"type":"auth_status","state":record.state,"account_id":record.account_id,"expires_at":record.expires_at,"expired":record.expires_at<=now()?}),
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -317,19 +308,13 @@ mod tests {
         }
     }
     #[test]
-    fn private_atomic_store_and_redacted_status() {
+    fn private_atomic_store_and_uncertain_refresh() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag).unwrap();
         store.save(&record()).unwrap();
         assert_eq!(store.load().unwrap().account_id, "fixture");
-        drop(store);
-        let mut out = Vec::new();
-        status(&path, &mut out, &flag).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(!text.contains("synthetic"));
-        let store = Store::open(&path, false, &flag).unwrap();
         let mut uncertain = record();
         uncertain.state = State::Refreshing;
         store.save(&uncertain).unwrap();

@@ -8,7 +8,6 @@ use crate::{
     error::{Error, Result},
     policy::Approval,
     session,
-    tui_config::Settings,
     turn::{self, ApprovalRequest, Event as TurnEvent, Outcome, Sink},
 };
 use crossterm::{
@@ -314,7 +313,7 @@ struct Asking {
     ready: Instant,
 }
 
-fn meta(cfg: &Config, settings: &Settings) -> Meta {
+fn meta(cfg: &Config) -> Meta {
     let mut head = vec![cfg.profile.clone()];
     if cfg.model != cfg.profile {
         head.push(cfg.model.clone());
@@ -326,10 +325,7 @@ fn meta(cfg: &Config, settings: &Settings) -> Meta {
         profiles: cfg.profiles.clone(),
         efforts: cfg.efforts().to_vec(),
         head: head.join(" · "),
-        context_tokens: settings
-            .models
-            .get(&cfg.model)
-            .and_then(|m| m.context_tokens),
+        context_tokens: cfg.context_tokens,
         cost: cfg.cost,
         http: cfg.allow_http,
     }
@@ -347,7 +343,6 @@ fn fresh(sessions: &Path) -> Result<PathBuf> {
 struct Ui<'a> {
     cfg: Config,
     config_path: &'a Path,
-    settings: &'a Settings,
     sessions: &'a Path,
     path: PathBuf,
     /// An explicit effort outlives a profile switch; otherwise each
@@ -362,7 +357,6 @@ struct Ui<'a> {
 pub fn run(
     mut cfg: Config,
     config_path: &Path,
-    settings: Settings,
     sessions: &Path,
     selected: Option<&Path>,
     effort: Option<Effort>,
@@ -392,7 +386,7 @@ pub fn run(
     // Validate policy before raw mode, even before the first prompt.
     let policy = cfg.policy.as_ref().ok_or(Error::new("MissingPolicy"))?;
     crate::policy::Policy::new(&crate::config::read(policy, 1024 * 1024)?)?;
-    let mut state = State::new(meta(&cfg, &settings));
+    let mut state = State::new(meta(&cfg));
     if existing {
         let history = session::history(&path, &header, &cancel::CANCELLED)?;
         state.replay(&history.messages, history.usage);
@@ -403,7 +397,6 @@ pub fn run(
     let mut ui = Ui {
         cfg,
         config_path,
-        settings: &settings,
         sessions,
         path,
         effort,
@@ -670,7 +663,7 @@ impl Ui<'_> {
         if let Err(error) = result {
             self.state.message = error.name().into();
         }
-        self.state.meta = meta(&self.cfg, self.settings);
+        self.state.meta = meta(&self.cfg);
         Ok(false)
     }
     /// Re-read the configuration and adopt another profile. The working
