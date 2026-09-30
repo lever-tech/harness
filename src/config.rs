@@ -512,6 +512,14 @@ pub fn init(path: &Path) -> Result<PathBuf> {
     Ok(policy)
 }
 
+/// Why a configuration file fails to parse, with its line and column. Config
+/// holds no secrets, so the parser's message is safe to show.
+pub fn explain(path: &Path) -> Option<String> {
+    let bytes = uncomment(&read(path, 1024 * 1024).ok()?);
+    let error = serde_json::from_slice::<File>(&bytes).err()?;
+    Some(format!("{}: {error}", path.display()))
+}
+
 /// The profile named by `--profile`, else the file default, else the only one.
 fn select(file: &File, requested: Option<&str>) -> Result<String> {
     if file.profiles.is_empty() {
@@ -1017,6 +1025,7 @@ mod tests {
         let path = tmp.path().join("harness/config.json");
         let policy = init(&path).unwrap();
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
+        assert!(explain(&path).is_none());
         let cfg = Config::load(&path, None, None).unwrap();
         assert_eq!(cfg.profile, "main");
         assert_eq!(cfg.credential.as_deref(), Some("main"));
@@ -1065,5 +1074,20 @@ mod tests {
         );
         assert!(Paths::from(None, None, path("relative")).is_err());
         assert!(Paths::from(path("/c"), None, None).is_err());
+    }
+
+    #[test]
+    fn explain_names_the_file_field_and_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(&path, "// old format\n{\n  \"version\": 1\n}\n").unwrap();
+        assert_eq!(
+            Config::load(&path, None, None).err().unwrap().name(),
+            "InvalidJson"
+        );
+        let text = explain(&path).unwrap();
+        assert!(text.starts_with(&path.display().to_string()), "{text}");
+        assert!(text.contains("unknown field `version`"), "{text}");
+        assert!(text.contains("line 3"), "{text}");
     }
 }

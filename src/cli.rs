@@ -289,11 +289,7 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
     }
     let prompt = std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
     let _signals = Signals::install()?;
-    let mut cfg = Config::load(
-        Path::new(invocation.required("config")),
-        invocation.get("profile"),
-        invocation.get("model"),
-    )?;
+    let mut cfg = load(Path::new(invocation.required("config")), invocation)?;
     if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
         cfg.set_effort(effort)?;
     }
@@ -331,6 +327,15 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
     }
     Ok(outcome)
 }
+fn load(path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
+    Config::load(path, invocation.get("profile"), invocation.get("model")).inspect_err(|error| {
+        if error.name() == "InvalidJson"
+            && let Some(reason) = config::explain(path)
+        {
+            let _ = writeln!(std::io::stderr(), "harness: {reason}");
+        }
+    })
+}
 fn failure(error: Error) -> u8 {
     let _ = writeln!(std::io::stderr(), "harness: {}", error.name());
     if cancel::check(&cancel::CANCELLED).is_err() {
@@ -352,8 +357,7 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 .map(Path::new)
                 .unwrap_or(&paths.config);
             let path = config::resolve(&std::env::current_dir()?, path)?;
-            let cfg = match Config::load(&path, invocation.get("profile"), invocation.get("model"))
-            {
+            let cfg = match load(&path, invocation) {
                 Err(error)
                     if error.name() == "FileNotFound" && invocation.get("config").is_none() =>
                 {
