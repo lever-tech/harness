@@ -10,6 +10,9 @@ use crate::{
     http::{Client, Exchange, Request},
     responses, tui_config,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
+use std::{os::unix::ffi::OsStrExt, path::Path};
 
 pub struct Attempt {
     pub result: Result<ModelResult>,
@@ -58,6 +61,7 @@ pub fn perform(
     client: &Client,
     messages: &[Message],
     tools: bool,
+    session: Option<&Path>,
     flag: &Flag,
     emit: &mut dyn FnMut(Channel, &str) -> Result<()>,
 ) -> Result<Attempt> {
@@ -80,7 +84,7 @@ pub fn perform(
             cfg.reasoning_effort,
         )?,
     };
-    let headers = if let Some(path) = &cfg.auth_dir {
+    let mut headers = if let Some(path) = &cfg.auth_dir {
         auth::credential(client, path, flag)?.headers("text/event-stream")
     } else {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
@@ -107,6 +111,9 @@ pub fn perform(
         }
         headers
     };
+    if let Some(value) = session.and_then(|path| session_header(&cfg.endpoint, path)) {
+        headers.push(("x-opencode-session".into(), value));
+    }
     // A retry re-sends the whole request. It is only safe before any token has
     // reached the caller: once a delta is emitted, a second attempt would
     // duplicate output, so retries stop there. Attempts share one prepared body
@@ -179,6 +186,15 @@ pub fn perform(
     }
 }
 
+/// OpenCode routes and caches by a per-conversation ID and asks clients to send
+/// one. The value hashes the session path: stable across turns, it does not
+/// contain the path, and no other origin receives it.
+fn session_header(endpoint: &str, session: &Path) -> Option<String> {
+    let url = url::Url::parse(endpoint).ok()?;
+    (url.scheme() == "https" && url.host_str() == Some("opencode.ai"))
+        .then(|| URL_SAFE_NO_PAD.encode(Sha256::digest(session.as_os_str().as_bytes())))
+}
+
 /// Only transport faults, truncated streams, and explicitly retryable HTTP
 /// statuses are repeated. Protocol, validation, semantic incompleteness, and
 /// authorization failures are never retried.
@@ -201,6 +217,25 @@ fn backoff(base_ms: u32, ceiling_ms: u32, attempt: u32) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_header_goes_only_to_opencode() {
+        let path = Path::new("/home/user/private-project/session-001");
+        let go = "https://opencode.ai/zen/go/v1/chat/completions";
+        let value = session_header(go, path).unwrap();
+        assert_eq!(value.len(), 43);
+        assert!(!value.contains("private-project"));
+        assert_eq!(session_header(go, path), Some(value.clone()));
+        assert_ne!(session_header(go, Path::new("/other")), Some(value));
+        for other in [
+            "http://opencode.ai/zen/go/v1/chat/completions",
+            "https://api.opencode.ai/v1/chat/completions",
+            "https://opencode.ai.example.com/v1/chat/completions",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "http://127.0.0.1:8080/v1/chat/completions",
+        ] {
+            assert_eq!(session_header(other, path), None, "{other}");
+        }
+    }
     #[test]
     fn backoff_grows_exponentially_and_saturates() {
         assert_eq!(

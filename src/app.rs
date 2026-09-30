@@ -87,15 +87,22 @@ fn request(
     tools: bool,
     flag: &Flag,
     presentation: &mut Presentation<'_>,
-    mut session: Option<&mut Session>,
+    mut session: Option<(&mut Session, &Path)>,
 ) -> Result<conversation::ModelResult> {
-    let attempt = inference::perform(cfg, client, messages, tools, flag, &mut |channel, text| {
-        presentation.delta(channel, text)
-    })?;
+    let path = session.as_ref().map(|(_, path)| *path);
+    let attempt = inference::perform(
+        cfg,
+        client,
+        messages,
+        tools,
+        path,
+        flag,
+        &mut |channel, text| presentation.delta(channel, text),
+    )?;
     match attempt.result {
         Ok(result) => Ok(result),
         Err(error) => {
-            if let Some(session) = session.as_mut() {
+            if let Some((session, _)) = session.as_mut() {
                 session.append(&json!({"version":1,"type":"partial","content":attempt.content,"http_status":attempt.status,"error_name":error.name(),"executable":false}))?;
             }
             if attempt.status != 0 && attempt.status != 200 {
@@ -184,6 +191,7 @@ pub fn run(
         client,
         policy,
         session,
+        path: &path,
         shell,
         environment,
         messages,
@@ -263,6 +271,7 @@ struct Run<'a, 'b> {
     client: Client,
     policy: Policy,
     session: Session,
+    path: &'a Path,
     shell: PathBuf,
     environment: Vec<(OsString, OsString)>,
     messages: Vec<Message>,
@@ -281,7 +290,7 @@ impl Run<'_, '_> {
                 true,
                 self.flag,
                 self.presentation,
-                Some(&mut self.session),
+                Some((&mut self.session, self.path)),
             )?;
             for call in &response.message.tool_calls {
                 if self

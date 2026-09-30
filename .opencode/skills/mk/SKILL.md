@@ -5,10 +5,10 @@ description: Use when building, testing, linting, running, or formatting this pr
 
 - Run project tasks with `mk`, which reads `Taskfile.lua`. Never add a Makefile,
   justfile, or shell task script.
-- `mk --list` lists tasks; `mk` runs the default (`check`); other tasks include
-  `build`, `test`, `test-release`, `run`, `fmt`, `fmt-check`, `clippy`, `clean`.
-- Tasks are defined in `Taskfile.lua` as argv values
-  (`task("x", cmd("exe", "arg"))`), not as shell strings. `args()` marks where
-  tokens after `mk x -- ...` are inserted; a task without it rejects arguments.
-- Prefer `cmd`/`run` (argv, no shell) over `shell`/`sh`. Run `mk` inside
-  `nix develop`, after `cargo fetch --locked` once.
+- `mk --list` lists tasks; `mk` runs the default (`check`: `fmt-check`,
+  `clippy`, `test`). Others: `fetch`, `build`, `test-release`, `run`, `fmt`,
+  `clean`.
+- Tasks are argv values (`task("x", cmd("exe", "arg"))`), not shell strings.
+  `args()` marks where tokens after `mk x -- ...` go; a task without it rejects
+  arguments. Prefer `cmd`/`run` (no shell) over `shell`/`sh`.
+- Run `mk` inside `nix develop`, after `mk fetch` once.
