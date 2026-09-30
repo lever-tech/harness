@@ -631,15 +631,17 @@ mod tests {
             Path::new("/tmp"),
         )
     }
-
-    fn one(extra: Value) -> Result<Config> {
-        config(json!({
-            "profiles": {"fixture": {
-                "endpoint": "https://provider.invalid/v1/chat/completions",
-                "model": "m",
-                "extra_body": extra,
-            }},
-        }))
+    fn error(value: Value) -> &'static str {
+        config(value).err().unwrap().name()
+    }
+    /// A file with one profile `a`: a valid endpoint and model plus `fields`.
+    fn profile(fields: Value) -> Value {
+        let mut profile = json!({"endpoint": "https://provider.invalid/x", "model": "m"});
+        profile
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        json!({"profiles": {"a": profile}})
     }
 
     #[test]
@@ -664,11 +666,7 @@ mod tests {
         let fallback = config(file).unwrap();
         assert_eq!(fallback.name, "second");
         assert_eq!(fallback.profile.model, "two");
-        let single = config(json!({
-            "profiles": {"only": {"endpoint": "https://only.invalid/v1/chat/completions", "model": "m"}},
-        }))
-        .unwrap();
-        assert_eq!(single.name, "only");
+        assert_eq!(config(profile(json!({}))).unwrap().name, "a");
     }
 
     #[test]
@@ -680,53 +678,38 @@ mod tests {
             },
         });
         let choose = |profile: Option<&str>| {
-            Config::from_file(
-                serde_json::from_value(file.clone()).unwrap(),
-                profile,
-                None,
-                Path::new("/tmp"),
-            )
-            .err()
-            .unwrap()
-            .name()
+            let file = serde_json::from_value(file.clone()).unwrap();
+            Config::from_file(file, profile, None, Path::new("/tmp"))
+                .err()
+                .unwrap()
+                .name()
         };
         assert_eq!(choose(None), "MissingProfile");
         assert_eq!(choose(Some("three")), "UnknownProfile");
         assert_eq!(choose(Some("bad name")), "InvalidProfile");
+        let one = json!({"endpoint": "https://x.invalid/a", "model": "m"});
         assert_eq!(
-            config(
-                json!({"profiles": {"bad name": {"endpoint": "https://x.invalid/a", "model": "m"}}})
-            )
-            .err()
-            .unwrap()
-            .name(),
+            error(json!({"profiles": {"bad name": one}})),
             "InvalidProfile"
         );
         assert_eq!(
-            config(json!({"default": "gone", "profiles": {"one": {"endpoint": "https://x.invalid/a", "model": "m"}}}))
-                .err()
-                .unwrap()
-                .name(),
+            error(json!({"default": "gone", "profiles": {"one": one}})),
             "UnknownProfile"
         );
+        assert_eq!(error(json!({"profiles": {}})), "MissingProfile");
         assert_eq!(
-            config(json!({"profiles": {}})).err().unwrap().name(),
-            "MissingProfile"
-        );
-        assert_eq!(
-            config(json!({"profiles": {"one": {"endpoint": "https://x.invalid/a", "model": "m"}}, "endpoint": "https://x.invalid/a"}))
-                .err()
-                .unwrap()
-                .name(),
+            error(json!({"profiles": {"one": one}, "endpoint": "https://x.invalid/a"})),
             "InvalidJson"
         );
     }
 
     #[test]
     fn extra_body_is_bounded_and_cannot_replace_harness_fields() {
-        one(json!({"provider": {"only": ["inference-net"]}, "metadata": {"trace": "t"}})).unwrap();
-        one(json!({})).unwrap();
-        for extra in [
+        let extra = |extra: Value| config(profile(json!({"extra_body": extra})));
+        extra(json!({"provider": {"only": ["inference-net"]}, "metadata": {"trace": "t"}}))
+            .unwrap();
+        extra(json!({})).unwrap();
+        for body in [
             json!({"model": "other"}),
             json!({"messages": []}),
             json!({"stream": false}),
@@ -738,39 +721,23 @@ mod tests {
             json!({"key": "x".repeat(5000)}),
         ] {
             assert_eq!(
-                one(extra.clone()).err().unwrap().name(),
+                extra(body.clone()).err().unwrap().name(),
                 "InvalidExtraBody",
-                "{extra}"
+                "{body}"
             );
         }
-        let responses = config(json!({
-            "profiles": {"fixture": {
-                "endpoint": "https://provider.invalid/v1/responses",
-                "model": "m",
-                "wire": "openai_responses",
-                "extra_body": {"input": []},
-            }},
-        }));
-        assert_eq!(responses.err().unwrap().name(), "InvalidExtraBody");
-        let reasoning = config(json!({
-            "profiles": {"fixture": {
-                "endpoint": "https://provider.invalid/v1/responses",
-                "model": "m",
-                "wire": "openai_responses",
-                "extra_body": {"reasoning": {"effort": "high"}},
-            }},
-        }));
-        assert_eq!(reasoning.err().unwrap().name(), "InvalidExtraBody");
-        let oauth = config(json!({
-            "profiles": {"fixture": {
-                "endpoint": CODEX_ENDPOINT,
-                "model": "m",
-                "wire": "openai_responses",
-                "auth_dir": "/tmp/auth",
-                "extra_body": {"provider": {}},
-            }},
-        }));
-        assert_eq!(oauth.err().unwrap().name(), "InvalidOAuthConfig");
+        let responses = |extra: Value| {
+            let fields = json!({"wire": "openai_responses", "extra_body": extra});
+            error(profile(fields))
+        };
+        assert_eq!(responses(json!({"input": []})), "InvalidExtraBody");
+        assert_eq!(
+            responses(json!({"reasoning": {"effort": "high"}})),
+            "InvalidExtraBody"
+        );
+        let oauth = json!({"endpoint": CODEX_ENDPOINT, "wire": "openai_responses",
+            "auth_dir": "/tmp/auth", "extra_body": {"provider": {}}});
+        assert_eq!(error(profile(oauth)), "InvalidOAuthConfig");
     }
 
     #[test]
@@ -787,41 +754,26 @@ mod tests {
             ("max", Effort::Max),
         ] {
             assert_eq!(Effort::parse(text), Some(effort));
-            let cfg = config(json!({"profiles": {"a": {
-                "endpoint": "https://provider.invalid/x",
-                "model": "m",
-                "reasoning_effort": text,
-            }}}))
-            .unwrap();
+            let cfg = config(profile(json!({"reasoning_effort": text}))).unwrap();
             assert_eq!(cfg.profile.reasoning_effort, Some(effort));
         }
         assert_eq!(Effort::parse("extreme"), None);
         assert_eq!(
-            config(json!({"profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": "m", "reasoning_effort": "extreme"}}}))
-                .err()
-                .unwrap()
-                .name(),
+            error(profile(json!({"reasoning_effort": "extreme"}))),
             "InvalidJson"
         );
         assert_eq!(
-            config(
-                json!({"profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": "m"}}})
-            )
-            .unwrap()
-            .profile
-            .reasoning_effort,
+            config(profile(json!({}))).unwrap().profile.reasoning_effort,
             None
         );
     }
 
     #[test]
     fn effort_allowlist_bounds_the_picker_and_overrides() {
-        let mut cfg = config(json!({"profiles": {"a": {
-            "endpoint": "https://provider.invalid/x",
-            "model": "m",
+        let mut cfg = config(profile(json!({
             "reasoning_effort": "low",
             "reasoning_efforts": ["default", "low", "high"],
-        }}}))
+        })))
         .unwrap();
         assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
         cfg.set_effort(Effort::High).unwrap();
@@ -830,87 +782,56 @@ mod tests {
             cfg.set_effort(Effort::Max).unwrap_err().name(),
             "InvalidEffort"
         );
-        let full = config(
-            json!({"profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": "m"}}}),
-        )
-        .unwrap();
-        assert_eq!(full.efforts(), &Effort::ALL);
-        for profile in [
+        assert_eq!(config(profile(json!({}))).unwrap().efforts(), &Effort::ALL);
+        for fields in [
             json!({"reasoning_efforts": []}),
             json!({"reasoning_efforts": ["low", "low"]}),
             json!({"reasoning_effort": "max", "reasoning_efforts": ["low", "high"]}),
         ] {
-            let mut profile = profile.as_object().unwrap().clone();
-            profile.insert("endpoint".into(), json!("https://provider.invalid/x"));
-            profile.insert("model".into(), json!("m"));
-            assert_eq!(
-                config(json!({"profiles": {"a": profile}}))
-                    .err()
-                    .unwrap()
-                    .name(),
-                "InvalidConfig"
-            );
+            assert_eq!(error(profile(fields)), "InvalidConfig");
         }
     }
 
     #[test]
     fn cost_rates_are_bounded_and_optional() {
-        let cfg = config(json!({"profiles": {"a": {
-            "endpoint": "https://provider.invalid/x",
-            "model": "m",
-            "cost": {
-                "input_usd_per_million": 1.0,
-                "output_usd_per_million": 2.0,
-                "cache_read_usd_per_million": 0.1,
-                "cache_write_usd_per_million": 1.0,
-            },
-        }}}))
+        let cost = |cost: Value| config(profile(json!({"cost": cost})));
+        let cfg = cost(json!({
+            "input_usd_per_million": 1.0,
+            "output_usd_per_million": 2.0,
+            "cache_read_usd_per_million": 0.1,
+            "cache_write_usd_per_million": 1.0,
+        }))
         .unwrap();
         assert_eq!(
             cfg.profile.cost.unwrap().cache_read_usd_per_million,
             Some(0.1)
         );
-        let minimal = config(json!({"profiles": {"a": {
-            "endpoint": "https://provider.invalid/x",
-            "model": "m",
-            "cost": {"input_usd_per_million": 0.0, "output_usd_per_million": 0.0},
-        }}}))
-        .unwrap();
+        let minimal = cost(json!({"input_usd_per_million": 0.0, "output_usd_per_million": 0.0}));
         assert_eq!(
-            minimal.profile.cost.unwrap().cache_write_usd_per_million,
+            minimal
+                .unwrap()
+                .profile
+                .cost
+                .unwrap()
+                .cache_write_usd_per_million,
             None
         );
-        for cost in [
-            json!({"input_usd_per_million": -1.0, "output_usd_per_million": 1.0}),
-            json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "cache_read_usd_per_million": -0.1}),
+        for (rates, name) in [
+            (
+                json!({"input_usd_per_million": -1.0, "output_usd_per_million": 1.0}),
+                "InvalidConfig",
+            ),
+            (
+                json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "cache_read_usd_per_million": -0.1}),
+                "InvalidConfig",
+            ),
+            (json!({"input_usd_per_million": 1.0}), "InvalidJson"),
+            (
+                json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "unknown": 1}),
+                "InvalidJson",
+            ),
         ] {
-            assert_eq!(
-                config(json!({"profiles": {"a": {
-                    "endpoint": "https://provider.invalid/x",
-                    "model": "m",
-                    "cost": cost,
-                }}}))
-                .err()
-                .unwrap()
-                .name(),
-                "InvalidConfig"
-            );
-        }
-        for cost in [
-            json!({"input_usd_per_million": 1.0}),
-            json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "unknown": 1}),
-        ] {
-            assert_eq!(
-                config(json!({"profiles": {"a": {
-                    "endpoint": "https://provider.invalid/x",
-                    "model": "m",
-                    "cost": cost,
-                }}}))
-                .err()
-                .unwrap()
-                .name(),
-                "InvalidJson"
-            );
+            assert_eq!(cost(rates.clone()).err().unwrap().name(), name, "{rates}");
         }
     }
 
@@ -931,40 +852,27 @@ mod tests {
         assert!(cfg.file.allow_http);
         assert!(cfg.file.allow_http_credentials);
         assert_eq!(cfg.file.policy, Some(PathBuf::from("/tmp/policy.json")));
-        assert_eq!(
-            Config::from_file(
-                serde_json::from_value(json!({
-                    "profiles": {
-                        "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "credential": "provider"},
-                        "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_env": "KEY"},
-                    },
-                }))
-                .unwrap(),
-                Some("a"),
-                None,
-                Path::new("/tmp"),
-            )
-            .unwrap()
-            .profile
-            .credential
-            .as_deref(),
-            Some("provider")
-        );
+        let file = json!({
+            "profiles": {
+                "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "credential": "provider"},
+                "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_env": "KEY"},
+            },
+        });
+        let file = serde_json::from_value(file).unwrap();
+        let cfg = Config::from_file(file, Some("a"), None, Path::new("/tmp")).unwrap();
+        assert_eq!(cfg.profile.credential.as_deref(), Some("provider"));
         for bad in [
-            json!({"profiles": {"a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "credential": "provider", "api_key_env": "KEY"}}}),
-            json!({"profiles": {"a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_env": "bad name"}}}),
-            json!({"profiles": {"a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "max_tokens": 0}}}),
-            json!({"profiles": {"a": {"endpoint": "ftp://provider.invalid/x", "model": "m"}}}),
-            json!({"profiles": {"a": {"endpoint": "http://provider.invalid/x", "model": "m", "credential": "provider"}}}),
-            json!({"profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": ""}}}),
+            json!({"credential": "provider", "api_key_env": "KEY"}),
+            json!({"api_key_env": "bad name"}),
+            json!({"max_tokens": 0}),
+            json!({"endpoint": "ftp://provider.invalid/x"}),
+            json!({"endpoint": "http://provider.invalid/x", "credential": "provider"}),
+            json!({"model": ""}),
         ] {
-            assert!(config(bad.clone()).is_err(), "{bad}");
+            assert!(config(profile(bad.clone())).is_err(), "{bad}");
         }
         assert_eq!(
-            config(json!({"profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": "m", "max_tokens": 65537}}}))
-                .err()
-                .unwrap()
-                .name(),
+            error(profile(json!({"max_tokens": 65537}))),
             "InvalidConfig"
         );
     }
@@ -999,21 +907,19 @@ mod tests {
     #[test]
     fn context_tokens_are_bounded_and_explicit_cwd_is_relative_to_the_file() {
         let profile = |tokens: u64| {
-            json!({"profiles": {"p": {"endpoint": "https://p.invalid/v1/chat/completions",
-                "model": "m", "context_tokens": tokens}}, "cwd": "."})
+            let mut file = profile(json!({"context_tokens": tokens}));
+            file["cwd"] = json!(".");
+            file
         };
         let cfg = config(profile(200_000)).unwrap();
         assert_eq!(cfg.profile.context_tokens, Some(200_000));
         assert_eq!(cfg.cwd, Path::new("/tmp"));
         for tokens in [0, 1_000_000_001] {
-            assert_eq!(
-                config(profile(tokens)).err().unwrap().name(),
-                "InvalidConfig"
-            );
+            assert_eq!(error(profile(tokens)), "InvalidConfig");
         }
         let mut empty = profile(1);
         empty["cwd"] = json!("");
-        assert_eq!(config(empty).err().unwrap().name(), "InvalidConfig");
+        assert_eq!(error(empty), "InvalidConfig");
     }
 
     #[test]
