@@ -13,7 +13,7 @@ use crate::{
     http::{Client, Exchange, Request},
     json,
     policy::{self, Action, Approval, Decision, Policy},
-    private, responses,
+    responses,
     session::{Header, Session},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -588,18 +588,12 @@ fn headers(
     } else {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
         if let Some(name) = &cfg.credential {
-            let store = private::Store::open(&config::Paths::discover()?.credentials, false, flag)
-                .map_err(|error| {
-                    if error.name() == "FileNotFound" {
-                        Error::new("MissingCredential")
-                    } else {
-                        error
-                    }
-                })?;
-            let (key, origin) = credentials::entry(&store, name)?;
-            if !config::same_origin(&origin, &cfg.endpoint)? {
-                return Err(Error::new("CredentialEndpointMismatch"));
-            }
+            let key = credentials::key(
+                &config::Paths::discover()?.credentials,
+                name,
+                &cfg.endpoint,
+                flag,
+            )?;
             headers.push(("authorization".into(), format!("Bearer {key}")));
         } else if let Some(name) = &cfg.api_key_env {
             let key = std::env::var(name).map_err(|_| Error::new("MissingCredential"))?;
