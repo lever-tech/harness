@@ -83,12 +83,16 @@ below the history.
 | `/profile NAME` | Switch profile; `/profile` alone opens the picker |
 | Ctrl-E | Choose reasoning effort; Enter selects, Esc cancels |
 | `/effort VALUE` | Set reasoning effort (`default`/`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
+| `/new` | Start a new session in the current directory; the previous one stays on disk |
 | Left/Right, Home/End, Backspace/Delete, Ctrl-U | Edit input |
 | Ctrl-C | Cancel the active turn; exit when idle |
 | Ctrl-D on empty input | Exit, canceling and joining active work |
 
-Trimmed input that is exactly `/profile` or `/effort` or starts with either plus
-a space is a command, not a prompt. Switching profiles reloads the configuration
+Trimmed input that is exactly `/profile`, `/effort`, or `/new`, or starts with
+`/profile` or `/effort` plus a space, is a command, not a prompt. `/new` takes
+no argument: it starts a fresh session with the current profile and working
+directory, leaving the previous session on disk, and nothing is written until
+the next turn. Switching profiles reloads the configuration
 file, so edits apply without a restart. The working directory belongs to the
 session, not the profile: a reload never moves it, and a switch that changes the
 session identity (endpoint, model, wire, instructions, or shell) starts a new
@@ -227,11 +231,12 @@ must match the recorded session header.
 existing session is locked, validated, and continued. Use the same path to
 continue, or a new path to start another conversation. There is no implicit
 "latest session," resume switch, or retry of the previous turn. Repeating a
-prompt submits it again. Each invocation has its own `max_steps` budget.
+prompt submits it again. A turn runs until the model stops calling tools, a call
+requires approval, or the run fails; there is no fixed model-request budget.
 
 Continuation requires a closed turn, ordered results for every tool call, and
-all referenced artifacts. A closed approval stop, step limit, or recorded failure
-can qualify; success is not required. Busy, empty, damaged, incomplete, or
+all referenced artifacts. A closed approval stop or recorded failure can
+qualify; success is not required. Busy, empty, damaged, incomplete, or
 incompatible existing sessions are rejected without appending a new message or
 starting inference/tools. No fallback to a fresh conversation or silent repair.
 
@@ -574,8 +579,7 @@ when unknown.
 
 | Bound | Default / maximum |
 | --- | --- |
-| `max_steps` | 16 / 128 model requests |
-| `retry_max` / backoff | 0 / 8 retries; 1–600000 ms, capped per step |
+| `retry_max` / backoff | 0 / 8 retries; 1–600000 ms, capped per retry |
 | `max_tokens` | Chat 4096 / 65536; optional for API/local Responses; forbidden for ChatGPT auth |
 | `request_timeout_ms` | 120000 / 600000 |
 | `command_timeout_ms` | 60000 / 300000; tool override up to 300000 |
@@ -641,7 +645,6 @@ a turn can leave an incomplete session, not an automatically recoverable one.
 | 2 | Invalid invocation |
 | 3 | Policy check denied |
 | 4 | Approval required |
-| 5 | Model-request step limit |
 | 130 | Observed cancellation |
 
 Required output failures are non-success. During headless prompt input,

@@ -965,6 +965,25 @@ fn switch(
     Ok(())
 }
 
+/// Start a fresh session with the current profile and working directory. The
+/// previous session stays on disk; nothing is written until the next turn.
+fn new_session(cfg: &Config, path: &mut PathBuf, view: &mut View) -> Result<()> {
+    let sessions = path.parent().ok_or(Error::new("InvalidPath"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(sessions)?;
+    crate::private::Directory::open(sessions)?;
+    *path = sessions.join(crate::auth::random()?);
+    view.adopt(&[], UsageTotal::default())?;
+    view.note(format!(
+        "Session: {} · profile {}",
+        path.display(),
+        cfg.profile
+    ));
+    Ok(())
+}
+
 /// Adopt a listed session: its recorded working directory, identity, and
 /// validated history. Nothing is written until the next turn.
 fn resume(
@@ -1189,7 +1208,7 @@ pub fn run(
         view.adopt(&history.messages, history.usage)?;
     }
     if view.entries.is_empty() {
-        view.note("Enter sends · Alt-Enter newline · Tab selects commands · click/Enter expands\nPgUp/PgDn or wheel scroll · Ctrl-End latest · Ctrl-P opens the profile/session/effort menu\nCtrl-E or /effort VALUE picks reasoning effort · Ctrl-C cancels/exits");
+        view.note("Enter sends · Alt-Enter newline · Tab selects commands · click/Enter expands\nPgUp/PgDn or wheel scroll · Ctrl-End latest · Ctrl-P opens the profile/session/effort menu\nCtrl-E or /effort VALUE picks reasoning effort · /new starts a session · Ctrl-C cancels/exits");
     }
     view.note(format!(
         "Session: {} · profile {}",
@@ -1608,6 +1627,11 @@ fn interact(
                                 } else {
                                     status = Error::new("InvalidEffort").name().into();
                                 }
+                            } else if command == "/new" {
+                                status = match new_session(cfg, path, view) {
+                                    Ok(()) => String::new(),
+                                    Err(error) => error.name().into(),
+                                };
                             } else {
                                 worker =
                                     Some(Worker::start(cfg.clone(), path.clone(), text.clone())?);
