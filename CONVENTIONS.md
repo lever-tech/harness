@@ -16,8 +16,9 @@ must justify its code, context, and maintenance cost.
 - Keep token refresh, session append, and `init` writes separate: their
   guarantees differ.
 - The UI is inline: the terminal owns scrollback, search, and copy. Keep its
-  logic in plain state (`ui/state.rs`: keys in, lines out) tested without a
-  terminal; pty tests cover only what needs one.
+  logic in plain state (`ui/state.rs`: keys in, lines out; `ui/editor.rs`: the
+  vim grammar over one text buffer) tested without a terminal; pty tests cover
+  only what needs one. Follow vim where a key exists; add no key vim lacks.
 - Validate external data with errors; assert only internal invariants. Bound
   every retained buffer and operation, and test each limit.
 - Never leak credentials through errors, logs, argv, or child environments.

@@ -1,5 +1,6 @@
 //! The inline terminal UI. Finished lines go to the terminal's own scrollback;
 //! only the prompt, running calls, and the status line are redrawn.
+mod editor;
 mod state;
 
 use crate::{
@@ -797,9 +798,9 @@ impl Ui<'_> {
         let read = || -> Result<String> {
             let mut bytes = Vec::new();
             std::fs::File::open(path)?
-                .take(state::INPUT_LIMIT as u64 + 1)
+                .take(editor::INPUT_LIMIT as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            if bytes.len() > state::INPUT_LIMIT {
+            if bytes.len() > editor::INPUT_LIMIT {
                 return Err(Error::new("InputLimit"));
             }
             String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
