@@ -63,7 +63,7 @@ impl Pty {
                 0
             );
         }
-        let before = termios(&slave);
+        let before = termios(&master);
         let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
         command
             .args(args)
@@ -87,7 +87,7 @@ impl Pty {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) == -1 {
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -185,7 +185,7 @@ impl Pty {
     }
     fn finish(&mut self, code: i32) {
         assert_eq!(self.wait_code(), code, "{}", self.output);
-        let after = termios(&self.slave);
+        let after = termios(&self.master);
         assert_eq!(after.c_lflag, self.before.c_lflag, "raw mode not restored");
         assert_eq!(after.c_iflag, self.before.c_iflag);
         assert_eq!(after.c_oflag, self.before.c_oflag);
