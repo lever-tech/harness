@@ -83,12 +83,7 @@ fn init_writes_an_ask_only_starter_and_never_overwrites() {
         )
     };
     let first = init();
-    assert_eq!(
-        first.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
+    support::succeeded(&first);
     assert!(String::from_utf8_lossy(&first.stdout).contains("harness auth add main"));
     let written = fs::read(dir.join("config.json")).unwrap();
     for name in ["config.json", "policy.json"] {
@@ -226,12 +221,7 @@ fn run_merges_extra_body_into_the_request() {
         ])
         .env("XDG_STATE_HOME", tmp.path().join("state"));
     let output = output(&mut command);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    support::succeeded(&output);
     let captured = peer.finish();
     let sent: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
     assert_eq!(sent["model"], "test-model");
@@ -382,12 +372,7 @@ fn profile_selection_is_explicit_and_unknown_profiles_fail() {
         ])
         .env("XDG_STATE_HOME", tmp.path().join("state"));
     let run_output = output(&mut run_command);
-    assert_eq!(
-        run_output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&run_output.stderr)
-    );
+    support::succeeded(&run_output);
     let captured = peer.finish();
     let sent: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
     assert_eq!(sent["model"], "model-second");
