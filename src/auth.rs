@@ -4,22 +4,20 @@ use crate::{
     error::{Error, Result},
     http::{Client, Exchange, Request},
     json::{self, text},
-    private::{self, Directory},
+    private::Store,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
-    io::{Read, Write},
-    os::unix::fs::DirBuilderExt,
     path::Path,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const ISSUER: &str = "https://auth.openai.com";
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const RECORD_LIMIT: usize = 32 * 1024;
+const FILE: &str = "credentials.json";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -82,82 +80,17 @@ pub fn token(value: &str) -> Result<()> {
         Ok(())
     }
 }
-pub fn random() -> Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| Error::new("RandomFailed"))?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+fn load(store: &Store) -> Result<Record> {
+    let bytes = store
+        .read(FILE, RECORD_LIMIT)?
+        .ok_or(Error::new("LoginRequired"))?;
+    let record: Record = json::parse(&bytes)?;
+    record.validate()?;
+    Ok(record)
 }
-
-pub struct Store {
-    dir: Directory,
-    _lock: File,
-}
-impl Store {
-    pub fn open(path: &Path, create: bool, flag: &Flag) -> Result<Self> {
-        cancel::check(flag)?;
-        if create {
-            match fs::DirBuilder::new().mode(0o700).create(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let dir = Directory::open(path)?;
-        let lock = if create {
-            match dir.file("lock", true, true) {
-                Ok(file) => file,
-                Err(e) if e.name() == "PathAlreadyExists" => dir.file("lock", false, true)?,
-                Err(e) => return Err(e),
-            }
-        } else {
-            dir.file("lock", false, true)?
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !private::lock(&lock, true)? {
-            if Instant::now() >= deadline {
-                return Err(Error::new("AuthBusy"));
-            }
-            cancel::sleep(flag, Duration::from_millis(5))?;
-        }
-        cancel::check(flag)?;
-        Ok(Self { dir, _lock: lock })
-    }
-    fn load(&self) -> Result<Record> {
-        let file = self
-            .dir
-            .file("credentials.json", false, false)
-            .map_err(|e| {
-                if e.name() == "FileNotFound" {
-                    Error::new("LoginRequired")
-                } else {
-                    e
-                }
-            })?;
-        let mut bytes = Vec::new();
-        file.take((RECORD_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > RECORD_LIMIT {
-            return Err(Error::new("CredentialLimit"));
-        }
-        let record: Record = json::parse(&bytes)?;
-        record.validate()?;
-        Ok(record)
-    }
-    pub fn save(&self, record: &Record) -> Result<()> {
-        record.validate()?;
-        let bytes = json::encode(record, RECORD_LIMIT - 1)?;
-        let name = format!("credentials-{}.tmp", random()?);
-        let mut file = self.dir.file(&name, true, true)?;
-        let result: Result<()> = (|| {
-            file.write_all(&bytes)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            self.dir.rename(&name, "credentials.json")?;
-            self.dir.sync()
-        })();
-        let _ = self.dir.remove(&name);
-        result
-    }
+pub fn save(store: &Store, record: &Record) -> Result<()> {
+    record.validate()?;
+    store.write(FILE, &json::encode(record, RECORD_LIMIT - 1)?)
 }
 pub fn from_tokens(bytes: &[u8], previous: Option<&Record>) -> Result<Record> {
     let tokens = json::value(bytes)?;
@@ -252,7 +185,7 @@ pub fn credential(client: &Client, path: &Path, flag: &Flag) -> Result<Record> {
 }
 fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Result<Record> {
     let store = Store::open(path, false, flag)?;
-    let mut old = store.load()?;
+    let mut old = load(&store)?;
     if old.state != State::Ready {
         return Err(Error::new("AuthRefreshUncertain"));
     }
@@ -265,7 +198,7 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
         RECORD_LIMIT,
     )?;
     old.state = State::Refreshing;
-    store.save(&old)?;
+    save(&store, &old)?;
     let mut exchange = Exchange::default();
     let bytes = post(
         client,
@@ -288,9 +221,7 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
     if !fresh.usable()? {
         return Err(Error::new("InvalidCredential"));
     }
-    store
-        .save(&fresh)
-        .map_err(|_| Error::new("AuthSaveUncertain"))?;
+    save(&store, &fresh).map_err(|_| Error::new("AuthSaveUncertain"))?;
     Ok(fresh)
 }
 
@@ -313,11 +244,11 @@ mod tests {
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag).unwrap();
-        store.save(&record()).unwrap();
-        assert_eq!(store.load().unwrap().account_id, "fixture");
+        save(&store, &record()).unwrap();
+        assert_eq!(load(&store).unwrap().account_id, "fixture");
         let mut uncertain = record();
         uncertain.state = State::Refreshing;
-        store.save(&uncertain).unwrap();
+        save(&store, &uncertain).unwrap();
         drop(store);
         assert_eq!(
             credential(&Client::new(None, false).unwrap(), &path, &flag)
@@ -329,21 +260,24 @@ mod tests {
     }
     #[test]
     fn rejects_symlinks_and_shared_modes() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag).unwrap();
-        store.save(&record()).unwrap();
+        save(&store, &record()).unwrap();
         fs::set_permissions(
             path.join("credentials.json"),
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        assert!(store.load().is_err());
+        assert!(load(&store).is_err());
         fs::remove_file(path.join("credentials.json")).unwrap();
         symlink("lock", path.join("credentials.json")).unwrap();
-        assert!(store.load().is_err());
+        assert!(load(&store).is_err());
     }
 
     fn grant(account: &str, expires: u64, refresh: &str) -> Vec<u8> {
@@ -359,7 +293,7 @@ mod tests {
     fn expired_store(path: &Path) {
         let store = Store::open(path, true, &Flag::new(false)).unwrap();
         let record = from_tokens(&grant("fixture", 1, "old-refresh"), None).unwrap();
-        store.save(&record).unwrap();
+        save(&store, &record).unwrap();
     }
 
     #[test]
@@ -394,7 +328,7 @@ mod tests {
             let result = credential_at(&client, &path, &flag, &peer.url);
             assert_eq!(result.is_ok(), mode == "success", "{mode}");
             let store = Store::open(&path, false, &flag).unwrap();
-            let saved = store.load().unwrap();
+            let saved = load(&store).unwrap();
             assert_eq!(saved.state == State::Ready, mode == "success");
             drop(store);
             if mode != "success" {
@@ -439,7 +373,7 @@ mod tests {
 
     #[test]
     fn refresh_marker_precedes_request_and_save_failure_stays_uncertain() {
-        use std::{net::TcpListener, os::unix::fs::PermissionsExt};
+        use std::{fs, io::Write, net::TcpListener, os::unix::fs::PermissionsExt, time::Duration};
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("auth");
         expired_store(&path);
@@ -472,6 +406,6 @@ mod tests {
             assert_eq!(result.err().unwrap().name(), "AuthSaveUncertain");
         });
         let store = Store::open(&path, false, &Flag::new(false)).unwrap();
-        assert!(store.load().unwrap().state == State::Refreshing);
+        assert!(load(&store).unwrap().state == State::Refreshing);
     }
 }

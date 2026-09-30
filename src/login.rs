@@ -1,10 +1,11 @@
 //! ChatGPT device authorization. Endpoints are fixed outside unit tests.
 use crate::{
-    auth::{self, Store},
+    auth,
     cancel::{self, Flag},
     error::{Error, Result},
     http::{Client, Exchange},
     json::{self, text},
+    private::Store,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
@@ -46,9 +47,7 @@ fn login_at(path: &Path, out: &mut dyn Write, flag: &Flag, issuer: &str) -> Resu
     if !record.usable()? {
         return Err(Error::new("InvalidCredential"));
     }
-    store
-        .save(&record)
-        .map_err(|_| Error::new("AuthSaveUncertain"))?;
+    auth::save(&store, &record).map_err(|_| Error::new("AuthSaveUncertain"))?;
     writeln!(
         out,
         "Login saved in the explicitly selected private auth directory."

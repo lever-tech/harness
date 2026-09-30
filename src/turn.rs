@@ -12,7 +12,7 @@ use crate::{
     executor::{self, Options},
     http::{Client, Exchange, Request},
     policy::{self, Action, Approval, Decision, Policy},
-    responses,
+    private, responses,
     session::{Header, Session},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -591,17 +591,15 @@ fn headers(
     } else {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
         if let Some(name) = &cfg.credential {
-            let store =
-                credentials::Store::open(&config::Paths::discover()?.credentials, false, flag)
-                    .map_err(|error| {
-                        if error.name() == "FileNotFound" {
-                            Error::new("MissingCredential")
-                        } else {
-                            error
-                        }
-                    })?;
-            let key = store.key(name)?;
-            let origin = store.endpoint(name)?;
+            let store = private::Store::open(&config::Paths::discover()?.credentials, false, flag)
+                .map_err(|error| {
+                    if error.name() == "FileNotFound" {
+                        Error::new("MissingCredential")
+                    } else {
+                        error
+                    }
+                })?;
+            let (key, origin) = credentials::entry(&store, name)?;
             if !config::same_origin(&origin, &cfg.endpoint)? {
                 return Err(Error::new("CredentialEndpointMismatch"));
             }

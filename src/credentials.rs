@@ -2,24 +2,21 @@
 //! one key to one endpoint origin; keys never reach config, sessions, logs, or
 //! argv. One cooperating writer holds the store lock.
 use crate::{
-    auth,
-    cancel::{self, Flag},
-    config,
+    auth, cancel, config,
     error::{Error, Result},
     json,
-    private::{self, Directory},
+    private::Store,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::File,
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt},
+        unix::fs::{FileTypeExt, OpenOptionsExt},
     },
     path::Path,
-    time::{Duration, Instant},
 };
 
 pub const STORE_FILE: &str = "keys.json";
@@ -27,7 +24,6 @@ pub const STORE_LIMIT: usize = 64 * 1024;
 const MAX_PROVIDERS: usize = 64;
 const MAX_NAME: usize = 64;
 const MAX_SECRET: usize = 4096;
-const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -80,114 +76,43 @@ impl Keys {
     }
 }
 
-pub struct Store {
-    dir: Directory,
-    _lock: File,
+fn load(store: &Store) -> Result<Keys> {
+    let Some(bytes) = store.read(STORE_FILE, STORE_LIMIT)? else {
+        return Ok(Keys::default());
+    };
+    let keys: Keys = json::parse(&bytes).map_err(|_| Error::new("InvalidCredentialStore"))?;
+    keys.validate()?;
+    Ok(keys)
 }
 
-impl Store {
-    pub fn open(path: &Path, create: bool, flag: &Flag) -> Result<Self> {
-        cancel::check(flag)?;
-        if create {
-            let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            match fs::DirBuilder::new().mode(0o700).create(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let dir = Directory::open(path)?;
-        let lock = match dir.file("lock", create, true) {
-            Ok(file) => file,
-            Err(e) if create && e.name() == "PathAlreadyExists" => dir.file("lock", false, true)?,
-            Err(e) => return Err(e),
-        };
-        let deadline = Instant::now() + LOCK_WAIT;
-        while !private::lock(&lock, true)? {
-            if Instant::now() >= deadline {
-                return Err(Error::new("CredentialStoreBusy"));
-            }
-            cancel::sleep(flag, Duration::from_millis(5))?;
-        }
-        cancel::check(flag)?;
-        Ok(Self { dir, _lock: lock })
+pub fn insert(store: &Store, name: &str, key: &str, endpoint: &str) -> Result<()> {
+    if !valid_name(name) {
+        return Err(Error::new("InvalidCredentialStore"));
     }
+    auth::token(key)?;
+    config::credential_endpoint(endpoint)?;
+    let mut keys = load(store)?;
+    keys.providers.insert(
+        name.into(),
+        Entry {
+            key: key.into(),
+            endpoint: endpoint.into(),
+        },
+    );
+    keys.validate()?;
+    store.write(STORE_FILE, &json::encode(&keys, STORE_LIMIT - 1)?)
+}
 
-    fn load(&self) -> Result<Keys> {
-        let file = match self.dir.file(STORE_FILE, false, false) {
-            Ok(file) => file,
-            Err(e) if e.name() == "FileNotFound" => return Ok(Keys::default()),
-            Err(e) => return Err(e),
-        };
-        let mut bytes = Vec::new();
-        file.take((STORE_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > STORE_LIMIT {
-            return Err(Error::new("CredentialLimit"));
-        }
-        let keys: Keys = json::parse(&bytes).map_err(|_| Error::new("InvalidCredentialStore"))?;
-        keys.validate()?;
-        Ok(keys)
+/// The stored key and the endpoint origin it is bound to.
+pub fn entry(store: &Store, name: &str) -> Result<(String, String)> {
+    if !valid_name(name) {
+        return Err(Error::new("InvalidCredentialStore"));
     }
-
-    fn save(&self, keys: &Keys) -> Result<()> {
-        keys.validate()?;
-        let bytes = json::encode(keys, STORE_LIMIT - 1)?;
-        let name = format!("keys-{}.tmp", auth::random()?);
-        let mut file = self.dir.file(&name, true, true)?;
-        let result: Result<()> = (|| {
-            file.write_all(&bytes)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            self.dir.rename(&name, STORE_FILE)?;
-            self.dir.sync()
-        })();
-        let _ = self.dir.remove(&name);
-        result
-    }
-
-    pub fn insert(&self, name: &str, key: &str, endpoint: &str) -> Result<()> {
-        if !valid_name(name) {
-            return Err(Error::new("InvalidCredentialStore"));
-        }
-        auth::token(key)?;
-        config::credential_endpoint(endpoint)?;
-        let mut keys = self.load()?;
-        keys.providers.insert(
-            name.into(),
-            Entry {
-                key: key.into(),
-                endpoint: endpoint.into(),
-            },
-        );
-        self.save(&keys)
-    }
-
-    pub fn key(&self, name: &str) -> Result<String> {
-        if !valid_name(name) {
-            return Err(Error::new("InvalidCredentialStore"));
-        }
-        self.load()?
-            .providers
-            .remove(name)
-            .map(|entry| entry.key)
-            .ok_or(Error::new("MissingCredential"))
-    }
-
-    pub fn endpoint(&self, name: &str) -> Result<String> {
-        if !valid_name(name) {
-            return Err(Error::new("InvalidCredentialStore"));
-        }
-        self.load()?
-            .providers
-            .remove(name)
-            .map(|entry| entry.endpoint)
-            .ok_or(Error::new("MissingCredential"))
-    }
+    load(store)?
+        .providers
+        .remove(name)
+        .map(|entry| (entry.key, entry.endpoint))
+        .ok_or(Error::new("MissingCredential"))
 }
 
 /// Read one secret line from the controlling terminal with echo disabled.
@@ -296,7 +221,7 @@ pub fn add(
     }
     config::credential_endpoint(endpoint)?;
     let replaced = if dir.is_dir() {
-        match Store::open(dir, false, &cancel::CANCELLED)?.key(name) {
+        match entry(&Store::open(dir, false, &cancel::CANCELLED)?, name) {
             Ok(_) => true,
             Err(error) if error.name() == "MissingCredential" => false,
             Err(error) => return Err(error),
@@ -325,7 +250,7 @@ pub fn add(
     }
     let key = key.ok_or(Error::new("InvalidCredential"))?;
     let store = Store::open(dir, true, &cancel::CANCELLED)?;
-    store.insert(name, &key, endpoint)?;
+    insert(&store, name, &key, endpoint)?;
     writeln!(
         out,
         "{} API key for {name}.",
@@ -338,7 +263,10 @@ pub fn add(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
     use tempfile::tempdir;
 
     const KEY: &str = "sk-or-synthetic-secret";
@@ -349,9 +277,11 @@ mod tests {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("state/harness/credentials");
         let store = Store::open(&path, true, &cancel::CANCELLED).unwrap();
-        store.insert("openrouter", KEY, ENDPOINT).unwrap();
-        assert_eq!(store.key("openrouter").unwrap(), KEY);
-        assert_eq!(store.endpoint("openrouter").unwrap(), ENDPOINT);
+        insert(&store, "openrouter", KEY, ENDPOINT).unwrap();
+        assert_eq!(
+            entry(&store, "openrouter").unwrap(),
+            (KEY.into(), ENDPOINT.into())
+        );
         drop(store);
         let dir = fs::metadata(&path).unwrap();
         assert_eq!(dir.mode() & 0o7777, 0o700);
@@ -367,13 +297,13 @@ mod tests {
             0
         );
         let reopened = Store::open(&path, false, &cancel::CANCELLED).unwrap();
-        assert_eq!(reopened.key("openrouter").unwrap(), KEY);
-        assert_eq!(reopened.endpoint("openrouter").unwrap(), ENDPOINT);
-        reopened
-            .insert("openrouter", "sk-or-synthetic-second", ENDPOINT)
-            .unwrap();
         assert_eq!(
-            reopened.key("openrouter").unwrap(),
+            entry(&reopened, "openrouter").unwrap(),
+            (KEY.into(), ENDPOINT.into())
+        );
+        insert(&reopened, "openrouter", "sk-or-synthetic-second", ENDPOINT).unwrap();
+        assert_eq!(
+            entry(&reopened, "openrouter").unwrap().0,
             "sk-or-synthetic-second"
         );
     }
@@ -391,11 +321,7 @@ mod tests {
         );
         let store = Store::open(&path, true, &cancel::CANCELLED).unwrap();
         assert_eq!(
-            store.key("openrouter").err().unwrap().name(),
-            "MissingCredential"
-        );
-        assert_eq!(
-            store.endpoint("openrouter").err().unwrap().name(),
+            entry(&store, "openrouter").err().unwrap().name(),
             "MissingCredential"
         );
     }
@@ -406,12 +332,11 @@ mod tests {
         let path = tmp.path().join("credentials");
         let store = Store::open(&path, true, &cancel::CANCELLED).unwrap();
         for name in ["", ".hidden", "has space", "has/slash"] {
-            assert!(store.insert(name, KEY, ENDPOINT).is_err());
-            assert!(store.key(name).is_err());
-            assert!(store.endpoint(name).is_err());
+            assert!(insert(&store, name, KEY, ENDPOINT).is_err());
+            assert!(entry(&store, name).is_err());
         }
         for key in ["", "has space", "has\nnewline"] {
-            assert!(store.insert("openrouter", key, ENDPOINT).is_err());
+            assert!(insert(&store, "openrouter", key, ENDPOINT).is_err());
         }
         for endpoint in [
             "",
@@ -421,7 +346,7 @@ mod tests {
             "https://provider.invalid/v1?query=1",
             "http://provider.invalid/v1",
         ] {
-            assert!(store.insert("openrouter", KEY, endpoint).is_err());
+            assert!(insert(&store, "openrouter", KEY, endpoint).is_err());
         }
         for record in [
             br#"{"version":2,"providers":{"openrouter":{"key":"sk-or-synthetic"}},"extra":1}"#.as_slice(),
@@ -433,7 +358,7 @@ mod tests {
         ] {
             fs::write(path.join(STORE_FILE), record).unwrap();
             fs::set_permissions(path.join(STORE_FILE), fs::Permissions::from_mode(0o600)).unwrap();
-            assert_eq!(store.load().err().unwrap().name(), "InvalidCredentialStore");
+            assert_eq!(load(&store).err().unwrap().name(), "InvalidCredentialStore");
         }
         for record in [
             br#"{"version":1,"providers":{}}"#.as_slice(),
@@ -442,7 +367,7 @@ mod tests {
             fs::write(path.join(STORE_FILE), record).unwrap();
             fs::set_permissions(path.join(STORE_FILE), fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(
-                store.load().err().unwrap().name(),
+                load(&store).err().unwrap().name(),
                 "UnsupportedCredentialStore"
             );
         }
@@ -536,8 +461,10 @@ mod tests {
         assert_eq!(attempts, 2);
         assert!(!out.windows(7).any(|window| window == b"sk-synt"));
         let store = Store::open(&dir, false, &cancel::CANCELLED).unwrap();
-        assert_eq!(store.key("provider").unwrap(), "sk-synthetic-secret");
-        assert_eq!(store.endpoint("provider").unwrap(), ENDPOINT);
+        assert_eq!(
+            entry(&store, "provider").unwrap(),
+            ("sk-synthetic-secret".into(), ENDPOINT.into())
+        );
         drop(store);
 
         let mut replaced = |_: &str| Ok("sk-synthetic-second".to_string());
@@ -545,7 +472,7 @@ mod tests {
         add(&mut out, &mut replaced, "provider", ENDPOINT, &dir).unwrap();
         assert!(String::from_utf8_lossy(&out).contains("Replaced"));
         let store = Store::open(&dir, false, &cancel::CANCELLED).unwrap();
-        assert_eq!(store.key("provider").unwrap(), "sk-synthetic-second");
+        assert_eq!(entry(&store, "provider").unwrap().0, "sk-synthetic-second");
     }
 
     #[test]
