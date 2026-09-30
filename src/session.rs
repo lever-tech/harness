@@ -31,7 +31,7 @@ const DEBUG_OLD: &str = "debug.1.jsonl";
 /// Two files of this size: the current debug log and the one before it.
 const DEBUG_LIMIT: u64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub endpoint: String,
@@ -63,15 +63,6 @@ impl Header {
             }
         }
         Ok(())
-    }
-    pub fn matches(&self, other: &Self) -> bool {
-        self.endpoint == other.endpoint
-            && self.model == other.model
-            && self.wire == other.wire
-            && self.auth_mode == other.auth_mode
-            && self.cwd == other.cwd
-            && self.shell == other.shell
-            && self.instructions == other.instructions
     }
 }
 
@@ -192,6 +183,7 @@ enum Record {
     Rewind { turns: usize },
 }
 
+#[derive(Default)]
 pub struct History {
     header: Option<Header>,
     pub messages: Vec<Message>,
@@ -216,7 +208,7 @@ impl History {
             return Err(Error::new("MissingArtifact"));
         }
         let header = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
-        if !header.matches(expected) {
+        if header != expected {
             return Err(Error::new("SessionConfigMismatch"));
         }
         Ok(())
@@ -252,29 +244,13 @@ fn scan(
         return Err(Error::new("HistoryLimit"));
     }
     let mut reader = BufReader::new(log);
-    let mut history = History {
-        header: None,
-        messages: Vec::new(),
-        pending: Vec::new(),
-        tool_index: 0,
-        usage: conversation::UsageTotal::default(),
-        turns: 0,
-        responses: 0,
-        incomplete_tail: false,
-        missing_artifacts: 0,
-        bytes: 0,
-        records: 0,
-    };
+    let mut history = History::default();
     let mut transcript = Transcript::default();
     let mut pending = VecDeque::new();
     let mut expected = None;
     loop {
         cancel::check(flag)?;
-        let mut line = Vec::new();
-        let count = reader
-            .by_ref()
-            .take((RECORD_LIMIT + 1) as u64)
-            .read_until(b'\n', &mut line)?;
+        let (count, line) = read_line(&mut reader, RECORD_LIMIT)?;
         if count == 0 {
             break;
         }
@@ -512,12 +488,26 @@ fn validate_result(value: &Value, expected: Option<Expected>) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, out: Option<&mut dyn Write>, flag: &Flag) -> Result<History> {
+/// Open the log under a shared lock: readers never see a turn mid-write.
+fn shared(path: &Path) -> Result<(Directory, File)> {
     let dir = Directory::open(path)?;
-    let mut log = dir.file(LOG, false, false)?;
+    let log = dir.file(LOG, false, false)?;
     if !private::lock(&log, false)? {
         return Err(Error::new("SessionBusy"));
     }
+    Ok((dir, log))
+}
+/// One line of at most `limit` bytes; a longer one is returned cut, so the
+/// caller's size check fails.
+fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<(usize, Vec<u8>)> {
+    let mut line = Vec::new();
+    let count = reader
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut line)?;
+    Ok((count, line))
+}
+fn read(path: &Path, out: Option<&mut dyn Write>, flag: &Flag) -> Result<History> {
+    let (dir, mut log) = shared(path)?;
     scan(&dir, &mut log, out, flag)
 }
 /// Validated, read-only snapshot. Never creates or repairs a session.
@@ -572,17 +562,8 @@ pub fn inspect(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
 /// Read only the first record. Never validates or repairs the rest of the log,
 /// so a damaged tail cannot hide a resumable header from the picker.
 pub fn header(path: &Path) -> Result<Header> {
-    let dir = Directory::open(path)?;
-    let mut log = dir.file(LOG, false, false)?;
-    if !private::lock(&log, false)? {
-        return Err(Error::new("SessionBusy"));
-    }
-    let mut reader = BufReader::new(&mut log);
-    let mut line = Vec::new();
-    let count = reader
-        .by_ref()
-        .take((HEADER_LIMIT + 1) as u64)
-        .read_until(b'\n', &mut line)?;
+    let (_dir, log) = shared(path)?;
+    let (count, line) = read_line(&mut BufReader::new(log), HEADER_LIMIT)?;
     if count == 0 || count > HEADER_LIMIT || line.last() != Some(&b'\n') {
         return Err(Error::new("InvalidSession"));
     }

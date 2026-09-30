@@ -107,11 +107,7 @@ pub fn execute(
     result.status = loop {
         let before = capture.total;
         if let Err(error) = capture.tick(&mut input) {
-            break if error.name() == "OutputLimit" {
-                "output_limit"
-            } else {
-                "capture_failed"
-            };
+            break failed(&error);
         }
         if cancel::check(flag).is_err() {
             break "cancelled";
@@ -138,11 +134,7 @@ pub fn execute(
         if let Err(error) = capture.tick(&mut input)
             && result.status == "exited"
         {
-            result.status = if error.name() == "OutputLimit" {
-                "output_limit"
-            } else {
-                "capture_failed"
-            };
+            result.status = failed(&error);
         }
         if capture.total == before {
             std::thread::sleep(Duration::from_millis(5));
@@ -162,11 +154,7 @@ pub fn execute(
         let before = capture.total;
         if let Err(error) = capture.tick(&mut input) {
             if matches!(result.status, "exited" | "signaled") {
-                result.status = if error.name() == "OutputLimit" {
-                    "output_limit"
-                } else {
-                    "capture_failed"
-                };
+                result.status = failed(&error);
             }
             break;
         }
@@ -310,6 +298,13 @@ fn only_zombie_leader(pid: libc::pid_t) -> bool {
         && exited(pid).unwrap_or(false)
 }
 
+/// The status for a capture that stopped with `error`.
+fn failed(error: &Error) -> &'static str {
+    match error.name() {
+        "OutputLimit" => "output_limit",
+        _ => "capture_failed",
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

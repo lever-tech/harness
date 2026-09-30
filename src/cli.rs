@@ -186,9 +186,6 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     {
         return Err(Error::new("InvalidInvocation"));
     }
-    if spec.command == Command::AuthAdd && result.positional.is_none() {
-        return Err(Error::new("InvalidInvocation"));
-    }
     if result
         .get("model")
         .is_some_and(|model| !config::valid_text(model, 256))
@@ -235,39 +232,21 @@ fn help(out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 pub fn main() -> u8 {
-    let args = match std::env::args_os()
-        .skip(1)
-        .map(|a| a.into_string().map_err(|_| Error::new("InvalidInvocation")))
-        .collect::<Result<Vec<_>>>()
-    {
-        Ok(args) => args,
-        Err(error) => return failure(error),
-    };
-    let mut out = match output::Stdout::new() {
-        Ok(out) => out,
-        Err(error) => return failure(error),
-    };
-    let standalone = match args.as_slice() {
-        [arg] if arg == "--help" => Some(help(&mut out)),
-        [arg] if arg == "--version" => {
-            Some(writeln!(out, "harness {}", env!("CARGO_PKG_VERSION")).map_err(Error::from))
+    (|| {
+        let args = (std::env::args_os().skip(1))
+            .map(|a| a.into_string().map_err(|_| Error::new("InvalidInvocation")))
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = output::Stdout::new()?;
+        match args.as_slice() {
+            [arg] if arg == "--help" => help(&mut out).map(|()| 0),
+            [arg] if arg == "--version" => {
+                writeln!(out, "harness {}", env!("CARGO_PKG_VERSION"))?;
+                Ok(0)
+            }
+            _ => execute(&parse(&args)?, &mut out),
         }
-        _ => None,
-    };
-    if let Some(result) = standalone {
-        return match result {
-            Ok(()) => 0,
-            Err(error) => failure(error),
-        };
-    }
-    let invocation = match parse(&args) {
-        Ok(invocation) => invocation,
-        Err(error) => return failure(error),
-    };
-    match execute(&invocation, &mut out) {
-        Ok(code) => code,
-        Err(error) => failure(error),
-    }
+    })()
+    .unwrap_or_else(failure)
 }
 fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<Outcome> {
     let limit = 256 * 1024;
@@ -383,8 +362,7 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                     }
                     Some(path)
                 }
-                (None, None) => None,
-                (Some(_), Some(_)) => return Err(Error::new("InvalidInvocation")),
+                _ => None,
             };
             let _signals = Signals::install()?;
             ui::run(

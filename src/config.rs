@@ -96,18 +96,16 @@ pub struct Cost {
 impl Cost {
     fn validate(&self) -> Result<()> {
         let valid = |rate: f64| rate.is_finite() && (0.0..=MAX_RATE).contains(&rate);
-        if !valid(self.input_usd_per_million)
-            || !valid(self.output_usd_per_million)
-            || self
-                .cache_read_usd_per_million
-                .is_some_and(|rate| !valid(rate))
-            || self
-                .cache_write_usd_per_million
-                .is_some_and(|rate| !valid(rate))
-        {
-            return Err(Error::new("InvalidConfig"));
+        let rates = [
+            Some(self.input_usd_per_million),
+            Some(self.output_usd_per_million),
+            self.cache_read_usd_per_million,
+            self.cache_write_usd_per_million,
+        ];
+        match rates.into_iter().flatten().all(valid) {
+            true => Ok(()),
+            false => Err(Error::new("InvalidConfig")),
         }
-        Ok(())
     }
 }
 const MAX_RATE: f64 = 1_000_000.0;
@@ -359,7 +357,7 @@ impl Config {
             "http" if self.allow_http => {
                 if (self.api_key_env.is_some() || self.credential.is_some())
                     && !self.allow_http_credentials
-                    && !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+                    && !loopback(&url)
                 {
                     return Err(Error::new("PlaintextCredentialsNotAllowed"));
                 }
@@ -521,6 +519,9 @@ pub fn explain(path: &Path) -> Option<String> {
 }
 
 /// The profile named by `--profile`, else the file default, else the only one.
+fn loopback(url: &url::Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+}
 fn select(file: &File, requested: Option<&str>) -> Result<String> {
     if file.profiles.is_empty() {
         return Err(Error::new("MissingProfile"));
@@ -532,24 +533,12 @@ fn select(file: &File, requested: Option<&str>) -> Result<String> {
     {
         return Err(Error::new("InvalidProfile"));
     }
-    if let Some(name) = requested {
+    if let Some(name) = requested.or(file.default.as_deref()) {
         if !credentials::valid_name(name) {
             return Err(Error::new("InvalidProfile"));
         }
-        return file
-            .profiles
-            .contains_key(name)
+        return (file.profiles.contains_key(name))
             .then(|| name.to_owned())
-            .ok_or(Error::new("UnknownProfile"));
-    }
-    if let Some(name) = &file.default {
-        if !credentials::valid_name(name) {
-            return Err(Error::new("InvalidProfile"));
-        }
-        return file
-            .profiles
-            .contains_key(name)
-            .then(|| name.clone())
             .ok_or(Error::new("UnknownProfile"));
     }
     if file.profiles.len() == 1 {
@@ -613,7 +602,7 @@ pub fn credential_endpoint(endpoint: &str) -> Result<url::Url> {
     let url = endpoint_url(endpoint)?;
     match url.scheme() {
         "https" => Ok(url),
-        "http" if matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) => Ok(url),
+        "http" if loopback(&url) => Ok(url),
         "http" => Err(Error::new("PlaintextCredentialsNotAllowed")),
         _ => Err(Error::new("InvalidTransport")),
     }

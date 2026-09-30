@@ -20,8 +20,9 @@ const PENDING_LIMIT: usize = 16;
 const REPLAY_LIMIT: usize = 64;
 const TAIL_LINES: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
+    #[default]
     Plain,
     Bold,
     Dim,
@@ -36,9 +37,13 @@ pub struct Line {
 }
 impl Line {
     fn new(style: Style, text: &str) -> Self {
+        Self::raw(style, safe(text))
+    }
+    /// Text that is already escaped.
+    fn raw(style: Style, text: String) -> Self {
         Self {
             style,
-            text: safe(text),
+            text,
             note: String::new(),
         }
     }
@@ -122,8 +127,9 @@ fn thousands(tokens: u64) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
+    #[default]
     Insert,
     Normal,
 }
@@ -274,6 +280,7 @@ struct Call {
     command: String,
 }
 
+#[derive(Default)]
 pub struct State {
     pub width: usize,
     pub mode: Mode,
@@ -321,30 +328,8 @@ impl State {
     pub fn new(meta: Meta) -> Self {
         Self {
             width: 80,
-            mode: Mode::Insert,
-            editor: Editor::default(),
-            command: None,
-            pending: String::new(),
-            recording: None,
-            last_change: None,
-            pattern: String::new(),
-            history: VecDeque::new(),
-            history_bytes: 0,
-            recall: None,
-            draft: String::new(),
-            message: String::new(),
-            activity: None,
-            asking: false,
-            reasoning: false,
-            usage: UsageTotal::default(),
-            turn: UsageTotal::default(),
             meta,
-            last_artifact: None,
-            out: Vec::new(),
-            stream: String::new(),
-            stream_style: Style::Plain,
-            streamed: false,
-            calls: Vec::new(),
+            ..Self::default()
         }
     }
     /// Lines to print above the live area, once.
@@ -746,36 +731,26 @@ impl State {
             Some("set") => vec!["reasoning".into(), "noreasoning".into()],
             Some(_) => Vec::new(),
         };
-        let matches: Vec<&String> = options.iter().filter(|o| o.starts_with(word)).collect();
-        let Some(first) = matches.first() else {
+        let matches: Vec<&str> = (options.iter().map(String::as_str))
+            .filter(|o| o.starts_with(word))
+            .collect();
+        let Some(&first) = matches.first() else {
             return text.into();
         };
         if matches.len() == 1 {
-            let space = if head.is_empty()
-                && !matches!(first.as_str(), "new" | "sessions" | "help" | "q")
-            {
-                " "
-            } else {
-                ""
-            };
+            let bare = matches!(first, "new" | "sessions" | "help" | "q");
+            let space = if head.is_empty() && !bare { " " } else { "" };
             return format!("{head}{first}{space}");
         }
-        let mut common = first.as_str();
+        let mut common = first;
         for other in &matches[1..] {
-            let same = common
-                .char_indices()
-                .zip(other.chars())
-                .find(|((_, a), b)| a != b)
-                .map_or(common.len().min(other.len()), |((i, _), _)| i);
+            let same = (common.chars().zip(other.chars()))
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum();
             common = &common[..same];
         }
-        self.message = safe(
-            &matches
-                .iter()
-                .map(|m| m.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        self.message = safe(&matches.join(" "));
         format!("{head}{common}")
     }
 
@@ -798,13 +773,8 @@ impl State {
         for (index, part) in text.split('\n').enumerate() {
             if index > 0 {
                 let rows = wrap(&std::mem::take(&mut self.stream), width);
-                for row in rows {
-                    self.out.push(Line {
-                        style,
-                        text: row,
-                        note: String::new(),
-                    });
-                }
+                self.out
+                    .extend(rows.into_iter().map(|row| Line::raw(style, row)));
             }
             for ch in part.chars() {
                 shown(ch, &mut self.stream);
@@ -812,24 +782,15 @@ impl State {
             let mut rows = wrap(&self.stream, width);
             if rows.len() > 1 {
                 self.stream = rows.pop().unwrap();
-                for row in rows {
-                    self.out.push(Line {
-                        style,
-                        text: row,
-                        note: String::new(),
-                    });
-                }
+                self.out
+                    .extend(rows.into_iter().map(|row| Line::raw(style, row)));
             }
         }
     }
     fn flush(&mut self) {
         if !self.stream.is_empty() {
             let text = std::mem::take(&mut self.stream);
-            self.out.push(Line {
-                style: self.stream_style,
-                text,
-                note: String::new(),
-            });
+            self.out.push(Line::raw(self.stream_style, text));
         }
     }
     fn message(&mut self, message: &Message) {
@@ -914,11 +875,7 @@ impl State {
             let skip = lines.saturating_sub(TAIL_LINES);
             for line in output.lines().skip(skip) {
                 let text = clip(&safe(&format!("  {line}")), width);
-                self.out.push(Line {
-                    style: Style::Dim,
-                    text,
-                    note: String::new(),
-                });
+                self.out.push(Line::raw(Style::Dim, text));
             }
         }
     }
@@ -950,30 +907,28 @@ impl State {
         self.flush();
         self.out
             .push(Line::new(Style::Bold, "? run this command once?"));
-        self.out.push(Line {
-            style: Style::Plain,
-            text: format!("  {}", request.command.as_bytes().escape_ascii()),
-            note: String::new(),
-        });
-        self.out.push(Line {
-            style: Style::Dim,
-            text: format!(
+        let command = request.command.as_bytes().escape_ascii();
+        self.out
+            .push(Line::raw(Style::Plain, format!("  {command}")));
+        self.out.push(Line::raw(
+            Style::Dim,
+            format!(
                 "  cwd {} · shell {} · timeout {} ms",
                 request.cwd.as_os_str().as_encoded_bytes().escape_ascii(),
                 request.shell.as_os_str().as_encoded_bytes().escape_ascii(),
                 request.timeout_ms
             ),
-            note: String::new(),
-        });
+        ));
         self.asking = true;
     }
     pub fn answered(&mut self, allowed: bool) {
         self.asking = false;
-        self.note(if allowed {
+        let text = if allowed {
             "  approved once"
         } else {
             "  denied"
-        });
+        };
+        self.note(text);
     }
     /// End the turn with one line: how long it took, its tokens, and cost.
     pub fn finished(&mut self, result: &Result<Outcome>, elapsed: Duration) {
@@ -1082,18 +1037,10 @@ impl State {
     /// cursor's row and column.
     pub fn live(&self, height: usize) -> (Vec<Line>, usize, usize) {
         let width = self.limit();
-        let dim = |text: String| Line {
-            style: Style::Dim,
-            text: clip(&text, width),
-            note: String::new(),
-        };
+        let dim = |text: String| Line::raw(Style::Dim, clip(&text, width));
         let mut top = Vec::new();
         if !self.stream.is_empty() {
-            top.push(Line {
-                style: self.stream_style,
-                text: clip(&self.stream, width),
-                note: String::new(),
-            });
+            top.push(Line::raw(self.stream_style, clip(&self.stream, width)));
         }
         for call in &self.calls {
             let first = call.command.lines().next().unwrap_or("");
@@ -1112,11 +1059,7 @@ impl State {
             let (rows, row, column) = self.editor.rows(width);
             let rows = rows
                 .into_iter()
-                .map(|text| Line {
-                    style: Style::Plain,
-                    text,
-                    note: String::new(),
-                })
+                .map(|text| Line::raw(Style::Plain, text))
                 .collect();
             (rows, row, column)
         };

@@ -23,10 +23,9 @@ use crossterm::{
 };
 use state::{Action, Command, Line, Meta, Mode, State, Style, Update};
 use std::{
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::ExitStatus,
     sync::{
         Arc,
         atomic::Ordering,
@@ -64,28 +63,28 @@ impl Terminal {
         execute!(io::stdout(), EnableBracketedPaste)?;
         Ok(guard)
     }
-    fn erase(&mut self, frame: &mut Vec<u8>) -> Result<()> {
+    /// Erase the live area and print the finished lines above it.
+    fn finished(&mut self, state: &mut State) -> Result<Vec<u8>> {
+        let mut frame = Vec::new();
         queue!(frame, Hide, Print('\r'))?;
         if self.cursor > 0 {
             queue!(frame, MoveUp(self.cursor as u16))?;
         }
         queue!(frame, Clear(ClearType::FromCursorDown))?;
         self.cursor = 0;
-        Ok(())
+        for line in state.take() {
+            print(&mut frame, &line)?;
+            queue!(frame, Print("\r\n"))?;
+        }
+        Ok(frame)
     }
     fn draw(&mut self, state: &mut State) -> Result<()> {
         let (width, height) = terminal::size()?;
         // A pathological reported size cannot amplify the frame.
         state.width = usize::from(width.clamp(1, 1000));
         let height = usize::from(height.clamp(2, 500));
-        let lines = state.take();
+        let mut frame = self.finished(state)?;
         let (live, row, column) = state.live(height - 1);
-        let mut frame = Vec::new();
-        self.erase(&mut frame)?;
-        for line in &lines {
-            print(&mut frame, line)?;
-            queue!(frame, Print("\r\n"))?;
-        }
         for (index, line) in live.iter().enumerate() {
             if index > 0 {
                 queue!(frame, Print("\r\n"))?;
@@ -101,43 +100,29 @@ impl Terminal {
             queue!(frame, MoveRight(column as u16))?;
         }
         let block = state.mode == Mode::Normal && state.command.is_none() && !state.asking;
-        queue!(
-            frame,
-            if block {
-                SetCursorStyle::SteadyBlock
-            } else {
-                SetCursorStyle::SteadyBar
-            },
-            Show
-        )?;
+        let style = match block {
+            true => SetCursorStyle::SteadyBlock,
+            false => SetCursorStyle::SteadyBar,
+        };
+        queue!(frame, style, Show)?;
         self.cursor = row;
-        let mut out = io::stdout();
-        out.write_all(&frame)?;
-        out.flush()?;
-        Ok(())
+        show(&frame)
     }
     /// Erase the live area and print what is left to print.
     fn close(&mut self, state: &mut State) -> Result<()> {
-        let mut frame = Vec::new();
-        self.erase(&mut frame)?;
-        for line in state.take() {
-            print(&mut frame, &line)?;
-            queue!(frame, Print("\r\n"))?;
-        }
+        let mut frame = self.finished(state)?;
         queue!(frame, Show)?;
-        let mut out = io::stdout();
-        out.write_all(&frame)?;
-        out.flush()?;
-        Ok(())
+        show(&frame)
     }
     /// Hand the terminal to `program FILE` and take it back. The outer error
-    /// is the terminal's; the inner one is the program's.
+    /// is the terminal's; the inner one is the program's, or `failed`.
     fn lend(
         &mut self,
         state: &mut State,
         program: &str,
         path: &Path,
-    ) -> Result<io::Result<ExitStatus>> {
+        failed: &'static str,
+    ) -> Result<Result<()>> {
         self.close(state)?;
         execute!(
             io::stdout(),
@@ -156,8 +141,18 @@ impl Terminal {
         });
         terminal::enable_raw_mode()?;
         execute!(io::stdout(), EnableBracketedPaste)?;
-        status
+        Ok(match status? {
+            Ok(status) if status.success() => Ok(()),
+            Ok(_) => Err(Error::new(failed)),
+            Err(error) => Err(error.into()),
+        })
     }
+}
+fn show(frame: &[u8]) -> Result<()> {
+    let mut out = io::stdout();
+    out.write_all(frame)?;
+    out.flush()?;
+    Ok(())
 }
 fn restore() {
     let _ = execute!(
@@ -364,7 +359,6 @@ pub fn run(
     selected: Option<&Path>,
     effort: Option<Effort>,
 ) -> Result<()> {
-    require_terminal()?;
     if let Some(effort) = effort {
         cfg.set_effort(effort)?;
     }
@@ -587,16 +581,13 @@ impl Ui<'_> {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
                 let plain = !control && !key.modifiers.contains(KeyModifiers::ALT);
+                let ready = plain && now >= asking.ready;
                 match key.code {
                     KeyCode::Char('d') if control => return Ok(true),
                     KeyCode::Char('c') if control => None,
                     KeyCode::Esc => None,
-                    _ if now < asking.ready => {
-                        asking.ready = now + GUARD;
-                        return Ok(false);
-                    }
-                    KeyCode::Char('y') if plain => Some(Approval::AllowOnce),
-                    KeyCode::Char('n') if plain => Some(Approval::Deny),
+                    KeyCode::Char('y') if ready => Some(Approval::AllowOnce),
+                    KeyCode::Char('n') if ready => Some(Approval::Deny),
                     _ => {
                         asking.ready = now + GUARD;
                         return Ok(false);
@@ -643,13 +634,7 @@ impl Ui<'_> {
                 self.state.reasoning = shown;
                 Ok(())
             }
-            Command::New => fresh(self.sessions).map(|path| {
-                self.path = path;
-                self.state.usage = Default::default();
-                self.state.last_artifact = None;
-                self.state
-                    .note(&format!("new session {}", self.path.display()));
-            }),
+            Command::New => fresh(self.sessions).map(|path| self.adopt(path, "new session")),
             Command::Profile(None) => {
                 // Hand-added profiles appear without a restart.
                 if let Ok(fresh) = Config::load(self.config_path, Some(&self.cfg.profile), None) {
@@ -693,11 +678,7 @@ impl Ui<'_> {
                         Err(Error::new("NoOutput"))
                     } else {
                         let pager = program(&["PAGER"], "less");
-                        match term.lend(&mut self.state, &pager, &path)? {
-                            Ok(status) if status.success() => Ok(()),
-                            Ok(_) => Err(Error::new("PagerFailed")),
-                            Err(error) => Err(error.into()),
-                        }
+                        term.lend(&mut self.state, &pager, &path, "PagerFailed")?
                     }
                 }
             },
@@ -717,7 +698,7 @@ impl Ui<'_> {
         if !next.cwd.is_dir() {
             return Err(Error::new("InvalidDirectory"));
         }
-        let same = turn::header(&self.cfg)?.matches(&turn::header(&next)?);
+        let same = turn::header(&self.cfg)? == turn::header(&next)?;
         let path = if same {
             None
         } else {
@@ -735,20 +716,19 @@ impl Ui<'_> {
                 ));
             }
         }
+        let profile = format!("profile {}", self.cfg.profile);
         match path {
-            None => self.state.note(&format!("profile {}", self.cfg.profile)),
-            Some(path) => {
-                self.path = path;
-                self.state.usage = Default::default();
-                self.state.last_artifact = None;
-                self.state.note(&format!(
-                    "profile {} · new session {}",
-                    self.cfg.profile,
-                    self.path.display()
-                ));
-            }
+            None => self.state.note(&profile),
+            Some(path) => self.adopt(path, &format!("{profile} · new session")),
         }
         Ok(())
+    }
+    /// Continue in a new, empty session.
+    fn adopt(&mut self, path: PathBuf, note: &str) {
+        self.path = path;
+        self.state.usage = Default::default();
+        self.state.last_artifact = None;
+        self.state.note(&format!("{note} {}", self.path.display()));
     }
     fn sessions(&mut self) -> Result<()> {
         let inventory = match session::inventory(self.sessions, SESSION_LIMIT) {
@@ -820,22 +800,12 @@ impl Ui<'_> {
             return Ok(Err(error.into()));
         }
         let editor = program(&["VISUAL", "EDITOR"], "vi");
-        match term.lend(&mut self.state, &editor, path)? {
-            Ok(status) if status.success() => {}
-            Ok(_) => return Ok(Err(Error::new("EditorFailed"))),
-            Err(error) => return Ok(Err(error.into())),
+        if let Err(error) = term.lend(&mut self.state, &editor, path, "EditorFailed")? {
+            return Ok(Err(error));
         }
-        let read = || -> Result<String> {
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)?
-                .take(editor::INPUT_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > editor::INPUT_LIMIT {
-                return Err(Error::new("InputLimit"));
-            }
-            String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
-        };
-        Ok(read())
+        // Validated as UTF-8 by the bounded read.
+        Ok(crate::config::read(path, editor::INPUT_LIMIT)
+            .map(|bytes| String::from_utf8(bytes).unwrap()))
     }
 }
 
