@@ -91,21 +91,21 @@ impl Session {
             Err(error) => return Err(error),
         };
         // An existing directory without a log is not an empty/new session.
+        Ok((Self::lock(dir, created)?, created))
+    }
+    fn lock(dir: Directory, created: bool) -> Result<Self> {
         let log = dir.file(LOG, created, true)?;
         if !private::lock(&log, true)? {
             return Err(Error::new("SessionBusy"));
         }
-        Ok((
-            Self {
-                dir,
-                log,
-                debug: None,
-                failed: false,
-                bytes: 0,
-                records: 0,
-            },
-            created,
-        ))
+        Ok(Self {
+            dir,
+            log,
+            debug: None,
+            failed: false,
+            bytes: 0,
+            records: 0,
+        })
     }
     pub fn load(&mut self, expected: &Header, flag: &Flag) -> Result<History> {
         let history = scan(&self.dir, &mut self.log, None, flag)?;
@@ -188,6 +188,8 @@ enum Record {
         approval: Option<Approval>,
         not_executed: Option<String>,
     },
+    /// Keep the first `turns` prompts and what followed them; drop the rest.
+    Rewind { turns: usize },
 }
 
 pub struct History {
@@ -218,6 +220,20 @@ impl History {
             return Err(Error::new("SessionConfigMismatch"));
         }
         Ok(())
+    }
+    /// Keep the first `turns` prompts and what followed them. Returns the
+    /// first dropped prompt. Artifact numbers and spent usage stay.
+    fn cut(&mut self, turns: usize) -> Result<String> {
+        let index = (self.messages.iter().enumerate())
+            .filter(|(_, m)| m.role == Role::User)
+            .nth(turns)
+            .ok_or(Error::new("InvalidRecord"))?
+            .0;
+        let dropped = self.messages.split_off(index);
+        self.turns = turns;
+        self.pending.clear();
+        self.usage.last = None;
+        Ok(dropped[0].content.clone().unwrap_or_default())
     }
 }
 /// What the policy record allowed for the next tool result.
@@ -385,6 +401,15 @@ fn scan(
                 }
                 expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
             }
+            Record::Rewind { turns } => {
+                history.cut(turns)?;
+                pending.clear();
+                expected = None;
+                transcript = Transcript::default();
+                for message in &history.messages[1..] {
+                    transcript.push(message)?;
+                }
+            }
         }
     }
     history.pending = pending.into();
@@ -500,6 +525,28 @@ pub fn history(path: &Path, expected: &Header, flag: &Flag) -> Result<History> {
     let history = read(path, None, flag)?;
     history.check(expected)?;
     Ok(history)
+}
+
+/// Drop the last `count` prompts and everything after them. Returns the
+/// earliest dropped prompt and the history that remains.
+pub fn rewind(
+    path: &Path,
+    expected: &Header,
+    count: usize,
+    flag: &Flag,
+) -> Result<(String, History)> {
+    let dir = match Directory::open(path) {
+        Err(error) if error.name() == "FileNotFound" => return Err(Error::new("NothingToRewind")),
+        dir => dir?,
+    };
+    let mut session = Session::lock(dir, false)?;
+    let mut history = session.load(expected, flag)?;
+    let turns = (history.turns.checked_sub(count))
+        .filter(|_| count > 0)
+        .ok_or(Error::new("NothingToRewind"))?;
+    session.append(&json!({"type": "rewind", "turns": turns}))?;
+    let prompt = history.cut(turns)?;
+    Ok((prompt, history))
 }
 
 pub fn inspect(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
@@ -811,6 +858,58 @@ mod tests {
                 assert_eq!(loaded.unwrap().tool_index, expected);
             }
         }
+    }
+
+    #[test]
+    fn rewind_drops_later_prompts_and_keeps_artifact_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        assert_eq!(
+            rewind(&path, &header(), 1, &flag()).err().unwrap().name(),
+            "NothingToRewind"
+        );
+        let interrupted = |session: &mut Session, artifact: &str| {
+            called(session, "call");
+            session.dir.file(artifact, true, true).unwrap();
+            result(
+                session,
+                "call",
+                json!({"status":"interrupted","artifact":artifact}),
+            );
+        };
+        let mut session = start(&path);
+        turn(&mut session, "one");
+        text(&mut session, Role::User, "two");
+        interrupted(&mut session, "tool-0.bin");
+        drop(session);
+        for count in [0, 3] {
+            let error = rewind(&path, &header(), count, &flag()).err().unwrap();
+            assert_eq!(error.name(), "NothingToRewind");
+        }
+        let (prompt, history) = rewind(&path, &header(), 1, &flag()).unwrap();
+        assert_eq!(prompt, "two");
+        assert_eq!((history.messages.len(), history.tool_index), (3, 1));
+        let (mut session, _) = Session::open(&path).unwrap();
+        let history = session.load(&header(), &flag()).unwrap();
+        assert_eq!((history.messages.len(), history.tool_index), (3, 1));
+        // A dropped call ID may return; artifact numbers never repeat.
+        text(&mut session, Role::User, "two again");
+        interrupted(&mut session, "tool-1.bin");
+        drop(session);
+        let (prompt, history) = rewind(&path, &header(), 2, &flag()).unwrap();
+        assert_eq!((prompt.as_str(), history.messages.len()), ("one", 1));
+        let report = inspect_report(&path);
+        assert_eq!(
+            (report["turns"].as_u64(), report["responses"].as_u64()),
+            (Some(0), Some(3))
+        );
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .open(path.join(LOG))
+            .unwrap();
+        log.write_all(b"{\"type\":\"rewind\",\"turns\":0}\n")
+            .unwrap();
+        assert_eq!(load_error(&path).name(), "InvalidRecord");
     }
 
     #[test]

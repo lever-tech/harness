@@ -77,6 +77,7 @@ shows as `$ COMMAND` with its exit status, line count, and last 3 lines.
 | `:profile [NAME]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
 | `:sessions`, `:resume N` | List the 64 newest sessions; open one |
+| `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
 | `:out [N]` | Show all of command output N (default: the last) in `$PAGER` |
 | `:set [no]reasoning` | Show or hide reasoning (hidden by default) |
 | `:help`, `:q` | Help, quit |
@@ -217,8 +218,10 @@ nonzero exit is data for the model; timeouts and capture failures stop the run.
 
 A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the UI)
 with a log, `conversation.jsonl`, and output files, locked to one writer. The log
-starts with `{"type":"session","version":2,...}`, then holds `message` and
-`policy` records. Other versions are rejected, not migrated. A failed write
+starts with `{"type":"session","version":2,...}`, then holds `message`,
+`policy`, and `rewind` records. `{"type":"rewind","turns":N}` keeps the first N
+prompts and what followed them; nothing is erased, and output files keep their
+numbers. Other versions are rejected, not migrated. A failed write
 blocks further writes. Logs are not fsynced, so an `interrupted` result does not
 prove a command did not run. Chat reasoning is stored and sent back; Responses
 items are kept unchanged for replay. Sessions are never deleted automatically.
