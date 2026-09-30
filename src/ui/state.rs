@@ -9,7 +9,7 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
-use std::{collections::VecDeque, fmt::Write};
+use std::{collections::VecDeque, fmt::Write, time::Duration};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const COMMAND_LIMIT: usize = 4096;
@@ -111,9 +111,11 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     rows
 }
-/// Token counts as thousands, e.g. `1.1k`, `128k`.
+/// Token counts, in thousands from 1000: `850`, `1.1k`, `128k`.
 fn thousands(tokens: u64) -> String {
-    if tokens.is_multiple_of(1000) {
+    if tokens < 1000 {
+        tokens.to_string()
+    } else if tokens.is_multiple_of(1000) {
         format!("{}k", tokens / 1000)
     } else {
         format!("{:.1}k", tokens as f64 / 1000.0)
@@ -294,6 +296,8 @@ pub struct State {
     pub asking: bool,
     pub reasoning: bool,
     pub usage: UsageTotal,
+    /// What the running or last turn used.
+    turn: UsageTotal,
     pub meta: Meta,
     pub last_artifact: Option<usize>,
     out: Vec<Line>,
@@ -333,6 +337,7 @@ impl State {
             asking: false,
             reasoning: false,
             usage: UsageTotal::default(),
+            turn: UsageTotal::default(),
             meta,
             last_artifact: None,
             out: Vec::new(),
@@ -776,6 +781,7 @@ impl State {
 
     /// The prompt as the user sees it once sent.
     pub fn user(&mut self, text: &str) {
+        self.turn = UsageTotal::default();
         self.out.push(Line::new(Style::Plain, ""));
         for (index, line) in text.split('\n').enumerate() {
             let prefix = if index == 0 { "> " } else { "  " };
@@ -932,6 +938,7 @@ impl State {
             }
             Update::Assistant(message, usage) => {
                 self.usage.add(usage);
+                self.turn.add(usage);
                 self.message(&message);
             }
             Update::Tool(message) => self.message(&message),
@@ -968,19 +975,42 @@ impl State {
             "  denied"
         });
     }
-    pub fn finished(&mut self, result: &Result<Outcome>) {
+    /// End the turn with one line: how long it took, its tokens, and cost.
+    pub fn finished(&mut self, result: &Result<Outcome>, elapsed: Duration) {
         self.flush();
         self.calls.clear();
         self.streamed = false;
         self.activity = None;
         self.asking = false;
+        let secs = elapsed.as_secs_f64();
+        let mut parts = vec![match secs < 60.0 {
+            true => format!("{secs:.1}s"),
+            false => format!("{}m{:02}s", elapsed.as_secs() / 60, elapsed.as_secs() % 60),
+        }];
+        if self.turn.complete && self.turn.last.is_some() {
+            parts.push(format!(
+                "{} in, {} out",
+                thousands(self.turn.prompt),
+                thousands(self.turn.completion)
+            ));
+            parts.extend(self.cost(&self.turn));
+        }
         match result {
             Ok(Outcome::Completed) => {}
             Ok(Outcome::ApprovalRequired) => self.message = "approval_required".into(),
             Err(error) => {
                 self.usage.complete = false;
-                self.note(&format!("turn failed: {}", error.name()));
+                parts.insert(0, format!("turn failed: {}", error.name()));
             }
+        }
+        self.note(&format!("  {}", parts.join(" · ")));
+    }
+    /// Provider-reported cost, else an estimate from profile rates.
+    fn cost(&self, usage: &UsageTotal) -> Option<String> {
+        match (usage.provider_cost(), self.meta.cost) {
+            (Some(cost), _) => Some(format!("${cost:.4}")),
+            (None, Some(rates)) => usage.estimate(&rates).map(|e| format!("~${e:.4}")),
+            (None, None) => None,
         }
     }
     /// Show the end of a recorded conversation and offer its prompts as history.
@@ -1005,42 +1035,48 @@ impl State {
         self.usage = usage;
     }
 
-    pub fn status(&self) -> String {
-        let mut parts = Vec::new();
+    /// The status line in `width` columns. Parts in display order, each with
+    /// a rank: when the line is too wide, the highest rank goes first.
+    pub fn status(&self, width: usize) -> String {
+        let mut parts: Vec<(u8, String)> = Vec::new();
         if self.mode == Mode::Normal && self.command.is_none() && !self.asking {
-            parts.push("NORMAL".to_owned());
+            parts.push((0, "NORMAL".to_owned()));
         }
         if !self.message.is_empty() {
-            parts.push(self.message.clone());
+            parts.push((1, self.message.clone()));
         }
-        parts.push(safe(&self.meta.head));
+        parts.push((4, safe(&self.meta.head)));
         let filled = self
             .usage
             .last
             .map(|usage| usage.prompt_tokens + usage.completion_tokens);
         match (filled, self.meta.context_tokens) {
             (Some(filled), Some(max)) => {
-                parts.push(format!("ctx {}/{}", thousands(filled), thousands(max)))
+                parts.push((2, format!("ctx {}/{}", thousands(filled), thousands(max))))
             }
-            (Some(filled), None) => parts.push(format!("ctx {}", thousands(filled))),
+            (Some(filled), None) => parts.push((2, format!("ctx {}", thousands(filled)))),
             _ => {}
         }
-        let cost = match (self.usage.provider_cost(), self.meta.cost) {
-            (Some(cost), _) => Some(format!("${cost:.4}")),
-            (None, Some(rates)) => self.usage.estimate(&rates).map(|e| format!("~${e:.4}")),
-            (None, None) => None,
-        };
         // No cost before the first response: zero would be noise.
         if filled.is_some() {
-            parts.extend(cost);
+            parts.extend(self.cost(&self.usage).map(|cost| (3, cost)));
         }
         if let Some(activity) = self.activity {
-            parts.push(activity.into());
+            parts.push((0, activity.into()));
         }
         if self.meta.http {
-            parts.push("HTTP".into());
+            parts.push((1, "HTTP".into()));
         }
-        parts.join(" · ")
+        loop {
+            let line = (parts.iter().map(|(_, part)| part.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if line.width() <= width || parts.len() == 1 {
+                return clip(&line, width);
+            }
+            let drop = (0..parts.len()).max_by_key(|&i| parts[i].0).unwrap();
+            parts.remove(drop);
+        }
     }
     /// The redrawn rows below the scrollback, at most `height`, and the
     /// cursor's row and column.
@@ -1097,7 +1133,7 @@ impl State {
         let row = row + top.len();
         let mut lines = top;
         lines.extend(rows);
-        lines.push(dim(self.status()));
+        lines.push(dim(self.status(width)));
         (lines, row, column)
     }
 }
@@ -1360,8 +1396,8 @@ mod tests {
         ui.update(Update::Reasoning("hmm".into()));
         assert_eq!(ui.activity, Some("thinking"));
         assert!(ui.take().is_empty());
-        ui.finished(&Err(Error::new("Canceled")));
-        assert_eq!(texts(&ui.take()), ["turn failed: Canceled"]);
+        ui.finished(&Err(Error::new("Canceled")), Duration::ZERO);
+        assert_eq!(texts(&ui.take()), ["  turn failed: Canceled · 0.0s"]);
         assert_eq!(ui.activity, None);
     }
 
@@ -1412,7 +1448,37 @@ mod tests {
             cost_usd: None,
         }));
         ui.mode = Mode::Normal;
-        assert_eq!(ui.status(), "NORMAL · fast · ctx 1.1k/10k · ~$0.0012");
+        assert_eq!(ui.status(80), "NORMAL · fast · ctx 1.1k/10k · ~$0.0012");
+        ui.meta.head = "work gpt-5 high".into();
+        ui.activity = Some("working");
+        ui.meta.http = true;
+        assert_eq!(ui.status(38), "NORMAL · ctx 1.1k/10k · working · HTTP");
+        assert_eq!(ui.status(24), "NORMAL · working · HTTP");
+        assert_eq!(ui.status(4), "NORM");
+
+        ui.user("hi");
+        ui.update(Update::Started);
+        ui.update(Update::Assistant(
+            Message::text(Role::Assistant, "ok".into()),
+            Some(Usage {
+                prompt_tokens: 850,
+                completion_tokens: 2500,
+                total_tokens: 3350,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cost_usd: None,
+            }),
+        ));
+        ui.finished(&Ok(Outcome::Completed), Duration::from_millis(3240));
+        let out = ui.take();
+        assert_eq!(
+            texts(&out).last(),
+            Some(&"  3.2s · 850 in, 2.5k out · ~$0.0059")
+        );
+        ui.user("again");
+        ui.finished(&Err(Error::new("Canceled")), Duration::from_secs(75));
+        let out = ui.take();
+        assert_eq!(texts(&out).last(), Some(&"  turn failed: Canceled · 1m15s"));
     }
 
     #[test]

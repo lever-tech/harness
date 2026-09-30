@@ -59,7 +59,11 @@ harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--sessio
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
 scrollback and only the prompt and one status line are redrawn. Each command
-shows as `$ COMMAND` with its exit status, line count, and last 3 lines.
+shows as `$ COMMAND` with its exit status, line count, and last 3 lines. Each
+turn ends with one line: time taken, tokens in and out, and cost. The status
+line shows mode, messages, profile and model, context used, total cost, and
+activity; on a narrow terminal it drops profile, then cost, then context. On
+exit the UI prints the command that resumes the session.
 
 | Key | Action |
 | --- | --- |
