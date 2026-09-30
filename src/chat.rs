@@ -265,14 +265,17 @@ pub fn request(
     model: &str,
     messages: &[Message],
     tools: bool,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
     extra: Option<&Map<String, Value>>,
     effort: Option<crate::config::Effort>,
 ) -> Result<Vec<u8>> {
     if messages.iter().any(|m| m.provider_state.is_some()) {
         return Err(Error::new("IncompatibleContinuation"));
     }
-    let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true},"max_tokens":max_tokens});
+    let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true}});
+    if let Some(count) = max_tokens {
+        request["max_tokens"] = count.into();
+    }
     if let Some(value) = effort.and_then(crate::config::Effort::wire) {
         request["reasoning_effort"] = value.into();
     }
@@ -301,7 +304,7 @@ mod tests {
             "m",
             std::slice::from_ref(&message),
             false,
-            16,
+            Some(16),
             None,
             Some(Effort::Low),
         )
@@ -312,15 +315,17 @@ mod tests {
             "m",
             std::slice::from_ref(&message),
             false,
-            16,
+            Some(16),
             None,
             Some(Effort::Disabled),
         )
         .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["reasoning_effort"], "none");
-        let body = request("m", &[message], false, 16, None, Some(Effort::Default)).unwrap();
+        let body = request("m", &[message], false, None, None, Some(Effort::Default)).unwrap();
         assert!(!String::from_utf8_lossy(&body).contains("reasoning_effort"));
+        // No limit is sent unless the profile sets one.
+        assert!(!String::from_utf8_lossy(&body).contains("max_tokens"));
     }
     #[test]
     fn usage_cache_details_are_recorded_as_a_prompt_breakdown() {
@@ -394,7 +399,7 @@ mod tests {
             "m",
             std::slice::from_ref(&result.message),
             false,
-            16,
+            Some(16),
             None,
             None,
         )

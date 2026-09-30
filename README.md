@@ -95,21 +95,19 @@ estimate from the profile's `cost` rates; `unavailable` rather than a guess).
 
 ```text
 harness policy check --policy examples/policy.json --command pwd
-harness infer --config examples/config.json --request examples/request.json --json
 harness run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
 harness session inspect ./s1
 ```
 
-- `infer` sends one request (`version:1`, 1–256 `messages`) and runs nothing.
 - `run` sends one user message (`--prompt`, `--prompt-file`, or `--stdin`). A
   missing session is created; an existing one is continued. The turn runs until
   the model stops calling tools, a call needs approval, or it fails.
-- Continuing requires a closed last turn and matching endpoint, model, wire,
-  auth mode, cwd, shell, and instructions. Otherwise it fails without writing.
-  Policy and credentials come from the current config. Recorded tools never
-  rerun.
+- Continuing requires matching endpoint, model, wire, auth mode, cwd, shell, and
+  instructions. Otherwise it fails without writing. Policy and credentials come
+  from the current config. Recorded tools never rerun: a call left without a
+  result by a stopped process is recorded as `interrupted` and the turn goes on.
 - `session inspect` checks a session without running anything and reports turns,
-  failures, missing parts, and token and cost totals.
+  responses, interrupted calls, missing files, and token and cost totals.
 - `--profile`, `--model`, and `--effort` override the config for one call.
 
 Messages: `role` (`system`, `user`, `assistant`, `tool`), `content`, and
@@ -117,8 +115,20 @@ optional `tool_calls`, `tool_call_id`, `provider_state`. The only tool is
 `shell` with `command`, `cwd`, and optional `timeout_ms`. Every call needs a
 result, in order. Unknown fields and duplicate keys fail.
 
-`--json` prints JSONL events: `accepted`, `delta`, `reasoning`, `assistant`,
-`approval_required`, `tool`, `transport_error`, `final`. Deltas are provisional.
+`--json` prints one JSON object per line, keyed by `type`:
+
+| Event | Fields |
+| --- | --- |
+| `started` | `session`, `continued`, `cwd`, `shell` |
+| `text`, `reasoning`, `warning` | `content` |
+| `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms` |
+| `assistant`, `tool` | `message` (and `usage`), as recorded |
+| `approval_required` | `tool_call_id`, `command`, `cwd`, `shell`, `decision` |
+| `done` | `outcome` (`completed`, `approval_required`, or null), `error` |
+
+Every run ends with one `done`, even one that fails before it starts. Without
+`--json`, the answer goes to stdout and `started`, `attempt` errors, warnings,
+and `approval_required` go to stderr as JSON.
 
 | Exit | Meaning |
 | --- | --- |
@@ -151,7 +161,7 @@ picks a profile, else `default`, else the only one.
 | `endpoint`, `model` | Required |
 | `wire` | `chat_completions` (default) or `openai_responses` |
 | `credential` / `api_key_env` / `auth_dir` | Key from the store / environment variable / ChatGPT login (exactly one or none) |
-| `max_tokens` | 1–65536; Chat defaults to 4096 |
+| `max_tokens` | 1–65536; unset sends nothing |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `reasoning_efforts` | Allowed efforts, in picker order |
 | `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |
@@ -164,13 +174,16 @@ picks a profile, else `default`, else the only one.
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off |
-| `request_timeout_ms`, `command_timeout_ms` | 120000 (max 600000), 60000 (max 300000) |
-| `retry_max`, `retry_base_ms`, `retry_max_ms` | 0 (max 8), 500, 8000 |
+| `idle_timeout_ms` | 120000 (max 600000): longest silence within a response |
+| `command_timeout_ms` | 60000 (max 300000) |
+| `retry_max`, `retry_base_ms`, `retry_max_ms` | 4 (max 16), 500, 8000 |
 
-Retries cover transport errors, streams cut before their end, and HTTP
-408/425/429/5xx, and stop once any output was shown. Each attempt is billed;
-failed attempts report no usage, so recorded cost is then a lower bound. No
-redirects, fallbacks, or model guessing.
+Retries cover transport errors, silence, streams cut before their end, provider
+errors, and HTTP 408/425/429/5xx, with doubling delays. Text already shown is
+kept as an assistant message, so the retry continues it instead of starting
+over; the model sees exactly what the user saw. Malformed streams are not
+retried. Each attempt is billed; failed attempts report no usage, so recorded
+cost is then a lower bound. No redirects, fallbacks, or model guessing.
 
 ## Policy and execution
 
@@ -196,23 +209,29 @@ nonzero exit is data for the model; timeouts and capture failures stop the run.
 ## Sessions
 
 A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the TUI)
-with a JSONL log and output files, locked to one writer. A failed write blocks
-further writes. Logs are not fsynced, so a missing result does not prove a
-command did not run. Partial responses are logged but never sent back. Chat
-reasoning is stored and sent back; Responses items are kept unchanged for
-replay. Sessions are never deleted automatically.
+with a log, `conversation.jsonl`, and output files, locked to one writer. The log
+starts with `{"type":"session","version":2,...}`, then holds `message` and
+`policy` records. Other versions are rejected, not migrated. A failed write
+blocks further writes. Logs are not fsynced, so an `interrupted` result does not
+prove a command did not run. Chat reasoning is stored and sent back; Responses
+items are kept unchanged for replay. Sessions are never deleted automatically.
+
+`debug.jsonl` records each attempt, policy decision, and command with
+timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB it becomes
+`debug.1.jsonl` and a new one starts.
 
 ## Limits
 
 | Limit | Value |
 | --- | --- |
-| Prompt, instructions / `infer` input | 256 KiB / 1 MiB |
+| Prompt, instructions | 256 KiB |
 | Request / response | 4 MiB / 16 MiB |
 | Assistant text | 1 MiB |
 | Calls per response / arguments / command | 16 / 64 KiB / 8 KiB |
 | Policy / fragments / rules / pattern | 1 MiB / 64 / 256 / 8 KiB |
 | Command output file | 16 MiB (stops the run) |
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
+| Debug log line / file | 64 KiB / 2 MiB, two files |
 | TUI input / history kept | 256 KiB / 8 MiB, 16384 entries |
 
 Limits bound work; they are not exact memory or time guarantees.

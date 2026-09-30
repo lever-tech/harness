@@ -97,9 +97,12 @@ pub fn events(values: &[Value]) -> String {
 /// Convert a flat, single-model test configuration into the profile schema:
 /// provider fields move into the `fixture` profile, everything else stays
 /// shared. Tests may still pass one-profile configurations this way.
+/// Retry delays default to 1 ms.
 pub fn config(value: Value) -> Value {
     let mut map = value.as_object().unwrap().clone();
     map.remove("version");
+    // Retries and continuations must not slow the suite down.
+    map.entry("retry_base_ms").or_insert(1.into());
     let mut profile = serde_json::Map::new();
     for key in [
         "endpoint",

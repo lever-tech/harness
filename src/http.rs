@@ -36,6 +36,7 @@ impl Default for Request<'_> {
 #[derive(Default)]
 pub struct Exchange {
     pub status: u16,
+    pub bytes: usize,
     pub error_body: Vec<u8>,
 }
 
@@ -108,28 +109,44 @@ impl Client {
             request = request.body(options.body);
         }
         *exchange = Exchange::default();
+        // The timeout counts silence, not total time: a long, steady stream
+        // is healthy. Each wait for headers or the next chunk gets the full budget.
+        let idle = Duration::from_millis(options.timeout_ms.into());
+        let timeout = |_| Error::new("RequestTimeout");
         self.runtime.block_on(async {
             let transfer = async {
-                let mut response = request.send().await.map_err(transport_error)?;
+                let mut response = tokio::time::timeout(idle, request.send())
+                    .await
+                    .map_err(timeout)?
+                    .map_err(transport_error)?;
                 exchange.status = response.status().as_u16();
-                let mut total = 0;
-                while let Some(bytes) = response.chunk().await.map_err(transport_error)? {
-                    if bytes.len() > options.response_limit.saturating_sub(total) { return Err(Error::new("ResponseLimit")); }
-                    total += bytes.len();
-                    if exchange.status == 200 { consumer(&bytes)?; }
-                    else {
+                while let Some(bytes) = tokio::time::timeout(idle, response.chunk())
+                    .await
+                    .map_err(timeout)?
+                    .map_err(transport_error)?
+                {
+                    if bytes.len() > options.response_limit.saturating_sub(exchange.bytes) {
+                        return Err(Error::new("ResponseLimit"));
+                    }
+                    exchange.bytes += bytes.len();
+                    if exchange.status == 200 {
+                        consumer(&bytes)?;
+                    } else {
                         let kept = bytes.len().min(4096 - exchange.error_body.len());
                         exchange.error_body.extend_from_slice(&bytes[..kept]);
-                        if kept < bytes.len() { return Err(Error::new("HttpStatus")); }
+                        if kept < bytes.len() {
+                            return Err(Error::new("HttpStatus"));
+                        }
                     }
                 }
                 cancel::check(flag)?;
-                if exchange.status != 200 { return Err(Error::new("HttpStatus")); }
+                if exchange.status != 200 {
+                    return Err(Error::new("HttpStatus"));
+                }
                 Ok(())
             };
             tokio::select! {
                 result = transfer => result,
-                _ = tokio::time::sleep(Duration::from_millis(options.timeout_ms.into())) => Err(Error::new("RequestTimeout")),
                 _ = wait_cancel(flag) => Err(Error::new("Canceled")),
             }
         })
