@@ -27,81 +27,51 @@ enum Command {
     AuthAdd,
     Init,
 }
-struct Spec {
-    command: Command,
-    words: &'static [&'static str],
-    options: &'static [&'static str],
-    required: &'static [&'static str],
-    usage: &'static str,
-}
-const SPECS: &[Spec] = &[
-    Spec {
-        command: Command::Tui,
-        words: &[],
-        options: &[
-            "config",
-            "session",
-            "session-id",
-            "model",
-            "profile",
-            "effort",
-        ],
-        required: &[],
-        usage: "[--config FILE] [--session DIR | --session-id ID] [--profile NAME] [--model ID] [--effort VALUE]",
-    },
-    Spec {
-        command: Command::Run,
-        words: &["run"],
-        options: &[
-            "config",
-            "session",
-            "prompt",
-            "prompt-file",
-            "stdin",
-            "model",
-            "profile",
-            "effort",
-            "json",
-        ],
-        required: &["config", "session"],
-        usage: "--config FILE --session DIR (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--json]",
-    },
-    Spec {
-        command: Command::Policy,
-        words: &["policy", "check"],
-        options: &["policy", "command"],
-        required: &["policy", "command"],
-        usage: "--policy FILE --command TEXT",
-    },
-    Spec {
-        command: Command::Inspect,
-        words: &["session", "inspect"],
-        options: &[],
-        required: &[],
-        usage: "DIR",
-    },
-    Spec {
-        command: Command::Login,
-        words: &["auth", "login"],
-        options: &["auth-dir"],
-        required: &["auth-dir"],
-        usage: "--auth-dir DIR",
-    },
-    Spec {
-        command: Command::AuthAdd,
-        words: &["auth", "add"],
-        options: &["endpoint"],
-        required: &["endpoint"],
-        usage: "NAME --endpoint URL",
-    },
-    Spec {
-        command: Command::Init,
-        words: &["init"],
-        options: &["config"],
-        required: &[],
-        usage: "[--config FILE]",
-    },
+/// Each command's words and usage. The usage is also the grammar: every
+/// `--name` is an option, required unless inside `[...]` or `(...)`, and takes
+/// the value named after it in capitals.
+const SPECS: &[(Command, &str, &str)] = &[
+    (
+        Command::Tui,
+        "",
+        "[--config FILE] [--session DIR | --session-id ID] [--profile NAME] [--model ID] [--effort VALUE]",
+    ),
+    (
+        Command::Run,
+        "run",
+        "--config FILE --session DIR (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--json]",
+    ),
+    (
+        Command::Policy,
+        "policy check",
+        "--policy FILE --command TEXT",
+    ),
+    (Command::Inspect, "session inspect", "DIR"),
+    (Command::Login, "auth login", "--auth-dir DIR"),
+    (Command::AuthAdd, "auth add", "NAME --endpoint URL"),
+    (Command::Init, "init", "[--config FILE]"),
 ];
+/// The options in a usage line: name, required, takes a value.
+fn options(usage: &str) -> Vec<(&str, bool, bool)> {
+    let (mut depth, mut found) = (0usize, Vec::new());
+    let mut tokens = usage.split(' ').peekable();
+    while let Some(token) = tokens.next() {
+        let word = token.trim_start_matches(['[', '(']);
+        depth += token.len() - word.len();
+        let bare = word.trim_end_matches([']', ')']);
+        let closed = word.len() - bare.len();
+        if let Some(name) = bare.strip_prefix("--") {
+            let valued = closed == 0
+                && tokens.peek().is_some_and(|next| {
+                    let next = next.trim_end_matches([']', ')']);
+                    !next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase())
+                });
+            found.push((name, depth == 0, valued));
+        }
+        depth -= closed;
+    }
+    found
+}
 struct Invocation<'a> {
     command: Command,
     options: BTreeMap<&'a str, &'a str>,
@@ -122,29 +92,32 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     if args.len() > 32 {
         return Err(Error::new("InvalidInvocation"));
     }
-    let spec = SPECS
+    let &(command, words, usage) = SPECS
         .iter()
-        .find(|s| {
-            !s.words.is_empty()
-                && args.len() >= s.words.len()
-                && args.iter().zip(s.words).all(|(a, b)| a == b)
+        .find(|(_, words, _)| {
+            !words.is_empty()
+                && words.split(' ').eq(args
+                    .iter()
+                    .take(words.split(' ').count())
+                    .map(String::as_str))
         })
         .or_else(|| (args.is_empty() || args[0].starts_with("--")).then_some(&SPECS[0]))
         .ok_or(Error::new("InvalidInvocation"))?;
+    let options = options(usage);
     let mut result = Invocation {
-        command: spec.command,
+        command,
         options: BTreeMap::new(),
         positional: None,
     };
-    let mut rest = &args[spec.words.len()..];
-    if spec.command == Command::Inspect {
+    let mut rest = &args[words.split_whitespace().count()..];
+    if command == Command::Inspect {
         if rest.len() != 1 || rest[0].is_empty() {
             return Err(Error::new("InvalidInvocation"));
         }
         result.positional = Some(&rest[0]);
         return Ok(result);
     }
-    if spec.command == Command::AuthAdd {
+    if command == Command::AuthAdd {
         let name = rest
             .first()
             .filter(|arg| !arg.starts_with("--"))
@@ -156,28 +129,30 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         rest = &rest[1..];
     }
     while let Some(arg) = rest.first() {
-        let name = arg
+        let &(name, _, valued) = arg
             .strip_prefix("--")
-            .filter(|name| spec.options.contains(name))
+            .and_then(|name| options.iter().find(|option| option.0 == name))
             .ok_or(Error::new("InvalidInvocation"))?;
-        let boolean = matches!(name, "json" | "stdin");
-        let value = if boolean {
-            ""
-        } else {
+        let value = if valued {
             rest.get(1)
                 .filter(|s| !s.is_empty())
                 .ok_or(Error::new("InvalidInvocation"))?
                 .as_str()
+        } else {
+            ""
         };
         if result.options.insert(name, value).is_some() {
             return Err(Error::new("InvalidInvocation"));
         }
-        rest = &rest[if boolean { 1 } else { 2 }..];
+        rest = &rest[if valued { 2 } else { 1 }..];
     }
-    if spec.required.iter().any(|key| !result.has(key)) {
+    if options
+        .iter()
+        .any(|&(name, required, _)| required && !result.has(name))
+    {
         return Err(Error::new("InvalidInvocation"));
     }
-    if spec.command == Command::Run
+    if command == Command::Run
         && ["prompt", "prompt-file", "stdin"]
             .iter()
             .filter(|k| result.has(k))
@@ -214,15 +189,9 @@ fn help(out: &mut dyn Write) -> Result<()> {
         out,
         "harness — bounded inference and policy-controlled shell execution\n"
     )?;
-    for spec in SPECS {
-        let words = spec.words.join(" ");
-        writeln!(
-            out,
-            "  harness {}{}{}",
-            words,
-            if words.is_empty() { "" } else { " " },
-            spec.usage
-        )?;
+    for (_, words, usage) in SPECS {
+        let space = if words.is_empty() { "" } else { " " };
+        writeln!(out, "  harness {words}{space}{usage}")?;
     }
     writeln!(
         out,
@@ -455,7 +424,6 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ENDPOINT: &str = "https://provider.invalid/v1/chat/completions";
     #[test]
     fn default_invocation_is_tui_without_changing_headless_grammar() {
         assert!(parse(&[]).unwrap().command == Command::Tui);
@@ -466,76 +434,68 @@ mod tests {
         assert!(parse(&["--json".into()]).is_err());
     }
     #[test]
+    fn usage_lines_are_the_grammar() {
+        assert_eq!(
+            options(SPECS[1].2),
+            [
+                ("config", true, true),
+                ("session", true, true),
+                ("prompt", false, true),
+                ("prompt-file", false, true),
+                ("stdin", false, false),
+                ("profile", false, true),
+                ("model", false, true),
+                ("effort", false, true),
+                ("json", false, false),
+            ]
+        );
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let line = args("run --config x --session s --stdin --json");
+        let run = parse(&line).unwrap();
+        assert!(run.has("stdin") && run.has("json") && run.get("session") == Some("s"));
+    }
+    #[test]
     fn grammar_rejects_ambiguity() {
-        for words in [
-            vec!["run"],
-            vec![
-                "run",
-                "--config",
-                "x",
-                "--session",
-                "s",
-                "--prompt",
-                "a",
-                "--stdin",
-            ],
-            vec!["auth", "login"],
-            vec!["auth", "login", "--method", "device"],
-            vec!["auth", "add"],
-            vec!["auth", "add", "bad name", "--endpoint", ENDPOINT],
-            vec!["auth", "add", "provider"],
-            vec!["auth", "add", "--endpoint", ENDPOINT],
-            vec!["init", "--profile", "p"],
-            vec!["init", "extra"],
-            vec!["auth", "status", "--auth-dir", "x"],
-            vec!["models", "--auth-dir", "x"],
-            vec!["--effort", "extreme"],
-            vec!["--session", "x", "--session-id", "y"],
-            vec!["--session-id", "a/b"],
-            vec!["--session-id", ".."],
-            vec![
-                "run",
-                "--config",
-                "x",
-                "--session",
-                "s",
-                "--prompt",
-                "a",
-                "--effort",
-                "maximum",
-            ],
-            vec!["--help", "--json"],
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        for line in [
+            "run",
+            "run --config x --session s --prompt a --stdin",
+            "run --config x --session s --prompt a --effort maximum",
+            "auth login",
+            "auth login --method device",
+            "auth add",
+            "auth add bad/name --endpoint https://provider.invalid/v1",
+            "auth add provider",
+            "auth add --endpoint https://provider.invalid/v1",
+            "init --profile p",
+            "init extra",
+            "auth status --auth-dir x",
+            "models --auth-dir x",
+            "--effort extreme",
+            "--session x --session-id y",
+            "--session-id a/b",
+            "--session-id ..",
+            "--help --json",
         ] {
-            assert!(parse(&words.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+            assert!(parse(&args(line)).is_err(), "{line}");
         }
-        for (words, expected) in [
+        for (line, expected) in [
             (
-                vec!["auth", "add", "provider", "--endpoint", ENDPOINT],
+                "auth add provider --endpoint https://provider.invalid/v1",
                 Command::AuthAdd,
             ),
-            (vec!["--profile", "p"], Command::Tui),
-            (vec!["auth", "login", "--auth-dir", "x"], Command::Login),
-            (vec!["init"], Command::Init),
-            (vec!["init", "--config", "x.json"], Command::Init),
-            (vec!["--effort", "high"], Command::Tui),
-            (vec!["--session-id", "abc_DEF-123"], Command::Tui),
+            ("--profile p", Command::Tui),
+            ("auth login --auth-dir x", Command::Login),
+            ("init", Command::Init),
+            ("init --config x.json", Command::Init),
+            ("--effort high", Command::Tui),
+            ("--session-id abc_DEF-123", Command::Tui),
             (
-                vec![
-                    "run",
-                    "--config",
-                    "x",
-                    "--session",
-                    "s",
-                    "--prompt",
-                    "a",
-                    "--effort",
-                    "off",
-                ],
+                "run --config x --session s --prompt a --effort off",
                 Command::Run,
             ),
         ] {
-            let args = words.into_iter().map(String::from).collect::<Vec<_>>();
-            assert!(parse(&args).unwrap().command == expected);
+            assert!(parse(&args(line)).unwrap().command == expected, "{line}");
         }
     }
 }
