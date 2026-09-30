@@ -9,6 +9,7 @@ pub mod chat;
 pub mod cli;
 pub mod config;
 pub mod conversation;
+pub mod credentials;
 pub mod error;
 pub mod executor;
 pub mod http;

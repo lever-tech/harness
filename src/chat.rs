@@ -4,7 +4,7 @@ use crate::{
     json::{self, field},
     sse,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[derive(Default)]
 struct Partial {
@@ -15,6 +15,7 @@ struct Partial {
 pub struct Decoder {
     framing: sse::Decoder,
     content: String,
+    reasoning: String,
     calls: Vec<Option<Partial>>,
     finish: Option<String>,
     done: bool,
@@ -25,6 +26,7 @@ impl Default for Decoder {
         Self {
             framing: sse::Decoder::new(256 * 1024),
             content: String::new(),
+            reasoning: String::new(),
             calls: Vec::new(),
             finish: None,
             done: false,
@@ -35,6 +37,11 @@ impl Default for Decoder {
 impl Decoder {
     pub fn content(&self) -> &str {
         &self.content
+    }
+    /// Provider reasoning trace. It is streamed to the caller, recorded with the
+    /// assistant message, and replayed on later requests.
+    pub fn reasoning(&self) -> &str {
+        &self.reasoning
     }
     pub fn feed(&mut self, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
@@ -59,7 +66,10 @@ impl Decoder {
     fn event(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes == b"[DONE]" {
             if self.finish.is_none() {
-                return Err(Error::new("IncompleteResponse"));
+                // The server closed the stream without a terminal event. This
+                // is a transient fault, unlike a finish reason the harness
+                // refuses: a retry before any output is safe.
+                return Err(Error::new("IncompleteStream"));
             }
             self.done = true;
             return Ok(());
@@ -72,7 +82,16 @@ impl Decoder {
             if self.usage.is_some() {
                 return Err(Error::new("InvalidStream"));
             }
-            self.usage = Some(serde_json::from_value(usage.clone())?);
+            let mut parsed: Usage = serde_json::from_value(usage.clone())?;
+            // OpenAI-compatible wires report cache counts as a breakdown of
+            // prompt_tokens rather than top-level fields.
+            parsed.cached_tokens = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64);
+            parsed.cache_write_tokens = usage
+                .pointer("/prompt_tokens_details/cache_write_tokens")
+                .and_then(Value::as_u64);
+            self.usage = Some(parsed.sanitize());
         }
         let choices = field(&chunk, "choices")?
             .as_array()
@@ -84,7 +103,19 @@ impl Decoder {
                 Err(Error::new("InvalidStream"))
             };
         }
-        if choices.len() != 1 || choices[0]["index"].as_u64() != Some(0) || self.finish.is_some() {
+        if self.finish.is_some() {
+            // OpenRouter ends a stream with a usage frame whose single choice
+            // repeats the terminal finish_reason and carries no output, instead
+            // of the empty choices array OpenAI uses. Accept only that shape as
+            // accounting; anything else after the terminal event is invalid.
+            if choices.len() == 1
+                && accounting(&choices[0], self.finish.as_deref().unwrap_or_default())?
+            {
+                return Ok(());
+            }
+            return Err(Error::new("InvalidStream"));
+        }
+        if choices.len() != 1 || choices[0]["index"].as_u64() != Some(0) {
             return Err(Error::new("InvalidStream"));
         }
         let choice = &choices[0];
@@ -95,17 +126,15 @@ impl Decoder {
         if optional(delta, "role")?.is_some_and(|v| v != "assistant") {
             return Err(Error::new("InvalidStream"));
         }
-        for key in [
-            "refusal",
-            "function_call",
-            "reasoning",
-            "reasoning_content",
-            "reasoning_details",
-        ] {
+        // Reasoning traces are provider extensions the harness displays, records,
+        // and replays on later requests. They are bounded like content and
+        // tolerated, not rejected, so reasoning-capable providers work.
+        for key in ["refusal", "function_call"] {
             if delta.get(key).is_some_and(|v| !v.is_null()) {
                 return Err(Error::new("UnsupportedResponse"));
             }
         }
+        append_reasoning(&mut self.reasoning, delta)?;
         if let Some(content) = optional(delta, "content")? {
             append(&mut self.content, content, conversation::TEXT_LIMIT)?;
         }
@@ -139,6 +168,8 @@ impl Decoder {
         }
         if let Some(reason) = optional(choice, "finish_reason")? {
             if !matches!(reason, "stop" | "tool_calls") {
+                // A semantic finish (`length`, `content_filter`, ...) repeats
+                // with the same request, so it is never retried.
                 return Err(Error::new("IncompleteResponse"));
             }
             self.finish = Some(reason.into());
@@ -147,9 +178,11 @@ impl Decoder {
     }
     pub fn result(&self) -> Result<ModelResult> {
         if !self.done {
-            return Err(Error::new("IncompleteResponse"));
+            // The transport ended without `[DONE]`; no terminal event was seen.
+            return Err(Error::new("IncompleteStream"));
         }
         let mut message = Message::text(Role::Assistant, self.content.clone());
+        message.reasoning = (!self.reasoning.is_empty()).then(|| self.reasoning.clone());
         for slot in &self.calls {
             let call = slot.as_ref().ok_or(Error::new("InvalidToolCall"))?;
             message.tool_calls.push(Call {
@@ -178,6 +211,49 @@ pub fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
     out.push_str(text);
     Ok(())
 }
+/// Display-only reasoning carried by provider extensions. The normalized
+/// `reasoning`/`reasoning_content` string wins when both forms are present;
+/// `reasoning_details` is the fallback for providers that stream only the
+/// structured form. Unknown detail kinds (encrypted reasoning) carry no text.
+fn append_reasoning(out: &mut String, delta: &Value) -> Result<()> {
+    if let Some(text) = optional(delta, "reasoning")?.or(optional(delta, "reasoning_content")?) {
+        return append(out, text, conversation::TEXT_LIMIT);
+    }
+    let Some(details) = delta.get("reasoning_details").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    for detail in details.as_array().ok_or(Error::new("InvalidResponse"))? {
+        let key = match detail.get("type").and_then(Value::as_str) {
+            Some("reasoning.text") => "text",
+            Some("reasoning.summary") => "summary",
+            _ => continue,
+        };
+        if let Some(text) = optional(detail, key)? {
+            append(out, text, conversation::TEXT_LIMIT)?;
+        }
+    }
+    Ok(())
+}
+/// A terminal accounting frame: repeats the finish reason without new output.
+/// OpenRouter attaches usage to such a frame after the finish-bearing chunk.
+fn accounting(value: &Value, finish: &str) -> Result<bool> {
+    if value.get("index").and_then(Value::as_u64) != Some(0)
+        || optional(value, "finish_reason")? != Some(finish)
+    {
+        return Ok(false);
+    }
+    let Some(delta) = value.get("delta").filter(|v| v.is_object()) else {
+        return Ok(false);
+    };
+    if delta.get("tool_calls").is_some_and(|v| !v.is_null())
+        || delta
+            .get("content")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        return Ok(false);
+    }
+    Ok(matches!(optional(delta, "role")?, None | Some("assistant")))
+}
 pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
     value
         .get(name)
@@ -185,13 +261,31 @@ pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
         .map(|v| v.as_str().ok_or(Error::new("InvalidResponse")))
         .transpose()
 }
-pub fn request(model: &str, messages: &[Message], tools: bool, max_tokens: u32) -> Result<Vec<u8>> {
+pub fn request(
+    model: &str,
+    messages: &[Message],
+    tools: bool,
+    max_tokens: u32,
+    extra: Option<&Map<String, Value>>,
+    effort: Option<crate::config::Effort>,
+) -> Result<Vec<u8>> {
     if messages.iter().any(|m| m.provider_state.is_some()) {
         return Err(Error::new("IncompatibleContinuation"));
     }
     let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true},"max_tokens":max_tokens});
+    if let Some(value) = effort.and_then(crate::config::Effort::wire) {
+        request["reasoning_effort"] = value.into();
+    }
     if tools {
         request["tools"] = json!([{"type":"function","function":conversation::shell_schema()}]);
+    }
+    if let Some(extra) = extra {
+        let body = request
+            .as_object_mut()
+            .ok_or(Error::new("InvalidExtraBody"))?;
+        for (key, value) in extra {
+            body.insert(key.clone(), value.clone());
+        }
     }
     json::encode(&request, 4 * 1024 * 1024)
 }
@@ -199,6 +293,48 @@ pub fn request(model: &str, messages: &[Message], tools: bool, max_tokens: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Effort;
+    #[test]
+    fn reasoning_effort_is_encoded_and_default_is_omitted() {
+        let message = Message::text(Role::User, "hi".into());
+        let body = request(
+            "m",
+            std::slice::from_ref(&message),
+            false,
+            16,
+            None,
+            Some(Effort::Low),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["reasoning_effort"], "low");
+        let body = request(
+            "m",
+            std::slice::from_ref(&message),
+            false,
+            16,
+            None,
+            Some(Effort::Disabled),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["reasoning_effort"], "none");
+        let body = request("m", &[message], false, 16, None, Some(Effort::Default)).unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("reasoning_effort"));
+    }
+    #[test]
+    fn usage_cache_details_are_recorded_as_a_prompt_breakdown() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110,\"prompt_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":20}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut decoder = Decoder::default();
+        decoder.feed(stream.as_bytes()).unwrap();
+        let usage = decoder.result().unwrap().usage.unwrap();
+        assert_eq!(usage.cached_tokens, Some(40));
+        assert_eq!(usage.cache_write_tokens, Some(20));
+    }
     #[test]
     fn terminal_and_every_split() {
         let stream=b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -225,5 +361,55 @@ mod tests {
         let mut d = Decoder::default();
         d.feed(stream.as_bytes()).unwrap();
         assert!(d.result().is_err());
+    }
+    #[test]
+    fn openrouter_terminal_usage_frame() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6,\"cost\":0.1}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        d.feed(stream.as_bytes()).unwrap();
+        let result = d.result().unwrap();
+        assert_eq!(result.message.content.as_deref(), Some("hello"));
+        assert_eq!(result.usage.unwrap().total_tokens, 6);
+    }
+    #[test]
+    fn reasoning_deltas_are_stored_and_replayed() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"think\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"ing\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\" more\"},{\"type\":\"reasoning.encrypted\",\"data\":\"opaque\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        d.feed(stream.as_bytes()).unwrap();
+        let result = d.result().unwrap();
+        assert_eq!(d.reasoning(), "thinking more");
+        assert_eq!(result.message.content.as_deref(), Some("answer"));
+        assert_eq!(result.message.reasoning.as_deref(), Some("thinking more"));
+        let body = request(
+            "m",
+            std::slice::from_ref(&result.message),
+            false,
+            16,
+            None,
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["messages"][0]["reasoning"], "thinking more");
+    }
+    #[test]
+    fn content_after_terminal_event_is_rejected() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        assert!(d.feed(stream.as_bytes()).is_err());
     }
 }

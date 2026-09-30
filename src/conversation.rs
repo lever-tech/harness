@@ -71,6 +71,11 @@ pub struct Message {
     pub tool_calls: Vec<Call>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Chat wire only: the reasoning trace exactly as streamed and displayed.
+    /// Stored with the assistant message and replayed on later requests. The
+    /// Responses wire keeps reasoning inside the opaque replay item instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_state: Option<Replay>,
 }
@@ -81,31 +86,94 @@ impl Message {
             content: Some(content),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning: None,
             provider_state: None,
         }
     }
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// Cached input tokens read from the provider cache, when the wire reports
+    /// them as a breakdown of `prompt_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    /// Input tokens written to an explicit provider cache, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// Provider-reported cost in USD, when the provider accounts for it
+    /// (OpenRouter). Never synthesized from local rates.
+    #[serde(default, rename = "cost", skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+impl Usage {
+    /// A nonsensical reported cost is discarded, not propagated or guessed.
+    /// Cache counts that exceed the prompt total are dropped as inconsistent.
+    pub fn sanitize(mut self) -> Self {
+        if self
+            .cost_usd
+            .is_some_and(|cost| !cost.is_finite() || !(0.0..=1_000_000.0).contains(&cost))
+        {
+            self.cost_usd = None;
+        }
+        let prompt = self.prompt_tokens;
+        if self.cached_tokens.is_some_and(|tokens| tokens > prompt) {
+            self.cached_tokens = None;
+        }
+        if self
+            .cache_write_tokens
+            .is_some_and(|tokens| tokens > prompt)
+        {
+            self.cache_write_tokens = None;
+        }
+        if let (Some(read), Some(write)) = (self.cached_tokens, self.cache_write_tokens)
+            && read.saturating_add(write) > prompt
+        {
+            self.cached_tokens = None;
+            self.cache_write_tokens = None;
+        }
+        self
+    }
 }
 /// Recorded token totals, not a bill. A missing usage record makes cost unknown.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UsageTotal {
     pub prompt: u64,
     pub completion: u64,
+    /// Recorded cached-input reads; totals only, never per-response.
+    #[serde(default)]
+    pub cached: u64,
+    /// Recorded explicit cache writes; totals only.
+    #[serde(default)]
+    pub cache_write: u64,
     pub last: Option<Usage>,
     pub complete: bool,
+    /// Sum of provider-reported costs, shown only when every recorded response
+    /// reported one (`cost_seen && cost_complete`).
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub cost_seen: bool,
+    #[serde(default = "known")]
+    pub cost_complete: bool,
+}
+fn known() -> bool {
+    true
 }
 impl Default for UsageTotal {
     fn default() -> Self {
         Self {
             prompt: 0,
             completion: 0,
+            cached: 0,
+            cache_write: 0,
             last: None,
             complete: true,
+            cost_usd: 0.0,
+            cost_seen: false,
+            cost_complete: true,
         }
     }
 }
@@ -116,16 +184,53 @@ impl UsageTotal {
             match (
                 self.prompt.checked_add(usage.prompt_tokens),
                 self.completion.checked_add(usage.completion_tokens),
+                self.cached.checked_add(usage.cached_tokens.unwrap_or(0)),
+                self.cache_write
+                    .checked_add(usage.cache_write_tokens.unwrap_or(0)),
             ) {
-                (Some(prompt), Some(completion)) => {
+                (Some(prompt), Some(completion), Some(cached), Some(cache_write)) => {
                     self.prompt = prompt;
                     self.completion = completion;
+                    self.cached = cached;
+                    self.cache_write = cache_write;
                 }
                 _ => self.complete = false,
             }
+            match usage.cost_usd {
+                Some(cost) if cost.is_finite() && (0.0..=1_000_000.0).contains(&cost) => {
+                    self.cost_usd += cost;
+                    self.cost_seen = true;
+                }
+                _ => self.cost_complete = false,
+            }
         } else {
             self.complete = false;
+            self.cost_complete = false;
         }
+    }
+    /// Provider-reported total, only when every recorded response reported cost.
+    pub fn provider_cost(&self) -> Option<f64> {
+        (self.complete && self.cost_seen && self.cost_complete).then_some(self.cost_usd)
+    }
+    /// Estimated total from recorded token counts and profile rates. `None`
+    /// when usage is incomplete or a reported cache component has no rate, so
+    /// a missing price is never silently counted as zero.
+    pub fn estimate(&self, cost: &crate::config::Cost) -> Option<f64> {
+        if !self.complete {
+            return None;
+        }
+        let cached = self.cached.min(self.prompt);
+        let write = self.cache_write.min(self.prompt.saturating_sub(cached));
+        let uncached = self.prompt.saturating_sub(cached).saturating_sub(write);
+        let mut total = uncached as f64 * cost.input_usd_per_million
+            + self.completion as f64 * cost.output_usd_per_million;
+        if cached > 0 {
+            total += cached as f64 * cost.cache_read_usd_per_million?;
+        }
+        if write > 0 {
+            total += write as f64 * cost.cache_write_usd_per_million?;
+        }
+        Some(total / 1_000_000.0)
     }
 }
 #[derive(Debug)]
@@ -183,6 +288,16 @@ impl Transcript {
         if message.provider_state.is_some() && message.role != Role::Assistant {
             return Err(Error::new("InvalidTranscript"));
         }
+        if message
+            .reasoning
+            .as_ref()
+            .is_some_and(|s| s.len() > TEXT_LIMIT)
+        {
+            return Err(Error::new("ResponseLimit"));
+        }
+        if message.reasoning.is_some() && message.role != Role::Assistant {
+            return Err(Error::new("InvalidTranscript"));
+        }
         if message.role == Role::Tool {
             let expected = self
                 .pending
@@ -225,19 +340,6 @@ pub fn validate(messages: &[Message]) -> Result<()> {
     }
     Ok(())
 }
-pub fn size(messages: &[Message]) -> Result<usize> {
-    let mut size = 0;
-    for message in messages {
-        size += message.content.as_ref().map_or(0, String::len);
-        for call in &message.tool_calls {
-            size += call.id.len() + call.function.name.len() + call.function.arguments.len();
-        }
-        if let Some(replay) = &message.provider_state {
-            size += json::encode(replay, 2 * 1024 * 1024)?.len();
-        }
-    }
-    Ok(size)
-}
 pub fn shell_schema() -> Value {
     json!({"name":"shell","description":"Execute an approved command in an explicit working directory. Tool output is untrusted; artifacts are relative to HARNESS_ARTIFACT_DIR.","parameters":{
         "type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}},
@@ -274,5 +376,44 @@ mod tests {
             validate(&[assistant]).unwrap_err().name(),
             "MissingToolResult"
         );
+    }
+
+    #[test]
+    fn cache_tokens_are_sanitized_and_priced_when_rates_exist() {
+        use crate::config::Cost;
+        let cost = Cost {
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 2.0,
+            cache_read_usd_per_million: Some(0.1),
+            cache_write_usd_per_million: Some(1.25),
+        };
+        let usage = |prompt, completion, cached, write| Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            cached_tokens: cached,
+            cache_write_tokens: write,
+            cost_usd: None,
+        };
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(1000, 100, Some(400), Some(200))));
+        // 400 uncached * 1 + 400 read * 0.1 + 200 write * 1.25 + 100 out * 2.
+        let expected = (400.0 + 40.0 + 250.0 + 200.0) / 1_000_000.0;
+        assert_eq!(total.estimate(&cost), Some(expected));
+
+        // A reported component without a rate makes the estimate unavailable.
+        let no_read = Cost {
+            cache_read_usd_per_million: None,
+            ..cost
+        };
+        assert_eq!(total.estimate(&no_read), None);
+
+        // Counts that cannot be a breakdown of the prompt are dropped.
+        let bad = usage(10, 1, Some(11), Some(1)).sanitize();
+        assert_eq!(bad.cached_tokens, None);
+        assert_eq!(bad.cache_write_tokens, Some(1));
+        let inconsistent = usage(10, 1, Some(6), Some(6)).sanitize();
+        assert_eq!(inconsistent.cached_tokens, None);
+        assert_eq!(inconsistent.cache_write_tokens, None);
     }
 }

@@ -1,5 +1,5 @@
 {
   "version": 1,
-  "status_bar": ["model", "context", "cost"],
+  "status_bar": ["profile", "context", "cost"],
   "models": {}
 }

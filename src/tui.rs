@@ -2,7 +2,7 @@
 use crate::{
     app::{self, ApprovalRequest, Presentation},
     cancel::{self, Flag},
-    config::Config,
+    config::{Config, Effort},
     conversation::{self, Message, Role, UsageTotal},
     error::{Error, Result},
     policy::Approval,
@@ -40,6 +40,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const INPUT_LIMIT: usize = 256 * 1024;
 const DISPLAY_LIMIT: usize = 8 * 1024 * 1024;
 const ROW_LIMIT: usize = 20_000;
+/// Retained picker rows. Older valid sessions are counted, not read.
+const SESSION_LIMIT: usize = 64;
 
 pub fn require_terminal() -> Result<()> {
     if !io::stdin().is_terminal()
@@ -277,8 +279,8 @@ struct View {
     cwd: Option<PathBuf>,
     entries: Vec<Entry>,
     partial: Option<usize>,
+    reasoning: Option<usize>,
     usage: UsageTotal,
-    context: usize,
     scroll: Option<usize>,
     selected: Option<usize>,
 }
@@ -363,10 +365,21 @@ impl View {
         }
         self.check_limit()
     }
-    fn event(&mut self, event: &Value) -> Result<()> {
-        if let Some(n) = event["context_bytes"].as_u64() {
-            self.context = n as usize;
+    /// Replace the transcript with validated history. The caller owns the
+    /// working directory that relative tool paths resolve against.
+    fn adopt(&mut self, messages: &[Message], usage: UsageTotal) -> Result<()> {
+        self.entries.clear();
+        self.partial = None;
+        self.reasoning = None;
+        self.selected = None;
+        self.scroll = None;
+        self.usage = usage;
+        for message in messages {
+            self.message(message)?;
         }
+        Ok(())
+    }
+    fn event(&mut self, event: &Value) -> Result<()> {
         match event["type"].as_str() {
             Some("history") => {
                 let open: std::collections::HashSet<_> = self
@@ -376,6 +389,7 @@ impl View {
                     .collect();
                 self.entries.clear();
                 self.partial = None;
+                self.reasoning = None;
                 self.selected = None;
                 self.usage = serde_json::from_value(event["usage"].clone())?;
                 for message in event["messages"]
@@ -399,6 +413,32 @@ impl View {
                     });
                     self.entries.len() - 1
                 });
+                self.entries[index]
+                    .text
+                    .push_str(event["content"].as_str().unwrap_or(""));
+            }
+            Some("reasoning") => {
+                // The dim trace always precedes the streamed answer it belongs
+                // to, even if a provider interleaves the two streams.
+                let index = match self.reasoning {
+                    Some(index) => index,
+                    None => {
+                        let index = self.partial.unwrap_or(self.entries.len());
+                        self.entries.insert(
+                            index,
+                            Entry {
+                                style: Style::Dim,
+                                text: String::new(),
+                                tool: None,
+                            },
+                        );
+                        if let Some(partial) = self.partial.as_mut() {
+                            *partial += 1;
+                        }
+                        self.reasoning = Some(index);
+                        index
+                    }
+                };
                 self.entries[index]
                     .text
                     .push_str(event["content"].as_str().unwrap_or(""));
@@ -501,31 +541,42 @@ impl View {
             .status_bar
             .iter()
             .map(|field| match field {
-                Field::Model => cfg.model.clone(),
-                Field::Context => match (model.and_then(|m| m.context_tokens), self.usage.last) {
-                    (Some(limit), Some(usage)) => format!(
-                        "context (last): {:.0}%",
-                        (usage.prompt_tokens as f64 + usage.completion_tokens as f64) * 100.0
-                            / limit as f64
-                    ),
-                    _ => format!(
-                        "context bytes: {:.0}%",
-                        self.context as f64 * 100.0 / cfg.context_bytes as f64
-                    ),
-                },
-                Field::Cost => match model
-                    .and_then(|m| m.input_usd_per_million.zip(m.output_usd_per_million))
-                {
-                    Some((input, output)) if self.usage.complete => format!(
-                        "cost est: ${:.4}",
-                        (self.usage.prompt as f64 * input + self.usage.completion as f64 * output)
-                            / 1_000_000.0
-                    ),
-                    _ => "cost: unavailable".into(),
+                Field::Profile => cfg.profile.clone(),
+                Field::Context => {
+                    let max = model.and_then(|m| m.context_tokens);
+                    let filled = self
+                        .usage
+                        .last
+                        .map(|usage| usage.prompt_tokens + usage.completion_tokens);
+                    match (filled, max) {
+                        (Some(filled), Some(max)) => {
+                            format!("context: {}/{}", thousands(filled), thousands(max))
+                        }
+                        (Some(filled), None) => format!("context: {}", thousands(filled)),
+                        (None, Some(max)) => format!("context: ?/{}", thousands(max)),
+                        (None, None) => "context: ?".into(),
+                    }
+                }
+                Field::Cost => match self.usage.provider_cost() {
+                    Some(cost) => format!("cost: ${cost:.4}"),
+                    None => cfg
+                        .cost
+                        .and_then(|cost| self.usage.estimate(&cost))
+                        .map(|estimate| format!("cost est: ${estimate:.4}"))
+                        .unwrap_or_else(|| "cost: unavailable".into()),
                 },
             })
             .collect::<Vec<_>>()
             .join("  |  ")
+    }
+}
+
+/// Token counts as thousands, e.g. `1.1k`, `128k`.
+fn thousands(tokens: u64) -> String {
+    if tokens.is_multiple_of(1000) {
+        format!("{}k", tokens / 1000)
+    } else {
+        format!("{:.1}k", tokens as f64 / 1000.0)
     }
 }
 
@@ -695,6 +746,252 @@ struct Screen {
     total: usize,
     height: usize,
 }
+
+/// A chooser shown over the transcript. Enter selects, Esc closes.
+enum Picker {
+    /// Command menu shown by Ctrl-P.
+    Menu { selected: usize },
+    /// Profile chooser shown from the menu or `/profile`.
+    Profile { names: Vec<String>, selected: usize },
+    /// Reasoning effort chooser shown from the menu, Ctrl-E, or `/effort`.
+    Effort {
+        options: Vec<Effort>,
+        selected: usize,
+    },
+    /// Session chooser shown from the menu.
+    Session {
+        entries: Vec<session::Listing>,
+        selected: usize,
+        unavailable: usize,
+        hidden: usize,
+    },
+}
+impl Picker {
+    const MENU: [&'static str; 3] = ["Profile", "Reasoning effort", "Session"];
+    fn menu() -> Self {
+        Self::Menu { selected: 0 }
+    }
+    fn profile(cfg: &Config) -> Self {
+        let selected = cfg
+            .profiles
+            .iter()
+            .position(|name| name == &cfg.profile)
+            .unwrap_or(0);
+        Self::Profile {
+            names: cfg.profiles.clone(),
+            selected,
+        }
+    }
+    fn effort(cfg: &Config) -> Self {
+        let options = cfg.efforts().to_vec();
+        let selected = options
+            .iter()
+            .position(|effort| Some(*effort) == cfg.reasoning_effort)
+            .unwrap_or(0);
+        Self::Effort { options, selected }
+    }
+    /// List resumable sessions. An empty or unreadable root reports an error
+    /// instead of opening a chooser that cannot select anything.
+    fn sessions(sessions: &Path) -> Result<Self> {
+        let inventory = match session::inventory(sessions, SESSION_LIMIT) {
+            Err(error) if error.name() == "FileNotFound" => return Err(Error::new("NoSessions")),
+            result => result?,
+        };
+        if inventory.entries.is_empty() {
+            return Err(Error::new("NoSessions"));
+        }
+        Ok(Self::Session {
+            entries: inventory.entries,
+            selected: 0,
+            unavailable: inventory.unavailable,
+            hidden: inventory.hidden,
+        })
+    }
+    fn rows(&self) -> VecDeque<Row> {
+        let row = |index: usize, selected: usize, label: &str| Row {
+            text: format!(
+                "{} {}",
+                if index == selected { ">" } else { " " },
+                safe(label)
+            ),
+            style: if index == selected {
+                Style::User
+            } else {
+                Style::Plain
+            },
+            tool: None,
+        };
+        match self {
+            Self::Menu { selected } => Self::MENU
+                .iter()
+                .enumerate()
+                .map(|(index, label)| row(index, *selected, label))
+                .collect(),
+            Self::Profile { names, selected } => names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| row(index, *selected, name))
+                .collect(),
+            Self::Effort { options, selected } => options
+                .iter()
+                .enumerate()
+                .map(|(index, effort)| row(index, *selected, effort.label()))
+                .collect(),
+            Self::Session {
+                entries, selected, ..
+            } => entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    row(
+                        index,
+                        *selected,
+                        &format!("{}  {}  {}", entry.cwd.display(), entry.model, entry.id),
+                    )
+                })
+                .collect(),
+        }
+    }
+    fn selected(&self) -> usize {
+        match self {
+            Self::Menu { selected }
+            | Self::Profile { selected, .. }
+            | Self::Effort { selected, .. }
+            | Self::Session { selected, .. } => *selected,
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Menu { .. } => Self::MENU.len(),
+            Self::Profile { names, .. } => names.len(),
+            Self::Effort { options, .. } => options.len(),
+            Self::Session { entries, .. } => entries.len(),
+        }
+    }
+    fn select(&mut self, index: usize) {
+        match self {
+            Self::Menu { selected }
+            | Self::Profile { selected, .. }
+            | Self::Effort { selected, .. }
+            | Self::Session { selected, .. } => *selected = index,
+        }
+    }
+    fn input(&self) -> String {
+        match self {
+            Self::Menu { .. } => "Menu: Enter opens · Esc closes".into(),
+            Self::Profile { .. } => "Profile: Enter switches · Esc cancels".into(),
+            Self::Effort { .. } => "Effort: Enter selects · Esc cancels".into(),
+            Self::Session {
+                unavailable,
+                hidden,
+                ..
+            } => {
+                let mut text = String::from("Session: Enter resumes · Esc cancels");
+                if *hidden > 0 {
+                    text.push_str(&format!(" · {hidden} older not shown"));
+                }
+                if *unavailable > 0 {
+                    text.push_str(&format!(" · {unavailable} unavailable"));
+                }
+                text
+            }
+        }
+    }
+    fn top(&self, height: usize) -> usize {
+        self.selected().saturating_sub(height.saturating_sub(1))
+    }
+}
+
+/// Re-apply an explicit effort choice after a profile switch, but never a
+/// value the new profile does not offer.
+fn apply_effort(cfg: &mut Config, effort: Option<Effort>, view: &mut View) {
+    if let Some(effort) = effort {
+        if cfg.efforts().contains(&effort) {
+            cfg.reasoning_effort = Some(effort);
+        } else {
+            view.note(format!(
+                "Reasoning effort {} not offered by profile {}",
+                effort.label(),
+                cfg.profile
+            ));
+        }
+    }
+}
+
+/// Refresh the profile list from disk so hand-added profiles appear without a
+/// restart. A file that no longer loads leaves the current list in place.
+fn refresh_profiles(cfg: &mut Config, config_path: &Path) {
+    if let Ok(fresh) = Config::load(config_path, Some(&cfg.profile), None) {
+        cfg.profiles = fresh.profiles;
+    }
+}
+
+/// Re-read the configuration file and adopt another profile. The working
+/// directory stays with the current session; a change to any other identity
+/// field (endpoint, model, wire, instructions, shell) starts a new session.
+/// Routing-only changes (extra_body, credential) keep the current one.
+fn switch(
+    cfg: &mut Config,
+    config_path: &Path,
+    name: &str,
+    path: &mut PathBuf,
+    view: &mut View,
+) -> Result<()> {
+    let mut next = Config::load(config_path, Some(name), None)?;
+    // The working directory belongs to the session, not the profile: reloading
+    // the configuration must not move a continued session.
+    next.cwd = cfg.cwd.clone();
+    if !next.cwd.is_dir() {
+        return Err(Error::new("InvalidDirectory"));
+    }
+    let same = app::header(cfg)?.matches(&app::header(&next)?);
+    let sessions = path.parent().ok_or(Error::new("InvalidPath"))?;
+    *cfg = next;
+    if same {
+        view.note(format!("Profile {}", cfg.profile));
+    } else {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(sessions)?;
+        crate::private::Directory::open(sessions)?;
+        *path = sessions.join(crate::auth::random()?);
+        view.note(format!(
+            "Profile {} · new session {}",
+            cfg.profile,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Adopt a listed session: its recorded working directory, identity, and
+/// validated history. Nothing is written until the next turn.
+fn resume(
+    cfg: &mut Config,
+    path: &mut PathBuf,
+    view: &mut View,
+    listing: &session::Listing,
+) -> Result<()> {
+    let mut candidate = cfg.clone();
+    candidate.cwd = listing.cwd.clone();
+    if !candidate.cwd.is_dir() {
+        return Err(Error::new("InvalidDirectory"));
+    }
+    let header = app::header(&candidate)?;
+    let history = session::history(&listing.path, &header, &cancel::CANCELLED)?;
+    *cfg = candidate;
+    *path = listing.path.clone();
+    view.cwd = Some(cfg.cwd.clone());
+    view.adopt(&history.messages, history.usage)?;
+    view.note(format!(
+        "Session: {} · profile {}",
+        path.display(),
+        cfg.profile
+    ));
+    Ok(())
+}
+
 fn draw(
     output: &mut impl Write,
     view: &mut View,
@@ -702,6 +999,7 @@ fn draw(
     metadata: &str,
     status: &str,
     mut approval: Option<&mut PendingApproval>,
+    picker: Option<&Picker>,
 ) -> Result<Screen> {
     // Assemble a frame before touching the terminal: no per-cell syscalls or
     // clearing flash between rows. Retained frame size is bounded by the viewport.
@@ -712,12 +1010,15 @@ fn draw(
     let width = usize::from(width.clamp(1, 1000));
     let height = usize::from(height.clamp(1, 500));
     let history_height = height.saturating_sub(2);
-    let rows = match approval.as_ref() {
-        Some(pending) => pending.rows(width.saturating_sub(1).max(1)),
-        None => view.rows(width.saturating_sub(1).max(1)),
+    let rows = match (approval.as_ref(), picker) {
+        (Some(pending), _) => pending.rows(width.saturating_sub(1).max(1)),
+        (None, Some(picker)) => picker.rows(),
+        (None, None) => view.rows(width.saturating_sub(1).max(1)),
     };
     let top = if let Some(pending) = approval.as_deref_mut() {
         pending.visible(width, history_height, rows.len())
+    } else if let Some(picker) = picker {
+        picker.top(history_height)
     } else {
         let top = view
             .scroll
@@ -782,6 +1083,8 @@ fn draw(
             ),
             0,
         )
+    } else if let Some(picker) = picker {
+        (picker.input(), 0)
     } else {
         editor.line(width.saturating_sub(1).max(1))
     };
@@ -807,6 +1110,8 @@ fn draw(
         } else {
             "Approval required · Ctrl-Y approves once · Ctrl-N/Enter denies · Esc cancels".into()
         }
+    } else if status.is_empty() {
+        metadata.to_owned()
     } else if metadata.is_empty() {
         status.to_owned()
     } else {
@@ -837,16 +1142,18 @@ fn draw(
 }
 
 pub fn run(
-    cfg: Config,
+    mut cfg: Config,
+    config_path: &Path,
     settings: Settings,
     sessions: &Path,
     selected: Option<&Path>,
+    effort: Option<Effort>,
 ) -> Result<()> {
     require_terminal()?;
-    let header = app::header(&cfg)?;
-    // Validate policy before entering raw mode, even before the first submission.
-    crate::policy::Policy::new(&crate::config::read(&header.policy_file, 1024 * 1024)?)?;
-    let path = match selected {
+    if let Some(effort) = effort {
+        cfg.set_effort(effort)?;
+    }
+    let mut path = match selected {
         Some(path) => crate::config::resolve(&std::env::current_dir()?, path)?,
         None => {
             std::fs::DirBuilder::new()
@@ -857,26 +1164,38 @@ pub fn run(
             sessions.join(crate::auth::random()?)
         }
     };
+    let existing = match std::fs::symlink_metadata(&path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    // A resumed session supplies its working directory; configuration seeds a
+    // new one. The remaining identity fields must still match at load.
+    if existing {
+        cfg.cwd = session::header(&path)?.cwd;
+        if !cfg.cwd.is_dir() {
+            return Err(Error::new("InvalidDirectory"));
+        }
+    }
+    let header = app::header(&cfg)?;
+    // Validate policy before entering raw mode, even before the first submission.
+    crate::policy::Policy::new(&crate::config::read(&header.policy_file, 1024 * 1024)?)?;
     let mut view = View {
         cwd: Some(cfg.cwd.clone()),
         ..View::default()
     };
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {
-            let history = session::history(&path, &header, cfg.context_bytes, &cancel::CANCELLED)?;
-            view.context = conversation::size(&history.messages)?;
-            view.usage = history.usage;
-            for message in history.messages {
-                view.message(&message)?;
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if existing {
+        let history = session::history(&path, &header, &cancel::CANCELLED)?;
+        view.adopt(&history.messages, history.usage)?;
     }
     if view.entries.is_empty() {
-        view.note("Enter sends · Alt-Enter newline · Tab selects commands · click/Enter expands\nPgUp/PgDn or wheel scroll · Ctrl-End latest · Ctrl-C cancels/exits");
+        view.note("Enter sends · Alt-Enter newline · Tab selects commands · click/Enter expands\nPgUp/PgDn or wheel scroll · Ctrl-End latest · Ctrl-P opens the profile/session/effort menu\nCtrl-E or /effort VALUE picks reasoning effort · Ctrl-C cancels/exits");
     }
-    view.note(format!("Session: {}", path.display()));
+    view.note(format!(
+        "Session: {} · profile {}",
+        path.display(),
+        cfg.profile
+    ));
     // Restore before the ordinary panic reporter prints. The hook is process-wide;
     // this executable owns its UI and joins its only worker before restoring it.
     let previous_hook = std::panic::take_hook();
@@ -886,7 +1205,15 @@ pub fn run(
     }));
     let result = (|| {
         let _terminal = Terminal::enter()?;
-        interact(&cfg, &settings, &path, &mut view)
+        interact(
+            &mut cfg,
+            config_path,
+            &settings,
+            sessions,
+            &mut path,
+            &mut view,
+            effort,
+        )
     })();
     std::panic::set_hook(previous_hook);
     let summary = crate::output::text(&mut io::stdout(), &format!("Session: {}\n", path.display()));
@@ -894,11 +1221,23 @@ pub fn run(
     summary
 }
 
-fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> Result<()> {
+fn interact(
+    cfg: &mut Config,
+    config_path: &Path,
+    settings: &Settings,
+    sessions: &Path,
+    path: &mut PathBuf,
+    view: &mut View,
+    startup_effort: Option<Effort>,
+) -> Result<()> {
     let mut editor = Editor::default();
     let mut worker: Option<Worker> = None;
     let mut approval: Option<PendingApproval> = None;
-    let mut status = "ready".to_owned();
+    let mut picker: Option<Picker> = None;
+    // An explicit flag or picker choice outlives a profile switch; otherwise
+    // each profile's configured default applies.
+    let mut effort_override = startup_effort;
+    let mut status = String::new();
     let mut out = io::stdout();
     let mut dirty = true;
     let mut screen = Screen {
@@ -951,7 +1290,7 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
                         approval = None;
                         active.join()?;
                         status = match result {
-                            Ok("completed") => "ready".into(),
+                            Ok("completed") => String::new(),
                             Ok(outcome) => {
                                 view.note(outcome);
                                 outcome.into()
@@ -966,6 +1305,7 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
                             }
                         };
                         view.partial = None;
+                        view.reasoning = None;
                         worker = None;
                         dirty = true;
                         break;
@@ -981,7 +1321,11 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
         if dirty {
             view.check_limit()?;
             let display_status = if cfg.allow_http {
-                format!("{status} · HTTP")
+                if status.is_empty() {
+                    "HTTP".into()
+                } else {
+                    format!("{status} · HTTP")
+                }
             } else {
                 status.clone()
             };
@@ -992,6 +1336,7 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
                 &view.metadata(cfg, settings),
                 &display_status,
                 approval.as_mut(),
+                picker.as_ref(),
             )?;
             dirty = false;
         }
@@ -1076,6 +1421,79 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
             }
             continue;
         }
+        if let Some(active) = picker.as_mut() {
+            let mut chosen = false;
+            let mut close = false;
+            match input {
+                Event::Resize(_, _) => {}
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Up => {
+                            let selected = active.selected();
+                            active.select(selected.saturating_sub(1));
+                        }
+                        KeyCode::Down => {
+                            let selected = active.selected();
+                            active.select((selected + 1).min(active.len().saturating_sub(1)));
+                        }
+                        KeyCode::Enter => chosen = true,
+                        KeyCode::Esc | KeyCode::Char('c')
+                            if key.code == KeyCode::Esc || control =>
+                        {
+                            close = true
+                        }
+                        KeyCode::Char('p' | 'e') if control => close = true,
+                        _ => dirty = false,
+                    }
+                }
+                _ => dirty = false,
+            }
+            if chosen {
+                match picker.take().unwrap() {
+                    Picker::Menu { selected } => {
+                        picker = match selected {
+                            0 => Some(Picker::profile(cfg)),
+                            1 => Some(Picker::effort(cfg)),
+                            _ => match Picker::sessions(sessions) {
+                                Ok(next) => Some(next),
+                                Err(error) => {
+                                    status = error.name().into();
+                                    None
+                                }
+                            },
+                        };
+                    }
+                    Picker::Profile { names, selected } => {
+                        let result = switch(cfg, config_path, &names[selected], path, view);
+                        apply_effort(cfg, effort_override, view);
+                        status = match result {
+                            Ok(()) => String::new(),
+                            Err(error) => error.name().into(),
+                        };
+                    }
+                    Picker::Effort { options, selected } => {
+                        let effort = options[selected];
+                        effort_override = Some(effort);
+                        cfg.reasoning_effort = Some(effort);
+                        view.note(format!("Reasoning effort {}", effort.label()));
+                        status = String::new();
+                    }
+                    Picker::Session {
+                        entries, selected, ..
+                    } => {
+                        let result = resume(cfg, path, view, &entries[selected]);
+                        status = match result {
+                            Ok(()) => String::new(),
+                            Err(error) => error.name().into(),
+                        };
+                    }
+                }
+            } else if close {
+                picker = None;
+            }
+            continue;
+        }
         match input {
             Event::Resize(_, _) => {}
             Event::Paste(text) => {
@@ -1101,6 +1519,17 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
+                    KeyCode::Char('p') if control => {
+                        if worker.is_none() {
+                            refresh_profiles(cfg, config_path);
+                            picker = Some(Picker::menu());
+                        }
+                    }
+                    KeyCode::Char('e') if control => {
+                        if worker.is_none() {
+                            picker = Some(Picker::effort(cfg));
+                        }
+                    }
                     KeyCode::Char('c') if control => {
                         if let Some(active) = &worker {
                             active.stop();
@@ -1142,12 +1571,50 @@ fn interact(cfg: &Config, settings: &Settings, path: &Path, view: &mut View) -> 
                         if let Some(index) = view.selected {
                             view.toggle(index);
                         } else if worker.is_none() && !editor.text.trim().is_empty() {
-                            let prompt = std::mem::take(&mut editor.text);
+                            let text = std::mem::take(&mut editor.text);
                             editor.cursor = 0;
-                            worker = Some(Worker::start(cfg.clone(), path.into(), prompt.clone())?);
-                            view.message(&Message::text(Role::User, prompt))?;
-                            view.scroll = None;
-                            status = "working · Esc cancels".into();
+                            let command = text.trim();
+                            if command == "/profile" || command.starts_with("/profile ") {
+                                let name =
+                                    command.strip_prefix("/profile").unwrap_or_default().trim();
+                                if name.is_empty() {
+                                    refresh_profiles(cfg, config_path);
+                                    picker = Some(Picker::profile(cfg));
+                                } else {
+                                    let result = switch(cfg, config_path, name, path, view);
+                                    apply_effort(cfg, effort_override, view);
+                                    status = match result {
+                                        Ok(()) => String::new(),
+                                        Err(error) => error.name().into(),
+                                    };
+                                }
+                            } else if command == "/effort" || command.starts_with("/effort ") {
+                                let value =
+                                    command.strip_prefix("/effort").unwrap_or_default().trim();
+                                if value.is_empty() {
+                                    picker = Some(Picker::effort(cfg));
+                                } else if let Some(effort) = Effort::parse(value) {
+                                    match cfg.set_effort(effort) {
+                                        Ok(()) => {
+                                            effort_override = Some(effort);
+                                            view.note(format!(
+                                                "Reasoning effort {}",
+                                                effort.label()
+                                            ));
+                                            status = String::new();
+                                        }
+                                        Err(error) => status = error.name().into(),
+                                    }
+                                } else {
+                                    status = Error::new("InvalidEffort").name().into();
+                                }
+                            } else {
+                                worker =
+                                    Some(Worker::start(cfg.clone(), path.clone(), text.clone())?);
+                                view.message(&Message::text(Role::User, text))?;
+                                view.scroll = None;
+                                status = "working · Esc cancels".into();
+                            }
                         }
                     }
                     KeyCode::Left => editor.left(),
@@ -1301,11 +1768,47 @@ mod tests {
         view.event(&json!({"type":"delta","content":"hel"}))
             .unwrap();
         view.event(&json!({"type":"delta","content":"lo"})).unwrap();
-        view.event(&json!({"type":"assistant","message":{"role":"assistant","content":"hello"},"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10},"context_bytes":20})).unwrap();
+        view.event(&json!({"type":"assistant","message":{"role":"assistant","content":"hello"},"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})).unwrap();
         assert_eq!(view.entries.len(), 1);
         assert_eq!(view.entries[0].text, "hello");
         assert_eq!(view.usage.prompt, 8);
-        assert_eq!(view.context, 20);
+        assert_eq!(view.usage.last.unwrap().total_tokens, 10);
+    }
+    #[test]
+    fn reasoning_streams_dim_before_the_answer_and_is_not_persisted_in_the_view() {
+        let mut view = View::default();
+        view.event(&json!({"type":"reasoning","content":"think"}))
+            .unwrap();
+        view.event(&json!({"type":"delta","content":"hel"}))
+            .unwrap();
+        view.event(&json!({"type":"reasoning","content":"ing"}))
+            .unwrap();
+        view.event(&json!({"type":"delta","content":"lo"})).unwrap();
+        view.event(&json!({"type":"assistant","message":{"role":"assistant","content":"hello"},"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})).unwrap();
+        assert_eq!(view.entries.len(), 2);
+        assert_eq!(view.entries[0].style, Style::Dim);
+        assert_eq!(view.entries[0].text, "thinking");
+        assert_eq!(view.entries[1].style, Style::Plain);
+        assert_eq!(view.entries[1].text, "hello");
+        let rows = view.rows(80);
+        assert!(
+            rows.iter()
+                .all(|row| row.text != "thinking" || row.style == Style::Dim)
+        );
+        // A trace that arrives after content still lands above it.
+        let mut view = View::default();
+        view.event(&json!({"type":"delta","content":"answer"}))
+            .unwrap();
+        view.event(&json!({"type":"reasoning","content":"late"}))
+            .unwrap();
+        assert_eq!(view.entries[0].text, "late");
+        assert_eq!(view.entries[0].style, Style::Dim);
+        assert_eq!(view.entries[1].text, "answer");
+        // The next turn's history refresh drops the provisional trace.
+        view.event(&json!({"type":"history","messages":[{"role":"assistant","content":"next"}],"usage":{"prompt":0,"completion":0,"cached":0,"cache_write":0,"last":null,"complete":true,"cost_usd":0.0,"cost_seen":false,"cost_complete":true}})).unwrap();
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].text, "next");
+        assert!(view.reasoning.is_none());
     }
     #[test]
     fn unicode_editor_paste_limits_and_terminal_injection() {
@@ -1343,24 +1846,86 @@ mod tests {
     }
     #[test]
     fn metadata_never_guesses_missing_usage_or_prices() {
-        let cfg: Config = serde_json::from_value(
-            json!({"version":1,"endpoint":"https://example.invalid/model","model":"test"}),
-        )
-        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let write = |value: serde_json::Value| {
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        write(
+            json!({"profiles":{"fixture":{"endpoint":"https://example.invalid/model","model":"test"}}}),
+        );
+        let bare = Config::load(&path, None, None).unwrap();
         let mut view = View::default();
         assert!(
-            view.metadata(&cfg, &Settings::default())
+            view.metadata(&bare, &Settings::default())
                 .contains("cost: unavailable")
         );
-        let settings: Settings = serde_json::from_value(json!({"version":1,"status_bar":["cost","model"],"models":{"test":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}})).unwrap();
+        // Rates live in the profile; the status bar stays display-only.
+        write(
+            json!({"profiles":{"fixture":{"endpoint":"https://example.invalid/model","model":"test",
+            "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}}}),
+        );
+        let cfg = Config::load(&path, None, None).unwrap();
+        let settings: Settings =
+            serde_json::from_value(json!({"version":1,"status_bar":["cost","profile"]})).unwrap();
         view.usage.add(Some(conversation::Usage {
             prompt_tokens: 1000,
             completion_tokens: 100,
             total_tokens: 1100,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: None,
         }));
-        assert_eq!(view.metadata(&cfg, &settings), "cost est: $0.0012  |  test");
+        assert_eq!(
+            view.metadata(&cfg, &settings),
+            "cost est: $0.0012  |  fixture"
+        );
         view.usage.add(None);
-        assert_eq!(view.metadata(&cfg, &settings), "cost: unavailable  |  test");
+        assert_eq!(
+            view.metadata(&cfg, &settings),
+            "cost: unavailable  |  fixture"
+        );
+
+        // Provider-reported cost wins over local rates; a mixed history cannot.
+        let mut view = View::default();
+        view.usage.add(Some(conversation::Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            total_tokens: 1100,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: Some(0.0042),
+        }));
+        assert_eq!(view.metadata(&cfg, &settings), "cost: $0.0042  |  fixture");
+        view.usage.add(Some(conversation::Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            total_tokens: 2,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: None,
+        }));
+        assert_eq!(
+            view.metadata(&cfg, &settings),
+            "cost est: $0.0012  |  fixture"
+        );
+
+        // Context is filled/max tokens in thousands, never bytes.
+        let context: Settings = serde_json::from_value(
+            json!({"version":1,"status_bar":["context"],"models":{"test":{"context_tokens":10000}}}),
+        )
+        .unwrap();
+        assert_eq!(View::default().metadata(&cfg, &context), "context: ?/10k");
+        let mut view = View::default();
+        view.usage.add(Some(conversation::Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            total_tokens: 1100,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: None,
+        }));
+        assert_eq!(view.metadata(&cfg, &context), "context: 1.1k/10k");
     }
     #[test]
     fn long_input_and_zero_width_text_have_bounded_layout() {

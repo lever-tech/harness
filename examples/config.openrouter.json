@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "openrouter": {
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "anthropic/claude-sonnet-4",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "reasoning_efforts": ["default", "low", "medium", "high"]
+    }
+  },
+  "policy": "policy.json",
+  "cwd": ".."
+}

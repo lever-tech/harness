@@ -17,13 +17,18 @@ One Cargo package and one executable. Serial headless infer/run, independent
 Chat Completions and Responses codecs, bounded SSE/HTTP, caller-owned regex
 policy, fresh-shell process groups, private JSONL sessions and artifacts,
 inspection, cross-invocation conversation continuation, native experimental
-ChatGPT login/refresh, catalog discovery, and line-oriented setup. Bare `harness`
+ChatGPT login/refresh, catalog discovery, endpoint-bound credential capture and
+separate configuration publication backed by a private credential store, one
+configuration file with named provider/model profiles selected by `--profile`
+or in the TUI, and
+line-oriented setup. Bare `harness`
 opens a minimal terminal transcript/input/status UI with XDG configuration and
 per-call approve-once/deny for `ask` rules;
 scripted commands stay headless. `run` submits
 one new user message: create the named session if absent, otherwise validate and
-continue its closed history. No separate resume verb or flag. See README for
-contracts and DEPENDENCIES for evidence.
+continue its closed history. The TUI resumes sessions by directory or ID and
+offers a session picker; `run` has no separate resume verb or flag. See README
+for contracts and DEPENDENCIES for evidence.
 
 | Modules | Responsibility |
 | --- | --- |
@@ -33,9 +38,9 @@ contracts and DEPENDENCIES for evidence.
 | `http`, `cancel` | One owned exchange raced against cancellation/deadline; scoped signal handling |
 | `policy`, `executor` | Compile all rules before work; evaluate first match; own child identity, capture, and cleanup |
 | `session`, `output`, `private` | Distinct persistence/presentation guarantees and small shared Unix file primitives |
-| `auth`, `login`, `models` | Selected credential store, durable rotation, explicit authorization, bounded discovery |
-| `config`, `json`, `error` | Validated input, duplicate/depth checks using Serde, redacted diagnostics |
-| `tui`, `tui_config` | Plain transcript, collapsed command output, bounded editor, terminal lifecycle, XDG paths, optional usage estimates |
+| `auth`, `credentials`, `login`, `models` | Selected credential stores, durable rotation, explicit authorization, bounded discovery |
+| `config`, `json`, `error` | Validated input, profile selection/merge, duplicate/depth checks using Serde, redacted diagnostics |
+| `tui`, `tui_config` | Plain transcript, collapsed command output, bounded editor, profile/session pickers, terminal lifecycle, XDG paths, optional usage estimates |
 
 Do not merge auth rotation, session append, and setup publication into a generic
 store: their guarantees differ. No speculative workspace, library ABI, plugin

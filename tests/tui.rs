@@ -37,7 +37,9 @@ impl Pty {
                     &mut slave,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut size,
+                    // `winsize` is mutable on some platforms and const on others;
+                    // a raw pointer coerces to either without tripping lints.
+                    &raw mut size,
                 )
             },
             0
@@ -84,7 +86,7 @@ impl Pty {
     fn send(&mut self, input: &[u8]) {
         self.master.write_all(input).unwrap();
     }
-    fn resize(&self, columns: u16, rows: u16) {
+    fn resize(&mut self, columns: u16, rows: u16) {
         let size = libc::winsize {
             ws_row: rows,
             ws_col: columns,
@@ -99,6 +101,8 @@ impl Pty {
             );
             assert_eq!(libc::kill(self.child.id() as i32, libc::SIGWINCH), 0);
         }
+        // Let the resize reach the event loop before sending input; see next_frame.
+        self.next_frame();
     }
     fn read(&mut self) {
         let mut bytes = [0; 65536];
@@ -128,6 +132,32 @@ impl Pty {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    /// Wait for one complete redraw. A SIGWINCH and tty input can otherwise
+    /// arrive in the same crossterm poll batch, where the resize path drops the
+    /// input readiness (crossterm 0.29 with mio's edge-triggered epoll). Sending
+    /// input only after the resize redraw keeps the two events in separate
+    /// batches.
+    fn next_frame(&mut self) {
+        let start = self.output.len();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            self.read();
+            let suffix = &self.output[start..];
+            if suffix
+                .rsplit("\x1b[?25l")
+                .next()
+                .is_some_and(|frame| frame.contains("\x1b[?25h"))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no redraw: {:?}",
+                &self.output[start..]
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     fn frame(&self) -> &str {
         self.output
             .rsplit("\x1b[?25l")
@@ -135,17 +165,7 @@ impl Pty {
             .unwrap_or(&self.output)
     }
     fn finish(&mut self, code: i32) {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            self.read();
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert_eq!(status.code(), Some(code), "{}", self.output);
-                break;
-            }
-            assert!(Instant::now() < deadline, "TUI did not exit");
-            thread::sleep(Duration::from_millis(10));
-        }
-        self.read();
+        assert_eq!(self.wait_code(), code, "{}", self.output);
         let after = termios(&self.slave);
         assert_eq!(after.c_lflag, self.before.c_lflag, "raw mode not restored");
         assert_eq!(after.c_iflag, self.before.c_iflag);
@@ -158,6 +178,20 @@ impl Pty {
             self.output.contains("\x1b[?1006l"),
             "mouse capture not restored"
         );
+    }
+    /// Wait for exit and return the code. Terminal restoration is not implied:
+    /// a failure before the alternate screen was entered never changed it.
+    fn wait_code(&mut self) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            self.read();
+            if let Some(status) = self.child.try_wait().unwrap() {
+                self.read();
+                return status.code().unwrap_or(-1);
+            }
+            assert!(Instant::now() < deadline, "TUI did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 impl Drop for Pty {
@@ -182,7 +216,10 @@ fn configure(root: &Path, endpoint: &str) {
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
-        json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,"policy":"policy.json"}),
+        support::config(
+            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,"policy":"policy.json",
+                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}),
+        ),
     );
     write(
         &dir.join("policy.json"),
@@ -190,7 +227,7 @@ fn configure(root: &Path, endpoint: &str) {
     );
     write(
         &dir.join("tui.json"),
-        json!({"version":1,"models":{"fixture":{"context_tokens":10000,"input_usd_per_million":1,"output_usd_per_million":2}}}),
+        json!({"version":1,"models":{"fixture":{"context_tokens":10000}}}),
     );
 }
 fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
@@ -225,6 +262,14 @@ fn session_path(root: &Path) -> std::path::PathBuf {
         .unwrap()
         .unwrap()
         .path()
+}
+fn session_cwd(path: &Path) -> String {
+    let first = fs::read_to_string(path.join("conversation.jsonl")).unwrap();
+    let value: Value = serde_json::from_str(first.lines().next().unwrap()).unwrap();
+    value["cwd"].as_str().unwrap().to_owned()
+}
+fn session_id(path: &Path) -> String {
+    path.file_name().unwrap().to_str().unwrap().to_owned()
 }
 fn log(path: &Path) -> Vec<Value> {
     fs::read_to_string(path.join("conversation.jsonl"))
@@ -261,7 +306,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
         );
         let original_policy = fs::read(&policy).unwrap();
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until("ready");
+        tui.until("Session:");
         tui.send(b"request\r");
         tui.until("[Approve once: Ctrl-Y]");
         assert!(tui.frame().contains("mkdir once"));
@@ -298,7 +343,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
         tui.until("Tool call: \"three\"");
         tui.output.clear();
         tui.send(b"\x1b[<0;30;23M\x1b[<0;30;23m");
-        tui.until("ready");
+        tui.until("approval completed");
         tui.send(b"\x04");
         tui.finish(0);
         assert!(!tmp.path().join("never").exists());
@@ -316,7 +361,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
         assert!(inspect(&path).status.success());
         let original = fs::read(path.join("conversation.jsonl")).unwrap();
         let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
-        reopened.until("ready");
+        reopened.until("Session:");
         assert!(
             !reopened.frame().contains("[Approve once"),
             "history is not a live permission request"
@@ -356,7 +401,7 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
             json!({"version":1,"fallback":"ask","fragments":[]}),
         );
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until("ready");
+        tui.until("Session:");
         tui.send(b"request\r");
         tui.until("[Approve once: Ctrl-Y]");
         let path = session_path(tmp.path());
@@ -407,7 +452,7 @@ fn policy_deny_never_offers_an_override() {
         json!({"version":1,"fallback":"deny","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("ready");
+    tui.until("Session:");
     tui.output.clear();
     tui.send(b"request\r");
     tui.until("denied as requested");
@@ -434,7 +479,7 @@ fn long_commands_must_be_reviewed_and_narrow_terminals_cannot_approve() {
         json!({"version":1,"fallback":"ask","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("ready");
+    tui.until("Session:");
     tui.resize(40, 8);
     tui.send(b"request\r");
     tui.until("Resize to at least");
@@ -459,7 +504,7 @@ fn long_commands_must_be_reviewed_and_narrow_terminals_cannot_approve() {
     tui.until("[Approve once: Ctrl-Y]");
     tui.output.clear();
     tui.send(b"\x19");
-    tui.until("ready");
+    tui.until("review completed");
     tui.send(b"\x04");
     tui.finish(0);
     assert!(path.join("tool-0.bin").is_file());
@@ -480,7 +525,7 @@ fn default_tui_streams_clicks_resizes_continues_and_restores_terminal() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("ready");
+    tui.until("Session:");
     tui.output.clear();
     // Bracketed paste must not submit the embedded newline.
     tui.send(b"\x1b[200~hello\nworld\x1b[201~");
@@ -497,7 +542,7 @@ fn default_tui_streams_clicks_resizes_continues_and_restores_terminal() {
     assert!(tui.frame().contains("**plain reply**"));
     assert!(tui.frame().contains("\x1b[48;5;236m"));
     assert!(tui.frame().contains("> hello"));
-    assert!(tui.frame().contains("context (last): 11%"));
+    assert!(tui.frame().contains("context: 1.1k/10k"));
     assert!(
         !tui.frame().contains(tmp.path().to_str().unwrap()),
         "collapsed result leaked"
@@ -531,6 +576,7 @@ fn default_tui_streams_clicks_resizes_continues_and_restores_terminal() {
         );
         libc::kill(tui.child.id() as i32, libc::SIGWINCH);
     }
+    tui.next_frame();
     tui.send(b"\x1bsecond\r");
     tui.until("cost est: $0.0036");
     let session = fs::read_dir(tmp.path().join("state/harness/sessions"))
@@ -567,7 +613,7 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
         let peer = Peer::start(vec![chat(Some("sleep 10"), "Waiting.")]);
         configure(tmp.path(), &format!("{}/model", peer.url));
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until("ready");
+        tui.until("Session:");
         tui.send(b"wait\r");
         tui.until("$ sleep 10");
         thread::sleep(Duration::from_millis(100));
@@ -588,6 +634,177 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
         }
         assert_eq!(peer.finish().len(), 1);
     }
+}
+
+#[test]
+fn ctrl_p_and_slash_profile_switch_models_and_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = Peer::start(vec![chat(None, "first reply"), chat(None, "third reply")]);
+    let second = Peer::start(vec![chat(None, "second reply")]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir.join("config.json"),
+        json!({
+            "default":"first",
+            "profiles":{
+                "first":{"endpoint":format!("{}/model",first.url),"model":"fixture-first"},
+                "second":{"endpoint":format!("{}/model",second.url),"model":"fixture-second"}
+            },
+            "allow_http":true,
+            "cwd":tmp.path(),
+            "policy":"policy.json"
+        }),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let sessions = tmp.path().join("state/harness/sessions");
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("Session:");
+    tui.send(b"one\r");
+    tui.until("first reply");
+    tui.output.clear();
+    tui.send(b"\x10");
+    tui.until("> Profile");
+    tui.send(b"\r");
+    tui.until("> first");
+    tui.send(b"\x1b[B\r");
+    tui.until("Profile second");
+    tui.send(b"two\r");
+    tui.until("second reply");
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
+    // A routing change starts a new session; the old one stays on disk.
+    tui.send(b"/profile first\r");
+    tui.until("Profile first");
+    tui.send(b"three\r");
+    tui.until("third reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 3);
+    let first_requests = first.finish();
+    let second_requests = second.finish();
+    assert_eq!(first_requests.len(), 2);
+    assert_eq!(second_requests.len(), 1);
+    assert!(String::from_utf8_lossy(&first_requests[0].body).contains("fixture-first"));
+    assert!(String::from_utf8_lossy(&second_requests[0].body).contains("fixture-second"));
+}
+
+#[test]
+fn session_picker_and_session_id_resume_in_the_recorded_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(None, "beta reply"),
+        chat(Some("pwd"), "Checking."),
+        chat(None, "delta reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    // The same provider and model, started in another working directory.
+    let other = tmp.path().join("config/harness/project.json");
+    write(
+        &other,
+        support::config(json!({
+            "version":1,
+            "endpoint":format!("{}/model", peer.url),
+            "model":"fixture",
+            "allow_http":true,
+            "cwd":project,
+            "policy":"policy.json"
+        })),
+    );
+    let mut root = Pty::start(tmp.path(), &[]);
+    root.until("Session:");
+    root.send(b"alpha\r");
+    root.until("alpha reply");
+    root.send(b"\x04");
+    root.finish(0);
+    let mut outside = Pty::start(tmp.path(), &["--config", other.to_str().unwrap()]);
+    outside.until("Session:");
+    outside.send(b"beta\r");
+    outside.until("beta reply");
+    outside.send(b"\x04");
+    outside.finish(0);
+    let sessions = tmp.path().join("state/harness/sessions");
+    let paths: Vec<_> = fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 2);
+    let project_text = project.to_str().unwrap();
+    let b = paths
+        .iter()
+        .find(|path| session_cwd(path) == project_text)
+        .unwrap()
+        .clone();
+    let a = paths
+        .iter()
+        .find(|path| session_cwd(path) != project_text)
+        .unwrap()
+        .clone();
+    // Ctrl-P, Session lists both and resumes the newest in its own directory.
+    let mut picker = Pty::start(tmp.path(), &[]);
+    picker.until("Session:");
+    picker.send(b"\x10");
+    picker.until("> Profile");
+    picker.send(b"\x1b[B\x1b[B\r");
+    picker.until(project_text);
+    assert!(
+        !picker.frame().contains("beta reply"),
+        "the picker loaded history: {}",
+        picker.frame()
+    );
+    picker.send(b"\r");
+    picker.until("beta reply");
+    // A profile reload keeps the session's directory instead of starting over.
+    picker.send(b"/profile fixture\r");
+    picker.until("Profile fixture");
+    assert!(
+        !picker.frame().contains("new session"),
+        "profile reload moved the resumed session: {}",
+        picker.frame()
+    );
+    picker.send(b"delta\r");
+    picker.until("delta reply");
+    picker.send(b"\x04");
+    picker.finish(0);
+    assert_eq!(
+        fs::read_dir(&sessions).unwrap().count(),
+        2,
+        "resuming created a session"
+    );
+    let records = log(&b);
+    assert_eq!(
+        records
+            .iter()
+            .find(|record| record["type"] == "policy")
+            .unwrap()["cwd"],
+        project_text
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record["message"]["content"] == "delta")
+    );
+    assert!(
+        !log(&a)
+            .iter()
+            .any(|record| record["message"]["content"] == "delta")
+    );
+    // --session-id resolves one directory name under the sessions root.
+    let mut by_id = Pty::start(tmp.path(), &["--session-id", &session_id(&b)]);
+    by_id.until("beta reply");
+    by_id.send(b"\x04");
+    by_id.finish(0);
+    // An unknown ID fails before the terminal changes.
+    let mut missing = Pty::start(tmp.path(), &["--session-id", "missing"]);
+    missing.until("UnknownSession");
+    assert_eq!(missing.wait_code(), 1);
+    assert!(!missing.output.contains("\x1b[?1049h"));
+    assert_eq!(peer.finish().len(), 4);
 }
 
 #[test]
@@ -614,9 +831,9 @@ fn failed_stream_remains_visible_but_is_not_replayed_on_next_turn() {
     let peer = Peer::start(vec![partial, chat(None, "recovered reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("ready");
+    tui.until("Session:");
     tui.send(b"first\r");
-    tui.until("Turn failed: IncompleteResponse");
+    tui.until("Turn failed: IncompleteStream");
     assert!(tui.frame().contains("provisional-only"));
     assert!(tui.frame().contains("cost: unavailable"));
     tui.output.clear();
@@ -627,4 +844,251 @@ fn failed_stream_remains_visible_but_is_not_replayed_on_next_turn() {
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
     assert!(!String::from_utf8_lossy(&requests[1].body).contains("provisional-only"));
+}
+
+#[test]
+fn reasoning_streams_dim_above_the_answer_and_is_replayed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stream = response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"reasoning":"weighing options"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"chosen answer"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}),
+        ]) + "data: [DONE]\n\n"),
+    );
+    let peer = Peer::start(vec![stream, chat(None, "second reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("Session:");
+    tui.send(b"think\r");
+    tui.until("chosen answer");
+    let frame = tui.frame().to_owned();
+    assert!(frame.contains("\x1b[2mweighing options"), "{frame}");
+    assert!(
+        frame.find("weighing options").unwrap() < frame.find("chosen answer").unwrap(),
+        "{frame}"
+    );
+    // The trace is stored with the assistant message and echoed back on the
+    // next request; the refreshed view does not render stored reasoning yet.
+    tui.output.clear();
+    tui.send(b"next\r");
+    tui.until("second reply");
+    assert!(!tui.frame().contains("weighing options"), "{}", tui.frame());
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("weighing options"));
+}
+
+#[test]
+fn profile_default_effort_picker_and_slash_command_change_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "one reply"),
+        chat(None, "two reply"),
+        chat(None, "three reply"),
+    ]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir.join("config.json"),
+        json!({
+            "profiles": {"fixture": {
+                "endpoint": format!("{}/model", peer.url),
+                "model": "fixture",
+                "reasoning_effort": "medium"
+            }},
+            "allow_http": true,
+            "cwd": tmp.path(),
+            "policy": "policy.json"
+        }),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("Session:");
+    tui.send(b"one\r");
+    tui.until("one reply");
+    // Ctrl-E opens the effort picker on the profile default; one Up is low.
+    tui.send(b"\x05");
+    tui.until("> medium");
+    tui.send(b"\x1b[A\r");
+    tui.until("Reasoning effort low");
+    tui.send(b"two\r");
+    tui.until("two reply");
+    tui.send(b"/effort off\r");
+    tui.until("Reasoning effort default");
+    tui.send(b"three\r");
+    tui.until("three reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert!(
+        bodies[0].contains(r#""reasoning_effort":"medium""#),
+        "{}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains(r#""reasoning_effort":"low""#),
+        "{}",
+        bodies[1]
+    );
+    assert!(!bodies[2].contains("reasoning_effort"), "{}", bodies[2]);
+    assert_eq!(
+        fs::read_dir(tmp.path().join("state/harness/sessions"))
+            .unwrap()
+            .count(),
+        1,
+        "effort changes must not start a new session"
+    );
+}
+
+#[test]
+fn effort_flag_overrides_the_profile_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![chat(None, "flagged reply")]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir.join("config.json"),
+        json!({
+            "profiles": {"fixture": {
+                "endpoint": format!("{}/model", peer.url),
+                "model": "fixture",
+                "reasoning_effort": "medium"
+            }},
+            "allow_http": true,
+            "cwd": tmp.path(),
+            "policy": "policy.json"
+        }),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let mut tui = Pty::start(tmp.path(), &["--effort", "high"]);
+    tui.until("Session:");
+    tui.send(b"one\r");
+    tui.until("flagged reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(body.contains(r#""reasoning_effort":"high""#), "{body}");
+    assert!(!body.contains(r#""reasoning_effort":"medium""#), "{body}");
+}
+
+#[test]
+fn effort_allowlist_bounds_the_picker_and_cost_uses_cache_rates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cached = response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"cached reply"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":400}}}),
+        ]) + "data: [DONE]\n\n"),
+    );
+    let peer = Peer::start(vec![cached, chat(None, "second reply")]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir.join("config.json"),
+        json!({
+            "profiles": {"fixture": {
+                "endpoint": format!("{}/model", peer.url),
+                "model": "fixture",
+                "reasoning_effort": "low",
+                "reasoning_efforts": ["low", "high"],
+                "cost": {
+                    "input_usd_per_million": 1.0,
+                    "output_usd_per_million": 2.0,
+                    "cache_read_usd_per_million": 0.5
+                }
+            }},
+            "allow_http": true,
+            "cwd": tmp.path(),
+            "policy": "policy.json"
+        }),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    write(
+        &dir.join("tui.json"),
+        json!({"version":1,"status_bar":["cost"]}),
+    );
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("Session:");
+    tui.send(b"one\r");
+    // 600 uncached * 1 + 400 read * 0.5 + 100 out * 2 = $0.0010.
+    tui.until("cost est: $0.0010");
+    // Ctrl-P opens the menu; Down+Enter opens the profile's effort allowlist.
+    tui.send(b"\x10");
+    tui.until("> Profile");
+    tui.send(b"\x1b[B\r");
+    tui.until("> low");
+    assert!(!tui.frame().contains("medium"), "{}", tui.frame());
+    tui.send(b"\x1b[B\r");
+    tui.until("Reasoning effort high");
+    tui.send(b"/effort max\r");
+    tui.until("InvalidEffort");
+    tui.send(b"two\r");
+    // 1600 uncached + 400 read * 0.5 + 200 out * 2 over both turns.
+    tui.until("cost est: $0.0022");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert!(
+        bodies[0].contains(r#""reasoning_effort":"low""#),
+        "{}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains(r#""reasoning_effort":"high""#),
+        "{}",
+        bodies[1]
+    );
+}
+
+#[test]
+fn provider_reported_cost_is_displayed_and_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"costed reply"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"cost":0.0042}}),
+        ]) + "data: [DONE]\n\n"),
+    )]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    // Provider-reported cost wins over the profile's local rates.
+    write(
+        &tmp.path().join("config/harness/tui.json"),
+        json!({"version":1}),
+    );
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("Session:");
+    tui.send(b"one\r");
+    tui.until("cost: $0.0042");
+    tui.send(b"\x04");
+    tui.finish(0);
+    assert_eq!(peer.finish().len(), 1);
+    let path = session_path(tmp.path());
+    let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
+    reopened.until("cost: $0.0042");
+    reopened.send(b"\x04");
+    reopened.finish(0);
 }

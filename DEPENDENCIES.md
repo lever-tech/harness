@@ -56,6 +56,16 @@ This is not a zero-dependency claim. No application runtime/thread pool or UI
 framework is added: one UI thread owns the terminal, and one joined worker runs
 the existing serial engine, with an eight-event bounded channel.
 
+Known limitation: Crossterm 0.29's Unix event source, with mio's edge-triggered
+epoll, can drop a pending tty readiness when SIGWINCH and input arrive in the
+same poll batch. The resize branch returns before the tty token is read, and
+edge-triggered epoll does not report the still-readable descriptor again, so the
+input is delayed until the next input edge (not lost permanently). It reproduced
+in the pty tests in roughly 1 of 30 runs; upstream master still returns early in
+`src/event/source/unix/mio.rs`. The TUI tests wait for the resize redraw before
+sending input, which keeps the two events in separate poll batches. A real fix
+requires a crossterm/mio change, not harness policy or shell code.
+
 ## Regex decision and research
 
 Reviewed primary documentation on 2026-09-18:

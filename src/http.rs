@@ -149,6 +149,13 @@ impl Client {
         Ok(bytes)
     }
 }
+/// Whether an HTTP status is worth retrying: request timeout, too-early,
+/// rate limit, or any server error. Everything else is a caller/provider
+/// decision the harness must not paper over.
+pub fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
+}
+
 async fn wait_cancel(flag: &Flag) {
     while cancel::check(flag).is_ok() {
         tokio::time::sleep(Duration::from_millis(5)).await;
