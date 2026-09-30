@@ -185,36 +185,14 @@ pub struct File {
     pub retry_max_ms: u32,
 }
 
-/// One selected profile merged with the shared settings.
+/// One selected profile and the shared settings, with paths resolved.
 #[derive(Clone)]
 pub struct Config {
-    pub profile: String,
+    pub name: String,
     pub profiles: Vec<String>,
-    pub endpoint: String,
-    pub model: String,
-    pub wire: Wire,
-    pub api_key_env: Option<String>,
-    pub credential: Option<String>,
-    pub auth_dir: Option<PathBuf>,
-    pub instructions: Option<PathBuf>,
-    pub policy: Option<PathBuf>,
     pub cwd: PathBuf,
-    pub shell: Option<PathBuf>,
-    pub ca_file: Option<PathBuf>,
-    pub allow_http: bool,
-    pub allow_http_credentials: bool,
-    pub proxy_env: bool,
-    pub max_tokens: Option<u32>,
-    pub reasoning_effort: Option<Effort>,
-    pub reasoning_efforts: Option<Vec<Effort>>,
-    pub cost: Option<Cost>,
-    pub context_tokens: Option<u64>,
-    pub extra_body: Option<Map<String, Value>>,
-    pub idle_timeout_ms: u32,
-    pub command_timeout_ms: u32,
-    pub retry_max: u32,
-    pub retry_base_ms: u32,
-    pub retry_max_ms: u32,
+    pub profile: Profile,
+    pub file: File,
 }
 fn idle_timeout() -> u32 {
     120_000
@@ -249,55 +227,32 @@ impl Config {
         base: &Path,
     ) -> Result<Self> {
         let name = select(&file, profile)?;
-        let entry = file
-            .profiles
-            .get(&name)
-            .ok_or(Error::new("UnknownProfile"))?;
+        let cwd = match &file.cwd {
+            Some(cwd) if cwd.as_os_str().is_empty() => return Err(Error::new("InvalidConfig")),
+            Some(cwd) => resolve(base, cwd)?,
+            None => std::env::current_dir()?,
+        };
         let mut config = Self {
-            profile: name,
+            profile: file
+                .profiles
+                .get(&name)
+                .cloned()
+                .ok_or(Error::new("UnknownProfile"))?,
             profiles: file.profiles.keys().cloned().collect(),
-            endpoint: entry.endpoint.clone(),
-            model: entry.model.clone(),
-            wire: entry.wire,
-            api_key_env: entry.api_key_env.clone(),
-            credential: entry.credential.clone(),
-            auth_dir: entry.auth_dir.clone(),
-            instructions: file.instructions.clone(),
-            policy: file.policy.clone(),
-            cwd: match &file.cwd {
-                Some(cwd) if cwd.as_os_str().is_empty() => {
-                    return Err(Error::new("InvalidConfig"));
-                }
-                Some(cwd) => resolve(base, cwd)?,
-                None => std::env::current_dir()?,
-            },
-            shell: file.shell.clone(),
-            ca_file: file.ca_file.clone(),
-            allow_http: file.allow_http,
-            allow_http_credentials: file.allow_http_credentials,
-            proxy_env: file.proxy_env,
-            max_tokens: entry.max_tokens,
-            reasoning_effort: entry.reasoning_effort,
-            reasoning_efforts: entry.reasoning_efforts.clone(),
-            cost: entry.cost,
-            context_tokens: entry.context_tokens,
-            extra_body: entry.extra_body.clone(),
-            idle_timeout_ms: file.idle_timeout_ms,
-            command_timeout_ms: file.command_timeout_ms,
-            retry_max: file.retry_max,
-            retry_base_ms: file.retry_base_ms,
-            retry_max_ms: file.retry_max_ms,
+            name,
+            cwd,
+            file,
         };
         if let Some(model) = model {
-            config.model = model.into();
+            config.profile.model = model.into();
         }
         config.validate()?;
         for path in [
-            &mut config.auth_dir,
-            &mut config.instructions,
-            &mut config.policy,
-            &mut config.shell,
-            &mut config.ca_file,
+            &mut config.profile.auth_dir,
+            &mut config.file.instructions,
+            &mut config.file.policy,
+            &mut config.file.shell,
+            &mut config.file.ca_file,
         ]
         .into_iter()
         .flatten()
@@ -311,20 +266,24 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !valid_text(&self.model, 256)
-            || !(1..=600_000).contains(&self.idle_timeout_ms)
-            || !(1..=300_000).contains(&self.command_timeout_ms)
-            || self.retry_max > 16
-            || !(1..=60_000).contains(&self.retry_base_ms)
-            || !(self.retry_base_ms..=600_000).contains(&self.retry_max_ms)
-            || self.max_tokens.is_some_and(|n| !(1..=65536).contains(&n))
+        if !valid_text(&self.profile.model, 256)
+            || !(1..=600_000).contains(&self.file.idle_timeout_ms)
+            || !(1..=300_000).contains(&self.file.command_timeout_ms)
+            || self.file.retry_max > 16
+            || !(1..=60_000).contains(&self.file.retry_base_ms)
+            || !(self.file.retry_base_ms..=600_000).contains(&self.file.retry_max_ms)
             || self
+                .profile
+                .max_tokens
+                .is_some_and(|n| !(1..=65536).contains(&n))
+            || self
+                .profile
                 .context_tokens
                 .is_some_and(|n| !(1..=1_000_000_000).contains(&n))
         {
             return Err(Error::new("InvalidConfig"));
         }
-        if let Some(efforts) = &self.reasoning_efforts
+        if let Some(efforts) = &self.profile.reasoning_efforts
             && (efforts.is_empty()
                 || efforts.len() > Effort::ALL.len()
                 || efforts
@@ -332,31 +291,32 @@ impl Config {
                     .enumerate()
                     .any(|(index, effort)| efforts[..index].contains(effort))
                 || self
+                    .profile
                     .reasoning_effort
                     .is_some_and(|effort| !efforts.contains(&effort)))
         {
             return Err(Error::new("InvalidConfig"));
         }
-        if let Some(cost) = &self.cost {
+        if let Some(cost) = &self.profile.cost {
             cost.validate()?;
         }
-        let url = endpoint_url(&self.endpoint)?;
-        if self.auth_dir.is_some()
-            && (self.wire != Wire::OpenaiResponses
-                || self.endpoint != CODEX_ENDPOINT
-                || self.api_key_env.is_some()
-                || self.allow_http
-                || self.allow_http_credentials
-                || self.max_tokens.is_some()
-                || self.extra_body.is_some())
+        let url = endpoint_url(&self.profile.endpoint)?;
+        if self.profile.auth_dir.is_some()
+            && (self.profile.wire != Wire::OpenaiResponses
+                || self.profile.endpoint != CODEX_ENDPOINT
+                || self.profile.api_key_env.is_some()
+                || self.file.allow_http
+                || self.file.allow_http_credentials
+                || self.profile.max_tokens.is_some()
+                || self.profile.extra_body.is_some())
         {
             return Err(Error::new("InvalidOAuthConfig"));
         }
         match url.scheme() {
             "https" => {}
-            "http" if self.allow_http => {
-                if (self.api_key_env.is_some() || self.credential.is_some())
-                    && !self.allow_http_credentials
+            "http" if self.file.allow_http => {
+                if (self.profile.api_key_env.is_some() || self.profile.credential.is_some())
+                    && !self.file.allow_http_credentials
                     && !loopback(&url)
                 {
                     return Err(Error::new("PlaintextCredentialsNotAllowed"));
@@ -364,26 +324,28 @@ impl Config {
             }
             _ => return Err(Error::new("InvalidTransport")),
         }
-        if let Some(name) = &self.api_key_env
+        if let Some(name) = &self.profile.api_key_env
             && (name.is_empty()
                 || name.len() > 128
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         {
             return Err(Error::new("InvalidCredentialSource"));
         }
-        if self.credential.is_some() && (self.api_key_env.is_some() || self.auth_dir.is_some()) {
+        if self.profile.credential.is_some()
+            && (self.profile.api_key_env.is_some() || self.profile.auth_dir.is_some())
+        {
             return Err(Error::new("InvalidCredentialSource"));
         }
-        if let Some(name) = &self.credential
+        if let Some(name) = &self.profile.credential
             && !credentials::valid_name(name)
         {
             return Err(Error::new("InvalidCredentialSource"));
         }
-        if let Some(extra) = &self.extra_body
+        if let Some(extra) = &self.profile.extra_body
             && (json::encode(extra, 4096).is_err()
-                || extra
-                    .keys()
-                    .any(|key| key.is_empty() || key.len() > 64 || reserved(self.wire, key)))
+                || extra.keys().any(|key| {
+                    key.is_empty() || key.len() > 64 || reserved(self.profile.wire, key)
+                }))
         {
             return Err(Error::new("InvalidExtraBody"));
         }
@@ -393,7 +355,10 @@ impl Config {
     /// Effort values this profile offers: its allowlist, else the full
     /// OpenAI-compatible vocabulary.
     pub fn efforts(&self) -> &[Effort] {
-        self.reasoning_efforts.as_deref().unwrap_or(&Effort::ALL)
+        self.profile
+            .reasoning_efforts
+            .as_deref()
+            .unwrap_or(&Effort::ALL)
     }
 
     /// Apply an effort override, refusing values this profile does not offer.
@@ -401,7 +366,7 @@ impl Config {
         if !self.efforts().contains(&effort) {
             return Err(Error::new("InvalidEffort"));
         }
-        self.reasoning_effort = Some(effort);
+        self.profile.reasoning_effort = Some(effort);
         Ok(())
     }
 }
@@ -693,17 +658,17 @@ mod tests {
             Path::new("/tmp"),
         )
         .unwrap();
-        assert_eq!(selected.profile, "first");
+        assert_eq!(selected.name, "first");
         assert_eq!(selected.profiles, vec!["first", "second"]);
-        assert_eq!(selected.model, "override");
+        assert_eq!(selected.profile.model, "override");
         let fallback = config(file).unwrap();
-        assert_eq!(fallback.profile, "second");
-        assert_eq!(fallback.model, "two");
+        assert_eq!(fallback.name, "second");
+        assert_eq!(fallback.profile.model, "two");
         let single = config(json!({
             "profiles": {"only": {"endpoint": "https://only.invalid/v1/chat/completions", "model": "m"}},
         }))
         .unwrap();
-        assert_eq!(single.profile, "only");
+        assert_eq!(single.name, "only");
     }
 
     #[test]
@@ -828,7 +793,7 @@ mod tests {
                 "reasoning_effort": text,
             }}}))
             .unwrap();
-            assert_eq!(cfg.reasoning_effort, Some(effort));
+            assert_eq!(cfg.profile.reasoning_effort, Some(effort));
         }
         assert_eq!(Effort::parse("extreme"), None);
         assert_eq!(
@@ -843,6 +808,7 @@ mod tests {
                 json!({"profiles": {"a": {"endpoint": "https://provider.invalid/x", "model": "m"}}})
             )
             .unwrap()
+            .profile
             .reasoning_effort,
             None
         );
@@ -859,7 +825,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
         cfg.set_effort(Effort::High).unwrap();
-        assert_eq!(cfg.reasoning_effort, Some(Effort::High));
+        assert_eq!(cfg.profile.reasoning_effort, Some(Effort::High));
         assert_eq!(
             cfg.set_effort(Effort::Max).unwrap_err().name(),
             "InvalidEffort"
@@ -900,14 +866,20 @@ mod tests {
             },
         }}}))
         .unwrap();
-        assert_eq!(cfg.cost.unwrap().cache_read_usd_per_million, Some(0.1));
+        assert_eq!(
+            cfg.profile.cost.unwrap().cache_read_usd_per_million,
+            Some(0.1)
+        );
         let minimal = config(json!({"profiles": {"a": {
             "endpoint": "https://provider.invalid/x",
             "model": "m",
             "cost": {"input_usd_per_million": 0.0, "output_usd_per_million": 0.0},
         }}}))
         .unwrap();
-        assert_eq!(minimal.cost.unwrap().cache_write_usd_per_million, None);
+        assert_eq!(
+            minimal.profile.cost.unwrap().cache_write_usd_per_million,
+            None
+        );
         for cost in [
             json!({"input_usd_per_million": -1.0, "output_usd_per_million": 1.0}),
             json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "cache_read_usd_per_million": -0.1}),
@@ -955,10 +927,10 @@ mod tests {
             "policy": "policy.json",
         }))
         .unwrap();
-        assert_eq!(cfg.profile, "https");
-        assert!(cfg.allow_http);
-        assert!(cfg.allow_http_credentials);
-        assert_eq!(cfg.policy, Some(PathBuf::from("/tmp/policy.json")));
+        assert_eq!(cfg.name, "https");
+        assert!(cfg.file.allow_http);
+        assert!(cfg.file.allow_http_credentials);
+        assert_eq!(cfg.file.policy, Some(PathBuf::from("/tmp/policy.json")));
         assert_eq!(
             Config::from_file(
                 serde_json::from_value(json!({
@@ -973,6 +945,7 @@ mod tests {
                 Path::new("/tmp"),
             )
             .unwrap()
+            .profile
             .credential
             .as_deref(),
             Some("provider")
@@ -1016,9 +989,9 @@ mod tests {
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
         assert!(explain(&path).is_none());
         let cfg = Config::load(&path, None, None).unwrap();
-        assert_eq!(cfg.profile, "main");
-        assert_eq!(cfg.credential.as_deref(), Some("main"));
-        assert_eq!(cfg.policy.as_deref(), Some(policy.as_path()));
+        assert_eq!(cfg.name, "main");
+        assert_eq!(cfg.profile.credential.as_deref(), Some("main"));
+        assert_eq!(cfg.file.policy.as_deref(), Some(policy.as_path()));
         assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
         crate::policy::Policy::new(&read(&policy, 1024).unwrap()).unwrap();
     }
@@ -1030,7 +1003,7 @@ mod tests {
                 "model": "m", "context_tokens": tokens}}, "cwd": "."})
         };
         let cfg = config(profile(200_000)).unwrap();
-        assert_eq!(cfg.context_tokens, Some(200_000));
+        assert_eq!(cfg.profile.context_tokens, Some(200_000));
         assert_eq!(cfg.cwd, Path::new("/tmp"));
         for tokens in [0, 1_000_000_001] {
             assert_eq!(

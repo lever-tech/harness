@@ -312,20 +312,24 @@ struct Asking {
 }
 
 fn meta(cfg: &Config) -> Meta {
-    let mut head = vec![cfg.profile.clone()];
-    if cfg.model != cfg.profile {
-        head.push(cfg.model.clone());
+    let mut head = vec![cfg.name.clone()];
+    if cfg.profile.model != cfg.name {
+        head.push(cfg.profile.model.clone());
     }
-    if let Some(effort) = cfg.reasoning_effort.filter(|e| *e != Effort::Default) {
+    if let Some(effort) = cfg
+        .profile
+        .reasoning_effort
+        .filter(|e| *e != Effort::Default)
+    {
         head.push(effort.label().into());
     }
     Meta {
         profiles: cfg.profiles.clone(),
         efforts: cfg.efforts().to_vec(),
         head: head.join(" · "),
-        context_tokens: cfg.context_tokens,
-        cost: cfg.cost,
-        http: cfg.allow_http,
+        context_tokens: cfg.profile.context_tokens,
+        cost: cfg.profile.cost,
+        http: cfg.file.allow_http,
     }
 }
 
@@ -381,7 +385,11 @@ pub fn run(
     }
     let header = turn::header(&cfg)?;
     // Validate policy before raw mode, even before the first prompt.
-    let policy = cfg.policy.as_ref().ok_or(Error::new("MissingPolicy"))?;
+    let policy = cfg
+        .file
+        .policy
+        .as_ref()
+        .ok_or(Error::new("MissingPolicy"))?;
     crate::policy::Policy::new(&crate::config::read(policy, 1024 * 1024)?)?;
     let mut state = State::new(meta(&cfg));
     if existing {
@@ -446,11 +454,11 @@ impl Ui<'_> {
             flag("config", &self.config_path.to_string_lossy());
         }
         if self.cfg.profiles.len() > 1 {
-            flag("profile", &self.cfg.profile);
+            flag("profile", &self.cfg.name);
         }
-        let configured = Config::load(self.config_path, Some(&self.cfg.profile), None);
-        if !configured.is_ok_and(|c| c.model == self.cfg.model) {
-            flag("model", &self.cfg.model);
+        let configured = Config::load(self.config_path, Some(&self.cfg.name), None);
+        if !configured.is_ok_and(|c| c.profile.model == self.cfg.profile.model) {
+            flag("model", &self.cfg.profile.model);
         }
         match self.path.strip_prefix(self.sessions) {
             Ok(id) if id.components().count() == 1 => flag("session-id", &id.to_string_lossy()),
@@ -637,18 +645,18 @@ impl Ui<'_> {
             Command::New => fresh(self.sessions).map(|path| self.adopt(path, "new session")),
             Command::Profile(None) => {
                 // Hand-added profiles appear without a restart.
-                if let Ok(fresh) = Config::load(self.config_path, Some(&self.cfg.profile), None) {
+                if let Ok(fresh) = Config::load(self.config_path, Some(&self.cfg.name), None) {
                     self.cfg.profiles = fresh.profiles;
                 }
                 for name in &self.cfg.profiles {
-                    let mark = if *name == self.cfg.profile { '*' } else { ' ' };
+                    let mark = if *name == self.cfg.name { '*' } else { ' ' };
                     self.state.note(&format!("{mark} {name}"));
                 }
                 Ok(())
             }
             Command::Profile(Some(name)) => self.switch(&name),
             Command::Effort(None) => {
-                let current = self.cfg.reasoning_effort.unwrap_or(Effort::Default);
+                let current = self.cfg.profile.reasoning_effort.unwrap_or(Effort::Default);
                 for effort in self.cfg.efforts() {
                     let mark = if *effort == current { '*' } else { ' ' };
                     self.state.note(&format!("{mark} {}", effort.label()));
@@ -707,16 +715,16 @@ impl Ui<'_> {
         self.cfg = next;
         if let Some(effort) = self.effort {
             if self.cfg.efforts().contains(&effort) {
-                self.cfg.reasoning_effort = Some(effort);
+                self.cfg.profile.reasoning_effort = Some(effort);
             } else {
                 self.state.note(&format!(
                     "effort {} not offered by {}",
                     effort.label(),
-                    self.cfg.profile
+                    self.cfg.name
                 ));
             }
         }
-        let profile = format!("profile {}", self.cfg.profile);
+        let profile = format!("profile {}", self.cfg.name);
         match path {
             None => self.state.note(&profile),
             Some(path) => self.adopt(path, &format!("{profile} · new session")),
