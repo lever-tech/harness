@@ -21,9 +21,9 @@ pub mod private;
 pub mod responses;
 pub mod session;
 pub mod setup;
-pub mod tui;
 pub mod tui_config;
 pub mod turn;
+pub mod ui;
 
 pub mod sse;
 #[cfg(test)]
