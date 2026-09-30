@@ -239,7 +239,14 @@ items are kept unchanged for replay. Sessions are never deleted automatically.
 
 `debug.jsonl` records each attempt, policy decision, and command with
 timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB it becomes
-`debug.1.jsonl` and a new one starts.
+`debug.1.jsonl` and a new one starts. One command per question:
+
+```sh
+harness session inspect DIR                                   # sound? totals?
+jq -c 'select(.usage) | .usage' DIR/conversation.jsonl        # each response's tokens and cost
+jq -c '.event | select(.type == "attempt" and .error)' DIR/debug.jsonl  # failed requests
+jq -c '[.turn_ms, .event.type, .event.error]' DIR/debug.jsonl # what happened when
+```
 
 ## Limits
 
