@@ -69,3 +69,31 @@ impl Drop for Signals {
         }
     }
 }
+
+/// While a child program owns the terminal, Ctrl-C is its alone. The handler
+/// is not inherited: exec resets caught signals to their defaults.
+pub struct Lent(libc::sigaction);
+extern "C" fn ignore(_: libc::c_int) {}
+impl Lent {
+    pub fn install() -> Result<Self> {
+        // SAFETY: plain C storage; empty mask and a handler that does nothing.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut previous = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGINT, &action, &mut previous) != 0 {
+                return Err(Error::new("SignalSetup"));
+            }
+            Ok(Self(previous))
+        }
+    }
+}
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // SAFETY: restore the exact action captured by install.
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+        }
+    }
+}

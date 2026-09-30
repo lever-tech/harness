@@ -8,8 +8,9 @@ use crate::{
     login::{self, Method},
     models, output,
     policy::{Action, Policy},
-    session, setup, tui, tui_config,
+    session, setup, tui_config,
     turn::{self, Event, Outcome, Sink},
+    ui,
 };
 use serde_json::json;
 use std::{
@@ -397,7 +398,7 @@ fn failure(error: Error) -> u8 {
 fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     match invocation.command {
         Command::Tui => {
-            tui::require_terminal()?;
+            ui::require_terminal()?;
             let paths = tui_config::Paths::discover()?;
             let path = invocation
                 .get("config")
@@ -436,7 +437,7 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
                 (Some(_), Some(_)) => return Err(Error::new("InvalidInvocation")),
             };
             let _signals = Signals::install()?;
-            tui::run(
+            ui::run(
                 cfg,
                 &path,
                 settings,

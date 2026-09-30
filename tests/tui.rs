@@ -14,10 +14,13 @@ use support::{Peer, events, response};
 
 struct Pty {
     master: File,
-    slave: File,
+    /// Held so the terminal outlives the child and stays readable.
+    _slave: File,
     child: Child,
     before: libc::termios,
     output: String,
+    /// Output before this offset has been matched; `until` searches after it.
+    mark: usize,
 }
 impl Pty {
     fn start(root: &Path, args: &[&str]) -> Self {
@@ -72,13 +75,15 @@ impl Pty {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_STATE_HOME", root.join("state"))
             .env("TERM", "xterm-256color")
+            .env("PAGER", "cat")
+            // The editor is shell text that receives the file as `$1`.
+            .env("VISUAL", "printf 'from editor\\n' >")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
         // Give the child its own session and make the pty its controlling
         // terminal. Otherwise crossterm resolves `/dev/tty` to the test
-        // runner's terminal and reads that size instead of the pty's, so
-        // `resize` never reaches the TUI.
+        // runner's terminal.
         let slave_fd = slave.as_raw_fd();
         // SAFETY: setsid and TIOCSCTTY are async-signal-safe and allocate
         // nothing; `slave_fd` stays open across the fork until exec.
@@ -96,32 +101,15 @@ impl Pty {
         let child = command.spawn().unwrap();
         Self {
             master,
-            slave,
+            _slave: slave,
             child,
             before,
             output: String::new(),
+            mark: 0,
         }
     }
     fn send(&mut self, input: &[u8]) {
         self.master.write_all(input).unwrap();
-    }
-    fn resize(&mut self, columns: u16, rows: u16) {
-        let size = libc::winsize {
-            ws_row: rows,
-            ws_col: columns,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: valid tty descriptor, winsize storage, and this exact owned child PID.
-        unsafe {
-            assert_eq!(
-                libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &size),
-                0
-            );
-            assert_eq!(libc::kill(self.child.id() as i32, libc::SIGWINCH), 0);
-        }
-        // Let the resize reach the event loop before sending input; see next_frame.
-        self.next_frame();
     }
     fn read(&mut self) {
         let mut bytes = [0; 65536];
@@ -130,58 +118,52 @@ impl Pty {
                 Ok(0) => break,
                 Ok(n) => self.output.push_str(&String::from_utf8_lossy(&bytes[..n])),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                // Linux reports EIO once the child closed the terminal.
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                 Err(error) => panic!("PTY read: {error}"),
             }
         }
     }
+    /// Wait for `text` after the last match and move past it.
     fn until(&mut self, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             self.read();
-            if self.frame().contains(text)
-                && (!self.output.contains("\x1b[?25l") || self.output.contains("\x1b[?25h"))
-            {
+            if let Some(at) = self.output[self.mark..].find(text) {
+                self.mark += at + text.len();
                 return;
             }
             assert!(
                 Instant::now() < deadline,
                 "missing {text:?}: {:?}",
-                self.output
+                &self.output[self.mark..]
             );
             thread::sleep(Duration::from_millis(10));
         }
     }
-    /// Wait for one complete redraw. A SIGWINCH and tty input can otherwise
-    /// arrive in the same crossterm poll batch, where the resize path drops the
-    /// input readiness (crossterm 0.29 with mio's edge-triggered epoll). Sending
-    /// input only after the resize redraw keeps the two events in separate
-    /// batches.
-    fn next_frame(&mut self) {
-        let start = self.output.len();
+    /// Wait until the latest complete redraw shows no running turn.
+    fn idle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             self.read();
-            let suffix = &self.output[start..];
-            if suffix
-                .rsplit("\x1b[?25l")
-                .next()
-                .is_some_and(|frame| frame.contains("\x1b[?25h"))
+            let frame = self.output.rsplit("\x1b[?25l").next().unwrap_or("");
+            if frame.contains("\x1b[?25h")
+                && ![" · working", " · thinking", " · retrying", " · canceling"]
+                    .iter()
+                    .any(|activity| frame.contains(activity))
             {
+                self.mark = self.output.len();
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "no redraw: {:?}",
-                &self.output[start..]
-            );
+            assert!(Instant::now() < deadline, "still busy: {frame:?}");
             thread::sleep(Duration::from_millis(10));
         }
     }
-    fn frame(&self) -> &str {
-        self.output
-            .rsplit("\x1b[?25l")
-            .find(|frame| frame.contains("\x1b[?25h"))
-            .unwrap_or(&self.output)
+    /// Send a prompt from Insert mode and wait for the turn to end on `reply`.
+    fn turn(&mut self, prompt: &str, reply: &str) {
+        self.send(format!("{prompt}\r").as_bytes());
+        self.until(reply);
+        self.idle();
     }
     fn finish(&mut self, code: i32) {
         assert_eq!(self.wait_code(), code, "{}", self.output);
@@ -190,16 +172,16 @@ impl Pty {
         assert_eq!(after.c_iflag, self.before.c_iflag);
         assert_eq!(after.c_oflag, self.before.c_oflag);
         assert!(
-            self.output.contains("\x1b[?1049l"),
-            "alternate screen not restored"
+            self.output.contains("\x1b[?2004l"),
+            "bracketed paste not restored"
         );
         assert!(
-            self.output.contains("\x1b[?1006l"),
-            "mouse capture not restored"
+            !self.output.contains("\x1b[?1049h"),
+            "the UI must stay in the normal screen"
         );
     }
     /// Wait for exit and return the code. Terminal restoration is not implied:
-    /// a failure before the alternate screen was entered never changed it.
+    /// a failure before raw mode never changed it.
     fn wait_code(&mut self) -> i32 {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -305,110 +287,110 @@ fn inspect(path: &Path) -> std::process::Output {
     )
 }
 
+/// A fresh session is ready once its first redraw is out.
+const READY: &str = "session /";
+
 #[test]
 fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
-    for click_approve in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let peer = Peer::start(vec![
-            batch(&[
-                ("one", "mkdir once"),
-                ("two", "mkdir once"),
-                ("three", "touch never"),
-            ]),
-            chat(None, "approval completed"),
-        ]);
-        configure(tmp.path(), &format!("{}/model", peer.url));
-        let policy = tmp.path().join("config/harness/policy.json");
-        write(
-            &policy,
-            json!({"version":1,"fallback":"ask","fragments":[]}),
-        );
-        let original_policy = fs::read(&policy).unwrap();
-        let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until("Session:");
-        tui.send(b"request\r");
-        tui.until("[Approve once: Ctrl-Y]");
-        assert!(tui.frame().contains("mkdir once"));
-        assert!(tui.frame().contains("Working directory:"));
-        assert!(tui.frame().contains("Shell:"));
-        assert!(tui.frame().contains("Timeout: 2000 ms"));
-        // Paste and ordinary typing cannot be mistaken for an approval.
-        tui.send(b"\x1b[200~\x19yes\r\x1b[201~a");
-        thread::sleep(Duration::from_millis(100));
-        assert!(!tmp.path().join("once").exists());
-        let path = session_path(tmp.path());
-        assert!(!path.join("tool-0.bin").exists());
-        assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
-        tui.output.clear();
-        if click_approve {
-            tui.send(b"\x1b[<0;2;23M\x1b[<0;2;23m");
-        } else {
-            tui.send(b"\x19");
-        }
-        tui.until("Tool call: \"two\"");
-        assert!(tmp.path().join("once").is_dir());
-        assert!(path.join("tool-0.bin").is_file());
-        assert!(
-            !path.join("tool-1.bin").exists(),
-            "same command reused an old approval"
-        );
-        assert_eq!(
-            log(&path).iter().filter(|v| v["type"] == "policy").count(),
-            1
-        );
-        // Enter defaults to deny, never approve.
-        tui.output.clear();
-        tui.send(b"\r");
-        tui.until("Tool call: \"three\"");
-        tui.output.clear();
-        tui.send(b"\x1b[<0;30;23M\x1b[<0;30;23m");
-        tui.until("approval completed");
-        tui.send(b"\x04");
-        tui.finish(0);
-        assert!(!tmp.path().join("never").exists());
-        assert_eq!(fs::read(&policy).unwrap(), original_policy);
-        let records = log(&path);
-        let policies: Vec<_> = records.iter().filter(|v| v["type"] == "policy").collect();
-        assert_eq!(policies.len(), 3);
-        assert_eq!(policies[0]["decision"]["action"], "ask");
-        assert_eq!(policies[0]["approval"], "allow_once");
-        assert!(policies[0]["not_executed"].is_null());
-        for record in &policies[1..] {
-            assert_eq!(record["approval"], "deny");
-            assert_eq!(record["not_executed"], "denied");
-        }
-        assert!(inspect(&path).status.success());
-        let original = fs::read(path.join("conversation.jsonl")).unwrap();
-        let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
-        reopened.until("Session:");
-        assert!(
-            !reopened.frame().contains("[Approve once"),
-            "history is not a live permission request"
-        );
-        reopened.send(b"\x04");
-        reopened.finish(0);
-        assert_eq!(fs::read(path.join("conversation.jsonl")).unwrap(), original);
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 2);
-        assert!(String::from_utf8_lossy(&requests[1].body).contains("denied"));
-        // Even an edited historical approval cannot override a recorded deny.
-        let mut tampered = records;
-        tampered.iter_mut().find(|v| v["type"] == "policy").unwrap()["decision"]["action"] =
-            "deny".into();
-        let text = tampered
-            .iter()
-            .map(|v| format!("{v}\n"))
-            .collect::<String>();
-        fs::write(path.join("conversation.jsonl"), text).unwrap();
-        let rejected = inspect(&path);
-        assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("InvalidApproval"));
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![
+        batch(&[
+            ("one", "mkdir once"),
+            ("two", "mkdir once"),
+            ("three", "touch never"),
+        ]),
+        chat(None, "approval completed"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let policy = tmp.path().join("config/harness/policy.json");
+    write(
+        &policy,
+        json!({"version":1,"fallback":"ask","fragments":[]}),
+    );
+    let original_policy = fs::read(&policy).unwrap();
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b"request\r");
+    tui.until("? run this command once?");
+    tui.until("mkdir once");
+    tui.until("timeout 2000 ms");
+    tui.until("? y runs once");
+    // Paste and keys typed right after the question cannot answer it.
+    tui.send(b"\x1b[200~y\r\x1b[201~y");
+    thread::sleep(Duration::from_millis(200));
+    assert!(!tmp.path().join("once").exists());
+    let path = session_path(tmp.path());
+    assert!(!path.join("tool-0.bin").exists());
+    assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
+    thread::sleep(Duration::from_millis(600));
+    tui.send(b"y");
+    tui.until("approved once");
+    tui.until("? run this command once?");
+    assert!(tmp.path().join("once").is_dir());
+    assert!(path.join("tool-0.bin").is_file());
+    assert!(
+        !path.join("tool-1.bin").exists(),
+        "same command reused an old approval"
+    );
+    assert_eq!(
+        log(&path).iter().filter(|v| v["type"] == "policy").count(),
+        1
+    );
+    thread::sleep(Duration::from_millis(600));
+    tui.send(b"n");
+    tui.until("  denied");
+    tui.until("? run this command once?");
+    thread::sleep(Duration::from_millis(600));
+    tui.send(b"n");
+    tui.until("approval completed");
+    tui.idle();
+    tui.send(b"\x04");
+    tui.finish(0);
+    assert!(!tmp.path().join("never").exists());
+    assert_eq!(fs::read(&policy).unwrap(), original_policy);
+    let records = log(&path);
+    let policies: Vec<_> = records.iter().filter(|v| v["type"] == "policy").collect();
+    assert_eq!(policies.len(), 3);
+    assert_eq!(policies[0]["decision"]["action"], "ask");
+    assert_eq!(policies[0]["approval"], "allow_once");
+    assert!(policies[0]["not_executed"].is_null());
+    for record in &policies[1..] {
+        assert_eq!(record["approval"], "deny");
+        assert_eq!(record["not_executed"], "denied");
     }
+    assert!(inspect(&path).status.success());
+    let original = fs::read(path.join("conversation.jsonl")).unwrap();
+    let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
+    reopened.until("approval completed");
+    reopened.until(READY);
+    reopened.idle();
+    assert!(
+        !reopened.output.contains("? y runs once"),
+        "history is not a live permission request"
+    );
+    reopened.send(b"\x04");
+    reopened.finish(0);
+    assert_eq!(fs::read(path.join("conversation.jsonl")).unwrap(), original);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("denied"));
+    // Even an edited historical approval cannot override a recorded deny.
+    let mut tampered = records;
+    tampered.iter_mut().find(|v| v["type"] == "policy").unwrap()["decision"]["action"] =
+        "deny".into();
+    let text = tampered
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+    fs::write(path.join("conversation.jsonl"), text).unwrap();
+    let rejected = inspect(&path);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("InvalidApproval"));
 }
 
 #[test]
 fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
-    for action in ["cancel", "exit", "signal"] {
+    for action in ["ctrl-c", "esc", "exit", "signal"] {
         let tmp = tempfile::tempdir().unwrap();
         let peer = Peer::start(vec![batch(&[
             ("one", "touch never"),
@@ -420,14 +402,16 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
             json!({"version":1,"fallback":"ask","fragments":[]}),
         );
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until("Session:");
+        tui.until(READY);
         tui.send(b"request\r");
-        tui.until("[Approve once: Ctrl-Y]");
+        tui.until("? y runs once");
         let path = session_path(tmp.path());
         match action {
-            "cancel" => {
-                tui.send(b"\x03");
-                tui.until("Turn failed: Canceled");
+            "ctrl-c" | "esc" => {
+                // Canceling needs no guard delay.
+                tui.send(if action == "esc" { b"\x1b" } else { b"\x03" });
+                tui.until("turn failed: Canceled");
+                tui.idle();
                 tui.send(b"\x04");
                 tui.finish(0);
             }
@@ -447,7 +431,7 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         assert!(!path.join("tool-0.bin").exists());
         let records = log(&path);
         let policies: Vec<_> = records.iter().filter(|v| v["type"] == "policy").collect();
-        assert_eq!(policies.len(), 2);
+        assert_eq!(policies.len(), 2, "{action}");
         assert_eq!(policies[0]["approval"], "cancelled");
         assert!(policies.iter().all(|v| v["not_executed"] == "not_executed"));
         let report = inspect(&path);
@@ -470,11 +454,9 @@ fn policy_deny_never_offers_an_override() {
         json!({"version":1,"fallback":"deny","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.output.clear();
-    tui.send(b"request\r");
-    tui.until("denied as requested");
-    assert!(!tui.output.contains("[Approve once"));
+    tui.until(READY);
+    tui.turn("request", "denied as requested");
+    assert!(!tui.output.contains("? y runs once"));
     assert!(!tmp.path().join("never").exists());
     tui.send(b"\x04");
     tui.finish(0);
@@ -484,67 +466,17 @@ fn policy_deny_never_offers_an_override() {
 }
 
 #[test]
-fn long_commands_must_be_reviewed_and_narrow_terminals_cannot_approve() {
+fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let tmp = tempfile::tempdir().unwrap();
-    let command = format!("echo {}", "x".repeat(7000));
+    let command = "for w in top b c d; do echo $w-row; done";
     let peer = Peer::start(vec![
-        batch(&[("long", &command)]),
-        chat(None, "review completed"),
-    ]);
-    configure(tmp.path(), &format!("{}/model", peer.url));
-    write(
-        &tmp.path().join("config/harness/policy.json"),
-        json!({"version":1,"fallback":"ask","fragments":[]}),
-    );
-    let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.resize(40, 8);
-    tui.send(b"request\r");
-    tui.until("Resize to at least");
-    let path = session_path(tmp.path());
-    tui.send(b"\x19");
-    thread::sleep(Duration::from_millis(100));
-    assert!(!path.join("tool-0.bin").exists());
-    tui.output.clear();
-    tui.resize(120, 24);
-    tui.until("Review ");
-    tui.send(b"\x19");
-    thread::sleep(Duration::from_millis(100));
-    assert!(!path.join("tool-0.bin").exists());
-    for _ in 0..16 {
-        if tui.frame().contains("[Approve once: Ctrl-Y]") {
-            break;
-        }
-        tui.send(b"\x1b[6~");
-        thread::sleep(Duration::from_millis(50));
-        tui.read();
-    }
-    tui.until("[Approve once: Ctrl-Y]");
-    tui.output.clear();
-    tui.send(b"\x19");
-    tui.until("review completed");
-    tui.send(b"\x04");
-    tui.finish(0);
-    assert!(path.join("tool-0.bin").is_file());
-    assert_eq!(
-        log(&path).iter().find(|v| v["type"] == "policy").unwrap()["command"],
-        command
-    );
-    assert_eq!(peer.finish().len(), 2);
-}
-
-#[test]
-fn default_tui_streams_clicks_resizes_continues_and_restores_terminal() {
-    let tmp = tempfile::tempdir().unwrap();
-    let peer = Peer::start(vec![
-        chat(Some("pwd"), "Checking."),
+        chat(Some(command), "Checking."),
         chat(None, "**plain reply**"),
         chat(None, "second reply"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.output.clear();
+    tui.until(READY);
     // Bracketed paste must not submit the embedded newline.
     tui.send(b"\x1b[200~hello\nworld\x1b[201~");
     tui.until("world");
@@ -556,65 +488,41 @@ fn default_tui_streams_clicks_resizes_continues_and_restores_terminal() {
             .any(|_| true)
     );
     tui.send(b"\r");
-    tui.until("cost est: $0.0024");
-    assert!(tui.frame().contains("**plain reply**"));
-    assert!(tui.frame().contains("\x1b[48;5;236m"));
-    assert!(tui.frame().contains("> hello"));
-    assert!(tui.frame().contains("context: 1.1k/10k"));
-    assert!(
-        !tui.frame().contains(tmp.path().to_str().unwrap()),
-        "collapsed result leaked"
-    );
-    // Two user rows + spacer, assistant row + spacer => command at row 6.
-    tui.output.clear();
-    tui.send(b"\x1b[<0;2;6M\x1b[<0;2;6m");
-    tui.until("cwd: ");
-    assert!(
-        tui.frame()
-            .contains(tmp.path().file_name().unwrap().to_str().unwrap()),
-        "{}",
-        tui.frame()
-    );
-    tui.output.clear();
-    tui.send(b"\x1b[<0;2;6M\x1b[<0;2;6m");
-    tui.until("> $ pwd");
-    assert!(!tui.frame().contains("cwd: "));
-    // Resize and exercise keyboard expansion as well as the mouse.
-    let size = libc::winsize {
-        ws_row: 18,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: valid tty descriptor and winsize pointer, exact child PID.
-    unsafe {
-        assert_eq!(
-            libc::ioctl(tui.slave.as_raw_fd(), libc::TIOCSWINSZ, &size),
-            0
-        );
-        libc::kill(tui.child.id() as i32, libc::SIGWINCH);
-    }
-    tui.next_frame();
-    tui.send(b"\x1bsecond\r");
-    tui.until("cost est: $0.0036");
-    let session = fs::read_dir(tmp.path().join("state/harness/sessions"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    tui.until("> hello");
+    tui.until("Checking.");
+    tui.until("$ for w in top");
+    tui.until("exit 0 · 4 lines · :out 0");
+    tui.until("d-row");
+    tui.until("**plain reply**");
+    tui.until("ctx 1.1k/10k · ~$0.0024");
+    tui.idle();
+    // Only the tail is shown; `:out` pages the whole output.
+    assert!(!tui.output.contains("top-row"));
+    tui.send(b"\x1b:out\r");
+    tui.until("top-row");
+    tui.idle();
+    // `v` edits the prompt in $VISUAL; Enter in Normal mode sends it.
+    tui.send(b"v");
+    tui.until("from editor");
+    tui.idle();
+    tui.send(b"\r");
+    tui.until("second reply");
+    tui.until("~$0.0036");
+    tui.idle();
+    let session = session_path(tmp.path());
     tui.send(b"\x04");
     tui.finish(0);
     let captured = peer.finish();
     assert_eq!(captured.len(), 3);
     assert!(String::from_utf8_lossy(&captured[0].body).contains("hello\\nworld"));
     assert!(String::from_utf8_lossy(&captured[2].body).contains("plain reply"));
+    assert!(String::from_utf8_lossy(&captured[2].body).contains("\"from editor\""));
     let before = fs::read(session.join("conversation.jsonl")).unwrap();
     let mut reopened = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
-    reopened.until("cost est: $0.0036");
-    assert!(!reopened.frame().contains("cwd: "));
-    reopened.send(b"\t\r");
-    reopened.until("cwd: ");
+    reopened.until("> hello");
+    reopened.until("second reply");
+    reopened.until("~$0.0036");
+    reopened.idle();
     reopened.send(b"\x04");
     reopened.finish(0);
     assert_eq!(
@@ -631,22 +539,19 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
         let peer = Peer::start(vec![chat(Some("sleep 10"), "Waiting.")]);
         configure(tmp.path(), &format!("{}/model", peer.url));
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until("Session:");
+        tui.until(READY);
         tui.send(b"wait\r");
         tui.until("$ sleep 10");
         thread::sleep(Duration::from_millis(100));
-        tui.output.clear();
         if signal {
-            // SAFETY: signal the exact child owned by this test, not a process group.
-            assert_eq!(
-                // SAFETY: exact child PID owned by this test.
-                unsafe { libc::kill(tui.child.id() as i32, libc::SIGTERM) },
-                0
-            );
+            // SAFETY: the test owns this exact unreaped child PID.
+            let result = unsafe { libc::kill(tui.child.id() as i32, libc::SIGTERM) };
+            assert_eq!(result, 0);
             tui.finish(130);
         } else {
             tui.send(b"\x03");
-            tui.until("Turn failed: Canceled");
+            tui.until("turn failed: Canceled");
+            tui.idle();
             tui.send(b"\x04");
             tui.finish(0);
         }
@@ -655,7 +560,7 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
 }
 
 #[test]
-fn ctrl_p_and_slash_profile_switch_models_and_sessions() {
+fn profile_command_switches_models_and_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let first = Peer::start(vec![chat(None, "first reply"), chat(None, "third reply")]);
     let second = Peer::start(vec![chat(None, "second reply")]);
@@ -680,24 +585,19 @@ fn ctrl_p_and_slash_profile_switch_models_and_sessions() {
     );
     let sessions = tmp.path().join("state/harness/sessions");
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.send(b"one\r");
-    tui.until("first reply");
-    tui.output.clear();
-    tui.send(b"\x10");
-    tui.until("> Profile");
-    tui.send(b"\r");
-    tui.until("> first");
-    tui.send(b"\x1b[B\r");
-    tui.until("Profile second");
-    tui.send(b"two\r");
-    tui.until("second reply");
+    tui.until(READY);
+    tui.turn("one", "first reply");
+    tui.send(b":profile\r");
+    tui.until("* first");
+    tui.until("  second");
+    tui.send(b":profile second\r");
+    tui.until("profile second · new session");
+    tui.turn("two", "second reply");
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
     // A routing change starts a new session; the old one stays on disk.
-    tui.send(b"/profile first\r");
-    tui.until("Profile first");
-    tui.send(b"three\r");
-    tui.until("third reply");
+    tui.send(b":profile first\r");
+    tui.until("profile first · new session");
+    tui.turn("three", "third reply");
     tui.send(b"\x04");
     tui.finish(0);
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 3);
@@ -710,25 +610,19 @@ fn ctrl_p_and_slash_profile_switch_models_and_sessions() {
 }
 
 #[test]
-fn slash_new_starts_a_fresh_session_in_the_same_directory() {
+fn new_command_starts_a_fresh_session_in_the_same_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let sessions = tmp.path().join("state/harness/sessions");
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.send(b"alpha\r");
-    tui.until("alpha reply");
+    tui.until(READY);
+    tui.turn("alpha", "alpha reply");
     let first = session_path(tmp.path());
     let cwd = session_cwd(&first);
-    tui.send(b"/new\r");
-    tui.send(b"beta\r");
-    tui.until("beta reply");
-    assert!(
-        !tui.frame().contains("alpha reply"),
-        "/new kept the old transcript: {}",
-        tui.frame()
-    );
+    tui.send(b":new\r");
+    tui.until("new session");
+    tui.turn("beta", "beta reply");
     tui.send(b"\x04");
     tui.finish(0);
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
@@ -740,33 +634,20 @@ fn slash_new_starts_a_fresh_session_in_the_same_directory() {
     assert_eq!(
         session_cwd(&second),
         cwd,
-        "/new moved the working directory"
+        ":new moved the working directory"
     );
-    assert!(
-        log(&first)
+    let has = |path: &Path, text: &str| {
+        log(path)
             .iter()
-            .any(|r| r["message"]["content"] == "alpha")
-    );
-    assert!(
-        !log(&first)
-            .iter()
-            .any(|r| r["message"]["content"] == "beta")
-    );
-    assert!(
-        log(&second)
-            .iter()
-            .any(|r| r["message"]["content"] == "beta")
-    );
-    assert!(
-        !log(&second)
-            .iter()
-            .any(|r| r["message"]["content"] == "alpha")
-    );
+            .any(|record| record["message"]["content"] == text)
+    };
+    assert!(has(&first, "alpha") && !has(&first, "beta"));
+    assert!(has(&second, "beta") && !has(&second, "alpha"));
     assert_eq!(peer.finish().len(), 2);
 }
 
 #[test]
-fn session_picker_and_session_id_resume_in_the_recorded_directory() {
+fn sessions_resume_and_session_id_use_the_recorded_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("project");
     fs::create_dir_all(&project).unwrap();
@@ -791,15 +672,13 @@ fn session_picker_and_session_id_resume_in_the_recorded_directory() {
         })),
     );
     let mut root = Pty::start(tmp.path(), &[]);
-    root.until("Session:");
-    root.send(b"alpha\r");
-    root.until("alpha reply");
+    root.until(READY);
+    root.turn("alpha", "alpha reply");
     root.send(b"\x04");
     root.finish(0);
     let mut outside = Pty::start(tmp.path(), &["--config", other.to_str().unwrap()]);
-    outside.until("Session:");
-    outside.send(b"beta\r");
-    outside.until("beta reply");
+    outside.until(READY);
+    outside.turn("beta", "beta reply");
     outside.send(b"\x04");
     outside.finish(0);
     let sessions = tmp.path().join("state/harness/sessions");
@@ -819,30 +698,29 @@ fn session_picker_and_session_id_resume_in_the_recorded_directory() {
         .find(|path| session_cwd(path) != project_text)
         .unwrap()
         .clone();
-    // Ctrl-P, Session lists both and resumes the newest in its own directory.
+    // `:sessions` lists newest first without loading history.
     let mut picker = Pty::start(tmp.path(), &[]);
-    picker.until("Session:");
-    picker.send(b"\x10");
-    picker.until("> Profile");
-    picker.send(b"\x1b[B\x1b[B\r");
-    picker.until(project_text);
+    picker.until(READY);
+    picker.idle();
+    picker.send(b":sessions\r");
+    picker.until(&format!(" 1  {project_text}  fixture  {}", session_id(&b)));
+    picker.until(&format!(" 2  {}", tmp.path().to_str().unwrap()));
+    picker.idle();
     assert!(
-        !picker.frame().contains("beta reply"),
-        "the picker loaded history: {}",
-        picker.frame()
+        !picker.output.contains("beta reply"),
+        "listing loaded history"
     );
-    picker.send(b"\r");
+    picker.send(b":resume 1\r");
     picker.until("beta reply");
     // A profile reload keeps the session's directory instead of starting over.
-    picker.send(b"/profile fixture\r");
-    picker.until("Profile fixture");
+    picker.send(b":profile fixture\r");
+    picker.until("profile fixture");
+    picker.idle();
     assert!(
-        !picker.frame().contains("new session"),
-        "profile reload moved the resumed session: {}",
-        picker.frame()
+        !picker.output[picker.output.rfind("beta reply").unwrap()..].contains("new session"),
+        "profile reload moved the resumed session"
     );
-    picker.send(b"delta\r");
-    picker.until("delta reply");
+    picker.turn("delta", "delta reply");
     picker.send(b"\x04");
     picker.finish(0);
     assert_eq!(
@@ -871,13 +749,14 @@ fn session_picker_and_session_id_resume_in_the_recorded_directory() {
     // --session-id resolves one directory name under the sessions root.
     let mut by_id = Pty::start(tmp.path(), &["--session-id", &session_id(&b)]);
     by_id.until("beta reply");
+    by_id.idle();
     by_id.send(b"\x04");
     by_id.finish(0);
     // An unknown ID fails before the terminal changes.
     let mut missing = Pty::start(tmp.path(), &["--session-id", "missing"]);
     missing.until("UnknownSession");
     assert_eq!(missing.wait_code(), 1);
-    assert!(!missing.output.contains("\x1b[?1049h"));
+    assert!(!missing.output.contains("\x1b[?2004h"));
     assert_eq!(peer.finish().len(), 4);
 }
 
@@ -892,7 +771,7 @@ fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("TuiRequiresTerminal"));
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until("MissingConfiguration");
-    assert!(!tui.output.contains("\x1b[?1049h"));
+    assert!(!tui.output.contains("\x1b[?2004h"));
     assert!(!tmp.path().join("state").exists());
 }
 
@@ -905,10 +784,11 @@ fn broken_stream_text_stays_visible_and_is_continued() {
     let peer = Peer::start(vec![partial, chat(None, "recovered reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
+    tui.until(READY);
     tui.send(b"first\r");
+    tui.until("provisional-only");
     tui.until("recovered reply");
-    assert!(tui.frame().contains("provisional-only"));
+    tui.idle();
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
@@ -917,7 +797,7 @@ fn broken_stream_text_stays_visible_and_is_continued() {
 }
 
 #[test]
-fn reasoning_streams_dim_above_the_answer_and_is_replayed() {
+fn reasoning_is_shown_dim_on_request_and_sent_back() {
     let tmp = tempfile::tempdir().unwrap();
     let stream = response(
         &(events(&[
@@ -929,20 +809,15 @@ fn reasoning_streams_dim_above_the_answer_and_is_replayed() {
     let peer = Peer::start(vec![stream, chat(None, "second reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
+    tui.until(READY);
+    tui.send(b":set reasoning\r");
     tui.send(b"think\r");
+    tui.until("\x1b[2mweighing options");
     tui.until("chosen answer");
-    let frame = tui.frame().to_owned();
-    assert!(frame.contains("\x1b[2mweighing options"), "{frame}");
-    assert!(
-        frame.find("weighing options").unwrap() < frame.find("chosen answer").unwrap(),
-        "{frame}"
-    );
+    tui.idle();
     // The trace is stored with the assistant message and echoed back on the
     // next request.
-    tui.output.clear();
-    tui.send(b"next\r");
-    tui.until("second reply");
+    tui.turn("next", "second reply");
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
@@ -951,7 +826,7 @@ fn reasoning_streams_dim_above_the_answer_and_is_replayed() {
 }
 
 #[test]
-fn profile_default_effort_picker_and_slash_command_change_requests() {
+fn profile_default_and_effort_command_change_requests() {
     let tmp = tempfile::tempdir().unwrap();
     let peer = Peer::start(vec![
         chat(None, "one reply"),
@@ -978,20 +853,15 @@ fn profile_default_effort_picker_and_slash_command_change_requests() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.send(b"one\r");
-    tui.until("one reply");
-    // Ctrl-E opens the effort picker on the profile default; one Up is low.
-    tui.send(b"\x05");
-    tui.until("> medium");
-    tui.send(b"\x1b[A\r");
-    tui.until("Reasoning effort low");
-    tui.send(b"two\r");
-    tui.until("two reply");
-    tui.send(b"/effort off\r");
-    tui.until("Reasoning effort default");
-    tui.send(b"three\r");
-    tui.until("three reply");
+    tui.until(READY);
+    tui.turn("one", "one reply");
+    tui.send(b":effort\r");
+    tui.until("* medium");
+    tui.send(b":effort low\r");
+    tui.until("fixture · low");
+    tui.turn("two", "two reply");
+    tui.send(b":effort off\r");
+    tui.turn("three", "three reply");
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
@@ -1044,9 +914,8 @@ fn effort_flag_overrides_the_profile_default() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &["--effort", "high"]);
-    tui.until("Session:");
-    tui.send(b"one\r");
-    tui.until("flagged reply");
+    tui.until(READY);
+    tui.turn("one", "flagged reply");
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
@@ -1057,7 +926,7 @@ fn effort_flag_overrides_the_profile_default() {
 }
 
 #[test]
-fn effort_allowlist_bounds_the_picker_and_cost_uses_cache_rates() {
+fn effort_allowlist_bounds_the_list_and_cost_uses_cache_rates() {
     let tmp = tempfile::tempdir().unwrap();
     let cached = response(
         &(events(&[
@@ -1091,28 +960,24 @@ fn effort_allowlist_bounds_the_picker_and_cost_uses_cache_rates() {
         &dir.join("policy.json"),
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    write(
-        &dir.join("tui.json"),
-        json!({"version":1,"status_bar":["cost"]}),
-    );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
+    tui.until(READY);
     tui.send(b"one\r");
     // 600 uncached * 1 + 400 read * 0.5 + 100 out * 2 = $0.0010.
-    tui.until("cost est: $0.0010");
-    // Ctrl-P opens the menu; Down+Enter opens the profile's effort allowlist.
-    tui.send(b"\x10");
-    tui.until("> Profile");
-    tui.send(b"\x1b[B\r");
-    tui.until("> low");
-    assert!(!tui.frame().contains("medium"), "{}", tui.frame());
-    tui.send(b"\x1b[B\r");
-    tui.until("Reasoning effort high");
-    tui.send(b"/effort max\r");
+    tui.until("~$0.0010");
+    tui.idle();
+    let start = tui.output.len();
+    tui.send(b":effort\r");
+    tui.until("* low");
+    tui.until("  high");
+    tui.idle();
+    assert!(!tui.output[start..].contains("medium"));
+    tui.send(b":effort high\r:effort max\r");
     tui.until("InvalidEffort");
     tui.send(b"two\r");
     // 1600 uncached + 400 read * 0.5 + 200 out * 2 over both turns.
-    tui.until("cost est: $0.0022");
+    tui.until("~$0.0022");
+    tui.idle();
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
@@ -1142,22 +1007,18 @@ fn provider_reported_cost_is_displayed_and_persists() {
             json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"cost":0.0042}}),
         ]) + "data: [DONE]\n\n"),
     )]);
-    configure(tmp.path(), &format!("{}/model", peer.url));
     // Provider-reported cost wins over the profile's local rates.
-    write(
-        &tmp.path().join("config/harness/tui.json"),
-        json!({"version":1}),
-    );
+    configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until("Session:");
-    tui.send(b"one\r");
-    tui.until("cost: $0.0042");
+    tui.until(READY);
+    tui.turn("one", "· $0.0042");
     tui.send(b"\x04");
     tui.finish(0);
     assert_eq!(peer.finish().len(), 1);
     let path = session_path(tmp.path());
     let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
-    reopened.until("cost: $0.0042");
+    reopened.until("· $0.0042");
+    reopened.idle();
     reopened.send(b"\x04");
     reopened.finish(0);
 }

@@ -62,34 +62,47 @@ Providers:
 ## Terminal UI
 
 ```text
-harness [--config FILE] [--profile NAME] [--model ID] [--session DIR | --session-id ID]
+harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID]
 ```
 
-| Input | Action |
+The UI runs inline, like a shell: finished output goes to the terminal's own
+scrollback and only the prompt and one status line are redrawn. Each command
+shows as `$ COMMAND` with its exit status, line count, and last 3 lines.
+
+| Key | Action |
 | --- | --- |
-| Enter / Alt-Enter | Send (or toggle the selected command) / newline |
-| Tab | Select the next command |
-| Esc, Ctrl-C | Cancel the turn; Ctrl-C when idle exits |
-| Ctrl-D on empty input | Exit |
-| PgUp/PgDn, wheel, Ctrl-End | Scroll; follow latest |
-| Ctrl-P | Menu: profile, session, reasoning effort |
-| Ctrl-E, `/effort VALUE` | Reasoning effort |
-| `/profile [NAME]` | Switch profile, or open the picker |
-| `/new` | New session in the current directory |
+| Enter / Alt-Enter | Send / newline |
+| Esc | Normal mode: `h l w b e 0 $ x D C dd cc i a I A o O u`, Enter sends |
+| Up, Down (`k`, `j`) | Move a line, or step through sent prompts |
+| `v` | Edit the prompt in `$VISUAL` or `$EDITOR` |
+| Ctrl-C | Cancel the turn; else clear the prompt; else exit |
+| Ctrl-D on an empty prompt | Exit |
+| `:` (or a prompt starting with `:`) | Command; Tab completes |
+
+| Command | Action |
+| --- | --- |
+| `:new` | New session in the current directory |
+| `:profile [NAME]` | Switch profile, or list them |
+| `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
+| `:sessions`, `:resume N` | List the 64 newest sessions; open one |
+| `:out [N]` | Show all of command output N (default: the last) in `$PAGER` |
+| `:set [no]reasoning` | Show or hide reasoning (hidden by default) |
+| `:help`, `:q` | Help, quit |
 
 Switching profiles rereads the config. A change of endpoint, model, wire,
 instructions, or shell starts a new session; other changes continue the current
 one. Resuming a session adopts its recorded working directory. Old sessions stay
 on disk.
 
-A policy `ask` shows the exact command, cwd, shell, and timeout. **Ctrl-Y** (or
-click) approves that one call; **Enter**, **Ctrl-N**, or click denies and tells
-the model. Paste and typing cannot approve. Nothing is remembered: an identical
-later call asks again, and reopened sessions grant nothing.
+A policy `ask` shows the exact command, cwd, shell, and timeout. **y** runs that
+one call; **n** denies it and tells the model; Esc cancels the turn. Keys count
+only after 0.4 s without other input, and paste never answers, so typing meant
+for the prompt cannot approve. Nothing is remembered: an identical later call
+asks again, and reopened sessions grant nothing.
 
-`tui.json` sets the status bar: `profile`, `context` (last response's tokens
-against `models.ID.context_tokens`), and `cost` (provider-reported, else an
-estimate from the profile's `cost` rates; `unavailable` rather than a guess).
+The status line shows the mode, profile, context use (last response's tokens
+against `models.ID.context_tokens` in `tui.json`), cost (provider-reported, or
+`~` an estimate from the profile's `cost` rates), and activity.
 
 ## Scripted use
 
@@ -232,6 +245,6 @@ timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB 
 | Command output file | 16 MiB (stops the run) |
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
 | Debug log line / file | 64 KiB / 2 MiB, two files |
-| TUI input / history kept | 256 KiB / 8 MiB, 16384 entries |
+| TUI prompt / sent prompts kept | 256 KiB / 1 MiB |
 
 Limits bound work; they are not exact memory or time guarantees.
