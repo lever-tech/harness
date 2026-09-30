@@ -115,6 +115,7 @@ pub fn config(value: Value) -> Value {
         "reasoning_effort",
         "reasoning_efforts",
         "cost",
+        "context_tokens",
         "extra_body",
     ] {
         if let Some(field) = map.remove(key) {

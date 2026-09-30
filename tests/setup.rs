@@ -8,7 +8,7 @@ use std::{
         process::CommandExt,
     },
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
 };
 use support::{Peer, output};
 
@@ -71,109 +71,46 @@ fn auth_add_without_a_controlling_terminal_fails_before_writing() {
 }
 
 #[test]
-fn config_init_rejects_malformed_extra_body() {
+fn init_writes_an_ask_only_starter_and_never_overwrites() {
     let tmp = tempfile::tempdir().unwrap();
-    let input = tmp.path().join("input");
-    write(&input, b"", 0o600);
-    let mut command = command();
-    command
-        .args([
-            "config",
-            "init",
-            "--profile",
-            "test-profile",
-            "--endpoint",
-            "https://127.0.0.1:1/v1/chat/completions",
-            "--model",
-            "test-model",
-            "--extra-body",
-            "not json",
-        ])
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-        .env("XDG_STATE_HOME", tmp.path().join("state"))
-        .stdin(Stdio::from(fs::File::open(&input).unwrap()));
-    let output = output(&mut command);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("InvalidInvocation"), "{stderr}");
-    assert!(!tmp.path().join("config/harness/config.json").exists());
-}
-
-#[test]
-fn config_init_publishes_without_a_terminal_and_keeps_the_key_out() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state = tmp.path().join("state");
-    let endpoint = "http://127.0.0.1:1/v1/chat/completions";
-    credential_store(
-        &state,
-        &json!({"version":2,"providers":{"provider":{"key":KEY,"endpoint":endpoint}}}),
-    );
-    let input = tmp.path().join("input");
-    write(&input, b"\n\nyes\n", 0o600);
-    let mut command = command();
-    command
-        .args([
-            "config",
-            "init",
-            "--profile",
-            "test-profile",
-            "--credential",
-            "provider",
-            "--model",
-            "test-model",
-            "--extra-body",
-            "{\"provider\":{\"only\":[\"inference-net\"]}}",
-        ])
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-        .env("XDG_STATE_HOME", &state)
-        .stdin(Stdio::from(fs::File::open(&input).unwrap()));
-    let output = output(&mut command);
+    let dir = tmp.path().join("config/harness");
+    let init = || {
+        output(
+            command()
+                .arg("init")
+                .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+                .env("XDG_STATE_HOME", tmp.path().join("state")),
+        )
+    };
+    let first = init();
     assert_eq!(
-        output.status.code(),
+        first.status.code(),
         Some(0),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&first.stderr)
     );
-    let written = fs::read_to_string(tmp.path().join("config/harness/config.json")).unwrap();
-    assert!(!written.contains(KEY), "{written}");
-    let config: serde_json::Value = serde_json::from_str(&written).unwrap();
-    assert_eq!(config["default"], "test-profile");
-    assert_eq!(config["profiles"]["test-profile"]["credential"], "provider");
-    assert_eq!(config["profiles"]["test-profile"]["endpoint"], endpoint);
-    assert_eq!(config["profiles"]["test-profile"]["model"], "test-model");
-    assert_eq!(config["allow_http"], true);
-    assert_eq!(
-        config["profiles"]["test-profile"]["extra_body"]["provider"]["only"][0],
-        "inference-net"
-    );
-    assert!(!String::from_utf8_lossy(&output.stdout).contains(KEY));
-}
+    assert!(String::from_utf8_lossy(&first.stdout).contains("harness auth add main"));
+    let written = fs::read(dir.join("config.json")).unwrap();
+    for name in ["config.json", "policy.json"] {
+        let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+    let policy = output(command().args([
+        "policy",
+        "check",
+        "--policy",
+        dir.join("policy.json").to_str().unwrap(),
+        "--command",
+        "pwd",
+    ]));
+    assert_eq!(policy.status.code(), Some(4));
 
-#[test]
-fn config_init_with_missing_credential_fails_before_writing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let input = tmp.path().join("input");
-    write(&input, b"", 0o600);
-    let mut command = command();
-    command
-        .args([
-            "config",
-            "init",
-            "--profile",
-            "test-profile",
-            "--credential",
-            "ghost",
-            "--model",
-            "test-model",
-        ])
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-        .env("XDG_STATE_HOME", tmp.path().join("state"))
-        .stdin(Stdio::from(fs::File::open(&input).unwrap()));
-    let output = output(&mut command);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("MissingCredential"), "{stderr}");
-    assert!(!tmp.path().join("config/harness/config.json").exists());
+    fs::remove_file(dir.join("policy.json")).unwrap();
+    let second = init();
+    assert_eq!(second.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("PathAlreadyExists"));
+    assert_eq!(fs::read(dir.join("config.json")).unwrap(), written);
+    assert!(!dir.join("policy.json").exists());
 }
 
 #[test]

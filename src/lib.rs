@@ -14,14 +14,11 @@ pub mod executor;
 pub mod http;
 pub mod json;
 pub mod login;
-pub mod models;
 pub mod output;
 pub mod policy;
 pub mod private;
 pub mod responses;
 pub mod session;
-pub mod setup;
-pub mod tui_config;
 pub mod turn;
 pub mod ui;
 

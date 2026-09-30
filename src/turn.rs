@@ -14,7 +14,6 @@ use crate::{
     policy::{self, Action, Approval, Decision, Policy},
     responses,
     session::{Header, Session},
-    tui_config,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
@@ -593,7 +592,7 @@ fn headers(
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
         if let Some(name) = &cfg.credential {
             let store =
-                credentials::Store::open(&tui_config::Paths::discover()?.credentials, false, flag)
+                credentials::Store::open(&config::Paths::discover()?.credentials, false, flag)
                     .map_err(|error| {
                         if error.name() == "FileNotFound" {
                             Error::new("MissingCredential")

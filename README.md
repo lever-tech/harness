@@ -22,38 +22,30 @@ macOS build links Nix-store libiconv, so it is not a standalone release.
 
 ## Setup
 
-OpenAI-compatible endpoint with an API key:
-
 ```text
-harness auth add NAME --endpoint URL
-harness config init --profile NAME --credential NAME --model ID [--extra-body JSON] [--default]
+harness init                          # starter config.json and ask-only policy.json
+harness auth add NAME --endpoint URL  # store an API key
+harness auth login --auth-dir DIR     # or: ChatGPT subscription (experimental)
 ```
 
+- `init` writes `$XDG_CONFIG_HOME/harness/config.json` (or `--config FILE`)
+  with comments and a `policy.json` beside it that asks before every command.
+  It never replaces a file. Edit the model, then store the key.
 - `auth add` reads the key from the terminal (never stdin) and stores it,
   unvalidated, in `$XDG_STATE_HOME/harness/credentials/`, bound to the URL's
   origin. The key is never sent to another origin or written to config,
   sessions, or logs. `URL` is the full request URL; HTTPS or loopback HTTP only.
   Rerun to replace a key; delete the store file to remove it.
-- `config init` adds or replaces one profile in
-  `$XDG_CONFIG_HOME/harness/config.json`. For a new file it can create an
-  ask-only policy; at the default path it also creates `tui.json`. Use `--endpoint URL` instead of `--credential` for local
-  servers. Existing files are never overwritten.
-
-ChatGPT subscription (experimental):
-
-```text
-harness auth login                                    # browser or device login
-harness config init --profile chatgpt --auth-dir DIR  # choose from the account's models
-```
-
-Credentials are unencrypted files; keep `DIR` outside projects. Refresh is locked
-and saves a marker first: if a refresh ends unclear, log in again. No logout.
+- `auth login` prints a code to enter at the ChatGPT device page; the starter
+  config shows the matching profile. Credentials
+  are unencrypted files; keep `DIR` outside projects. Refresh is locked and
+  saves a marker first: if a refresh ends unclear, log in again. No logout.
 
 Providers:
 
 - **OpenRouter**: `https://openrouter.ai/api/v1/chat/completions`. Model IDs
-  are sent as written (`:nitro`, `@preset/NAME`). Pin providers with
-  `--extra-body '{"provider":{"only":["inference-net"],"allow_fallbacks":false}}'`.
+  are sent as written (`:nitro`, `@preset/NAME`). Pin providers with the
+  profile field `"extra_body": {"provider": {"only": ["inference-net"], "allow_fallbacks": false}}`.
 - **OpenCode Go**: `https://opencode.ai/zen/go/v1/chat/completions`. Requests
   to `opencode.ai` add `x-opencode-session`, a hash of the session path.
   Responses-wire models are untested; Anthropic-wire models are unsupported.
@@ -101,8 +93,8 @@ for the prompt cannot approve. Nothing is remembered: an identical later call
 asks again, and reopened sessions grant nothing.
 
 The status line shows the mode, profile, context use (last response's tokens
-against `models.ID.context_tokens` in `tui.json`), cost (provider-reported, or
-`~` an estimate from the profile's `cost` rates), and activity.
+against the profile's `context_tokens`), cost (provider-reported, or `~` an
+estimate from the profile's `cost` rates), and activity.
 
 ## Scripted use
 
@@ -154,8 +146,9 @@ and `approval_required` go to stderr as JSON.
 
 ## Configuration
 
-Strict JSON; unknown fields fail. Paths are relative to the file. `--profile`
-picks a profile, else `default`, else the only one.
+Strict JSON plus whole-line `//` comments; unknown fields fail. Paths are
+relative to the file. `--profile` picks a profile, else `default`, else the
+only one.
 
 ```json
 {
@@ -178,12 +171,13 @@ picks a profile, else `default`, else the only one.
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `reasoning_efforts` | Allowed efforts, in picker order |
 | `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |
+| `context_tokens` | Context window for the status line, 1–10⁹ |
 | `extra_body` | Object (≤ 4 KiB) merged into the request; may not set fields the harness sets |
 
 | Shared field | Default |
 | --- | --- |
 | `policy` | Required by `run` |
-| `cwd`, `shell`, `instructions` | `.`, `/bin/bash` or `/bin/sh`, none |
+| `cwd`, `shell`, `instructions` | Where harness starts, `/bin/bash` or `/bin/sh`, none |
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off |

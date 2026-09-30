@@ -281,6 +281,60 @@ fn parse_secret(line: &[u8]) -> Result<String> {
     Ok(text.into())
 }
 
+/// Store one prompted API key bound to an endpoint origin under a name in the
+/// private credential store. No provider is contacted, so the key is stored
+/// unvalidated; re-running replaces the stored key.
+pub fn add(
+    out: &mut dyn Write,
+    secret: &mut dyn FnMut(&str) -> Result<String>,
+    name: &str,
+    endpoint: &str,
+    dir: &Path,
+) -> Result<()> {
+    if !valid_name(name) {
+        return Err(Error::new("InvalidCredentialSource"));
+    }
+    config::credential_endpoint(endpoint)?;
+    let replaced = if dir.is_dir() {
+        match Store::open(dir, false, &cancel::CANCELLED)?.key(name) {
+            Ok(_) => true,
+            Err(error) if error.name() == "MissingCredential" => false,
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
+    writeln!(
+        out,
+        "Storing an API key in {} as {name} for {endpoint}; configuration, sessions, and logs never contain it.",
+        dir.display()
+    )?;
+    let mut key = None;
+    for attempt in 1..=3 {
+        match secret("API key (input hidden): ") {
+            Ok(candidate) => {
+                key = Some(candidate);
+                break;
+            }
+            Err(error) if error.name() == "InvalidCredential" && attempt < 3 => {
+                writeln!(out, "That key is not usable; try again.")?;
+                out.flush()?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let key = key.ok_or(Error::new("InvalidCredential"))?;
+    let store = Store::open(dir, true, &cancel::CANCELLED)?;
+    store.insert(name, &key, endpoint)?;
+    writeln!(
+        out,
+        "{} API key for {name}.",
+        if replaced { "Replaced" } else { "Stored" }
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +516,91 @@ mod tests {
             !String::from_utf8_lossy(&seen).contains(SECRET),
             "the terminal echoed the secret"
         );
+    }
+
+    #[test]
+    fn add_retries_keeps_the_key_out_of_output_and_replaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("credentials");
+        let mut attempts = 0;
+        let mut secret = |_: &str| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Error::new("InvalidCredential"))
+            } else {
+                Ok("sk-synthetic-secret".to_string())
+            }
+        };
+        let mut out = Vec::new();
+        add(&mut out, &mut secret, "provider", ENDPOINT, &dir).unwrap();
+        assert_eq!(attempts, 2);
+        assert!(!out.windows(7).any(|window| window == b"sk-synt"));
+        let store = Store::open(&dir, false, &cancel::CANCELLED).unwrap();
+        assert_eq!(store.key("provider").unwrap(), "sk-synthetic-secret");
+        assert_eq!(store.endpoint("provider").unwrap(), ENDPOINT);
+        drop(store);
+
+        let mut replaced = |_: &str| Ok("sk-synthetic-second".to_string());
+        let mut out = Vec::new();
+        add(&mut out, &mut replaced, "provider", ENDPOINT, &dir).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Replaced"));
+        let store = Store::open(&dir, false, &cancel::CANCELLED).unwrap();
+        assert_eq!(store.key("provider").unwrap(), "sk-synthetic-second");
+    }
+
+    #[test]
+    fn add_rejects_invalid_names_and_plaintext_endpoints_before_prompting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("credentials");
+        let mut asked = false;
+        let mut secret = |_: &str| {
+            asked = true;
+            Ok("sk-synthetic-secret".to_string())
+        };
+        assert_eq!(
+            add(&mut Vec::new(), &mut secret, "bad name", ENDPOINT, &dir)
+                .err()
+                .unwrap()
+                .name(),
+            "InvalidCredentialSource"
+        );
+        assert_eq!(
+            add(
+                &mut Vec::new(),
+                &mut secret,
+                "provider",
+                "http://provider.invalid/v1/chat/completions",
+                &dir,
+            )
+            .err()
+            .unwrap()
+            .name(),
+            "PlaintextCredentialsNotAllowed"
+        );
+        assert!(!asked);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn add_rejects_an_incompatible_store_before_prompting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("credentials");
+        drop(Store::open(&dir, true, &cancel::CANCELLED).unwrap());
+        let store_file = dir.join(STORE_FILE);
+        fs::write(&store_file, br#"{"version":1,"providers":{}}"#).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut asked = false;
+        let mut secret = |_: &str| {
+            asked = true;
+            Ok("sk-synthetic-secret".to_string())
+        };
+        assert_eq!(
+            add(&mut Vec::new(), &mut secret, "provider", ENDPOINT, &dir)
+                .err()
+                .unwrap()
+                .name(),
+            "UnsupportedCredentialStore"
+        );
+        assert!(!asked);
     }
 }

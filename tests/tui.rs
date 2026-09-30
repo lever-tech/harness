@@ -219,16 +219,13 @@ fn configure(root: &Path, endpoint: &str) {
         &dir.join("config.json"),
         support::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,"policy":"policy.json",
+                   "context_tokens":10000,
                    "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}),
         ),
     );
     write(
         &dir.join("policy.json"),
         json!({"version":1,"fallback":"allow","fragments":[]}),
-    );
-    write(
-        &dir.join("tui.json"),
-        json!({"version":1,"models":{"fixture":{"context_tokens":10000}}}),
     );
 }
 fn chat(command: Option<&str>, text: &str) -> Vec<u8> {

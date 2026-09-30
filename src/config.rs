@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs::OpenOptions,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -137,6 +137,9 @@ pub struct Profile {
     /// Optional local rates for a cost estimate when the provider reports none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// Context window, shown against the last response's tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<Map<String, Value>>,
 }
@@ -154,8 +157,9 @@ pub struct File {
     pub instructions: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<PathBuf>,
-    #[serde(default = "default_cwd")]
-    pub cwd: PathBuf,
+    /// Unset means the directory harness starts in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,15 +210,13 @@ pub struct Config {
     pub reasoning_effort: Option<Effort>,
     pub reasoning_efforts: Option<Vec<Effort>>,
     pub cost: Option<Cost>,
+    pub context_tokens: Option<u64>,
     pub extra_body: Option<Map<String, Value>>,
     pub idle_timeout_ms: u32,
     pub command_timeout_ms: u32,
     pub retry_max: u32,
     pub retry_base_ms: u32,
     pub retry_max_ms: u32,
-}
-fn default_cwd() -> PathBuf {
-    PathBuf::from(".")
 }
 fn idle_timeout() -> u32 {
     120_000
@@ -235,7 +237,7 @@ fn retry_ceiling() -> u32 {
 impl Config {
     pub fn load(path: &Path, profile: Option<&str>, model: Option<&str>) -> Result<Self> {
         let path = resolve(&std::env::current_dir()?, path)?;
-        let file: File = json::parse(&read(&path, 1024 * 1024)?)?;
+        let file: File = json::parse(&uncomment(&read(&path, 1024 * 1024)?))?;
         let base = path.parent().ok_or(Error::new("InvalidPath"))?;
         Self::from_file(file, profile, model, base)
     }
@@ -264,7 +266,13 @@ impl Config {
             auth_dir: entry.auth_dir.clone(),
             instructions: file.instructions.clone(),
             policy: file.policy.clone(),
-            cwd: file.cwd.clone(),
+            cwd: match &file.cwd {
+                Some(cwd) if cwd.as_os_str().is_empty() => {
+                    return Err(Error::new("InvalidConfig"));
+                }
+                Some(cwd) => resolve(base, cwd)?,
+                None => std::env::current_dir()?,
+            },
             shell: file.shell.clone(),
             ca_file: file.ca_file.clone(),
             allow_http: file.allow_http,
@@ -274,6 +282,7 @@ impl Config {
             reasoning_effort: entry.reasoning_effort,
             reasoning_efforts: entry.reasoning_efforts.clone(),
             cost: entry.cost,
+            context_tokens: entry.context_tokens,
             extra_body: entry.extra_body.clone(),
             idle_timeout_ms: file.idle_timeout_ms,
             command_timeout_ms: file.command_timeout_ms,
@@ -285,7 +294,6 @@ impl Config {
             config.model = model.into();
         }
         config.validate()?;
-        config.cwd = resolve(base, &config.cwd)?;
         for path in [
             &mut config.auth_dir,
             &mut config.instructions,
@@ -306,13 +314,15 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         if !valid_text(&self.model, 256)
-            || self.cwd.as_os_str().is_empty()
             || !(1..=600_000).contains(&self.idle_timeout_ms)
             || !(1..=300_000).contains(&self.command_timeout_ms)
             || self.retry_max > 16
             || !(1..=60_000).contains(&self.retry_base_ms)
             || !(self.retry_base_ms..=600_000).contains(&self.retry_max_ms)
             || self.max_tokens.is_some_and(|n| !(1..=65536).contains(&n))
+            || self
+                .context_tokens
+                .is_some_and(|n| !(1..=1_000_000_000).contains(&n))
         {
             return Err(Error::new("InvalidConfig"));
         }
@@ -396,6 +406,110 @@ impl Config {
         self.reasoning_effort = Some(effort);
         Ok(())
     }
+}
+
+/// Where the interactive commands keep their files, from the XDG variables or
+/// else `HOME`. Relative values are ignored, as the XDG spec requires.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub sessions: PathBuf,
+    pub credentials: PathBuf,
+}
+impl Paths {
+    pub fn discover() -> Result<Self> {
+        let var = |name| std::env::var_os(name).map(PathBuf::from);
+        Self::from(var("XDG_CONFIG_HOME"), var("XDG_STATE_HOME"), var("HOME"))
+    }
+    fn from(
+        config: Option<PathBuf>,
+        state: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Result<Self> {
+        let home = home.filter(|path| path.is_absolute());
+        let root = |xdg: Option<PathBuf>, fallback: &str, error| {
+            xdg.filter(|path| path.is_absolute())
+                .or_else(|| home.as_ref().map(|home| home.join(fallback)))
+                .map(|root| root.join("harness"))
+                .ok_or(Error::new(error))
+        };
+        let config = root(config, ".config", "ConfigPathUnavailable")?;
+        let state = root(state, ".local/state", "StatePathUnavailable")?;
+        Ok(Self {
+            config: config.join("config.json"),
+            sessions: state.join("sessions"),
+            credentials: state.join("credentials"),
+        })
+    }
+}
+
+/// Blank out whole-line `//` comments. A JSON string cannot hold a raw
+/// newline, so such a line is never inside one; line numbers stay intact.
+fn uncomment(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if line.trim_ascii_start().starts_with(b"//") {
+            out.extend(line.ends_with(b"\n").then_some(b'\n'));
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+const TEMPLATE: &str = r#"// harness configuration: JSON plus whole-line // comments.
+// Every field is described in the README under "Configuration".
+{
+  "profiles": {
+    "main": {
+      // Any OpenAI-compatible chat completions URL.
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "MODEL",
+      // Store the key first: harness auth add main --endpoint URL
+      "credential": "main"
+      // Optional: "context_tokens": 200000, "reasoning_effort": "high",
+      // "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
+    }
+    // ChatGPT subscription: harness auth login --auth-dir DIR, then
+    // "chatgpt": {"endpoint": "https://chatgpt.com/backend-api/codex/responses",
+    //   "wire": "openai_responses", "auth_dir": "DIR", "model": "MODEL"}
+  },
+  // With several profiles, "default" names the one used without --profile.
+  // Shell commands are checked against this policy; it starts ask-only.
+  "policy": "policy.json"
+}
+"#;
+
+/// Write a starter configuration and an ask-only policy beside it. Existing
+/// files are never replaced; either one existing writes nothing.
+pub fn init(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
+    let policy = parent.join("policy.json");
+    for path in [path, &policy] {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(Error::new("PathAlreadyExists"));
+        }
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let create = |path: &Path, text: &str| -> Result<()> {
+        use std::io::Write;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(text.as_bytes())?;
+        Ok(())
+    };
+    create(
+        &policy,
+        "{\"version\": 1, \"fallback\": \"ask\", \"fragments\": []}\n",
+    )?;
+    create(path, TEMPLATE)?;
+    Ok(policy)
 }
 
 /// The profile named by `--profile`, else the file default, else the only one.
@@ -883,5 +997,73 @@ mod tests {
                 .name(),
             "InvalidConfig"
         );
+    }
+
+    #[test]
+    fn comments_blank_whole_lines_only() {
+        let text = b"// head\n{\n  // note\n  \"a\": \"// kept\" // not a comment\n}\n";
+        let out = uncomment(text);
+        assert_eq!(out.len(), text.len() - 16);
+        assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 5);
+        assert!(json::parse::<Value>(&out).is_err());
+        let text = b"{\n  // note\n  \"a\": \"// kept\"\n}";
+        let value: Value = json::parse(&uncomment(text)).unwrap();
+        assert_eq!(value["a"], "// kept");
+    }
+
+    #[test]
+    fn init_template_loads_and_defaults_cwd_to_the_start_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("harness/config.json");
+        let policy = init(&path).unwrap();
+        assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
+        let cfg = Config::load(&path, None, None).unwrap();
+        assert_eq!(cfg.profile, "main");
+        assert_eq!(cfg.credential.as_deref(), Some("main"));
+        assert_eq!(cfg.policy.as_deref(), Some(policy.as_path()));
+        assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
+        crate::policy::Policy::new(&read(&policy, 1024).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn context_tokens_are_bounded_and_explicit_cwd_is_relative_to_the_file() {
+        let profile = |tokens: u64| {
+            json!({"profiles": {"p": {"endpoint": "https://p.invalid/v1/chat/completions",
+                "model": "m", "context_tokens": tokens}}, "cwd": "."})
+        };
+        let cfg = config(profile(200_000)).unwrap();
+        assert_eq!(cfg.context_tokens, Some(200_000));
+        assert_eq!(cfg.cwd, Path::new("/tmp"));
+        for tokens in [0, 1_000_000_001] {
+            assert_eq!(
+                config(profile(tokens)).err().unwrap().name(),
+                "InvalidConfig"
+            );
+        }
+        let mut empty = profile(1);
+        empty["cwd"] = json!("");
+        assert_eq!(config(empty).err().unwrap().name(), "InvalidConfig");
+    }
+
+    #[test]
+    fn xdg_paths_win_over_home_and_relative_values_are_ignored() {
+        let path = |p: &str| Some(PathBuf::from(p));
+        let paths = Paths::from(path("/xdg/config"), path("relative"), path("/home/t")).unwrap();
+        assert_eq!(paths.config, Path::new("/xdg/config/harness/config.json"));
+        assert_eq!(
+            paths.sessions,
+            Path::new("/home/t/.local/state/harness/sessions")
+        );
+        assert_eq!(
+            paths.credentials,
+            Path::new("/home/t/.local/state/harness/credentials")
+        );
+        let paths = Paths::from(None, None, path("/home/t")).unwrap();
+        assert_eq!(
+            paths.config,
+            Path::new("/home/t/.config/harness/config.json")
+        );
+        assert!(Paths::from(None, None, path("relative")).is_err());
+        assert!(Paths::from(path("/c"), None, None).is_err());
     }
 }
