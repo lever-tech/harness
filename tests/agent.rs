@@ -6,6 +6,19 @@ use support::{Peer, events, response};
 fn command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_harness"))
 }
+/// `harness run` of one prompt with JSON output.
+fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
+    [
+        "run",
+        "--config",
+        config,
+        "--session",
+        session,
+        "--prompt",
+        prompt,
+        "--json",
+    ]
+}
 fn write(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
@@ -90,22 +103,12 @@ fn both_wires_execute_and_continue_with_recorded_output() {
             &tmp.path().join("policy.json"),
             &json!({"version":1,"fallback":"allow","fragments":[]}),
         );
-        let output = support::output(command().current_dir(tmp.path()).args([
-            "run",
-            "--config",
+        let output = support::output(command().current_dir(tmp.path()).args(turn(
             "config.json",
-            "--session",
             "session",
-            "--prompt",
             "fixture",
-            "--json",
-        ]));
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        )));
+        support::succeeded(&output);
         assert_eq!(fs::read(tmp.path().join("marker")).unwrap(), b"artifact");
         assert_eq!(
             fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
@@ -120,22 +123,12 @@ fn both_wires_execute_and_continue_with_recorded_output() {
             0o700
         );
         let original = fs::read(tmp.path().join("session/conversation.jsonl")).unwrap();
-        let continued = support::output(command().current_dir(tmp.path()).args([
-            "run",
-            "--config",
+        let continued = support::output(command().current_dir(tmp.path()).args(turn(
             "config.json",
-            "--session",
             "session",
-            "--prompt",
             "second user turn",
-            "--json",
-        ]));
-        assert_eq!(
-            continued.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&continued.stderr)
-        );
+        )));
+        support::succeeded(&continued);
         assert!(String::from_utf8_lossy(&continued.stdout).contains("\"continued\":true"));
         assert!(
             fs::read(tmp.path().join("session/conversation.jsonl"))
@@ -240,16 +233,11 @@ fn ask_deny_and_invalid_later_call_never_execute() {
                 &tmp.path().join("policy"),
                 &json!({"version":1,"fallback":if mode=="ask"||mode=="deny"{mode}else{"allow"},"fragments":[]}),
             );
-            let output = support::output(command().current_dir(tmp.path()).args([
-                "run",
-                "--config",
-                "config",
-                "--session",
-                "session",
-                "--prompt",
-                "fixture",
-                "--json",
-            ]));
+            let output = support::output(
+                command()
+                    .current_dir(tmp.path())
+                    .args(turn("config", "session", "fixture")),
+            );
             let expected = match mode {
                 "ask" => 4,
                 "deny" => 0,
@@ -283,16 +271,11 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
             json!({"version":1,"endpoint":"http://127.0.0.1:1","model":"fixture","unknown":true}),
         ),
     );
-    let result = support::output(command().current_dir(tmp.path()).args([
-        "run",
-        "--config",
-        "config",
-        "--session",
-        "session",
-        "--prompt",
-        "x",
-        "--json",
-    ]));
+    let result = support::output(
+        command()
+            .current_dir(tmp.path())
+            .args(turn("config", "session", "x")),
+    );
     assert_eq!(result.status.code(), Some(1));
     assert!(!tmp.path().join("session").exists());
     // A run that never started still ends with exactly one `done`.
@@ -358,16 +341,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
             .env("OPENAI_API_KEY", "synthetic-known")
             .env("BASH_ENV", "/nonexistent-fixture")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .args([
-                "run",
-                "--config",
-                "config",
-                "--session",
-                "session",
-                "--prompt",
-                "fixture",
-                "--json",
-            ]),
+            .args(turn("config", "session", "fixture")),
     );
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(
@@ -411,16 +385,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     );
     let mut child = command()
         .current_dir(tmp.path())
-        .args([
-            "run",
-            "--config",
-            "config",
-            "--session",
-            "session",
-            "--prompt",
-            "fixture",
-            "--json",
-        ])
+        .args(turn("config", "session", "fixture"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -460,11 +425,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     assert!(log.contains(r#"\"status\":\"not_executed\""#));
     assert!(debug(tmp.path()).contains("Canceled"));
     let continued = run_in(tmp.path());
-    assert!(
-        continued.status.success(),
-        "{}",
-        String::from_utf8_lossy(&continued.stderr)
-    );
+    support::succeeded(&continued);
     assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
     assert!(!tmp.path().join("marker").exists());
     peer.finish();
@@ -528,16 +489,7 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
     );
     let mut child = command()
         .current_dir(tmp.path())
-        .args([
-            "run",
-            "--config",
-            "config",
-            "--session",
-            "session",
-            "--prompt",
-            "fixture",
-            "--json",
-        ])
+        .args(turn("config", "session", "fixture"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -563,16 +515,11 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
 }
 
 fn run_in(path: &Path) -> std::process::Output {
-    support::output(command().current_dir(path).args([
-        "run",
-        "--config",
-        "config",
-        "--session",
-        "session",
-        "--prompt",
-        "next message",
-        "--json",
-    ]))
+    support::output(
+        command()
+            .current_dir(path)
+            .args(turn("config", "session", "next message")),
+    )
 }
 fn debug(path: &Path) -> String {
     fs::read_to_string(path.join("session/debug.jsonl")).unwrap()
@@ -616,16 +563,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
         command()
             .current_dir(tmp.path())
             .env("FIRST_SYNTHETIC_KEY", "synthetic-first")
-            .args([
-                "run",
-                "--config",
-                "config",
-                "--session",
-                "session",
-                "--prompt",
-                "one",
-                "--json",
-            ]),
+            .args(turn("config", "session", "one")),
     );
     assert_eq!(first.status.code(), Some(4));
     config["policy"] = "fresh-policy".into();
@@ -641,16 +579,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
             command()
                 .current_dir(tmp.path())
                 .env("SECOND_SYNTHETIC_KEY", "synthetic-second")
-                .args([
-                    "run",
-                    "--config",
-                    "config",
-                    "--session",
-                    "session",
-                    "--prompt",
-                    "new message",
-                    "--json",
-                ]),
+                .args(turn("config", "session", "new message")),
         );
         assert_eq!(
             result.status.code(),
@@ -1054,11 +983,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("RequestTimeout"));
         } else {
             // 8 × 60 ms is longer than the idle limit in total, never per gap.
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            support::succeeded(&output);
         }
         serving.join().unwrap();
     }
@@ -1107,16 +1032,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
     );
     let mut child = command()
         .current_dir(tmp.path())
-        .args([
-            "run",
-            "--config",
-            "config",
-            "--session",
-            "session",
-            "--prompt",
-            "first",
-            "--json",
-        ])
+        .args(turn("config", "session", "first"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1134,11 +1050,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
     lines.for_each(drop);
     assert_eq!(child.wait().unwrap().code(), Some(130));
     let output = run_in(tmp.path());
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    support::succeeded(&output);
     let request = next.recv_timeout(Duration::from_secs(5)).unwrap();
     serving.join().unwrap();
     let body = body(&request);
@@ -1182,11 +1094,7 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
     );
     assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"interrupted_calls\":2"));
     let output = run_in(tmp.path());
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    support::succeeded(&output);
     let requests = peer.finish();
     let body = body(&requests[2]);
     let messages = body["messages"].as_array().unwrap();
@@ -1217,12 +1125,7 @@ fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
         &json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let output = run_in(tmp.path());
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    support::succeeded(&output);
     let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -1326,22 +1229,12 @@ fn retryable_failures_repeat_the_same_request_with_growing_backoff() {
         &tmp.path().join("policy"),
         &json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    let output = support::output(command().current_dir(tmp.path()).args([
-        "run",
-        "--config",
-        "config",
-        "--session",
-        "session",
-        "--prompt",
-        "fixture",
-        "--json",
-    ]));
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let output = support::output(
+        command()
+            .current_dir(tmp.path())
+            .args(turn("config", "session", "fixture")),
     );
+    support::succeeded(&output);
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);
     // Every attempt is byte-for-byte the same prepared request.
@@ -1372,16 +1265,11 @@ fn truncated_streams_without_output_are_retried() {
             &tmp.path().join("policy"),
             &json!({"version":1,"fallback":"allow","fragments":[]}),
         );
-        let output = support::output(command().current_dir(tmp.path()).args([
-            "run",
-            "--config",
-            "config",
-            "--session",
-            "session",
-            "--prompt",
-            "fixture",
-            "--json",
-        ]));
+        let output = support::output(
+            command()
+                .current_dir(tmp.path())
+                .args(turn("config", "session", "fixture")),
+        );
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -1411,16 +1299,11 @@ fn non_retryable_status_is_not_repeated() {
         &json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     assert_eq!(
-        support::output(command().current_dir(tmp.path()).args([
-            "run",
-            "--config",
-            "config",
-            "--session",
-            "session",
-            "--prompt",
-            "fixture",
-            "--json",
-        ]))
+        support::output(
+            command()
+                .current_dir(tmp.path())
+                .args(turn("config", "session", "fixture"))
+        )
         .status
         .code(),
         Some(1)
@@ -1453,22 +1336,12 @@ fn model_requests_are_not_capped_by_a_step_budget() {
         &tmp.path().join("policy"),
         &json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    let output = support::output(command().current_dir(tmp.path()).args([
-        "run",
-        "--config",
-        "config",
-        "--session",
-        "session",
-        "--prompt",
-        "fixture",
-        "--json",
-    ]));
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let output = support::output(
+        command()
+            .current_dir(tmp.path())
+            .args(turn("config", "session", "fixture")),
     );
+    support::succeeded(&output);
     assert_eq!(fs::read(tmp.path().join("counter")).unwrap().len(), 20);
     assert_eq!(peer.finish().len(), 21);
 }

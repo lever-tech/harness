@@ -126,6 +126,13 @@ pub fn config(value: Value) -> Value {
     Value::Object(map)
 }
 
+pub fn succeeded(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 pub fn output(command: &mut Command) -> Output {
     let mut child = command
         .stdout(Stdio::piped())
