@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
+    os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -63,7 +64,8 @@ impl Pty {
             );
         }
         let before = termios(&slave);
-        let child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+        command
             .args(args)
             .current_dir(root)
             .env("HOME", root)
@@ -72,9 +74,26 @@ impl Pty {
             .env("TERM", "xterm-256color")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave.try_clone().unwrap()))
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::from(slave.try_clone().unwrap()));
+        // Give the child its own session and make the pty its controlling
+        // terminal. Otherwise crossterm resolves `/dev/tty` to the test
+        // runner's terminal and reads that size instead of the pty's, so
+        // `resize` never reaches the TUI.
+        let slave_fd = slave.as_raw_fd();
+        // SAFETY: setsid and TIOCSCTTY are async-signal-safe and allocate
+        // nothing; `slave_fd` stays open across the fork until exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
         Self {
             master,
             slave,
@@ -689,6 +708,62 @@ fn ctrl_p_and_slash_profile_switch_models_and_sessions() {
     assert_eq!(second_requests.len(), 1);
     assert!(String::from_utf8_lossy(&first_requests[0].body).contains("fixture-first"));
     assert!(String::from_utf8_lossy(&second_requests[0].body).contains("fixture-second"));
+}
+
+#[test]
+fn slash_new_starts_a_fresh_session_in_the_same_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let sessions = tmp.path().join("state/harness/sessions");
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("Session:");
+    tui.send(b"alpha\r");
+    tui.until("alpha reply");
+    let first = session_path(tmp.path());
+    let cwd = session_cwd(&first);
+    tui.send(b"/new\r");
+    tui.send(b"beta\r");
+    tui.until("beta reply");
+    assert!(
+        !tui.frame().contains("alpha reply"),
+        "/new kept the old transcript: {}",
+        tui.frame()
+    );
+    tui.send(b"\x04");
+    tui.finish(0);
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
+    let second = fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| *path != first)
+        .unwrap();
+    assert_eq!(
+        session_cwd(&second),
+        cwd,
+        "/new moved the working directory"
+    );
+    assert!(
+        log(&first)
+            .iter()
+            .any(|r| r["message"]["content"] == "alpha")
+    );
+    assert!(
+        !log(&first)
+            .iter()
+            .any(|r| r["message"]["content"] == "beta")
+    );
+    assert!(
+        log(&second)
+            .iter()
+            .any(|r| r["message"]["content"] == "beta")
+    );
+    assert!(
+        !log(&second)
+            .iter()
+            .any(|r| r["message"]["content"] == "alpha")
+    );
+    assert_eq!(peer.finish().len(), 2);
 }
 
 #[test]

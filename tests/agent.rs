@@ -225,11 +225,15 @@ fn ask_deny_and_invalid_later_call_never_execute() {
                 let at = body.rfind("data: ").unwrap();
                 body.truncate(at);
             }
-            let peer = Peer::start(vec![response(&body)]);
+            let peer = Peer::start(if mode == "deny" {
+                vec![response(&body), response(&stream(wire, None))]
+            } else {
+                vec![response(&body)]
+            });
             write(
                 &tmp.path().join("config"),
                 &support::config(
-                    json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true,"policy":"policy","max_steps":1}),
+                    json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true,"policy":"policy"}),
                 ),
             );
             write(
@@ -248,7 +252,7 @@ fn ask_deny_and_invalid_later_call_never_execute() {
             ]));
             let expected = match mode {
                 "ask" => 4,
-                "deny" => 5,
+                "deny" => 0,
                 _ => 1,
             };
             assert_eq!(
@@ -364,11 +368,14 @@ fn command_environment_excludes_selected_and_known_secrets() {
     let tmp = tempfile::tempdir().unwrap();
     let shell =
         "printf '%s|%s|%s|%s' \"$FIXTURE_KEY\" \"$OPENAI_API_KEY\" \"$BASH_ENV\" \"$HTTPS_PROXY\"";
-    let peer = Peer::start(vec![response(&chat(Some(json!([call(0, "one", shell)]))))]);
+    let peer = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "one", shell)])))),
+        response(&chat(None)),
+    ]);
     write(
         &tmp.path().join("config"),
         &support::config(
-            json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"api_key_env":"FIXTURE_KEY","policy":"policy","max_steps":1}),
+            json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"api_key_env":"FIXTURE_KEY","policy":"policy"}),
         ),
     );
     write(
@@ -393,7 +400,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
                 "--json",
             ]),
     );
-    assert_eq!(result.status.code(), Some(5));
+    assert_eq!(result.status.code(), Some(0));
     assert_eq!(
         fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
         b"|||"
@@ -617,22 +624,23 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
     let tmp = tempfile::tempdir().unwrap();
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "one", "printf x >> counter")])))),
-        response(&chat(Some(json!([call(0, "two", "printf x >> counter")])))),
+        response(&chat(Some(json!([call(0, "two", "printf y >> counter")])))),
         response(&chat(Some(json!([call(
             0,
             "three",
-            "printf x >> counter"
+            "printf z >> counter"
         )])))),
+        response(&chat(Some(json!([call(0, "four", "printf w >> counter")])))),
         response(&chat(None)),
     ]);
     let mut config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "policy":"policy","max_steps":1,"api_key_env":"FIRST_SYNTHETIC_KEY"}),
+        "policy":"policy","api_key_env":"FIRST_SYNTHETIC_KEY"}),
     );
     write(&tmp.path().join("config"), &config);
     write(
         &tmp.path().join("policy"),
-        &json!({"version":1,"fallback":"allow","fragments":[]}),
+        &json!({"version":1,"fallback":"ask","fragments":[{"name":"one","rules":[{"pattern":"printf x","action":"allow"}]}]}),
     );
     let first = support::output(
         command()
@@ -649,12 +657,12 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
                 "--json",
             ]),
     );
-    assert_eq!(first.status.code(), Some(5));
+    assert_eq!(first.status.code(), Some(4));
     config["policy"] = "fresh-policy".into();
     config["profiles"]["fixture"]["api_key_env"] = "SECOND_SYNTHETIC_KEY".into();
     write(&tmp.path().join("config"), &config);
     fs::remove_file(tmp.path().join("policy")).unwrap();
-    for (policy, expected) in [("ask", 4), ("deny", 5), ("deny", 0)] {
+    for (policy, expected) in [("ask", 4), ("deny", 0)] {
         write(
             &tmp.path().join("fresh-policy"),
             &json!({"version":1,"fallback":policy,"fragments":[]}),
@@ -683,8 +691,11 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
         assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
     }
     let requests = peer.finish();
+    // The first run makes two requests under the original key; every later
+    // request uses the freshly configured key.
     assert!(requests[0].head.contains("Bearer synthetic-first"));
-    for request in &requests[1..] {
+    assert!(requests[1].head.contains("Bearer synthetic-first"));
+    for request in &requests[2..] {
         assert!(request.head.contains("Bearer synthetic-second"));
     }
     let inspected = support::output(
@@ -693,7 +704,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
             .args(["session", "inspect", "session"]),
     );
     assert!(inspected.status.success());
-    assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"turns\":4"));
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("\"turns\":3"));
     assert!(!String::from_utf8_lossy(&inspected.stdout).contains("synthetic-first"));
     assert!(!String::from_utf8_lossy(&inspected.stdout).contains("synthetic-second"));
     assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
@@ -761,21 +772,20 @@ fn damaged_history_is_never_repaired_or_executed() {
         "missing_artifact",
     ] {
         let tmp = tempfile::tempdir().unwrap();
-        let peer = Peer::start(vec![response(&chat(Some(json!([call(
-            0,
-            "old",
-            "printf x >> counter"
-        )]))))]);
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
+            response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
+        ]);
         write(
             &tmp.path().join("config"),
             &support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
-            "allow_http":true,"policy":"policy","max_steps":1})),
+            "allow_http":true,"policy":"policy"})),
         );
         write(
             &tmp.path().join("policy"),
             &json!({"version":1,"fallback":"allow","fragments":[]}),
         );
-        assert_eq!(run_in(tmp.path()).status.code(), Some(5));
+        assert_eq!(run_in(tmp.path()).status.code(), Some(1));
         peer.finish();
         let log = tmp.path().join("session/conversation.jsonl");
         let mut values = records(&log);
@@ -895,6 +905,7 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
         let tmp = tempfile::tempdir().unwrap();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
+            response(&chat(None)),
             response(&chat(Some(json!([call(
                 0,
                 if collision { "new" } else { "old" },
@@ -904,13 +915,13 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
         write(
             &tmp.path().join("config"),
             &support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
-            "allow_http":true,"policy":"policy","max_steps":1})),
+            "allow_http":true,"policy":"policy"})),
         );
         write(
             &tmp.path().join("policy"),
             &json!({"version":1,"fallback":"allow","fragments":[]}),
         );
-        assert_eq!(run_in(tmp.path()).status.code(), Some(5));
+        assert_eq!(run_in(tmp.path()).status.code(), Some(0));
         let next = tmp.path().join("session/tool-1.bin");
         if collision {
             fs::write(&next, "do not overwrite").unwrap();
@@ -1255,4 +1266,49 @@ fn non_retryable_status_and_partial_output_are_not_repeated() {
         Some(1)
     );
     assert_eq!(peer.finish().len(), 1);
+}
+
+#[test]
+fn model_requests_are_not_capped_by_a_step_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Far more requests than the removed 16/128 model-request bound: the turn
+    // keeps going until the model stops calling tools.
+    let mut replies: Vec<Vec<u8>> = (0..20)
+        .map(|i| {
+            response(&chat(Some(json!([call(
+                0,
+                &format!("call-{i}"),
+                "printf x >> counter"
+            )]))))
+        })
+        .collect();
+    replies.push(response(&chat(None)));
+    let peer = Peer::start(replies);
+    write(
+        &tmp.path().join("config"),
+        &support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
+        "allow_http":true,"policy":"policy"})),
+    );
+    write(
+        &tmp.path().join("policy"),
+        &json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let output = support::output(command().current_dir(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "session",
+        "--prompt",
+        "fixture",
+        "--json",
+    ]));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(tmp.path().join("counter")).unwrap().len(), 20);
+    assert_eq!(peer.finish().len(), 21);
 }

@@ -312,7 +312,7 @@ fn chatgpt_config(
     }
     writeln!(
         out,
-        "New files permit at most two model requests per run. Ask-only requires approval in the TUI; headless run never executes.\nLogin is retained if discovery or selection fails; retry config init with the same auth directory."
+        "Ask-only requires approval in the TUI; headless run never executes.\nLogin is retained if discovery or selection fails; retry config init with the same auth directory."
     )?;
     if ask(input, out, "Proceed? Type yes", "no")? != "yes" {
         return Err(Error::new("SetupDeclined"));
@@ -335,9 +335,6 @@ fn chatgpt_config(
                 .ok_or(Error::new("InvalidModelSelection"))?,
         )
         .ok_or(Error::new("InvalidModelSelection"))?;
-    if file.profiles.is_empty() {
-        file.max_steps = 2;
-    }
     let previous = file.profiles.get(profile).cloned();
     file.profiles.insert(
         profile.into(),

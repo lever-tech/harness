@@ -272,7 +272,7 @@ struct Run<'a, 'b> {
 }
 impl Run<'_, '_> {
     fn progress(&mut self) -> Result<&'static str> {
-        for _ in 0..self.cfg.max_steps {
+        loop {
             cancel::check(self.flag)?;
             let response = request(
                 self.cfg,
@@ -305,7 +305,6 @@ impl Run<'_, '_> {
                 return Ok("approval_required");
             }
         }
-        Ok("step_limit")
     }
     fn batch(&mut self, calls: &[conversation::Call]) -> Result<bool> {
         // Decode the entire immutable batch before consulting policy or spawning anything.

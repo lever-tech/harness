@@ -124,7 +124,7 @@ revocation/disconnect/account change, and failed post-refresh saves. Independent
 TLS tests reject untrusted roots and wrong hostnames before HTTP publication.
 
 Continuation tests cover both wires, exact opaque Responses replay, changed
-policy paths and credential variables, closed approval/step-limit/failure turns,
+policy paths and credential variables, closed approval/failure turns,
 no replay of provisional text, identity mismatches, context/history bounds,
 competing writers, empty/interrupted headers, corrupt interior records, missing
 results/artifacts, poisoned appends, and artifact collisions. Scratch counters

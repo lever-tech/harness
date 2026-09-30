@@ -468,7 +468,6 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             }
             Ok(match outcome {
                 "approval_required" => 4,
-                "step_limit" => 5,
                 _ => 0,
             })
         }

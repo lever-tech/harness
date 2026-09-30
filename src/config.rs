@@ -166,8 +166,6 @@ pub struct File {
     pub allow_http_credentials: bool,
     #[serde(default)]
     pub proxy_env: bool,
-    #[serde(default = "steps")]
-    pub max_steps: u32,
     #[serde(default = "request_timeout")]
     pub request_timeout_ms: u32,
     #[serde(default = "command_timeout")]
@@ -203,7 +201,6 @@ pub struct Config {
     pub allow_http: bool,
     pub allow_http_credentials: bool,
     pub proxy_env: bool,
-    pub max_steps: u32,
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<Effort>,
     pub reasoning_efforts: Option<Vec<Effort>>,
@@ -217,9 +214,6 @@ pub struct Config {
 }
 fn default_cwd() -> PathBuf {
     PathBuf::from(".")
-}
-fn steps() -> u32 {
-    16
 }
 fn request_timeout() -> u32 {
     120_000
@@ -272,7 +266,6 @@ impl Config {
             allow_http: file.allow_http,
             allow_http_credentials: file.allow_http_credentials,
             proxy_env: file.proxy_env,
-            max_steps: file.max_steps,
             max_tokens: entry.max_tokens,
             reasoning_effort: entry.reasoning_effort,
             reasoning_efforts: entry.reasoning_efforts.clone(),
@@ -310,7 +303,6 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if !valid_text(&self.model, 256)
             || self.cwd.as_os_str().is_empty()
-            || !(1..=128).contains(&self.max_steps)
             || !(1..=600_000).contains(&self.request_timeout_ms)
             || !(1..=300_000).contains(&self.command_timeout_ms)
             || self.retry_max > 8
@@ -845,14 +837,12 @@ mod tests {
             },
             "allow_http": true,
             "allow_http_credentials": true,
-            "max_steps": 3,
             "policy": "policy.json",
         }))
         .unwrap();
         assert_eq!(cfg.profile, "https");
         assert!(cfg.allow_http);
         assert!(cfg.allow_http_credentials);
-        assert_eq!(cfg.max_steps, 3);
         assert_eq!(cfg.policy, Some(PathBuf::from("/tmp/policy.json")));
         assert_eq!(
             Config::from_file(
