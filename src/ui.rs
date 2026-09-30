@@ -5,7 +5,7 @@ mod state;
 
 use crate::{
     cancel::{self, Flag},
-    config::{Config, Effort},
+    config::{Config, Effort, Paths},
     error::{Error, Result},
     policy::Approval,
     session,
@@ -206,6 +206,7 @@ enum Message {
     Finished(Result<Outcome>),
 }
 struct Worker {
+    started: Instant,
     receiver: Option<Receiver<Message>>,
     cancel: Arc<Flag>,
     thread: Option<JoinHandle<()>>,
@@ -234,6 +235,7 @@ impl Worker {
             let _ = sender.send(Message::Finished(result));
         })?;
         Ok(Self {
+            started: Instant::now(),
             receiver: Some(receiver),
             cancel,
             thread: Some(thread),
@@ -358,7 +360,7 @@ struct Ui<'a> {
 pub fn run(
     mut cfg: Config,
     config_path: &Path,
-    sessions: &Path,
+    paths: &Paths,
     selected: Option<&Path>,
     effort: Option<Effort>,
 ) -> Result<()> {
@@ -368,7 +370,7 @@ pub fn run(
     }
     let path = match selected {
         Some(path) => crate::config::resolve(&std::env::current_dir()?, path)?,
-        None => fresh(sessions)?,
+        None => fresh(&paths.sessions)?,
     };
     let existing = match std::fs::symlink_metadata(&path) {
         Ok(_) => true,
@@ -398,7 +400,7 @@ pub fn run(
     let mut ui = Ui {
         cfg,
         config_path,
-        sessions,
+        sessions: &paths.sessions,
         path,
         effort,
         listing: Vec::new(),
@@ -423,18 +425,45 @@ pub fn run(
     std::panic::set_hook(previous_hook);
     // Nothing sent means nothing saved: name only a session that exists.
     let summary = if ui.path.exists() {
-        crate::output::text(
-            &mut io::stdout(),
-            &format!("Session: {}\n", ui.path.display()),
-        )
+        let command = ui.resume_command(&paths.config);
+        crate::output::text(&mut io::stdout(), &format!("Resume: {command}\n"))
     } else {
         Ok(())
     };
     result?;
     summary
 }
+/// Quote a word for a POSIX shell unless it is plainly safe.
+fn quote(word: &str) -> String {
+    let plain = |ch: char| ch.is_ascii_alphanumeric() || "/._-+=:@,".contains(ch);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
 
 impl Ui<'_> {
+    /// The command that reopens this session with the same profile and model.
+    fn resume_command(&self, default_config: &Path) -> String {
+        let mut words = vec!["harness".to_owned()];
+        let mut flag = |name: &str, value: &str| words.push(format!("--{name} {}", quote(value)));
+        if self.config_path != default_config {
+            flag("config", &self.config_path.to_string_lossy());
+        }
+        if self.cfg.profiles.len() > 1 {
+            flag("profile", &self.cfg.profile);
+        }
+        let configured = Config::load(self.config_path, Some(&self.cfg.profile), None);
+        if !configured.is_ok_and(|c| c.model == self.cfg.model) {
+            flag("model", &self.cfg.model);
+        }
+        match self.path.strip_prefix(self.sessions) {
+            Ok(id) if id.components().count() == 1 => flag("session-id", &id.to_string_lossy()),
+            _ => flag("session", &self.path.to_string_lossy()),
+        }
+        words.join(" ")
+    }
     fn interact(&mut self, term: &mut Terminal) -> Result<()> {
         let mut dirty = true;
         loop {
@@ -535,8 +564,9 @@ impl Ui<'_> {
                 Ok(Message::Finished(result)) => {
                     self.asking = None;
                     active.join()?;
+                    let elapsed = active.started.elapsed();
                     self.worker = None;
-                    self.state.finished(&result);
+                    self.state.finished(&result, elapsed);
                     return Ok(true);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -806,5 +836,15 @@ impl Ui<'_> {
             String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
         };
         Ok(read())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn resume_words_are_quoted_for_the_shell() {
+        assert_eq!(super::quote("/tmp/s-1_a.b"), "/tmp/s-1_a.b");
+        assert_eq!(super::quote("my dir/it's"), r"'my dir/it'\''s'");
+        assert_eq!(super::quote(""), "''");
     }
 }

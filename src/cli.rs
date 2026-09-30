@@ -390,7 +390,7 @@ fn execute(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             ui::run(
                 cfg,
                 &path,
-                &paths.sessions,
+                &paths,
                 session.as_deref(),
                 invocation.get("effort").and_then(Effort::parse),
             )?;

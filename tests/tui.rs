@@ -491,6 +491,8 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("exit 0 · 4 lines · :out 0");
     tui.until("d-row");
     tui.until("**plain reply**");
+    // Each turn ends with its time, tokens, and cost.
+    tui.until("s · 2k in, 200 out · ~$0.0024");
     tui.until("ctx 1.1k/10k · ~$0.0024");
     tui.idle();
     // Only the tail is shown; `:out` pages the whole output.
@@ -504,11 +506,17 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.idle();
     tui.send(b"\r");
     tui.until("second reply");
+    tui.until("s · 1k in, 100 out · ~$0.0012");
     tui.until("~$0.0036");
     tui.idle();
     let session = session_path(tmp.path());
     tui.send(b"\x04");
     tui.finish(0);
+    let id = session.file_name().unwrap().to_str().unwrap();
+    assert!(
+        tui.output
+            .contains(&format!("Resume: harness --session-id {id}\r\n"))
+    );
     let captured = peer.finish();
     assert_eq!(captured.len(), 3);
     assert!(String::from_utf8_lossy(&captured[0].body).contains("hello\\nworld"));
