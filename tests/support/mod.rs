@@ -123,13 +123,20 @@ pub fn response(body: &str) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
 }
 /// The harness binary run in `dir`, with `HOME` and the XDG directories in it.
+/// `HARNESS_BIN` names another build to test, such as a port.
 // Unit tests share this module but have no binary.
 #[allow(clippy::option_env_unwrap)]
 pub fn harness(dir: &Path) -> Command {
-    let binary = option_env!("CARGO_BIN_EXE_harness").expect("an integration test");
+    let binary = match std::env::var_os("HARNESS_BIN") {
+        Some(binary) => binary,
+        None => option_env!("CARGO_BIN_EXE_harness")
+            .expect("an integration test")
+            .into(),
+    };
     let mut command = Command::new(binary);
     command
         .current_dir(dir)
+        .env_remove("HARNESS_BIN")
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"));
