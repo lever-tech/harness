@@ -13,12 +13,36 @@ must justify its code, context, and maintenance cost.
 - Concrete types, narrow modules, explicit state, owned resources, RAII. No
   registries, factories, speculative traits, plugins, daemons, or widget or
   async app frameworks. Tokio stays inside HTTP.
+- A trait needs two real users; prefer std's `Read`, `Write`, and `BufRead`.
+  Module edges point down: `file`, `text`, and `json` know nothing above them.
+- One concept per file. A module that grows splits into private child files
+  behind the same paths. `lib.rs` is the module map. Unit tests sit with the
+  code they test; `tests/` only runs the built binary, plus `spawn.rs`, which
+  needs a process of its own.
+- One definition of validity. Parse into types that reject bad values, so
+  errors name their line. A writer applies a record before writing it, so
+  every log it writes loads.
+- Keep the provider's cache: each request extends the one before byte for
+  byte. Only the user's edits change the past, and compaction only deletes.
+- A grammar lives in its help text: CLI usage lines and the TUI help are
+  parsed, not repeated in tables.
 - Keep token refresh, session append, and `init` writes separate: their
   guarantees differ.
 - The UI is inline: the terminal owns scrollback, search, and copy. Keep its
-  logic in plain state (`ui/state.rs`: keys in, lines out; `ui/editor.rs`: the
-  vim grammar over one text buffer) tested without a terminal; pty tests cover
-  only what needs one. Follow vim where a key exists; add no key vim lacks.
+  logic in plain state (`ui/state.rs`: keys in, lines out; `ui/prompt.rs`: one
+  text buffer) tested without a terminal; pty tests cover only what needs one.
+  The prompt only takes typing; real editing is `$EDITOR`'s job. Commands
+  have one form: a prompt that starts with `:`. The UI has four colors, picked
+  by role (`ui/line.rs` `Style`); add a role before a color.
+- One wording. Counts put the number first (`850 in`, `4 lines`,
+  `1.1k/10k ctx`); names and states put the name first (`profile work`,
+  `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.
+  Tokens go through `tokens`, times through `clock`, costs through `dollars`,
+  counted words through `plural`; zero parts are left out. UI lines are lowercase fragments, CLI
+  output is sentences, and stderr lines start with `harness: `. `~` marks a
+  number the harness worked out; a failure shows its error name; spell it
+  `cancelled`. Commands are not echoed; one that changes a setting confirms it
+  with a note `name value`.
 - Validate external data with errors; assert only internal invariants. Bound
   every retained buffer and operation, and test each limit.
 - Never leak credentials through errors, logs, argv, or child environments.
