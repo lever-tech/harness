@@ -1,25 +1,30 @@
-//! One locked append log. Loading history never executes or repairs anything.
+//! One locked append log. Loading history never executes or repairs anything;
+//! only `recover` drops a damaged last line.
+mod history;
+mod list;
+
+pub use history::{Entry, History, PolicyRecord, Record};
+pub use list::{Inventory, Listing, header, inventory, valid_id};
+
 use crate::{
     cancel::{self, Flag},
-    config::{self, Wire},
-    conversation::{self, Message, Role, Transcript, Usage},
+    config,
+    conversation::Message,
     error::{Error, Result},
-    json, output,
-    policy::{self, Approval, Decision},
-    private::{self, Directory},
-    responses,
+    file::{self, Directory, Open},
+    json, text,
+    wire::Wire,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
-    collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
 const LOG: &str = "conversation.jsonl";
-const VERSION: u64 = 2;
+const VERSION: u64 = 4;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
@@ -37,19 +42,38 @@ pub struct Header {
     pub endpoint: String,
     pub model: String,
     pub wire: Wire,
-    pub auth_mode: String,
+    pub auth_mode: Auth,
     pub cwd: PathBuf,
     pub shell: PathBuf,
     pub instructions: String,
 }
+/// Where the turn's credential comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Auth {
+    /// `api_key_command`, or none.
+    External,
+    /// A ChatGPT login in `auth_dir`.
+    Chatgpt,
+}
 impl Header {
+    /// The system message: the instructions, then where commands run.
+    pub fn system(&self) -> String {
+        let instructions = self.instructions.trim_end();
+        let gap = if instructions.is_empty() { "" } else { "\n\n" };
+        format!(
+            "{instructions}{gap}Working directory: {}\nShell: {}\nOS: {}",
+            self.cwd.display(),
+            self.shell.display(),
+            std::env::consts::OS
+        )
+    }
     fn validate(&self) -> Result<()> {
         let endpoint =
             config::endpoint_url(&self.endpoint).map_err(|_| Error::new("InvalidSession"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
-            || !config::valid_text(&self.model, 256)
-            || !matches!(self.auth_mode.as_str(), "external" | "chatgpt")
-            || (self.auth_mode == "chatgpt"
+            || !text::valid(&self.model, 256)
+            || (self.auth_mode == Auth::Chatgpt
                 && (self.wire != Wire::OpenaiResponses || self.endpoint != config::CODEX_ENDPOINT))
             || self.instructions.len() > 256 * 1024
             || !self.cwd.is_absolute()
@@ -58,7 +82,7 @@ impl Header {
             return Err(Error::new("InvalidSession"));
         }
         for path in [&self.cwd, &self.shell] {
-            if config::resolve(Path::new("/"), path)? != *path {
+            if file::resolve(Path::new("/"), path)? != *path {
                 return Err(Error::new("InvalidSession"));
             }
         }
@@ -66,11 +90,14 @@ impl Header {
     }
 }
 
+/// The locked log and the history it holds. Every record is applied to the
+/// history before it is written, so a written log always loads.
 pub struct Session {
     pub dir: Directory,
     log: File,
     debug: Option<File>,
     pub failed: bool,
+    pub history: History,
     bytes: usize,
     records: usize,
 }
@@ -84,9 +111,13 @@ impl Session {
         // An existing directory without a log is not an empty/new session.
         Ok((Self::lock(dir, created)?, created))
     }
+    /// A session that exists; load it next.
+    pub fn existing(path: &Path) -> Result<Self> {
+        Self::lock(Directory::open(path)?, false)
+    }
     fn lock(dir: Directory, created: bool) -> Result<Self> {
-        let log = dir.file(LOG, created, true)?;
-        if !private::lock(&log, true)? {
+        let log = dir.file(LOG, if created { Open::New } else { Open::Write })?;
+        if !file::lock(&log, true)? {
             return Err(Error::new("SessionBusy"));
         }
         Ok(Self {
@@ -94,40 +125,51 @@ impl Session {
             log,
             debug: None,
             failed: false,
+            history: History::default(),
             bytes: 0,
             records: 0,
         })
     }
-    pub fn load(&mut self, expected: &Header, flag: &Flag) -> Result<History> {
-        let history = scan(&self.dir, &mut self.log, None, flag)?;
-        history.check(expected)?;
-        self.bytes = history.bytes;
-        self.records = history.records;
+    pub fn load(&mut self, expected: &Header, flag: &Flag) -> Result<()> {
+        let scan = replay(&self.dir, &mut self.log, flag)?;
+        scan.history.check(expected)?;
+        (self.history, self.bytes, self.records) = (scan.history, scan.bytes, scan.records);
         // The exclusive lock covers both scanning and appending. Never truncate.
         self.log.seek(SeekFrom::End(0))?;
-        Ok(history)
+        Ok(())
     }
-    pub fn start(&mut self, header: &Header) -> Result<()> {
+    pub fn start(&mut self, header: Header) -> Result<()> {
         header.validate()?;
-        let mut record = serde_json::to_value(header)?;
+        let mut record = serde_json::to_value(&header)?;
         record["version"] = VERSION.into();
         record["type"] = "session".into();
-        self.append(&record)
+        let line = self.encode(&record)?;
+        self.history = History::new(header);
+        self.write(line)
     }
-    pub fn append(&mut self, value: &impl Serialize) -> Result<()> {
+    /// Applies `record` to the history, then writes it.
+    pub fn append(&mut self, record: Record) -> Result<()> {
+        let line = self.encode(&record)?;
+        self.history.apply(record)?;
+        self.write(line)
+    }
+    fn encode(&self, value: &impl Serialize) -> Result<Vec<u8>> {
         if self.failed {
             return Err(Error::new("LogFailed"));
         }
         // Include the newline in the same bound used by the reader.
-        let bytes = json::encode(value, RECORD_LIMIT - 1)?;
-        if self.records == RECORD_COUNT_LIMIT || bytes.len() + 1 > HISTORY_LIMIT - self.bytes {
+        let mut line = json::encode(value, RECORD_LIMIT - 1)?;
+        line.push(b'\n');
+        if self.records == RECORD_COUNT_LIMIT || line.len() > HISTORY_LIMIT - self.bytes {
             return Err(Error::new("HistoryLimit"));
         }
+        Ok(line)
+    }
+    fn write(&mut self, line: Vec<u8>) -> Result<()> {
         self.failed = true;
-        self.log.write_all(&bytes)?;
-        self.log.write_all(b"\n")?;
+        self.log.write_all(&line)?;
         self.log.flush()?;
-        self.bytes += bytes.len() + 1;
+        self.bytes += line.len();
         self.records += 1;
         self.failed = false;
         Ok(())
@@ -140,248 +182,89 @@ impl Session {
         let mut line = json::encode(value, 64 * 1024)?;
         line.push(b'\n');
         if self.debug.is_none() {
-            let mut file = match self.dir.file(DEBUG, false, true) {
-                Err(error) if error.name() == "FileNotFound" => self.dir.file(DEBUG, true, true)?,
-                file => file?,
-            };
+            let mut file = self.dir.file(DEBUG, Open::Either)?;
             file.seek(SeekFrom::End(0))?;
             self.debug = Some(file);
         }
         let file = self.debug.as_mut().unwrap();
         if file.metadata()?.len() + line.len() as u64 > DEBUG_LIMIT {
             self.dir.rename(DEBUG, DEBUG_OLD)?;
-            *file = self.dir.file(DEBUG, true, true)?;
+            *file = self.dir.file(DEBUG, Open::New)?;
         }
         Ok(file.write_all(&line)?)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Record {
-    Message {
-        message: Message,
-        usage: Option<Usage>,
-    },
-    Policy {
-        tool_call_id: String,
-        command: String,
-        cwd: PathBuf,
-        decision: Option<Decision>,
-        approval: Option<Approval>,
-        not_executed: Option<String>,
-    },
-    /// Keep the first `turns` prompts and what followed them; drop the rest.
-    Rewind { turns: usize },
-}
-
-#[derive(Default)]
-pub struct History {
-    header: Option<Header>,
-    pub messages: Vec<Message>,
-    /// Calls of the last assistant message that have no result yet: the
-    /// process stopped mid-batch. The next turn records them as interrupted.
-    pub pending: Vec<String>,
-    pub tool_index: usize,
-    pub usage: conversation::UsageTotal,
-    turns: usize,
-    responses: usize,
-    incomplete_tail: bool,
-    missing_artifacts: usize,
+/// What of a log loads: the history of its first records and their size,
+/// and the first line that does not, if any, with whether more follows it.
+struct Scan {
+    history: History,
     bytes: usize,
     records: usize,
+    damage: Option<(Error, bool)>,
 }
-impl History {
-    fn check(&self, expected: &Header) -> Result<()> {
-        if self.incomplete_tail {
-            return Err(Error::new("IncompleteRecord"));
-        }
-        if self.missing_artifacts != 0 {
-            return Err(Error::new("MissingArtifact"));
-        }
-        let header = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
-        if header != expected {
-            return Err(Error::new("SessionConfigMismatch"));
-        }
-        Ok(())
-    }
-    /// Keep the first `turns` prompts and what followed them. Returns the
-    /// first dropped prompt. Artifact numbers and spent usage stay.
-    fn cut(&mut self, turns: usize) -> Result<String> {
-        let index = (self.messages.iter().enumerate())
-            .filter(|(_, m)| m.role == Role::User)
-            .nth(turns)
-            .ok_or(Error::new("InvalidRecord"))?
-            .0;
-        let dropped = self.messages.split_off(index);
-        self.turns = turns;
-        self.pending.clear();
-        self.usage.last = None;
-        Ok(dropped[0].content.clone().unwrap_or_default())
-    }
-}
-/// What the policy record allowed for the next tool result.
-enum Expected {
-    Execution,
-    Skipped(&'static str),
-}
-
-fn scan(
-    dir: &Directory,
-    log: &mut File,
-    mut out: Option<&mut dyn Write>,
-    flag: &Flag,
-) -> Result<History> {
-    if log.metadata()?.len() > HISTORY_LIMIT as u64 {
-        return Err(Error::new("HistoryLimit"));
-    }
-    let mut reader = BufReader::new(log);
-    let mut history = History::default();
-    let mut transcript = Transcript::default();
-    let mut pending = VecDeque::new();
-    let mut expected = None;
-    loop {
-        cancel::check(flag)?;
-        let (count, line) = read_line(&mut reader, RECORD_LIMIT)?;
-        if count == 0 {
-            break;
-        }
-        history.bytes += count;
-        history.records += 1;
-        if history.bytes > HISTORY_LIMIT || history.records > RECORD_COUNT_LIMIT {
+impl Scan {
+    /// Applies one line, or fails and changes nothing.
+    fn line(&mut self, count: usize, line: &[u8]) -> Result<()> {
+        if self.bytes + count > HISTORY_LIMIT || self.records == RECORD_COUNT_LIMIT {
             return Err(Error::new("HistoryLimit"));
         }
         if count > RECORD_LIMIT {
             return Err(Error::new("RecordLimit"));
         }
         if line.last() != Some(&b'\n') {
-            history.incomplete_tail = true;
+            return Err(Error::new("IncompleteRecord"));
+        }
+        match self.history.header {
+            None => self.history = History::new(parse_header(line)?),
+            Some(_) => self.history.apply(json::parse(line)?)?,
+        }
+        self.bytes += count;
+        self.records += 1;
+        Ok(())
+    }
+}
+/// Replays the log up to its first line that does not load.
+fn scan(log: &mut File, flag: &Flag) -> Result<Scan> {
+    if log.metadata()?.len() > HISTORY_LIMIT as u64 {
+        return Err(Error::new("HistoryLimit"));
+    }
+    let mut reader = BufReader::new(log);
+    let mut scan = Scan {
+        history: History::default(),
+        bytes: 0,
+        records: 0,
+        damage: None,
+    };
+    loop {
+        cancel::check(flag)?;
+        let (count, line) = read_line(&mut reader, RECORD_LIMIT)?;
+        if count == 0 {
             break;
         }
-        if let Some(out) = out.as_mut() {
-            out.write_all(&line)?;
-        }
-        let Some(header) = &history.header else {
-            let header = parse_header(&line)?;
-            history
-                .messages
-                .push(Message::text(Role::System, header.instructions.clone()));
-            history.header = Some(header);
-            continue;
-        };
-        match json::parse(&line)? {
-            Record::Message { message, usage } => {
-                if (usage.is_some() && message.role != Role::Assistant)
-                    || message
-                        .content
-                        .as_ref()
-                        .is_some_and(|s| s.len() > conversation::TEXT_LIMIT)
-                {
-                    return Err(Error::new("InvalidRecord"));
-                }
-                match header.wire {
-                    Wire::OpenaiResponses => responses::validate_replay(&message)?,
-                    Wire::ChatCompletions if message.provider_state.is_some() => {
-                        return Err(Error::new("IncompatibleContinuation"));
-                    }
-                    _ => {}
-                }
-                match message.role {
-                    Role::System => return Err(Error::new("InvalidRecord")),
-                    Role::User => {
-                        if message
-                            .content
-                            .as_ref()
-                            .is_none_or(|s| s.is_empty() || s.len() > 256 * 1024)
-                        {
-                            return Err(Error::new("InvalidRecord"));
-                        }
-                        history.turns += 1;
-                    }
-                    Role::Assistant => {
-                        if history.turns == 0 {
-                            return Err(Error::new("InvalidRecord"));
-                        }
-                        history.usage.add(usage);
-                        history.responses += 1;
-                        pending.extend(message.tool_calls.iter().map(|c| c.id.clone()));
-                    }
-                    Role::Tool => {
-                        let result: Value = json::parse(
-                            message
-                                .content
-                                .as_ref()
-                                .ok_or(Error::new("InvalidRecord"))?
-                                .as_bytes(),
-                        )?;
-                        validate_result(&result, expected.take())?;
-                        if let Some(artifact) = result.get("artifact") {
-                            let artifact =
-                                artifact.as_str().ok_or(Error::new("InvalidArtifact"))?;
-                            if artifact_index(artifact) != Some(history.tool_index) {
-                                return Err(Error::new("InvalidArtifact"));
-                            }
-                            history.tool_index += 1;
-                            match dir.file(artifact, false, false) {
-                                Ok(_) => {}
-                                Err(error) if error.name() == "FileNotFound" => {
-                                    history.missing_artifacts += 1
-                                }
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        pending.pop_front();
-                    }
-                }
-                // Checks result order, call IDs, and that results follow calls.
-                transcript.push(&message)?;
-                history.messages.push(message);
-            }
-            Record::Policy {
-                tool_call_id,
-                command,
-                cwd,
-                decision,
-                approval,
-                not_executed,
-            } => {
-                if pending.front() != Some(&tool_call_id) {
-                    return Err(Error::new("InvalidRecord"));
-                }
-                // Pending calls always belong to the latest assistant message.
-                let call = history
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == Role::Assistant)
-                    .and_then(|m| m.tool_calls.iter().find(|c| c.id == tool_call_id))
-                    .ok_or(Error::new("InvalidRecord"))?;
-                let args = conversation::arguments(&call.function.arguments)?;
-                if expected.is_some()
-                    || command != args.command
-                    || cwd != config::resolve(&header.cwd, Path::new(&args.cwd))?
-                {
-                    return Err(Error::new("InvalidRecord"));
-                }
-                let skip = policy::skip_reason(decision.map(|d| d.action), approval)?;
-                if not_executed.as_deref() != skip {
-                    return Err(Error::new("InvalidRecord"));
-                }
-                expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
-            }
-            Record::Rewind { turns } => {
-                history.cut(turns)?;
-                pending.clear();
-                expected = None;
-                transcript = Transcript::default();
-                for message in &history.messages[1..] {
-                    transcript.push(message)?;
-                }
-            }
+        if let Err(error) = scan.line(count, &line) {
+            scan.damage = Some((error, !reader.fill_buf()?.is_empty()));
+            break;
         }
     }
-    history.pending = pending.into();
-    Ok(history)
+    Ok(scan)
+}
+/// The whole log, which must load, and every output file it names.
+fn replay(dir: &Directory, log: &mut File, flag: &Flag) -> Result<Scan> {
+    let scan = scan(log, flag)?;
+    if let Some((error, _)) = scan.damage {
+        return Err(error);
+    }
+    artifacts(dir, &scan.history)?;
+    Ok(scan)
+}
+fn artifacts(dir: &Directory, history: &History) -> Result<()> {
+    for index in 0..history.tool_index {
+        if file::missing(dir.file(&artifact(index), Open::Read))?.is_none() {
+            return Err(Error::new("MissingArtifact"));
+        }
+    }
+    Ok(())
 }
 fn parse_header(line: &[u8]) -> Result<Header> {
     let mut value = json::value(line)?;
@@ -397,94 +280,11 @@ fn parse_header(line: &[u8]) -> Result<Header> {
     Ok(header)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordedExecution {
-    status: String,
-    exit_code: Option<i32>,
-    signal: Option<i32>,
-    output: String,
-    encoding: String,
-    output_bytes: usize,
-    omitted_bytes: usize,
-    artifact: String,
-    complete: bool,
-}
-/// A result without a policy record can only be `interrupted`: the process
-/// stopped before or while the call ran. It names the artifact if one exists.
-fn validate_result(value: &Value, expected: Option<Expected>) -> Result<()> {
-    let invalid = || Error::new("InvalidToolResult");
-    let fields = value.as_object().ok_or_else(invalid)?;
-    let status = value["status"].as_str().ok_or_else(invalid)?;
-    if status == "interrupted" {
-        let artifact = value.get("artifact");
-        if fields.len() != 1 + artifact.is_some() as usize
-            || artifact.is_some_and(|a| a.as_str().is_none_or(|s| !artifact_name(s)))
-        {
-            return Err(invalid());
-        }
-        return Ok(());
-    }
-    match expected.ok_or_else(invalid)? {
-        Expected::Skipped(expected) => {
-            if status != expected || fields.len() != 1 {
-                return Err(invalid());
-            }
-        }
-        Expected::Execution if status == "execution_failed" => {
-            if fields.len() != 4
-                || value["complete"] != false
-                || value["error_name"]
-                    .as_str()
-                    .is_none_or(|e| !config::valid_text(e, 256))
-                || value["artifact"].as_str().is_none_or(|s| !artifact_name(s))
-            {
-                return Err(invalid());
-            }
-        }
-        Expected::Execution => {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            let result: RecordedExecution = serde_json::from_value(value.clone())?;
-            if !matches!(
-                result.status.as_str(),
-                "exited"
-                    | "signaled"
-                    | "cancelled"
-                    | "timeout"
-                    | "output_limit"
-                    | "spawn_failed"
-                    | "capture_failed"
-                    | "cleanup_failed"
-            ) || !artifact_name(&result.artifact)
-                || result.output_bytes > 16 * 1024 * 1024
-                || result.omitted_bytes > result.output_bytes
-                || result.output.len() > 128 * 1024
-                || (result.complete && !matches!(status, "exited" | "signaled"))
-                || (result.exit_code.is_some() && result.signal.is_some())
-            {
-                return Err(invalid());
-            }
-            let tail = match result.encoding.as_str() {
-                "utf8" => result.output.len(),
-                "base64" => STANDARD
-                    .decode(&result.output)
-                    .map_err(|_| invalid())?
-                    .len(),
-                _ => return Err(invalid()),
-            };
-            if tail > 64 * 1024 || tail != result.output_bytes - result.omitted_bytes {
-                return Err(invalid());
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Open the log under a shared lock: readers never see a turn mid-write.
 fn shared(path: &Path) -> Result<(Directory, File)> {
     let dir = Directory::open(path)?;
-    let log = dir.file(LOG, false, false)?;
-    if !private::lock(&log, false)? {
+    let log = dir.file(LOG, Open::Read)?;
+    if !file::lock(&log, false)? {
         return Err(Error::new("SessionBusy"));
     }
     Ok((dir, log))
@@ -498,149 +298,135 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> Result<(usize, Vec<u8>)
         .read_until(b'\n', &mut line)?;
     Ok((count, line))
 }
-fn read(path: &Path, out: Option<&mut dyn Write>, flag: &Flag) -> Result<History> {
-    let (dir, mut log) = shared(path)?;
-    scan(&dir, &mut log, out, flag)
-}
 /// Validated, read-only snapshot. Never creates or repairs a session.
 pub fn history(path: &Path, expected: &Header, flag: &Flag) -> Result<History> {
-    let history = read(path, None, flag)?;
+    let (dir, mut log) = shared(path)?;
+    let history = replay(&dir, &mut log, flag)?.history;
     history.check(expected)?;
     Ok(history)
 }
 
-/// Drop the last `count` prompts and everything after them. Returns the
-/// earliest dropped prompt and the history that remains.
+/// Lock an existing session to change it, and load it.
+fn change(path: &Path, expected: &Header, flag: &Flag) -> Result<Session> {
+    let mut session = Session::existing(path)?;
+    session.load(expected, flag)?;
+    Ok(session)
+}
+
+/// Drop the last `count` prompts and everything after them, as an edit that
+/// keeps the messages before. Returns the earliest dropped prompt and the
+/// history that remains.
 pub fn rewind(
     path: &Path,
     expected: &Header,
     count: usize,
     flag: &Flag,
 ) -> Result<(String, History)> {
-    let dir = match Directory::open(path) {
-        Err(error) if error.name() == "FileNotFound" => return Err(Error::new("NothingToRewind")),
-        dir => dir?,
+    let nothing = || Error::new("NothingToRewind");
+    let mut session = match change(path, expected, flag) {
+        Err(error) if error.name() == "FileNotFound" => return Err(nothing()),
+        locked => locked?,
     };
-    let mut session = Session::lock(dir, false)?;
-    let mut history = session.load(expected, flag)?;
-    let turns = (history.turns.checked_sub(count))
-        .filter(|_| count > 0)
-        .ok_or(Error::new("NothingToRewind"))?;
-    session.append(&json!({"type": "rewind", "turns": turns}))?;
-    let prompt = history.cut(turns)?;
-    Ok((prompt, history))
+    let (index, prompt) = (session.history.messages.iter().enumerate())
+        .filter(|(_, m)| m.typed())
+        .nth_back(count.checked_sub(1).ok_or_else(nothing)?)
+        .ok_or_else(nothing)?;
+    let prompt = prompt.content.clone().unwrap_or_default();
+    let messages = (0..index).map(Entry::Keep).collect();
+    session.append(Record::Edit { messages })?;
+    Ok((prompt, session.history))
 }
 
-pub fn inspect(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
-    let history = read(path, Some(out), flag)?;
-    let usage = &history.usage;
-    output::json(
-        out,
-        &json!({"type":"inspection","turns":history.turns,"responses":history.responses,
-        "incomplete_tail":history.incomplete_tail,"interrupted_calls":history.pending.len(),
-        "missing_artifacts":history.missing_artifacts,
-        "usage":{"prompt":usage.prompt,"completion":usage.completion,"cached":usage.cached,"cache_write":usage.cache_write,
-        "complete":usage.complete,"reported_cost_usd":usage.cost_seen.then_some(usage.cost_usd),
-        "provider_cost_usd":usage.provider_cost()}}),
-    )?;
-    if history.incomplete_tail {
-        Err(Error::new("IncompleteRecord"))
-    } else if history.header.is_none() {
-        Err(Error::new("InvalidSession"))
-    } else {
-        Ok(())
+/// Replace the conversation with `entries`, whose numbers index `seen`. Fails
+/// if the session changed since `seen` was read.
+pub fn edit(
+    path: &Path,
+    expected: &Header,
+    seen: &[Message],
+    entries: Vec<Entry>,
+    flag: &Flag,
+) -> Result<History> {
+    let mut session = change(path, expected, flag)?;
+    if session.history.messages != seen {
+        return Err(Error::new("SessionChanged"));
     }
+    session.append(Record::Edit { messages: entries })?;
+    Ok(session.history)
 }
-/// Read only the first record. Never validates or repairs the rest of the log,
-/// so a damaged tail cannot hide a resumable header from the picker.
-pub fn header(path: &Path) -> Result<Header> {
-    let (_dir, log) = shared(path)?;
-    let (count, line) = read_line(&mut BufReader::new(log), HEADER_LIMIT)?;
-    if count == 0 || count > HEADER_LIMIT || line.last() != Some(&b'\n') {
-        return Err(Error::new("InvalidSession"));
+
+/// The first line of a log that did not load, and what recovery did.
+pub struct Recovery {
+    pub line: usize,
+    pub error: Error,
+    /// The copy of the log as it was, if the line was dropped. Only the last
+    /// line is: later records depend on earlier ones.
+    pub saved: Option<String>,
+    /// The history that remains.
+    pub history: History,
+}
+
+/// Drop the last line of a log when it does not load, as a crash can leave
+/// it, after saving the whole log as `damaged-N.jsonl`. Needs no config: the
+/// next turn checks the session against it.
+pub fn recover(path: &Path, flag: &Flag) -> Result<Recovery> {
+    let mut session = Session::existing(path)?;
+    let scan = scan(&mut session.log, flag)?;
+    let Some((error, more)) = scan.damage else {
+        artifacts(&session.dir, &scan.history)?;
+        return Err(Error::new("NothingToRecover"));
+    };
+    // Without a header nothing is left to continue.
+    if scan.records == 0 {
+        return Err(error);
     }
-    parse_header(&line)
+    let mut recovery = Recovery {
+        line: scan.records + 1,
+        error,
+        saved: None,
+        history: scan.history,
+    };
+    if more {
+        return Ok(recovery);
+    }
+    artifacts(&session.dir, &recovery.history)?;
+    let saved = save(&session.dir, &mut session.log)?;
+    session.log.set_len(scan.bytes as u64)?;
+    session.log.sync_all()?;
+    recovery.saved = Some(saved);
+    Ok(recovery)
 }
-
-/// One picker row. Deliberately not a full `Header`: instructions are bounded
-/// but large, and a bounded list must not retain one copy per session.
-pub struct Listing {
-    pub id: String,
-    pub path: PathBuf,
-    pub cwd: PathBuf,
-    pub model: String,
-}
-pub struct Inventory {
-    pub entries: Vec<Listing>,
-    /// Directories under the sessions root that could not be read (busy,
-    /// damaged, or not a session).
-    pub unavailable: usize,
-    /// Valid candidates beyond `limit`, newest first.
-    pub hidden: usize,
-}
-
-/// Bounded, read-only session inventory for the picker, newest first.
-pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
-    let mut candidates = Vec::new();
-    for entry in std::fs::read_dir(sessions)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let Ok(id) = entry.file_name().into_string() else {
-            continue;
+/// Copy the log to the first free `damaged-N.jsonl`, durably.
+fn save(dir: &Directory, log: &mut File) -> Result<String> {
+    for n in 1..=1000 {
+        let name = format!("damaged-{n}.jsonl");
+        let mut copy = match dir.file(&name, Open::New) {
+            Err(error) if error.name() == "PathAlreadyExists" => continue,
+            copy => copy?,
         };
-        let path = entry.path();
-        let modified = std::fs::metadata(path.join(LOG))
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        candidates.push((modified, id, path));
+        log.seek(SeekFrom::Start(0))?;
+        std::io::copy(log, &mut copy)?;
+        copy.sync_all()?;
+        dir.sync()?;
+        return Ok(name);
     }
-    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    let hidden = candidates.len().saturating_sub(limit);
-    candidates.truncate(limit);
-    let mut entries = Vec::new();
-    let mut unavailable = 0;
-    for (_, id, path) in candidates {
-        match header(&path) {
-            Ok(header) => entries.push(Listing {
-                id,
-                path,
-                cwd: header.cwd,
-                model: header.model,
-            }),
-            Err(_) => unavailable += 1,
-        }
-    }
-    Ok(Inventory {
-        entries,
-        unavailable,
-        hidden,
-    })
+    Err(Error::new("PathAlreadyExists"))
 }
 
-/// A session ID names one directory under the sessions root, never a path.
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !matches!(id, "." | "..")
-        && !id.contains(['/', '\\'])
-        && !id.chars().any(char::is_control)
+/// The file that keeps the full output of tool call `index`.
+pub fn artifact(index: usize) -> String {
+    format!("tool-{index}.bin")
 }
-
-fn artifact_index(name: &str) -> Option<usize> {
+pub fn artifact_index(name: &str) -> Option<usize> {
     let digits = name.strip_prefix("tool-")?.strip_suffix(".bin")?;
     let index: usize = digits.parse().ok()?;
     (index < usize::MAX && digits == index.to_string()).then_some(index)
-}
-pub fn artifact_name(name: &str) -> bool {
-    artifact_index(name).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::Call;
+    use crate::conversation::{Call, Role};
+    use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool};
 
     fn header() -> Header {
@@ -648,7 +434,7 @@ mod tests {
             endpoint: "http://127.0.0.1:1/model".into(),
             model: "fixture".into(),
             wire: Wire::ChatCompletions,
-            auth_mode: "external".into(),
+            auth_mode: Auth::External,
             cwd: "/fixture".into(),
             shell: "/bin/sh".into(),
             instructions: "fixture instructions".into(),
@@ -660,13 +446,36 @@ mod tests {
     fn start(path: &Path) -> Session {
         let (mut session, created) = Session::open(path).unwrap();
         assert!(created);
-        session.start(&header()).unwrap();
+        session.start(header()).unwrap();
         session
     }
     fn message(session: &mut Session, message: Message) {
-        session
-            .append(&json!({"type":"message","message":message}))
-            .unwrap();
+        let usage = None;
+        session.append(Record::Message { message, usage }).unwrap();
+    }
+    /// Appends `record` if the session takes it, else writes it as it is.
+    /// True if taken: what a writer may append must load, and nothing else.
+    fn write(session: &mut Session, record: Value) -> bool {
+        let taken = serde_json::from_value(record.clone()).is_ok_and(|r| session.append(r).is_ok());
+        if !taken {
+            session
+                .log
+                .write_all(format!("{record}\n").as_bytes())
+                .unwrap();
+        }
+        taken
+    }
+    fn prompts(history: &History) -> usize {
+        history
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count()
+    }
+    fn keep_system() -> Record {
+        Record::Edit {
+            messages: vec![Entry::Keep(0)],
+        }
     }
     fn text(session: &mut Session, role: Role, text: &str) {
         message(session, Message::text(role, text.into()));
@@ -683,15 +492,12 @@ mod tests {
         ));
         message(session, assistant);
     }
-    fn result(session: &mut Session, id: &str, content: Value) {
-        let mut tool = Message::text(Role::Tool, content.to_string());
-        tool.tool_call_id = Some(id.into());
-        message(session, tool);
+    fn result(session: &mut Session, id: &str, result: Value) -> bool {
+        let message = json!({"role":"tool","tool_call_id":id,"content":"x","result":result});
+        write(session, json!({"type":"message","message":message}))
     }
-    fn inspect_report(path: &Path) -> Value {
-        let mut out = Vec::new();
-        inspect(path, &mut out, &flag()).unwrap();
-        json::value(out.split(|&b| b == b'\n').rev().nth(1).unwrap()).unwrap()
+    fn read(path: &Path) -> Result<History> {
+        history(path, &header(), &flag())
     }
     fn load_error(path: &Path) -> Error {
         let (mut session, created) = Session::open(path).unwrap();
@@ -705,16 +511,13 @@ mod tests {
         let path = tmp.path().join("session");
         let mut session = start(&path);
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
-        assert_eq!(
-            inspect(&path, &mut Vec::new(), &flag()).unwrap_err().name(),
-            "SessionBusy"
-        );
+        assert_eq!(read(&path).err().unwrap().name(), "SessionBusy");
         turn(&mut session, "one");
         drop(session);
         let dir = Directory::open(&path).unwrap();
-        let reader = dir.file(LOG, false, false).unwrap();
-        assert!(private::lock(&reader, false).unwrap());
-        assert_eq!(inspect_report(&path)["interrupted_calls"], 0);
+        let reader = dir.file(LOG, Open::Read).unwrap();
+        assert!(file::lock(&reader, false).unwrap());
+        assert!(read(&path).unwrap().transcript.pending().is_empty());
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
         drop(reader);
         let empty = tmp.path().join("empty");
@@ -733,13 +536,20 @@ mod tests {
         let original = fs::read(path.join(LOG)).unwrap();
         let (mut session, created) = Session::open(&path).unwrap();
         assert!(!created);
-        let history = session.load(&header(), &flag()).unwrap();
+        session.load(&header(), &flag()).unwrap();
+        let history = &session.history;
         assert_eq!(history.messages.len(), 3);
         assert_eq!(
             history.messages[0].content.as_deref(),
-            Some("fixture instructions")
+            Some(
+                format!(
+                    "fixture instructions\n\nWorking directory: /fixture\nShell: /bin/sh\nOS: {}",
+                    std::env::consts::OS
+                )
+                .as_str()
+            )
         );
-        assert!(history.pending.is_empty());
+        assert!(history.transcript.pending().is_empty());
         assert_eq!(history.tool_index, 0);
         // Text kept from a broken stream is an ordinary assistant message.
         text(&mut session, Role::User, "two");
@@ -747,14 +557,11 @@ mod tests {
         text(&mut session, Role::Assistant, "rest");
         drop(session);
         assert!(fs::read(path.join(LOG)).unwrap().starts_with(&original));
-        let report = inspect_report(&path);
-        assert_eq!(report["turns"], 2);
-        assert_eq!(report["responses"], 3);
-        assert_eq!(report["interrupted_calls"], 0);
+        let history = read(&path).unwrap();
+        assert_eq!((prompts(&history), history.messages.len()), (2, 6));
         // The fixture records no usage, so cost must stay unknown, not zero.
-        assert_eq!(report["usage"]["complete"], false);
-        assert!(report["usage"]["reported_cost_usd"].is_null());
-        assert!(report["usage"]["provider_cost_usd"].is_null());
+        assert!(!history.usage.complete);
+        assert!(history.usage.provider_cost().is_none());
     }
 
     #[test]
@@ -762,9 +569,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        session.log = session.dir.file(LOG, false, false).unwrap();
-        assert!(session.append(&json!({})).is_err());
-        assert_eq!(session.append(&json!({})).unwrap_err().name(), "LogFailed");
+        session.log = session.dir.file(LOG, Open::Read).unwrap();
+        assert!(session.append(keep_system()).is_err());
+        assert_eq!(
+            session.append(keep_system()).unwrap_err().name(),
+            "LogFailed"
+        );
     }
 
     #[test]
@@ -775,11 +585,10 @@ mod tests {
         text(&mut session, Role::User, "one");
         called(&mut session, "pending");
         drop(session);
-        assert_eq!(inspect_report(&path)["interrupted_calls"], 1);
         let original = fs::read(path.join(LOG)).unwrap();
         let (mut session, _) = Session::open(&path).unwrap();
-        let history = session.load(&header(), &flag()).unwrap();
-        assert_eq!(history.pending, ["pending"]);
+        session.load(&header(), &flag()).unwrap();
+        assert_eq!(session.history.transcript.pending(), &["pending"]);
         drop(session);
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         let mut log = fs::OpenOptions::new()
@@ -788,18 +597,66 @@ mod tests {
             .unwrap();
         log.write_all(b"{unfinished").unwrap();
         let damaged = fs::read(path.join(LOG)).unwrap();
-        let mut out = Vec::new();
-        assert_eq!(
-            inspect(&path, &mut out, &flag()).unwrap_err().name(),
-            "IncompleteRecord"
-        );
-        assert!(
-            String::from_utf8(out)
-                .unwrap()
-                .contains("\"incomplete_tail\":true")
-        );
+        assert_eq!(read(&path).err().unwrap().name(), "IncompleteRecord");
         assert_eq!(load_error(&path).name(), "IncompleteRecord");
         assert_eq!(fs::read(path.join(LOG)).unwrap(), damaged);
+    }
+
+    #[test]
+    fn recovery_drops_only_a_damaged_last_line_and_keeps_the_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        text(&mut session, Role::User, "one");
+        called(&mut session, "pending");
+        let recover = |path: &Path| recover(path, &flag());
+        assert_eq!(recover(&path).err().unwrap().name(), "SessionBusy");
+        drop(session);
+        assert_eq!(recover(&path).err().unwrap().name(), "NothingToRecover");
+        let intact = fs::read(path.join(LOG)).unwrap();
+        for (n, tail) in [&b"{\"type\":\"mess"[..], b"{\"type\":\"other\"}\n"]
+            .into_iter()
+            .enumerate()
+        {
+            let damaged = [&intact[..], tail].concat();
+            fs::write(path.join(LOG), &damaged).unwrap();
+            let recovery = recover(&path).unwrap();
+            let saved = format!("damaged-{}.jsonl", n + 1);
+            assert_eq!(recovery.line, 4);
+            assert_eq!(recovery.saved.as_deref(), Some(saved.as_str()));
+            assert_eq!(recovery.history.transcript.pending(), &["pending"]);
+            assert_eq!(fs::read(path.join(&saved)).unwrap(), damaged);
+            assert_eq!(fs::read(path.join(LOG)).unwrap(), intact);
+            assert_eq!(read(&path).unwrap().transcript.pending(), &["pending"]);
+        }
+        assert_eq!(recover(&path).err().unwrap().name(), "NothingToRecover");
+        // Damage before the last line, or in the header, changes nothing.
+        let lines: Vec<&[u8]> = intact.split_inclusive(|&b| b == b'\n').collect();
+        let interior = [lines[0], lines[1], b"{\n", lines[2]].concat();
+        fs::write(path.join(LOG), &interior).unwrap();
+        let recovery = recover(&path).unwrap();
+        assert_eq!((recovery.line, recovery.saved), (3, None));
+        assert_eq!(recovery.error.name(), "InvalidJson");
+        assert_eq!(fs::read(path.join(LOG)).unwrap(), interior);
+        fs::write(path.join(LOG), &lines[0][..9]).unwrap();
+        assert_eq!(recover(&path).err().unwrap().name(), "IncompleteRecord");
+        assert!(!path.join("damaged-3.jsonl").exists());
+        // Output files the kept records name must still exist.
+        let mut session = start(&tmp.path().join("artifact"));
+        text(&mut session, Role::User, "one");
+        called(&mut session, "call");
+        session.dir.file("tool-0.bin", Open::New).unwrap();
+        assert!(result(
+            &mut session,
+            "call",
+            json!({"status":"interrupted","artifact":"tool-0.bin"})
+        ));
+        session.log.write_all(b"{").unwrap();
+        session.dir.remove("tool-0.bin").unwrap();
+        drop(session);
+        let path = tmp.path().join("artifact");
+        assert_eq!(recover(&path).err().unwrap().name(), "MissingArtifact");
+        assert!(!path.join("damaged-1.jsonl").exists());
     }
 
     #[test]
@@ -820,17 +677,31 @@ mod tests {
             let mut session = start(&path);
             text(&mut session, Role::User, "one");
             called(&mut session, "call");
-            session.dir.file("tool-0.bin", true, true).unwrap();
-            result(&mut session, "call", content.clone());
+            session.dir.file("tool-0.bin", Open::New).unwrap();
+            assert_eq!(result(&mut session, "call", content.clone()), valid);
             drop(session);
             let (mut session, _) = Session::open(&path).unwrap();
             let loaded = session.load(&header(), &flag());
             assert_eq!(loaded.is_ok(), valid, "{content}");
             if valid {
                 let expected = content.get("artifact").is_some() as usize;
-                assert_eq!(loaded.unwrap().tool_index, expected);
+                assert_eq!(session.history.tool_index, expected);
             }
         }
+    }
+
+    #[test]
+    fn a_recorded_approval_cannot_override_a_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        text(&mut session, Role::User, "one");
+        called(&mut session, "call");
+        let policy = json!({"type":"policy","tool_call_id":"call","command":"printf unsafe >> counter",
+            "cwd":"/fixture","decision":{"action":"deny"},"approval":"allow_once"});
+        assert!(!write(&mut session, policy));
+        drop(session);
+        assert_eq!(load_error(&path).name(), "InvalidApproval");
     }
 
     #[test]
@@ -843,7 +714,7 @@ mod tests {
         );
         let interrupted = |session: &mut Session, artifact: &str| {
             called(session, "call");
-            session.dir.file(artifact, true, true).unwrap();
+            session.dir.file(artifact, Open::New).unwrap();
             result(
                 session,
                 "call",
@@ -863,7 +734,8 @@ mod tests {
         assert_eq!(prompt, "two");
         assert_eq!((history.messages.len(), history.tool_index), (3, 1));
         let (mut session, _) = Session::open(&path).unwrap();
-        let history = session.load(&header(), &flag()).unwrap();
+        session.load(&header(), &flag()).unwrap();
+        let history = &session.history;
         assert_eq!((history.messages.len(), history.tool_index), (3, 1));
         // A dropped call ID may return; artifact numbers never repeat.
         text(&mut session, Role::User, "two again");
@@ -871,18 +743,92 @@ mod tests {
         drop(session);
         let (prompt, history) = rewind(&path, &header(), 2, &flag()).unwrap();
         assert_eq!((prompt.as_str(), history.messages.len()), ("one", 1));
-        let report = inspect_report(&path);
-        assert_eq!(
-            (report["turns"].as_u64(), report["responses"].as_u64()),
-            (Some(0), Some(3))
+        assert_eq!(prompts(&read(&path).unwrap()), 0);
+    }
+
+    #[test]
+    fn edits_keep_numbered_messages_and_check_new_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        turn(&mut session, "one");
+        text(&mut session, Role::User, "two");
+        called(&mut session, "call");
+        session.dir.file("tool-0.bin", Open::New).unwrap();
+        result(
+            &mut session,
+            "call",
+            json!({"status":"interrupted","artifact":"tool-0.bin"}),
         );
-        let mut log = fs::OpenOptions::new()
-            .append(true)
-            .open(path.join(LOG))
-            .unwrap();
-        log.write_all(b"{\"type\":\"rewind\",\"turns\":0}\n")
-            .unwrap();
-        assert_eq!(load_error(&path).name(), "InvalidRecord");
+        drop(session);
+        let seen = history(&path, &header(), &flag()).unwrap().messages;
+        let new = |message: Message| Entry::New(Box::new(message));
+        let user = |text: &str| new(Message::text(Role::User, text.into()));
+        let edited = |status: &str, artifact: &str| {
+            let message = json!({"role":"tool","tool_call_id":"call","content":"y",
+                "result":{"status":status,"artifact":artifact}});
+            new(serde_json::from_value(message).unwrap())
+        };
+        let edit_error = |entries: Vec<Entry>| {
+            edit(&path, &header(), &seen, entries, &flag())
+                .err()
+                .unwrap()
+                .name()
+        };
+        let keep = Entry::Keep;
+        // Kept messages in order, after the system message; every call answered.
+        assert_eq!(edit_error(vec![keep(1)]), "InvalidRecord");
+        assert_eq!(edit_error(vec![keep(0), keep(2)]), "InvalidRecord");
+        assert_eq!(edit_error(vec![keep(0), keep(3), keep(1)]), "InvalidRecord");
+        assert_eq!(edit_error(vec![keep(0), keep(1), keep(9)]), "InvalidRecord");
+        assert_eq!(
+            edit_error(vec![keep(0), keep(1), keep(2), keep(3), keep(4)]),
+            "UnansweredCall"
+        );
+        // A result is an existing one or the user's, naming an existing file.
+        let call = |last: Entry| vec![keep(0), keep(1), keep(2), keep(3), keep(4), last];
+        assert_eq!(
+            edit_error(call(edited("exited", "tool-0.bin"))),
+            "InvalidToolResult"
+        );
+        assert_eq!(
+            edit_error(call(edited("edited", "tool-1.bin"))),
+            "InvalidToolResult"
+        );
+        assert_eq!(
+            edit(&path, &header(), &seen[..2], call(keep(5)), &flag())
+                .err()
+                .unwrap()
+                .name(),
+            "SessionChanged"
+        );
+        let history = edit(
+            &path,
+            &header(),
+            &seen,
+            call(edited("edited", "tool-0.bin")),
+            &flag(),
+        )
+        .unwrap();
+        assert_eq!(history.messages[5].content.as_deref(), Some("y"));
+        // The record replays; later turns and rewinds count the new prompts.
+        let seen = history.messages;
+        edit(
+            &path,
+            &header(),
+            &seen,
+            vec![keep(0), user("zero"), keep(1), keep(2), keep(3)],
+            &flag(),
+        )
+        .unwrap();
+        let history = super::history(&path, &header(), &flag()).unwrap();
+        let users: Vec<_> = (history.messages.iter())
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.as_deref().unwrap())
+            .collect();
+        assert_eq!((users, history.tool_index), (vec!["zero", "one", "two"], 1));
+        let (prompt, _) = rewind(&path, &header(), 2, &flag()).unwrap();
+        assert_eq!(prompt, "one");
     }
 
     #[test]
@@ -896,8 +842,13 @@ mod tests {
             json!({"type":"message","message":{"role":"user","content":"x"},"unknown":true}),
             json!({"type":"message","message":{"role":"user","content":"x"},"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
             json!({"version":2,"type":"message","message":{"role":"user","content":"x"}}),
-            json!({"type":"message","message":{"role":"tool","content":"{\"status\":\"interrupted\"}","tool_call_id":"x"}}),
-            json!({"type":"policy","tool_call_id":"x","command":"c","cwd":"/","decision":null,"approval":null,"not_executed":"not_executed"}),
+            json!({"type":"message","message":{"role":"tool","content":"x","tool_call_id":"x","result":{"status":"interrupted"}}}),
+            json!({"type":"message","message":{"role":"user","content":"x","result":{"status":"not_run"}}}),
+            json!({"type":"policy","tool_call_id":"x","command":"c","cwd":"/","decision":null,"approval":null}),
+            json!({"type":"policy","tool_call_id":"x","command":"c","cwd":"/","decision":null,"approval":null,"not_executed":"not_run"}),
+            json!({"type":"edit","messages":[]}),
+            json!({"type":"edit","messages":[1]}),
+            json!({"type":"rewind","turns":0}),
             json!({"type":"final","outcome":"completed"}),
             session_header.clone(),
         ] {
@@ -905,14 +856,11 @@ mod tests {
             let path = tmp.path().join("session");
             let mut session = start(&path);
             turn(&mut session, "one");
-            session.append(&corrupt).unwrap();
+            assert!(!write(&mut session, corrupt.clone()), "{corrupt}");
             turn(&mut session, "two");
             drop(session);
             let original = fs::read(path.join(LOG)).unwrap();
-            assert!(
-                inspect(&path, &mut Vec::new(), &flag()).is_err(),
-                "{corrupt}"
-            );
+            assert!(read(&path).is_err(), "{corrupt}");
             load_error(&path);
             assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         }
@@ -920,7 +868,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        text(&mut session, Role::Assistant, "outside a turn");
+        let answer =
+            json!({"type":"message","message":{"role":"assistant","content":"outside a turn"}});
+        assert!(!write(&mut session, answer));
         drop(session);
         assert_eq!(load_error(&path).name(), "InvalidRecord");
     }
@@ -952,28 +902,25 @@ mod tests {
                 .err()
                 .unwrap()
                 .name(),
-            "Canceled"
+            "Cancelled"
         );
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         session.bytes = HISTORY_LIMIT;
         assert_eq!(
-            session.append(&json!({})).unwrap_err().name(),
+            session.append(keep_system()).unwrap_err().name(),
             "HistoryLimit"
         );
         assert!(!session.failed);
         session.bytes = 0;
         session.records = RECORD_COUNT_LIMIT;
         assert_eq!(
-            session.append(&json!({})).unwrap_err().name(),
+            session.append(keep_system()).unwrap_err().name(),
             "HistoryLimit"
         );
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         session.log.set_len(HISTORY_LIMIT as u64 + 1).unwrap();
         drop(session);
-        assert_eq!(
-            inspect(&path, &mut Vec::new(), &flag()).unwrap_err().name(),
-            "HistoryLimit"
-        );
+        assert_eq!(read(&path).err().unwrap().name(), "HistoryLimit");
     }
 
     #[test]
@@ -1009,10 +956,10 @@ mod tests {
             "tool-+1.bin",
             "tool-999999999999999999999999.bin",
         ] {
-            assert!(!artifact_name(name));
+            assert_eq!(artifact_index(name), None);
         }
-        assert!(artifact_name("tool-0.bin"));
-        assert!(artifact_name("tool-12.bin"));
+        assert_eq!(artifact_index("tool-0.bin"), Some(0));
+        assert_eq!(artifact_index("tool-12.bin"), Some(12));
     }
 
     #[test]
@@ -1021,22 +968,8 @@ mod tests {
         let path = tmp.path().join("session");
         let (session, _) = Session::open(&path).unwrap();
         drop(session);
-        assert_eq!(
-            inspect(&path, &mut Vec::new(), &flag()).unwrap_err().name(),
-            "InvalidSession"
-        );
         assert_eq!(load_error(&path).name(), "InvalidSession");
         fs::write(path.join(LOG), b"{\"type\":\"session\"").unwrap();
-        let mut out = Vec::new();
-        assert_eq!(
-            inspect(&path, &mut out, &flag()).unwrap_err().name(),
-            "IncompleteRecord"
-        );
-        assert!(
-            String::from_utf8(out)
-                .unwrap()
-                .contains("\"incomplete_tail\":true")
-        );
         assert_eq!(load_error(&path).name(), "IncompleteRecord");
         assert_eq!(fs::read(path.join(LOG)).unwrap(), b"{\"type\":\"session\"");
     }
@@ -1122,15 +1055,5 @@ mod tests {
         );
         let listed = inventory(tmp.path(), 8).unwrap();
         assert_eq!(listed.unavailable, 2);
-    }
-
-    #[test]
-    fn session_ids_are_single_directory_names() {
-        assert!(valid_id("a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY"));
-        assert!(valid_id("session-1"));
-        for id in ["", ".", "..", "a/b", "a\\b", "a\nb", "a\0b"] {
-            assert!(!valid_id(id), "{id:?}");
-        }
-        assert!(!valid_id(&"x".repeat(129)));
     }
 }
