@@ -18,7 +18,8 @@ must justify its code, context, and maintenance cost.
 - One concept per file. A module that grows splits into private child files
   behind the same paths. `lib.rs` is the module map. Unit tests sit with the
   code they test; `tests/` only runs the built binary, plus `spawn.rs`, which
-  needs a process of its own.
+  needs a process of its own. The binary tests take `HARNESS_BIN`, so they can
+  check a port; put behavior a port must keep there.
 - One definition of validity. Parse into types that reject bad values, so
   errors name their line. A writer applies a record before writing it, so
   every log it writes loads.

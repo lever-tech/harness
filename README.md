@@ -16,6 +16,9 @@ mk build          # release build
 mk run -- ARGS    # run the harness
 ```
 
+`HARNESS_BIN=PATH cargo test --offline --test agent --test setup --test tui`
+runs the binary tests against another build of the harness.
+
 `mk` (`axseem.task`) runs `Taskfile.lua`. A missing tool is a setup gap, not a
 reason to update locks or install globally. Keep flake files tracked by Git. The
 macOS build links Nix-store libiconv, so it is not a standalone release.
