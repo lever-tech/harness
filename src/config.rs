@@ -1,166 +1,160 @@
 //! One configuration file: shared runtime settings plus named provider/model
 //! profiles. Exactly one profile is selected per invocation.
 use crate::{
-    credentials,
     error::{Error, Result},
-    json,
+    file::{absolute, read, resolve},
+    json, text,
+    usage::Cost,
+    wire::{Effort, Wire},
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize,
+    de::{self, Unexpected, Visitor},
+};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Wire {
-    #[default]
-    ChatCompletions,
-    OpenaiResponses,
+/// A whole number in `MIN..=MAX`, `DEF` when absent. Out of range fails the
+/// parse, so `explain` names the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Int<const MIN: u32, const MAX: u32, const DEF: u32 = MIN>(pub u32);
+impl<'de, const MIN: u32, const MAX: u32, const DEF: u32> Deserialize<'de> for Int<MIN, MAX, DEF> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        decoder.deserialize_u64(Self(DEF))
+    }
+}
+/// Its own visitor: the error comes from inside the number, at its position.
+impl<const MIN: u32, const MAX: u32, const DEF: u32> Visitor<'_> for Int<MIN, MAX, DEF> {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a whole number in {MIN}..={MAX}")
+    }
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self, E> {
+        let fits = u32::try_from(n).ok().filter(|n| (MIN..=MAX).contains(n));
+        fits.map(Self)
+            .ok_or_else(|| E::invalid_value(Unexpected::Unsigned(n), &self))
+    }
+}
+impl<const MIN: u32, const MAX: u32, const DEF: u32> Default for Int<MIN, MAX, DEF> {
+    fn default() -> Self {
+        Self(DEF)
+    }
 }
 
-/// Reasoning effort sent to the provider. `Default` is explicit: the parameter
-/// is omitted, which is also what an absent profile default means. `Disabled`
-/// is the wire's explicit `none`; models with mandatory reasoning reject it.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Effort {
-    #[serde(rename = "default", alias = "off")]
+/// A terminal color: `"default"`, the terminal's own; a palette index 0–255,
+/// which follows the terminal's theme; or `"#rrggbb"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Color {
     Default,
-    #[serde(rename = "none")]
-    Disabled,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    #[serde(rename = "xhigh")]
-    XHigh,
-    Max,
+    Index(u8),
+    Rgb(u8, u8, u8),
 }
-impl Effort {
-    /// The OpenAI-compatible vocabulary, in picker order.
-    pub const ALL: [Self; 8] = [
-        Self::Default,
-        Self::Disabled,
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-    pub fn parse(value: &str) -> Option<Self> {
-        if value == "off" {
-            return Some(Self::Default);
-        }
-        Self::ALL.into_iter().find(|effort| effort.label() == value)
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        decoder.deserialize_any(Color::Default)
     }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Disabled => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-        }
+}
+impl Visitor<'_> for Color {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("\"default\", a palette index 0..=255, or \"#rrggbb\"")
     }
-    pub fn wire(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            other => Some(other.label()),
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self, E> {
+        let index = u8::try_from(n).map_err(|_| E::invalid_value(Unexpected::Unsigned(n), &self));
+        index.map(Self::Index)
+    }
+    fn visit_str<E: de::Error>(self, text: &str) -> std::result::Result<Self, E> {
+        let hex = (text.strip_prefix('#'))
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        match (text, hex) {
+            ("default", _) => Ok(Self::Default),
+            (_, Some(hex)) => {
+                let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+                Ok(Self::Rgb(byte(0), byte(2), byte(4)))
+            }
+            _ => Err(E::invalid_value(Unexpected::Str(text), &self)),
         }
     }
 }
 
-/// Local per-million-token USD rates for one profile, used only for a TUI
-/// estimate when the provider does not report cost. Never a bill.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Cost {
-    pub input_usd_per_million: f64,
-    pub output_usd_per_million: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read_usd_per_million: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_usd_per_million: Option<f64>,
+/// The UI's only colors. By default it uses the terminal's own background and
+/// text colors, palette gray (8), and palette yellow (3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Colors {
+    pub background: Color,
+    /// Replies, prompts, and commands.
+    pub foreground: Color,
+    /// Everything around them: output, notes, status.
+    pub gray: Color,
+    /// Markers, and whatever needs attention.
+    pub accent: Color,
 }
-impl Cost {
-    fn validate(&self) -> Result<()> {
-        let valid = |rate: f64| rate.is_finite() && (0.0..=MAX_RATE).contains(&rate);
-        let rates = [
-            Some(self.input_usd_per_million),
-            Some(self.output_usd_per_million),
-            self.cache_read_usd_per_million,
-            self.cache_write_usd_per_million,
-        ];
-        match rates.into_iter().flatten().all(valid) {
-            true => Ok(()),
-            false => Err(Error::new("InvalidConfig")),
+impl Default for Colors {
+    fn default() -> Self {
+        Self {
+            background: Color::Default,
+            foreground: Color::Default,
+            gray: Color::Index(8),
+            accent: Color::Index(3),
         }
     }
 }
-const MAX_RATE: f64 = 1_000_000.0;
 
 /// Provider and model fields of one named profile. Everything else in the file
 /// is shared runtime configuration.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub endpoint: String,
     pub model: String,
     #[serde(default)]
     pub wire: Wire,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub credential: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// A shell command that prints the API key, run once per turn.
+    pub api_key_command: Option<String>,
     pub auth_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<Int<1, 65_536>>,
     pub reasoning_effort: Option<Effort>,
     /// Optional allowlist of efforts this model accepts, in picker order.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<Effort>>,
     /// Optional local rates for a cost estimate when the provider reports none.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
     /// Context window, shown against the last response's tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<Int<1, 1_000_000_000>>,
+    /// Compact when a turn ends with the context at least this big.
+    pub compact_soft_tokens: Option<Int<1, 1_000_000_000>>,
+    /// Compact mid-turn, before a request, once the context reaches this.
+    pub compact_hard_tokens: Option<Int<1, 1_000_000_000>>,
+    /// Bytes of each command's output the model reads, from its start and
+    /// end; the output file keeps all of it.
+    #[serde(default)]
+    pub command_output_bytes: Int<1024, 1_048_576, 32_768>,
     pub extra_body: Option<Map<String, Value>>,
 }
 
 /// The configuration file as written on disk.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     /// Profile used when no `--profile` is given; required when there is more
     /// than one profile.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     pub profiles: BTreeMap<String, Profile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The compaction prompt; unset uses the built-in one.
+    pub compact: Option<PathBuf>,
+    /// The prompt that goes on with a turn a compaction cut; unset uses the
+    /// built-in one.
+    pub resume: Option<PathBuf>,
     pub policy: Option<PathBuf>,
     /// Unset means the directory harness starts in.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
     pub allow_http: bool,
@@ -169,20 +163,70 @@ pub struct File {
     #[serde(default)]
     pub proxy_env: bool,
     /// Longest silence allowed while waiting for a response or its next chunk.
-    #[serde(default = "idle_timeout")]
-    pub idle_timeout_ms: u32,
-    #[serde(default = "command_timeout")]
-    pub command_timeout_ms: u32,
+    #[serde(default)]
+    pub idle_timeout_ms: Int<1, 600_000, 120_000>,
+    #[serde(default)]
+    pub command_timeout_ms: Int<1, 300_000, 60_000>,
     /// Further attempts per model call after the first. Retries and
     /// continuations after a broken stream share this budget.
-    #[serde(default = "retry_max")]
-    pub retry_max: u32,
+    #[serde(default)]
+    pub retry_max: Int<0, 16, 4>,
     /// First backoff delay; each further retry doubles it.
-    #[serde(default = "retry_base")]
-    pub retry_base_ms: u32,
-    /// Upper bound on any single backoff delay.
-    #[serde(default = "retry_ceiling")]
-    pub retry_max_ms: u32,
+    #[serde(default)]
+    pub retry_base_ms: Int<1, 60_000, 500>,
+    /// Upper bound on any single backoff delay; at least the first.
+    #[serde(default)]
+    pub retry_max_ms: Int<1, 600_000, 8_000>,
+    #[serde(default)]
+    pub colors: Colors,
+}
+
+impl Profile {
+    fn valid(&self) -> bool {
+        let efforts = self.reasoning_efforts.as_deref();
+        text::valid(&self.model, 256)
+            && efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort))
+            && self.cost.is_none_or(|cost| cost.valid())
+            && (self.compact_soft_tokens.zip(self.compact_hard_tokens))
+                .is_none_or(|(soft, hard)| soft.0 <= hard.0)
+    }
+    /// One credential source, and no key over plaintext HTTP unless allowed.
+    fn validate_auth(&self, file: &File) -> Result<()> {
+        let url = endpoint_url(&self.endpoint)?;
+        if self.auth_dir.is_some()
+            && (self.wire != Wire::OpenaiResponses
+                || self.endpoint != CODEX_ENDPOINT
+                || self.api_key_command.is_some()
+                || file.allow_http
+                || file.allow_http_credentials
+                || self.max_tokens.is_some()
+                || self.extra_body.is_some())
+        {
+            return Err(Error::new("InvalidOAuthConfig"));
+        }
+        let keyed = self.api_key_command.is_some();
+        match url.scheme() {
+            "https" => {}
+            "http" if !file.allow_http => return Err(Error::new("InvalidTransport")),
+            "http" if keyed && !file.allow_http_credentials && !loopback(&url) => {
+                return Err(Error::new("PlaintextCredentialsNotAllowed"));
+            }
+            "http" => {}
+            _ => return Err(Error::new("InvalidTransport")),
+        }
+        let command = self.api_key_command.as_deref();
+        if !command.is_none_or(|command| text::valid(command, 4096)) {
+            return Err(Error::new("InvalidCredentialSource"));
+        }
+        Ok(())
+    }
+}
+/// A non-empty allowlist without repeats that offers the profile default.
+fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
+    !efforts.is_empty()
+        && efforts.len() <= Effort::ALL.len()
+        && (efforts.iter().enumerate()).all(|(index, effort)| !efforts[..index].contains(effort))
+        && default.is_none_or(|effort| efforts.contains(&effort))
 }
 
 /// One selected profile and the shared settings, with paths resolved.
@@ -194,38 +238,17 @@ pub struct Config {
     pub profile: Profile,
     pub file: File,
 }
-fn idle_timeout() -> u32 {
-    120_000
-}
-fn retry_max() -> u32 {
-    4
-}
-fn command_timeout() -> u32 {
-    60_000
-}
-fn retry_base() -> u32 {
-    500
-}
-fn retry_ceiling() -> u32 {
-    8_000
-}
-
 impl Config {
-    pub fn load(path: &Path, profile: Option<&str>, model: Option<&str>) -> Result<Self> {
-        let path = resolve(&std::env::current_dir()?, path)?;
-        let file: File = json::parse(&uncomment(&read(&path, 1024 * 1024)?))?;
+    pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
+        let path = absolute(path)?;
+        let file = parse(&uncomment(&read(&path, 1024 * 1024)?))?;
         let base = path.parent().ok_or(Error::new("InvalidPath"))?;
-        Self::from_file(file, profile, model, base)
+        Self::from_file(file, profile, base)
     }
 
     /// Merge the selected profile with the shared settings. `base` is the
     /// configuration file's directory; relative paths resolve against it.
-    pub fn from_file(
-        file: File,
-        profile: Option<&str>,
-        model: Option<&str>,
-        base: &Path,
-    ) -> Result<Self> {
+    pub fn from_file(file: File, profile: Option<&str>, base: &Path) -> Result<Self> {
         let name = select(&file, profile)?;
         let cwd = match &file.cwd {
             Some(cwd) if cwd.as_os_str().is_empty() => return Err(Error::new("InvalidConfig")),
@@ -243,13 +266,12 @@ impl Config {
             cwd,
             file,
         };
-        if let Some(model) = model {
-            config.profile.model = model.into();
-        }
         config.validate()?;
         for path in [
             &mut config.profile.auth_dir,
             &mut config.file.instructions,
+            &mut config.file.compact,
+            &mut config.file.resume,
             &mut config.file.policy,
             &mut config.file.shell,
             &mut config.file.ca_file,
@@ -266,90 +288,23 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !valid_text(&self.profile.model, 256)
-            || !(1..=600_000).contains(&self.file.idle_timeout_ms)
-            || !(1..=300_000).contains(&self.file.command_timeout_ms)
-            || self.file.retry_max > 16
-            || !(1..=60_000).contains(&self.file.retry_base_ms)
-            || !(self.file.retry_base_ms..=600_000).contains(&self.file.retry_max_ms)
-            || self
-                .profile
-                .max_tokens
-                .is_some_and(|n| !(1..=65536).contains(&n))
-            || self
-                .profile
-                .context_tokens
-                .is_some_and(|n| !(1..=1_000_000_000).contains(&n))
-        {
+        let (file, profile) = (&self.file, &self.profile);
+        if file.retry_max_ms.0 < file.retry_base_ms.0 || !profile.valid() {
             return Err(Error::new("InvalidConfig"));
         }
-        if let Some(efforts) = &self.profile.reasoning_efforts
-            && (efforts.is_empty()
-                || efforts.len() > Effort::ALL.len()
-                || efforts
-                    .iter()
-                    .enumerate()
-                    .any(|(index, effort)| efforts[..index].contains(effort))
-                || self
-                    .profile
-                    .reasoning_effort
-                    .is_some_and(|effort| !efforts.contains(&effort)))
-        {
-            return Err(Error::new("InvalidConfig"));
-        }
-        if let Some(cost) = &self.profile.cost {
-            cost.validate()?;
-        }
-        let url = endpoint_url(&self.profile.endpoint)?;
-        if self.profile.auth_dir.is_some()
-            && (self.profile.wire != Wire::OpenaiResponses
-                || self.profile.endpoint != CODEX_ENDPOINT
-                || self.profile.api_key_env.is_some()
-                || self.file.allow_http
-                || self.file.allow_http_credentials
-                || self.profile.max_tokens.is_some()
-                || self.profile.extra_body.is_some())
-        {
-            return Err(Error::new("InvalidOAuthConfig"));
-        }
-        match url.scheme() {
-            "https" => {}
-            "http" if self.file.allow_http => {
-                if (self.profile.api_key_env.is_some() || self.profile.credential.is_some())
-                    && !self.file.allow_http_credentials
-                    && !loopback(&url)
-                {
-                    return Err(Error::new("PlaintextCredentialsNotAllowed"));
-                }
-            }
-            _ => return Err(Error::new("InvalidTransport")),
-        }
-        if let Some(name) = &self.profile.api_key_env
-            && (name.is_empty()
-                || name.len() > 128
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        {
-            return Err(Error::new("InvalidCredentialSource"));
-        }
-        if self.profile.credential.is_some()
-            && (self.profile.api_key_env.is_some() || self.profile.auth_dir.is_some())
-        {
-            return Err(Error::new("InvalidCredentialSource"));
-        }
-        if let Some(name) = &self.profile.credential
-            && !credentials::valid_name(name)
-        {
-            return Err(Error::new("InvalidCredentialSource"));
-        }
-        if let Some(extra) = &self.profile.extra_body
-            && (json::encode(extra, 4096).is_err()
-                || extra.keys().any(|key| {
-                    key.is_empty() || key.len() > 64 || reserved(self.profile.wire, key)
-                }))
+        profile.validate_auth(file)?;
+        let bad_key = |key: &String| key.is_empty() || key.len() > 64 || profile.wire.reserved(key);
+        if let Some(extra) = &profile.extra_body
+            && (json::encode(extra, 4096).is_err() || extra.keys().any(bad_key))
         {
             return Err(Error::new("InvalidExtraBody"));
         }
         Ok(())
+    }
+
+    pub fn policy(&self) -> Result<crate::policy::Policy> {
+        let path = self.file.policy.as_ref();
+        crate::policy::Policy::load(path.ok_or(Error::new("MissingPolicy"))?)
     }
 
     /// Effort values this profile offers: its allowlist, else the full
@@ -377,7 +332,6 @@ impl Config {
 pub struct Paths {
     pub config: PathBuf,
     pub sessions: PathBuf,
-    pub credentials: PathBuf,
 }
 impl Paths {
     pub fn discover() -> Result<Self> {
@@ -401,7 +355,6 @@ impl Paths {
         Ok(Self {
             config: config.join("config.json"),
             sessions: state.join("sessions"),
-            credentials: state.join("credentials"),
         })
     }
 }
@@ -420,7 +373,7 @@ fn uncomment(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-const TEMPLATE: &str = r#"// harness configuration: JSON plus whole-line // comments.
+const TEMPLATE: &str = r##"// harness configuration: JSON plus whole-line // comments.
 // Every field is described in the README under "Configuration".
 {
   "profiles": {
@@ -428,8 +381,9 @@ const TEMPLATE: &str = r#"// harness configuration: JSON plus whole-line // comm
       // Any OpenAI-compatible chat completions URL.
       "endpoint": "https://openrouter.ai/api/v1/chat/completions",
       "model": "MODEL",
-      // Store the key first: harness auth add main --endpoint URL
-      "credential": "main"
+      // Prints the key; e.g. "pass show openrouter" or, on macOS,
+      // "security find-generic-password -s openrouter -w".
+      "api_key_command": "printenv OPENROUTER_API_KEY"
       // Optional: "context_tokens": 200000, "reasoning_effort": "high",
       // "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
     }
@@ -438,10 +392,12 @@ const TEMPLATE: &str = r#"// harness configuration: JSON plus whole-line // comm
     //   "wire": "openai_responses", "auth_dir": "DIR", "model": "MODEL"}
   },
   // With several profiles, "default" names the one used without --profile.
+  // UI colors, each "default", a palette number 0-255, or "#rrggbb":
+  // "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3},
   // Shell commands are checked against this policy; it starts ask-only.
   "policy": "policy.json"
 }
-"#;
+"##;
 
 /// Write a starter configuration and an ask-only policy beside it. Existing
 /// files are never replaced; either one existing writes nothing.
@@ -453,53 +409,48 @@ pub fn init(path: &Path) -> Result<PathBuf> {
             return Err(Error::new("PathAlreadyExists"));
         }
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
-    let create = |path: &Path, text: &str| -> Result<()> {
-        use std::io::Write;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?
-            .write_all(text.as_bytes())?;
-        Ok(())
-    };
-    create(
-        &policy,
-        "{\"version\": 1, \"fallback\": \"ask\", \"fragments\": []}\n",
-    )?;
-    create(path, TEMPLATE)?;
+    crate::file::create_dir(parent)?;
+    let ask = b"{\"version\": 1, \"fallback\": \"ask\", \"fragments\": []}\n";
+    crate::file::create_file(&policy, ask)?;
+    crate::file::create_file(path, TEMPLATE.as_bytes())?;
     Ok(policy)
 }
 
 /// Why a configuration file fails to parse, with its line and column. Config
 /// holds no secrets, so the parser's message is safe to show.
 pub fn explain(path: &Path) -> Option<String> {
-    let bytes = uncomment(&read(path, 1024 * 1024).ok()?);
-    let error = serde_json::from_slice::<File>(&bytes).err()?;
+    let error = parse(&uncomment(&read(path, 1024 * 1024).ok()?)).err()?;
     Some(format!("{}: {error}", path.display()))
 }
+/// Strict JSON first, so a repeated key is an error too, then the typed file
+/// with its line numbers.
+fn parse(bytes: &[u8]) -> serde_json::Result<File> {
+    json::strict(bytes)?;
+    serde_json::from_slice(bytes)
+}
 
-/// The profile named by `--profile`, else the file default, else the only one.
 fn loopback(url: &url::Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
+/// A profile name: a short, plain file-name-like word.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+/// The profile named by `--profile`, else the file default, else the only one.
 fn select(file: &File, requested: Option<&str>) -> Result<String> {
     if file.profiles.is_empty() {
         return Err(Error::new("MissingProfile"));
     }
-    if file
-        .profiles
-        .keys()
-        .any(|name| !credentials::valid_name(name))
-    {
+    if file.profiles.keys().any(|name| !valid_name(name)) {
         return Err(Error::new("InvalidProfile"));
     }
     if let Some(name) = requested.or(file.default.as_deref()) {
-        if !credentials::valid_name(name) {
+        if !valid_name(name) {
             return Err(Error::new("InvalidProfile"));
         }
         return (file.profiles.contains_key(name))
@@ -512,40 +463,7 @@ fn select(file: &File, requested: Option<&str>) -> Result<String> {
     Err(Error::new("MissingProfile"))
 }
 
-/// Body fields the harness writes itself; `extra_body` may not replace them.
-fn reserved(wire: Wire, key: &str) -> bool {
-    match wire {
-        Wire::ChatCompletions => matches!(
-            key,
-            "model"
-                | "messages"
-                | "stream"
-                | "stream_options"
-                | "max_tokens"
-                | "tools"
-                | "reasoning_effort"
-        ),
-        Wire::OpenaiResponses => matches!(
-            key,
-            "model"
-                | "instructions"
-                | "input"
-                | "stream"
-                | "store"
-                | "include"
-                | "parallel_tool_calls"
-                | "tools"
-                | "max_output_tokens"
-                | "reasoning"
-        ),
-    }
-}
-
-pub fn valid_text(text: &str, limit: usize) -> bool {
-    !text.is_empty() && text.len() <= limit && !text.contains('\0')
-}
-
-/// URL shape shared by configuration endpoints and stored credentials.
+/// URL shape shared by configuration endpoints and session headers.
 pub fn endpoint_url(endpoint: &str) -> Result<url::Url> {
     if endpoint.len() > 4096 {
         return Err(Error::new("InvalidEndpoint"));
@@ -562,62 +480,6 @@ pub fn endpoint_url(endpoint: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-/// What a stored credential may be bound to: HTTPS, or plaintext loopback.
-pub fn credential_endpoint(endpoint: &str) -> Result<url::Url> {
-    let url = endpoint_url(endpoint)?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if loopback(&url) => Ok(url),
-        "http" => Err(Error::new("PlaintextCredentialsNotAllowed")),
-        _ => Err(Error::new("InvalidTransport")),
-    }
-}
-
-/// Whether two endpoints name the same scheme/host/port origin.
-pub fn same_origin(a: &str, b: &str) -> Result<bool> {
-    Ok(endpoint_url(a)?.origin() == endpoint_url(b)?.origin())
-}
-
-pub fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().is_empty() || path.as_os_str().as_bytes().contains(&0) {
-        return Err(Error::new("InvalidPath"));
-    }
-    let joined = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        base.join(path)
-    };
-    let mut result = PathBuf::new();
-    for part in joined.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            other => result.push(other.as_os_str()),
-        }
-    }
-    Ok(result)
-}
-
-pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::new("NotRegularFile"));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(Error::new("InputLimit"));
-    }
-    std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,7 +488,6 @@ mod tests {
     fn config(value: Value) -> Result<Config> {
         Config::from_file(
             serde_json::from_value(value).map_err(|_| Error::new("InvalidJson"))?,
-            None,
             None,
             Path::new("/tmp"),
         )
@@ -656,13 +517,12 @@ mod tests {
         let selected = Config::from_file(
             serde_json::from_value(file.clone()).unwrap(),
             Some("first"),
-            Some("override"),
             Path::new("/tmp"),
         )
         .unwrap();
         assert_eq!(selected.name, "first");
         assert_eq!(selected.profiles, vec!["first", "second"]);
-        assert_eq!(selected.profile.model, "override");
+        assert_eq!(selected.profile.model, "one");
         let fallback = config(file).unwrap();
         assert_eq!(fallback.name, "second");
         assert_eq!(fallback.profile.model, "two");
@@ -679,7 +539,7 @@ mod tests {
         });
         let choose = |profile: Option<&str>| {
             let file = serde_json::from_value(file.clone()).unwrap();
-            Config::from_file(file, profile, None, Path::new("/tmp"))
+            Config::from_file(file, profile, Path::new("/tmp"))
                 .err()
                 .unwrap()
                 .name()
@@ -704,47 +564,118 @@ mod tests {
     }
 
     #[test]
-    fn extra_body_is_bounded_and_cannot_replace_harness_fields() {
-        let extra = |extra: Value| config(profile(json!({"extra_body": extra})));
-        extra(json!({"provider": {"only": ["inference-net"]}, "metadata": {"trace": "t"}}))
-            .unwrap();
-        extra(json!({})).unwrap();
-        for body in [
-            json!({"model": "other"}),
-            json!({"messages": []}),
-            json!({"stream": false}),
-            json!({"stream_options": {}}),
-            json!({"max_tokens": 1}),
-            json!({"tools": []}),
-            json!({"reasoning_effort": "low"}),
-            json!({"": 1}),
-            json!({"key": "x".repeat(5000)}),
-        ] {
-            assert_eq!(
-                extra(body.clone()).err().unwrap().name(),
-                "InvalidExtraBody",
-                "{body}"
-            );
-        }
-        let responses = |extra: Value| {
-            let fields = json!({"wire": "openai_responses", "extra_body": extra});
-            error(profile(fields))
+    fn invalid_profile_fields_name_their_error() {
+        let extra = |body: Value| json!({"extra_body": body});
+        let responses = |body: Value| json!({"wire": "openai_responses", "extra_body": body});
+        let cost = |rates: Value| {
+            let mut cost = json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0});
+            cost.as_object_mut()
+                .unwrap()
+                .extend(rates.as_object().unwrap().clone());
+            json!({"cost": cost})
         };
-        assert_eq!(responses(json!({"input": []})), "InvalidExtraBody");
-        assert_eq!(
-            responses(json!({"reasoning": {"effort": "high"}})),
-            "InvalidExtraBody"
-        );
         let oauth = json!({"endpoint": CODEX_ENDPOINT, "wire": "openai_responses",
             "auth_dir": "/tmp/auth", "extra_body": {"provider": {}}});
-        assert_eq!(error(profile(oauth)), "InvalidOAuthConfig");
+        config(profile(extra(json!({})))).unwrap();
+        let bytes = |n: u32| json!({"command_output_bytes": n});
+        assert_eq!(
+            config(profile(json!({})))
+                .unwrap()
+                .profile
+                .command_output_bytes
+                .0,
+            32_768
+        );
+        for n in [1024, 1_048_576] {
+            assert_eq!(
+                config(profile(bytes(n)))
+                    .unwrap()
+                    .profile
+                    .command_output_bytes
+                    .0,
+                n
+            );
+        }
+        config(profile(extra(
+            json!({"provider": {"only": ["x"]}, "metadata": {}}),
+        )))
+        .unwrap();
+        for (fields, name) in [
+            (extra(json!({"model": "other"})), "InvalidExtraBody"),
+            (extra(json!({"messages": []})), "InvalidExtraBody"),
+            (extra(json!({"stream": false})), "InvalidExtraBody"),
+            (extra(json!({"stream_options": {}})), "InvalidExtraBody"),
+            (extra(json!({"max_tokens": 1})), "InvalidExtraBody"),
+            (extra(json!({"tools": []})), "InvalidExtraBody"),
+            (
+                extra(json!({"reasoning_effort": "low"})),
+                "InvalidExtraBody",
+            ),
+            (extra(json!({"": 1})), "InvalidExtraBody"),
+            (extra(json!({"key": "x".repeat(5000)})), "InvalidExtraBody"),
+            (responses(json!({"input": []})), "InvalidExtraBody"),
+            (responses(json!({"reasoning": {}})), "InvalidExtraBody"),
+            (oauth, "InvalidOAuthConfig"),
+            (json!({"reasoning_effort": "extreme"}), "InvalidJson"),
+            (json!({"reasoning_efforts": []}), "InvalidConfig"),
+            (
+                json!({"reasoning_efforts": ["low", "low"]}),
+                "InvalidConfig",
+            ),
+            (
+                json!({"reasoning_effort": "max", "reasoning_efforts": ["low"]}),
+                "InvalidConfig",
+            ),
+            (
+                cost(json!({"input_usd_per_million": -1.0})),
+                "InvalidConfig",
+            ),
+            (
+                cost(json!({"cache_read_usd_per_million": -0.1})),
+                "InvalidConfig",
+            ),
+            (cost(json!({"unknown": 1})), "InvalidJson"),
+            (
+                json!({"cost": {"input_usd_per_million": 1.0}}),
+                "InvalidJson",
+            ),
+            (json!({"api_key_command": ""}), "InvalidCredentialSource"),
+            (
+                json!({"api_key_command": "a\0b"}),
+                "InvalidCredentialSource",
+            ),
+            (
+                json!({"endpoint": "ftp://provider.invalid/x"}),
+                "InvalidTransport",
+            ),
+            (
+                json!({"endpoint": "http://provider.invalid/x"}),
+                "InvalidTransport",
+            ),
+            (
+                json!({"endpoint": "https://user@provider.invalid/x"}),
+                "InvalidEndpoint",
+            ),
+            (json!({"model": ""}), "InvalidConfig"),
+            (json!({"max_tokens": 0}), "InvalidJson"),
+            (json!({"max_tokens": 65537}), "InvalidJson"),
+            (json!({"context_tokens": 0}), "InvalidJson"),
+            (json!({"context_tokens": 1_000_000_001u64}), "InvalidJson"),
+            (json!({"command_output_bytes": 1023}), "InvalidJson"),
+            (json!({"command_output_bytes": 1_048_577}), "InvalidJson"),
+        ] {
+            assert_eq!(error(profile(fields.clone())), name, "{fields}");
+        }
+        let mut file = profile(json!({}));
+        file["retry_base_ms"] = 100.into();
+        file["retry_max_ms"] = 50.into();
+        assert_eq!(error(file), "InvalidConfig");
     }
 
     #[test]
     fn reasoning_effort_is_typed_and_optional() {
         for (text, effort) in [
             ("default", Effort::Default),
-            ("off", Effort::Default),
             ("none", Effort::Disabled),
             ("minimal", Effort::Minimal),
             ("low", Effort::Low),
@@ -758,10 +689,6 @@ mod tests {
             assert_eq!(cfg.profile.reasoning_effort, Some(effort));
         }
         assert_eq!(Effort::parse("extreme"), None);
-        assert_eq!(
-            error(profile(json!({"reasoning_effort": "extreme"}))),
-            "InvalidJson"
-        );
         assert_eq!(
             config(profile(json!({}))).unwrap().profile.reasoning_effort,
             None
@@ -783,64 +710,28 @@ mod tests {
             "InvalidEffort"
         );
         assert_eq!(config(profile(json!({}))).unwrap().efforts(), &Effort::ALL);
-        for fields in [
-            json!({"reasoning_efforts": []}),
-            json!({"reasoning_efforts": ["low", "low"]}),
-            json!({"reasoning_effort": "max", "reasoning_efforts": ["low", "high"]}),
-        ] {
-            assert_eq!(error(profile(fields)), "InvalidConfig");
-        }
     }
 
     #[test]
-    fn cost_rates_are_bounded_and_optional() {
-        let cost = |cost: Value| config(profile(json!({"cost": cost})));
-        let cfg = cost(json!({
+    fn cost_rates_are_optional() {
+        let cost = |cost: Value| config(profile(json!({"cost": cost}))).unwrap().profile.cost;
+        let full = cost(json!({
             "input_usd_per_million": 1.0,
             "output_usd_per_million": 2.0,
             "cache_read_usd_per_million": 0.1,
             "cache_write_usd_per_million": 1.0,
-        }))
-        .unwrap();
-        assert_eq!(
-            cfg.profile.cost.unwrap().cache_read_usd_per_million,
-            Some(0.1)
-        );
+        }));
+        assert_eq!(full.unwrap().cache_read_usd_per_million, Some(0.1));
         let minimal = cost(json!({"input_usd_per_million": 0.0, "output_usd_per_million": 0.0}));
-        assert_eq!(
-            minimal
-                .unwrap()
-                .profile
-                .cost
-                .unwrap()
-                .cache_write_usd_per_million,
-            None
-        );
-        for (rates, name) in [
-            (
-                json!({"input_usd_per_million": -1.0, "output_usd_per_million": 1.0}),
-                "InvalidConfig",
-            ),
-            (
-                json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "cache_read_usd_per_million": -0.1}),
-                "InvalidConfig",
-            ),
-            (json!({"input_usd_per_million": 1.0}), "InvalidJson"),
-            (
-                json!({"input_usd_per_million": 1.0, "output_usd_per_million": 1.0, "unknown": 1}),
-                "InvalidJson",
-            ),
-        ] {
-            assert_eq!(cost(rates.clone()).err().unwrap().name(), name, "{rates}");
-        }
+        assert_eq!(minimal.unwrap().cache_write_usd_per_million, None);
     }
 
     #[test]
-    fn shared_settings_apply_to_every_profile_and_credentials_are_strict() {
+    fn shared_settings_apply_to_every_profile() {
         let cfg = config(json!({
             "default": "https",
             "profiles": {
-                "https": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "credential": "provider"},
+                "https": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_command": "printenv KEY"},
                 "plain": {"endpoint": "http://127.0.0.1:8080/v1/chat/completions", "model": "m"},
             },
             "allow_http": true,
@@ -854,27 +745,13 @@ mod tests {
         assert_eq!(cfg.file.policy, Some(PathBuf::from("/tmp/policy.json")));
         let file = json!({
             "profiles": {
-                "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "credential": "provider"},
-                "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_env": "KEY"},
+                "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_command": "printenv KEY"},
+                "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m"},
             },
         });
         let file = serde_json::from_value(file).unwrap();
-        let cfg = Config::from_file(file, Some("a"), None, Path::new("/tmp")).unwrap();
-        assert_eq!(cfg.profile.credential.as_deref(), Some("provider"));
-        for bad in [
-            json!({"credential": "provider", "api_key_env": "KEY"}),
-            json!({"api_key_env": "bad name"}),
-            json!({"max_tokens": 0}),
-            json!({"endpoint": "ftp://provider.invalid/x"}),
-            json!({"endpoint": "http://provider.invalid/x", "credential": "provider"}),
-            json!({"model": ""}),
-        ] {
-            assert!(config(profile(bad.clone())).is_err(), "{bad}");
-        }
-        assert_eq!(
-            error(profile(json!({"max_tokens": 65537}))),
-            "InvalidConfig"
-        );
+        let cfg = Config::from_file(file, Some("a"), Path::new("/tmp")).unwrap();
+        assert_eq!(cfg.profile.api_key_command.as_deref(), Some("printenv KEY"));
     }
 
     #[test]
@@ -896,30 +773,30 @@ mod tests {
         let policy = init(&path).unwrap();
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
         assert!(explain(&path).is_none());
-        let cfg = Config::load(&path, None, None).unwrap();
+        let cfg = Config::load(&path, None).unwrap();
         assert_eq!(cfg.name, "main");
-        assert_eq!(cfg.profile.credential.as_deref(), Some("main"));
+        assert!(cfg.profile.api_key_command.is_some());
         assert_eq!(cfg.file.policy.as_deref(), Some(policy.as_path()));
         assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
         crate::policy::Policy::new(&read(&policy, 1024).unwrap()).unwrap();
     }
 
     #[test]
-    fn context_tokens_are_bounded_and_explicit_cwd_is_relative_to_the_file() {
-        let profile = |tokens: u64| {
-            let mut file = profile(json!({"context_tokens": tokens}));
-            file["cwd"] = json!(".");
-            file
-        };
-        let cfg = config(profile(200_000)).unwrap();
-        assert_eq!(cfg.profile.context_tokens, Some(200_000));
+    fn explicit_cwd_is_relative_to_the_file() {
+        let bounds = json!({"compact_soft_tokens": 150_000, "compact_hard_tokens": 100_000});
+        assert_eq!(error(profile(bounds)), "InvalidConfig");
+        let mut file = profile(json!({"context_tokens": 200_000, "compact_soft_tokens": 150_000}));
+        file["cwd"] = json!(".");
+        file["compact"] = json!("compact.md");
+        let cfg = config(file.clone()).unwrap();
+        assert_eq!(cfg.profile.context_tokens, Some(Int(200_000)));
+        assert_eq!(
+            cfg.file.compact.as_deref(),
+            Some(Path::new("/tmp/compact.md"))
+        );
         assert_eq!(cfg.cwd, Path::new("/tmp"));
-        for tokens in [0, 1_000_000_001] {
-            assert_eq!(error(profile(tokens)), "InvalidConfig");
-        }
-        let mut empty = profile(1);
-        empty["cwd"] = json!("");
-        assert_eq!(error(empty), "InvalidConfig");
+        file["cwd"] = json!("");
+        assert_eq!(error(file), "InvalidConfig");
     }
 
     #[test]
@@ -931,10 +808,6 @@ mod tests {
             paths.sessions,
             Path::new("/home/t/.local/state/harness/sessions")
         );
-        assert_eq!(
-            paths.credentials,
-            Path::new("/home/t/.local/state/harness/credentials")
-        );
         let paths = Paths::from(None, None, path("/home/t")).unwrap();
         assert_eq!(
             paths.config,
@@ -945,17 +818,52 @@ mod tests {
     }
 
     #[test]
+    fn colors_are_palette_indexes_hex_or_the_terminal_default() {
+        let mut file = profile(json!({}));
+        file["colors"] = json!({"background": "#0a0B0c", "gray": 244, "accent": "default"});
+        let colors = config(file).unwrap().file.colors;
+        assert_eq!(colors.background, Color::Rgb(10, 11, 12));
+        assert_eq!(colors.foreground, Color::Default);
+        assert_eq!(colors.gray, Color::Index(244));
+        assert_eq!(colors.accent, Color::Default);
+        assert_eq!(
+            config(profile(json!({}))).unwrap().file.colors,
+            Colors::default()
+        );
+        for bad in [
+            json!(256),
+            json!(-1),
+            json!("#12345"),
+            json!("#12345g"),
+            json!("red"),
+        ] {
+            let mut file = profile(json!({}));
+            file["colors"] = json!({ "accent": bad });
+            assert_eq!(error(file), "InvalidJson", "{bad}");
+        }
+        let mut file = profile(json!({}));
+        file["colors"] = json!({"red": 1});
+        assert_eq!(error(file), "InvalidJson");
+    }
+
+    #[test]
     fn explain_names_the_file_field_and_line() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
-        std::fs::write(&path, "// old format\n{\n  \"version\": 1\n}\n").unwrap();
-        assert_eq!(
-            Config::load(&path, None, None).err().unwrap().name(),
-            "InvalidJson"
-        );
-        let text = explain(&path).unwrap();
-        assert!(text.starts_with(&path.display().to_string()), "{text}");
-        assert!(text.contains("unknown field `version`"), "{text}");
-        assert!(text.contains("line 3"), "{text}");
+        for (body, reason) in [
+            ("\"version\": 1", "unknown field `version`"),
+            (
+                "\"retry_max\": 17",
+                "integer `17`, expected a whole number in 0..=16",
+            ),
+            ("\"profiles\": {}, \"profiles\": {}", "duplicate key"),
+        ] {
+            std::fs::write(&path, format!("// old format\n{{\n  {body}\n}}\n")).unwrap();
+            let error = Config::load(&path, None).err().unwrap();
+            assert_eq!(error.name(), "InvalidJson");
+            let text = explain(&path).unwrap();
+            assert!(text.starts_with(&path.display().to_string()), "{text}");
+            assert!(text.contains(reason) && text.contains("line 3"), "{text}");
+        }
     }
 }
