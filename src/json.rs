@@ -15,6 +15,11 @@ pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 pub fn value(bytes: &[u8]) -> Result<Value> {
+    Ok(strict(bytes)?)
+}
+
+/// The parse behind `value`, with serde's error and its position.
+pub fn strict(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let value = Node(64).deserialize(&mut decoder)?;
     decoder.end()?;
@@ -112,6 +117,16 @@ pub fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     field(value, name)?
         .as_str()
         .ok_or(Error::new("InvalidResponse"))
+}
+/// A field that is present and not null.
+pub fn present<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value.get(name).filter(|v| !v.is_null())
+}
+/// A text field that may be absent or null.
+pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
+    present(value, name)
+        .map(|v| v.as_str().ok_or(Error::new("InvalidResponse")))
+        .transpose()
 }
 
 #[cfg(test)]

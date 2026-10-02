@@ -1,3 +1,5 @@
+//! Program output: a stdout that stays cancelable on a slow pipe, and JSON
+//! lines or escaped text written to it.
 use crate::{
     cancel,
     error::{Error, Result},
@@ -57,7 +59,7 @@ impl Write for Stdout {
                 return Err(io::Error::last_os_error());
             }
             // Do not use Interrupted here: Write::write_all would retry forever.
-            cancel::check(&cancel::CANCELLED).map_err(|_| io::Error::other("Canceled"))?;
+            cancel::check(&cancel::CANCELLED)?;
         }
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -73,15 +75,7 @@ pub fn json(out: &mut dyn Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn text(out: &mut dyn Write, text: &str) -> Result<()> {
-    let mut start = 0;
-    for (index, ch) in text.char_indices() {
-        if ch.is_control() && ch != '\n' && ch != '\t' {
-            out.write_all(&text.as_bytes()[start..index])?;
-            write!(out, "\\u{{{:x}}}", ch as u32)?;
-            start = index + ch.len_utf8();
-        }
-    }
-    out.write_all(&text.as_bytes()[start..])?;
+    out.write_all(crate::text::escape(text, &['\n', '\t']).as_bytes())?;
     out.flush()?;
     Ok(())
 }
