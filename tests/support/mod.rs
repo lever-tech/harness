@@ -1,8 +1,10 @@
 #![allow(dead_code)]
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
+    fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    path::Path,
     process::{Command, Output, Stdio},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -88,6 +90,37 @@ pub fn read_request(stream: &mut TcpStream) -> Captured {
 pub fn response(body: &str) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
 }
+/// The harness binary run in `dir`, with `HOME` and the XDG directories in it.
+// Unit tests share this module but have no binary.
+#[allow(clippy::option_env_unwrap)]
+pub fn harness(dir: &Path) -> Command {
+    let binary = option_env!("CARGO_BIN_EXE_harness").expect("an integration test");
+    let mut command = Command::new(binary);
+    command
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"));
+    command
+}
+pub fn write(path: &Path, value: impl serde::Serialize) {
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+/// The JSON lines of a file.
+pub fn records(path: &Path) -> Vec<Value> {
+    (fs::read_to_string(path).unwrap().lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+/// A chat completions stream: the text "finished", or `calls`.
+pub fn chat(calls: Option<Value>) -> String {
+    let (delta, reason) = match calls {
+        Some(calls) => (json!({"tool_calls":calls}), "tool_calls"),
+        None => (json!({"content":"finished"}), "stop"),
+    };
+    events(&[json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})])
+        + "data: [DONE]\n\n"
+}
 pub fn events(values: &[Value]) -> String {
     values
         .iter()
@@ -108,21 +141,22 @@ pub fn config(value: Value) -> Value {
         "endpoint",
         "model",
         "wire",
-        "api_key_env",
-        "credential",
+        "api_key_command",
         "auth_dir",
         "max_tokens",
         "reasoning_effort",
         "reasoning_efforts",
         "cost",
         "context_tokens",
+        "compact_soft_tokens",
+        "compact_hard_tokens",
         "extra_body",
     ] {
         if let Some(field) = map.remove(key) {
             profile.insert(key.into(), field);
         }
     }
-    map.insert("profiles".into(), serde_json::json!({"fixture": profile}));
+    map.insert("profiles".into(), json!({"fixture": profile}));
     Value::Object(map)
 }
 

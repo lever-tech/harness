@@ -6,11 +6,11 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
     os::unix::process::CommandExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
-use support::{Peer, events, response};
+use support::{Peer, events, response, write};
 
 struct Pty {
     master: File,
@@ -66,18 +66,18 @@ impl Pty {
                 0
             );
         }
+        let editor = root.join("editor.sh");
+        if !editor.exists() {
+            fs::write(&editor, "printf 'from editor\\n' >> \"$1\"\n").unwrap();
+        }
         let before = termios(&master);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut command = support::harness(root);
         command
             .args(args)
-            .current_dir(root)
-            .env("HOME", root)
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_STATE_HOME", root.join("state"))
             .env("TERM", "xterm-256color")
             .env("PAGER", "cat")
             // The editor is shell text that receives the file as `$1`.
-            .env("VISUAL", "printf 'from editor\\n' >")
+            .env("VISUAL", "sh \"$HOME/editor.sh\"")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
@@ -129,8 +129,8 @@ impl Pty {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             self.read();
-            if let Some(at) = self.output[self.mark..].find(text) {
-                self.mark += at + text.len();
+            if let Some(end) = find(&self.output[self.mark..], text) {
+                self.mark += end;
                 return;
             }
             assert!(
@@ -141,6 +141,17 @@ impl Pty {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    /// Wait for `done`, then match only output that comes after it.
+    fn after(&mut self, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !done() {
+            self.read();
+            assert!(Instant::now() < deadline, "condition not met");
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.read();
+        self.mark = self.output.len();
+    }
     /// Wait until the latest complete redraw shows no running turn.
     fn idle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -148,9 +159,15 @@ impl Pty {
             self.read();
             let frame = self.output.rsplit("\x1b[?25l").next().unwrap_or("");
             if frame.contains("\x1b[?25h")
-                && ![" · working", " · thinking", " · retrying", " · canceling"]
-                    .iter()
-                    .any(|activity| frame.contains(activity))
+                && ![
+                    " · working",
+                    " · thinking",
+                    " · retrying",
+                    " · compacting",
+                    " · cancelling",
+                ]
+                .iter()
+                .any(|activity| find(frame, activity).is_some())
             {
                 self.mark = self.output.len();
                 return;
@@ -176,6 +193,10 @@ impl Pty {
             "bracketed paste not restored"
         );
         assert!(
+            self.output.contains("\x1b[<1u"),
+            "keyboard protocol not restored"
+        );
+        assert!(
             !self.output.contains("\x1b[?1049h"),
             "the UI must stay in the normal screen"
         );
@@ -198,7 +219,12 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // A process exits only once its terminal output is read.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            self.read();
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 fn termios(file: &File) -> libc::termios {
@@ -208,9 +234,6 @@ fn termios(file: &File) -> libc::termios {
         assert_eq!(libc::tcgetattr(file.as_raw_fd(), &mut result), 0);
         result
     }
-}
-fn write(path: &Path, value: Value) {
-    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 fn configure(root: &Path, endpoint: &str) {
     let dir = root.join("config/harness");
@@ -270,22 +293,34 @@ fn session_id(path: &Path) -> String {
     path.file_name().unwrap().to_str().unwrap().to_owned()
 }
 fn log(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path.join("conversation.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-fn inspect(path: &Path) -> std::process::Output {
-    support::output(
-        Command::new(env!("CARGO_BIN_EXE_harness"))
-            .args(["session", "inspect"])
-            .arg(path),
-    )
+    support::records(&path.join("conversation.jsonl"))
 }
 
 /// A fresh session is ready once its first redraw is out.
-const READY: &str = "session /";
+/// Where `text` ends in `output`. Color and style codes between its
+/// characters are skipped, unless `text` has escapes of its own.
+fn find(output: &str, text: &str) -> Option<usize> {
+    if text.contains('\x1b') {
+        return output.find(text).map(|at| at + text.len());
+    }
+    let (mut plain, mut ends) = (String::new(), Vec::new());
+    let mut at = 0;
+    while let Some(ch) = output[at..].chars().next() {
+        let code = output[at..].strip_prefix("\x1b[").and_then(|rest| {
+            let length = rest.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+            rest[length..].starts_with('m').then_some(length + 3)
+        });
+        if let Some(length) = code {
+            at += length;
+            continue;
+        }
+        at += ch.len_utf8();
+        plain.push(ch);
+        ends.extend(std::iter::repeat_n(at, ch.len_utf8()));
+    }
+    plain.find(text).map(|start| ends[start + text.len() - 1])
+}
+const READY: &str = "enter sends";
 
 #[test]
 fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
@@ -308,10 +343,9 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
     tui.send(b"request\r");
-    tui.until("? run this command once?");
-    tui.until("mkdir once");
-    tui.until("timeout 2000 ms");
-    tui.until("? y runs once");
+    tui.until("? mkdir once");
+    tui.until("timeout 2s");
+    tui.until("y runs it once");
     // Paste and keys typed right after the question cannot answer it.
     tui.send(b"\x1b[200~y\r\x1b[201~y");
     thread::sleep(Duration::from_millis(200));
@@ -321,8 +355,10 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
     thread::sleep(Duration::from_millis(600));
     tui.send(b"y");
-    tui.until("approved once");
-    tui.until("? run this command once?");
+    // Redraws each second repeat the first question: match only what
+    // follows the run.
+    tui.after(|| tmp.path().join("once").is_dir());
+    tui.until("? mkdir once");
     assert!(tmp.path().join("once").is_dir());
     assert!(path.join("tool-0.bin").is_file());
     assert!(
@@ -335,8 +371,8 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     );
     thread::sleep(Duration::from_millis(600));
     tui.send(b"n");
-    tui.until("  denied");
-    tui.until("? run this command once?");
+    tui.until("$ mkdir once  not run: the user declined");
+    tui.until("? touch never");
     thread::sleep(Duration::from_millis(600));
     tui.send(b"n");
     tui.until("approval completed");
@@ -350,19 +386,18 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     assert_eq!(policies.len(), 3);
     assert_eq!(policies[0]["decision"]["action"], "ask");
     assert_eq!(policies[0]["approval"], "allow_once");
-    assert!(policies[0]["not_executed"].is_null());
-    for record in &policies[1..] {
-        assert_eq!(record["approval"], "deny");
-        assert_eq!(record["not_executed"], "denied");
-    }
-    assert!(inspect(&path).status.success());
+    assert!(policies[1..].iter().all(|v| v["approval"] == "deny"));
+    let statuses: Vec<_> = (records.iter())
+        .filter_map(|v| v["message"]["result"]["status"].as_str())
+        .collect();
+    assert_eq!(statuses, ["exited", "declined", "declined"]);
     let original = fs::read(path.join("conversation.jsonl")).unwrap();
     let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
     reopened.until("approval completed");
     reopened.until(READY);
     reopened.idle();
     assert!(
-        !reopened.output.contains("? y runs once"),
+        !reopened.output.contains("y runs it once"),
         "history is not a live permission request"
     );
     reopened.send(b"\x04");
@@ -370,19 +405,10 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     assert_eq!(fs::read(path.join("conversation.jsonl")).unwrap(), original);
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
-    assert!(String::from_utf8_lossy(&requests[1].body).contains("denied"));
-    // Even an edited historical approval cannot override a recorded deny.
-    let mut tampered = records;
-    tampered.iter_mut().find(|v| v["type"] == "policy").unwrap()["decision"]["action"] =
-        "deny".into();
-    let text = tampered
-        .iter()
-        .map(|v| format!("{v}\n"))
-        .collect::<String>();
-    fs::write(path.join("conversation.jsonl"), text).unwrap();
-    let rejected = inspect(&path);
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("InvalidApproval"));
+    let body = String::from_utf8_lossy(&requests[1].body);
+    assert!(body.contains("not run: the user declined"));
+    // An approved call looks like any other to the model.
+    assert!(!body.contains("approv"), "{body}");
 }
 
 #[test]
@@ -401,13 +427,13 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         let mut tui = Pty::start(tmp.path(), &[]);
         tui.until(READY);
         tui.send(b"request\r");
-        tui.until("? y runs once");
+        tui.until("y runs it once");
         let path = session_path(tmp.path());
         match action {
             "ctrl-c" | "esc" => {
-                // Canceling needs no guard delay.
+                // Cancelling needs no guard delay.
                 tui.send(if action == "esc" { b"\x1b" } else { b"\x03" });
-                tui.until("turn failed: Canceled");
+                tui.until("cancelled · ");
                 tui.idle();
                 tui.send(b"\x04");
                 tui.finish(0);
@@ -430,10 +456,10 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         let policies: Vec<_> = records.iter().filter(|v| v["type"] == "policy").collect();
         assert_eq!(policies.len(), 2, "{action}");
         assert_eq!(policies[0]["approval"], "cancelled");
-        assert!(policies.iter().all(|v| v["not_executed"] == "not_executed"));
-        let report = inspect(&path);
-        assert!(report.status.success());
-        assert!(String::from_utf8_lossy(&report.stdout).contains("\"interrupted_calls\":0"));
+        let statuses: Vec<_> = (records.iter())
+            .filter_map(|v| v["message"]["result"]["status"].as_str())
+            .collect();
+        assert_eq!(statuses, ["not_run", "not_run"], "{action}");
         assert_eq!(peer.finish().len(), 1);
     }
 }
@@ -453,13 +479,13 @@ fn policy_deny_never_offers_an_override() {
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
     tui.turn("request", "denied as requested");
-    assert!(!tui.output.contains("? y runs once"));
+    assert!(!tui.output.contains("y runs it once"));
     assert!(!tmp.path().join("never").exists());
     tui.send(b"\x04");
     tui.finish(0);
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
-    assert!(String::from_utf8_lossy(&requests[1].body).contains("denied"));
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("not run: denied by policy"));
 }
 
 #[test]
@@ -476,7 +502,9 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until(READY);
     // Bracketed paste must not submit the embedded newline.
     tui.send(b"\x1b[200~hello\nworld\x1b[201~");
-    tui.until("world");
+    // Shift-Enter, as the kitty keyboard protocol sends it, adds a newline.
+    tui.send(b"\x1b[13;2u!");
+    tui.until("!");
     assert!(
         !tmp.path()
             .join("state/harness/sessions")
@@ -485,23 +513,25 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
             .any(|_| true)
     );
     tui.send(b"\r");
-    tui.until("> hello");
+    tui.until("› hello");
     tui.until("Checking.");
     tui.until("$ for w in top");
-    tui.until("exit 0 · 4 lines · :out 0");
+    tui.until("  4 lines · :out 0");
     tui.until("d-row");
     tui.until("**plain reply**");
     // Each turn ends with its time, tokens, and cost.
     tui.until("s · 2k in, 200 out · ~$0.0024");
-    tui.until("ctx 1.1k/10k · ~$0.0024");
+    tui.until("1.1k/10k ctx · ~$0.0024");
     tui.idle();
     // Only the tail is shown; `:out` pages the whole output.
     assert!(!tui.output.contains("top-row"));
-    tui.send(b"\x1b:out\r");
+    tui.send(b":out\r");
     tui.until("top-row");
+    // Bracketed paste comes back on with raw mode, once the pager is done.
+    tui.until("\x1b[?2004h");
     tui.idle();
-    // `v` edits the prompt in $VISUAL; Enter in Normal mode sends it.
-    tui.send(b"v");
+    // Esc edits the conversation and the prompt in $VISUAL; Enter sends.
+    tui.send(b"\x1b");
     tui.until("from editor");
     tui.idle();
     tui.send(b"\r");
@@ -519,12 +549,12 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     );
     let captured = peer.finish();
     assert_eq!(captured.len(), 3);
-    assert!(String::from_utf8_lossy(&captured[0].body).contains("hello\\nworld"));
+    assert!(String::from_utf8_lossy(&captured[0].body).contains("hello\\nworld\\n!"));
     assert!(String::from_utf8_lossy(&captured[2].body).contains("plain reply"));
     assert!(String::from_utf8_lossy(&captured[2].body).contains("\"from editor\""));
     let before = fs::read(session.join("conversation.jsonl")).unwrap();
     let mut reopened = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
-    reopened.until("> hello");
+    reopened.until("› hello");
     reopened.until("second reply");
     reopened.until("~$0.0036");
     reopened.idle();
@@ -555,7 +585,7 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
             tui.finish(130);
         } else {
             tui.send(b"\x03");
-            tui.until("turn failed: Canceled");
+            tui.until("cancelled · ");
             tui.idle();
             tui.send(b"\x04");
             tui.finish(0);
@@ -596,12 +626,14 @@ fn profile_command_switches_models_and_sessions() {
     tui.until("* first");
     tui.until("  second");
     tui.send(b":profile second\r");
-    tui.until("profile second · new session");
+    tui.until("profile second");
+    tui.until("new session");
     tui.turn("two", "second reply");
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
     // A routing change starts a new session; the old one stays on disk.
     tui.send(b":profile first\r");
-    tui.until("profile first · new session");
+    tui.until("profile first");
+    tui.until("new session");
     tui.turn("three", "third reply");
     tui.send(b"\x04");
     tui.finish(0);
@@ -648,9 +680,89 @@ fn rewind_drops_the_last_prompt_and_returns_it_for_editing() {
     assert!(
         log(&session)
             .iter()
-            .any(|r| r == &json!({"type":"rewind","turns":1}))
+            .any(|r| r == &json!({"type":"edit","messages":[0,1,2]}))
     );
-    assert!(String::from_utf8_lossy(&inspect(&session).stdout).contains("\"turns\":2"));
+}
+
+#[test]
+fn compact_command_keeps_only_its_prompt_and_the_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(None, "the summary"),
+        chat(None, "beta reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b":compact\r");
+    tui.until("NothingToCompact");
+    tui.turn("alpha", "alpha reply");
+    tui.send(b":compact keep names\r");
+    tui.until("compacted: 2 messages removed");
+    tui.idle();
+    tui.turn("beta", "beta reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    let last = String::from_utf8_lossy(&requests[2].body);
+    assert!(last.contains("keep names") && last.contains("the summary"));
+    assert!(!last.contains("alpha"), "{last}");
+}
+
+#[test]
+fn escape_edits_the_whole_conversation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(None, "beta reply"),
+        chat(None, "gamma reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.turn("alpha", "alpha reply");
+    tui.turn("beta", "beta reply");
+    let editor = tmp.path().join("editor.sh");
+    // Text without blocks is discarded, even when the editor repeats it.
+    fs::write(&editor, "printf 'nothing\\n' > \"$1\"\n").unwrap();
+    tui.send(b"\x1b");
+    tui.until("edit discarded");
+    // A mistake reopens the text with the problem on top; the same text
+    // again gives up.
+    fs::write(&editor, "printf '::: user 1\\n' > \"$1\"\n").unwrap();
+    tui.send(b"\x1b");
+    tui.until("edit discarded");
+    let session = session_path(tmp.path());
+    assert!(!log(&session).iter().any(|r| r["type"] == "edit"));
+    fs::write(
+        &editor,
+        "sed -e 's/^alpha$/ALPHA/' -e 's/^beta reply$/BETA/' \"$1\" > \"$1.new\"\n\
+         mv \"$1.new\" \"$1\"\nprintf 'gamma\\n' >> \"$1\"\n",
+    )
+    .unwrap();
+    tui.send(b"\x1b");
+    tui.until("edited: 2 changed");
+    tui.idle();
+    tui.send(b"\r");
+    tui.until("gamma reply");
+    tui.idle();
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    let contents: Vec<_> = body["messages"].as_array().unwrap()[1..]
+        .iter()
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents, ["ALPHA", "alpha reply", "beta", "BETA", "gamma"]);
+    let edit = log(&session)
+        .into_iter()
+        .find(|r| r["type"] == "edit")
+        .unwrap();
+    assert_eq!(edit["messages"][0], 0);
+    assert_eq!(edit["messages"][1]["content"], "ALPHA");
+    assert_eq!(edit["messages"][2], 2);
 }
 
 #[test]
@@ -742,13 +854,14 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
         .find(|path| session_cwd(path) != project_text)
         .unwrap()
         .clone();
-    // `:sessions` lists newest first without loading history.
+    // `:resume` lists newest first without loading history.
     let mut picker = Pty::start(tmp.path(), &[]);
     picker.until(READY);
     picker.idle();
-    picker.send(b":sessions\r");
-    picker.until(&format!(" 1  {project_text}  fixture  {}", session_id(&b)));
-    picker.until(&format!(" 2  {}", tmp.path().to_str().unwrap()));
+    picker.send(b":resume\r");
+    // The short id, and the cwd under the test's HOME.
+    picker.until(&format!(" 1  {}  ~/project  fixture", &session_id(&b)[..8]));
+    picker.until(&format!(" 2  {}  ~  fixture", &session_id(&a)[..8]));
     picker.idle();
     assert!(
         !picker.output.contains("beta reply"),
@@ -807,10 +920,7 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
 #[test]
 fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
     let tmp = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
-        .env("HOME", tmp.path())
-        .output()
-        .unwrap();
+    let output = support::harness(tmp.path()).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("TuiRequiresTerminal"));
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -854,9 +964,10 @@ fn reasoning_is_shown_dim_on_request_and_sent_back() {
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
-    tui.send(b":set reasoning\r");
+    tui.send(b":reasoning\r");
+    tui.until("reasoning shown");
     tui.send(b"think\r");
-    tui.until("\x1b[2mweighing options");
+    tui.until("\x1b[38;5;8mweighing options");
     tui.until("chosen answer");
     tui.idle();
     // The trace is stored with the assistant message and echoed back on the
@@ -902,9 +1013,10 @@ fn profile_default_and_effort_command_change_requests() {
     tui.send(b":effort\r");
     tui.until("* medium");
     tui.send(b":effort low\r");
-    tui.until("fixture · low");
+    tui.until("effort low");
+    tui.until("fixture low");
     tui.turn("two", "two reply");
-    tui.send(b":effort off\r");
+    tui.send(b":effort default\r");
     tui.turn("three", "three reply");
     tui.send(b"\x04");
     tui.finish(0);
@@ -1007,8 +1119,8 @@ fn effort_allowlist_bounds_the_list_and_cost_uses_cache_rates() {
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
     tui.send(b"one\r");
-    // 600 uncached * 1 + 400 read * 0.5 + 100 out * 2 = $0.0010.
-    tui.until("~$0.0010");
+    // 600 uncached * 1 + 400 read * 0.5 + 100 out * 2 = $0.001.
+    tui.until("~$0.001");
     tui.idle();
     let start = tui.output.len();
     tui.send(b":effort\r");

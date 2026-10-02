@@ -1,100 +1,53 @@
 mod support;
-use serde_json::json;
-use std::{
-    fs,
-    io::Write,
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        process::CommandExt,
-    },
-    path::Path,
-    process::Command,
-};
-use support::{Peer, output};
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use support::{Peer, harness, output, write};
 
 const KEY: &str = "sk-or-synthetic-secret";
-const ENDPOINT: &str = "https://provider.invalid/v1/chat/completions";
 
-fn command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_harness"))
+/// `dir/config.json` with the fields of `file`, and a deny-all
+/// `dir/policy.json`.
+fn configure(dir: &Path, file: Value) {
+    let mut config = json!({"allow_http":true,"policy":"policy.json","cwd":"."});
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(file.as_object().unwrap().clone());
+    write(&dir.join("config.json"), config);
+    let policy = json!({"version":1,"fallback":"deny","fragments":[]});
+    write(&dir.join("policy.json"), policy);
 }
-
-fn write(path: &Path, bytes: &[u8], mode: u32) {
-    let mut file = fs::File::create(path).unwrap();
-    file.write_all(bytes).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-fn private_dir(path: &Path) {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-fn credential_store(state: &Path, keys: &serde_json::Value) {
-    let dir = state.join("harness/credentials");
-    private_dir(&dir);
-    write(&dir.join("lock"), b"", 0o600);
-    write(
-        &dir.join("keys.json"),
-        serde_json::to_vec(keys).unwrap().as_slice(),
-        0o600,
-    );
-}
-
-#[test]
-fn auth_add_without_a_controlling_terminal_fails_before_writing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut command = command();
+/// `harness run` in `dir` with its configuration and `dir/session`.
+fn run(dir: &Path) -> Command {
+    let mut command = harness(dir);
+    command.args(["run", "--config", "config.json", "--session", "session"]);
     command
-        .args(["auth", "add", "provider", "--endpoint", ENDPOINT])
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-        .env("XDG_STATE_HOME", tmp.path().join("state"));
-    // SAFETY: setsid has no arguments and no memory side effects; the child may
-    // only call async-signal-safe functions between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let output = output(&mut command);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("TerminalRequired"), "{stderr}");
-    assert!(!tmp.path().join("state/harness/credentials").exists());
+}
+fn finished() -> Vec<Vec<u8>> {
+    vec![support::response(&support::chat(None))]
+}
+fn sent(peer: Peer) -> Value {
+    serde_json::from_slice(&peer.finish()[0].body).unwrap()
 }
 
 #[test]
 fn init_writes_an_ask_only_starter_and_never_overwrites() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("config/harness");
-    let init = || {
-        output(
-            command()
-                .arg("init")
-                .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-                .env("XDG_STATE_HOME", tmp.path().join("state")),
-        )
-    };
+    let init = || output(harness(tmp.path()).arg("init"));
     let first = init();
     support::succeeded(&first);
-    assert!(String::from_utf8_lossy(&first.stdout).contains("harness auth add main"));
+    assert!(String::from_utf8_lossy(&first.stdout).contains("api_key_command"));
     let written = fs::read(dir.join("config.json")).unwrap();
     for name in ["config.json", "policy.json"] {
         let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{name}");
     }
-    let policy = output(command().args([
+    let policy = output(harness(tmp.path()).args([
         "policy",
         "check",
         "--policy",
-        dir.join("policy.json").to_str().unwrap(),
+        "config/harness/policy.json",
         "--command",
         "pwd",
     ]));
@@ -109,64 +62,22 @@ fn init_writes_an_ask_only_starter_and_never_overwrites() {
 }
 
 #[test]
-fn run_resolves_the_stored_credential_for_inference() {
+fn run_sends_the_key_the_command_prints() {
     let tmp = tempfile::tempdir().unwrap();
-    let state = tmp.path().join("state");
-    let body = format!(
-        "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":{"content":"finished"},"finish_reason":"stop"}]})
+    let peer = Peer::start(finished());
+    let profile = json!({"endpoint":peer.url,"model":"test-model","api_key_command":"printenv SYNTHETIC_KEY"});
+    configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+    let output = output(
+        run(tmp.path())
+            .args(["--prompt", "Say finished.", "--json"])
+            .env("SYNTHETIC_KEY", KEY),
     );
-    let peer = Peer::start(vec![support::response(&body)]);
-    credential_store(
-        &state,
-        &json!({"version":2,"providers":{"openrouter":{"key":KEY,"endpoint":peer.url}}}),
-    );
-    let config = tmp.path().join("config.json");
-    let session = tmp.path().join("session");
-    write(
-        &config,
-        serde_json::to_vec(&json!({
-            "profiles":{"fixture":{
-                "endpoint":peer.url,
-                "model":"test-model",
-                "credential":"openrouter"
-            }},
-            "allow_http":true,
-            "policy":"policy.json",
-            "cwd":"."
-        }))
-        .unwrap()
-        .as_slice(),
-        0o600,
-    );
-    write(
-        &tmp.path().join("policy.json"),
-        br#"{"version":1,"fallback":"deny","fragments":[]}"#,
-        0o600,
-    );
-    let mut command = command();
-    command
-        .args([
-            "run",
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            session.to_str().unwrap(),
-            "--prompt",
-            "Say finished.",
-            "--json",
-        ])
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_CONFIG_HOME", tmp.path().join("config"));
-    let output = output(&mut command);
     assert_eq!(output.status.code(), Some(0));
     let captured = peer.finish();
+    let head = &captured[0].head;
     assert!(
-        captured[0]
-            .head
-            .contains(&format!("authorization: Bearer {KEY}")),
-        "{}",
-        captured[0].head
+        head.contains(&format!("authorization: Bearer {KEY}")),
+        "{head}"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"outcome\":\"completed\""), "{stdout}");
@@ -176,54 +87,15 @@ fn run_resolves_the_stored_credential_for_inference() {
 #[test]
 fn run_merges_extra_body_into_the_request() {
     let tmp = tempfile::tempdir().unwrap();
-    let body = format!(
-        "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":{"content":"finished"},"finish_reason":"stop"}]})
-    );
-    let peer = Peer::start(vec![support::response(&body)]);
-    let config = tmp.path().join("config.json");
-    let session = tmp.path().join("session");
-    write(
-        &config,
-        serde_json::to_vec(&json!({
-            "profiles":{"fixture":{
-                "endpoint":peer.url,
-                "model":"test-model",
-                "extra_body":{
-                    "provider":{"only":["inference-net"],"allow_fallbacks":false},
-                    "metadata":{"trace":"t"}
-                }
-            }},
-            "allow_http":true,
-            "policy":"policy.json",
-            "cwd":"."
-        }))
-        .unwrap()
-        .as_slice(),
-        0o600,
-    );
-    write(
-        &tmp.path().join("policy.json"),
-        br#"{"version":1,"fallback":"deny","fragments":[]}"#,
-        0o600,
-    );
-    let mut command = command();
-    command
-        .args([
-            "run",
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            session.to_str().unwrap(),
-            "--prompt",
-            "Say finished.",
-            "--json",
-        ])
-        .env("XDG_STATE_HOME", tmp.path().join("state"));
-    let output = output(&mut command);
-    support::succeeded(&output);
-    let captured = peer.finish();
-    let sent: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
+    let peer = Peer::start(finished());
+    let extra = json!({
+        "provider":{"only":["inference-net"],"allow_fallbacks":false},
+        "metadata":{"trace":"t"}
+    });
+    let profile = json!({"endpoint":peer.url,"model":"test-model","extra_body":extra});
+    configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+    support::succeeded(&output(run(tmp.path()).args(["--prompt", "Say finished."])));
+    let sent = sent(peer);
     assert_eq!(sent["model"], "test-model");
     assert_eq!(sent["provider"]["only"][0], "inference-net");
     assert_eq!(sent["provider"]["allow_fallbacks"], false);
@@ -231,168 +103,34 @@ fn run_merges_extra_body_into_the_request() {
 }
 
 #[test]
-fn run_without_a_stored_credential_fails_without_contacting_the_network() {
+fn run_with_a_failing_key_command_fails_before_the_session_or_network() {
     let tmp = tempfile::tempdir().unwrap();
-    let state = tmp.path().join("state");
-    credential_store(&state, &json!({"version":2,"providers":{}}));
-    let config = tmp.path().join("config.json");
-    let session = tmp.path().join("session");
-    write(
-        &config,
-        serde_json::to_vec(&json!({
-            "profiles":{"fixture":{
-                "endpoint":"http://127.0.0.1:9/chat/completions",
-                "model":"test-model",
-                "credential":"openrouter"
-            }},
-            "allow_http":true,
-            "policy":"policy.json",
-            "cwd":"."
-        }))
-        .unwrap()
-        .as_slice(),
-        0o600,
-    );
-    write(
-        &tmp.path().join("policy.json"),
-        br#"{"version":1,"fallback":"deny","fragments":[]}"#,
-        0o600,
-    );
-    let mut command = command();
-    command
-        .args([
-            "run",
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            session.to_str().unwrap(),
-            "--prompt",
-            "Hello.",
-        ])
-        .env("XDG_STATE_HOME", &state);
-    let output = output(&mut command);
+    let profile = json!({"endpoint":"http://127.0.0.1:9/chat/completions","model":"test-model","api_key_command":"exit 1"});
+    configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+    let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("MissingCredential"), "{stderr}");
-}
-
-#[test]
-fn run_refuses_a_stored_credential_for_another_origin() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state = tmp.path().join("state");
-    credential_store(
-        &state,
-        &json!({"version":2,"providers":{"provider":{"key":KEY,"endpoint":"http://127.0.0.1:1/v1/chat/completions"}}}),
-    );
-    let config = tmp.path().join("config.json");
-    let session = tmp.path().join("session");
-    write(
-        &config,
-        serde_json::to_vec(&json!({
-            "profiles":{"fixture":{
-                "endpoint":"http://127.0.0.1:9/chat/completions",
-                "model":"test-model",
-                "credential":"provider"
-            }},
-            "allow_http":true,
-            "policy":"policy.json",
-            "cwd":"."
-        }))
-        .unwrap()
-        .as_slice(),
-        0o600,
-    );
-    write(
-        &tmp.path().join("policy.json"),
-        br#"{"version":1,"fallback":"deny","fragments":[]}"#,
-        0o600,
-    );
-    let mut command = command();
-    command
-        .args([
-            "run",
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            session.to_str().unwrap(),
-            "--prompt",
-            "Hello.",
-        ])
-        .env("XDG_STATE_HOME", &state);
-    let output = output(&mut command);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("CredentialEndpointMismatch"), "{stderr}");
+    assert!(stderr.contains("ApiKeyCommandFailed"), "{stderr}");
+    assert!(!tmp.path().join("session").exists());
 }
 
 #[test]
 fn profile_selection_is_explicit_and_unknown_profiles_fail() {
     let tmp = tempfile::tempdir().unwrap();
-    let body = format!(
-        "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":{"content":"finished"},"finish_reason":"stop"}]})
+    let peer = Peer::start(finished());
+    configure(
+        tmp.path(),
+        json!({"default":"first","profiles":{
+            "first":{"endpoint":peer.url,"model":"model-first"},
+            "second":{"endpoint":peer.url,"model":"model-second"}
+        }}),
     );
-    let peer = Peer::start(vec![support::response(&body)]);
-    let config = tmp.path().join("config.json");
-    let session = tmp.path().join("session");
-    write(
-        &config,
-        serde_json::to_vec(&json!({
-            "default":"first",
-            "profiles":{
-                "first":{"endpoint":peer.url,"model":"model-first"},
-                "second":{"endpoint":peer.url,"model":"model-second"}
-            },
-            "allow_http":true,
-            "policy":"policy.json",
-            "cwd":"."
-        }))
-        .unwrap()
-        .as_slice(),
-        0o600,
-    );
-    write(
-        &tmp.path().join("policy.json"),
-        br#"{"version":1,"fallback":"deny","fragments":[]}"#,
-        0o600,
-    );
-    let mut run_command = command();
-    run_command
-        .args([
-            "run",
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            session.to_str().unwrap(),
-            "--profile",
-            "second",
-            "--prompt",
-            "Say finished.",
-            "--json",
-        ])
-        .env("XDG_STATE_HOME", tmp.path().join("state"));
-    let run_output = output(&mut run_command);
-    support::succeeded(&run_output);
-    let captured = peer.finish();
-    let sent: serde_json::Value = serde_json::from_slice(&captured[0].body).unwrap();
-    assert_eq!(sent["model"], "model-second");
+    let second = output(run(tmp.path()).args(["--profile", "second", "--prompt", "Say finished."]));
+    support::succeeded(&second);
+    assert_eq!(sent(peer)["model"], "model-second");
 
-    let mut missing = command();
-    missing
-        .args([
-            "run",
-            "--config",
-            config.to_str().unwrap(),
-            "--session",
-            tmp.path().join("other").to_str().unwrap(),
-            "--profile",
-            "absent",
-            "--prompt",
-            "Hello.",
-        ])
-        .env("XDG_STATE_HOME", tmp.path().join("state"));
-    let missing_output = output(&mut missing);
-    assert_eq!(missing_output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&missing_output.stderr);
+    let missing = output(run(tmp.path()).args(["--profile", "absent", "--prompt", "Hello."]));
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("UnknownProfile"), "{stderr}");
 }
