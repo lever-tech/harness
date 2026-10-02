@@ -24,8 +24,17 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Lets `Read` and `Write` adapters fail with a name that survives `?`.
+impl From<Error> for io::Error {
+    fn from(error: Error) -> Self {
+        io::Error::other(error)
+    }
+}
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
+        if let Some(inner) = error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+            return *inner;
+        }
         Self(match error.kind() {
             io::ErrorKind::NotFound => "FileNotFound",
             io::ErrorKind::AlreadyExists => "PathAlreadyExists",

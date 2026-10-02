@@ -1,4 +1,5 @@
-//! Small Unix file primitives. Auth and session stores retain distinct guarantees.
+//! Unix file primitives: bounded reads, paths, and private files that never
+//! follow links. Auth and session stores keep distinct guarantees.
 use crate::{
     cancel::{self, Flag},
     error::{Error, Result},
@@ -12,7 +13,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -26,23 +27,10 @@ impl Store {
     pub fn open(path: &Path, create: bool, flag: &Flag) -> Result<Self> {
         cancel::check(flag)?;
         if create {
-            let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-            match fs::DirBuilder::new().mode(0o700).create(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
+            create_dir(path)?;
         }
         let dir = Directory::open(path)?;
-        let held = match dir.file("lock", create, true) {
-            Ok(file) => file,
-            Err(e) if create && e.name() == "PathAlreadyExists" => dir.file("lock", false, true)?,
-            Err(e) => return Err(e),
-        };
+        let held = dir.file("lock", if create { Open::Either } else { Open::Write })?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while !lock(&held, true)? {
             if Instant::now() >= deadline {
@@ -55,21 +43,14 @@ impl Store {
     }
     /// The file's bytes, or `None` if it does not exist.
     pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-        let file = match self.dir.file(name, false, false) {
-            Ok(file) => file,
-            Err(e) if e.name() == "FileNotFound" => return Ok(None),
-            Err(e) => return Err(e),
+        let Some(file) = missing(self.dir.file(name, Open::Read))? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-        if bytes.len() > limit {
-            return Err(Error::new("CredentialLimit"));
-        }
-        Ok(Some(bytes))
+        read_all(file, limit).map(Some)
     }
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let temporary = format!("{name}-{}.tmp", random()?);
-        let mut file = self.dir.file(&temporary, true, true)?;
+        let mut file = self.dir.file(&temporary, Open::New)?;
         let result: Result<()> = (|| {
             file.write_all(bytes)?;
             file.write_all(b"\n")?;
@@ -81,10 +62,90 @@ impl Store {
         result
     }
 }
+/// A private directory and any missing parents.
+pub fn create_dir(path: &Path) -> Result<()> {
+    Ok(fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?)
+}
+/// A new private file holding `bytes`. Never replaces an existing one.
+pub fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    Ok(file.write_all(bytes)?)
+}
 pub fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| Error::new("RandomFailed"))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// `None` where the file does not exist.
+pub fn missing<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error) if error.name() == "FileNotFound" => Ok(None),
+        result => result.map(Some),
+    }
+}
+/// All of `reader`, failing with `InputLimit` past `limit` bytes.
+pub fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::new("InputLimit"));
+    }
+    Ok(bytes)
+}
+/// A regular UTF-8 file of at most `limit` bytes. Unlike `Directory`, it may be
+/// any user's file: config, policy, prompt, CA bundle.
+pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new("NotRegularFile"));
+    }
+    let bytes = read_all(file, limit)?;
+    std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
+    Ok(bytes)
+}
+/// `path` against `base`, with `.` and `..` folded away lexically.
+pub fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().is_empty() || path.as_os_str().as_bytes().contains(&0) {
+        return Err(Error::new("InvalidPath"));
+    }
+    let mut result = PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    Ok(result)
+}
+/// `path` against the current directory.
+pub fn absolute(path: &Path) -> Result<PathBuf> {
+    resolve(&std::env::current_dir()?, path)
+}
+
+/// How `Directory::file` opens a name.
+pub enum Open {
+    Read,
+    Write,
+    /// Create; fail if it exists.
+    New,
+    /// Open, or create if missing.
+    Either,
 }
 
 pub struct Directory(File);
@@ -101,20 +162,17 @@ impl Directory {
         check(&file, true)?;
         Ok(Self(file))
     }
-    pub fn file(&self, name: &str, create: bool, writable: bool) -> Result<File> {
+    pub fn file(&self, name: &str, open: Open) -> Result<File> {
         let name = name_c(name)?;
         let flags = libc::O_CLOEXEC
             | libc::O_NOFOLLOW
             | libc::O_NONBLOCK
-            | if writable {
-                libc::O_RDWR
-            } else {
-                libc::O_RDONLY
-            }
-            | if create {
-                libc::O_CREAT | libc::O_EXCL
-            } else {
-                0
+            | match open {
+                Open::Read => libc::O_RDONLY,
+                Open::Write => libc::O_RDWR,
+                Open::New => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                // `check` still rejects a file someone else made or linked.
+                Open::Either => libc::O_RDWR | libc::O_CREAT,
             };
         // SAFETY: owned directory descriptor, validated NUL-terminated single component.
         let fd = unsafe {
