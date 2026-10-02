@@ -1,12 +1,12 @@
 //! Ordered, caller-owned command-text rules. This gate is not a sandbox.
 use crate::{
-    config::valid_text,
+    conversation::{self, Status},
     error::{Error, Result},
-    json,
+    file, json, text,
 };
 use regex_lite::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -25,17 +25,13 @@ pub enum Approval {
 }
 
 /// Shared by execution and transcript validation. Approval cannot override deny.
-pub fn skip_reason(
-    action: Option<Action>,
-    approval: Option<Approval>,
-) -> Result<Option<&'static str>> {
+pub fn skip_reason(action: Option<Action>, approval: Option<Approval>) -> Result<Option<Status>> {
     match (action, approval) {
         (Some(Action::Allow), None) | (Some(Action::Ask), Some(Approval::AllowOnce)) => Ok(None),
-        (Some(Action::Deny), None) | (Some(Action::Ask), Some(Approval::Deny)) => {
-            Ok(Some("denied"))
-        }
-        (None, None) | (Some(Action::Ask), Some(Approval::Cancelled)) => Ok(Some("not_executed")),
-        (Some(Action::Ask), None) => Ok(Some("approval_required")),
+        (Some(Action::Deny), None) => Ok(Some(Status::Denied)),
+        (Some(Action::Ask), Some(Approval::Deny)) => Ok(Some(Status::Declined)),
+        (None, None) | (Some(Action::Ask), Some(Approval::Cancelled)) => Ok(Some(Status::NotRun)),
+        (Some(Action::Ask), None) => Ok(Some(Status::ApprovalRequired)),
         _ => Err(Error::new("InvalidApproval")),
     }
 }
@@ -66,12 +62,16 @@ pub struct Decision {
     pub rule: Option<usize>,
     pub pattern: Option<String>,
 }
+/// Rules in order, each with the decision it gives when its pattern matches.
 pub struct Policy {
-    document: Document,
-    patterns: Vec<Regex>,
+    fallback: Action,
+    rules: Vec<(Regex, Decision)>,
 }
 
 impl Policy {
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::new(&file::read(path, 1024 * 1024)?)
+    }
     pub fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 1024 * 1024 {
             return Err(Error::new("PolicyLimit"));
@@ -91,53 +91,48 @@ impl Policy {
             return Err(Error::new("PolicyLimit"));
         }
         let mut names = HashSet::new();
-        let mut patterns = Vec::new();
+        let mut rules = Vec::new();
         for fragment in &document.fragments {
-            if !valid_text(&fragment.name, 128) || !names.insert(&fragment.name) {
+            if !text::valid(&fragment.name, 128) || !names.insert(&fragment.name) {
                 return Err(Error::new("InvalidFragment"));
             }
-            for rule in &fragment.rules {
+            for (index, rule) in fragment.rules.iter().enumerate() {
                 if rule.pattern.len() > 8192 {
                     return Err(Error::new("PatternLimit"));
                 }
-                patterns.push(
-                    RegexBuilder::new(&rule.pattern)
-                        .size_limit(128 * 1024)
-                        .nest_limit(64)
-                        .build()
-                        .map_err(|_| Error::new("InvalidPattern"))?,
-                );
+                let regex = RegexBuilder::new(&rule.pattern)
+                    .size_limit(128 * 1024)
+                    .nest_limit(64)
+                    .build()
+                    .map_err(|_| Error::new("InvalidPattern"))?;
+                let decision = Decision {
+                    action: rule.action,
+                    fragment: Some(fragment.name.clone()),
+                    rule: Some(index),
+                    pattern: Some(rule.pattern.clone()),
+                };
+                rules.push((regex, decision));
             }
         }
-        Ok(Self { document, patterns })
+        Ok(Self {
+            fallback: document.fallback,
+            rules,
+        })
     }
     pub fn evaluate(&self, command: &str) -> Result<Decision> {
-        if !valid_text(command, 8192) {
+        if !text::valid(command, conversation::COMMAND_LIMIT) {
             return Err(Error::new("InvalidCommand"));
         }
-        let mut patterns = self.patterns.iter();
-        for fragment in &self.document.fragments {
-            for (index, rule) in fragment.rules.iter().enumerate() {
-                if patterns
-                    .next()
-                    .expect("one compiled pattern per rule")
-                    .is_match(command)
-                {
-                    return Ok(Decision {
-                        action: rule.action,
-                        fragment: Some(fragment.name.clone()),
-                        rule: Some(index),
-                        pattern: Some(rule.pattern.clone()),
-                    });
-                }
-            }
-        }
-        Ok(Decision {
-            action: self.document.fallback,
-            fragment: None,
-            rule: None,
-            pattern: None,
-        })
+        let matched = self.rules.iter().find(|(regex, _)| regex.is_match(command));
+        Ok(matched.map_or_else(
+            || Decision {
+                action: self.fallback,
+                fragment: None,
+                rule: None,
+                pattern: None,
+            },
+            |(_, decision)| decision.clone(),
+        ))
     }
 }
 
@@ -152,15 +147,15 @@ mod tests {
         );
         assert_eq!(
             skip_reason(Some(Action::Ask), Some(Approval::Deny)).unwrap(),
-            Some("denied")
+            Some(Status::Declined)
         );
         assert_eq!(
             skip_reason(Some(Action::Ask), Some(Approval::Cancelled)).unwrap(),
-            Some("not_executed")
+            Some(Status::NotRun)
         );
         assert_eq!(
             skip_reason(Some(Action::Ask), None).unwrap(),
-            Some("approval_required")
+            Some(Status::ApprovalRequired)
         );
         for action in [None, Some(Action::Allow), Some(Action::Deny)] {
             for approval in [Approval::AllowOnce, Approval::Deny, Approval::Cancelled] {
