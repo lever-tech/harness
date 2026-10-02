@@ -7,28 +7,51 @@ Nothing is downloaded at runtime.
 | --- | --- |
 | `serde`, `serde_json` | JSON, plus duplicate-key and depth checks |
 | `regex-lite` | Policy patterns; no dependencies |
-| `reqwest` (Rustls, system roots), `tokio` (current-thread) | HTTP/1, no redirects, pool, or default proxy |
-| `url` | URLs, login forms |
-| `libc` | Files, signals, process groups |
-| `crossterm` (`events`, `bracketed-paste`), `unicode-width` | Terminal UI |
-| `getrandom`, `sha2`, `base64` | Random IDs, PKCE, hashes |
-| `tempfile`, `openssl` (tests) | Temporary files; independent TLS peer |
+| `rustls` (ring), `rustls-native-certs` | TLS, system roots |
+| `ring` | SHA-256 (PKCE, session IDs), random IDs |
+| `libc` | Files, signals, process groups, the terminal |
+| `openssl` (tests) | Independent TLS peer |
 
-- `httparse` and `subtle` are unused since browser login went; removing them
-  needs a lock update.
-- Reqwest and Tokio are large but avoid owning TLS, DNS, and HTTP code.
+29 crates and about 400k lines of Rust on macOS, down from 174 entries in the
+lock to 56. Most of the rest is `libc` (bindings for every platform), `syn`
+(serde's derive), and `rustls`.
+
+Written here instead, each small and tested on its own:
+
+- HTTP/1.1 client (`src/http/`): blocking, on `std::net`. One request per
+  connection, no redirects, pool, or compression. Bodies end by length, chunks,
+  or close. Plain HTTP proxies with `CONNECT` for HTTPS. Replaces reqwest,
+  tokio, url, and httparse.
+- Terminal (`src/ui/terminal.rs`, `src/ui/input.rs`): raw mode with termios,
+  escape sequences written directly, and a decoder for the keys the UI uses,
+  kitty keys, and bracketed paste. Replaces crossterm. The size is checked on
+  each wake-up, so a resize redraws without waiting for a key.
+- URL-safe base64 (`src/base64.rs`). Replaces base64.
+- Test temporary directories (`tests/support`). Replaces tempfile and rustix.
+- Character widths (`src/ui/width.rs`): a table from Unicode 16.0 East Asian
+  widths and categories, with its rule in the header. Replaces unicode-width.
+  It counts each character alone: emoji sequences and a few joining vowel
+  signs can be off by a column.
+
+Notes:
+
 - regex-lite beat `regex` (more crates) and `fancy-regex` (backtracking).
-- Crossterm, not Ratatui: no widget framework. Known bug: input arriving with a
-  resize can wait until the next keypress (Crossterm/mio early return); UI
-  tests wait for the redraw before typing.
+  **To reconsider:** policies may not need regular expressions. Globs or
+  literal prefixes would be smaller to audit and easier to port; this needs a
+  policy format change.
+- `subtle` and `getrandom` remain, pulled in by rustls and ring.
+- On Linux, rustls-native-certs also needs `openssl-probe`, which is in the
+  lock but not yet downloaded here.
 - ChatGPT login follows OpenAI Codex
   [`f45115a`](https://github.com/openai/codex/tree/f45115a13746bca56274551136cb9bc6dbcbf203/codex-rs)
   (not a stable API): device login, own identity, no borrowed credentials.
 
-## Verification (2026-09-30, macOS ARM64)
+## Verification (2026-10-02, macOS ARM64)
 
-All tests, Clippy, and fmt passed offline after the inline-UI refactor. Release
-binary 4.47 MB. Idle memory not remeasured (6.8 MB for the old full-screen TUI).
+All tests, Clippy, and fmt passed offline after the dependency cut. The binary
+tests also pass with `HARNESS_BIN` set to the built binary. Release binary
+3.10 MB (4.47 MB before).
 
-Unverified: Linux, real accounts and billing, live continuation, proxies, power
-loss, large-load memory, grapheme editing. No license chosen yet.
+Unverified: Linux, real accounts and billing, live TLS to providers, real
+proxies, cancelling a slow connect (tests only reach loopback), power loss,
+large-load memory, grapheme editing. No license chosen yet.

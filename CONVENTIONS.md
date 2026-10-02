@@ -12,7 +12,7 @@ must justify its code, context, and maintenance cost.
   effects, no implicit state. Redesign when a clearly better design exists.
 - Concrete types, narrow modules, explicit state, owned resources, RAII. No
   registries, factories, speculative traits, plugins, daemons, or widget or
-  async app frameworks. Tokio stays inside HTTP.
+  async app frameworks. HTTP is a small blocking client on `std::net`.
 - A trait needs two real users; prefer std's `Read`, `Write`, and `BufRead`.
   Module edges point down: `file`, `text`, and `json` know nothing above them.
 - One concept per file. A module that grows splits into private child files
@@ -47,8 +47,9 @@ must justify its code, context, and maintenance cost.
 - Validate external data with errors; assert only internal invariants. Bound
   every retained buffer and operation, and test each limit.
 - Never leak credentials through errors, logs, argv, or child environments.
-- Choose dependencies by whole-system cost. Never write your own TLS, DNS, JSON,
-  crypto, or regex engine.
+- Choose dependencies by whole-system cost: a small protocol or table written
+  here can beat a crate tree. Never write your own TLS, DNS, JSON, crypto, or
+  regex engine. A data table names its source and rule.
 - `cargo fmt`, Clippy clean, direct control flow.
 - Test failures, interruptions, and cleanup, not only success. Tests stay
   offline, with synthetic secrets.
