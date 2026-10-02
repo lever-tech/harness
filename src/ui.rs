@@ -6,6 +6,7 @@ mod line;
 mod prompt;
 mod state;
 mod terminal;
+mod width;
 mod worker;
 
 pub use terminal::require_terminal;

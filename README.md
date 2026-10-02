@@ -68,7 +68,8 @@ harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--sessio
 The UI runs inline, like a shell: finished output goes to the terminal's own
 scrollback and only the prompt and one status line are redrawn. Replies are
 printed a whole line at a time and the terminal wraps them. On resize, the
-redraw assumes the terminal rewraps lines, as most do. Two blank lines go
+redraw assumes the terminal rewraps lines, as most do. Wide characters take
+two columns, by Unicode 16; emoji sequences are counted one character at a time. Two blank lines go
 before each turn; a reply keeps at most one in a row. A turn shows the prompt
 after `›`, the reply, and each command as `$ COMMAND`, then its line count (and
 any exit code but 0), then its last 3 lines after `│`. It ends with a line in
