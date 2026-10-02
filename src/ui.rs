@@ -2,6 +2,7 @@
 //! only the prompt, running calls, and the status line are redrawn.
 mod command;
 mod edit;
+mod input;
 mod line;
 mod prompt;
 mod state;
@@ -21,7 +22,7 @@ use crate::{
     wire::Effort,
 };
 use command::Command;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use input::{Code, Input};
 use line::plural;
 use state::{Action, Meta, State};
 use std::{
@@ -182,7 +183,8 @@ impl Ui<'_> {
         let mut tick = None;
         loop {
             cancel::check(&cancel::CANCELLED)?;
-            dirty |= self.drain()?;
+            dirty |= self.drain(term)?;
+            dirty |= term.resized()?;
             let now = self.state.since.map(|since| since.elapsed().as_secs());
             dirty |= std::mem::replace(&mut tick, now) != now;
             if dirty {
@@ -190,11 +192,10 @@ impl Ui<'_> {
                 dirty = false;
             }
             let wait = if self.worker.is_some() { 16 } else { 100 };
-            if !event::poll(Duration::from_millis(wait))? {
+            let Some(input) = term.keys.read(Duration::from_millis(wait))? else {
                 continue;
-            }
+            };
             dirty = true;
-            let input = event::read()?;
             if self.worker.as_ref().is_some_and(|w| w.asking.is_some()) {
                 if self.answer(input)? {
                     return Ok(());
@@ -202,14 +203,13 @@ impl Ui<'_> {
                 continue;
             }
             match input {
-                Event::Paste(text) => self.state.paste(&text),
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                Input::Paste(text) => self.state.paste(&text),
+                Input::Key(key) => {
                     let action = self.state.key(key);
                     if self.act(action, term)? {
                         return Ok(());
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -245,7 +245,7 @@ impl Ui<'_> {
         self.state.answered();
     }
     /// Apply what the turn reported. True if anything changed.
-    fn drain(&mut self) -> Result<bool> {
+    fn drain(&mut self, term: &mut Terminal) -> Result<bool> {
         let Some(active) = &mut self.worker else {
             return Ok(false);
         };
@@ -260,7 +260,7 @@ impl Ui<'_> {
                     if active.asking.is_some() {
                         return Err(Error::new("InvalidApproval"));
                     }
-                    if active.discard_input()? {
+                    if active.discard_input(&mut term.keys)? {
                         self.state.message = "input flood before approval".into();
                     }
                     if active.stopped() {
@@ -290,21 +290,20 @@ impl Ui<'_> {
         Ok(changed)
     }
     /// Handle input while a call awaits approval. True to exit.
-    fn answer(&mut self, input: Event) -> Result<bool> {
+    fn answer(&mut self, input: Input) -> Result<bool> {
         let worker = self.worker.as_mut().unwrap();
         let asking = worker.asking.as_mut().unwrap();
         let now = Instant::now();
         let choice = match input {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                let plain = !control && !key.modifiers.contains(KeyModifiers::ALT);
-                let ready = plain && now >= asking.ready;
+            Input::Key(key) => {
+                let control = key.control;
+                let ready = !control && !key.alt && now >= asking.ready;
                 match key.code {
-                    KeyCode::Char('d') if control => return Ok(true),
-                    KeyCode::Char('c') if control => None,
-                    KeyCode::Esc => None,
-                    KeyCode::Char('y') if ready => Some(Approval::AllowOnce),
-                    KeyCode::Char('n') if ready => Some(Approval::Deny),
+                    Code::Char('d') if control => return Ok(true),
+                    Code::Char('c') if control => None,
+                    Code::Esc => None,
+                    Code::Char('y') if ready => Some(Approval::AllowOnce),
+                    Code::Char('n') if ready => Some(Approval::Deny),
                     _ => {
                         asking.ready = now + GUARD;
                         return Ok(false);
@@ -312,11 +311,10 @@ impl Ui<'_> {
                 }
             }
             // Pasted data is never a decision.
-            Event::Paste(_) => {
+            Input::Paste(_) => {
                 asking.ready = now + GUARD;
                 return Ok(false);
             }
-            _ => return Ok(false),
         };
         let Some(choice) = choice else {
             self.cancel();

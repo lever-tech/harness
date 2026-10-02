@@ -82,7 +82,7 @@ impl Pty {
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
         // Give the child its own session and make the pty its controlling
-        // terminal. Otherwise crossterm resolves `/dev/tty` to the test
+        // terminal. Otherwise a program that opens `/dev/tty` reaches the test
         // runner's terminal.
         let slave_fd = slave.as_raw_fd();
         // SAFETY: setsid and TIOCSCTTY are async-signal-safe and allocate

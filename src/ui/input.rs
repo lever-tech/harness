@@ -1,0 +1,453 @@
+//! Terminal bytes in, keys and pastes out. Covers the keys the UI uses in
+//! the legacy encodings, the kitty keyboard protocol's unambiguous form, and
+//! bracketed paste. Other keys decode as `Other`; unknown sequences are
+//! dropped.
+use crate::error::{Error, Result};
+use std::time::Duration;
+
+/// Pastes longer than this arrive in several parts.
+const PASTE_LIMIT: usize = 1024 * 1024;
+const PASTE_END: &[u8] = b"\x1b[201~";
+/// A control sequence longer than this is garbage.
+const SEQUENCE_LIMIT: usize = 64;
+/// How long the rest of a started sequence may take, so a lone Esc is a key.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    Char(char),
+    Enter,
+    Tab,
+    Backspace,
+    Delete,
+    Esc,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    /// A key the UI has no use for, such as F1 or Page Up.
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub code: Code,
+    pub shift: bool,
+    pub alt: bool,
+    pub control: bool,
+}
+impl Key {
+    pub const fn new(code: Code) -> Self {
+        Self {
+            code,
+            shift: false,
+            alt: false,
+            control: false,
+        }
+    }
+    const fn control(ch: char) -> Self {
+        Self {
+            control: true,
+            ..Self::new(Code::Char(ch))
+        }
+    }
+    /// The kitty and xterm modifier number: one plus a bit set.
+    fn with(mut self, modifiers: u32) -> Self {
+        let bits = modifiers.saturating_sub(1);
+        self.shift |= bits & 1 != 0;
+        self.alt |= bits & 2 != 0;
+        self.control |= bits & 4 != 0;
+        self
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    Key(Key),
+    Paste(String),
+}
+
+#[derive(Default)]
+pub struct Decoder {
+    bytes: Vec<u8>,
+    pasting: bool,
+}
+enum Step {
+    Key(Key, usize),
+    PasteStart(usize),
+    Skip(usize),
+    More,
+}
+impl Decoder {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+    /// Holds the start of a key sequence that may still be completed.
+    pub fn waiting(&self) -> bool {
+        !self.pasting && !self.bytes.is_empty()
+    }
+    /// The next whole input. With `end`, no more bytes are coming soon: a
+    /// lone Esc is the Esc key, and an unfinished sequence is dropped.
+    pub fn next(&mut self, end: bool) -> Option<Input> {
+        loop {
+            if self.pasting {
+                return self.paste();
+            }
+            if self.bytes.is_empty() {
+                return None;
+            }
+            let (input, used) = match step(&self.bytes, end) {
+                Step::Key(key, used) => (Some(Input::Key(key)), used),
+                Step::PasteStart(used) => {
+                    self.pasting = true;
+                    (None, used)
+                }
+                Step::Skip(used) => (None, used),
+                Step::More if end => (None, self.bytes.len()),
+                Step::More => return None,
+            };
+            self.bytes.drain(..used);
+            if input.is_some() {
+                return input;
+            }
+        }
+    }
+    /// Pasted text up to its end mark, or a long paste's first part.
+    fn paste(&mut self) -> Option<Input> {
+        let (cut, skip) = match find(&self.bytes, PASTE_END) {
+            Some(at) => {
+                self.pasting = false;
+                (at, PASTE_END.len())
+            }
+            None if self.bytes.len() > PASTE_LIMIT => {
+                // Keep a partial end mark and never split a character.
+                let mut cut = self.bytes.len() - (PASTE_END.len() - 1);
+                while cut > 0 && self.bytes[cut] & 0xc0 == 0x80 {
+                    cut -= 1;
+                }
+                (cut, 0)
+            }
+            None => return None,
+        };
+        let text = String::from_utf8_lossy(&self.bytes[..cut]).into_owned();
+        self.bytes.drain(..cut + skip);
+        Some(Input::Paste(text))
+    }
+}
+
+/// Keys from standard input, read unbuffered so nothing waits unseen.
+#[derive(Default)]
+pub struct Keys {
+    decoder: Decoder,
+}
+impl Keys {
+    /// The next input, waiting at most about `wait`.
+    pub fn read(&mut self, wait: Duration) -> Result<Option<Input>> {
+        loop {
+            if let Some(input) = self.decoder.next(false) {
+                return Ok(Some(input));
+            }
+            let waiting = self.decoder.waiting();
+            if !ready(if waiting { SEQUENCE_WAIT } else { wait })? {
+                return Ok(self.decoder.next(waiting));
+            }
+            let mut bytes = [0; 4096];
+            // SAFETY: the buffer is valid for its length.
+            let count = unsafe { libc::read(0, bytes.as_mut_ptr().cast(), bytes.len()) };
+            match count {
+                1.. => self.decoder.push(&bytes[..count as usize]),
+                0 => return Err(Error::new("InputClosed")),
+                _ if interrupted() => return Ok(None),
+                _ => return Err(Error::new("InputFailed")),
+            }
+        }
+    }
+    /// Forget a partial sequence, as after lending the terminal.
+    pub fn clear(&mut self) {
+        self.decoder = Decoder::default();
+    }
+}
+/// Whether standard input has bytes within `wait`.
+fn ready(wait: Duration) -> Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = wait.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: one valid pollfd.
+    match unsafe { libc::poll(&mut fd, 1, millis) } {
+        0 => Ok(false),
+        1.. => Ok(true),
+        _ if interrupted() => Ok(false),
+        _ => Err(Error::new("InputFailed")),
+    }
+}
+fn interrupted() -> bool {
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+}
+
+fn step(bytes: &[u8], end: bool) -> Step {
+    let key = |code| Step::Key(Key::new(code), 1);
+    match bytes[0] {
+        0x1b => escape(bytes, end),
+        b'\r' => key(Code::Enter),
+        b'\t' => key(Code::Tab),
+        0x7f | 0x08 => key(Code::Backspace),
+        b'\n' => Step::Key(Key::control('j'), 1),
+        c @ 0x01..=0x1a => Step::Key(Key::control(char::from(c - 1 + b'a')), 1),
+        0x00 | 0x1c..=0x1f => key(Code::Other),
+        first => {
+            let length = match first {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                0x80.. => return Step::Skip(1),
+                _ => 1,
+            };
+            if bytes.len() < length {
+                return Step::More;
+            }
+            match std::str::from_utf8(&bytes[..length])
+                .ok()
+                .and_then(|s| s.chars().next())
+            {
+                Some(ch) => Step::Key(
+                    Key {
+                        shift: ch.is_uppercase(),
+                        ..Key::new(Code::Char(ch))
+                    },
+                    length,
+                ),
+                None => Step::Skip(1),
+            }
+        }
+    }
+}
+fn escape(bytes: &[u8], end: bool) -> Step {
+    match bytes.get(1) {
+        None if end => Step::Key(Key::new(Code::Esc), 1),
+        None => Step::More,
+        Some(b'[') => csi(bytes, end),
+        Some(b'O') => match bytes.get(2) {
+            None if !end => Step::More,
+            None => Step::Key(
+                Key {
+                    alt: true,
+                    ..Key::new(Code::Char('O'))
+                },
+                2,
+            ),
+            Some(&last) => match arrow(last) {
+                Some(code) => Step::Key(Key::new(code), 3),
+                None if (b'P'..=b'S').contains(&last) => Step::Key(Key::new(Code::Other), 3),
+                None => Step::Skip(3),
+            },
+        },
+        // Two in a row are two presses of Esc.
+        Some(0x1b) => Step::Key(Key::new(Code::Esc), 1),
+        // Esc before a key is Alt with that key.
+        Some(_) => match step(&bytes[1..], end) {
+            Step::Key(key, used) => Step::Key(Key { alt: true, ..key }, used + 1),
+            Step::More => Step::More,
+            _ => Step::Skip(1),
+        },
+    }
+}
+/// `ESC [ parameters final`.
+fn csi(bytes: &[u8], end: bool) -> Step {
+    let Some(at) = bytes[2..].iter().position(|b| !(0x20..0x40).contains(b)) else {
+        return match end || bytes.len() > SEQUENCE_LIMIT {
+            true => Step::Skip(bytes.len()),
+            false => Step::More,
+        };
+    };
+    let last = bytes[2 + at];
+    let used = 3 + at;
+    if !(0x40..0x7f).contains(&last) {
+        return Step::Skip(used - 1);
+    }
+    let text = std::str::from_utf8(&bytes[2..2 + at]).unwrap_or_default();
+    // Each parameter's first part; kitty puts more after a colon.
+    let mut numbers = text.split(';').map(|part| {
+        let first = part.split(':').next().unwrap_or_default();
+        first.parse::<u32>().ok()
+    });
+    let first = numbers.next().flatten();
+    let modifiers = numbers.next().flatten().unwrap_or(1);
+    let key = |code| Step::Key(Key::new(code).with(modifiers), used);
+    if let Some(code) = arrow(last) {
+        return key(code);
+    }
+    match (last, first) {
+        (b'~', Some(200)) if text == "200" => Step::PasteStart(used),
+        (b'~', Some(1 | 7)) => key(Code::Home),
+        (b'~', Some(4 | 8)) => key(Code::End),
+        (b'~', Some(3)) => key(Code::Delete),
+        (b'~', Some(201)) => Step::Skip(used),
+        (b'~' | b'Z', _) => key(Code::Other),
+        (b'u', Some(code)) => key(match code {
+            13 => Code::Enter,
+            9 => Code::Tab,
+            8 | 127 => Code::Backspace,
+            27 => Code::Esc,
+            code => match char::from_u32(code) {
+                // The protocol's own private-use codes are keys without text.
+                Some(ch) if !ch.is_control() && !(0xe000..=0xf8ff).contains(&code) => {
+                    Code::Char(ch)
+                }
+                _ => Code::Other,
+            },
+        }),
+        _ => Step::Skip(used),
+    }
+}
+fn arrow(last: u8) -> Option<Code> {
+    Some(match last {
+        b'A' => Code::Up,
+        b'B' => Code::Down,
+        b'C' => Code::Right,
+        b'D' => Code::Left,
+        b'H' => Code::Home,
+        b'F' => Code::End,
+        _ => return None,
+    })
+}
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Vec<Input> {
+        let mut decoder = Decoder::default();
+        decoder.push(bytes);
+        std::iter::from_fn(|| decoder.next(true)).collect()
+    }
+    fn keys(bytes: &[u8]) -> Vec<Key> {
+        (decode(bytes).into_iter())
+            .map(|input| match input {
+                Input::Key(key) => key,
+                Input::Paste(text) => panic!("paste {text:?}"),
+            })
+            .collect()
+    }
+    const fn with(code: Code, shift: bool, alt: bool, control: bool) -> Key {
+        Key {
+            code,
+            shift,
+            alt,
+            control,
+        }
+    }
+
+    #[test]
+    fn plain_bytes_are_keys() {
+        assert_eq!(
+            keys("aÉ€😀\r\t\x7f\x08\x03\x15\n\x00".as_bytes()),
+            [
+                Key::new(Code::Char('a')),
+                with(Code::Char('É'), true, false, false),
+                Key::new(Code::Char('€')),
+                Key::new(Code::Char('😀')),
+                Key::new(Code::Enter),
+                Key::new(Code::Tab),
+                Key::new(Code::Backspace),
+                Key::new(Code::Backspace),
+                Key::control('c'),
+                Key::control('u'),
+                Key::control('j'),
+                Key::new(Code::Other),
+            ]
+        );
+        assert_eq!(keys(b"\xff\x80a"), [Key::new(Code::Char('a'))]);
+    }
+
+    #[test]
+    fn escape_sequences_in_both_encodings() {
+        let cases: &[(&[u8], Key)] = &[
+            (b"\x1b[A", Key::new(Code::Up)),
+            (b"\x1bOB", Key::new(Code::Down)),
+            (b"\x1b[1;5C", with(Code::Right, false, false, true)),
+            (b"\x1b[H", Key::new(Code::Home)),
+            (b"\x1b[4~", Key::new(Code::End)),
+            (b"\x1b[3~", Key::new(Code::Delete)),
+            (b"\x1b[5~", Key::new(Code::Other)),
+            (b"\x1b[Z", Key::new(Code::Other)),
+            (b"\x1bOP", Key::new(Code::Other)),
+            (b"\x1b[13;2u", with(Code::Enter, true, false, false)),
+            (b"\x1b[27u", Key::new(Code::Esc)),
+            (b"\x1b[99;5u", with(Code::Char('c'), false, false, true)),
+            (b"\x1b[97:65;3u", with(Code::Char('a'), false, true, false)),
+            (b"\x1b[57399u", Key::new(Code::Other)),
+            (b"\x1bx", with(Code::Char('x'), false, true, false)),
+            (b"\x1b\x7f", with(Code::Backspace, false, true, false)),
+        ];
+        for (bytes, key) in cases {
+            assert_eq!(keys(bytes), [*key], "{bytes:?}");
+        }
+        assert_eq!(keys(b"\x1b"), [Key::new(Code::Esc)]);
+        assert_eq!(keys(b"\x1b\x1b"), [Key::new(Code::Esc); 2]);
+        // Unknown or broken sequences are dropped, and what follows survives.
+        assert_eq!(keys(b"\x1b[12;3Rq"), [Key::new(Code::Char('q'))]);
+        assert_eq!(keys(b"\x1b[201~q"), [Key::new(Code::Char('q'))]);
+        assert_eq!(keys(b"\x1b[1\x01"), [Key::control('a')]);
+        assert_eq!(keys(b"\x1b[1;"), []);
+    }
+
+    #[test]
+    fn sequences_wait_for_their_end_unless_input_stopped() {
+        let mut decoder = Decoder::default();
+        decoder.push(b"\x1b[1;5");
+        assert_eq!(decoder.next(false), None);
+        assert!(decoder.waiting());
+        decoder.push(b"A\x1b");
+        let up = with(Code::Up, false, false, true);
+        assert_eq!(decoder.next(false), Some(Input::Key(up)));
+        assert_eq!(decoder.next(false), None);
+        assert_eq!(decoder.next(true), Some(Input::Key(Key::new(Code::Esc))));
+        decoder.push(&"é".as_bytes()[..1]);
+        assert_eq!(decoder.next(false), None);
+        decoder.push(&"é".as_bytes()[1..]);
+        assert_eq!(
+            decoder.next(false),
+            Some(Input::Key(Key::new(Code::Char('é'))))
+        );
+        assert!(!decoder.waiting());
+        decoder.push(&[b'['; 100]);
+        assert_eq!(keys(&[b'['; 3]).len(), 3);
+    }
+
+    #[test]
+    fn pastes_are_text_however_they_arrive() {
+        assert_eq!(
+            decode(b"a\x1b[200~y\r\x1b[A\x1b[201~y"),
+            [
+                Input::Key(Key::new(Code::Char('a'))),
+                Input::Paste("y\r\x1b[A".into()),
+                Input::Key(Key::new(Code::Char('y'))),
+            ]
+        );
+        let mut decoder = Decoder::default();
+        decoder.push(b"\x1b[200~hel");
+        assert_eq!(decoder.next(true), None, "a paste waits for its end");
+        assert!(!decoder.waiting());
+        decoder.push(b"lo\x1b[20");
+        assert_eq!(decoder.next(true), None);
+        decoder.push(b"1~");
+        assert_eq!(decoder.next(false), Some(Input::Paste("hello".into())));
+        let mut decoder = Decoder::default();
+        let long = "é".repeat(PASTE_LIMIT);
+        decoder.push(b"\x1b[200~");
+        decoder.push(long.as_bytes());
+        decoder.push(PASTE_END);
+        let mut parts = String::new();
+        while let Some(input) = decoder.next(false) {
+            let Input::Paste(text) = input else { panic!() };
+            parts.push_str(&text);
+        }
+        assert_eq!(parts, long, "parts split between characters");
+    }
+}
