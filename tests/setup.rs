@@ -32,7 +32,7 @@ fn sent(peer: Peer) -> Value {
 
 #[test]
 fn init_writes_an_ask_only_starter_and_never_overwrites() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let dir = tmp.path().join("config/harness");
     let init = || output(harness(tmp.path()).arg("init"));
     let first = init();
@@ -63,7 +63,7 @@ fn init_writes_an_ask_only_starter_and_never_overwrites() {
 
 #[test]
 fn run_sends_the_key_the_command_prints() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(finished());
     let profile = json!({"endpoint":peer.url,"model":"test-model","api_key_command":"printenv SYNTHETIC_KEY"});
     configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
@@ -86,7 +86,7 @@ fn run_sends_the_key_the_command_prints() {
 
 #[test]
 fn run_merges_extra_body_into_the_request() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(finished());
     let extra = json!({
         "provider":{"only":["inference-net"],"allow_fallbacks":false},
@@ -104,7 +104,7 @@ fn run_merges_extra_body_into_the_request() {
 
 #[test]
 fn run_with_a_failing_key_command_fails_before_the_session_or_network() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let profile = json!({"endpoint":"http://127.0.0.1:9/chat/completions","model":"test-model","api_key_command":"exit 1"});
     configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
     let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
@@ -116,7 +116,7 @@ fn run_with_a_failing_key_command_fails_before_the_session_or_network() {
 
 #[test]
 fn profile_selection_is_explicit_and_unknown_profiles_fail() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(finished());
     configure(
         tmp.path(),

@@ -2,13 +2,45 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
-    process::{Command, Output, Stdio},
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{self, Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// A new private directory in the system's temporary directory, removed with
+/// everything in it on drop.
+pub struct TempDir(PathBuf);
+impl TempDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+pub fn tempdir() -> TempDir {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("harness-test-{}-{count}", process::id());
+        let path = std::env::temp_dir().join(name);
+        // A directory left by a killed run with the same process ID is skipped.
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            result => {
+                result.unwrap();
+                return TempDir(path);
+            }
+        }
+    }
+}
 
 pub struct Captured {
     pub head: String,
