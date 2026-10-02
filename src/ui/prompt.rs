@@ -1,8 +1,8 @@
 //! The prompt: one text buffer, a cursor, and the prompts sent before. Real
 //! editing is `$EDITOR`'s job. Positions are byte offsets on character
 //! boundaries.
+use super::input::{Code, Key};
 use crate::error::{Error, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::VecDeque;
 
 pub const INPUT_LIMIT: usize = 256 * 1024;
@@ -60,26 +60,25 @@ impl Prompt {
     }
 
     /// One editing key. Enter here is a newline; sending is the caller's.
-    pub fn key(&mut self, key: KeyEvent) -> Result<()> {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+    pub fn key(&mut self, key: Key) -> Result<()> {
+        let (control, alt) = (key.control, key.alt);
         let at = self.cursor;
         match key.code {
-            KeyCode::Enter => return self.insert("\n"),
-            KeyCode::Tab => return self.insert("\t"),
-            KeyCode::Char('w') if control => self.delete(self.word_back(at), at),
-            KeyCode::Char('u') if control => self.delete(self.start(at), at),
-            KeyCode::Char(ch) if !control && !alt => {
+            Code::Enter => return self.insert("\n"),
+            Code::Tab => return self.insert("\t"),
+            Code::Char('w') if control => self.delete(self.word_back(at), at),
+            Code::Char('u') if control => self.delete(self.start(at), at),
+            Code::Char(ch) if !control && !alt => {
                 return self.insert(ch.encode_utf8(&mut [0; 4]));
             }
-            KeyCode::Backspace => self.delete(self.before(at), at),
-            KeyCode::Delete => self.delete(at, self.after(at)),
-            KeyCode::Left => self.cursor = self.before(at),
-            KeyCode::Right => self.cursor = self.after(at),
-            KeyCode::Home => self.cursor = self.start(at),
-            KeyCode::End => self.cursor = self.end(at),
-            KeyCode::Up | KeyCode::Down => {
-                let down = key.code == KeyCode::Down;
+            Code::Backspace => self.delete(self.before(at), at),
+            Code::Delete => self.delete(at, self.after(at)),
+            Code::Left => self.cursor = self.before(at),
+            Code::Right => self.cursor = self.after(at),
+            Code::Home => self.cursor = self.start(at),
+            Code::End => self.cursor = self.end(at),
+            Code::Up | Code::Down => {
+                let down = key.code == Code::Down;
                 match self.vertical(at, down) {
                     Some(at) => self.cursor = at,
                     None => self.recall(!down),

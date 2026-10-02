@@ -1,28 +1,34 @@
 //! The terminal: raw mode, frames, and lending it to another program.
 use super::{
+    input::Keys,
     line::{Line, Style},
     state::State,
+    width::columns,
 };
 use crate::{
     cancel,
     config::{Color, Colors},
     error::{Error, Result},
 };
-use crossterm::{
-    cursor::{Hide, MoveRight, MoveUp, Show},
-    event::{
-        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    },
-    execute, queue,
-    style::{self, Attribute, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
-    terminal::{self, Clear, ClearType},
-};
 use std::{
+    fmt::Write as _,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
-use unicode_width::UnicodeWidthStr;
+
+const HIDE: &str = "\x1b[?25l";
+const SHOW: &str = "\x1b[?25h";
+const CLEAR_DOWN: &str = "\x1b[J";
+const CLEAR_LINE: &str = "\x1b[K";
+const RESET: &str = "\x1b[0m";
+/// Bracketed paste, and unambiguous keys (the kitty protocol) so Shift-Enter
+/// is not Enter.
+const ENTER: &str = "\x1b[?2004h\x1b[>1u";
+const LEAVE: &str = "\x1b[?2004l\x1b[<1u";
+
+/// The terminal settings before raw mode, for every restore.
+static COOKED: OnceLock<libc::termios> = OnceLock::new();
 
 pub fn require_terminal() -> Result<()> {
     if !io::stdin().is_terminal()
@@ -42,7 +48,10 @@ pub(super) struct Terminal {
     above: Vec<usize>,
     column: usize,
     lost: Option<Error>,
+    /// The size at the last draw.
+    size: (u16, u16),
     pub(super) colors: Colors,
+    pub(super) keys: Keys,
 }
 impl Terminal {
     pub(super) fn enter(colors: Colors) -> Result<Self> {
@@ -50,63 +59,72 @@ impl Terminal {
             above: Vec::new(),
             column: 0,
             lost: None,
+            size: (0, 0),
             colors,
+            keys: Keys::default(),
         };
         raw()?;
         Ok(guard)
     }
     /// Erase the live area and print the finished lines above it.
-    fn finished(&mut self, state: &mut State, width: usize) -> Result<Vec<u8>> {
-        let mut frame = Vec::new();
-        queue!(frame, Hide, Print('\r'))?;
+    fn finished(&mut self, state: &mut State, width: usize) -> String {
+        let mut frame = format!("{HIDE}\r");
         let up = rows_up(&self.above, self.column, width);
         if up > 0 {
-            queue!(frame, MoveUp(up.min(usize::from(u16::MAX)) as u16))?;
+            let _ = write!(frame, "\x1b[{}A", up.min(usize::from(u16::MAX)));
         }
-        queue!(frame, Clear(ClearType::FromCursorDown))?;
+        frame.push_str(CLEAR_DOWN);
         self.above.clear();
         self.column = 0;
         for line in state.take() {
-            print(&mut frame, &line, &self.colors)?;
-            queue!(frame, Print("\r\n"))?;
+            print(&mut frame, &line, &self.colors);
+            frame.push_str("\r\n");
         }
-        Ok(frame)
+        frame
+    }
+    /// Whether the size changed since the last draw.
+    pub(super) fn resized(&self) -> Result<bool> {
+        Ok(size()? != self.size)
     }
     pub(super) fn draw(&mut self, state: &mut State) -> Result<()> {
         if let Some(error) = self.lost {
             return Err(error);
         }
-        let (width, height) = terminal::size()?;
+        let (width, height) = size()?;
+        self.size = (width, height);
         // A pathological reported size cannot amplify the frame.
         state.width = usize::from(width.clamp(1, 1000));
         let height = usize::from(height.clamp(2, 500));
         state.height = height;
-        let mut frame = self.finished(state, usize::from(width))?;
+        let mut frame = self.finished(state, usize::from(width));
         let (live, row, column) = state.live(height - 1);
         for (index, line) in live.iter().enumerate() {
             if index > 0 {
-                queue!(frame, Print("\r\n"))?;
+                frame.push_str("\r\n");
             }
-            print(&mut frame, line, &self.colors)?;
+            print(&mut frame, line, &self.colors);
         }
         let up = live.len() - 1 - row;
         if up > 0 {
-            queue!(frame, MoveUp(up as u16))?;
+            let _ = write!(frame, "\x1b[{up}A");
         }
-        queue!(frame, Print('\r'))?;
+        frame.push('\r');
         if column > 0 {
-            queue!(frame, MoveRight(column as u16))?;
+            let _ = write!(frame, "\x1b[{column}C");
         }
-        queue!(frame, Show)?;
-        self.above = live[..row].iter().map(|line| line.text().width()).collect();
+        frame.push_str(SHOW);
+        self.above = live[..row]
+            .iter()
+            .map(|line| columns(&line.text()))
+            .collect();
         self.column = column;
         show(&frame)
     }
     /// Erase the live area and print what is left to print.
     pub(super) fn close(&mut self, state: &mut State) -> Result<()> {
-        let (width, _) = terminal::size()?;
-        let mut frame = self.finished(state, usize::from(width))?;
-        queue!(frame, Show)?;
+        let (width, _) = size()?;
+        let mut frame = self.finished(state, usize::from(width));
+        frame.push_str(SHOW);
         show(&frame)
     }
     /// Hand the terminal to `program FILE` and take it back. Fails with the
@@ -130,6 +148,8 @@ impl Terminal {
                     .status()
             });
             raw()?;
+            // A sequence cut by the hand-over is not a key.
+            self.keys.clear();
             status
         });
         match lent {
@@ -151,27 +171,48 @@ fn rows_up(above: &[usize], column: usize, width: usize) -> usize {
     let rows: usize = above.iter().map(|w| w.max(&1).div_ceil(width)).sum();
     rows + column / width
 }
-fn show(frame: &[u8]) -> Result<()> {
+fn show(frame: &str) -> Result<()> {
     let mut out = io::stdout();
-    out.write_all(frame)?;
+    out.write_all(frame.as_bytes())?;
     out.flush()?;
     Ok(())
 }
-fn raw() -> Result<()> {
-    terminal::enable_raw_mode()?;
-    // Unambiguous keys (the kitty protocol), so Shift-Enter is not Enter.
-    let keys = PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
-    Ok(execute!(io::stdout(), EnableBracketedPaste, keys)?)
+/// Columns and rows.
+fn size() -> Result<(u16, u16)> {
+    // SAFETY: TIOCGWINSZ fills the zeroed winsize it is given.
+    unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(1, libc::TIOCGWINSZ, &mut size) != 0 {
+            return Err(Error::new("TerminalFailed"));
+        }
+        Ok((size.ws_col, size.ws_row))
+    }
 }
+/// Raw input and output: bytes as typed, no echo, no line editing, and no
+/// signals from keys.
+fn raw() -> Result<()> {
+    // SAFETY: termios is plain data that tcgetattr fills.
+    unsafe {
+        let mut settings: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(0, &mut settings) != 0 {
+            return Err(Error::new("TerminalFailed"));
+        }
+        let cooked = *COOKED.get_or_init(|| settings);
+        settings = cooked;
+        libc::cfmakeraw(&mut settings);
+        if libc::tcsetattr(0, libc::TCSANOW, &settings) != 0 {
+            return Err(Error::new("TerminalFailed"));
+        }
+    }
+    show(ENTER)
+}
+/// Safe to call at any time, also from the panic hook.
 pub(super) fn restore() {
-    let _ = execute!(
-        io::stdout(),
-        SetAttribute(Attribute::Reset),
-        DisableBracketedPaste,
-        PopKeyboardEnhancementFlags,
-        Show
-    );
-    let _ = terminal::disable_raw_mode();
+    let _ = show(&format!("{RESET}{LEAVE}{SHOW}"));
+    if let Some(cooked) = COOKED.get() {
+        // SAFETY: the settings came from tcgetattr.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, cooked) };
+    }
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -179,10 +220,10 @@ impl Drop for Terminal {
     }
 }
 /// Each span in its style's color. A set background fills the row.
-fn print(frame: &mut Vec<u8>, line: &Line, colors: &Colors) -> Result<()> {
+fn print(frame: &mut String, line: &Line, colors: &Colors) {
     let background = colors.background != Color::Default;
     if background {
-        queue!(frame, SetBackgroundColor(color(colors.background)))?;
+        color(frame, 48, colors.background);
     }
     for (style, text) in &line.0 {
         let foreground = match style {
@@ -190,29 +231,26 @@ fn print(frame: &mut Vec<u8>, line: &Line, colors: &Colors) -> Result<()> {
             Style::Gray => colors.gray,
             Style::Accent => colors.accent,
         };
-        queue!(frame, SetForegroundColor(color(foreground)))?;
+        color(frame, 38, foreground);
         match style {
-            Style::Bold => queue!(
-                frame,
-                SetAttribute(Attribute::Bold),
-                Print(text),
-                SetAttribute(Attribute::NormalIntensity)
-            )?,
-            _ => queue!(frame, Print(text))?,
+            Style::Bold => {
+                let _ = write!(frame, "\x1b[1m{text}\x1b[22m");
+            }
+            _ => frame.push_str(text),
         }
     }
     if background {
-        queue!(frame, Clear(ClearType::UntilNewLine))?;
+        frame.push_str(CLEAR_LINE);
     }
-    queue!(frame, SetAttribute(Attribute::Reset))?;
-    Ok(())
+    frame.push_str(RESET);
 }
-fn color(color: Color) -> style::Color {
-    match color {
-        Color::Default => style::Color::Reset,
-        Color::Index(n) => style::Color::AnsiValue(n),
-        Color::Rgb(r, g, b) => style::Color::Rgb { r, g, b },
-    }
+/// `layer` is 38 for the foreground and 48 for the background.
+fn color(frame: &mut String, layer: u8, color: Color) {
+    let _ = match color {
+        Color::Default => write!(frame, "\x1b[{}m", layer + 1),
+        Color::Index(n) => write!(frame, "\x1b[{layer};5;{n}m"),
+        Color::Rgb(r, g, b) => write!(frame, "\x1b[{layer};2;{r};{g};{b}m"),
+    };
 }
 /// A private file in the temporary directory, removed on drop.
 pub(super) struct Temp(pub(super) PathBuf);

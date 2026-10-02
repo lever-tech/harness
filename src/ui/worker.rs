@@ -1,4 +1,5 @@
 //! The turn's thread, and the channel its events and questions come back on.
+use super::input::{Code, Input, Keys};
 use crate::{
     cancel::{self, Flag},
     config::Config,
@@ -7,7 +8,6 @@ use crate::{
     policy::Approval,
     turn::{self, Event as TurnEvent, Outcome, Sink, Task},
 };
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use std::{
     path::PathBuf,
     sync::{
@@ -68,20 +68,19 @@ impl Worker {
     }
     /// Input queued before a question is not an answer to it: drop it, but
     /// honor a cancel key. Bounded; never drains forever. True on a flood.
-    pub(super) fn discard_input(&self) -> Result<bool> {
+    pub(super) fn discard_input(&self, keys: &mut Keys) -> Result<bool> {
         for _ in 0..64 {
-            if !event::poll(Duration::ZERO)? {
-                return Ok(false);
-            }
-            if let Event::Key(key) = event::read()?
-                && (key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)))
-            {
-                self.stop();
+            match keys.read(Duration::ZERO)? {
+                None => return Ok(false),
+                Some(Input::Key(key))
+                    if key.code == Code::Esc || (key.code == Code::Char('c') && key.control) =>
+                {
+                    self.stop();
+                }
+                Some(_) => {}
             }
         }
-        let flood = event::poll(Duration::ZERO)?;
+        let flood = keys.read(Duration::ZERO)?.is_some();
         if flood {
             self.stop();
         }

@@ -2,6 +2,7 @@
 //! scrollback. Nothing here touches the terminal.
 use super::{
     command::{Command, parse, usages},
+    input::{Code, Key},
     line::{Line, Style, clip, dollars, layout, plural, safe, tokens},
     prompt::{Prompt, clean},
     width::columns,
@@ -14,7 +15,6 @@ use crate::{
     usage::{Cost, Rate, UsageTotal},
     wire::Effort,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
 
 /// Messages shown when a session is opened; older ones stay in the log.
@@ -181,13 +181,12 @@ impl State {
         self.prompt.set(text.into());
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Action {
+    pub fn key(&mut self, key: Key) -> Action {
         self.message.clear();
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let (control, shift) = (key.control, key.shift);
         let prompt = &mut self.prompt;
         match key.code {
-            KeyCode::Char('c') if control => {
+            Code::Char('c') if control => {
                 return if self.activity.is_some() {
                     Action::Cancel
                 } else if prompt.text.is_empty() {
@@ -197,10 +196,10 @@ impl State {
                     Action::None
                 };
             }
-            KeyCode::Char('d') if control && prompt.text.is_empty() => return Action::Quit,
-            KeyCode::Enter if !shift => return self.submit(),
-            KeyCode::Esc => return Action::Edit,
-            KeyCode::Tab if prompt.text.starts_with(':') && !prompt.text.contains('\n') => {
+            Code::Char('d') if control && prompt.text.is_empty() => return Action::Quit,
+            Code::Enter if !shift => return self.submit(),
+            Code::Esc => return Action::Edit,
+            Code::Tab if prompt.text.starts_with(':') && !prompt.text.contains('\n') => {
                 let line = prompt.text.clone();
                 let line = self.complete(&line);
                 self.prompt.set(line);
@@ -758,18 +757,21 @@ mod tests {
         let mut last = Action::None;
         for ch in keys.chars() {
             let code = match ch {
-                '\r' => KeyCode::Enter,
-                '\x1b' => KeyCode::Esc,
-                '\t' => KeyCode::Tab,
-                '\x08' => KeyCode::Backspace,
-                ch => KeyCode::Char(ch),
+                '\r' => Code::Enter,
+                '\x1b' => Code::Esc,
+                '\t' => Code::Tab,
+                '\x08' => Code::Backspace,
+                ch => Code::Char(ch),
             };
-            last = state.key(KeyEvent::new(code, KeyModifiers::NONE));
+            last = state.key(Key::new(code));
         }
         last
     }
     fn control(state: &mut State, ch: char) -> Action {
-        state.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+        state.key(Key {
+            control: true,
+            ..Key::new(Code::Char(ch))
+        })
     }
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
@@ -782,17 +784,23 @@ mod tests {
         assert_eq!(ui.prompt.text, "");
         assert_eq!(press(&mut ui, "   \r"), Action::None);
         ui.prompt.clear();
-        ui.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        ui.key(Key::new(Code::Up));
         assert_eq!(ui.prompt.text, "hello");
-        ui.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        ui.key(Key::new(Code::Down));
         assert_eq!(ui.prompt.text, "");
         // A newline, then Up moves within the prompt before reaching history.
         press(&mut ui, "ab");
-        ui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        ui.key(Key {
+            shift: true,
+            ..Key::new(Code::Enter)
+        });
         press(&mut ui, "c");
-        ui.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        ui.key(Key::new(Code::Up));
         assert_eq!((ui.prompt.text.as_str(), ui.prompt.cursor), ("ab\nc", 1));
-        ui.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        ui.key(Key {
+            alt: true,
+            ..Key::new(Code::Char('x'))
+        });
         press(&mut ui, "\x08\x08");
         assert_eq!(ui.prompt.text, "b\nc", "alt keys type nothing");
         ui.prompt.set("one two.three  ".into());
@@ -1199,7 +1207,7 @@ mod tests {
             texts(&ui.take()),
             ["rewound 2 prompts; the model no longer sees them"]
         );
-        ui.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        ui.key(Key::new(Code::Up));
         assert_eq!(ui.prompt.text, "draft");
     }
 
@@ -1215,7 +1223,7 @@ mod tests {
         let lines = ui.take();
         assert_eq!(lines[0].text(), "16 earlier messages not shown");
         assert_eq!(lines.last().unwrap().text(), "a39");
-        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let up = Key::new(Code::Up);
         ui.key(up);
         assert_eq!(ui.prompt.text, "q39");
         for _ in 0..40 {
