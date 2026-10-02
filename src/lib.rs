@@ -14,6 +14,9 @@ pub mod cancel;
 // Text checks and escaping.
 pub mod text;
 
+// URL-safe base64.
+pub mod base64;
+
 // Strict JSON parsing and bounded encoding.
 pub mod json;
 

@@ -2,16 +2,15 @@
 //! requires a new login, not a retry. Endpoints are fixed outside unit tests.
 use super::token;
 use crate::{
+    base64,
     cancel::{self, Flag},
     error::{Error, Result},
     file::Store,
     http::{Client, Request, Response},
     json,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     path::Path,
@@ -139,9 +138,7 @@ fn jwt(raw: &str) -> Result<Value> {
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
         return Err(Error::new("InvalidCredential"));
     }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(parts[1])
-        .map_err(|_| Error::new("InvalidCredential"))?;
+    let bytes = base64::decode(parts[1]).ok_or(Error::new("InvalidCredential"))?;
     let value = json::value(&bytes)?;
     if !value.is_object() {
         return Err(Error::new("InvalidCredential"));
@@ -251,7 +248,7 @@ fn login_at(path: &Path, out: &mut dyn Write, flag: &Flag, issuer: &str) -> Resu
     Ok(())
 }
 fn challenge(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    base64::encode(&crate::file::sha256(verifier.as_bytes()))
 }
 fn tick(flag: &Flag, deadline: Instant) -> Result<()> {
     cancel::check(flag)?;
@@ -407,7 +404,7 @@ mod tests {
             json!({"exp":expires,"https://api.openai.com/auth":{"chatgpt_account_id":account}});
         let jwt = format!(
             "synthetic.{}.signature",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+            base64::encode(&serde_json::to_vec(&claims).unwrap())
         );
         serde_json::to_vec(&json!({"access_token":jwt,"refresh_token":refresh})).unwrap()
     }
@@ -538,7 +535,7 @@ mod tests {
         let claims = json!({"exp":9_999_999_999u64,"https://api.openai.com/auth":{"chatgpt_account_id":"fixture"}});
         let token = format!(
             "synthetic.{}.signature",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+            base64::encode(&serde_json::to_vec(&claims).unwrap())
         );
         let start =
             json!({"device_auth_id":"synthetic-device","user_code":"ABCD-EFGH","interval":"0"});

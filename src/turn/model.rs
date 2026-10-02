@@ -1,7 +1,7 @@
 //! The model call: the request, its attempts, and what a broken stream keeps.
 use super::{Event, Turn};
 use crate::{
-    auth, cancel,
+    auth, base64, cancel,
     config::Config,
     conversation::{self, Message, Role},
     error::{Error, Result},
@@ -10,8 +10,6 @@ use crate::{
     usage::{Rate, Speed, Usage},
     wire::{self, Decode, ModelResult, Wire, chat, responses},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
 use std::{
     io::BufReader,
     os::unix::ffi::OsStrExt,
@@ -241,7 +239,7 @@ fn body(cfg: &Config, messages: &[Message], session: &Path) -> Result<Vec<u8>> {
 /// A per-session ID for prompt caches: a hash of the session path, stable
 /// across turns and restarts, that does not reveal the path.
 fn session_id(session: &Path) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(session.as_os_str().as_bytes()))
+    base64::encode(&crate::file::sha256(session.as_os_str().as_bytes()))
 }
 /// OpenCode routes and caches by a per-conversation ID and asks clients to
 /// send one in a header. No other origin receives that header.
