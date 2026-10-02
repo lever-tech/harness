@@ -1,123 +1,113 @@
-//! Bounded SSE framing, independent of provider completion. EOF publishes nothing.
+//! Bounded SSE framing. Lines end with LF or CRLF. EOF publishes nothing.
 use crate::error::{Error, Result};
+use std::io::{BufRead, Read};
 
 #[derive(Debug)]
 pub struct Event {
     pub name: String,
     pub data: Vec<u8>,
 }
-pub struct Decoder {
-    line: Vec<u8>,
-    data: Vec<u8>,
-    name: String,
-    seen_data: bool,
-    after_cr: bool,
-    first_line: bool,
+/// The events in `input`, each at most `limit` bytes.
+pub struct Events<R> {
+    input: R,
     limit: usize,
+    first: bool,
 }
-impl Decoder {
-    pub fn new(limit: usize) -> Self {
+impl<R: BufRead> Events<R> {
+    pub fn new(input: R, limit: usize) -> Self {
         Self {
-            line: Vec::new(),
-            data: Vec::new(),
-            name: String::new(),
-            seen_data: false,
-            after_cr: false,
-            first_line: true,
+            input,
             limit,
+            first: true,
         }
     }
-    pub fn next(&mut self, input: &[u8]) -> Result<(usize, Option<Event>)> {
-        for (i, &byte) in input.iter().enumerate() {
-            if self.after_cr {
-                self.after_cr = false;
-                if byte == b'\n' {
-                    continue;
+    /// The next event, or `None` at the end of input.
+    pub fn event(&mut self) -> Result<Option<Event>> {
+        let (mut name, mut data, mut seen) = (String::new(), Vec::new(), false);
+        let mut line = Vec::new();
+        while self.line(&mut line)? {
+            if std::mem::take(&mut self.first) && line.starts_with(b"\xef\xbb\xbf") {
+                line.drain(..3);
+            }
+            if line.is_empty() {
+                if seen {
+                    data.pop(); // Last data-line separator is not part of the event.
+                    return Ok(Some(Event { name, data }));
                 }
+                name.clear();
+                continue;
             }
-            if byte == b'\n' || byte == b'\r' {
-                self.after_cr = byte == b'\r';
-                if let Some(event) = self.end_line()? {
-                    return Ok((i + 1, Some(event)));
+            let colon = line.iter().position(|&b| b == b':').unwrap_or(line.len());
+            let value = line.get(colon + 1..).unwrap_or(&[]);
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            match &line[..colon] {
+                b"data" => {
+                    data.extend_from_slice(value);
+                    data.push(b'\n');
+                    seen = true;
                 }
-            } else {
-                if self.line.len() == self.limit {
-                    return Err(Error::new("SseLimit"));
+                b"event" => {
+                    name = std::str::from_utf8(value)
+                        .map_err(|_| Error::new("InvalidUtf8"))?
+                        .into();
                 }
-                self.line.push(byte);
+                _ => {}
             }
-        }
-        Ok((input.len(), None))
-    }
-    fn end_line(&mut self) -> Result<Option<Event>> {
-        if self.first_line {
-            self.first_line = false;
-            if self.line.starts_with(b"\xef\xbb\xbf") {
-                self.line.drain(..3);
+            if data.len() + name.len() > self.limit {
+                return Err(Error::new("SseLimit"));
             }
-        }
-        if self.line.is_empty() {
-            let event = if self.seen_data {
-                self.data.pop(); // Last data-line separator is not part of the event.
-                Some(Event {
-                    name: std::mem::take(&mut self.name),
-                    data: std::mem::take(&mut self.data),
-                })
-            } else {
-                self.name.clear();
-                None
-            };
-            self.seen_data = false;
-            return Ok(event);
-        }
-        let colon = self
-            .line
-            .iter()
-            .position(|&b| b == b':')
-            .unwrap_or(self.line.len());
-        let key = &self.line[..colon];
-        let value = self.line.get(colon + 1..).unwrap_or(&[]);
-        let value = value.strip_prefix(b" ").unwrap_or(value);
-        match key {
-            b"data" => {
-                self.data.extend_from_slice(value);
-                self.data.push(b'\n');
-                self.seen_data = true;
-            }
-            b"event" => {
-                self.name = std::str::from_utf8(value)
-                    .map_err(|_| Error::new("InvalidUtf8"))?
-                    .into();
-            }
-            _ => {}
-        }
-        self.line.clear();
-        if self.data.len() + self.name.len() > self.limit {
-            return Err(Error::new("SseLimit"));
         }
         Ok(None)
+    }
+    /// Reads one line into `line` without its end. False at the end of input,
+    /// which drops an unended line.
+    fn line(&mut self, line: &mut Vec<u8>) -> Result<bool> {
+        line.clear();
+        let max = self.limit + 2;
+        (&mut self.input).take(max as u64).read_until(b'\n', line)?;
+        if line.pop() != Some(b'\n') {
+            return match line.len() + 1 {
+                n if n >= max => Err(Error::new("SseLimit")),
+                _ => Ok(false),
+            };
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line.len() > self.limit {
+            return Err(Error::new("SseLimit"));
+        }
+        Ok(true)
+    }
+    /// After a stream's end marker only whitespace may follow.
+    pub fn finish(mut self) -> Result<()> {
+        loop {
+            let bytes = self.input.fill_buf()?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            if !bytes.iter().all(u8::is_ascii_whitespace) {
+                return Err(Error::new("InvalidStream"));
+            }
+            let count = bytes.len();
+            self.input.consume(count);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
+    fn events(input: &[u8], width: usize, limit: usize) -> Result<Vec<Event>> {
+        let mut events = Events::new(BufReader::with_capacity(width, input), limit);
+        std::iter::from_fn(|| events.event().transpose()).collect()
+    }
     #[test]
     fn split_crlf_and_multiline() {
-        let input = b": comment\r\nevent: test\r\ndata: a\r\ndata: b\r\n\r\n";
+        let input = b"\xef\xbb\xbf: comment\r\nevent: test\r\ndata: a\r\ndata: b\r\n\r\n";
         for width in 1..=input.len() {
-            let mut decoder = Decoder::new(1024);
-            let mut events = Vec::new();
-            for chunk in input.chunks(width) {
-                let mut rest = chunk;
-                while !rest.is_empty() {
-                    let (used, event) = decoder.next(rest).unwrap();
-                    rest = &rest[used..];
-                    if let Some(e) = event {
-                        events.push(e);
-                    }
-                }
-            }
+            let events = events(input, width, 1024).unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].name, "test");
             assert_eq!(events[0].data, b"a\nb");
@@ -125,13 +115,10 @@ mod tests {
     }
     #[test]
     fn eof_does_not_dispatch_and_limits_apply() {
-        assert!(
-            Decoder::new(32)
-                .next(b"data: unfinished")
-                .unwrap()
-                .1
-                .is_none()
-        );
-        assert!(Decoder::new(3).next(b"data: a").is_err());
+        assert!(events(b"data: unfinished", 4, 32).unwrap().is_empty());
+        assert!(events(b"data: unfinished\n", 4, 32).unwrap().is_empty());
+        assert_eq!(events(b"data: a", 4, 3).unwrap_err().name(), "SseLimit");
+        assert_eq!(events(b"data: a\n", 4, 3).unwrap_err().name(), "SseLimit");
+        assert_eq!(events(b"data\n\n", 4, 4).unwrap()[0].data, b"");
     }
 }
