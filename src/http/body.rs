@@ -1,0 +1,303 @@
+//! HTTP/1.1 response framing: the head, then a body sized by its length, by
+//! chunks, or by the end of the connection. Every line and count is bounded.
+use crate::error::{Error, Result};
+use std::io::{self, BufRead, Read};
+
+const HEAD_LIMIT: u64 = 64 * 1024;
+const LINE_LIMIT: u64 = 4096;
+const HEADER_LIMIT: usize = 64;
+
+pub(super) struct Head {
+    pub status: u16,
+    pub headers: Vec<(String, Vec<u8>)>,
+}
+impl Head {
+    /// The final head. Interim `1xx` replies are skipped; a protocol switch
+    /// is a failure.
+    pub fn read(reader: &mut impl BufRead) -> Result<Self> {
+        loop {
+            let head = Self::one(reader)?;
+            match head.status {
+                101 => return Err(failed()),
+                100..=199 => {}
+                _ => return Ok(head),
+            }
+        }
+    }
+    fn one(reader: &mut impl BufRead) -> Result<Self> {
+        let mut left = HEAD_LIMIT;
+        let status = status(&line(reader, &mut left)?).ok_or_else(failed)?;
+        let mut headers = Vec::new();
+        loop {
+            let text = line(reader, &mut left)?;
+            if text.is_empty() {
+                return Ok(Self { status, headers });
+            }
+            if headers.len() == HEADER_LIMIT {
+                return Err(failed());
+            }
+            headers.push(header(&text).ok_or_else(failed)?);
+        }
+    }
+    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+        (self.headers.iter())
+            .filter(move |(n, _)| n == name)
+            .map(|(_, v)| v.as_slice())
+    }
+    /// How the body ends. Conflicting or unknown framing is a failure.
+    pub fn framing(&self) -> Result<Framing> {
+        let lengths: Vec<_> = self.values("content-length").collect();
+        let codings: Vec<_> = self.values("transfer-encoding").collect();
+        if matches!(self.status, 204 | 304) {
+            return Ok(Framing::Length(0));
+        }
+        match (lengths.as_slice(), codings.as_slice()) {
+            ([], []) => Ok(Framing::Close),
+            ([], [coding]) if coding.trim_ascii().eq_ignore_ascii_case(b"chunked") => {
+                Ok(Framing::Chunked(Chunks::Size))
+            }
+            ([first, rest @ ..], []) if rest.iter().all(|v| v == first) => Ok(Framing::Length(
+                number(first.trim_ascii(), 10).ok_or_else(failed)?,
+            )),
+            _ => Err(failed()),
+        }
+    }
+}
+
+pub(super) enum Framing {
+    /// Bytes left.
+    Length(u64),
+    Chunked(Chunks),
+    Close,
+}
+pub(super) enum Chunks {
+    /// A size line is next.
+    Size,
+    /// Bytes left in this chunk, then its line end.
+    Data(u64),
+    Done,
+}
+
+/// The body of a response, without its framing.
+pub(super) struct Body<R> {
+    pub reader: R,
+    pub framing: Framing,
+}
+impl<R: BufRead> Read for Body<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match &mut self.framing {
+            Framing::Close => self.reader.read(buf),
+            Framing::Length(0) => Ok(0),
+            Framing::Length(left) => part(&mut self.reader, buf, left),
+            Framing::Chunked(chunks) => loop {
+                match chunks {
+                    Chunks::Done => return Ok(0),
+                    Chunks::Size => {
+                        let text = line(&mut self.reader, &mut { LINE_LIMIT })?;
+                        let size = text.split(|&b| b == b';').next().unwrap_or_default();
+                        let size = number(size.trim_ascii(), 16).ok_or_else(failed)?;
+                        if size == 0 {
+                            // Trailers are read and dropped.
+                            for _ in 0..64 {
+                                if line(&mut self.reader, &mut { LINE_LIMIT })?.is_empty() {
+                                    *chunks = Chunks::Done;
+                                    return Ok(0);
+                                }
+                            }
+                            return Err(failed().into());
+                        }
+                        *chunks = Chunks::Data(size);
+                    }
+                    Chunks::Data(0) => {
+                        if !line(&mut self.reader, &mut { LINE_LIMIT })?.is_empty() {
+                            return Err(failed().into());
+                        }
+                        *chunks = Chunks::Size;
+                    }
+                    Chunks::Data(left) => return part(&mut self.reader, buf, left),
+                }
+            },
+        }
+    }
+}
+/// Up to `left` bytes; the connection ending first is a truncated body.
+fn part(reader: &mut impl Read, buf: &mut [u8], left: &mut u64) -> io::Result<usize> {
+    let room = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+    let count = reader.read(&mut buf[..room])?;
+    if count == 0 {
+        return Err(failed().into());
+    }
+    *left -= count as u64;
+    Ok(count)
+}
+/// `HTTP/1.x`, a space, and a code from 100 up; the reason is not read.
+fn status(line: &[u8]) -> Option<u16> {
+    let rest = line.strip_prefix(b"HTTP/1.")?;
+    let (&minor, rest) = rest.split_first()?;
+    let (code, reason) = rest.strip_prefix(b" ")?.split_at_checked(3)?;
+    let reason_ok = reason.is_empty() || reason.starts_with(b" ") && !controls(reason);
+    if !matches!(minor, b'0' | b'1') || !code.iter().all(u8::is_ascii_digit) || !reason_ok {
+        return None;
+    }
+    let code = std::str::from_utf8(code).ok()?.parse().ok()?;
+    (code >= 100).then_some(code)
+}
+/// `name: value`: the name a token, lowercased; the value trimmed.
+fn header(line: &[u8]) -> Option<(String, Vec<u8>)> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+    let token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
+    if name.is_empty() || !name.iter().all(token) || controls(value) {
+        return None;
+    }
+    Some((
+        String::from_utf8(name.to_ascii_lowercase()).ok()?,
+        value.to_vec(),
+    ))
+}
+/// Any control byte but tab.
+fn controls(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| b.is_ascii_control() && b != b'\t')
+}
+/// One line without its end, which must come within `left` bytes.
+fn line(reader: &mut impl BufRead, left: &mut u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    *left -= reader.take(*left).read_until(b'\n', &mut bytes)? as u64;
+    let Some(text) = bytes.strip_suffix(b"\n") else {
+        return Err(failed().into());
+    };
+    Ok(text.strip_suffix(b"\r").unwrap_or(text).to_vec())
+}
+/// Digits in `radix`, at most 16 of them.
+fn number(digits: &[u8], radix: u32) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 16 || !digits.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()
+}
+fn failed() -> Error {
+    Error::new("TransportFailed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(framing: Framing, bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut body = Body {
+            reader: bytes,
+            framing,
+        };
+        body.read_to_end(&mut out)?;
+        Ok(out)
+    }
+    fn parse(text: &str) -> Result<Head> {
+        Head::read(&mut text.as_bytes())
+    }
+
+    #[test]
+    fn heads_skip_interim_replies_and_pick_one_framing() {
+        let head =
+            parse("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+                .unwrap();
+        assert_eq!(head.status, 200);
+        assert!(matches!(head.framing().unwrap(), Framing::Length(3)));
+        for (text, framing) in [
+            ("HTTP/1.1 200 OK\r\n\r\n", "close"),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n",
+                "chunked",
+            ),
+            (
+                "HTTP/1.1 204 No Content\r\nContent-Length: 9\r\n\r\n",
+                "empty",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n",
+                "two",
+            ),
+        ] {
+            let found = match parse(text).unwrap().framing().unwrap() {
+                Framing::Close => "close",
+                Framing::Chunked(_) => "chunked",
+                Framing::Length(0) => "empty",
+                Framing::Length(2) => "two",
+                Framing::Length(_) => "other",
+            };
+            assert_eq!(found, framing, "{text}");
+        }
+        for text in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0x1\r\n\r\n",
+        ] {
+            assert!(parse(text).unwrap().framing().is_err(), "{text}");
+        }
+        for text in [
+            "HTTP/1.1 101 Switching\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "HTTP/1.1 OK\r\n\r\n",
+            "garbage\r\n\r\n",
+        ] {
+            assert_eq!(parse(text).err(), Some(failed()), "{text}");
+        }
+        let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "a".repeat(70_000));
+        assert_eq!(parse(&long).err(), Some(failed()));
+    }
+
+    #[test]
+    fn heads_hold_tokens_and_plain_values_within_limits() {
+        let head = parse("HTTP/1.0 404\nX-Id:  a\tb \nx-id:c\n\n").unwrap();
+        assert_eq!(head.status, 404);
+        assert_eq!(
+            head.headers,
+            [
+                ("x-id".into(), b"a\tb".to_vec()),
+                ("x-id".into(), b"c".to_vec())
+            ]
+        );
+        for text in [
+            "HTTP/2 200 OK\r\n\r\n",
+            "HTTP/1.1 099 Low\r\n\r\n",
+            "HTTP/1.1 2000 OK\r\n\r\n",
+            "HTTP/1.1 200 O\x01K\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nbad name: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n: empty\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nx: a\rb\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nx: a\r\n folded\r\n\r\n",
+        ] {
+            assert_eq!(parse(text).err(), Some(failed()), "{text:?}");
+        }
+        let many = |count| format!("HTTP/1.1 200 OK\r\n{}\r\n", "x: y\r\n".repeat(count));
+        assert_eq!(parse(&many(64)).unwrap().headers.len(), 64);
+        assert_eq!(parse(&many(65)).err(), Some(failed()));
+    }
+
+    #[test]
+    fn bodies_end_where_their_framing_says() {
+        assert_eq!(body(Framing::Length(3), b"abcdef").unwrap(), b"abc");
+        assert_eq!(body(Framing::Close, b"abcdef").unwrap(), b"abcdef");
+        let chunked = b"3;x=y\r\nabc\r\n2\r\nde\r\n0\r\ntrailer: t\r\n\r\nafter";
+        assert_eq!(
+            body(Framing::Chunked(Chunks::Size), chunked).unwrap(),
+            b"abcde"
+        );
+        for (framing, bytes) in [
+            (Framing::Length(9), &b"short"[..]),
+            (Framing::Chunked(Chunks::Size), b"5\r\nab"),
+            (Framing::Chunked(Chunks::Size), b"2\r\nabX\r\n0\r\n\r\n"),
+            (Framing::Chunked(Chunks::Size), b"z\r\n"),
+            (Framing::Chunked(Chunks::Size), b"11111111111111111\r\n"),
+            (Framing::Chunked(Chunks::Size), b"0\r\n"),
+        ] {
+            assert_eq!(body(framing, bytes).err(), Some(failed()));
+        }
+    }
+}

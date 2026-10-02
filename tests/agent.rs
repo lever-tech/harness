@@ -437,6 +437,39 @@ fn command_environment_excludes_selected_and_known_secrets() {
 }
 
 #[test]
+fn proxy_variables_count_only_with_proxy_env() {
+    // Ignored by default: this proxy port is closed.
+    let (tmp, peer) = fixture(vec![response(&chat(None))], json!({}));
+    let direct = support::output(
+        harness(tmp.path())
+            .env("http_proxy", "http://127.0.0.1:9")
+            .args(turn("config", "session", "fixture")),
+    );
+    assert_eq!(direct.status.code(), Some(0));
+    assert!(peer.finish()[0].head.starts_with("POST / HTTP/1.1\r\n"));
+    // With it, plain HTTP goes to the proxy, which is asked for the whole URL.
+    // The origin is never looked up.
+    let endpoint = "http://origin.invalid:8080/v1/chat";
+    let (tmp, proxy) = fixture(
+        vec![response(&chat(None))],
+        json!({"endpoint":endpoint,"proxy_env":true}),
+    );
+    let proxied = support::output(
+        harness(tmp.path())
+            .env("http_proxy", &proxy.url)
+            .env("no_proxy", "")
+            .args(turn("config", "session", "fixture")),
+    );
+    assert_eq!(proxied.status.code(), Some(0));
+    let head = &proxy.finish()[0].head;
+    assert!(
+        head.starts_with(&format!("POST {endpoint} HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("host: origin.invalid:8080\r\n"), "{head}");
+}
+
+#[test]
 fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     use std::{
         io::Read,

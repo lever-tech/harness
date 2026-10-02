@@ -305,11 +305,18 @@ a number out of range fails, naming its line. Paths are relative to the file.
 | `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
-| `proxy_env` | Off |
+| `proxy_env` | Off; on, `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy` apply |
 | `idle_timeout_ms` | 120000 (max 600000): longest silence within a response |
 | `command_timeout_ms` | 60000 (max 300000) |
 | `retry_max`, `retry_base_ms`, `retry_max_ms` | 4 (max 16), 500, 8000 |
 | `colors` | `{"background": "default", "foreground": "default", "gray": 8, "accent": 3}`: `"default"` is the terminal's own, a number 0–255 is a palette entry (it follows the terminal's theme), or `"#rrggbb"` |
+
+An endpoint is an ASCII URL without a user name or fragment, sent as written.
+With `proxy_env`, each variable is read in lowercase, then uppercase. A proxy
+is plain `http://host:port` without credentials (else `InvalidProxy`); HTTPS
+goes through a `CONNECT` tunnel, so the proxy sees the host but not the
+request, and a refused tunnel is `ProxyRefused`. `no_proxy` lists hosts,
+their subdomains, or `*`.
 
 Retries cover transport errors, silence, streams cut before their end, provider
 errors, HTTP 408/425/429/5xx, and replies whose calls cannot be answered (a
@@ -413,6 +420,7 @@ jq -c '[.turn_ms, .event.type, .event.error]' DIR/debug.jsonl # what happened wh
 | --- | --- |
 | Prompt, instructions, compaction and resume prompts | 256 KiB |
 | Request / response | 4 MiB / 16 MiB |
+| Response head / line in a chunked body | 64 KiB, 64 headers / 4 KiB |
 | Assistant text | 1 MiB |
 | Calls per response, run / kept | 16 / 64 |
 | Call arguments / command | 64 KiB / 60 KiB |

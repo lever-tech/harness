@@ -1,0 +1,134 @@
+//! Proxies from the environment, when `proxy_env` allows them: plain HTTP
+//! proxies only, without credentials. HTTPS goes through a `CONNECT` tunnel,
+//! so the proxy sees the host but not the request.
+use super::url::Url;
+use crate::error::{Error, Result};
+
+#[derive(Debug, Default)]
+pub(super) struct Proxies {
+    http: Option<Url>,
+    https: Option<Url>,
+    /// Hosts reached directly: exact names, their subdomains, or `*`.
+    direct: Vec<String>,
+}
+impl Proxies {
+    /// `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy`, each in
+    /// lowercase or uppercase, lowercase first.
+    pub(super) fn from_env() -> Result<Self> {
+        Self::parse(|name| std::env::var(name).ok())
+    }
+    pub(super) fn parse(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |name: &str| {
+            (var(name).or_else(|| var(&name.to_ascii_uppercase())))
+                .filter(|value| !value.trim().is_empty())
+        };
+        let all = get("all_proxy");
+        let proxy = |name| {
+            get(name)
+                .or_else(|| all.clone())
+                .map(|v| parse(&v))
+                .transpose()
+        };
+        Ok(Self {
+            http: proxy("http_proxy")?,
+            https: proxy("https_proxy")?,
+            direct: (get("no_proxy").unwrap_or_default().split(','))
+                .map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|entry| !entry.is_empty())
+                .collect(),
+        })
+    }
+    /// The proxy for `url`, if any.
+    pub(super) fn get(&self, url: &Url) -> Option<&Url> {
+        let host = url.host.trim_start_matches('[').trim_end_matches(']');
+        let direct = self.direct.iter().any(|entry| {
+            let entry = entry.trim_start_matches('[').trim_end_matches(']');
+            entry == "*"
+                || host == entry
+                || host
+                    .strip_suffix(entry)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        });
+        match url.scheme.as_str() {
+            _ if direct => None,
+            "https" => self.https.as_ref(),
+            _ => self.http.as_ref(),
+        }
+    }
+}
+/// `http://host[:port]`, or `host[:port]`.
+fn parse(value: &str) -> Result<Url> {
+    let value = value.trim();
+    let url = match value.contains("://") {
+        true => Url::parse(value),
+        false => Url::parse(&format!("http://{value}")),
+    };
+    match url {
+        Ok(url) if url.scheme == "http" && url.path == "/" && url.query.is_none() => Ok(url),
+        _ => Err(Error::new("InvalidProxy")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn proxies(vars: &[(&str, &str)]) -> Result<Proxies> {
+        let vars: HashMap<_, _> = vars.iter().copied().collect();
+        Proxies::parse(|name| vars.get(name).map(|v| v.to_string()))
+    }
+    fn via(proxies: &Proxies, url: &str) -> Option<String> {
+        (proxies.get(&Url::parse(url).unwrap())).map(|proxy| proxy.authority())
+    }
+
+    #[test]
+    fn each_scheme_has_its_proxy_and_no_proxy_wins() {
+        let set = proxies(&[
+            ("https_proxy", "http://secure:3128"),
+            ("HTTPS_PROXY", "http://ignored:1"),
+            ("HTTP_PROXY", "plain:8080"),
+            ("no_proxy", "localhost, .internal.example,[::1]"),
+        ])
+        .unwrap();
+        assert_eq!(
+            via(&set, "https://api.example/x").as_deref(),
+            Some("secure:3128")
+        );
+        assert_eq!(
+            via(&set, "http://api.example/x").as_deref(),
+            Some("plain:8080")
+        );
+        for direct in [
+            "http://localhost:9/",
+            "https://internal.example/",
+            "https://a.internal.example/",
+            "http://[::1]:8/",
+        ] {
+            assert_eq!(via(&set, direct), None, "{direct}");
+        }
+        assert!(via(&set, "https://notinternal.example/").is_some());
+        let all = proxies(&[("ALL_PROXY", "http://every:1"), ("NO_PROXY", "*")]).unwrap();
+        assert_eq!(via(&all, "https://api.example/"), None);
+        let all = proxies(&[("all_proxy", "http://every:1")]).unwrap();
+        assert_eq!(
+            via(&all, "https://api.example/").as_deref(),
+            Some("every:1")
+        );
+        assert!(via(&proxies(&[]).unwrap(), "https://api.example/").is_none());
+    }
+
+    #[test]
+    fn only_plain_proxies_without_credentials() {
+        for value in [
+            "https://proxy:1",
+            "socks5://proxy:1",
+            "http://user:pass@proxy:1",
+            "http://proxy:1/path",
+            "proxy:x",
+        ] {
+            let error = proxies(&[("https_proxy", value)]).unwrap_err();
+            assert_eq!(error.name(), "InvalidProxy", "{value}");
+        }
+    }
+}
