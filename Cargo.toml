@@ -3,7 +3,7 @@ name = "harness"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "A bounded native agent with explicit policy-controlled shell execution"
+description = "A small native agent: streaming inference, policy-checked shell commands, and private conversation logs"
 
 [dependencies]
 base64 = "0.22"

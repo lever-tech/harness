@@ -1,28 +1,71 @@
 //! Internal modules shared by the CLI and offline qualification tests.
-//! This package is not a stable library API.
+//! This package is not a stable library API. Modules are listed bottom up:
+//! each uses only modules listed before it.
 #![cfg(unix)]
 
-pub mod auth;
-pub mod cancel;
-pub mod chat;
-pub mod cli;
-pub mod config;
-pub mod conversation;
-pub mod credentials;
+// ======== Primitives
+
+// Error names, never secrets.
 pub mod error;
-pub mod executor;
-pub mod http;
+
+// The cancel flag and signals.
+pub mod cancel;
+
+// Text checks and escaping.
+pub mod text;
+
+// Strict JSON parsing and bounded encoding.
 pub mod json;
-pub mod login;
+
+// Bounded reads, private files, locked stores.
+pub mod file;
+
+// Stdout writes that stay cancelable.
 pub mod output;
+
+// ======== Data and transports
+
+// Messages, calls, results, and their order.
+pub mod conversation;
+
+// Token counts and cost estimates.
+pub mod usage;
+
+// Event stream framing.
+pub mod sse;
+
+// Supervised shell commands.
+pub mod executor;
+
+// One HTTPS exchange.
+pub mod http;
+
+// Provider protocols: requests out, replies in.
+pub mod wire;
+
+// Command rules.
 pub mod policy;
-pub mod private;
-pub mod responses;
+
+// The configuration file and its profiles.
+pub mod config;
+
+// The conversation log on disk.
 pub mod session;
+
+// API key commands and ChatGPT login.
+pub mod auth;
+
+// ======== Programs
+
+// One turn: model calls and tool calls.
 pub mod turn;
+
+// The terminal UI.
 pub mod ui;
 
-pub mod sse;
+// The command line.
+pub mod cli;
+
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
