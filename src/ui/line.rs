@@ -1,6 +1,6 @@
 //! Terminal lines: escaped text, clipped or wrapped to a width.
+use super::width::{char_columns, columns};
 use crate::text;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// What a span is, which picks its color: the text to read, the user's own
 /// words, what surrounds them, and what needs attention.
@@ -48,7 +48,7 @@ impl Line {
         let mut left = width;
         for (_, text) in &mut self.0 {
             *text = clip(text, left);
-            left -= text.width();
+            left -= columns(text);
         }
         self.0.retain(|(_, text)| !text.is_empty());
         self
@@ -74,7 +74,7 @@ pub fn clip(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut columns = 0;
     for ch in text.chars() {
-        columns += ch.width().unwrap_or(0);
+        columns += char_columns(ch);
         if columns > width {
             break;
         }
@@ -118,7 +118,7 @@ pub fn plural(count: usize, word: &str) -> String {
 /// wherever a row is full, and the cell of byte offset `at`. Later rows are
 /// indented to line up under the first.
 pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>, usize, usize) {
-    let indent = " ".repeat(prefix.width());
+    let indent = " ".repeat(columns(prefix));
     let mut rows = vec![String::from(prefix)];
     let mut column = indent.len();
     let mut cursor = (0, column);
@@ -134,7 +134,7 @@ pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>
         }
         cell.clear();
         shown(ch, &mut cell);
-        let cells = cell.width();
+        let cells = columns(&cell);
         if column + cells > width {
             rows.push(indent.clone());
             column = indent.len();
@@ -154,6 +154,16 @@ pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_take_zero_one_or_two_columns() {
+        // Marks and joiners take none; wide letters and emoji take two.
+        assert_eq!(columns("ae\u{301}中😀\u{200d}\u{fe0f}"), 6);
+        assert_eq!(columns("\0\x1b\u{85}"), 0);
+        assert_eq!(char_columns('\u{1100}'), 2);
+        assert_eq!(char_columns('\u{1160}'), 0);
+        assert_eq!(char_columns('\u{10ffff}'), 1);
+    }
 
     #[test]
     fn lines_clip_across_spans() {

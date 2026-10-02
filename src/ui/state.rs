@@ -4,6 +4,7 @@ use super::{
     command::{Command, parse, usages},
     line::{Line, Style, clip, dollars, layout, plural, safe, tokens},
     prompt::{Prompt, clean},
+    width::columns,
 };
 use crate::{
     conversation::{self, Message, Role},
@@ -15,7 +16,6 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 /// Messages shown when a session is opened; older ones stay in the log.
 const REPLAY_LIMIT: usize = 64;
@@ -422,7 +422,7 @@ impl State {
             first.push_str(" …");
         }
         let width = self.limit();
-        let room = note.as_ref().map_or(0, |note| note.text().width());
+        let room = note.as_ref().map_or(0, |note| columns(&note.text()));
         let room = width.saturating_sub(room).max(width / 2);
         let line = Line::raw(Style::Accent, "$ ".into()).and(Style::Plain, safe(&first));
         let mut line = line.clip(room);
@@ -645,7 +645,7 @@ impl State {
             parts.push((1, Style::Accent, "HTTP allowed".into()));
         }
         loop {
-            let used: usize = parts.iter().map(|(_, _, part)| part.width() + 3).sum();
+            let used: usize = parts.iter().map(|(_, _, part)| columns(part) + 3).sum();
             if used - 3 <= width || parts.len() == 1 {
                 let parts = parts.into_iter().map(|(_, style, part)| (style, part));
                 return Line::parts(parts).clip(width);
@@ -693,7 +693,7 @@ impl State {
             }
             let keys = ["y runs it once", "n declines", "esc cancels the turn"];
             let keys = Line::parts(keys.map(|key| (Style::Accent, key.into()))).clip(width);
-            let column = keys.text().width();
+            let column = columns(&keys.text());
             rows.push(keys);
             let row = rows.len() - 1;
             (rows, row, column)
@@ -947,7 +947,7 @@ mod tests {
         let lines = ui.take();
         let line = lines.last().unwrap();
         assert!(line.text().ends_with("x  exit 1"), "the command gives way");
-        assert_eq!(line.text().width(), 29);
+        assert_eq!(columns(&line.text()), 29);
         assert_eq!(line.0.last().unwrap(), &(Style::Accent, "exit 1".into()));
         // Hidden reasoning shows as activity only.
         ui.update(Event::Reasoning {
@@ -1038,7 +1038,7 @@ mod tests {
         let (live, row, column) = ui.live(8);
         assert_eq!(live.len(), 8);
         assert_eq!((row, column), (6, 2), "cursor row stays above the status");
-        assert!(live.iter().all(|line| line.text().width() < 20));
+        assert!(live.iter().all(|line| columns(&line.text()) < 20));
         ui.meta.context_tokens = Some(10_000);
         ui.meta.cost = Some(Cost {
             input_usd_per_million: 1.0,
