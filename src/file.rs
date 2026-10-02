@@ -1,10 +1,10 @@
 //! Unix file primitives: bounded reads, paths, and private files that never
 //! follow links. Auth and session stores keep distinct guarantees.
 use crate::{
+    base64,
     cancel::{self, Flag},
     error::{Error, Result},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -81,8 +81,15 @@ pub fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 pub fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| Error::new("RandomFailed"))?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+    use ring::rand::SecureRandom;
+    (ring::rand::SystemRandom::new().fill(&mut bytes)).map_err(|_| Error::new("RandomFailed"))?;
+    Ok(base64::encode(&bytes))
+}
+
+/// The SHA-256 digest of `bytes`.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest.as_ref().try_into().expect("a 32-byte digest")
 }
 
 /// `None` where the file does not exist.
