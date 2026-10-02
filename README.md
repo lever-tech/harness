@@ -23,19 +23,19 @@ macOS build links Nix-store libiconv, so it is not a standalone release.
 ## Setup
 
 ```text
-harness init                          # starter config.json and ask-only policy.json
-harness auth add NAME --endpoint URL  # store an API key
-harness auth login --auth-dir DIR     # or: ChatGPT subscription (experimental)
+harness init                       # starter config.json and ask-only policy.json
+harness auth login --auth-dir DIR  # optional: ChatGPT subscription (experimental)
 ```
 
 - `init` writes `$XDG_CONFIG_HOME/harness/config.json` (or `--config FILE`)
   with comments and a `policy.json` beside it that asks before every command.
-  It never replaces a file. Edit the model, then store the key.
-- `auth add` reads the key from the terminal (never stdin) and stores it,
-  unvalidated, in `$XDG_STATE_HOME/harness/credentials/`, bound to the URL's
-  origin. The key is never sent to another origin or written to config,
-  sessions, or logs. `URL` is the full request URL; HTTPS or loopback HTTP only.
-  Rerun to replace a key; delete the store file to remove it.
+  It never replaces a file. Edit the model and `api_key_command`.
+- `api_key_command` is a shell command that prints the API key, such as
+  `printenv OPENROUTER_API_KEY`, `pass show openrouter`, or
+  `security find-generic-password -s openrouter -w`. It runs once per turn in
+  its own process group with no input, and must exit 0 within 60 s; its error
+  output is discarded and one trailing newline is dropped.
+  The key is never written to config, sessions, or logs.
 - `auth login` prints a code to enter at the ChatGPT device page; the starter
   config shows the matching profile. Credentials
   are unencrypted files; keep `DIR` outside projects. Refresh is locked and
@@ -51,6 +51,11 @@ Providers:
   Responses-wire models are untested; Anthropic-wire models are unsupported.
 - Every request sends the user agent `harness/VERSION`.
 
+Prompt caching: each request repeats the one before it byte for byte and adds
+to the end, so providers that cache by prefix reuse it. Only your own changes
+(`:profile`, `:effort`, `:rewind`, edits) change it. Responses requests
+also send `prompt_cache_key`, the same hash of the session path.
+
 ## Terminal UI
 
 ```text
@@ -58,62 +63,122 @@ harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--sessio
 ```
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
-scrollback and only the prompt and one status line are redrawn. Each command
-shows as `$ COMMAND` with its exit status, line count, and last 3 lines. Each
-turn ends with one line: time taken, tokens in and out, and cost. The status
-line shows mode, messages, profile and model, context used, total cost, and
-activity; on a narrow terminal it drops profile, then cost, then context. On
-exit the UI prints the command that resumes the session.
+scrollback and only the prompt and one status line are redrawn. Replies are
+printed a whole line at a time and the terminal wraps them. On resize, the
+redraw assumes the terminal rewraps lines, as most do. Two blank lines go
+before each turn; a reply keeps at most one in a row. A turn shows the prompt
+after `›`, the reply, and each command as `$ COMMAND`, then its line count (and
+any exit code but 0), then its last 3 lines after `│`. It ends with a line in
+accent that gives how it ended if not well (`cancelled`, `failed: NAME`), time
+taken, tokens in and out, encode and decode speed, and cost: `3.2s · 850 in,
+136 out · 800/s enc, ~45/s dec · $0.00583`. A speed shows when known, a
+measured one only after a second of output. Tokens count in thousands, even
+past a million (`1200k`). A cost shows in cents from one cent (`$0.12`), else to
+three digits. A running command shows its time so far.
+
+The status line shows messages, then the profile and effort, context use
+(`1.1k/10k ctx`: the last response's tokens against the profile's
+`context_tokens`), total cost, activity with its time, and `HTTP allowed` when
+`allow_http` is on. On a narrow terminal it drops the Ctrl-C hint, then the
+profile, then cost, then context. `~` marks a number the harness worked out
+itself: a cost estimated from the profile's `cost` rates, or a rate measured
+from the stream. Until the first prompt is sent, the empty prompt lists the
+main keys; the `›` is gray while a turn runs. On exit the UI prints the command
+that resumes the session.
+
+The UI uses four colors (`colors` in the config): the background; foreground
+for replies, prompts, and commands; gray for output, reasoning, notes, and the
+status line; and accent for the `›` and `$` markers, the line that ends a turn,
+and whatever needs attention: a failed command or turn, an approval question,
+errors, activity.
 
 | Key | Action |
 | --- | --- |
-| Enter / Alt-Enter | Send / newline |
-| Esc | Normal mode: vim keys with counts (below); Enter sends |
-| Up, Down (`k`, `j`) | Move a line, or step through sent prompts |
-| `/TEXT`, `n`, `N` | Find the newest sent prompt holding TEXT; older, newer |
-| `v` | Edit the prompt in `$VISUAL` or `$EDITOR` |
+| Enter / Shift-Enter | Send / newline |
+| Esc | Edit the conversation and the prompt in `$VISUAL` or `$EDITOR` |
+| Up, Down | Move a line, or step through sent prompts |
+| Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-C | Cancel the turn; else clear the prompt; else exit |
 | Ctrl-D on an empty prompt | Exit |
-| `:` (or a prompt starting with `:`) | Command; Tab completes |
 
-Normal mode keeps vim's grammar: motions `h l w b e W B E 0 ^ $ f t F T ; ,
-gg G j k`; operators `d c y` with a motion, a text object (`iw aw iW aW`,
-quotes, brackets: `i( a" iB ...`), or doubled for whole lines; `x X s S D C Y
-r J ~ p P`; `u`, Ctrl-R redo, `.` repeat; `i a I A o O`. Deleted and yanked
-text stays in one register for the whole session. Undo keeps 32 steps.
+The prompt is plain text; for anything more than typing, Esc opens it in your
+editor. Shift-Enter needs a terminal with the kitty keyboard protocol (Ghostty,
+kitty, WezTerm, foot); elsewhere it is plain Enter. A prompt that starts with
+`:` is a command; Tab completes it. Commands are not echoed: one that changes
+a setting confirms it in a note, such as `effort high`.
 
 | Command | Action |
 | --- | --- |
 | `:new` | New session in the current directory |
 | `:profile [NAME]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
-| `:sessions`, `:resume N` | List the 64 newest sessions; open one |
+| `:resume [N]` | Open session N, or list the 64 newest |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
+| `:compact [TEXT]` | Compact now, with TEXT as the prompt, else the compaction prompt (see Compaction) |
 | `:out [N]` | Show all of command output N (default: the last) in `$PAGER` |
-| `:set [no]reasoning` | Show or hide reasoning (hidden by default) |
+| `:reasoning` | Show or hide reasoning (hidden by default) |
 | `:help`, `:q` | Help, quit |
+
+Esc opens the whole conversation, prompt last, as blocks. Each block starts
+with a line `::: kind [N] [{arguments}] [-- note]`:
+
+```text
+::: user 1
+list the files
+
+::: assistant 2
+Looking.
+
+::: shell {"cwd":"src"}
+ls
+
+::: result 3 -- :out 0
+exit 0
+
+notes.txt
+
+::: prompt
+```
+
+`N` ties a block to the message it came from; blocks you add have none. The
+kinds are `system` (read-only), `user`, `compact` (a compaction prompt),
+`resume` (the prompt that goes on after one), `reasoning`, `assistant`,
+`shell`, `result`, and `prompt`. Reasoning, text, and shell blocks in that order
+form one reply, numbered on its first block; a block with another number starts
+a new one. Each result answers the oldest shell block without one. A shell
+block's arguments are its call's as a JSON object, without the command and a `.`
+cwd. Change, delete, or add blocks; the prompt block comes back to the prompt.
+Notes after `--` are ignored. If a line of text could pass for a marker, markers
+get more colons.
+
+Unchanged messages are kept exactly, so the provider's cache still matches up
+to the first change; a changed result is marked `edited`. Responses reasoning
+is shown as its summary, or empty when hidden: keep or delete it, but it cannot
+be changed. A mistake reopens the text with the problem on top; text without
+blocks, or saved again unchanged, is discarded. During a turn, or before the
+first, Esc opens only the prompt.
 
 Switching profiles rereads the config. A change of endpoint, model, wire,
 instructions, or shell starts a new session; other changes continue the current
-one. Resuming a session adopts its recorded working directory. Old sessions stay
-on disk.
+one. Resuming a session adopts its recorded working directory, and shows a
+call a stopped process left without a result as `no result`; the next turn
+records it as `interrupted`. Old sessions stay on disk.
 
-A policy `ask` shows the exact command, cwd, shell, and timeout. **y** runs that
-one call; **n** denies it and tells the model; Esc cancels the turn. Keys count
+A policy `ask` shows the exact command, cwd, shell, and timeout above the
+prompt, and removes them once answered; one taller than half the terminal goes
+to the scrollback instead, so all of it stays visible. **y** runs that one
+call; **n** declines it, and the model reads that the user declined; Esc
+cancels the turn. The model never learns that a call needed approval. Keys count
 only after 0.4 s without other input, and paste never answers, so typing meant
 for the prompt cannot approve. Nothing is remembered: an identical later call
 asks again, and reopened sessions grant nothing.
-
-The status line shows the mode, profile, context use (last response's tokens
-against the profile's `context_tokens`), cost (provider-reported, or `~` an
-estimate from the profile's `cost` rates), and activity.
 
 ## Scripted use
 
 ```text
 harness policy check --policy examples/policy.json --command pwd
 harness run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
-harness session inspect ./s1
+harness recover --session ./s1
 ```
 
 - `run` sends one user message (`--prompt`, `--prompt-file`, or `--stdin`). A
@@ -123,14 +188,41 @@ harness session inspect ./s1
   instructions. Otherwise it fails without writing. Policy and credentials come
   from the current config. Recorded tools never rerun: a call left without a
   result by a stopped process is recorded as `interrupted` and the turn goes on.
-- `session inspect` checks a session without running anything and reports turns,
-  responses, interrupted calls, missing files, and token and cost totals.
 - `--profile`, `--model`, and `--effort` override the config for one call.
+- `recover` (`--session DIR` or `--session-id ID`) makes a damaged log load
+  again. A process that dies while writing can leave a broken last line:
+  `recover` copies the log to `damaged-N.jsonl`, drops that line, and prints
+  it and the number of calls left without a result. A bad first line, or one
+  before the last, is never dropped: nothing would be left, or later records
+  depend on it. Then `recover` fails and changes nothing. It reads no config;
+  the next turn checks the session as usual.
 
 Messages: `role` (`system`, `user`, `assistant`, `tool`), `content`, and
-optional `tool_calls`, `tool_call_id`, `provider_state`. The only tool is
-`shell` with `command`, `cwd`, and optional `timeout_ms`. Every call needs a
-result, in order. Unknown fields and duplicate keys fail.
+optional `tool_calls`, `tool_call_id`, `reasoning`, `provider_state`, `result`,
+and `prompt` (`compact` or `resume` on a prompt from the config; never sent).
+The system message is the instructions, then the working directory, shell, and
+OS. It is built from the session header when the session loads, so it is not
+stored and continuing still matches.
+
+The only tool is `shell` with `command` and optional `cwd` and `timeout_ms`. Its
+description tells the model how calls run and names the default timeout. A
+relative `cwd` starts at the working directory; a missing, empty, or `null` one
+is the working directory. A `null` `timeout_ms` is the default. Every call needs
+a result, in order. Unknown fields and duplicate keys fail.
+
+A call that cannot run (another tool, bad arguments, or past the 16th in one
+reply) gets an `invalid` result that says why, naming the argument and the bad
+value, and the turn goes on. Arguments
+that are not a JSON object within 64 KiB are stored and sent back as `{}`:
+providers that parse them would reject every later request. The result quotes
+the start of what the model sent.
+
+A tool message's `content` is what the model reads; `result` records what
+happened and is never sent: `status` (`exited`, `signaled`, `cancelled`,
+`timeout`, `output_limit`, `spawn_failed`, `capture_failed`, `cleanup_failed`,
+`failed`, `interrupted`, `denied`, `declined`, `approval_required`, `not_run`,
+`invalid`, `edited`),
+and when known `exit_code`, `signal`, `output_bytes`, `artifact`, `error`.
 
 `--json` prints one JSON object per line, keyed by `type`:
 
@@ -138,14 +230,26 @@ result, in order. Unknown fields and duplicate keys fail.
 | --- | --- |
 | `started` | `session`, `continued`, `cwd`, `shell` |
 | `text`, `reasoning`, `warning` | `content` |
-| `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms` |
+| `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms`, `speed` |
 | `assistant`, `tool` | `message` (and `usage`), as recorded |
 | `approval_required` | `tool_call_id`, `command`, `cwd`, `shell`, `decision` |
+| `compacting`, `compacted` | A compaction starts / ends: `removed` messages, or the `error` that undid it |
 | `done` | `outcome` (`completed`, `approval_required`, or null), `error` |
+
+`speed` is set on a successful attempt: `encode` (reading the prompt) and
+`decode` (writing the reply), each `tokens`, `ms`, and `measured`, or null.
+Both come from llama.cpp's `timings` when the server sends them; its encode
+count leaves out tokens reused from its cache. Otherwise decode is measured
+from the stream: output tokens over the time from the first streamed output to
+the last. When the reply's reasoning tokens are reported apart, they may be
+hidden and generated before the answer streams, so only the answer and its
+tokens are timed. Encode is not measured: the wait for the first output also
+holds the network and the queue.
 
 Every run ends with one `done`, even one that fails before it starts. Without
 `--json`, the answer goes to stdout and `started`, `attempt` errors, warnings,
-and `approval_required` go to stderr as JSON.
+`approval_required`, and failed compactions go to stderr as JSON. A summary is
+not the answer and is not printed.
 
 | Exit | Meaning |
 | --- | --- |
@@ -158,9 +262,9 @@ and `approval_required` go to stderr as JSON.
 
 ## Configuration
 
-Strict JSON plus whole-line `//` comments; unknown fields fail. Paths are
-relative to the file. `--profile` picks a profile, else `default`, else the
-only one.
+Strict JSON plus whole-line `//` comments. An unknown field, a repeated key, or
+a number out of range fails, naming its line. Paths are relative to the file.
+`--profile` picks a profile, else `default`, else the only one.
 
 ```json
 {
@@ -178,31 +282,40 @@ only one.
 | --- | --- |
 | `endpoint`, `model` | Required |
 | `wire` | `chat_completions` (default) or `openai_responses` |
-| `credential` / `api_key_env` / `auth_dir` | Key from the store / environment variable / ChatGPT login (exactly one or none) |
+| `api_key_command` / `auth_dir` | Command that prints the key / ChatGPT login (one or none) |
 | `max_tokens` | 1–65536; unset sends nothing |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `reasoning_efforts` | Allowed efforts, in picker order |
 | `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |
 | `context_tokens` | Context window for the status line, 1–10⁹ |
+| `compact_soft_tokens` | Compact between turns once the last response's tokens reach this, 1–10⁹; unset uses `compact_hard_tokens` |
+| `compact_hard_tokens` | Compact mid-turn once the last response's tokens reach this, 1–10⁹, at least the soft one |
+| `command_output_bytes` | Bytes of each command's output the model reads, 1024–1048576; default 32768 |
 | `extra_body` | Object (≤ 4 KiB) merged into the request; may not set fields the harness sets |
 
 | Shared field | Default |
 | --- | --- |
 | `policy` | Required by `run` |
-| `cwd`, `shell`, `instructions` | Where harness starts, `/bin/bash` or `/bin/sh`, none |
+| `cwd`, `shell` | Where harness starts, `/bin/bash` or `/bin/sh` |
+| `instructions` | The system prompt file, before the working directory, shell, and OS; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
+| `compact` | The compaction prompt file; built in: [src/prompts/compact.md](src/prompts/compact.md) |
+| `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off |
 | `idle_timeout_ms` | 120000 (max 600000): longest silence within a response |
 | `command_timeout_ms` | 60000 (max 300000) |
 | `retry_max`, `retry_base_ms`, `retry_max_ms` | 4 (max 16), 500, 8000 |
+| `colors` | `{"background": "default", "foreground": "default", "gray": 8, "accent": 3}`: `"default"` is the terminal's own, a number 0–255 is a palette entry (it follows the terminal's theme), or `"#rrggbb"` |
 
 Retries cover transport errors, silence, streams cut before their end, provider
-errors, and HTTP 408/425/429/5xx, with doubling delays. Text already shown is
-kept as an assistant message, so the retry continues it instead of starting
-over; the model sees exactly what the user saw. Malformed streams are not
-retried. Each attempt is billed; failed attempts report no usage, so recorded
-cost is then a lower bound. No redirects, fallbacks, or model guessing.
+errors, HTTP 408/425/429/5xx, and replies whose calls cannot be answered (a
+missing, bad, or reused call ID, or more than 64 calls), with doubling delays.
+Text already shown is kept as an assistant message, so the retry continues it
+instead of starting over; the model sees exactly what the user saw. Malformed
+streams are not retried; stream lines must end with LF or CRLF. Each attempt is
+billed; failed attempts report no usage, so recorded cost is then a lower bound.
+No redirects, fallbacks, or model guessing.
 
 ## Policy and execution
 
@@ -218,31 +331,74 @@ Headless `ask` stops with exit 4. `deny` goes back to the model. Policy only see
 the command text. **It is not a sandbox.**
 
 Commands run one at a time in a fresh shell (`-c`, empty stdin, merged output).
-Credential and proxy variables, `BASH_ENV`, and `ENV` are removed from its
-environment. `HARNESS_SESSION_DIR` and `HARNESS_ARTIFACT_DIR` are set. When a
-command ends or is stopped, its process group gets TERM, then KILL after 200 ms.
+Variables named `*_API_KEY` or `*_PROXY` (any case), any variable holding the
+turn's key, `BASH_ENV`, and `ENV` are removed from its environment.
+`HARNESS_SESSION_DIR` names the session directory, which holds the output files.
+When a command ends or is stopped, its process group gets TERM, then KILL after
+200 ms, or as soon as the shell has exited and the output has closed.
 
-Output goes to private `tool-N.bin` files; the model sees the tail (64 KiB). A
-nonzero exit is data for the model; timeouts and capture failures stop the run.
+Output goes to private `tool-N.bin` files. The model reads plain text: a line
+that says what happened (`exit 1`, `killed by signal 9`, `not run: denied by
+policy`, ...), notes, a blank line, and the output. Notes say what to do next:
+the time limit after a timeout, a `cwd` that is not a directory, not to work
+around a denial or a declined call, that the turn stopped before a call ran, and
+when the output was not UTF-8 (then shown with U+FFFD). Output longer than the
+profile's `command_output_bytes` keeps its first quarter and the rest from its
+end, cut at line ends when one is within 1 KiB, with a line between them like
+`[1118 lines omitted; full output in $HARNESS_SESSION_DIR/tool-3.bin]`. The text is made
+once and stored, so later requests repeat it byte for byte. A nonzero exit, a
+timeout, the output limit, and a shell that fails to start are data for the
+model. A cancel, or failing to capture the output or stop the process group,
+stops the run.
+
+## Compaction
+
+A compaction is a turn whose prompt is the `compact` file, else the built-in
+one. The request is the one before plus that prompt, with the same
+instructions, tools, and settings, so the provider's cache still matches; the
+model may use the shell. Its last reply, the assistant messages without calls
+that end the turn, is the summary. Then an edit deletes everything but the
+system prompt, the compaction prompt, and the summary: your messages and
+earlier summaries go too, so each summary must stand alone. The harness adds
+no text of its own. Nothing is erased from the log, so the prompt can point
+the model to it. With no user message since the last compaction prompt, there
+is nothing to compact.
+
+Two bounds start one, each on the last response's tokens. Past
+`compact_soft_tokens`, a turn compacts after its last answer, while the cache
+is warm, and again before the next prompt if that did not happen. Past
+`compact_hard_tokens`, a turn compacts in the middle, after a batch of
+results, then sends the `resume` prompt and goes on; a reply that is streaming
+is never cut. Set the hard bound below the model's context minus
+`max_tokens`, with room for one batch of output. A compaction that fails
+changes nothing and reports why, and the turn goes on; it is not retried until
+the next response. One that a crash cut short stays in the conversation as it
+was; Esc can delete it.
+`:compact` compacts now, and `:rewind` skips compaction prompts.
 
 ## Sessions
 
 A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the UI)
 with a log, `conversation.jsonl`, and output files, locked to one writer. The log
-starts with `{"type":"session","version":2,...}`, then holds `message`,
-`policy`, and `rewind` records. `{"type":"rewind","turns":N}` keeps the first N
-prompts and what followed them; nothing is erased, and output files keep their
-numbers. Other versions are rejected, not migrated. A failed write
+starts with `{"type":"session","version":4,...}`, then holds `message`,
+`policy`, and `edit` records. `{"type":"edit","messages":[0,1,{...}]}`
+replaces the conversation: a number keeps that message, in order; an object is
+a new message. A rewind is an edit that keeps the messages before the dropped
+prompt. Nothing is erased, and output files keep their numbers; only `recover`
+drops a line, after copying the log. A record is
+checked before it is written, so a log that was written always loads. Other
+versions are rejected, not migrated. A failed write
 blocks further writes. Logs are not fsynced, so an `interrupted` result does not
-prove a command did not run. Chat reasoning is stored and sent back; Responses
-items are kept unchanged for replay. Sessions are never deleted automatically.
+prove a command did not run. Chat reasoning is stored and sent back as text.
+Responses items, hidden reasoning included, are stored and sent back unchanged;
+an edited reply keeps only its reasoning items. Sessions are never deleted
+automatically.
 
 `debug.jsonl` records each attempt, policy decision, and command with
-timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB it becomes
-`debug.1.jsonl` and a new one starts. One command per question:
+timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB
+it becomes `debug.1.jsonl` and a new one starts. One command per question:
 
 ```sh
-harness session inspect DIR                                   # sound? totals?
 jq -c 'select(.usage) | .usage' DIR/conversation.jsonl        # each response's tokens and cost
 jq -c '.event | select(.type == "attempt" and .error)' DIR/debug.jsonl  # failed requests
 jq -c '[.turn_ms, .event.type, .event.error]' DIR/debug.jsonl # what happened when
@@ -252,12 +408,13 @@ jq -c '[.turn_ms, .event.type, .event.error]' DIR/debug.jsonl # what happened wh
 
 | Limit | Value |
 | --- | --- |
-| Prompt, instructions | 256 KiB |
+| Prompt, instructions, compaction and resume prompts | 256 KiB |
 | Request / response | 4 MiB / 16 MiB |
 | Assistant text | 1 MiB |
-| Calls per response / arguments / command | 16 / 64 KiB / 8 KiB |
+| Calls per response, run / kept | 16 / 64 |
+| Call arguments / command | 64 KiB / 60 KiB |
 | Policy / fragments / rules / pattern | 1 MiB / 64 / 256 / 8 KiB |
-| Command output file | 16 MiB (stops the run) |
+| Command output file | 16 MiB (stops the command) |
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
 | Debug log line / file | 64 KiB / 2 MiB, two files |
 | UI prompt / sent prompts kept | 256 KiB / 1 MiB |
