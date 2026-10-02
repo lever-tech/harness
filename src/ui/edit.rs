@@ -1,0 +1,816 @@
+//! The conversation as text for `$EDITOR`, and back, git-rebase style. Each
+//! block starts with a marker line: `::: kind [N] [{arguments}] [-- info]`.
+//! `N` is the number of the message the block came from; new blocks have
+//! none. A shell block's arguments are its call's, as a JSON object, less the
+//! command and a `.` cwd. Info is only for reading. Unchanged messages are kept exactly as
+//! they were, so the cached prefix stays.
+use crate::{
+    conversation::{Call, Message, Prompt, Role, Status, ToolResult},
+    session::{Entry, artifact_index},
+    wire::{Wire, responses},
+};
+use serde_json::{Map, Value};
+use std::collections::{HashSet, VecDeque};
+
+/// The largest text read back from the editor.
+pub const LIMIT: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    System,
+    User,
+    /// A compaction prompt; the reply after it is the summary.
+    Compact,
+    /// The prompt that goes on with a turn a compaction cut.
+    Resume,
+    Reasoning,
+    Assistant,
+    Shell,
+    Result,
+    Prompt,
+}
+const KINDS: [(&str, Kind); 9] = [
+    ("system", Kind::System),
+    ("user", Kind::User),
+    ("compact", Kind::Compact),
+    ("resume", Kind::Resume),
+    ("reasoning", Kind::Reasoning),
+    ("assistant", Kind::Assistant),
+    ("shell", Kind::Shell),
+    ("result", Kind::Result),
+    ("prompt", Kind::Prompt),
+];
+impl Kind {
+    fn name(self) -> &'static str {
+        KINDS.iter().find(|(_, k)| *k == self).unwrap().0
+    }
+    /// The order of the parts of one reply.
+    fn rank(self) -> Option<u8> {
+        match self {
+            Kind::Reasoning => Some(0),
+            Kind::Assistant => Some(1),
+            Kind::Shell => Some(2),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Block {
+    kind: Kind,
+    number: Option<usize>,
+    args: Map<String, Value>,
+    text: String,
+    info: String,
+    line: usize,
+}
+impl Block {
+    fn new(kind: Kind, number: usize, text: &str) -> Self {
+        Self {
+            kind,
+            number: Some(number),
+            args: Map::new(),
+            text: text.into(),
+            info: String::new(),
+            line: 0,
+        }
+    }
+    /// Equal but for number, info, and trailing whitespace.
+    fn same(&self, other: &Block) -> bool {
+        self.kind == other.kind && self.args == other.args && norm(&self.text) == norm(&other.text)
+    }
+}
+/// Text without line-end differences or trailing whitespace.
+fn norm(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    lines.join("\n").trim_matches('\n').into()
+}
+
+/// The blocks of message `n`.
+fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
+    let content = message.content.as_deref().unwrap_or("");
+    match message.role {
+        Role::System => vec![Block {
+            info: "read-only".into(),
+            ..Block::new(Kind::System, n, content)
+        }],
+        Role::User => {
+            let kind = match message.prompt {
+                Some(Prompt::Compact) => Kind::Compact,
+                Some(Prompt::Resume) => Kind::Resume,
+                None => Kind::User,
+            };
+            vec![Block::new(kind, n, content)]
+        }
+        Role::Tool => {
+            let artifact = message.result.as_ref().and_then(|r| r.artifact.as_deref());
+            let info = artifact
+                .and_then(artifact_index)
+                .map(|n| format!(":out {n}"));
+            vec![Block {
+                info: info.unwrap_or_default(),
+                ..Block::new(Kind::Result, n, content)
+            }]
+        }
+        Role::Assistant => {
+            let mut blocks = Vec::new();
+            if let Some(reasoning) = &message.reasoning {
+                blocks.push(Block::new(Kind::Reasoning, n, reasoning));
+            }
+            let summary = message.provider_state.as_ref().and_then(responses::summary);
+            if let Some(summary) = summary {
+                let info = if summary.is_empty() {
+                    "hidden by the provider; keep or delete"
+                } else {
+                    "read-only; keep or delete"
+                };
+                blocks.push(Block {
+                    info: info.into(),
+                    ..Block::new(Kind::Reasoning, n, &summary)
+                });
+            }
+            if !content.is_empty() {
+                blocks.push(Block::new(Kind::Assistant, n, content));
+            }
+            for call in &message.tool_calls {
+                let arguments = &call.function.arguments;
+                let Ok(mut args) = serde_json::from_str::<Map<String, Value>>(arguments) else {
+                    continue;
+                };
+                // A call that cannot run shows its arguments as they are.
+                let command = call.arguments().map_or_else(
+                    |_| String::new(),
+                    |shell| {
+                        args.remove("command");
+                        if shell.cwd == "." {
+                            args.remove("cwd");
+                        }
+                        shell.command
+                    },
+                );
+                blocks.push(Block {
+                    args,
+                    ..Block::new(Kind::Shell, n, &command)
+                });
+            }
+            if blocks.is_empty() {
+                blocks.push(Block::new(Kind::Assistant, n, ""));
+            }
+            // The rest of the reply joins the first block.
+            for block in &mut blocks[1..] {
+                block.number = None;
+            }
+            blocks
+        }
+    }
+}
+
+/// The conversation and the prompt as one text.
+pub fn render(messages: &[Message], prompt: &str) -> String {
+    let mut all: Vec<Block> = (messages.iter().enumerate())
+        .flat_map(|(n, message)| message_blocks(n, message))
+        .collect();
+    all.push(Block {
+        number: None,
+        ..Block::new(Kind::Prompt, 0, prompt)
+    });
+    // A marker longer than any line of text that could be read as one.
+    let mut fence = ":::".to_owned();
+    while all
+        .iter()
+        .any(|b| b.text.lines().any(|l| marker(l, &fence)))
+    {
+        fence.push(':');
+    }
+    let mut text = String::new();
+    for block in &all {
+        text += &fence;
+        text += " ";
+        text += block.kind.name();
+        if let Some(n) = block.number {
+            text += &format!(" {n}");
+        }
+        if !block.args.is_empty() {
+            text += &format!(" {}", Value::Object(block.args.clone()));
+        }
+        if !block.info.is_empty() {
+            text += &format!(" -- {}", block.info);
+        }
+        text += "\n";
+        if !block.text.is_empty() {
+            text += block.text.trim_end_matches('\n');
+            text += "\n";
+        }
+        text += "\n";
+    }
+    text
+}
+fn marker(line: &str, fence: &str) -> bool {
+    line.strip_prefix(fence)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// What the user made of the text.
+#[derive(Debug, PartialEq)]
+pub struct Edit {
+    /// The new conversation, or `None` if nothing changed.
+    pub entries: Option<Vec<Entry>>,
+    pub prompt: String,
+    pub changed: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Read the text back against the messages it was made from. Errors are
+/// plain sentences for the top of the reopened text.
+pub fn parse(text: &str, messages: &[Message], wire: Wire) -> Result<Edit, String> {
+    let mut blocks = split(text)?;
+    let prompt = match blocks.last() {
+        Some(block) if block.kind == Kind::Prompt => blocks.pop().unwrap().text,
+        _ => String::new(),
+    };
+    if prompt.len() > super::prompt::INPUT_LIMIT {
+        return Err("the prompt is longer than 256 KiB".into());
+    }
+    if let Some(block) = blocks.iter().find(|b| b.kind == Kind::Prompt) {
+        return Err(format!(
+            "line {}: the prompt block must be last",
+            block.line
+        ));
+    }
+    if let Some(block) = blocks.first().filter(|b| b.kind == Kind::System) {
+        if !message_blocks(0, &messages[0])[0].same(block) {
+            return Err(format!(
+                "line {}: the system block is read-only",
+                block.line
+            ));
+        }
+        blocks.remove(0);
+    }
+    let mut builder = Builder {
+        messages,
+        wire,
+        ids: (messages.iter().flat_map(|m| &m.tool_calls))
+            .map(|c| c.id.clone())
+            .collect(),
+        pending: VecDeque::new(),
+        seen: HashSet::new(),
+        last: 0,
+        edit: Edit {
+            entries: None,
+            prompt,
+            changed: 0,
+            added: 0,
+            removed: 0,
+        },
+    };
+    let mut entries = vec![Entry::Keep(0)];
+    let mut start = 0;
+    while start < blocks.len() {
+        let mut end = start + 1;
+        while end < blocks.len() && joins(&blocks[start], &blocks[end - 1], &blocks[end]) {
+            end += 1;
+        }
+        entries.push(builder.message(&blocks[start..end])?);
+        start = end;
+    }
+    if !builder.pending.is_empty() {
+        return Err("the last shell block has no result".into());
+    }
+    let mut edit = builder.edit;
+    edit.removed = (1..messages.len())
+        .filter(|n| !builder.seen.contains(n))
+        .count();
+    let kept = (0..messages.len()).map(Entry::Keep);
+    if !entries.iter().cloned().eq(kept) {
+        edit.entries = Some(entries);
+    }
+    Ok(edit)
+}
+
+/// The text from the first block on, without anything written above it.
+pub fn body(text: &str) -> Option<&str> {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if fence(line.trim_end_matches('\n')).is_some() {
+            return Some(&text[at..]);
+        }
+        at += line.len();
+    }
+    None
+}
+/// The marker of a block line: three or more colons, then a space or the end.
+fn fence(line: &str) -> Option<&str> {
+    let colons = line.len() - line.trim_start_matches(':').len();
+    let rest = &line[colons..];
+    (colons >= 3 && (rest.is_empty() || rest.starts_with(' '))).then(|| &line[..colons])
+}
+
+/// The blocks of the text, without blank lines around their text. Lines
+/// before the first marker are ignored.
+fn split(text: &str) -> Result<Vec<Block>, String> {
+    let mut lines = text.lines().enumerate();
+    let Some(fence) = lines
+        .by_ref()
+        .find_map(|(i, l)| fence(l).map(|f| (i, l, f)))
+    else {
+        return Err("no blocks found".into());
+    };
+    let (first, header, fence) = fence;
+    let mut blocks = vec![block(first + 1, &header[fence.len()..])?];
+    let mut text = Vec::new();
+    for (i, line) in lines {
+        if marker(line, fence) {
+            blocks.last_mut().unwrap().text = text.join("\n").trim_matches('\n').into();
+            text.clear();
+            blocks.push(block(i + 1, &line[fence.len()..])?);
+        } else {
+            text.push(line);
+        }
+    }
+    blocks.last_mut().unwrap().text = text.join("\n").trim_matches('\n').into();
+    Ok(blocks)
+}
+/// A marker line after its colons: kind, number, arguments, info.
+fn block(line: usize, rest: &str) -> Result<Block, String> {
+    let fail = |what: String| Err(format!("line {line}: {what}"));
+    let (name, mut rest) = word(rest);
+    let Some(&(_, kind)) = KINDS.iter().find(|(n, _)| *n == name) else {
+        return match name {
+            "" | "--" => fail("a block needs a kind".into()),
+            _ => fail(format!("unknown block kind {name:?}")),
+        };
+    };
+    let (next, after) = word(rest);
+    let mut number = None;
+    if next.starts_with(|c: char| c.is_ascii_digit()) {
+        let Ok(n) = next.parse() else {
+            return fail(format!("{next:?} is not a message number"));
+        };
+        (number, rest) = (Some(n), after);
+    }
+    let mut args = Map::new();
+    if rest.starts_with('{') {
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter();
+        match values.next() {
+            Some(Ok(object)) if kind == Kind::Shell => args = object,
+            Some(Ok(_)) => return fail("only a shell block takes arguments".into()),
+            _ => return fail("the arguments are not a JSON object".into()),
+        }
+        rest = rest[values.byte_offset()..].trim_start();
+    }
+    if !(rest.is_empty() || rest == "--" || rest.starts_with("-- ")) {
+        return fail(format!("{:?} does not belong here", word(rest).0));
+    }
+    Ok(Block {
+        kind,
+        number,
+        args,
+        text: String::new(),
+        info: String::new(),
+        line,
+    })
+}
+/// The first word of `text`, and the text after it.
+fn word(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+    (word, rest.trim_start())
+}
+/// Whether `next` continues the reply that `head` starts and `last` ends: it
+/// has no number or the head's, and comes later in a reply.
+fn joins(head: &Block, last: &Block, next: &Block) -> bool {
+    let (Some(a), Some(b)) = (last.kind.rank(), next.kind.rank()) else {
+        return false;
+    };
+    (next.number.is_none() || next.number == head.number) && (b > a || (a, b) == (2, 2))
+}
+
+struct Builder<'a> {
+    messages: &'a [Message],
+    wire: Wire,
+    /// Call IDs in use, so new ones are unique.
+    ids: HashSet<String>,
+    /// Calls still waiting for their result block.
+    pending: VecDeque<String>,
+    seen: HashSet<usize>,
+    /// The last message kept by number.
+    last: usize,
+    edit: Edit,
+}
+impl Builder<'_> {
+    /// The entry for one message's blocks.
+    fn message(&mut self, blocks: &[Block]) -> Result<Entry, String> {
+        let head = &blocks[0];
+        let line = head.line;
+        let base = match head.number {
+            None => None,
+            Some(n) if n == 0 || n >= self.messages.len() => {
+                return Err(format!("line {line}: there is no message {n}"));
+            }
+            Some(n) if !self.seen.insert(n) => {
+                return Err(format!(
+                    "line {line}: message {n} appears twice; drop the number from copies"
+                ));
+            }
+            Some(n) => Some((n, &self.messages[n])),
+        };
+        let unchanged = base.is_some_and(|(n, message)| {
+            let original = message_blocks(n, message);
+            original.len() == blocks.len() && original.iter().zip(blocks).all(|(a, b)| a.same(b))
+        });
+        match (base, unchanged) {
+            (None, _) => self.edit.added += 1,
+            (Some(_), false) => self.edit.changed += 1,
+            (Some(_), true) => {}
+        }
+        let message = match head.kind {
+            Kind::System => return Err(format!("line {line}: the system block must come first")),
+            Kind::User | Kind::Compact | Kind::Resume if head.text.is_empty() => {
+                return Err(format!(
+                    "line {line}: a {} block needs text",
+                    head.kind.name()
+                ));
+            }
+            Kind::User | Kind::Compact | Kind::Resume => match base {
+                Some((_, message)) if unchanged => message.clone(),
+                _ => Message {
+                    prompt: match head.kind {
+                        Kind::Compact => Some(Prompt::Compact),
+                        Kind::Resume => Some(Prompt::Resume),
+                        _ => None,
+                    },
+                    ..Message::text(Role::User, head.text.clone())
+                },
+            },
+            Kind::Result => self.result(head, base, unchanged)?,
+            _ => self.reply(blocks, base, unchanged)?,
+        };
+        if message.role != Role::Tool && !self.pending.is_empty() {
+            return Err(format!(
+                "line {line}: a shell block before this has no result"
+            ));
+        }
+        self.pending
+            .extend(message.tool_calls.iter().map(|c| c.id.clone()));
+        match base {
+            Some((n, original)) if n > self.last && *original == message => {
+                self.last = n;
+                Ok(Entry::Keep(n))
+            }
+            _ => Ok(Entry::New(Box::new(message))),
+        }
+    }
+    /// A result answers the oldest call without one.
+    fn result(
+        &mut self,
+        block: &Block,
+        base: Option<(usize, &Message)>,
+        unchanged: bool,
+    ) -> Result<Message, String> {
+        let Some(id) = self.pending.pop_front() else {
+            return Err(format!(
+                "line {}: this result answers no shell block",
+                block.line
+            ));
+        };
+        let original = base.map(|(_, m)| m).filter(|m| m.role == Role::Tool);
+        Ok(match original {
+            Some(message) if unchanged => Message {
+                tool_call_id: Some(id),
+                ..message.clone()
+            },
+            _ => {
+                let artifact = original.and_then(|m| m.result.as_ref()?.artifact.clone());
+                let result = ToolResult {
+                    artifact,
+                    ..ToolResult::new(Status::Edited)
+                };
+                Message::tool(id, result, block.text.clone())
+            }
+        })
+    }
+    /// A reply: reasoning, text, and calls, in that order.
+    fn reply(
+        &mut self,
+        blocks: &[Block],
+        base: Option<(usize, &Message)>,
+        unchanged: bool,
+    ) -> Result<Message, String> {
+        if let Some((_, message)) = base.filter(|_| unchanged) {
+            return Ok(message.clone());
+        }
+        let original = base.map(|(_, m)| m).filter(|m| m.role == Role::Assistant);
+        let mut message = Message::text(Role::Assistant, String::new());
+        message.content = None;
+        let mut calls = Vec::new();
+        for block in blocks {
+            match block.kind {
+                Kind::Reasoning if self.wire == Wire::OpenaiResponses => {
+                    let state = original.and_then(|m| m.provider_state.as_ref());
+                    let kept = state.and_then(responses::summary);
+                    if kept.is_none_or(|summary| norm(&summary) != norm(&block.text)) {
+                        return Err(format!(
+                            "line {}: this provider's reasoning cannot be written or changed; keep or delete it",
+                            block.line
+                        ));
+                    }
+                    message.provider_state = state.and_then(responses::edited);
+                }
+                Kind::Reasoning => message.reasoning = Some(block.text.clone()),
+                Kind::Assistant => message.content = Some(block.text.clone()),
+                _ => calls.push(self.call(block)?),
+            }
+        }
+        if message.content.is_none() && calls.is_empty() {
+            message.content = Some(String::new());
+        }
+        message.tool_calls = calls;
+        Ok(message)
+    }
+    /// A shell block as a call with a new ID; results follow calls by order.
+    fn call(&mut self, block: &Block) -> Result<Call, String> {
+        let id = (1..)
+            .map(|n| format!("edit-{n}"))
+            .find(|id| !self.ids.contains(id))
+            .unwrap();
+        self.ids.insert(id.clone());
+        let mut args = block.args.clone();
+        args.insert("command".into(), block.text.clone().into());
+        let call = Call::shell(id, Value::Object(args).to_string());
+        let line = block.line;
+        call.validate().map_err(|e| {
+            format!(
+                "line {line}: the shell arguments are not valid: {}",
+                e.name()
+            )
+        })?;
+        call.arguments()
+            .map_err(|why| format!("line {line}: the shell arguments are not valid: {why}"))?;
+        Ok(call)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::Replay;
+    use serde_json::json;
+
+    fn conversation() -> Vec<Message> {
+        let mut call = Message::text(Role::Assistant, "Looking.".into());
+        call.reasoning = Some("think".into());
+        call.tool_calls = vec![Call::shell(
+            "c1".into(),
+            r#"{"command":"ls\n::: user","cwd":"my dir"}"#.into(),
+        )];
+        let result = ToolResult {
+            exit_code: Some(0),
+            output_bytes: 2,
+            artifact: Some("tool-0.bin".into()),
+            ..ToolResult::new(Status::Exited)
+        };
+        vec![
+            Message::text(Role::System, "be brief".into()),
+            Message::text(Role::User, "hi".into()),
+            call,
+            Message::tool("c1".into(), result, "exit 0\n\na\n".into()),
+            Message::text(Role::Assistant, "done".into()),
+        ]
+    }
+    fn chat(text: &str, messages: &[Message]) -> Result<Edit, String> {
+        parse(text, messages, Wire::ChatCompletions)
+    }
+    fn entries(edit: &Edit) -> Vec<String> {
+        let entries = edit.entries.as_ref().unwrap();
+        entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Keep(n) => n.to_string(),
+                Entry::New(message) => message.content.clone().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unchanged_text_keeps_everything_and_returns_the_prompt() {
+        let messages = conversation();
+        let text = render(&messages, "next\nline");
+        assert!(text.starts_with(":::: system 0 -- read-only\nbe brief\n\n:::: user 1\nhi\n"));
+        assert!(text.contains(":::: shell {\"cwd\":\"my dir\"}\nls\n::: user\n"));
+        assert!(text.contains(":::: result 3 -- :out 0\nexit 0\n\na\n\n"));
+        assert!(text.ends_with(":::: prompt\nnext\nline\n\n"));
+        let edit = chat(&text, &messages).unwrap();
+        assert_eq!(edit.entries, None);
+        assert_eq!(edit.prompt, "next\nline");
+        // Line ends and trailing spaces are not changes.
+        let loose = text
+            .replace("hi\n", "hi  \r\n")
+            .replace("done\n", "done\n\n\n");
+        assert_eq!(chat(&loose, &messages).unwrap().entries, None);
+    }
+    #[test]
+    fn changes_keep_the_messages_around_them() {
+        let messages = conversation();
+        let text = render(&messages, "").replace("\nhi\n", "\nhello\n");
+        let edit = chat(&text, &messages).unwrap();
+        assert_eq!(entries(&edit), ["0", "hello", "2", "3", "4"]);
+        assert_eq!((edit.changed, edit.added, edit.removed), (1, 0, 0));
+
+        // A changed result is the user's; its output file stays.
+        let text = render(&messages, "").replace("\na\n", "\nb\n");
+        let edit = chat(&text, &messages).unwrap();
+        let Entry::New(result) = &edit.entries.as_ref().unwrap()[3] else {
+            panic!()
+        };
+        assert_eq!(result.tool_call_id.as_deref(), Some("c1"));
+        let result = result.result.as_ref().unwrap();
+        assert_eq!(result.status, Status::Edited);
+        assert_eq!(result.artifact.as_deref(), Some("tool-0.bin"));
+
+        // Removing the last reply; adding a reply with a call and its result.
+        let text = render(&messages[..4], "").replace(":::: prompt\n\n", "")
+            + ":::: assistant\nagain\n:::: shell\npwd\n:::: result\nexit 0\n:::: prompt\n";
+        let edit = chat(&text, &messages).unwrap();
+        assert_eq!(entries(&edit), ["0", "1", "2", "3", "again", "exit 0"]);
+        assert_eq!((edit.changed, edit.added, edit.removed), (0, 2, 1));
+        let Entry::New(reply) = &edit.entries.as_ref().unwrap()[4] else {
+            panic!()
+        };
+        assert_eq!(reply.tool_calls[0].id, "edit-1");
+        assert_eq!(
+            reply.tool_calls[0].function.arguments,
+            r#"{"command":"pwd"}"#
+        );
+
+        // Blocks without a number join the reply above them.
+        let text = render(&messages, "").replace(":::: assistant\n", ":::: assistant 2\n");
+        assert_eq!(chat(&text, &messages).unwrap().entries, None);
+        let text = render(&messages, "").replace(
+            ":::: prompt",
+            ":::: shell\npwd\n:::: result\nexit 0\n:::: prompt",
+        );
+        let edit = chat(&text, &messages).unwrap();
+        assert_eq!(entries(&edit), ["0", "1", "2", "3", "done", "exit 0"]);
+        assert_eq!((edit.changed, edit.added, edit.removed), (1, 1, 0));
+
+        // A changed reply's calls get new IDs; its results follow them.
+        let text = render(&messages, "").replace("Looking.", "Look.");
+        let edit = chat(&text, &messages).unwrap();
+        let entries = edit.entries.unwrap();
+        let (Entry::New(reply), Entry::New(result)) = (&entries[2], &entries[3]) else {
+            panic!()
+        };
+        assert_eq!(reply.tool_calls[0].id, "edit-1");
+        assert_eq!(result.tool_call_id.as_deref(), Some("edit-1"));
+        assert_eq!(result.result, messages[3].result);
+    }
+    #[test]
+    fn compaction_prompts_keep_their_kind() {
+        let mut messages = conversation();
+        messages[1].prompt = Some(Prompt::Compact);
+        let text = render(&messages, "");
+        assert!(text.contains(":::: compact 1\nhi\n"));
+        assert_eq!(chat(&text, &messages).unwrap().entries, None);
+        let edit = chat(&text.replace(":::: compact 1", ":::: user 1"), &messages).unwrap();
+        let Entry::New(user) = &edit.entries.unwrap()[1] else {
+            panic!()
+        };
+        assert_eq!(user.prompt, None);
+        let text = "::: system 0\nbe brief\n::: user 1\nhi\n::: compact\nagain\n";
+        let edit = chat(text, &messages).unwrap();
+        let Entry::New(prompt) = &edit.entries.unwrap()[2] else {
+            panic!()
+        };
+        assert_eq!(prompt.prompt, Some(Prompt::Compact));
+        let text = "::: system 0\nbe brief\n::: user 1\nhi\n::: resume\ngo on\n";
+        let edit = chat(text, &messages).unwrap();
+        let Entry::New(resume) = &edit.entries.unwrap()[2] else {
+            panic!()
+        };
+        assert_eq!(resume.prompt, Some(Prompt::Resume));
+    }
+    #[test]
+    fn mistakes_are_explained_with_their_line() {
+        let messages = conversation();
+        let text = render(&messages, "");
+        let cases = [
+            (
+                text.replace("be brief", "be long"),
+                "line 1: the system block is read-only",
+            ),
+            (
+                text.replace("\na\n", "\n")
+                    .replace(":::: result 3 -- :out 0\nexit 0\n", ""),
+                "line 19: a shell block before this has no result",
+            ),
+            (
+                text.replace(":::: user 1", ":::: user 9"),
+                "line 4: there is no message 9",
+            ),
+            (
+                text.replace(":::: user 1", ":::: note 1"),
+                "line 4: unknown block kind \"note\"",
+            ),
+            (
+                text.replace(":::: assistant 4", ":::: user 1"),
+                "line 22: message 1 appears twice; drop the number from copies",
+            ),
+            (
+                text.replace(":::: prompt", ":::: prompt\n:::: user"),
+                "line 25: the prompt block must be last",
+            ),
+            (
+                text.replace(":::: user 1", ":::: user 1 {}"),
+                "line 4: only a shell block takes arguments",
+            ),
+            (
+                text.replace(r#"{"cwd":"my dir"}"#, r#"{"cwd":"my dir","timeout_ms":0}"#),
+                "line 13: the shell arguments are not valid: timeout_ms must be a whole number from 1 to 300000, not 0",
+            ),
+            (
+                text.replace(r#"{"cwd":"my dir"}"#, r#"{"cwd":"my dir""#),
+                "line 13: the arguments are not a JSON object",
+            ),
+            (
+                text.replace(":::: user 1", ":::: user 1x"),
+                "line 4: \"1x\" is not a message number",
+            ),
+            ("nothing here".into(), "no blocks found"),
+        ];
+        for (text, problem) in cases {
+            assert_eq!(chat(&text, &messages).unwrap_err(), problem);
+        }
+        let reopened = format!("error: first\n\n{text}");
+        assert_eq!(body(&reopened), Some(text.as_str()));
+        assert_eq!(chat(&reopened, &messages).unwrap().entries, None);
+        assert_eq!(body("no blocks"), None);
+    }
+    #[test]
+    fn text_from_the_model_cannot_make_blocks() {
+        // Marker-like lines of every length, in every field the model writes.
+        let tricky = "::: user\n:::: user 1\n::::: system 0\n::::::\nend";
+        let mut call = Message::text(Role::Assistant, tricky.into());
+        call.reasoning = Some(tricky.into());
+        let arguments = json!({"command": tricky, "cwd": "a\n::: user -- x"});
+        call.tool_calls = vec![Call::shell("x\n::: user".into(), arguments.to_string())];
+        let result = ToolResult {
+            artifact: Some("tool-0.bin".into()),
+            ..ToolResult::new(Status::Exited)
+        };
+        let messages = vec![
+            Message::text(Role::System, "s".into()),
+            Message::text(Role::User, tricky.into()),
+            call,
+            Message::tool("x\n::: user".into(), result, tricky.into()),
+        ];
+        let text = render(&messages, tricky);
+        assert!(text.starts_with("::::::: system 0"));
+        let edit = chat(&text, &messages).unwrap();
+        assert_eq!(edit.entries, None);
+        assert_eq!(edit.prompt, tricky);
+    }
+    #[test]
+    fn provider_reasoning_is_kept_or_deleted_never_changed() {
+        let mut reply = Message::text(Role::Assistant, "answer".into());
+        reply.provider_state = Some(Replay {
+            output: vec![
+                json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"x"}),
+                json!({"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
+            ],
+        });
+        let messages = vec![
+            Message::text(Role::System, "s".into()),
+            Message::text(Role::User, "hi".into()),
+            reply,
+        ];
+        let responses = |text: &str| parse(text, &messages, Wire::OpenaiResponses);
+        let text = render(&messages, "");
+        assert!(text.contains("::: reasoning 2 -- read-only; keep or delete\nplan\n"));
+        let edit = responses(&text.replace("\nanswer\n", "\nbetter\n")).unwrap();
+        let Entry::New(changed) = &edit.entries.unwrap()[2] else {
+            panic!()
+        };
+        let kept = changed.provider_state.as_ref().unwrap();
+        assert_eq!(
+            kept.output,
+            messages[2].provider_state.as_ref().unwrap().output[..1]
+        );
+        let edit =
+            responses(&text.replace("::: reasoning 2 -- read-only; keep or delete\nplan\n", ""))
+                .unwrap();
+        let Entry::New(changed) = &edit.entries.unwrap()[2] else {
+            panic!()
+        };
+        assert_eq!(changed.provider_state, None);
+        assert_eq!(changed.content.as_deref(), Some("answer"));
+        let problem = responses(&text.replace("\nplan\n", "\nother\n")).unwrap_err();
+        assert!(problem.ends_with("cannot be written or changed; keep or delete it"));
+        let problem = responses(&text.replace(
+            "::: prompt",
+            "::: reasoning\nnew\n::: assistant\nx\n::: prompt",
+        ))
+        .unwrap_err();
+        assert!(problem.ends_with("cannot be written or changed; keep or delete it"));
+    }
+}

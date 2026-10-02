@@ -1,0 +1,97 @@
+//! The `:` commands: their help, which is also their grammar, and parsing.
+use crate::error::{Error, Result};
+
+/// The keys, then the `:` commands. Each command line is its grammar: the
+/// name, then an optional argument, `[N]` for a number, `[TEXT]` for the
+/// rest of the prompt.
+pub const HELP: &str = "\
+enter sends · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears, or exits
+ctrl-w ctrl-u delete a word, to the line start · up and down past the edge step through sent prompts · tab completes
+:new                new session here
+:profile [NAME]     switch profile, or list
+:effort [VALUE]     set reasoning effort, or list
+:resume [N]         open session N, or list
+:rewind [N]         drop the last N prompts (default 1) and edit the first
+:compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
+:out [N]            open command output N (default the last) in $PAGER
+:reasoning          show or hide reasoning
+:help               show this
+:q                  quit";
+
+/// Each command's name and argument, from HELP.
+pub fn usages() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
+    HELP.lines().filter_map(|line| {
+        let mut words = line.strip_prefix(':')?.split_whitespace();
+        Some((words.next()?, words.next().filter(|w| w.starts_with('['))))
+    })
+}
+
+/// A `:` line that fits its usage.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: &'static str,
+    pub arg: Option<String>,
+}
+impl Command {
+    pub fn number(&self) -> Option<usize> {
+        self.arg.as_ref()?.parse().ok()
+    }
+}
+pub fn parse(text: &str) -> Result<Command> {
+    let mut words = text.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let (name, usage) = (usages().find(|(n, _)| *n == name)).ok_or(Error::new("UnknownCommand"))?;
+    if usage == Some("[TEXT]") {
+        let rest = text.trim_start()[name.len()..].trim();
+        let arg = (!rest.is_empty()).then(|| rest.to_owned());
+        return Ok(Command { name, arg });
+    }
+    let arg = words.next();
+    let fits = match (usage, arg) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(usage), Some(arg)) => usage != "[N]" || arg.parse::<usize>().is_ok(),
+    };
+    if !fits || words.next().is_some() {
+        return Err(Error::new("InvalidArgument"));
+    }
+    let arg = arg.map(str::to_owned);
+    Ok(Command { name, arg })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_fit_their_usage() {
+        let command = |name, arg: Option<&str>| {
+            let arg = arg.map(str::to_owned);
+            Ok(Command { name, arg })
+        };
+        assert_eq!(parse(" new "), command("new", None));
+        assert_eq!(parse("profile x"), command("profile", Some("x")));
+        assert_eq!(parse("resume 2").unwrap().number(), Some(2));
+        assert_eq!(parse("out"), command("out", None));
+        assert_eq!(parse("reasoning"), command("reasoning", None));
+        assert_eq!(parse("compact "), command("compact", None));
+        let text = Some("keep the plan\n and the tests");
+        assert_eq!(
+            parse("compact  keep the plan\n and the tests\n"),
+            command("compact", text)
+        );
+        for bad in [
+            "new x",
+            "resume x",
+            "out y",
+            "rewind x",
+            "q q",
+            "profile a b",
+        ] {
+            assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgument", "{bad}");
+        }
+        for unknown in ["nope", "set", ""] {
+            assert_eq!(parse(unknown).unwrap_err().name(), "UnknownCommand");
+        }
+    }
+}

@@ -1,321 +1,45 @@
 //! The inline terminal UI. Finished lines go to the terminal's own scrollback;
 //! only the prompt, running calls, and the status line are redrawn.
-mod editor;
+mod command;
+mod edit;
+mod line;
+mod prompt;
 mod state;
+mod terminal;
+mod worker;
+
+pub use terminal::require_terminal;
 
 use crate::{
-    cancel::{self, Flag},
-    config::{Config, Effort, Paths},
+    cancel,
+    config::{Config, Paths},
     error::{Error, Result},
     policy::Approval,
     session,
-    turn::{self, ApprovalRequest, Event as TurnEvent, Outcome, Sink},
+    turn::{self, Task},
+    wire::Effort,
 };
-use crossterm::{
-    cursor::{Hide, MoveRight, MoveUp, SetCursorStyle, Show},
-    event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
-    },
-    execute, queue,
-    style::{Attribute, Print, SetAttribute},
-    terminal::{self, Clear, ClearType},
-};
-use state::{Action, Command, Line, Meta, Mode, State, Style, Update};
+use command::Command;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use line::plural;
+use state::{Action, Meta, State};
 use std::{
-    io::{self, IsTerminal, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::Ordering,
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
-    },
-    thread::{self, JoinHandle},
+    sync::mpsc::TryRecvError,
     time::{Duration, Instant},
 };
+use terminal::{Temp, Terminal, program, restore};
+use worker::{Asking, Message, Worker};
 
-/// Resumable sessions listed by `:sessions`. Older ones are counted, not read.
+/// Resumable sessions listed by `:resume`. Older ones are counted, not read.
 const SESSION_LIMIT: usize = 64;
 /// An approval key counts only after this long without other input, so
 /// typing that was meant for the prompt cannot answer.
 const GUARD: Duration = Duration::from_millis(400);
 
-pub fn require_terminal() -> Result<()> {
-    if !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-        || std::env::var("TERM").as_deref() == Ok("dumb")
-    {
-        return Err(Error::new("TuiRequiresTerminal"));
-    }
-    Ok(())
-}
-
-/// Raw mode and bracketed paste, restored on drop. `cursor` is the cursor's
-/// row in the live area, which the next redraw erases.
-struct Terminal {
-    cursor: usize,
-}
-impl Terminal {
-    fn enter() -> Result<Self> {
-        terminal::enable_raw_mode()?;
-        let guard = Self { cursor: 0 };
-        execute!(io::stdout(), EnableBracketedPaste)?;
-        Ok(guard)
-    }
-    /// Erase the live area and print the finished lines above it.
-    fn finished(&mut self, state: &mut State) -> Result<Vec<u8>> {
-        let mut frame = Vec::new();
-        queue!(frame, Hide, Print('\r'))?;
-        if self.cursor > 0 {
-            queue!(frame, MoveUp(self.cursor as u16))?;
-        }
-        queue!(frame, Clear(ClearType::FromCursorDown))?;
-        self.cursor = 0;
-        for line in state.take() {
-            print(&mut frame, &line)?;
-            queue!(frame, Print("\r\n"))?;
-        }
-        Ok(frame)
-    }
-    fn draw(&mut self, state: &mut State) -> Result<()> {
-        let (width, height) = terminal::size()?;
-        // A pathological reported size cannot amplify the frame.
-        state.width = usize::from(width.clamp(1, 1000));
-        let height = usize::from(height.clamp(2, 500));
-        let mut frame = self.finished(state)?;
-        let (live, row, column) = state.live(height - 1);
-        for (index, line) in live.iter().enumerate() {
-            if index > 0 {
-                queue!(frame, Print("\r\n"))?;
-            }
-            print(&mut frame, line)?;
-        }
-        let up = live.len() - 1 - row;
-        if up > 0 {
-            queue!(frame, MoveUp(up as u16))?;
-        }
-        queue!(frame, Print('\r'))?;
-        if column > 0 {
-            queue!(frame, MoveRight(column as u16))?;
-        }
-        let block = state.mode == Mode::Normal && state.command.is_none() && !state.asking;
-        let style = match block {
-            true => SetCursorStyle::SteadyBlock,
-            false => SetCursorStyle::SteadyBar,
-        };
-        queue!(frame, style, Show)?;
-        self.cursor = row;
-        show(&frame)
-    }
-    /// Erase the live area and print what is left to print.
-    fn close(&mut self, state: &mut State) -> Result<()> {
-        let mut frame = self.finished(state)?;
-        queue!(frame, Show)?;
-        show(&frame)
-    }
-    /// Hand the terminal to `program FILE` and take it back. The outer error
-    /// is the terminal's; the inner one is the program's, or `failed`.
-    fn lend(
-        &mut self,
-        state: &mut State,
-        program: &str,
-        path: &Path,
-        failed: &'static str,
-    ) -> Result<Result<()>> {
-        self.close(state)?;
-        execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            SetCursorStyle::DefaultUserShape
-        )?;
-        terminal::disable_raw_mode()?;
-        let status = cancel::Lent::install().map(|_lent| {
-            // The variable is shell text, as with git: `code --wait` works.
-            std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!("{program} \"$1\""))
-                .arg("sh")
-                .arg(path)
-                .status()
-        });
-        terminal::enable_raw_mode()?;
-        execute!(io::stdout(), EnableBracketedPaste)?;
-        Ok(match status? {
-            Ok(status) if status.success() => Ok(()),
-            Ok(_) => Err(Error::new(failed)),
-            Err(error) => Err(error.into()),
-        })
-    }
-}
-fn show(frame: &[u8]) -> Result<()> {
-    let mut out = io::stdout();
-    out.write_all(frame)?;
-    out.flush()?;
-    Ok(())
-}
-fn restore() {
-    let _ = execute!(
-        io::stdout(),
-        SetAttribute(Attribute::Reset),
-        DisableBracketedPaste,
-        SetCursorStyle::DefaultUserShape,
-        Show
-    );
-    let _ = terminal::disable_raw_mode();
-}
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        restore();
-    }
-}
-fn print(frame: &mut Vec<u8>, line: &Line) -> Result<()> {
-    match line.style {
-        Style::Plain => {}
-        Style::Bold => queue!(frame, SetAttribute(Attribute::Bold))?,
-        Style::Dim => queue!(frame, SetAttribute(Attribute::Dim))?,
-    }
-    queue!(frame, Print(&line.text), SetAttribute(Attribute::Reset))?;
-    if !line.note.is_empty() {
-        queue!(
-            frame,
-            SetAttribute(Attribute::Dim),
-            Print("  "),
-            Print(&line.note),
-            SetAttribute(Attribute::Reset)
-        )?;
-    }
-    Ok(())
-}
-/// The first set variable, else `default`.
-fn program(names: &[&str], default: &str) -> String {
-    names
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_else(|| default.into())
-}
-
-enum Message {
-    Update(Update),
-    Approval(ApprovalRequest, SyncSender<Approval>),
-    Finished(Result<Outcome>),
-}
-struct Worker {
-    started: Instant,
-    receiver: Option<Receiver<Message>>,
-    cancel: Arc<Flag>,
-    thread: Option<JoinHandle<()>>,
-}
-impl Worker {
-    fn start(cfg: Config, path: PathBuf, prompt: String) -> Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(8);
-        let flag = Arc::new(Flag::new(false));
-        let cancel = flag.clone();
-        let thread = thread::Builder::new().name("turn".into()).spawn(move || {
-            let result = turn::run(
-                &cfg,
-                &prompt,
-                &path,
-                &mut Sink {
-                    emit: &mut |event| match owned(event) {
-                        Some(update) => post(&sender, Message::Update(update), &flag),
-                        None => Ok(()),
-                    },
-                    approve: Some(&mut |request| await_approval(&sender, request, &flag)),
-                },
-                &flag,
-            );
-            // Completion does not depend on the flag. Dropping the receiver
-            // releases a blocked sender before the worker is joined.
-            let _ = sender.send(Message::Finished(result));
-        })?;
-        Ok(Self {
-            started: Instant::now(),
-            receiver: Some(receiver),
-            cancel,
-            thread: Some(thread),
-        })
-    }
-    fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-    fn join(&mut self) -> Result<()> {
-        self.receiver.take();
-        self.thread
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| Error::new("WorkerFailed"))
-    }
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop();
-        self.receiver.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-fn owned(event: &TurnEvent) -> Option<Update> {
-    Some(match event {
-        TurnEvent::Started { .. } => Update::Started,
-        TurnEvent::Text { content } => Update::Text((*content).into()),
-        TurnEvent::Reasoning { content } => Update::Reasoning((*content).into()),
-        TurnEvent::Attempt {
-            error,
-            retry_ms: Some(_),
-            ..
-        } => Update::Retry(error.unwrap_or("retry")),
-        TurnEvent::Assistant { message, usage } => Update::Assistant((*message).clone(), *usage),
-        TurnEvent::Tool { message } => Update::Tool((*message).clone()),
-        TurnEvent::Warning { content } => Update::Warning((*content).into()),
-        _ => return None,
-    })
-}
-fn post(sender: &SyncSender<Message>, mut message: Message, flag: &Flag) -> Result<()> {
-    loop {
-        match sender.try_send(message) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(_)) => return Err(Error::new("OutputFailed")),
-            Err(TrySendError::Full(value)) => message = value,
-        }
-        cancel::sleep(flag, Duration::from_millis(5))?;
-    }
-}
-fn await_approval(
-    sender: &SyncSender<Message>,
-    request: &ApprovalRequest,
-    flag: &Flag,
-) -> Result<Approval> {
-    cancel::check(flag)?;
-    // A fresh, single-use reply channel binds this answer to this request.
-    // Closing it, closing the UI, or cancellation never implies permission.
-    let (reply, receiver) = mpsc::sync_channel(1);
-    post(sender, Message::Approval(request.clone(), reply), flag)?;
-    loop {
-        cancel::check(flag)?;
-        match receiver.recv_timeout(Duration::from_millis(33)) {
-            Ok(choice) => {
-                cancel::check(flag)?;
-                return Ok(choice);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err(Error::new("Canceled")),
-        }
-    }
-}
-
-struct Asking {
-    reply: SyncSender<Approval>,
-    ready: Instant,
-}
-
 fn meta(cfg: &Config) -> Meta {
     let mut head = vec![cfg.name.clone()];
-    if cfg.profile.model != cfg.name {
-        head.push(cfg.profile.model.clone());
-    }
     if let Some(effort) = cfg
         .profile
         .reasoning_effort
@@ -326,20 +50,18 @@ fn meta(cfg: &Config) -> Meta {
     Meta {
         profiles: cfg.profiles.clone(),
         efforts: cfg.efforts().to_vec(),
-        head: head.join(" · "),
-        context_tokens: cfg.profile.context_tokens,
+        // One status part: spaces, not the ` · ` between parts.
+        head: head.join(" "),
+        context_tokens: cfg.profile.context_tokens.map(|n| n.0.into()),
         cost: cfg.profile.cost,
         http: cfg.file.allow_http,
     }
 }
 
 fn fresh(sessions: &Path) -> Result<PathBuf> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(sessions)?;
-    crate::private::Directory::open(sessions)?;
-    Ok(sessions.join(crate::private::random()?))
+    crate::file::create_dir(sessions)?;
+    crate::file::Directory::open(sessions)?;
+    Ok(sessions.join(crate::file::random()?))
 }
 
 struct Ui<'a> {
@@ -353,63 +75,33 @@ struct Ui<'a> {
     listing: Vec<session::Listing>,
     state: State,
     worker: Option<Worker>,
-    asking: Option<Asking>,
 }
 
+/// `effort` is the one already applied to `cfg`, kept across profile switches.
 pub fn run(
-    mut cfg: Config,
+    cfg: Config,
     config_path: &Path,
     paths: &Paths,
     selected: Option<&Path>,
     effort: Option<Effort>,
 ) -> Result<()> {
-    if let Some(effort) = effort {
-        cfg.set_effort(effort)?;
-    }
     let path = match selected {
-        Some(path) => crate::config::resolve(&std::env::current_dir()?, path)?,
+        Some(path) => crate::file::absolute(path)?,
         None => fresh(&paths.sessions)?,
     };
-    let existing = match std::fs::symlink_metadata(&path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    // A resumed session supplies its working directory; configuration seeds a
-    // new one. The other identity fields must still match at load.
-    if existing {
-        cfg.cwd = session::header(&path)?.cwd;
-        if !cfg.cwd.is_dir() {
-            return Err(Error::new("InvalidDirectory"));
-        }
-    }
-    let header = turn::header(&cfg)?;
-    // Validate policy before raw mode, even before the first prompt.
-    let policy = cfg
-        .file
-        .policy
-        .as_ref()
-        .ok_or(Error::new("MissingPolicy"))?;
-    crate::policy::Policy::new(&crate::config::read(policy, 1024 * 1024)?)?;
-    let mut state = State::new(meta(&cfg));
-    if existing {
-        let history = session::history(&path, &header, &cancel::CANCELLED)?;
-        state.replay(&history.messages, history.usage);
-    } else {
-        state.note("enter sends · esc normal mode · :help");
-    }
-    state.note(&format!("session {}", path.display()));
     let mut ui = Ui {
-        cfg,
+        cfg: cfg.clone(),
         config_path,
         sessions: &paths.sessions,
-        path,
+        path: PathBuf::new(),
         effort,
         listing: Vec::new(),
-        state,
+        state: State::new(Meta::default()),
         worker: None,
-        asking: None,
     };
+    // Check the session and policy before raw mode, even before the first
+    // prompt.
+    ui.open(cfg, path)?;
     // Restore before the ordinary panic reporter prints. The hook is
     // process-wide; this executable owns its UI.
     let previous_hook = std::panic::take_hook();
@@ -417,13 +109,7 @@ pub fn run(
         restore();
         eprintln!("harness: InternalFailure");
     }));
-    let result = (|| {
-        let mut term = Terminal::enter()?;
-        let result = ui.interact(&mut term);
-        ui.worker = None;
-        term.close(&mut ui.state)?;
-        result
-    })();
+    let result = ui.terminal();
     std::panic::set_hook(previous_hook);
     // Nothing sent means nothing saved: name only a session that exists.
     let summary = if ui.path.exists() {
@@ -434,6 +120,22 @@ pub fn run(
     };
     result?;
     summary
+}
+/// `path` with the home directory shown as `~`.
+fn home(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+/// A session id as notes and lists show it; the full one resumes it.
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 /// Quote a word for a POSIX shell unless it is plainly safe.
 fn quote(word: &str) -> String {
@@ -456,7 +158,7 @@ impl Ui<'_> {
         if self.cfg.profiles.len() > 1 {
             flag("profile", &self.cfg.name);
         }
-        let configured = Config::load(self.config_path, Some(&self.cfg.name), None);
+        let configured = Config::load(self.config_path, Some(&self.cfg.name));
         if !configured.is_ok_and(|c| c.profile.model == self.cfg.profile.model) {
             flag("model", &self.cfg.profile.model);
         }
@@ -466,11 +168,22 @@ impl Ui<'_> {
         }
         words.join(" ")
     }
+    fn terminal(&mut self) -> Result<()> {
+        let mut term = Terminal::enter(self.cfg.file.colors)?;
+        let result = self.interact(&mut term);
+        self.worker = None;
+        term.close(&mut self.state)?;
+        result
+    }
     fn interact(&mut self, term: &mut Terminal) -> Result<()> {
         let mut dirty = true;
+        // The running turn's elapsed seconds, redrawn as they change.
+        let mut tick = None;
         loop {
             cancel::check(&cancel::CANCELLED)?;
             dirty |= self.drain()?;
+            let now = self.state.since.map(|since| since.elapsed().as_secs());
+            dirty |= std::mem::replace(&mut tick, now) != now;
             if dirty {
                 term.draw(&mut self.state)?;
                 dirty = false;
@@ -481,7 +194,7 @@ impl Ui<'_> {
             }
             dirty = true;
             let input = event::read()?;
-            if self.asking.is_some() {
+            if self.worker.as_ref().is_some_and(|w| w.asking.is_some()) {
                 if self.answer(input)? {
                     return Ok(());
                 }
@@ -489,35 +202,46 @@ impl Ui<'_> {
             }
             match input {
                 Event::Paste(text) => self.state.paste(&text),
-                Event::Key(key) if key.kind != KeyEventKind::Release => match self.state.key(key) {
-                    Action::None => {}
-                    Action::Send(text) => {
-                        self.state.user(&text);
-                        let worker = Worker::start(self.cfg.clone(), self.path.clone(), text)?;
-                        self.worker = Some(worker);
-                        self.state.activity = Some("working");
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let action = self.state.key(key);
+                    if self.act(action, term)? {
+                        return Ok(());
                     }
-                    Action::Run(command) => {
-                        if self.run(command, term)? {
-                            return Ok(());
-                        }
-                    }
-                    Action::Edit => self.edit(term)?,
-                    Action::Cancel => self.cancel(),
-                    Action::Quit => return Ok(()),
-                },
+                }
                 _ => {}
             }
         }
     }
-    fn cancel(&mut self) {
-        if let Some(worker) = &self.worker {
-            worker.stop();
-            self.state.activity = Some("canceling");
+    /// Do what a key asked for. True to exit.
+    fn act(&mut self, action: Action, term: &mut Terminal) -> Result<bool> {
+        match action {
+            Action::None => {}
+            Action::Send(text) => {
+                self.state.user(&text);
+                self.start(Task::Prompt(text))?;
+            }
+            Action::Run(command) => return Ok(self.run(command, term)),
+            Action::Edit => self.edit(term),
+            Action::Cancel => self.cancel(),
+            Action::Quit => return Ok(true),
         }
-        // Dropping the reply channel refuses the pending call.
-        self.asking = None;
-        self.state.asking = false;
+        Ok(false)
+    }
+    fn start(&mut self, task: Task) -> Result<()> {
+        let worker = Worker::start(self.cfg.clone(), self.path.clone(), task)?;
+        self.worker = Some(worker);
+        self.state.activity = Some("working");
+        self.state.since = Some(Instant::now());
+        Ok(())
+    }
+    fn cancel(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.stop();
+            // Dropping the reply channel refuses the pending call.
+            worker.asking = None;
+            self.state.activity = Some("cancelling");
+        }
+        self.state.answered();
     }
     /// Apply what the turn reported. True if anything changed.
     fn drain(&mut self) -> Result<bool> {
@@ -527,45 +251,28 @@ impl Ui<'_> {
         let mut changed = false;
         for _ in 0..64 {
             match active.receiver.as_ref().unwrap().try_recv() {
-                Ok(Message::Update(update)) => self.state.update(update),
+                Ok(Message::Event(event)) => self.state.update(event),
                 Ok(Message::Approval(request, reply)) => {
-                    if active.cancel.load(Ordering::Relaxed) {
+                    if active.stopped() {
                         continue;
                     }
-                    if self.asking.is_some() {
+                    if active.asking.is_some() {
                         return Err(Error::new("InvalidApproval"));
                     }
-                    // Input queued before the question is not an answer to
-                    // it. Bound draining; never drain forever.
-                    for _ in 0..64 {
-                        if !event::poll(Duration::ZERO)? {
-                            break;
-                        }
-                        if let Event::Key(key) = event::read()?
-                            && (key.code == KeyCode::Esc
-                                || (key.code == KeyCode::Char('c')
-                                    && key.modifiers.contains(KeyModifiers::CONTROL)))
-                        {
-                            active.stop();
-                        }
-                    }
-                    if event::poll(Duration::ZERO)? {
-                        active.stop();
+                    if active.discard_input()? {
                         self.state.message = "input flood before approval".into();
                     }
-                    if active.cancel.load(Ordering::Relaxed) {
-                        self.state.activity = Some("canceling");
+                    if active.stopped() {
+                        self.state.activity = Some("cancelling");
                         continue;
                     }
                     self.state.ask(&request);
-                    self.asking = Some(Asking {
+                    active.asking = Some(Asking {
                         reply,
                         ready: Instant::now() + GUARD,
                     });
                 }
                 Ok(Message::Finished(result)) => {
-                    self.asking = None;
-                    active.join()?;
                     let elapsed = active.started.elapsed();
                     self.worker = None;
                     self.state.finished(&result, elapsed);
@@ -573,7 +280,7 @@ impl Ui<'_> {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    active.join()?;
+                    self.worker = None;
                     return Err(Error::new("WorkerFailed"));
                 }
             }
@@ -583,7 +290,8 @@ impl Ui<'_> {
     }
     /// Handle input while a call awaits approval. True to exit.
     fn answer(&mut self, input: Event) -> Result<bool> {
-        let asking = self.asking.as_mut().unwrap();
+        let worker = self.worker.as_mut().unwrap();
+        let asking = worker.asking.as_mut().unwrap();
         let now = Instant::now();
         let choice = match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -613,207 +321,271 @@ impl Ui<'_> {
             self.cancel();
             return Ok(false);
         };
-        let asking = self.asking.take().unwrap();
+        let asking = worker.asking.take().unwrap();
         asking
             .reply
             .try_send(choice)
             .map_err(|_| Error::new("ApprovalClosed"))?;
-        self.state.answered(choice == Approval::AllowOnce);
+        self.state.answered();
         Ok(false)
     }
 
     /// Run a `:` command. True to exit. Failures show in the status line.
-    fn run(&mut self, command: Command, term: &mut Terminal) -> Result<bool> {
-        let changes_session = matches!(
-            command,
-            Command::New | Command::Profile(Some(_)) | Command::Resume(_) | Command::Rewind(_)
-        );
-        if self.worker.is_some() && changes_session {
-            self.state.message = "Busy".into();
-            return Ok(false);
+    fn run(&mut self, command: Command, term: &mut Terminal) -> bool {
+        if command.name == "q" {
+            return true;
         }
-        let result = match command {
-            Command::Quit => return Ok(true),
-            Command::Help => {
-                self.state.note(state::HELP);
-                Ok(())
-            }
-            Command::Reasoning(shown) => {
-                self.state.reasoning = shown;
-                Ok(())
-            }
-            Command::New => fresh(self.sessions).map(|path| self.adopt(path, "new session")),
-            Command::Profile(None) => {
-                // Hand-added profiles appear without a restart.
-                if let Ok(fresh) = Config::load(self.config_path, Some(&self.cfg.name), None) {
-                    self.cfg.profiles = fresh.profiles;
-                }
-                for name in &self.cfg.profiles {
-                    let mark = if *name == self.cfg.name { '*' } else { ' ' };
-                    self.state.note(&format!("{mark} {name}"));
-                }
-                Ok(())
-            }
-            Command::Profile(Some(name)) => self.switch(&name),
-            Command::Effort(None) => {
-                let current = self.cfg.profile.reasoning_effort.unwrap_or(Effort::Default);
-                for effort in self.cfg.efforts() {
-                    let mark = if *effort == current { '*' } else { ' ' };
-                    self.state.note(&format!("{mark} {}", effort.label()));
-                }
-                Ok(())
-            }
-            Command::Effort(Some(value)) => Effort::parse(&value)
-                .ok_or(Error::new("InvalidEffort"))
-                .and_then(|effort| {
-                    self.cfg.set_effort(effort)?;
-                    self.effort = Some(effort);
-                    Ok(())
-                }),
-            Command::Sessions => self.sessions(),
-            Command::Resume(number) => self.resume(number),
-            Command::Rewind(count) => turn::header(&self.cfg).and_then(|header| {
-                let (prompt, history) =
-                    session::rewind(&self.path, &header, count, &cancel::CANCELLED)?;
-                self.state.rewound(count, prompt, history.usage);
-                Ok(())
-            }),
-            Command::Out(number) => match number.or(self.state.last_artifact) {
-                None => Err(Error::new("NoOutput")),
-                Some(number) => {
-                    let path = self.path.join(format!("tool-{number}.bin"));
-                    if !path.is_file() {
-                        Err(Error::new("NoOutput"))
-                    } else {
-                        let pager = program(&["PAGER"], "less");
-                        term.lend(&mut self.state, &pager, &path, "PagerFailed")?
-                    }
-                }
-            },
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.command(command, term) {
             self.state.message = error.name().into();
         }
         self.state.meta = meta(&self.cfg);
-        Ok(false)
+        term.colors = self.cfg.file.colors;
+        false
+    }
+    fn command(&mut self, command: Command, term: &mut Terminal) -> Result<()> {
+        let number = command.number();
+        match (command.name, command.arg) {
+            ("help", _) => self.state.note(command::HELP),
+            ("reasoning", _) => {
+                self.state.reasoning ^= true;
+                let shown = if self.state.reasoning {
+                    "shown"
+                } else {
+                    "hidden"
+                };
+                self.state.note(&format!("reasoning {shown}"));
+            }
+            ("profile", None) => self.profiles(),
+            ("effort", None) => self.efforts(),
+            ("effort", Some(value)) => self.set_effort(&value)?,
+            ("resume", None) => self.sessions()?,
+            ("out", _) => self.page(number, term)?,
+            // The rest change the session, which a turn holds.
+            _ if self.worker.is_some() => return Err(Error::new("Busy")),
+            ("new", _) => self.open(self.cfg.clone(), fresh(self.sessions)?)?,
+            ("profile", Some(name)) => self.switch(&name)?,
+            ("resume", Some(_)) => self.resume(number.unwrap_or(0))?,
+            ("rewind", _) => self.rewind(number.unwrap_or(1))?,
+            ("compact", text) => {
+                // Like every command, not echoed: the turn shows its note.
+                self.state.begin();
+                self.start(Task::Compact(text))?;
+            }
+            (name, _) => unreachable!("{name} has no handler"),
+        }
+        Ok(())
+    }
+    fn profiles(&mut self) {
+        // Hand-added profiles appear without a restart.
+        if let Ok(fresh) = Config::load(self.config_path, Some(&self.cfg.name)) {
+            self.cfg.profiles = fresh.profiles;
+        }
+        for name in &self.cfg.profiles {
+            self.state.item(*name == self.cfg.name, name);
+        }
+    }
+    fn efforts(&mut self) {
+        let current = self.cfg.profile.reasoning_effort.unwrap_or(Effort::Default);
+        for effort in self.cfg.efforts() {
+            self.state.item(*effort == current, effort.label());
+        }
+    }
+    fn set_effort(&mut self, value: &str) -> Result<()> {
+        let effort = Effort::parse(value).ok_or(Error::new("InvalidEffort"))?;
+        self.cfg.set_effort(effort)?;
+        self.effort = Some(effort);
+        self.state.note(&format!("effort {}", effort.label()));
+        Ok(())
+    }
+    fn rewind(&mut self, count: usize) -> Result<()> {
+        let header = turn::header(&self.cfg)?;
+        let (prompt, history) = session::rewind(&self.path, &header, count, &cancel::CANCELLED)?;
+        self.state.rewound(count, prompt, history.usage);
+        Ok(())
+    }
+    /// Show a command's full output in the pager.
+    fn page(&mut self, number: Option<usize>, term: &mut Terminal) -> Result<()> {
+        let number = number.or(self.state.last_artifact);
+        let path = number.map(|number| self.path.join(session::artifact(number)));
+        match path {
+            Some(path) if path.is_file() => {
+                let pager = program(&["PAGER"], "less");
+                term.lend(&mut self.state, &pager, &path, "PagerFailed")
+            }
+            _ => Err(Error::new("NoOutput")),
+        }
     }
     /// Re-read the configuration and adopt another profile. The working
     /// directory stays with the session; a change of endpoint, model, wire,
     /// instructions, or shell starts a new one.
     fn switch(&mut self, name: &str) -> Result<()> {
-        let mut next = Config::load(self.config_path, Some(name), None)?;
+        let mut next = Config::load(self.config_path, Some(name))?;
         next.cwd = self.cfg.cwd.clone();
         if !next.cwd.is_dir() {
             return Err(Error::new("InvalidDirectory"));
         }
-        let same = turn::header(&self.cfg)? == turn::header(&next)?;
-        let path = if same {
-            None
-        } else {
-            Some(fresh(self.sessions)?)
-        };
-        self.cfg = next;
         if let Some(effort) = self.effort {
-            if self.cfg.efforts().contains(&effort) {
-                self.cfg.profile.reasoning_effort = Some(effort);
+            if next.efforts().contains(&effort) {
+                next.profile.reasoning_effort = Some(effort);
             } else {
                 self.state.note(&format!(
                     "effort {} not offered by {}",
                     effort.label(),
-                    self.cfg.name
+                    next.name
                 ));
             }
         }
-        let profile = format!("profile {}", self.cfg.name);
-        match path {
-            None => self.state.note(&profile),
-            Some(path) => self.adopt(path, &format!("{profile} · new session")),
+        let note = format!("profile {}", next.name);
+        if turn::header(&self.cfg)? == turn::header(&next)? {
+            self.cfg = next;
+            self.state.note(&note);
+        } else {
+            // The cause first: the switch, then the new session it needs.
+            let path = fresh(self.sessions)?;
+            self.state.note(&note);
+            self.open(next, path)?;
         }
         Ok(())
     }
-    /// Continue in a new, empty session.
-    fn adopt(&mut self, path: PathBuf, note: &str) {
-        self.path = path;
-        self.state.usage = Default::default();
-        self.state.last_artifact = None;
-        self.state.note(&format!("{note} {}", self.path.display()));
+    /// Use the session at `path` with `cfg`. A recorded session supplies its
+    /// working directory and must match the rest; a missing one starts here.
+    /// Nothing is written until the next turn.
+    fn open(&mut self, mut cfg: Config, path: PathBuf) -> Result<()> {
+        let existing = match std::fs::symlink_metadata(&path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let history = if existing {
+            cfg.cwd = session::header(&path)?.cwd;
+            if !cfg.cwd.is_dir() {
+                return Err(Error::new("InvalidDirectory"));
+            }
+            session::history(&path, &turn::header(&cfg)?, &cancel::CANCELLED)?
+        } else {
+            turn::header(&cfg)?;
+            session::History::default()
+        };
+        cfg.policy()?;
+        self.state.meta = meta(&cfg);
+        self.state.replay(&history.messages, history.usage);
+        let new = if existing { "" } else { "new " };
+        let id = short(&path.file_name().unwrap_or_default().to_string_lossy());
+        let cwd = home(&cfg.cwd);
+        self.state.note(&format!("{new}session {id} · {cwd}"));
+        (self.cfg, self.path) = (cfg, path);
+        Ok(())
     }
     fn sessions(&mut self) -> Result<()> {
-        let inventory = match session::inventory(self.sessions, SESSION_LIMIT) {
-            Err(error) if error.name() == "FileNotFound" => return Err(Error::new("NoSessions")),
-            result => result?,
-        };
+        let inventory = crate::file::missing(session::inventory(self.sessions, SESSION_LIMIT))?
+            .ok_or(Error::new("NoSessions"))?;
         if inventory.entries.is_empty() {
             return Err(Error::new("NoSessions"));
         }
         for (index, entry) in inventory.entries.iter().enumerate() {
-            let mark = if entry.path == self.path { '*' } else { ' ' };
-            self.state.note(&format!(
-                "{mark}{:>2}  {}  {}  {}",
+            let text = format!(
+                "{:>2}  {}  {}  {}",
                 index + 1,
-                entry.cwd.display(),
-                entry.model,
-                entry.id
-            ));
+                short(&entry.id),
+                home(&entry.cwd),
+                entry.model
+            );
+            self.state.item(entry.path == self.path, &text);
         }
-        if inventory.hidden + inventory.unavailable > 0 {
-            self.state.note(&format!(
-                "{} older not shown · {} unavailable",
-                inventory.hidden, inventory.unavailable
-            ));
+        let mut more = Vec::new();
+        if inventory.hidden > 0 {
+            let sessions = plural(inventory.hidden, "older session");
+            more.push(format!("{sessions} not shown"));
+        }
+        if inventory.unavailable > 0 {
+            more.push(format!("{} unreadable", inventory.unavailable));
+        }
+        if !more.is_empty() {
+            self.state.note(&more.join(" · "));
         }
         self.listing = inventory.entries;
         Ok(())
     }
-    /// Adopt a listed session: its recorded working directory and validated
-    /// history. Nothing is written until the next turn.
     fn resume(&mut self, number: usize) -> Result<()> {
         let listing = number
             .checked_sub(1)
             .and_then(|index| self.listing.get(index))
             .ok_or(Error::new("UnknownSession"))?;
-        let mut candidate = self.cfg.clone();
-        candidate.cwd = listing.cwd.clone();
-        if !candidate.cwd.is_dir() {
-            return Err(Error::new("InvalidDirectory"));
-        }
-        let header = turn::header(&candidate)?;
-        let history = session::history(&listing.path, &header, &cancel::CANCELLED)?;
-        self.cfg = candidate;
-        self.path = listing.path.clone();
-        self.state.last_artifact = None;
-        self.state.replay(&history.messages, history.usage);
-        self.state.note(&format!("session {}", self.path.display()));
-        Ok(())
+        self.open(self.cfg.clone(), listing.path.clone())
     }
-    /// Edit the prompt in `$VISUAL` or `$EDITOR` through a private file.
-    fn edit(&mut self, term: &mut Terminal) -> Result<()> {
-        let path = std::env::temp_dir().join(format!("harness-{}.md", crate::private::random()?));
-        let result = self.edit_file(term, &path);
-        let _ = std::fs::remove_file(&path);
-        match result? {
-            Ok(text) => self.state.edited(text),
-            Err(error) => self.state.message = error.name().into(),
+    /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
+    /// During a turn, or before the first, only the prompt. Failures show in
+    /// the status line.
+    fn edit(&mut self, term: &mut Terminal) {
+        let result = if self.worker.is_some() || !self.path.exists() {
+            let text = self.state.prompt.text.clone();
+            (self.edit_text(term, &text, prompt::INPUT_LIMIT)).map(|text| self.state.edited(text))
+        } else {
+            self.edit_conversation(term)
+        };
+        if let Err(error) = result {
+            self.state.message = error.name().into();
         }
-        Ok(())
     }
-    fn edit_file(&mut self, term: &mut Terminal, path: &Path) -> Result<Result<String>> {
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .and_then(|mut file| file.write_all(self.state.editor.text.as_bytes()));
-        if let Err(error) = written {
-            return Ok(Err(error.into()));
+    /// Reopens the text with the problem on top until it reads back. Text
+    /// without blocks, or unchanged since the problem, is discarded.
+    fn edit_conversation(&mut self, term: &mut Terminal) -> Result<()> {
+        let header = turn::header(&self.cfg)?;
+        let history = session::history(&self.path, &header, &cancel::CANCELLED)?;
+        let messages = &history.messages;
+        let mut text = edit::render(messages, &self.state.prompt.text);
+        let mut previous = None;
+        loop {
+            let back = self.edit_text(term, &text, edit::LIMIT)?;
+            let body = edit::body(&back).map(str::to_owned);
+            let Some(body) = body.filter(|body| previous.as_ref() != Some(body)) else {
+                self.state.note("edit discarded");
+                return Ok(());
+            };
+            let parsed = edit::parse(&back, messages, header.wire);
+            let applied = parsed.and_then(|edit| match edit.entries.clone() {
+                None => Ok((edit, None)),
+                Some(entries) => {
+                    session::edit(&self.path, &header, messages, entries, &cancel::CANCELLED)
+                        .map(|history| (edit, Some(history)))
+                        .map_err(|error| error.name().to_owned())
+                }
+            });
+            match applied {
+                Ok((edit, history)) => {
+                    if let Some(history) = history {
+                        self.state.usage = history.usage;
+                        let counts = [
+                            (edit.changed, "changed"),
+                            (edit.added, "added"),
+                            (edit.removed, "removed"),
+                        ];
+                        let counts: Vec<String> = (counts.iter())
+                            .filter(|(count, _)| *count > 0)
+                            .map(|(count, what)| format!("{count} {what}"))
+                            .collect();
+                        match counts.is_empty() {
+                            true => self.state.note("edited"),
+                            false => self.state.note(&format!("edited: {}", counts.join(", "))),
+                        }
+                    }
+                    self.state.edited(edit.prompt);
+                    return Ok(());
+                }
+                Err(error) => {
+                    text = format!("error: {error}\n\n{body}");
+                    previous = Some(body);
+                }
+            }
         }
+    }
+    /// Edit `text` through a private file.
+    fn edit_text(&mut self, term: &mut Terminal, text: &str, limit: usize) -> Result<String> {
+        let file = Temp::new(text)?;
         let editor = program(&["VISUAL", "EDITOR"], "vi");
-        if let Err(error) = term.lend(&mut self.state, &editor, path, "EditorFailed")? {
-            return Ok(Err(error));
-        }
+        term.lend(&mut self.state, &editor, &file.0, "EditorFailed")?;
         // Validated as UTF-8 by the bounded read.
-        Ok(crate::config::read(path, editor::INPUT_LIMIT)
-            .map(|bytes| String::from_utf8(bytes).unwrap()))
+        Ok(String::from_utf8(crate::file::read(&file.0, limit)?).unwrap())
     }
 }
 
