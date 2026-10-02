@@ -324,7 +324,7 @@ const READY: &str = "enter sends";
 
 #[test]
 fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         batch(&[
             ("one", "mkdir once"),
@@ -414,7 +414,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
 #[test]
 fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
     for action in ["ctrl-c", "esc", "exit", "signal"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         let peer = Peer::start(vec![batch(&[
             ("one", "touch never"),
             ("two", "touch later"),
@@ -466,7 +466,7 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
 
 #[test]
 fn policy_deny_never_offers_an_override() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         chat(Some("touch never"), "Checking."),
         chat(None, "denied as requested"),
@@ -490,7 +490,7 @@ fn policy_deny_never_offers_an_override() {
 
 #[test]
 fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let command = "for w in top b c d; do echo $w-row; done";
     let peer = Peer::start(vec![
         chat(Some(command), "Checking."),
@@ -570,7 +570,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
 #[test]
 fn cancellation_and_sigterm_join_work_and_restore_terminal() {
     for signal in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         let peer = Peer::start(vec![chat(Some("sleep 10"), "Waiting.")]);
         configure(tmp.path(), &format!("{}/model", peer.url));
         let mut tui = Pty::start(tmp.path(), &[]);
@@ -596,7 +596,7 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
 
 #[test]
 fn profile_command_switches_models_and_sessions() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let first = Peer::start(vec![chat(None, "first reply"), chat(None, "third reply")]);
     let second = Peer::start(vec![chat(None, "second reply")]);
     let dir = tmp.path().join("config/harness");
@@ -648,7 +648,7 @@ fn profile_command_switches_models_and_sessions() {
 
 #[test]
 fn rewind_drops_the_last_prompt_and_returns_it_for_editing() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         chat(None, "alpha reply"),
         chat(None, "beta reply"),
@@ -686,7 +686,7 @@ fn rewind_drops_the_last_prompt_and_returns_it_for_editing() {
 
 #[test]
 fn compact_command_keeps_only_its_prompt_and_the_summary() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         chat(None, "alpha reply"),
         chat(None, "the summary"),
@@ -712,7 +712,7 @@ fn compact_command_keeps_only_its_prompt_and_the_summary() {
 
 #[test]
 fn escape_edits_the_whole_conversation() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         chat(None, "alpha reply"),
         chat(None, "beta reply"),
@@ -767,7 +767,7 @@ fn escape_edits_the_whole_conversation() {
 
 #[test]
 fn new_command_starts_a_fresh_session_in_the_same_directory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let sessions = tmp.path().join("state/harness/sessions");
@@ -804,7 +804,7 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
 
 #[test]
 fn sessions_resume_and_session_id_use_the_recorded_directory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let project = tmp.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let peer = Peer::start(vec![
@@ -919,7 +919,7 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
 
 #[test]
 fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let output = support::harness(tmp.path()).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("TuiRequiresTerminal"));
@@ -931,7 +931,7 @@ fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
 
 #[test]
 fn broken_stream_text_stays_visible_and_is_continued() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let partial = response(&events(&[
         json!({"choices":[{"index":0,"delta":{"content":"provisional-only"},"finish_reason":null}]}),
     ]));
@@ -952,7 +952,7 @@ fn broken_stream_text_stays_visible_and_is_continued() {
 
 #[test]
 fn reasoning_is_shown_dim_on_request_and_sent_back() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let stream = response(
         &(events(&[
             json!({"choices":[{"index":0,"delta":{"reasoning":"weighing options"},"finish_reason":null}]}),
@@ -982,7 +982,7 @@ fn reasoning_is_shown_dim_on_request_and_sent_back() {
 
 #[test]
 fn profile_default_and_effort_command_change_requests() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         chat(None, "one reply"),
         chat(None, "two reply"),
@@ -1048,7 +1048,7 @@ fn profile_default_and_effort_command_change_requests() {
 
 #[test]
 fn effort_flag_overrides_the_profile_default() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![chat(None, "flagged reply")]);
     let dir = tmp.path().join("config/harness");
     fs::create_dir_all(&dir).unwrap();
@@ -1083,7 +1083,7 @@ fn effort_flag_overrides_the_profile_default() {
 
 #[test]
 fn effort_allowlist_bounds_the_list_and_cost_uses_cache_rates() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let cached = response(
         &(events(&[
             json!({"choices":[{"index":0,"delta":{"content":"cached reply"},"finish_reason":"stop"}]}),
@@ -1156,7 +1156,7 @@ fn effort_allowlist_bounds_the_list_and_cost_uses_cache_rates() {
 
 #[test]
 fn provider_reported_cost_is_displayed_and_persists() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![response(
         &(events(&[
             json!({"choices":[{"index":0,"delta":{"content":"costed reply"},"finish_reason":"stop"}]}),

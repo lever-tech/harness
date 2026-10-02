@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn init_template_loads_and_defaults_cwd_to_the_start_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("harness/config.json");
         let policy = init(&path).unwrap();
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
@@ -848,7 +848,7 @@ mod tests {
 
     #[test]
     fn explain_names_the_file_field_and_line() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.json");
         for (body, reason) in [
             ("\"version\": 1", "unknown field `version`"),

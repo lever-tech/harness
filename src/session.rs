@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn exclusive_writer_and_readers_and_empty_directories() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn repeated_turns_preserve_prefix() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn failed_append_poisons_the_session() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         session.log = session.dir.file(LOG, Open::Read).unwrap();
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn unfinished_calls_are_reported_and_tails_never_repaired() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         text(&mut session, Role::User, "one");
@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn recovery_drops_only_a_damaged_last_line_and_keeps_the_log() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         text(&mut session, Role::User, "one");
@@ -672,7 +672,7 @@ mod tests {
             (json!({"status":"denied"}), false),
             (json!({"status":"exited"}), false),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::test_support::tempdir();
             let path = tmp.path().join("session");
             let mut session = start(&path);
             text(&mut session, Role::User, "one");
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn a_recorded_approval_cannot_override_a_deny() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         text(&mut session, Role::User, "one");
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn rewind_drops_later_prompts_and_keeps_artifact_numbers() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         assert_eq!(
             rewind(&path, &header(), 1, &flag()).err().unwrap().name(),
@@ -748,7 +748,7 @@ mod tests {
 
     #[test]
     fn edits_keep_numbered_messages_and_check_new_ones() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -852,7 +852,7 @@ mod tests {
             json!({"type":"final","outcome":"completed"}),
             session_header.clone(),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::test_support::tempdir();
             let path = tmp.path().join("session");
             let mut session = start(&path);
             turn(&mut session, "one");
@@ -865,7 +865,7 @@ mod tests {
             assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         }
         // An answer needs a question.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         let answer =
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn older_formats_are_rejected_not_migrated() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         drop(start(&path));
         let mut old = serde_json::to_value(header()).unwrap();
@@ -889,7 +889,7 @@ mod tests {
 
     #[test]
     fn scanning_appending_and_history_are_bounded_and_cancellable() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, &"x".repeat(2048));
@@ -925,7 +925,7 @@ mod tests {
 
     #[test]
     fn debug_log_keeps_two_bounded_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         // Too large for one line: dropped, never truncated.
@@ -964,7 +964,7 @@ mod tests {
 
     #[test]
     fn empty_logs_and_interrupted_headers_are_not_continuable() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let (session, _) = Session::open(&path).unwrap();
         drop(session);
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn reopening_never_follows_links_or_relaxes_permissions() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -1002,7 +1002,7 @@ mod tests {
     #[test]
     fn header_only_read_and_bounded_inventory_are_newest_first() {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         for (name, prompt, modified) in [("older", "one", 100), ("newer", "two", 200)] {
             let path = tmp.path().join(name);
             let mut session = start(&path);

@@ -362,7 +362,7 @@ mod tests {
     }
     #[test]
     fn private_atomic_store_and_uncertain_refresh() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag).unwrap();
@@ -386,7 +386,7 @@ mod tests {
             fs,
             os::unix::fs::{PermissionsExt, symlink},
         };
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag).unwrap();
@@ -422,7 +422,7 @@ mod tests {
     fn rotation_marks_uncertainty_before_network_and_never_retries() {
         use crate::test_support::{Peer, response};
         for mode in ["success", "disconnected", "revoked", "changed-account"] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::test_support::tempdir();
             let path = tmp.path().join("auth");
             expired_store(&path);
             let reply = match mode {
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn concurrent_refresh_owners_reload_the_winner() {
         use crate::test_support::{Peer, response};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("auth");
         expired_store(&path);
         let peer = Peer::start(vec![response(
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn refresh_marker_precedes_request_and_save_failure_stays_uncertain() {
         use std::{fs, io::Write, net::TcpListener, os::unix::fs::PermissionsExt, time::Duration};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("auth");
         expired_store(&path);
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -550,7 +550,7 @@ mod tests {
             response(&proof.to_string()),
             response(&grant.to_string()),
         ]);
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_support::tempdir();
         let mut out = Vec::new();
         login_at(
             &tmp.path().join("auth"),

@@ -68,7 +68,7 @@ fn stream(wire: &str, calls: Option<Value>) -> String {
 #[test]
 fn both_wires_execute_and_continue_with_recorded_output() {
     for wire in ["chat_completions", "openai_responses"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         let peer = Peer::start(vec![
             response(&stream(
                 wire,
@@ -198,7 +198,7 @@ fn assert_prefix_stable(wire: &str, requests: &[support::Captured]) {
 fn ask_deny_and_unanswerable_calls_never_execute() {
     for wire in ["chat_completions", "openai_responses"] {
         for mode in ["ask", "deny", "duplicate", "partial"] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = support::tempdir();
             let mut calls = json!([
                 call(0, "one", "printf unsafe > marker"),
                 call(1, "two", "printf unsafe > marker")
@@ -356,7 +356,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
 }
 #[test]
 fn invalid_configuration_and_cli_do_not_create_sessions() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":"http://127.0.0.1:1","model":"fixture","unknown":true}),
@@ -385,7 +385,7 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
 }
 #[test]
 fn policy_rust_dialect_and_safe_defaults() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     write(
         &tmp.path().join("policy"),
         json!({"version":1,"fallback":"ask","fragments":[{"name":"pwd","rules":[{"pattern":"\\Apwd\\z","action":"allow"}]}]}),
@@ -406,7 +406,7 @@ fn policy_rust_dialect_and_safe_defaults() {
 
 #[test]
 fn command_environment_excludes_selected_and_known_secrets() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let shell = "printf '%s|%s|%s|%s|%s' \"$FIXTURE_KEY\" \"$KEY_COPY\" \"$OPENAI_API_KEY\" \"$BASH_ENV\" \"$HTTPS_PROXY\"";
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "one", shell)])))),
@@ -444,7 +444,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
         thread,
         time::{Duration, Instant},
     };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         response(&chat(Some(json!([
             call(
@@ -517,7 +517,7 @@ fn broken_required_output_is_not_success() {
     let (reader, writer) = UnixStream::pair().unwrap();
     drop(reader);
     let writer: OwnedFd = writer.into();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let mut child = harness(tmp.path())
         .arg("--help")
         .stdout(Stdio::from(writer))
@@ -554,7 +554,7 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
         let body = events(&vec![chunk; 8]) + &chat(None);
         let _ = socket.write_all(&response(&body));
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"policy":"policy"}),
@@ -606,7 +606,7 @@ fn write_records(path: &Path, records: &[Value]) {
 
 #[test]
 fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "one", "printf x >> counter")])))),
         response(&chat(Some(json!([call(0, "two", "printf y >> counter")])))),
@@ -671,7 +671,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
 
 #[test]
 fn incompatible_configuration_leaves_history_unchanged() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     fs::create_dir(tmp.path().join("different-cwd")).unwrap();
     fs::write(tmp.path().join("different-shell"), "#!/bin/sh\n").unwrap();
@@ -725,7 +725,7 @@ fn damaged_history_is_never_repaired_or_executed() {
         "policy",
         "missing_artifact",
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
             response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
@@ -797,7 +797,7 @@ fn damaged_history_is_never_repaired_or_executed() {
 
 #[test]
 fn opaque_replay_must_agree_with_normalized_history_before_appending() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![response(&responses(None))]);
     configure(
         tmp.path(),
@@ -835,7 +835,7 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
 #[test]
 fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
     for collision in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
             response(&chat(None)),
@@ -875,8 +875,8 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
 }
 
 /// A peer, config, and allow-all policy in a fresh directory.
-fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (tempfile::TempDir, Peer) {
-    let tmp = tempfile::tempdir().unwrap();
+fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (support::TempDir, Peer) {
+    let tmp = support::tempdir();
     let peer = Peer::start(replies);
     let mut config = json!({"version":1,"endpoint":peer.url,"model":"fixture",
         "allow_http":true,"policy":"policy"});
@@ -1013,7 +1013,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             }
             let _ = socket.write_all(chat(None).as_bytes());
         });
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":endpoint,"model":"fixture",
@@ -1063,7 +1063,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
         sender.send(support::read_request(&mut socket)).unwrap();
         let _ = socket.write_all(&response(&chat(None)));
     });
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":endpoint,"model":"fixture",
@@ -1166,7 +1166,7 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
 
 #[test]
 fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let stream = events(&[
         json!({"choices":[{"index":0,"delta":{"reasoning":"weighing options"},"finish_reason":null}]}),
         json!({"choices":[{"index":0,"delta":{"content":"finished"},"finish_reason":"stop"}]}),
@@ -1217,7 +1217,7 @@ fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
 
 #[test]
 fn headless_effort_flag_overrides_the_profile_default() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     configure(
         tmp.path(),
@@ -1263,7 +1263,7 @@ fn error_reply(status: &str) -> Vec<u8> {
 
 #[test]
 fn retryable_failures_repeat_the_same_request_with_growing_backoff() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![
         error_reply("503 Service Unavailable"),
         error_reply("429 Too Many Requests"),
@@ -1289,7 +1289,7 @@ fn retryable_failures_repeat_the_same_request_with_growing_backoff() {
 #[test]
 fn truncated_streams_without_output_are_retried() {
     for wire in ["chat_completions", "openai_responses"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = support::tempdir();
         let truncated = if wire == "chat_completions" {
             events(&[json!({
                 "choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]
@@ -1322,7 +1322,7 @@ fn truncated_streams_without_output_are_retried() {
 #[test]
 fn non_retryable_status_is_not_repeated() {
     // A 400 is a caller/provider decision, not a transient fault.
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     let peer = Peer::start(vec![error_reply("400 Bad Request")]);
     configure(
         tmp.path(),
@@ -1338,7 +1338,7 @@ fn non_retryable_status_is_not_repeated() {
 
 #[test]
 fn model_requests_are_not_capped_by_a_step_budget() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = support::tempdir();
     // Far more requests than the removed 16/128 model-request bound: the turn
     // keeps going until the model stops calling tools.
     let mut replies: Vec<Vec<u8>> = (0..20)
