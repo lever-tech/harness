@@ -3,7 +3,7 @@
     "openrouter": {
       "endpoint": "https://openrouter.ai/api/v1/chat/completions",
       "model": "anthropic/claude-sonnet-4",
-      "api_key_env": "OPENROUTER_API_KEY",
+      "api_key_command": "printenv OPENROUTER_API_KEY",
       "reasoning_efforts": ["default", "low", "medium", "high"]
     }
   },
