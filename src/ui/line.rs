@@ -1,0 +1,212 @@
+//! Terminal lines: escaped text, clipped or wrapped to a width.
+use crate::text;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// What a span is, which picks its color: the text to read, the user's own
+/// words, what surrounds them, and what needs attention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Style {
+    #[default]
+    Plain,
+    Bold,
+    Gray,
+    Accent,
+}
+
+/// One terminal line, already escaped, as styled spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line(pub Vec<(Style, String)>);
+impl Line {
+    pub fn new(style: Style, text: &str) -> Self {
+        Self::raw(style, safe(text))
+    }
+    /// Text that is already escaped.
+    pub fn raw(style: Style, text: String) -> Self {
+        Self(vec![(style, text)])
+    }
+    /// Escaped parts, with a gray ` · ` between them.
+    pub fn parts(parts: impl IntoIterator<Item = (Style, String)>) -> Self {
+        let mut line = Self(Vec::new());
+        for (index, part) in parts.into_iter().enumerate() {
+            if index > 0 {
+                line.0.push((Style::Gray, " · ".into()));
+            }
+            line.0.push(part);
+        }
+        line
+    }
+    /// Add escaped text.
+    pub fn and(mut self, style: Style, text: String) -> Self {
+        self.0.push((style, text));
+        self
+    }
+    pub fn text(&self) -> String {
+        self.0.iter().map(|(_, text)| text.as_str()).collect()
+    }
+    /// The longest prefix that fits in `width` columns.
+    pub fn clip(mut self, width: usize) -> Self {
+        let mut left = width;
+        for (_, text) in &mut self.0 {
+            *text = clip(text, left);
+            left -= text.width();
+        }
+        self.0.retain(|(_, text)| !text.is_empty());
+        self
+    }
+}
+
+/// One terminal line: tabs as spaces, every control and bidi character escaped.
+pub fn safe(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        shown(ch, &mut out);
+    }
+    out
+}
+fn shown(ch: char, out: &mut String) {
+    match ch {
+        '\t' => out.push_str("    "),
+        ch => text::push(out, ch, &[]),
+    }
+}
+/// The longest prefix that fits in `width` columns.
+pub fn clip(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut columns = 0;
+    for ch in text.chars() {
+        columns += ch.width().unwrap_or(0);
+        if columns > width {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+/// Token counts: `850`, `1k`, `1.1k`, `12k`, `1200k`. One decimal below
+/// 10k, none from there, and never a trailing `.0`. Never millions: a context
+/// that big still moves in steps of 1k.
+pub fn tokens(tokens: u64) -> String {
+    if tokens < 1000 {
+        return tokens.to_string();
+    }
+    let value = tokens as f64 / 1e3;
+    if value < 9.95 {
+        let text = format!("{value:.1}");
+        format!("{}k", text.strip_suffix(".0").unwrap_or(&text))
+    } else {
+        format!("{value:.0}k")
+    }
+}
+/// Dollars: in cents from a cent (`$0.12`, `$3.40`), else to three
+/// significant digits (`$0.00583`, `$0.0004`), so a small cost keeps its size.
+pub fn dollars(cost: f64) -> String {
+    // From here, three digits round to a cent.
+    if cost >= 0.009995 || cost <= 0.0 {
+        return format!("${cost:.2}");
+    }
+    let decimals = (2 - cost.log10().floor() as i32) as usize;
+    let text = format!("{cost:.decimals$}");
+    format!("${}", text.trim_end_matches('0'))
+}
+/// `1 line`, `2 lines`.
+pub fn plural(count: usize, word: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {word}{s}")
+}
+
+/// `text` after `prefix`, cut into rows of `width` columns at newlines and
+/// wherever a row is full, and the cell of byte offset `at`. Later rows are
+/// indented to line up under the first.
+pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>, usize, usize) {
+    let indent = " ".repeat(prefix.width());
+    let mut rows = vec![String::from(prefix)];
+    let mut column = indent.len();
+    let mut cursor = (0, column);
+    let mut cell = String::new();
+    for (index, ch) in text.char_indices() {
+        if ch == '\n' {
+            if index == at {
+                cursor = (rows.len() - 1, column);
+            }
+            rows.push(indent.clone());
+            column = indent.len();
+            continue;
+        }
+        cell.clear();
+        shown(ch, &mut cell);
+        let cells = cell.width();
+        if column + cells > width {
+            rows.push(indent.clone());
+            column = indent.len();
+        }
+        if index == at {
+            cursor = (rows.len() - 1, column);
+        }
+        rows.last_mut().unwrap().push_str(&cell);
+        column += cells;
+    }
+    if at == text.len() {
+        cursor = (rows.len() - 1, column);
+    }
+    (rows, cursor.0, cursor.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_clip_across_spans() {
+        let line = Line::raw(Style::Accent, "$ ".into()).and(Style::Plain, "ls -la".into());
+        let clipped = line.clone().clip(4);
+        assert_eq!(
+            clipped.0,
+            [(Style::Accent, "$ ".into()), (Style::Plain, "ls".into())]
+        );
+        assert_eq!(line.clone().clip(1).0, [(Style::Accent, "$".into())]);
+        assert_eq!(line.clip(20).text(), "$ ls -la");
+    }
+
+    #[test]
+    fn token_counts_round_into_one_unit() {
+        let cases = [
+            (850, "850"),
+            (999, "999"),
+            (1000, "1k"),
+            (1049, "1k"),
+            (1100, "1.1k"),
+            (9_949, "9.9k"),
+            (9_960, "10k"),
+            (12_400, "12k"),
+            (128_000, "128k"),
+            (999_499, "999k"),
+            (999_500, "1000k"),
+            (1_234_567, "1235k"),
+            (1_000_000_000, "1000000k"),
+        ];
+        for (count, text) in cases {
+            assert_eq!(tokens(count), text, "{count}");
+        }
+        assert_eq!(plural(1, "line"), "1 line");
+        assert_eq!(plural(0, "line"), "0 lines");
+    }
+
+    #[test]
+    fn costs_show_cents_from_a_cent_and_three_digits_below() {
+        let costs = [
+            (0.0, "$0.00"),
+            (0.0000123, "$0.0000123"),
+            (0.0004, "$0.0004"),
+            (0.0024, "$0.0024"),
+            (0.005832, "$0.00583"),
+            (0.009994, "$0.00999"),
+            (0.009996, "$0.01"),
+            (0.1234, "$0.12"),
+            (0.1, "$0.10"),
+            (12.346, "$12.35"),
+        ];
+        for (cost, text) in costs {
+            assert_eq!(dollars(cost), text, "{cost}");
+        }
+    }
+}
