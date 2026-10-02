@@ -5,7 +5,7 @@ use crate::{
     config::Config,
     conversation::{self, Message, Role},
     error::{Error, Result},
-    http::Request,
+    http::{Request, Url},
     json,
     usage::{Rate, Speed, Usage},
     wire::{self, Decode, ModelResult, Wire, chat, responses},
@@ -244,8 +244,7 @@ fn session_id(session: &Path) -> String {
 /// OpenCode routes and caches by a per-conversation ID and asks clients to
 /// send one in a header. No other origin receives that header.
 fn opencode(endpoint: &str) -> bool {
-    url::Url::parse(endpoint)
-        .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("opencode.ai"))
+    Url::parse(endpoint).is_ok_and(|url| url.scheme == "https" && url.host == "opencode.ai")
 }
 
 /// Faults where the text so far is still trusted: drops, timeouts, truncation,

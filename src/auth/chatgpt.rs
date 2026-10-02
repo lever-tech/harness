@@ -222,15 +222,13 @@ fn login_at(path: &Path, out: &mut dyn Write, flag: &Flag, issuer: &str) -> Resu
     let deadline = Instant::now() + Duration::from_secs(900);
     let (code, verifier) = device(&client, out, flag, deadline, issuer)?;
     let redirect = format!("{issuer}/deviceauth/callback");
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("grant_type", "authorization_code"),
-            ("client_id", CLIENT_ID),
-            ("code", &code),
-            ("code_verifier", &verifier),
-            ("redirect_uri", &redirect),
-        ])
-        .finish();
+    let body = crate::http::form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", CLIENT_ID),
+        ("code", &code),
+        ("code_verifier", &verifier),
+        ("redirect_uri", &redirect),
+    ]);
     let bytes = post(
         &client,
         &format!("{issuer}/oauth/token"),
@@ -573,8 +571,11 @@ mod tests {
                 .starts_with("POST /api/accounts/deviceauth/usercode ")
         );
         assert!(requests[3].head.starts_with("POST /oauth/token "));
-        let form: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&requests[3].body)
-            .into_owned()
+        // The values are plain characters, which form encoding leaves as is.
+        let body = String::from_utf8(requests[3].body.clone()).unwrap();
+        let form: std::collections::HashMap<_, _> = body
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
             .collect();
         assert_eq!(form["code_verifier"], verifier);
         assert_eq!(form["code"], "synthetic-code");

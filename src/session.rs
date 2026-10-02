@@ -71,7 +71,7 @@ impl Header {
     fn validate(&self) -> Result<()> {
         let endpoint =
             config::endpoint_url(&self.endpoint).map_err(|_| Error::new("InvalidSession"))?;
-        if !matches!(endpoint.scheme(), "http" | "https")
+        if !matches!(endpoint.scheme.as_str(), "http" | "https")
             || !text::valid(&self.model, 256)
             || (self.auth_mode == Auth::Chatgpt
                 && (self.wire != Wire::OpenaiResponses || self.endpoint != config::CODEX_ENDPOINT))

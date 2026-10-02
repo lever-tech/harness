@@ -1,23 +1,32 @@
-//! One exchange at a time. Libraries own DNS/TLS/HTTP; callers own semantics.
-//! A response body is an `io::Read` that obeys the idle timeout, the size
-//! limit, and cancellation.
+//! One exchange at a time: a POST over HTTP/1.1 on its own connection, with
+//! no redirects, retries, or compression. Rustls owns TLS and the system owns
+//! name lookup. A response body is an `io::Read` that obeys the idle timeout,
+//! the size limit, and cancellation.
+mod body;
+mod proxy;
+mod stream;
+mod url;
+
+pub use url::{Url, form};
+
 use crate::{
     cancel::{self, Flag},
     error::{Error, Result},
 };
-use reqwest::{
-    header::{HeaderName, HeaderValue},
-    redirect::Policy,
-};
+use body::{Body, Head};
+use proxy::Proxies;
+use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
-    io::{self, Cursor, Read},
+    io::{self, BufReader, Read, Write},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
+use stream::Stream;
 
 pub struct Client {
-    client: reqwest::Client,
-    runtime: tokio::runtime::Runtime,
+    tls: Arc<ClientConfig>,
+    proxies: Proxies,
 }
 pub struct Request<'a> {
     pub body: Vec<u8>,
@@ -41,42 +50,49 @@ pub struct Response<'a> {
     pub status: u16,
     /// Body bytes read so far.
     pub bytes: usize,
-    body: reqwest::Response,
-    chunk: Cursor<Vec<u8>>,
-    runtime: &'a tokio::runtime::Runtime,
-    flag: &'a Flag,
-    idle: Duration,
+    body: Body<BufReader<Stream<'a>>>,
     limit: usize,
 }
 
 impl Client {
+    /// Trusts only `ca` when given, else the system's roots. Proxies come
+    /// from the environment only with `proxy_env`.
     pub fn new(ca: Option<&Path>, proxy_env: bool) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .http1_only()
-            .pool_max_idle_per_host(0)
-            .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")));
-        if !proxy_env {
-            builder = builder.no_proxy();
-        }
-        if let Some(path) = ca {
-            let bytes = crate::file::read(path, 1024 * 1024)?;
-            let roots = reqwest::Certificate::from_pem_bundle(&bytes)
-                .map_err(|_| Error::new("InvalidCertificate"))?;
-            if roots.is_empty() {
-                return Err(Error::new("InvalidCertificate"));
+        let proxies = match proxy_env {
+            true => Proxies::from_env()?,
+            false => Proxies::default(),
+        };
+        Self::with(ca, proxies)
+    }
+    fn with(ca: Option<&Path>, proxies: Proxies) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        match ca {
+            Some(path) => {
+                let bytes = crate::file::read(path, 1024 * 1024)?;
+                for cert in CertificateDer::pem_slice_iter(&bytes) {
+                    let cert = cert.map_err(|_| Error::new("InvalidCertificate"))?;
+                    roots
+                        .add(cert)
+                        .map_err(|_| Error::new("InvalidCertificate"))?;
+                }
+                if roots.is_empty() {
+                    return Err(Error::new("InvalidCertificate"));
+                }
             }
-            builder = builder.tls_built_in_root_certs(false);
-            for root in roots {
-                builder = builder.add_root_certificate(root);
+            None => {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
             }
         }
-        let client = builder.build().map_err(|_| Error::new("TransportSetup"))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        Ok(Self { client, runtime })
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::new("TransportSetup"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self {
+            tls: Arc::new(tls),
+            proxies,
+        })
     }
 
     /// Sends one POST and waits for the response head. Callers act on the
@@ -88,49 +104,96 @@ impl Client {
         flag: &'a Flag,
     ) -> Result<Response<'a>> {
         cancel::check(flag)?;
-        let idle = Duration::from_millis(options.timeout_ms.into());
-        let limit = options.response_limit;
-        let request = self.request(url, options)?;
-        let body = wait(&self.runtime, flag, within(idle, request.send()))?;
-        Ok(Response {
-            status: body.status().as_u16(),
-            bytes: 0,
-            body,
-            chunk: Cursor::default(),
-            runtime: &self.runtime,
-            flag,
-            idle,
-            limit,
-        })
-    }
-    fn request(&self, url: &str, options: Request<'_>) -> Result<reqwest::RequestBuilder> {
         if options.body.len() > 4 * 1024 * 1024 || options.timeout_ms == 0 {
             return Err(Error::new("RequestLimit"));
         }
-        let url = url::Url::parse(url).map_err(|_| Error::new("InvalidEndpoint"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
+        let url = Url::parse(url)?;
+        if !matches!(url.scheme.as_str(), "http" | "https") {
             return Err(Error::new("InvalidEndpoint"));
         }
-        let mut request = self
-            .client
-            .post(url)
-            .body(options.body)
-            .header("accept-encoding", "identity")
-            .header("content-type", options.content_type);
-        for (name, value) in options.headers {
-            let name =
-                HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::new("InvalidHeader"))?;
-            let mut value =
-                HeaderValue::from_str(value).map_err(|_| Error::new("InvalidHeader"))?;
-            value.set_sensitive(true);
-            request = request.header(name, value);
+        let idle = Duration::from_millis(options.timeout_ms.into());
+        let head = request(&url, &options)?;
+        let proxy = self.proxies.get(&url);
+        let port = url.port().unwrap_or_default();
+        let mut stream = match proxy {
+            Some(proxy) => Stream::connect(&proxy.host, proxy.port().unwrap_or(80), flag, idle)?,
+            None => Stream::connect(&url.host, port, flag, idle)?,
+        };
+        if url.scheme == "https" {
+            if proxy.is_some() {
+                stream = tunnel(stream, &url)?;
+            }
+            stream = stream.tls(&self.tls, &url.host)?;
         }
-        Ok(request)
+        // Through a proxy, plain HTTP names the whole URL.
+        let target = match proxy {
+            Some(_) if url.scheme == "http" => {
+                format!("http://{}{}", url.authority(), url.target())
+            }
+            _ => url.target(),
+        };
+        stream.write_all(format!("POST {target} HTTP/1.1\r\n").as_bytes())?;
+        stream.write_all(&head)?;
+        stream.write_all(&options.body)?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let head = Head::read(&mut reader)?;
+        Ok(Response {
+            status: head.status,
+            bytes: 0,
+            body: Body {
+                framing: head.framing()?,
+                reader,
+            },
+            limit: options.response_limit,
+        })
     }
+}
+/// The header lines after the request line. Names are sent in lowercase.
+fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
+    let mut head = format!(
+        "host: {}\r\nuser-agent: harness/{}\r\naccept-encoding: identity\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        url.authority(),
+        env!("CARGO_PKG_VERSION"),
+        options.content_type,
+        options.body.len(),
+    );
+    for (name, value) in options
+        .headers
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+    {
+        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        let text = |b: u8| b == b'\t' || (b' '..=b'~').contains(&b);
+        if name.is_empty() || !name.bytes().all(token) || !value.bytes().all(text) {
+            return Err(Error::new("InvalidHeader"));
+        }
+        head.push_str(&format!("{}: {value}\r\n", name.to_ascii_lowercase()));
+    }
+    if !options
+        .content_type
+        .bytes()
+        .all(|b| (b' '..=b'~').contains(&b))
+    {
+        return Err(Error::new("InvalidHeader"));
+    }
+    head.push_str("\r\n");
+    Ok(head.into_bytes())
+}
+/// Asks the proxy for a tunnel to the URL's host and port.
+fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
+    let authority = format!("{}:{}", url.host, url.port().unwrap_or(443));
+    stream.write_all(
+        format!("CONNECT {authority} HTTP/1.1\r\nhost: {authority}\r\n\r\n").as_bytes(),
+    )?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let head = Head::read(&mut reader)?;
+    // The proxy speaks first only to refuse; TLS must start clean.
+    if !(200..300).contains(&head.status) || !reader.buffer().is_empty() {
+        return Err(Error::new("ProxyRefused"));
+    }
+    Ok(reader.into_inner())
 }
 impl Response<'_> {
     /// The whole body of a 200 reply; any other status is `HttpStatus`.
@@ -145,57 +208,15 @@ impl Response<'_> {
 }
 impl Read for Response<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let count = self.chunk.read(buf)?;
-            if count > 0 || buf.is_empty() {
-                return Ok(count);
-            }
-            let next = within(self.idle, self.body.chunk());
-            let Some(chunk) = wait(self.runtime, self.flag, next)? else {
-                return Ok(0);
-            };
-            if chunk.len() > self.limit - self.bytes {
-                return Err(Error::new("ResponseLimit").into());
-            }
-            self.bytes += chunk.len();
-            self.chunk = Cursor::new(Vec::from(chunk));
+        let room = self.limit - self.bytes;
+        let wanted = buf.len().min(room.saturating_add(1));
+        let count = self.body.read(&mut buf[..wanted])?;
+        if count > room {
+            return Err(Error::new("ResponseLimit").into());
         }
+        self.bytes += count;
+        Ok(count)
     }
-}
-/// Runs `future` unless the flag is set first.
-fn wait<T>(
-    runtime: &tokio::runtime::Runtime,
-    flag: &Flag,
-    future: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    cancel::check(flag)?;
-    runtime.block_on(async {
-        tokio::select! {
-            result = future => result,
-            _ = wait_cancel(flag) => Err(Error::new("Cancelled")),
-        }
-    })
-}
-/// The timeout counts silence, not total time: a long, steady stream is
-/// healthy. Each wait for headers or the next chunk gets the full budget.
-async fn within<T>(idle: Duration, future: impl Future<Output = reqwest::Result<T>>) -> Result<T> {
-    let result = tokio::time::timeout(idle, future).await;
-    result
-        .map_err(|_| Error::new("RequestTimeout"))?
-        .map_err(transport_error)
-}
-async fn wait_cancel(flag: &Flag) {
-    while cancel::check(flag).is_ok() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-fn transport_error(error: reqwest::Error) -> Error {
-    // reqwest's display can contain URLs; never expose it at the process boundary.
-    Error::new(if error.is_timeout() {
-        "RequestTimeout"
-    } else {
-        "TransportFailed"
-    })
 }
 
 #[cfg(test)]
@@ -207,6 +228,20 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata");
 
+    /// A TLS server for `localhost`, signed by the fixture root.
+    fn acceptor() -> SslAcceptor {
+        let mut tls = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        tls.set_private_key_file(Path::new(FIXTURES).join("server.key"), SslFiletype::PEM)
+            .unwrap();
+        tls.set_certificate_chain_file(Path::new(FIXTURES).join("server.pem"))
+            .unwrap();
+        tls.check_private_key().unwrap();
+        tls.build()
+    }
+    fn proxied(var: &str, value: &str, ca: Option<&Path>) -> Client {
+        let proxies = Proxies::parse(|name| (name == var).then(|| value.to_owned())).unwrap();
+        Client::with(ca, proxies).unwrap()
+    }
     fn collect(url: &str, request: Request<'_>, flag: &Flag) -> Result<Vec<u8>> {
         let client = Client::new(None, false).unwrap();
         client.post(url, request, flag)?.body()
@@ -237,6 +272,99 @@ mod tests {
             assert!(requests[0].head.contains("Bearer synthetic"));
             assert!(requests[0].head.contains("harness/0.0.0"));
         }
+    }
+
+    #[test]
+    fn chunked_bodies_and_header_checks() {
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let peer = Peer::start(vec![chunked.to_vec()]);
+        let body = collect(&peer.url, Request::default(), &Flag::new(false)).unwrap();
+        assert_eq!(body, b"hello");
+        let head = &peer.finish()[0].head;
+        assert!(
+            head.starts_with("POST / HTTP/1.1\r\nhost: 127.0.0.1:"),
+            "{head}"
+        );
+        for header in [("x", "a\r\ninjected: 1"), ("bad name", "v"), ("", "v")] {
+            let headers = [(header.0.to_owned(), header.1.to_owned())];
+            let request = Request {
+                headers: &headers,
+                ..Request::default()
+            };
+            let error = collect("http://127.0.0.1:9/", request, &Flag::new(false)).unwrap_err();
+            assert_eq!(error.name(), "InvalidHeader");
+        }
+    }
+
+    #[test]
+    fn plain_http_through_a_proxy_names_the_whole_url() {
+        let proxy = Peer::start(vec![response("via proxy")]);
+        let client = proxied("http_proxy", &proxy.url, None);
+        let flag = Flag::new(false);
+        let response = client.post("http://origin.invalid:81/x?y", Request::default(), &flag);
+        assert_eq!(response.unwrap().body().unwrap(), b"via proxy");
+        let head = &proxy.finish()[0].head;
+        assert!(
+            head.starts_with("POST http://origin.invalid:81/x?y HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("host: origin.invalid:81\r\n"));
+    }
+
+    #[test]
+    fn https_through_a_proxy_tunnels_and_checks_the_origin() {
+        for refuse in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let tls = acceptor();
+            let proxy = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let head = read_request(&mut socket).head;
+                if refuse {
+                    socket
+                        .write_all(b"HTTP/1.1 407 Proxy Auth\r\n\r\n")
+                        .unwrap();
+                    return head;
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
+                let mut stream = tls.accept(socket).unwrap();
+                let request = read_request_tls(&mut stream);
+                assert!(request.starts_with("POST /v1 HTTP/1.1\r\nhost: localhost:8443\r\n"));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
+                    .unwrap();
+                head
+            });
+            let ca = Path::new(FIXTURES).join("ca.pem");
+            let client = proxied("https_proxy", &url, Some(&ca));
+            let flag = Flag::new(false);
+            let result = (client.post("https://localhost:8443/v1", Request::default(), &flag))
+                .and_then(|response| response.body());
+            let head = proxy.join().unwrap();
+            assert!(
+                head.starts_with("CONNECT localhost:8443 HTTP/1.1\r\n"),
+                "{head}"
+            );
+            match refuse {
+                true => assert_eq!(result.unwrap_err().name(), "ProxyRefused"),
+                false => assert_eq!(result.unwrap(), b"secret"),
+            }
+        }
+    }
+    fn read_request_tls(stream: &mut impl Read) -> String {
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        String::from_utf8(request).unwrap()
     }
 
     #[test]
@@ -292,13 +420,7 @@ mod tests {
         for mode in ["trusted", "untrusted", "wrong-host"] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let mut tls = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-            tls.set_private_key_file(Path::new(FIXTURES).join("server.key"), SslFiletype::PEM)
-                .unwrap();
-            tls.set_certificate_chain_file(Path::new(FIXTURES).join("server.pem"))
-                .unwrap();
-            tls.check_private_key().unwrap();
-            let tls = tls.build();
+            let tls = acceptor();
             let peer = thread::spawn(move || {
                 let (socket, _) = listener.accept().unwrap();
                 socket

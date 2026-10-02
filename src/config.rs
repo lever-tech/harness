@@ -3,6 +3,7 @@
 use crate::{
     error::{Error, Result},
     file::{absolute, read, resolve},
+    http::Url,
     json, text,
     usage::Cost,
     wire::{Effort, Wire},
@@ -205,7 +206,7 @@ impl Profile {
             return Err(Error::new("InvalidOAuthConfig"));
         }
         let keyed = self.api_key_command.is_some();
-        match url.scheme() {
+        match url.scheme.as_str() {
             "https" => {}
             "http" if !file.allow_http => return Err(Error::new("InvalidTransport")),
             "http" if keyed && !file.allow_http_credentials && !loopback(&url) => {
@@ -429,8 +430,8 @@ fn parse(bytes: &[u8]) -> serde_json::Result<File> {
     serde_json::from_slice(bytes)
 }
 
-fn loopback(url: &url::Url) -> bool {
-    matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+fn loopback(url: &Url) -> bool {
+    matches!(url.host.as_str(), "127.0.0.1" | "[::1]" | "localhost")
 }
 /// A profile name: a short, plain file-name-like word.
 fn valid_name(name: &str) -> bool {
@@ -464,17 +465,9 @@ fn select(file: &File, requested: Option<&str>) -> Result<String> {
 }
 
 /// URL shape shared by configuration endpoints and session headers.
-pub fn endpoint_url(endpoint: &str) -> Result<url::Url> {
-    if endpoint.len() > 4096 {
-        return Err(Error::new("InvalidEndpoint"));
-    }
-    let url = url::Url::parse(endpoint).map_err(|_| Error::new("InvalidEndpoint"))?;
-    if url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+pub fn endpoint_url(endpoint: &str) -> Result<Url> {
+    let url = Url::parse(endpoint)?;
+    if url.query.is_some() {
         return Err(Error::new("InvalidEndpoint"));
     }
     Ok(url)
