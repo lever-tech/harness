@@ -88,11 +88,17 @@ impl Decoder {
         if let Some(timings) = present(&chunk, "timings") {
             self.speed = Speed::timings(timings);
         }
-        let choices = field(&chunk, "choices")?
-            .as_array()
-            .ok_or(Error::new("InvalidStream"))?;
-        match (choices.as_slice(), self.finish.as_deref()) {
-            ([], _) if chunk.get("usage").is_some_and(Value::is_object) => Ok(()),
+        // A frame with no choices carries no output: OpenAI's usage-only
+        // frame, or a provider's bare terminator. Usage was recorded above,
+        // so there is nothing left to append, and an absent or null list is
+        // the same emptiness.
+        let choices: &[Value] = match chunk.get("choices") {
+            None | Some(Value::Null) => &[],
+            Some(Value::Array(choices)) => choices,
+            Some(_) => return Err(Error::new("InvalidStream")),
+        };
+        match (choices, self.finish.as_deref()) {
+            ([], _) => Ok(()),
             // OpenRouter ends a stream with a usage frame whose single choice
             // repeats the terminal finish_reason and carries no output, instead
             // of the empty choices array OpenAI uses. Accept only that shape as
@@ -109,10 +115,13 @@ impl Decoder {
         let usage = Usage::parse(usage)?;
         match self.usage {
             // Some providers account twice: on the frame that ends the reply
-            // and again after it (OpenCode Go). An identical repeat is that;
-            // a changed one is a fault.
-            Some(first) if first == usage => Ok(()),
-            Some(_) => Err(Error::new("InvalidStream")),
+            // and again after it (OpenCode Go). The repeat may fill in a
+            // breakdown the first frame left out, such as the cache counts;
+            // it may not change a count already reported.
+            Some(first) => {
+                self.usage = Some(first.refine(usage).ok_or(Error::new("InvalidStream"))?);
+                Ok(())
+            }
             None => {
                 self.usage = Some(usage);
                 Ok(())
@@ -446,6 +455,20 @@ mod tests {
         );
     }
     #[test]
+    fn a_repeat_that_only_adds_detail_is_kept() {
+        // OpenCode Go reports the cache breakdown only on the trailing frame,
+        // after the frame that ends the reply carried the bare counts.
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":8}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        feed(&mut d, stream.as_bytes(), 64).unwrap();
+        let usage = d.result().unwrap().usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.cached_tokens), (10, Some(8)));
+    }
+    #[test]
     fn a_changed_repeat_of_usage_is_a_fault() {
         let stream = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n",
@@ -457,6 +480,24 @@ mod tests {
             feed(&mut d, stream.as_bytes(), 64).unwrap_err().name(),
             "InvalidStream"
         );
+    }
+    #[test]
+    fn a_bare_terminator_without_choices_is_a_truncation() {
+        // OpenCode Go can end a failed stream with a terminator frame that
+        // carries no choices and no accounting. Nothing was appended, so it
+        // is a truncated reply the caller retries, not a protocol fault.
+        for end in [
+            "data: {\"choices\":[],\"usage\":null}\n\n",
+            "data: {\"choices\":[]}\n\n",
+            "data: {\"usage\":null}\n\n",
+        ] {
+            let stream = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"half\"}}}}]}}\n\n{end}"
+            );
+            let mut d = Decoder::default();
+            feed(&mut d, stream.as_bytes(), 64).unwrap();
+            assert_eq!(d.result().unwrap_err().name(), "IncompleteStream", "{end}");
+        }
     }
     #[test]
     fn llama_cpp_timings_and_streamed_bytes_are_kept() {

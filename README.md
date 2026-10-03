@@ -53,9 +53,11 @@ Providers:
   to `opencode.ai` add `x-opencode-session`, a hash of the session path, which
   the endpoint requires: without it, it answers 400 `MissingSessionID`. Go
   reports a reply's accounting twice, on the frame that ends it and again after
-  it; an identical repeat is kept, a changed one is `InvalidStream`. Models on
-  the Responses wire (Grok 4.6 and 4.7, the two Luna models) need
-  `"wire": "openai_responses"`; the rest answer on Chat Completions.
+  it; the repeat may fill in a breakdown the first frame left out (the cache
+  counts), but a count it changes is `InvalidStream`. Models on
+  the Responses wire (Grok 4.6 and 4.7, the two Luna models, and the two Muse
+  Spark Contributor models) need `"wire": "openai_responses"`; the rest answer
+  on Chat Completions.
   Anthropic-wire models are unsupported.
 - Every request sends the user agent `harness/VERSION`.
 

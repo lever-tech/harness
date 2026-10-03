@@ -58,4 +58,9 @@ editing. No license chosen yet.
 
 Verified live (2026-10-03, Linux, one OpenCode Go key): Chat Completions and
 Responses wire replies, a shell tool round trip, prompt caching, and the 400
-`MissingSessionID` the endpoint gives without the session header.
+`MissingSessionID` the endpoint gives without the session header. Also live
+that day: `deepseek-v4.1-flash`, `glm-5.3-flash`, `mimo-v2.6-flash`, and
+`mimo-v2.6-pro` answer on Chat Completions, and accept `reasoning_effort`
+`high` and `max`. `muse-spark-1.3-contributor` needs the Responses wire and
+answers 400 "This Go model trains on request data" until the workspace's
+Privacy settings allow such endpoints.
