@@ -49,18 +49,23 @@ impl Store {
         read_all(file, limit).map(Some)
     }
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let temporary = format!("{name}-{}.tmp", random()?);
-        let mut file = self.dir.file(&temporary, Open::New)?;
-        let result: Result<()> = (|| {
-            file.write_all(bytes)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            self.dir.rename(&temporary, name)?;
-            self.dir.sync()
-        })();
-        let _ = self.dir.remove(&temporary);
-        result
+        replace(&self.dir, name, bytes)
     }
+}
+/// Replace `name` inside `dir` with `bytes` and a newline, atomically: a
+/// temporary file is written and synced, then renamed over the old one.
+pub fn replace(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
+    let temporary = format!("{name}-{}.tmp", random()?);
+    let mut file = dir.file(&temporary, Open::New)?;
+    let result: Result<()> = (|| {
+        file.write_all(bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        dir.rename(&temporary, name)?;
+        dir.sync()
+    })();
+    let _ = dir.remove(&temporary);
+    result
 }
 /// A private directory and any missing parents.
 pub fn create_dir(path: &Path) -> Result<()> {
