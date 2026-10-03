@@ -50,8 +50,13 @@ Providers:
   are sent as written (`:nitro`, `@preset/NAME`). Pin providers with the
   profile field `"extra_body": {"provider": {"only": ["inference-net"], "allow_fallbacks": false}}`.
 - **OpenCode Go**: `https://opencode.ai/zen/go/v1/chat/completions`. Requests
-  to `opencode.ai` add `x-opencode-session`, a hash of the session path.
-  Responses-wire models are untested; Anthropic-wire models are unsupported.
+  to `opencode.ai` add `x-opencode-session`, a hash of the session path, which
+  the endpoint requires: without it, it answers 400 `MissingSessionID`. Go
+  reports a reply's accounting twice, on the frame that ends it and again after
+  it; an identical repeat is kept, a changed one is `InvalidStream`. Models on
+  the Responses wire (Grok 4.6 and 4.7, the two Luna models) need
+  `"wire": "openai_responses"`; the rest answer on Chat Completions.
+  Anthropic-wire models are unsupported.
 - Every request sends the user agent `harness/VERSION`.
 
 Prompt caching: each request repeats the one before it byte for byte and adds

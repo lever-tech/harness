@@ -52,6 +52,10 @@ All tests, Clippy, and fmt passed offline after the dependency cut. The binary
 tests also pass with `HARNESS_BIN` set to the built binary. Release binary
 3.10 MB (4.47 MB before).
 
-Unverified: Linux, real accounts and billing, live TLS to providers, real
-proxies, cancelling a slow connect (tests only reach loopback), power loss,
-large-load memory, grapheme editing. No license chosen yet.
+Unverified: Linux, real accounts and billing, real proxies, cancelling a slow
+connect (tests only reach loopback), power loss, large-load memory, grapheme
+editing. No license chosen yet.
+
+Verified live (2026-10-03, Linux, one OpenCode Go key): Chat Completions and
+Responses wire replies, a shell tool round trip, prompt caching, and the 400
+`MissingSessionID` the endpoint gives without the session header.
