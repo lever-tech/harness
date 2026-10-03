@@ -1178,3 +1178,119 @@ fn provider_reported_cost_is_displayed_and_persists() {
     reopened.send(b"\x04");
     reopened.finish(0);
 }
+
+#[test]
+fn the_profile_and_effort_used_last_return_on_the_next_start() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(None, "beta reply"),
+        chat(None, "gamma reply"),
+    ]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    // No `default`: the last used profile applies, else the first by name.
+    write(
+        &dir.join("config.json"),
+        json!({
+            "profiles": {
+                "first": {"endpoint": format!("{}/model", peer.url), "model": "fixture-first",
+                          "reasoning_efforts": ["low", "high"]},
+                "second": {"endpoint": format!("{}/model", peer.url), "model": "fixture-second",
+                           "reasoning_efforts": ["low", "high"]}
+            },
+            "allow_http": true,
+            "cwd": tmp.path(),
+            "policy": "policy.json"
+        }),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let last = tmp.path().join("state/harness/last.json");
+    // Nothing remembered yet: the first profile sorts in.
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("first");
+    tui.turn("one", "alpha reply");
+    tui.send(b":profile second\r");
+    tui.until("profile second");
+    tui.send(b":effort high\r");
+    tui.until("effort high");
+    tui.turn("two", "beta reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    assert_eq!(
+        fs::read_to_string(&last).unwrap(),
+        "{\"version\":1,\"profile\":\"second\",\"effort\":\"high\"}\n"
+    );
+    // The next start repeats both, with no flags.
+    let mut again = Pty::start(tmp.path(), &[]);
+    again.until("second high");
+    again.turn("three", "gamma reply");
+    again.send(b"\x04");
+    again.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    let body = |n: usize| String::from_utf8_lossy(&requests[n].body).into_owned();
+    assert!(body(2).contains("fixture-second"), "{}", body(2));
+    assert!(
+        body(2).contains(r#""reasoning_effort":"high""#),
+        "{}",
+        body(2)
+    );
+    // A flag still wins over the memory.
+    let mut flagged = Pty::start(tmp.path(), &["--profile", "first"]);
+    flagged.until("first high");
+    flagged.send(b"\x04");
+    flagged.finish(0);
+}
+
+#[test]
+fn a_default_and_a_flag_win_over_the_profile_used_last() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    let config = |default: Option<&str>| {
+        let mut file = json!({
+            "profiles": {
+                "first": {"endpoint": format!("{}/model", peer.url), "model": "fixture-first"},
+                "second": {"endpoint": format!("{}/model", peer.url), "model": "fixture-second"}
+            },
+            "allow_http": true,
+            "cwd": tmp.path(),
+            "policy": "policy.json"
+        });
+        if let Some(name) = default {
+            file["default"] = json!(name);
+        }
+        write(&dir.join("config.json"), &file);
+    };
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    // A memory naming a profile the file no longer has is ignored.
+    let last = tmp.path().join("state/harness/last.json");
+    fs::create_dir_all(last.parent().unwrap()).unwrap();
+    fs::write(&last, "{\"version\":1,\"profile\":\"gone\"}").unwrap();
+    config(Some("second"));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("second");
+    tui.turn("one", "alpha reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    // A damaged record is no memory at all: the first profile applies again.
+    fs::write(&last, "not json").unwrap();
+    config(None);
+    let mut damaged = Pty::start(tmp.path(), &[]);
+    damaged.until("first");
+    damaged.turn("two", "beta reply");
+    damaged.send(b"\x04");
+    damaged.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(String::from_utf8_lossy(&requests[0].body).contains("fixture-second"));
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("fixture-first"));
+}

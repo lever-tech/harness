@@ -169,8 +169,11 @@ first, Esc opens only the prompt.
 
 Switching profiles rereads the config. A change of endpoint, model, wire,
 instructions, or shell starts a new session; other changes continue the current
-one. Resuming a session adopts its recorded working directory, and shows a
-call a stopped process left without a result as `no result`; the next turn
+one. `:profile` and `:effort` record the pair for the next start in
+`$XDG_STATE_HOME/harness/last.json`: one private record for every config, and
+a missing or damaged one means no memory. `default` in the config always wins
+over it. Resuming a session adopts its recorded working directory, and shows
+a call a stopped process left without a result as `no result`; the next turn
 records it as `interrupted`. Old sessions stay on disk.
 
 A policy `ask` shows the exact command, cwd, shell, and timeout above the
@@ -276,6 +279,11 @@ a number out of range fails, naming its line. Paths are relative to the file.
 `--profile` picks a profile, else `default`, else the only one. The UI, with
 no default and several profiles, takes the profile used last
 (`$XDG_STATE_HOME/harness/last.json`), else the first by name; its effort is
+`--effort`, else the effort used last when the profile offers it, else the
+profile's own. Scripts (`run`) use `load` and keep to `--profile` and
+`default`. A profile name is a label shown as written: at most 64 characters,
+no control characters, no leading or trailing space, and never starting with a
+dot.
 
 ```json
 {

@@ -244,13 +244,33 @@ impl Config {
         let path = absolute(path)?;
         let file = parse(&uncomment(&read(&path, 1024 * 1024)?))?;
         let base = path.parent().ok_or(Error::new("InvalidPath"))?;
-        Self::from_file(file, profile, base)
+        Self::merge(file, profile, Fallback::Strict, base)
+    }
+
+    /// The UI's start, where a file with no default and several profiles
+    /// still works: the profile used last applies, else the first by name.
+    /// Scripts keep the strict `load`, so a remembered name never changes
+    /// which model `run` uses.
+    pub fn start(path: &Path, profile: Option<&str>, remembered: Option<&str>) -> Result<Self> {
+        let path = absolute(path)?;
+        let file = parse(&uncomment(&read(&path, 1024 * 1024)?))?;
+        let base = path.parent().ok_or(Error::new("InvalidPath"))?;
+        Self::merge(file, profile, Fallback::Ui(remembered), base)
     }
 
     /// Merge the selected profile with the shared settings. `base` is the
     /// configuration file's directory; relative paths resolve against it.
     pub fn from_file(file: File, profile: Option<&str>, base: &Path) -> Result<Self> {
-        let name = select(&file, profile)?;
+        Self::merge(file, profile, Fallback::Strict, base)
+    }
+
+    fn merge(
+        file: File,
+        profile: Option<&str>,
+        fallback: Fallback<'_>,
+        base: &Path,
+    ) -> Result<Self> {
+        let name = select(&file, profile, fallback)?;
         let cwd = match &file.cwd {
             Some(cwd) if cwd.as_os_str().is_empty() => return Err(Error::new("InvalidConfig")),
             Some(cwd) => resolve(base, cwd)?,
@@ -333,6 +353,8 @@ impl Config {
 pub struct Paths {
     pub config: PathBuf,
     pub sessions: PathBuf,
+    /// The profile and effort the UI used last.
+    pub last: PathBuf,
 }
 impl Paths {
     pub fn discover() -> Result<Self> {
@@ -356,6 +378,7 @@ impl Paths {
         Ok(Self {
             config: config.join("config.json"),
             sessions: state.join("sessions"),
+            last: state.join("last.json"),
         })
     }
 }
@@ -444,8 +467,16 @@ pub fn valid_name(name: &str) -> bool {
         && !name.ends_with(char::is_whitespace)
         && !name.chars().any(char::is_control)
 }
-/// The profile named by `--profile`, else the file default, else the only one.
-fn select(file: &File, requested: Option<&str>) -> Result<String> {
+/// Where a file that names no default and holds several profiles falls back.
+/// A script must not change which profile it uses, so it fails instead.
+pub enum Fallback<'a> {
+    Strict,
+    /// The UI repeats the profile used last, when the file still offers it.
+    Ui(Option<&'a str>),
+}
+/// The profile named by `--profile`, else the file default, else the
+/// fallback: the only profile, or the UI's, or the file's first by name.
+fn select(file: &File, requested: Option<&str>, fallback: Fallback<'_>) -> Result<String> {
     if file.profiles.is_empty() {
         return Err(Error::new("MissingProfile"));
     }
@@ -462,6 +493,22 @@ fn select(file: &File, requested: Option<&str>) -> Result<String> {
     }
     if file.profiles.len() == 1 {
         return Ok(file.profiles.keys().next().unwrap().clone());
+    }
+    // No default, several profiles. The UI repeats the profile used last,
+    // when this file still offers it, else takes the first by name.
+    if let Fallback::Ui(remembered) = fallback
+        && let Some(name) =
+            remembered.filter(|name| valid_name(name) && file.profiles.contains_key(*name))
+    {
+        return Ok(name.to_owned());
+    }
+    if matches!(fallback, Fallback::Ui(_)) {
+        return Ok(file
+            .profiles
+            .keys()
+            .next()
+            .expect("checked non-empty")
+            .clone());
     }
     Err(Error::new("MissingProfile"))
 }
@@ -525,6 +572,99 @@ mod tests {
     }
 
     #[test]
+    fn a_default_always_wins_over_the_profile_used_last() {
+        let file = json!({
+            "default": "second",
+            "profiles": {
+                "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
+                "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
+            },
+        });
+        let load = |remembered: Option<&str>| {
+            Config::merge(
+                serde_json::from_value(file.clone()).unwrap(),
+                None,
+                Fallback::Ui(remembered),
+                Path::new("/tmp"),
+            )
+            .unwrap()
+            .name
+        };
+        // `--profile` beats the default; the default beats the last used one.
+        assert_eq!(load(Some("first")), "second");
+        assert_eq!(
+            Config::merge(
+                serde_json::from_value(file.clone()).unwrap(),
+                Some("first"),
+                Fallback::Ui(Some("first")),
+                Path::new("/tmp"),
+            )
+            .unwrap()
+            .name,
+            "first"
+        );
+    }
+
+    #[test]
+    fn without_a_default_the_last_used_profile_wins_else_the_first() {
+        let file = json!({
+            "profiles": {
+                "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
+                "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
+            },
+        });
+        let load = |remembered: Option<&str>| {
+            Config::merge(
+                serde_json::from_value(file.clone()).unwrap(),
+                None,
+                Fallback::Ui(remembered),
+                Path::new("/tmp"),
+            )
+            .unwrap()
+            .name
+        };
+        // Names sort, so `first` is what no memory falls back to.
+        assert_eq!(load(None), "first");
+        assert_eq!(load(Some("second")), "second");
+        // A name this file no longer has is ignored, as is a malformed one.
+        assert_eq!(load(Some("gone")), "first");
+        assert_eq!(load(Some(".hidden")), "first");
+        // A single profile is still taken, memory or not.
+        let one = json!({"profiles": {"only": {"endpoint": "https://x.invalid/a", "model": "m"}}});
+        assert_eq!(
+            Config::merge(
+                serde_json::from_value(one).unwrap(),
+                None,
+                Fallback::Ui(Some("other")),
+                Path::new("/tmp"),
+            )
+            .unwrap()
+            .name,
+            "only"
+        );
+    }
+
+    #[test]
+    fn a_script_keeps_the_strict_selection() {
+        // The UI falls back; `run` must not, or a remembered name would
+        // change which model a script uses.
+        let file = json!({
+            "profiles": {
+                "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
+                "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
+            },
+        });
+        let file = serde_json::from_value(file).unwrap();
+        assert_eq!(
+            Config::merge(file, None, Fallback::Strict, Path::new("/tmp"))
+                .err()
+                .unwrap()
+                .name(),
+            "MissingProfile"
+        );
+    }
+
+    #[test]
     fn profile_selection_is_strict() {
         let file = json!({
             "profiles": {
@@ -539,7 +679,6 @@ mod tests {
                 .unwrap()
                 .name()
         };
-        assert_eq!(choose(None), "MissingProfile");
         assert_eq!(choose(Some("three")), "UnknownProfile");
         assert_eq!(choose(Some("bad name")), "UnknownProfile");
         assert_eq!(choose(Some("bad\tname")), "InvalidProfile");
@@ -830,6 +969,10 @@ mod tests {
         assert_eq!(
             paths.sessions,
             Path::new("/home/t/.local/state/harness/sessions")
+        );
+        assert_eq!(
+            paths.last,
+            Path::new("/home/t/.local/state/harness/last.json")
         );
         let paths = Paths::from(None, None, path("/home/t")).unwrap();
         assert_eq!(

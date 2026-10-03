@@ -4,7 +4,9 @@ use crate::{
     cancel::{self, Signals},
     config::{self, Config, Paths},
     error::{Error, Result},
-    file, output,
+    file,
+    last::Last,
+    output,
     policy::{Action, Policy},
     session, text,
     turn::{self, Event, Outcome, Sink, Task},
@@ -228,9 +230,32 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
     }
     Ok(outcome)
 }
-/// The configuration with the invocation's profile, model, and effort.
+/// The configuration with the invocation's profile, model, and effort. The
+/// strict selection: scripts need the same profile on every run.
 fn load(path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
-    let mut cfg = Config::load(path, invocation.get("profile")).inspect_err(|error| {
+    apply(
+        Config::load(path, invocation.get("profile")),
+        path,
+        invocation,
+    )
+}
+/// `load` for the UI, where a remembered profile fills in for a missing
+/// default.
+fn load_start(
+    path: &Path,
+    invocation: &Invocation<'_>,
+    remembered: Option<&str>,
+) -> Result<Config> {
+    apply(
+        Config::start(path, invocation.get("profile"), remembered),
+        path,
+        invocation,
+    )
+}
+/// The invocation's `--model` and `--effort` over the loaded profile, and the
+/// configuration's own reason when it does not parse.
+fn apply(cfg: Result<Config>, path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
+    let mut cfg = cfg.inspect_err(|error| {
         if error.name() == "InvalidJson"
             && let Some(reason) = config::explain(path)
         {
@@ -261,7 +286,8 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let paths = Paths::discover()?;
     let given = invocation.get("config").map(Path::new);
     let path = file::absolute(given.unwrap_or(&paths.config))?;
-    let cfg = match load(&path, invocation) {
+    let last = Last::load(&paths.last);
+    let mut cfg = match load_start(&path, invocation, last.profile.as_deref()) {
         Err(error) if error.name() == "FileNotFound" && given.is_none() => {
             let hint = format!(
                 "harness: no config at {}; create one with: harness init\n",
@@ -274,7 +300,16 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     };
     let session = session(invocation)?;
     let _signals = Signals::install()?;
-    let effort = invocation.get("effort").and_then(Effort::parse);
+    // An explicit effort wins; else the one used last, when the profile
+    // offers it. The profile's own setting applies otherwise.
+    let mut effort = invocation.get("effort").and_then(Effort::parse);
+    if effort.is_none()
+        && let Some(remembered) = last.effort
+        && cfg.efforts().contains(&remembered)
+    {
+        cfg.profile.reasoning_effort = Some(remembered);
+        effort = Some(remembered);
+    }
     ui::run(cfg, &path, &paths, session.as_deref(), effort)?;
     Ok(0)
 }
