@@ -433,14 +433,16 @@ fn parse(bytes: &[u8]) -> serde_json::Result<File> {
 fn loopback(url: &Url) -> bool {
     matches!(url.host.as_str(), "127.0.0.1" | "[::1]" | "localhost")
 }
-/// A profile name: a short, plain file-name-like word.
-fn valid_name(name: &str) -> bool {
+/// A profile name: a label shown as written. At most 64 characters, no
+/// control characters, no leading or trailing space, and never starting with
+/// a dot.
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 64
+        && name.chars().count() <= 64
         && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !name.starts_with(char::is_whitespace)
+        && !name.ends_with(char::is_whitespace)
+        && !name.chars().any(char::is_control)
 }
 /// The profile named by `--profile`, else the file default, else the only one.
 fn select(file: &File, requested: Option<&str>) -> Result<String> {
@@ -539,10 +541,12 @@ mod tests {
         };
         assert_eq!(choose(None), "MissingProfile");
         assert_eq!(choose(Some("three")), "UnknownProfile");
-        assert_eq!(choose(Some("bad name")), "InvalidProfile");
+        assert_eq!(choose(Some("bad name")), "UnknownProfile");
+        assert_eq!(choose(Some("bad\tname")), "InvalidProfile");
+        assert_eq!(choose(Some(" name")), "InvalidProfile");
         let one = json!({"endpoint": "https://x.invalid/a", "model": "m"});
         assert_eq!(
-            error(json!({"profiles": {"bad name": one}})),
+            error(json!({"profiles": {"bad\tname": one}})),
             "InvalidProfile"
         );
         assert_eq!(
@@ -554,6 +558,32 @@ mod tests {
             error(json!({"profiles": {"one": one}, "endpoint": "https://x.invalid/a"})),
             "InvalidJson"
         );
+    }
+
+    #[test]
+    fn profile_names_are_readable_labels() {
+        let one = json!({"endpoint": "https://x.invalid/a", "model": "m"});
+        let load = |name: &str| {
+            let mut profiles = serde_json::Map::new();
+            profiles.insert(name.to_owned(), one.clone());
+            let file = serde_json::from_value(json!({"profiles": profiles})).unwrap();
+            Config::from_file(file, None, Path::new("/tmp")).map(|config| config.name)
+        };
+        for name in [
+            "GLM 5.3 Flash",
+            "MiMo V2.6 Pro [EXPENSIVE]",
+            "Muse Spark 1.3 Contributor",
+        ] {
+            assert_eq!(load(name).unwrap(), name);
+        }
+        let long = "x".repeat(65);
+        for name in [".hidden", " lead", "trail ", "two\nlines", long.as_str()] {
+            assert_eq!(
+                load(name).err().unwrap().name(),
+                "InvalidProfile",
+                "{name:?}"
+            );
+        }
     }
 
     #[test]
