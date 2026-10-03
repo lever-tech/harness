@@ -63,6 +63,33 @@ impl Usage {
         }
         self
     }
+    /// The same reply accounted twice. A provider may repeat the accounting
+    /// exactly, or fill in a breakdown the first frame left out (OpenCode Go
+    /// reports the cache counts only on the trailing frame). A repeat may add
+    /// detail; it may not change a count already reported, which is a fault.
+    pub fn refine(self, other: Self) -> Option<Self> {
+        if self.prompt_tokens != other.prompt_tokens
+            || self.completion_tokens != other.completion_tokens
+        {
+            return None;
+        }
+        let count = |first: Option<u64>, second: Option<u64>| match (first, second) {
+            (Some(first), Some(second)) if first != second => None,
+            (first, second) => Some(first.or(second)),
+        };
+        let cost = match (self.cost_usd, other.cost_usd) {
+            (Some(first), Some(second)) if first != second => return None,
+            (first, second) => first.or(second),
+        };
+        Some(Self {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cached_tokens: count(self.cached_tokens, other.cached_tokens)?,
+            cache_write_tokens: count(self.cache_write_tokens, other.cache_write_tokens)?,
+            reasoning_tokens: count(self.reasoning_tokens, other.reasoning_tokens)?,
+            cost_usd: cost,
+        })
+    }
 }
 /// The shortest span a measured rate may cover. A shorter one is a burst: the
 /// stream arrived at once, so its timing says nothing about the model.
