@@ -302,7 +302,7 @@ dot.
 | `endpoint`, `model` | Required |
 | `wire` | `chat_completions` (default) or `openai_responses` |
 | `api_key_command` / `auth_dir` | Command that prints the key / ChatGPT login (one or none) |
-| `max_tokens` | 1–65536; unset sends nothing |
+| `max_tokens` | Output cap, 1 or more; unset sends nothing, and a provider rejects a value above its own ceiling |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `reasoning_efforts` | Allowed efforts, in picker order; `[]` offers none, for a model with no effort setting |
 | `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |

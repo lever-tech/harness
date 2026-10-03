@@ -119,7 +119,9 @@ pub struct Profile {
     /// A shell command that prints the API key, run once per turn.
     pub api_key_command: Option<String>,
     pub auth_dir: Option<PathBuf>,
-    pub max_tokens: Option<Int<1, 65_536>>,
+    /// Output cap. The provider is the authority on its own ceiling and names
+    /// it in a 400, so only zero and values past `u32` fail here.
+    pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub reasoning_effort: Option<Effort>,
     /// Optional allowlist of efforts this model accepts, in picker order.
     pub reasoning_efforts: Option<Vec<Effort>>,
@@ -835,7 +837,7 @@ mod tests {
             ),
             (json!({"model": ""}), "InvalidConfig"),
             (json!({"max_tokens": 0}), "InvalidJson"),
-            (json!({"max_tokens": 65537}), "InvalidJson"),
+            (json!({"max_tokens": 4_294_967_296u64}), "InvalidJson"),
             (json!({"context_tokens": 0}), "InvalidJson"),
             (json!({"context_tokens": 1_000_000_001u64}), "InvalidJson"),
             (json!({"command_output_bytes": 1023}), "InvalidJson"),
@@ -847,6 +849,13 @@ mod tests {
         file["retry_base_ms"] = 100.into();
         file["retry_max_ms"] = 50.into();
         assert_eq!(error(file), "InvalidConfig");
+    }
+
+    #[test]
+    fn an_output_cap_is_any_positive_whole_number() {
+        let cfg = config(profile(json!({"max_tokens": 384_000}))).unwrap();
+        assert_eq!(cfg.profile.max_tokens, Some(Int(384_000)));
+        assert_eq!(error(profile(json!({"max_tokens": 0}))), "InvalidJson");
     }
 
     #[test]
