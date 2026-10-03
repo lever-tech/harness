@@ -1600,6 +1600,53 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
     assert_eq!(roles[1..], ["first", "first answer", "second"]);
 }
 
+/// A reply whose answer arrives in one burst measured no rate: the span times
+/// buffering, not the model, so decode is null rather than absurdly fast.
+#[test]
+fn a_burst_of_output_is_not_a_measured_decode_rate() {
+    use std::{io::Write, net::TcpListener, thread, time::Duration};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let serving = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        support::read_request(&mut socket);
+        let body = events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":80}}),
+        ]) + "data: [DONE]\n\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        // Hold the whole answer back, then hand it over at once: this is what
+        // a provider that flushed after server-side reasoning looks like.
+        thread::sleep(Duration::from_millis(200));
+        let _ = socket.write_all(format!("{head}{body}").as_bytes());
+    });
+    let tmp = support::tempdir();
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":endpoint,"model":"fixture",
+            "allow_http":true,"policy":"policy","retry_max":0}),
+    );
+    policy(tmp.path(), "allow");
+    let output = run_in(tmp.path());
+    support::succeeded(&output);
+    serving.join().unwrap();
+    let attempt = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["type"] == "attempt")
+        .unwrap();
+    assert_eq!(
+        attempt["speed"]["decode"],
+        Value::Null,
+        "a burst is not a measurement: {attempt}"
+    );
+}
+
 #[test]
 fn llama_cpp_timings_give_the_attempt_its_speed() {
     let stream = events(&[

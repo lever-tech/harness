@@ -255,8 +255,10 @@ count leaves out tokens reused from its cache. Otherwise decode is measured
 from the stream: output tokens over the time from the first streamed output to
 the last. When the reply's reasoning tokens are reported apart, they may be
 hidden and generated before the answer streams, so only the answer and its
-tokens are timed. Encode is not measured: the wait for the first output also
-holds the network and the queue.
+tokens are timed. A measured span shorter than a second, or with no countable
+token, is not a measurement, so decode is then null instead of an absurd rate.
+Encode is not measured: the wait for the first output also holds the network
+and the queue.
 
 Every run ends with one `done`, even one that fails before it starts. Without
 `--json`, the answer goes to stdout and `started`, `attempt` errors, warnings,
