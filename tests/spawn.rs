@@ -8,7 +8,7 @@ use harness::{
     conversation::ToolResult,
     executor::{ShellCall, execute},
 };
-use std::{path::Path, time::Duration};
+use std::{ffi::OsString, path::Path, time::Duration};
 
 /// Runs `command` and reports it as tool-N.bin, with the output in memory.
 fn run(command: &str, timeout_ms: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
@@ -35,7 +35,13 @@ fn run_in(
         timeout_ms,
     };
     let mut output = Vec::new();
-    let run = execute(&call, &[], &mut output, bounds, flag).unwrap();
+    // The executor clears the environment; awk and sleep need PATH, which the
+    // harness passes in real runs.
+    let environment = [(
+        OsString::from("PATH"),
+        std::env::var_os("PATH").unwrap_or_default(),
+    )];
+    let run = execute(&call, &environment, &mut output, bounds, flag).unwrap();
     assert_eq!(output.len(), run.total);
     run.report(&call, "tool-N.bin")
 }
