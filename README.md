@@ -119,7 +119,7 @@ a setting confirms it in a note, such as `effort high`.
 | Command | Action |
 | --- | --- |
 | `:new` | New session in the current directory |
-| `:profile [NAME]` | Switch profile, or list them |
+| `:profile [TEXT]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
 | `:resume [N]` | Open session N, or list the 64 newest |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
@@ -273,7 +273,9 @@ not the answer and is not printed.
 
 Strict JSON plus whole-line `//` comments. An unknown field, a repeated key, or
 a number out of range fails, naming its line. Paths are relative to the file.
-`--profile` picks a profile, else `default`, else the only one.
+`--profile` picks a profile, else `default`, else the only one. The UI, with
+no default and several profiles, takes the profile used last
+(`$XDG_STATE_HOME/harness/last.json`), else the first by name; its effort is
 
 ```json
 {

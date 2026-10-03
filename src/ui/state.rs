@@ -239,9 +239,20 @@ impl State {
     /// their common prefix and are listed in the message.
     fn complete(&mut self, line: &str) -> String {
         let text = &line[1..];
-        let (head, word) = match text.rfind(' ') {
-            Some(index) => (&text[..=index], &text[index + 1..]),
-            None => ("", text),
+        // A `[TEXT]` argument is the whole rest of the line, so all of it is
+        // the word to complete.
+        let command = text.split_whitespace().next().unwrap_or("");
+        let text_arg = usages().any(|(name, arg)| name == command && arg == Some("[TEXT]"));
+        let (head, word) = if text_arg {
+            (
+                format!("{command} "),
+                text[command.len()..].trim_start().to_owned(),
+            )
+        } else {
+            match text.rfind(' ') {
+                Some(index) => (text[..=index].to_owned(), text[index + 1..].to_owned()),
+                None => (String::new(), text.to_owned()),
+            }
         };
         let options: Vec<String> = match head.split_whitespace().next() {
             None => usages().map(|(name, _)| name.into()).collect(),
@@ -250,7 +261,7 @@ impl State {
             Some(_) => Vec::new(),
         };
         let matches: Vec<&str> = (options.iter().map(String::as_str))
-            .filter(|o| o.starts_with(word))
+            .filter(|o| o.starts_with(word.as_str()))
             .collect();
         let Some(&first) = matches.first() else {
             return line.into();
@@ -850,6 +861,32 @@ mod tests {
             })
         );
         assert_eq!(ui.prompt.text, "");
+        let mut spaced = state();
+        spaced.meta.profiles = vec![
+            "GLM 5.3 Flash".into(),
+            "MiMo V2.6 Flash".into(),
+            "MiMo V2.6 Pro [EXPENSIVE]".into(),
+        ];
+        press(&mut spaced, ":profile GLM\t");
+        assert_eq!(spaced.prompt.text, ":profile GLM 5.3 Flash");
+        press(&mut spaced, "\r");
+        assert_eq!(
+            press(&mut spaced, ":profile MiMo\t"),
+            Action::None,
+            "several matches list and extend to the common prefix"
+        );
+        assert_eq!(spaced.prompt.text, ":profile MiMo V2.6 ");
+        assert_eq!(spaced.message, "MiMo V2.6 Flash MiMo V2.6 Pro [EXPENSIVE]");
+        press(&mut spaced, "Pro [EXPENSIVE]\t");
+        assert_eq!(spaced.prompt.text, ":profile MiMo V2.6 Pro [EXPENSIVE]");
+        assert_eq!(
+            press(&mut spaced, "\r"),
+            Action::Run(Command {
+                name: "profile",
+                arg: Some("MiMo V2.6 Pro [EXPENSIVE]".into())
+            })
+        );
+        ui.prompt.clear();
         press(&mut ui, ":bogus\r");
         assert_eq!(ui.message, "UnknownCommand");
         assert_eq!(ui.prompt.text, ":bogus", "a failed command stays to fix");

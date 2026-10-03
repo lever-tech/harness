@@ -8,7 +8,7 @@ pub const HELP: &str = "\
 enter sends · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears, or exits
 ctrl-w ctrl-u delete a word, to the line start · up and down past the edge step through sent prompts · tab completes
 :new                new session here
-:profile [NAME]     switch profile, or list
+:profile [TEXT]     switch profile, or list
 :effort [VALUE]     set reasoning effort, or list
 :resume [N]         open session N, or list
 :rewind [N]         drop the last N prompts (default 1) and edit the first
@@ -71,6 +71,14 @@ mod tests {
         };
         assert_eq!(parse(" new "), command("new", None));
         assert_eq!(parse("profile x"), command("profile", Some("x")));
+        assert_eq!(
+            parse("profile MiMo V2.6 Pro [EXPENSIVE]"),
+            command("profile", Some("MiMo V2.6 Pro [EXPENSIVE]"))
+        );
+        assert_eq!(
+            parse("profile  GLM 5.3 Flash "),
+            command("profile", Some("GLM 5.3 Flash"))
+        );
         assert_eq!(parse("resume 2").unwrap().number(), Some(2));
         assert_eq!(parse("out"), command("out", None));
         assert_eq!(parse("reasoning"), command("reasoning", None));
@@ -80,14 +88,7 @@ mod tests {
             parse("compact  keep the plan\n and the tests\n"),
             command("compact", text)
         );
-        for bad in [
-            "new x",
-            "resume x",
-            "out y",
-            "rewind x",
-            "q q",
-            "profile a b",
-        ] {
+        for bad in ["new x", "resume x", "out y", "rewind x", "q q"] {
             assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgument", "{bad}");
         }
         for unknown in ["nope", "set", ""] {
