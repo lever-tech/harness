@@ -177,7 +177,8 @@ impl Timed {
     }
     /// The server's timing, else decode measured from the stream. Reasoning
     /// counted apart may be hidden, generated before the answer streams, so
-    /// then only the answer and its tokens are timed.
+    /// then only the answer and its tokens are timed. A span under a second is
+    /// a burst, not a measurement, and yields no rate.
     fn speed(&self, server: Speed, usage: Option<Usage>) -> Speed {
         let measured = usage.and_then(|usage| {
             let (tokens, (first, last)) = match usage.reasoning_tokens {
@@ -187,12 +188,8 @@ impl Timed {
                 ),
                 None => (usage.completion_tokens, self.any?),
             };
-            Some(Rate {
-                // The first token arrives as the timing starts.
-                tokens: tokens.saturating_sub(1),
-                ms: (last - first).as_millis() as u64,
-                measured: true,
-            })
+            // The first token arrives as the timing starts.
+            Rate::measured(tokens.saturating_sub(1), (last - first).as_millis() as u64)
         });
         Speed {
             decode: server.decode.or(measured),
@@ -348,6 +345,29 @@ mod tests {
         };
         assert_eq!(decode(None), Some(rate(100, 3000)), "reasoning streamed");
         assert_eq!(decode(Some(40)), Some(rate(60, 1000)), "reasoning apart");
+        let burst = Timed {
+            seen: (0, 0),
+            any: Some((at(0), at(300))),
+            answer: Some((at(200), at(300))),
+        };
+        assert_eq!(
+            burst.speed(Speed::default(), Some(usage(None))).decode,
+            None,
+            "a burst is timed by buffering, not by the model"
+        );
+        assert_eq!(
+            timed
+                .speed(
+                    Speed::default(),
+                    Some(Usage {
+                        completion_tokens: 1,
+                        ..usage(None)
+                    })
+                )
+                .decode,
+            None,
+            "a single token leaves no interval to time"
+        );
         let server = Speed {
             encode: Some(Rate::default()),
             decode: Some(Rate::default()),

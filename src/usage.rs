@@ -64,6 +64,10 @@ impl Usage {
         self
     }
 }
+/// The shortest span a measured rate may cover. A shorter one is a burst: the
+/// stream arrived at once, so its timing says nothing about the model.
+const MEASURED_MIN_MS: u64 = 1000;
+
 /// Tokens over the milliseconds they took: timed by the server, or
 /// `measured` from the stream by the harness.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -73,6 +77,16 @@ pub struct Rate {
     pub measured: bool,
 }
 impl Rate {
+    /// A rate measured over a span of streaming. Under a second the span is a
+    /// burst, not a measurement: it times buffering, not the model, so there
+    /// is no rate. No countable token is no interval to time either.
+    pub fn measured(tokens: u64, ms: u64) -> Option<Self> {
+        (tokens > 0 && ms >= MEASURED_MIN_MS).then_some(Self {
+            tokens,
+            ms,
+            measured: true,
+        })
+    }
     pub fn add(&mut self, other: Rate) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.ms = self.ms.saturating_add(other.ms);
@@ -81,7 +95,7 @@ impl Rate {
     /// Tokens per second. A measured rate needs a second of output, since a
     /// stream arrives in bursts.
     pub fn per_second(&self) -> Option<f64> {
-        let least = if self.measured { 1000 } else { 1 };
+        let least = if self.measured { MEASURED_MIN_MS } else { 1 };
         (self.tokens > 0 && self.ms >= least).then(|| self.tokens as f64 * 1000.0 / self.ms as f64)
     }
 }
@@ -293,13 +307,9 @@ mod tests {
         total.timed(speed);
         total.timed(Speed {
             encode: None,
-            decode: Some(Rate {
-                tokens: 15,
-                ms: 500,
-                measured: true,
-            }),
+            decode: Rate::measured(15, 1000),
         });
-        assert_eq!(total.decode.per_second(), Some(40.0));
+        assert_eq!(total.decode.per_second(), Some(30.0));
         assert!(
             total.decode.measured,
             "a measured part makes the sum measured"
@@ -310,6 +320,16 @@ mod tests {
             measured: true,
         };
         assert_eq!(short.per_second(), None, "too short to measure");
+        assert_eq!(Rate::measured(30, 600), None, "a burst is no rate");
+        assert_eq!(Rate::measured(0, 5000), None, "nothing to time");
+        assert_eq!(
+            Rate::measured(30, 1000),
+            Some(Rate {
+                tokens: 30,
+                ms: 1000,
+                measured: true
+            })
+        );
         assert_eq!(
             Rate {
                 measured: false,
