@@ -78,7 +78,7 @@ fn output_exit_timeout_and_limit() {
         if i == 1 {
             assert_eq!(
                 text,
-                "timed out\ntime limit 20 ms; timeout_ms can be up to 300000"
+                "timed out\ntime limit 20 ms; timeout_ms can be up to 1800000"
             );
         }
     }

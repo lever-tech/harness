@@ -15,7 +15,7 @@ pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub const COMMAND_LIMIT: usize = 60 * 1024;
 /// The longest time limit a call may ask for.
-pub const TIMEOUT_LIMIT: u32 = 300_000;
+pub const TIMEOUT_LIMIT: u32 = 1_800_000;
 /// Bytes of the reason an `invalid` result gives.
 pub const REASON_LIMIT: usize = 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
@@ -536,11 +536,11 @@ mod tests {
             ),
             (
                 r#"{"command":"ls","timeout_ms":"60s"}"#,
-                r#"timeout_ms must be a whole number from 1 to 300000, not "60s""#,
+                r#"timeout_ms must be a whole number from 1 to 1800000, not "60s""#,
             ),
             (
                 r#"{"command":"ls","timeout_ms":0}"#,
-                "timeout_ms must be a whole number from 1 to 300000, not 0",
+                "timeout_ms must be a whole number from 1 to 1800000, not 0",
             ),
             (
                 r#"{"command":"ls","dir":"."}"#,

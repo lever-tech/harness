@@ -726,7 +726,7 @@ mod tests {
             ),
             (
                 text.replace(r#"{"cwd":"my dir"}"#, r#"{"cwd":"my dir","timeout_ms":0}"#),
-                "line 13: the shell arguments are not valid: timeout_ms must be a whole number from 1 to 300000, not 0",
+                "line 13: the shell arguments are not valid: timeout_ms must be a whole number from 1 to 1800000, not 0",
             ),
             (
                 text.replace(r#"{"cwd":"my dir"}"#, r#"{"cwd":"my dir""#),
