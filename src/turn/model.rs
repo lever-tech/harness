@@ -5,13 +5,13 @@ use crate::{
     config::Config,
     conversation::{self, Message, Role},
     error::{Error, Result},
-    http::{Request, Url},
+    http::{Request, Response, Url},
     json,
     usage::{Rate, Speed, Usage},
     wire::{self, Decode, ModelResult, Wire, chat, responses},
 };
 use std::{
-    io::BufReader,
+    io::{BufReader, Read},
     os::unix::ffi::OsStrExt,
     path::Path,
     time::{Duration, Instant},
@@ -114,7 +114,14 @@ impl Turn<'_, '_> {
                         timed.saw(d.streamed());
                         show(d, &mut shown, emit)
                     }),
-                    _ => Err(Error::new("HttpStatus")),
+                    _ => {
+                        // Shown, never recorded: a body may echo request
+                        // text, and the debug log keeps only names.
+                        if let Some(content) = provider_message(&mut response, status) {
+                            (emit)(Event::Warning { content })?;
+                        }
+                        Err(Error::new("HttpStatus"))
+                    }
                 };
                 bytes = response.bytes;
                 result
@@ -262,6 +269,37 @@ fn continuable(error: Error, status: u16) -> bool {
     }
 }
 
+/// The message a failed request's JSON body names, if any. Bounded, so a body
+/// cannot flood the terminal or the caller.
+fn provider_message(response: &mut Response<'_>, status: u16) -> Option<String> {
+    const BODY: u64 = 8 * 1024;
+    let mut bytes = Vec::new();
+    let mut reader = (&mut *response).take(BODY);
+    reader.read_to_end(&mut bytes).ok()?;
+    let value = json::value(&bytes).ok()?;
+    let message = json::text(json::field(&value, "error").ok()?, "message").ok()?;
+    provider_line(status, message)
+}
+/// A failed request's own words on one line: status, message, and a mark when
+/// the message was cut. Control characters become spaces, and empty is `None`.
+fn provider_line(status: u16, message: &str) -> Option<String> {
+    const SHOWN: usize = 200;
+    let clipped: String = message.chars().take(SHOWN).map(plain).collect();
+    let text = clipped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let cut = if message.chars().count() > SHOWN {
+        " …"
+    } else {
+        ""
+    };
+    Some(format!("provider {status}: {text}{cut}"))
+}
+/// A control character never reaches the terminal.
+fn plain(ch: char) -> char {
+    if ch.is_control() { ' ' } else { ch }
+}
 /// `base * 2^attempt` for the zero-based attempt, saturating at `ceiling`.
 fn backoff(base_ms: u32, ceiling_ms: u32, attempt: u32) -> Duration {
     let delay = (base_ms as u64).saturating_mul(1u64 << attempt.min(16));
@@ -271,6 +309,20 @@ fn backoff(base_ms: u32, ceiling_ms: u32, attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_provider_message_is_one_bounded_safe_line() {
+        assert_eq!(
+            provider_line(400, "Upstream failed:\n  this model\ttrains on data. ").as_deref(),
+            Some("provider 400: Upstream failed: this model trains on data.")
+        );
+        assert_eq!(provider_line(500, " \n\t "), None);
+        let long = "x".repeat(400);
+        let line = provider_line(503, &long).unwrap();
+        assert_eq!(line, format!("provider 503: {} …", "x".repeat(200)));
+        let escaped = provider_line(400, "a\u{1b}[31mred\u{7}").unwrap();
+        assert_eq!(escaped, "provider 400: a [31mred");
+    }
+
     #[test]
     fn decode_is_measured_over_the_output_that_was_timed() {
         let start = Instant::now();

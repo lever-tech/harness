@@ -1008,6 +1008,46 @@ fn a_failing_provider_gets_exactly_five_attempts() {
 }
 
 #[test]
+fn a_failed_request_shows_the_providers_message_but_never_records_it() {
+    let body = r#"{"error":{"type":"server_error","message":"Upstream request failed: this model trains on\nrequest data."}}"#;
+    let reply = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes();
+    let (tmp, peer) = fixture(vec![reply], json!({}));
+    let output = run_in(tmp.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(peer.finish().len(), 1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            r#""content":"provider 400: Upstream request failed: this model trains on request data.""#
+        ),
+        "{stdout}"
+    );
+    let log = debug(tmp.path());
+    assert!(
+        log.contains(r#""type":"attempt""#) && log.contains(r#""http_status":400"#),
+        "{log}"
+    );
+    assert!(!log.contains("trains on"), "a body never reaches the log");
+    let conversation = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
+    assert!(!conversation.contains("trains on"));
+}
+
+#[test]
+fn a_failed_request_without_a_message_reports_only_the_status() {
+    let (tmp, peer) = fixture(vec![error_reply("400 Bad Request")], json!({}));
+    let output = run_in(tmp.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(peer.finish().len(), 1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains(r#""provider "#), "{stdout}");
+    assert!(stdout.contains(r#""error":"HttpStatus""#), "{stdout}");
+}
+
+#[test]
 fn malformed_stream_is_final_and_keeps_nothing() {
     let bad =
         events(&[json!({"choices":[{"index":0,"delta":{"content":"seen"},"finish_reason":null}]})])
