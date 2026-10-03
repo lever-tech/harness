@@ -106,11 +106,18 @@ impl Decoder {
         let Some(usage) = present(chunk, "usage") else {
             return Ok(());
         };
-        if self.usage.is_some() {
-            return Err(Error::new("InvalidStream"));
+        let usage = Usage::parse(usage)?;
+        match self.usage {
+            // Some providers account twice: on the frame that ends the reply
+            // and again after it (OpenCode Go). An identical repeat is that;
+            // a changed one is a fault.
+            Some(first) if first == usage => Ok(()),
+            Some(_) => Err(Error::new("InvalidStream")),
+            None => {
+                self.usage = Some(usage);
+                Ok(())
+            }
         }
-        self.usage = Some(Usage::parse(usage)?);
-        Ok(())
     }
     fn choice(&mut self, choice: &Value) -> Result<()> {
         let delta = field(choice, "delta")?;
@@ -419,6 +426,37 @@ mod tests {
         let result = d.result().unwrap();
         assert_eq!(result.message.content.as_deref(), Some("hello"));
         assert_eq!(result.usage.unwrap().prompt_tokens, 5);
+    }
+    #[test]
+    fn opencode_go_repeats_the_accounting_frame() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"online\",\"reasoning_content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":36,\"completion_tokens\":30,\"total_tokens\":66,\"completion_tokens_details\":{\"reasoning_tokens\":26}}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":36,\"completion_tokens\":30,\"total_tokens\":66,\"completion_tokens_details\":{\"reasoning_tokens\":26}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        feed(&mut d, stream.as_bytes(), 64).unwrap();
+        let result = d.result().unwrap();
+        assert_eq!(result.message.content.as_deref(), Some("online"));
+        let usage = result.usage.unwrap();
+        assert_eq!(
+            (usage.prompt_tokens, usage.reasoning_tokens),
+            (36, Some(26))
+        );
+    }
+    #[test]
+    fn a_changed_repeat_of_usage_is_a_fault() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        assert_eq!(
+            feed(&mut d, stream.as_bytes(), 64).unwrap_err().name(),
+            "InvalidStream"
+        );
     }
     #[test]
     fn llama_cpp_timings_and_streamed_bytes_are_kept() {
