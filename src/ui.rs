@@ -16,6 +16,7 @@ use crate::{
     cancel,
     config::{Config, Paths},
     error::{Error, Result},
+    last::Last,
     policy::Approval,
     session,
     turn::{self, Task},
@@ -70,6 +71,8 @@ struct Ui<'a> {
     cfg: Config,
     config_path: &'a Path,
     sessions: &'a Path,
+    /// Where `:profile` and `:effort` record what the next start repeats.
+    last_path: &'a Path,
     path: PathBuf,
     /// An explicit effort outlives a profile switch; otherwise each
     /// profile's default applies.
@@ -95,6 +98,7 @@ pub fn run(
         cfg: cfg.clone(),
         config_path,
         sessions: &paths.sessions,
+        last_path: &paths.last,
         path: PathBuf::new(),
         effort,
         listing: Vec::new(),
@@ -393,8 +397,15 @@ impl Ui<'_> {
         let effort = Effort::parse(value).ok_or(Error::new("InvalidEffort"))?;
         self.cfg.set_effort(effort)?;
         self.effort = Some(effort);
+        self.remember();
         self.state.note(&format!("effort {}", effort.label()));
         Ok(())
+    }
+    /// Record the profile and explicit effort for the next start. Best
+    /// effort: a store that cannot be written does not stop the command.
+    fn remember(&mut self) {
+        let last = Last::new(Some(self.cfg.name.clone()), self.effort);
+        let _ = last.save(self.last_path);
     }
     fn rewind(&mut self, count: usize) -> Result<()> {
         let header = turn::header(&self.cfg)?;
@@ -427,6 +438,9 @@ impl Ui<'_> {
             if next.efforts().contains(&effort) {
                 next.profile.reasoning_effort = Some(effort);
             } else {
+                // The effort does not carry over, so it is no longer
+                // remembered either.
+                self.effort = None;
                 self.state.note(&format!(
                     "effort {} not offered by {}",
                     effort.label(),
@@ -444,6 +458,7 @@ impl Ui<'_> {
             self.state.note(&note);
             self.open(next, path)?;
         }
+        self.remember();
         Ok(())
     }
     /// Use the session at `path` with `cfg`. A recorded session supplies its
