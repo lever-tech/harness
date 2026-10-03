@@ -341,7 +341,10 @@ Text already shown is kept as an assistant message, so the retry continues it
 instead of starting over; the model sees exactly what the user saw. Malformed
 streams are not retried; stream lines must end with LF or CRLF. Each attempt is
 billed; failed attempts report no usage, so recorded cost is then a lower bound.
-No redirects, fallbacks, or model guessing.
+No redirects, fallbacks, or model guessing. A failed request's own
+`error.message`, when its JSON body names one, is shown on one bounded line
+and never recorded: a body may echo the request, so it reaches the terminal
+only.
 
 ## Policy and execution
 

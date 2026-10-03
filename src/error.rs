@@ -1,4 +1,6 @@
 //! Public diagnostics are names, never response bodies, URLs or credentials.
+//! One exception: a failed request's own `error.message`, bounded to a line and
+//! shown only, so a provider can say why (see `turn::model`).
 use std::{fmt, io};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
