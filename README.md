@@ -304,7 +304,7 @@ dot.
 | `api_key_command` / `auth_dir` | Command that prints the key / ChatGPT login (one or none) |
 | `max_tokens` | 1–65536; unset sends nothing |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `reasoning_efforts` | Allowed efforts, in picker order |
+| `reasoning_efforts` | Allowed efforts, in picker order; `[]` offers none, for a model with no effort setting |
 | `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |
 | `context_tokens` | Context window for the status line, 1–10⁹ |
 | `compact_soft_tokens` | Compact between turns once the last response's tokens reach this, 1–10⁹; unset uses `compact_hard_tokens` |
