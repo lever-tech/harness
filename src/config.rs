@@ -222,10 +222,10 @@ impl Profile {
         Ok(())
     }
 }
-/// A non-empty allowlist without repeats that offers the profile default.
+/// An allowlist without repeats that offers the profile default. An empty
+/// allowlist means the model takes no effort setting.
 fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
-    !efforts.is_empty()
-        && efforts.len() <= Effort::ALL.len()
+    efforts.len() <= Effort::ALL.len()
         && (efforts.iter().enumerate()).all(|(index, effort)| !efforts[..index].contains(effort))
         && default.is_none_or(|effort| efforts.contains(&effort))
 }
@@ -726,6 +726,22 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_effort_allowlist_offers_nothing() {
+        let mut cfg = config(profile(json!({"reasoning_efforts": []}))).unwrap();
+        assert!(cfg.efforts().is_empty());
+        assert_eq!(
+            cfg.set_effort(Effort::High).unwrap_err().name(),
+            "InvalidEffort"
+        );
+        assert_eq!(
+            error(profile(
+                json!({"reasoning_effort": "low", "reasoning_efforts": []})
+            )),
+            "InvalidConfig"
+        );
+    }
+
+    #[test]
     fn invalid_profile_fields_name_their_error() {
         let extra = |body: Value| json!({"extra_body": body});
         let responses = |body: Value| json!({"wire": "openai_responses", "extra_body": body});
@@ -779,7 +795,6 @@ mod tests {
             (responses(json!({"reasoning": {}})), "InvalidExtraBody"),
             (oauth, "InvalidOAuthConfig"),
             (json!({"reasoning_effort": "extreme"}), "InvalidJson"),
-            (json!({"reasoning_efforts": []}), "InvalidConfig"),
             (
                 json!({"reasoning_efforts": ["low", "low"]}),
                 "InvalidConfig",
