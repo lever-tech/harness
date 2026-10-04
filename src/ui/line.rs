@@ -115,12 +115,11 @@ pub fn plural(count: usize, word: &str) -> String {
 }
 
 /// `text` after `prefix`, cut into rows of `width` columns at newlines and
-/// wherever a row is full, and the cell of byte offset `at`. Later rows are
-/// indented to line up under the first.
+/// wherever a row is full, and the cell of byte offset `at`. Only the first
+/// row carries `prefix`; later rows start at the left edge.
 pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>, usize, usize) {
-    let indent = " ".repeat(columns(prefix));
     let mut rows = vec![String::from(prefix)];
-    let mut column = indent.len();
+    let mut column = columns(prefix);
     let mut cursor = (0, column);
     let mut cell = String::new();
     for (index, ch) in text.char_indices() {
@@ -128,16 +127,16 @@ pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>
             if index == at {
                 cursor = (rows.len() - 1, column);
             }
-            rows.push(indent.clone());
-            column = indent.len();
+            rows.push(String::new());
+            column = 0;
             continue;
         }
         cell.clear();
         shown(ch, &mut cell);
         let cells = columns(&cell);
         if column + cells > width {
-            rows.push(indent.clone());
-            column = indent.len();
+            rows.push(String::new());
+            column = 0;
         }
         if index == at {
             cursor = (rows.len() - 1, column);
@@ -163,6 +162,15 @@ mod tests {
         assert_eq!(char_columns('\u{1100}'), 2);
         assert_eq!(char_columns('\u{1160}'), 0);
         assert_eq!(char_columns('\u{10ffff}'), 1);
+    }
+
+    #[test]
+    fn wrapped_and_new_rows_start_at_the_left() {
+        let (rows, row, column) = layout("ab\ncd", "\u{203a} ", 4, 4);
+        assert_eq!(rows, ["\u{203a} ab", "cd"]);
+        assert_eq!((row, column), (1, 1));
+        let (rows, ..) = layout("abcd", "\u{203a} ", 3, 2);
+        assert_eq!(rows, ["\u{203a} a", "bcd"]);
     }
 
     #[test]
