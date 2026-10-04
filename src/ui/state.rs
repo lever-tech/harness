@@ -288,16 +288,16 @@ impl State {
         self.turn = UsageTotal::default();
         self.gap();
     }
-    /// The prompt as the user sees it once sent.
+    /// The prompt as the user sees it once sent: `› ` on the first row,
+    /// later rows at the left edge.
     pub fn user(&mut self, text: &str) {
         self.begin();
         for (index, line) in text.split('\n').enumerate() {
-            let (style, prefix) = match index {
-                0 => (Style::Accent, "› "),
-                _ => (Style::Plain, "  "),
+            let prefix = match index {
+                0 => Line::raw(Style::Accent, "› ".into()),
+                _ => Line(Vec::new()),
             };
-            let line = Line::raw(style, prefix.into()).and(Style::Bold, safe(line));
-            self.out.push(line);
+            self.out.push(prefix.and(Style::Bold, safe(line)));
         }
     }
     /// Streamed text is printed a whole line at a time, so the terminal wraps
@@ -1082,7 +1082,7 @@ mod tests {
         ui.prompt.set("line\n".repeat(30));
         let (live, row, column) = ui.live(8);
         assert_eq!(live.len(), 8);
-        assert_eq!((row, column), (6, 2), "cursor row stays above the status");
+        assert_eq!((row, column), (6, 0), "cursor row stays above the status");
         assert!(live.iter().all(|line| columns(&line.text()) < 20));
         ui.meta.context_tokens = Some(10_000);
         ui.meta.cost = Some(Cost {
@@ -1232,6 +1232,24 @@ mod tests {
         press(&mut ui, "hi\r");
         let (live, _, _) = ui.live(10);
         assert_eq!(live[0].text(), "› ");
+    }
+
+    #[test]
+    fn a_newline_row_has_no_indent() {
+        let mut ui = state();
+        ui.prompt.set("ab\ncd".into());
+        let (live, row, column) = ui.live(10);
+        assert_eq!(
+            (live[0].text().as_str(), live[1].text().as_str()),
+            ("› ab", "cd")
+        );
+        assert_eq!((row, column), (1, 2), "the cursor is on the unindented row");
+        ui.user("ab\ncd");
+        assert_eq!(
+            texts(&ui.take()),
+            ["› ab", "cd"],
+            "the sent rows match the live rows"
+        );
     }
 
     #[test]
