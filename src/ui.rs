@@ -412,7 +412,7 @@ impl Ui<'_> {
             ("name", arg) => self.set_name(arg.as_deref())?,
             // The rest change the session, which a turn holds.
             _ if self.worker.is_some() => return Err(Error::new("Busy")),
-            ("new", _) => self.open(self.cfg.clone(), fresh(self.sessions)?)?,
+            ("new", name) => self.new_session(name)?,
             ("profile", Some(name)) => self.switch(&name)?,
             ("resume", Some(_)) => self.resume(number.unwrap_or(0))?,
             ("rewind", _) => self.rewind(number.unwrap_or(1))?,
@@ -587,6 +587,15 @@ impl Ui<'_> {
         self.state.note(&format!("{new}session {id} · {cwd}"));
         (self.cfg, self.path) = (cfg, path);
         Ok(())
+    }
+    /// Start a session here, optionally named. Nothing is written yet, so
+    /// the name waits for the first turn, like `:name` before one.
+    fn new_session(&mut self, name: Option<String>) -> Result<()> {
+        if let Some(name) = name.as_deref() {
+            session::Meta::check_name(name)?;
+        }
+        self.pending = name;
+        self.open(self.cfg.clone(), fresh(self.sessions)?)
     }
     fn sessions(&mut self) -> Result<()> {
         let inventory = crate::file::missing(session::inventory(self.sessions, SESSION_LIMIT))?

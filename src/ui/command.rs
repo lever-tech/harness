@@ -8,7 +8,7 @@ pub const HELP: &str = "\
 enter sends, or queues while a turn runs · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears, or exits
 ctrl-w ctrl-u delete a word, to the line start · ctrl-z ctrl-shift-z take back a change, or put it back
 up and down past the edge step through sent prompts · tab completes
-:new                new session here
+:new [TEXT]         start a new session, named TEXT
 :name [TEXT]        name this session, or clear the name
 :profile [TEXT]     switch profile, or list
 :effort [VALUE]     set reasoning effort, or list
@@ -72,6 +72,11 @@ mod tests {
             Ok(Command { name, arg })
         };
         assert_eq!(parse(" new "), command("new", None));
+        assert_eq!(parse("new plan"), command("new", Some("plan")));
+        assert_eq!(
+            parse("new MiMo V2.6 Pro [EXPENSIVE]"),
+            command("new", Some("MiMo V2.6 Pro [EXPENSIVE]"))
+        );
         assert_eq!(parse("profile x"), command("profile", Some("x")));
         assert_eq!(
             parse("profile MiMo V2.6 Pro [EXPENSIVE]"),
@@ -90,7 +95,7 @@ mod tests {
             parse("compact  keep the plan\n and the tests\n"),
             command("compact", text)
         );
-        for bad in ["new x", "resume x", "tool y", "rewind x", "q q"] {
+        for bad in ["resume x", "tool y", "rewind x", "q q"] {
             assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgument", "{bad}");
         }
         for unknown in ["nope", "set", ""] {

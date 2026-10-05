@@ -986,7 +986,10 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
     tui.turn("alpha", "alpha reply");
     let first = session_path(tmp.path());
     let cwd = session_cwd(&first);
-    tui.send(b":new\r");
+    // `:new` with a name starts the session named, shown in the title now
+    // and written beside the log once the first turn creates it.
+    tui.send(b":new planning\r");
+    tui.until("\x1b]2;harness \u{b7} planning\x07");
     tui.until("new session");
     tui.turn("beta", "beta reply");
     tui.send(b"\x04");
@@ -997,6 +1000,10 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
         .map(|entry| entry.unwrap().path())
         .find(|path| *path != first)
         .unwrap();
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(second.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "planning");
+    assert!(meta["created_ms"].as_u64().unwrap() > 0);
     assert_eq!(
         session_cwd(&second),
         cwd,

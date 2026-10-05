@@ -163,7 +163,7 @@ holds 64 prompts, 256 KiB in all.
 
 | Command | Action |
 | --- | --- |
-| `:new` | New session in the current directory |
+| `:new [TEXT]` | Start a new session in the current directory, optionally named TEXT |
 | `:name [TEXT]` | Name this session (the whole rest of the line), or clear the name |
 | `:profile [TEXT]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
