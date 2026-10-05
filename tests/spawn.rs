@@ -11,11 +11,11 @@ use harness::{
 use std::{ffi::OsString, path::Path, time::Duration};
 
 /// Runs `command` and reports it as tool-N.bin, with the output in memory.
-fn run(command: &str, timeout_ms: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
+fn run(command: &str, timeout_s: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
     run_in(
         command,
         &std::env::temp_dir(),
-        timeout_ms,
+        timeout_s,
         (limit, 64 * 1024),
         flag,
     )
@@ -23,16 +23,17 @@ fn run(command: &str, timeout_ms: u32, limit: usize, flag: &Flag) -> (ToolResult
 fn run_in(
     command: &str,
     cwd: &Path,
-    timeout_ms: u32,
+    timeout_s: u32,
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
     let call = ShellCall {
         tool_call_id: "call".into(),
         command: command.into(),
+        description: String::new(),
         cwd: cwd.into(),
         shell: Path::new("/bin/sh").into(),
-        timeout_ms,
+        timeout_s,
     };
     let mut output = Vec::new();
     // The executor clears the environment; awk and sleep need PATH, which the
@@ -52,18 +53,18 @@ fn output_exit_timeout_and_limit() {
     for (i, (command, timeout, limit, expected)) in [
         (
             "printf hello; printf error >&2; exit 7",
-            1000,
+            1,
             1024,
             Status::Exited,
         ),
-        ("while :; do :; done", 20, 1024, Status::Timeout),
+        ("while :; do :; done", 1, 1024, Status::Timeout),
         (
             "while :; do printf 0123456789; done",
-            1000,
+            1,
             32,
             Status::OutputLimit,
         ),
-        ("sleep 30 & exit 0", 1000, 1024, Status::Exited),
+        ("sleep 30 & exit 0", 1, 1024, Status::Exited),
     ]
     .into_iter()
     .enumerate()
@@ -78,7 +79,7 @@ fn output_exit_timeout_and_limit() {
         if i == 1 {
             assert_eq!(
                 text,
-                "timed out\ntime limit 20 ms; timeout_ms can be up to 1800000"
+                "timed out\ntime limit 1s; timeout_s can be up to 1800"
             );
         }
     }
@@ -87,7 +88,7 @@ fn output_exit_timeout_and_limit() {
 fn a_missing_cwd_is_named() {
     let flag = Flag::new(false);
     let missing = std::env::temp_dir().join("harness-missing-cwd");
-    let (result, text) = run_in("pwd", &missing, 1000, (1024, 1024), &flag);
+    let (result, text) = run_in("pwd", &missing, 1, (1024, 1024), &flag);
     assert_eq!(result.status, Status::SpawnFailed);
     let note = format!("\ncwd {} is not a directory", missing.display());
     assert_eq!(text, "the shell failed to start".to_owned() + &note);
@@ -95,7 +96,7 @@ fn a_missing_cwd_is_named() {
 #[test]
 fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
-    let run = |command, keep| run_in(command, &std::env::temp_dir(), 5000, (1 << 20, keep), &flag);
+    let run = |command, keep| run_in(command, &std::env::temp_dir(), 5, (1 << 20, keep), &flag);
     let (_, text) = run("printf 'a\\377b'", 1024);
     let full = "$HARNESS_SESSION_DIR/tool-N.bin";
     assert_eq!(

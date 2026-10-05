@@ -2,7 +2,7 @@
 //! block starts with a marker line: `::: kind [N] [{arguments}] [-- info]`.
 //! `N` is the number of the message the block came from; new blocks have
 //! none. A shell block's arguments are its call's, as a JSON object, less the
-//! command and a `.` cwd. Info is only for reading. Unchanged messages are kept exactly as
+//! command. Info is only for reading. Unchanged messages are kept exactly as
 //! they were, so the cached prefix stays.
 use crate::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
@@ -34,7 +34,7 @@ const KINDS: [(&str, Kind); 9] = [
     ("user", Kind::User),
     ("compact", Kind::Compact),
     ("resume", Kind::Resume),
-    ("reasoning", Kind::Reasoning),
+    ("thinking", Kind::Reasoning),
     ("assistant", Kind::Assistant),
     ("shell", Kind::Shell),
     ("result", Kind::Result),
@@ -106,7 +106,7 @@ fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
             let artifact = message.result.as_ref().and_then(|r| r.artifact.as_deref());
             let info = artifact
                 .and_then(artifact_index)
-                .map(|n| format!(":out {n}"));
+                .map(|n| format!(":tool {n}"));
             vec![Block {
                 info: info.unwrap_or_default(),
                 ..Block::new(Kind::Result, n, content)
@@ -142,9 +142,6 @@ fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
                     |_| String::new(),
                     |shell| {
                         args.remove("command");
-                        if shell.cwd == "." {
-                            args.remove("cwd");
-                        }
                         shell.command
                     },
                 );
@@ -511,7 +508,7 @@ impl Builder<'_> {
                     let kept = state.and_then(responses::summary);
                     if kept.is_none_or(|summary| norm(&summary) != norm(&block.text)) {
                         return Err(format!(
-                            "line {}: this provider's reasoning cannot be written or changed; keep or delete it",
+                            "line {}: this provider's thinking cannot be written or changed; keep or delete it",
                             block.line
                         ));
                     }
@@ -562,7 +559,7 @@ mod tests {
         call.reasoning = Some("think".into());
         call.tool_calls = vec![Call::shell(
             "c1".into(),
-            r#"{"command":"ls\n::: user","cwd":"my dir"}"#.into(),
+            r#"{"command":"ls\n::: user","timeout_s":30}"#.into(),
         )];
         let result = ToolResult {
             exit_code: Some(0),
@@ -597,8 +594,8 @@ mod tests {
         let messages = conversation();
         let text = render(&messages, "next\nline");
         assert!(text.starts_with(":::: system 0 -- read-only\nbe brief\n\n:::: user 1\nhi\n"));
-        assert!(text.contains(":::: shell {\"cwd\":\"my dir\"}\nls\n::: user\n"));
-        assert!(text.contains(":::: result 3 -- :out 0\nexit 0\n\na\n\n"));
+        assert!(text.contains(":::: shell {\"timeout_s\":30}\nls\n::: user\n"));
+        assert!(text.contains(":::: result 3 -- :tool 0\nexit 0\n\na\n\n"));
         assert!(text.ends_with(":::: prompt\nnext\nline\n\n"));
         let edit = chat(&text, &messages).unwrap();
         assert_eq!(edit.entries, None);
@@ -701,7 +698,7 @@ mod tests {
             ),
             (
                 text.replace("\na\n", "\n")
-                    .replace(":::: result 3 -- :out 0\nexit 0\n", ""),
+                    .replace(":::: result 3 -- :tool 0\nexit 0\n", ""),
                 "line 19: a shell block before this has no result",
             ),
             (
@@ -725,11 +722,11 @@ mod tests {
                 "line 4: only a shell block takes arguments",
             ),
             (
-                text.replace(r#"{"cwd":"my dir"}"#, r#"{"cwd":"my dir","timeout_ms":0}"#),
-                "line 13: the shell arguments are not valid: timeout_ms must be a whole number from 1 to 1800000, not 0",
+                text.replace(r#"{"timeout_s":30}"#, r#"{"timeout_s":0}"#),
+                "line 13: the shell arguments are not valid: timeout_s must be a whole number from 1 to 1800, not 0",
             ),
             (
-                text.replace(r#"{"cwd":"my dir"}"#, r#"{"cwd":"my dir""#),
+                text.replace(r#"{"timeout_s":30}"#, r#"{"timeout_s":30"#),
                 "line 13: the arguments are not a JSON object",
             ),
             (
@@ -752,7 +749,7 @@ mod tests {
         let tricky = "::: user\n:::: user 1\n::::: system 0\n::::::\nend";
         let mut call = Message::text(Role::Assistant, tricky.into());
         call.reasoning = Some(tricky.into());
-        let arguments = json!({"command": tricky, "cwd": "a\n::: user -- x"});
+        let arguments = json!({"command": tricky, "timeout_s": 30});
         call.tool_calls = vec![Call::shell("x\n::: user".into(), arguments.to_string())];
         let result = ToolResult {
             artifact: Some("tool-0.bin".into()),
@@ -786,7 +783,7 @@ mod tests {
         ];
         let responses = |text: &str| parse(text, &messages, Wire::OpenaiResponses);
         let text = render(&messages, "");
-        assert!(text.contains("::: reasoning 2 -- read-only; keep or delete\nplan\n"));
+        assert!(text.contains("::: thinking 2 -- read-only; keep or delete\nplan\n"));
         let edit = responses(&text.replace("\nanswer\n", "\nbetter\n")).unwrap();
         let Entry::New(changed) = &edit.entries.unwrap()[2] else {
             panic!()
@@ -797,7 +794,7 @@ mod tests {
             messages[2].provider_state.as_ref().unwrap().output[..1]
         );
         let edit =
-            responses(&text.replace("::: reasoning 2 -- read-only; keep or delete\nplan\n", ""))
+            responses(&text.replace("::: thinking 2 -- read-only; keep or delete\nplan\n", ""))
                 .unwrap();
         let Entry::New(changed) = &edit.entries.unwrap()[2] else {
             panic!()
@@ -808,7 +805,7 @@ mod tests {
         assert!(problem.ends_with("cannot be written or changed; keep or delete it"));
         let problem = responses(&text.replace(
             "::: prompt",
-            "::: reasoning\nnew\n::: assistant\nx\n::: prompt",
+            "::: thinking\nnew\n::: assistant\nx\n::: prompt",
         ))
         .unwrap_err();
         assert!(problem.ends_with("cannot be written or changed; keep or delete it"));

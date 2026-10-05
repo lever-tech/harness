@@ -24,7 +24,8 @@ must justify its code, context, and maintenance cost.
   check a port; put behavior a port must keep there.
 - One definition of validity. Parse into types that reject bad values, so
   errors name their line. A writer applies a record before writing it, so
-  every log it writes loads.
+  every log it writes loads; a change that makes old logs invalid bumps the
+  session version.
 - Keep the provider's cache: each request extends the one before byte for
   byte. Only the user's edits change the past, and compaction only deletes.
 - A grammar lives in its help text: CLI usage lines and the TUI help are
@@ -34,9 +35,12 @@ must justify its code, context, and maintenance cost.
 - The UI is inline: the terminal owns scrollback, search, and copy. Keep its
   logic in plain state (`ui/state.rs`: keys in, lines out; `ui/prompt.rs`: one
   text buffer) tested without a terminal; pty tests cover only what needs one.
-  The prompt only takes typing; real editing is `$EDITOR`'s job. Commands
-  have one form: a prompt that starts with `:`. The UI has four colors, picked
-  by role (`ui/line.rs` `Style`); add a role before a color.
+  The prompt only takes typing and undo; real editing is `$EDITOR`'s job. Commands
+  have one form: a prompt that starts with `:`. A snippet expands in the
+  buffer on Tab, never on send: nothing rewrites a prompt the user sent. The
+  UI has four colors, picked by role (`ui/line.rs` `Style`); add a role
+  before a color. A session's own name lives beside its log (`meta.json`),
+  never in it: a rename must change no conversation and no request.
 - One wording. Counts put the number first (`850 in`, `4 lines`,
   `1.1k/10k ctx`); names and states put the name first (`profile work`,
   `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.

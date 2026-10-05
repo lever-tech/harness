@@ -5,16 +5,18 @@ use crate::error::{Error, Result};
 /// name, then an optional argument, `[N]` for a number, `[TEXT]` for the
 /// rest of the prompt.
 pub const HELP: &str = "\
-enter sends · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears, or exits
-ctrl-w ctrl-u delete a word, to the line start · up and down past the edge step through sent prompts · tab completes
+enter sends, or queues while a turn runs · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears, or exits
+ctrl-w ctrl-u delete a word, to the line start · ctrl-z ctrl-shift-z take back a change, or put it back
+up and down past the edge step through sent prompts · tab completes
 :new                new session here
+:name [TEXT]        name this session, or clear the name
 :profile [TEXT]     switch profile, or list
 :effort [VALUE]     set reasoning effort, or list
 :resume [N]         open session N, or list
 :rewind [N]         drop the last N prompts (default 1) and edit the first
 :compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
-:out [N]            open command output N (default the last) in $PAGER
-:reasoning          show or hide reasoning
+:tool [N]           open tool call N's record (default the last) in $PAGER
+:thinking           show or hide thinking
 :help               show this
 :q                  quit";
 
@@ -80,15 +82,15 @@ mod tests {
             command("profile", Some("GLM 5.3 Flash"))
         );
         assert_eq!(parse("resume 2").unwrap().number(), Some(2));
-        assert_eq!(parse("out"), command("out", None));
-        assert_eq!(parse("reasoning"), command("reasoning", None));
+        assert_eq!(parse("tool"), command("tool", None));
+        assert_eq!(parse("thinking"), command("thinking", None));
         assert_eq!(parse("compact "), command("compact", None));
         let text = Some("keep the plan\n and the tests");
         assert_eq!(
             parse("compact  keep the plan\n and the tests\n"),
             command("compact", text)
         );
-        for bad in ["new x", "resume x", "out y", "rewind x", "q q"] {
+        for bad in ["new x", "resume x", "tool y", "rewind x", "q q"] {
             assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgument", "{bad}");
         }
         for unknown in ["nope", "set", ""] {

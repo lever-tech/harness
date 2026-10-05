@@ -288,7 +288,7 @@ mod tests {
     use super::*;
     use crate::wire::feed;
     fn tool() -> Value {
-        conversation::shell_schema(60_000)
+        conversation::shell_schema(60, true)
     }
     #[test]
     fn reasoning_effort_is_encoded_and_default_is_omitted() {
@@ -360,7 +360,7 @@ mod tests {
         let call = |index: usize, id: &str, name: &str, arguments: &str| json!({"index":index,"id":id,"function":{"name":name,"arguments":arguments}});
         // Arguments that are a JSON object are kept, even if they cannot run.
         let result = decode(json!([
-            call(0, "ok", "shell", r#"{"command":"pwd","cwd":"."}"#),
+            call(0, "ok", "shell", r#"{"command":"pwd"}"#),
             call(1, "fields", "shell", "{}"),
             call(2, "tool", "edit", r#"{"path":"a"}"#),
             call(3, "json", "shell", r#"{"command":"ls"#),
@@ -372,13 +372,7 @@ mod tests {
             .collect();
         assert_eq!(
             arguments,
-            [
-                r#"{"command":"pwd","cwd":"."}"#,
-                "{}",
-                r#"{"path":"a"}"#,
-                "{}",
-                "{}"
-            ]
+            [r#"{"command":"pwd"}"#, "{}", r#"{"path":"a"}"#, "{}", "{}"]
         );
         let ids: Vec<_> = result.replaced.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["json", "array"]);
@@ -406,7 +400,7 @@ mod tests {
         let start = format!("They began: \"{}\"", "x".repeat(256));
         assert!(result.replaced[0].1.ends_with(&start));
         // A call without a usable ID, or one too many, cannot be answered.
-        let args = r#"{"command":"pwd","cwd":"."}"#;
+        let args = r#"{"command":"pwd"}"#;
         for (calls, error) in [
             (json!([call(0, "", "shell", args)]), "InvalidToolCall"),
             (json!([call(0, "a", "", args)]), "InvalidToolCall"),

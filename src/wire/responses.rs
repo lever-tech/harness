@@ -373,7 +373,7 @@ mod tests {
     use super::*;
     use crate::wire::feed;
     fn tool() -> Value {
-        conversation::shell_schema(60_000)
+        conversation::shell_schema(60, true)
     }
     #[test]
     fn reasoning_effort_is_encoded_and_default_is_omitted() {
@@ -465,10 +465,7 @@ mod tests {
         // An edited reply keeps its reasoning items; the rest follows the edit.
         let mut edited_reply = result.message;
         edited_reply.content = Some("hi".into());
-        edited_reply.tool_calls = vec![Call::shell(
-            "c".into(),
-            r#"{"command":"pwd","cwd":"."}"#.into(),
-        )];
+        edited_reply.tool_calls = vec![Call::shell("c".into(), r#"{"command":"pwd"}"#.into())];
         assert!(
             request(
                 "test",
@@ -492,7 +489,7 @@ mod tests {
             body["input"],
             json!([reasoning,
                 {"type":"message","role":"assistant","content":"hi"},
-                {"type":"function_call","call_id":"c","name":"shell","arguments":r#"{"command":"pwd","cwd":"."}"#}])
+                {"type":"function_call","call_id":"c","name":"shell","arguments":r#"{"command":"pwd"}"#}])
         );
         // Hidden reasoning is still reasoning; a reply without any has none.
         let hidden = json!({"id":"r","type":"reasoning","summary":[],"encrypted_content":"x"});

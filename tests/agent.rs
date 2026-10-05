@@ -32,7 +32,7 @@ fn policy(dir: &Path, fallback: &str) {
     );
 }
 fn call(index: usize, id: &str, command: &str) -> Value {
-    json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command,"cwd":"."})).unwrap()}})
+    json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command})).unwrap()}})
 }
 fn responses(calls: Option<Value>) -> String {
     let mut values = vec![json!({"type":"response.created","response":{"id":"response-fixture"}})];
@@ -262,8 +262,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         calls[1]["function"]["arguments"] = r#"{"command":"pwd""#.into();
         calls[2]["function"]["name"] = "edit".into();
         calls[3]["function"]["arguments"] = r#"{"command":"pwd","dir":"."}"#.into();
-        calls[4]["function"]["arguments"] =
-            r#"{"command":"sleep 5","cwd":".","timeout_ms":100}"#.into();
+        calls[4]["function"]["arguments"] = r#"{"command":"sleep 5","timeout_s":1}"#.into();
         calls.extend((5..18).map(|i| call(i, &format!("extra-{i}"), "true")));
         let replies = vec![
             response(&stream(wire, Some(Value::Array(calls)))),
@@ -335,7 +334,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         );
         assert_eq!(
             result("fields"),
-            r#"not run: unknown argument "dir"; the arguments are ["command", "cwd", "timeout_ms"]"#
+            r#"not run: unknown argument "dir"; the arguments are ["command", "description", "timeout_s"]"#
         );
         assert_eq!(result("slow"), "timed out", "{wire}");
         assert_eq!(result("extra-15"), "exit 0", "{wire}");
@@ -354,6 +353,41 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         assert_eq!(invalid.count(), 5, "{wire}");
     }
 }
+#[test]
+fn descriptions_off_drops_the_field_from_the_tool_schema() {
+    let (tmp, peer) = fixture(
+        vec![
+            response(&stream(
+                "chat_completions",
+                Some(json!([call(0, "call-1", "printf literal-token")])),
+            )),
+            response(&stream("chat_completions", None)),
+        ],
+        json!({"command_descriptions": false}),
+    );
+    let output = run_in(tmp.path());
+    support::succeeded(&output);
+    assert_eq!(
+        fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
+        b"literal-token"
+    );
+    let requests = peer.finish();
+    let request = body(&requests[0]);
+    let tool = &request["tools"][0]["function"];
+    assert_eq!(tool["parameters"]["required"], json!(["command"]));
+    assert!(
+        tool["parameters"]["properties"]
+            .get("description")
+            .is_none()
+    );
+    assert!(
+        !tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("description")
+    );
+}
+
 #[test]
 fn invalid_configuration_and_cli_do_not_create_sessions() {
     let tmp = support::tempdir();

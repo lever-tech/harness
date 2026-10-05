@@ -5,14 +5,13 @@ use super::{Header, artifact_index};
 use crate::{
     conversation::{self, Message, REASON_LIMIT, Role, Status, ToolResult, Transcript},
     error::{Error, Result},
-    file,
     policy::{self, Approval, Decision},
     text,
     usage::{Usage, UsageTotal},
     wire::Wire,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// One log line after the session record.
 #[derive(Deserialize, Serialize)]
@@ -136,9 +135,7 @@ impl History {
             })
             .ok_or_else(invalid)?;
         let args = (call.arguments()).map_err(|_| Error::new("InvalidToolArguments"))?;
-        let cwd = &self.header.as_ref().unwrap().cwd;
-        if policy.command != args.command || policy.cwd != file::resolve(cwd, Path::new(&args.cwd))?
-        {
+        if policy.command != args.command || policy.cwd != self.header.as_ref().unwrap().cwd {
             return Err(invalid());
         }
         let skip = policy::skip_reason(policy.decision.map(|d| d.action), policy.approval)?;

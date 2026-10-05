@@ -154,6 +154,8 @@ pub struct File {
     /// The prompt that goes on with a turn a compaction cut; unset uses the
     /// built-in one.
     pub resume: Option<PathBuf>,
+    /// Dirs and files a `$name` in the prompt reads on Tab; unset lists none.
+    pub snippets: Option<Vec<PathBuf>>,
     pub policy: Option<PathBuf>,
     /// Unset means the directory harness starts in.
     pub cwd: Option<PathBuf>,
@@ -168,8 +170,13 @@ pub struct File {
     /// Longest silence allowed while waiting for a response or its next chunk.
     #[serde(default)]
     pub idle_timeout_ms: Int<1, 600_000, 120_000>,
+    /// Default time limit for a shell call, in seconds.
     #[serde(default)]
-    pub command_timeout_ms: Int<1, 300_000, 60_000>,
+    pub command_timeout_s: Int<1, 300, 60>,
+    /// Each call shows the model's one-sentence description. Off shows the
+    /// command itself and drops the field from the tool schema.
+    #[serde(default = "described")]
+    pub command_descriptions: bool,
     /// Further attempts per model call after the first. Retries and
     /// continuations after a broken stream share this budget.
     #[serde(default)]
@@ -182,6 +189,11 @@ pub struct File {
     pub retry_max_ms: Int<1, 600_000, 8_000>,
     #[serde(default)]
     pub colors: Colors,
+}
+
+/// A missing `command_descriptions` keeps the descriptive mode.
+fn described() -> bool {
+    true
 }
 
 impl Profile {
@@ -304,6 +316,9 @@ impl Config {
         {
             *path = resolve(base, path)?;
         }
+        for path in config.file.snippets.iter_mut().flatten() {
+            *path = resolve(base, path)?;
+        }
         if !config.cwd.is_dir() {
             return Err(Error::new("InvalidDirectory"));
         }
@@ -420,6 +435,9 @@ const TEMPLATE: &str = r##"// harness configuration: JSON plus whole-line // com
   // With several profiles, "default" names the one used without --profile.
   // UI colors, each "default", a palette number 0-255, or "#rrggbb":
   // "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3},
+  // Tab on a $word in the prompt inserts a snippet file from these paths,
+  // in order; relative paths resolve against this file.
+  // "snippets": ["snippets", "extra.md"],
   // Shell commands are checked against this policy; it starts ask-only.
   "policy": "policy.json"
 }
@@ -941,6 +959,20 @@ mod tests {
     }
 
     #[test]
+    fn command_descriptions_default_on_and_can_be_turned_off() {
+        let toggle = |fields: Value| {
+            let mut file = profile(json!({}));
+            file.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            config(file).unwrap().file.command_descriptions
+        };
+        assert!(toggle(json!({})));
+        assert!(!toggle(json!({"command_descriptions": false})));
+        assert!(toggle(json!({"command_descriptions": true})));
+    }
+
+    #[test]
     fn comments_blank_whole_lines_only() {
         let text = b"// head\n{\n  // note\n  \"a\": \"// kept\" // not a comment\n}\n";
         let out = uncomment(text);
@@ -1005,6 +1037,20 @@ mod tests {
         );
         assert!(Paths::from(None, None, path("relative")).is_err());
         assert!(Paths::from(path("/c"), None, None).is_err());
+    }
+
+    #[test]
+    fn snippet_entries_resolve_against_the_config_file() {
+        let mut file = profile(json!({}));
+        file["snippets"] = json!(["snips", "/abs/one.md"]);
+        assert_eq!(
+            config(file).unwrap().file.snippets,
+            Some(vec![
+                PathBuf::from("/tmp/snips"),
+                PathBuf::from("/abs/one.md")
+            ])
+        );
+        assert_eq!(config(profile(json!({}))).unwrap().file.snippets, None);
     }
 
     #[test]

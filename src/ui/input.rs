@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn plain_bytes_are_keys() {
         assert_eq!(
-            keys("aÉ€😀\r\t\x7f\x08\x03\x15\n\x00".as_bytes()),
+            keys("aÉ€😀\r\t\x7f\x08\x03\x15\x1a\n\x00".as_bytes()),
             [
                 Key::new(Code::Char('a')),
                 with(Code::Char('É'), true, false, false),
@@ -358,6 +358,7 @@ mod tests {
                 Key::new(Code::Backspace),
                 Key::control('c'),
                 Key::control('u'),
+                Key::control('z'),
                 Key::control('j'),
                 Key::new(Code::Other),
             ]
@@ -381,6 +382,12 @@ mod tests {
             (b"\x1b[27u", Key::new(Code::Esc)),
             (b"\x1b[99;5u", with(Code::Char('c'), false, false, true)),
             (b"\x1b[97:65;3u", with(Code::Char('a'), false, true, false)),
+            // Ctrl-Z and Ctrl-Shift-Z under the kitty protocol: the
+            // shifted key keeps its codepoint and gains the shift modifier,
+            // and a terminal may also send the base codepoint with shift.
+            (b"\x1b[122;5u", with(Code::Char('z'), false, false, true)),
+            (b"\x1b[90;6u", with(Code::Char('Z'), true, false, true)),
+            (b"\x1b[122;6u", with(Code::Char('z'), true, false, true)),
             (b"\x1b[57399u", Key::new(Code::Other)),
             (b"\x1bx", with(Code::Char('x'), false, true, false)),
             (b"\x1b\x7f", with(Code::Backspace, false, true, false)),

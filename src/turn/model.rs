@@ -106,13 +106,14 @@ impl Turn<'_, '_> {
         let (flag, emit) = (self.flag, &mut self.sink.emit);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
         let mut timed = Timed::default();
+        let started = Instant::now();
         let result = (self.client.post(&cfg.profile.endpoint, request, flag))
             .and_then(|mut response| {
                 status = response.status;
                 let result = match status {
                     200 => wire::decode(&mut decoder, BufReader::new(&mut response), &mut |d| {
                         timed.saw(d.streamed());
-                        show(d, &mut shown, emit)
+                        show(d, &mut shown, started, emit)
                     }),
                     _ => {
                         // Shown, never recorded: a body may echo request
@@ -197,16 +198,20 @@ impl Timed {
         }
     }
 }
-/// Emit the text and reasoning added since `shown`, then advance it.
+/// Emit the text and reasoning added since `shown`, then advance it. Each
+/// reasoning event carries when it arrived, so the UI can say how long the
+/// thinking took.
 fn show(
     decoder: &impl Decode,
     (content, reasoning): &mut (usize, usize),
+    since: Instant,
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<()> {
     let (text, thought) = decoder.shown();
     if thought.len() > *reasoning {
         emit(Event::Reasoning {
-            content: thought[*reasoning..].into(),
+            content: thought[*reasoning..].to_owned(),
+            elapsed_ms: since.elapsed().as_millis() as u64,
         })?;
         *reasoning = thought.len();
     }
@@ -224,7 +229,8 @@ fn body(cfg: &Config, messages: &[Message], session: &Path) -> Result<Vec<u8>> {
     let profile = &cfg.profile;
     let (model, effort) = (&profile.model, profile.reasoning_effort);
     let tokens = profile.max_tokens.map(|n| n.0);
-    let tool = conversation::shell_schema(cfg.file.command_timeout_ms.0);
+    let tool =
+        conversation::shell_schema(cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
     let mut body = match profile.wire {
         Wire::ChatCompletions => chat::request(model, tool, messages, tokens, effort)?,
         Wire::OpenaiResponses => {
