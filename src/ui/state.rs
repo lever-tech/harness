@@ -567,27 +567,22 @@ impl State {
         let exited = result.is_some_and(|r| r.status == conversation::Status::Exited);
         let style = if fine { Style::Gray } else { Style::Accent };
         // The text is a headline and notes, a blank line, then the output.
-        let content = message.content.as_deref().unwrap_or("");
-        let output = content.split_once("\n\n").map_or("", |(_, output)| output);
-        let lines = output.lines().count();
         let mut note: Vec<(Style, String)> = Vec::new();
         note.extend(
             result
                 .map(|r| (style, safe(&r.headline())))
                 .filter(|_| !(fine && exited)),
         );
-        if let Some(ms) = result.and_then(|r| r.elapsed_ms) {
+        // A call under a tenth of a second shows no time; the record keeps it.
+        if let Some(ms) = result.and_then(|r| r.elapsed_ms).filter(|ms| *ms >= 100) {
             note.push((Style::Gray, clock(Duration::from_millis(ms), true)));
-        }
-        if lines > 0 {
-            note.push((Style::Gray, plural(lines, "line")));
         }
         let number = result
             .and_then(|r| r.artifact.as_deref())
             .and_then(crate::session::artifact_index);
         if let Some(number) = number {
             self.last_tool = Some(number);
-            let header = self.tool_header(number, call, result, lines);
+            let header = self.tool_header(number, call, result);
             self.records.retain(|(n, _)| *n != number);
             if self.records.len() == RECORD_LIMIT {
                 self.records.remove(0);
@@ -613,7 +608,6 @@ impl State {
         number: usize,
         call: &Call,
         result: Option<&conversation::ToolResult>,
-        lines: usize,
     ) -> String {
         let mut head = vec![format!("# tool {number}")];
         if !call.description.is_empty() {
@@ -627,12 +621,6 @@ impl State {
                 head.push(format!("time: {}", clock(Duration::from_millis(ms), true)));
             }
             head.push(format!("output: {} bytes", result.output_bytes));
-        }
-        if lines > 0 {
-            head.push(format!(
-                "{} output from the model's view",
-                plural(lines, "line")
-            ));
         }
         head.join("\n")
     }
@@ -1344,13 +1332,13 @@ mod tests {
         let lines = ui.take();
         assert_eq!(
             texts(&lines),
-            [":tool 3 print 1..4  4 lines"],
+            [":tool 3 print 1..4"],
             "the record's number leads, then the description; no output is printed"
         );
         assert_eq!(lines[0].0[0], (Style::Accent, ":tool 3".into()));
         assert_eq!(
             lines[0].0.last().unwrap().0,
-            Style::Gray,
+            Style::Plain,
             "success is quiet"
         );
         assert_eq!(ui.last_tool, Some(3));
@@ -1549,7 +1537,7 @@ mod tests {
         ui.update(Event::Tool {
             message: Message::tool("one".into(), result, "exit 0\n\nw\n".into()),
         });
-        assert_eq!(texts(&ui.take()), [":tool 1 for w in top …  1 line"]);
+        assert_eq!(texts(&ui.take()), [":tool 1 for w in top …"]);
     }
 
     #[test]

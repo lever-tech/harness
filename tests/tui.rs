@@ -583,7 +583,6 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("Checking.");
     // The finished record leads with :tool, then its metadata, never output.
     tui.until(":tool 0 for w in top");
-    tui.until("4 lines");
     tui.until("**plain reply**");
     // Each turn ends with its time, tokens, and cost.
     tui.until("s · 2k in, 200 out · ~$0.0024");
