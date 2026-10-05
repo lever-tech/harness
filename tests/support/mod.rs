@@ -187,8 +187,7 @@ pub fn config(value: Value) -> Value {
         "reasoning_efforts",
         "cost",
         "context_tokens",
-        "compact_soft_tokens",
-        "compact_hard_tokens",
+        "compact_threshold",
         "extra_body",
     ] {
         if let Some(field) = map.remove(key) {

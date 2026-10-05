@@ -1,34 +1,19 @@
 //! Compaction: a turn whose prompt asks for a summary, then an edit that only
-//! deletes. It keeps the system prompt, the prompt, and its summary. Between
-//! turns past the soft bound, or mid-turn past the hard one, followed by the
-//! resume prompt. The harness writes no text.
+//! deletes. It keeps the system prompt, the prompt, and its summary, followed
+//! by the resume prompt. The harness writes no text.
 use super::{Event, Outcome, Turn};
 use crate::{
-    config::Int,
     conversation::{Message, Prompt, Role},
     error::{Error, Result},
     session::{Entry, Record},
 };
 
 impl Turn<'_, '_> {
-    /// Compacts between turns once the last response reached
-    /// `compact_soft_tokens`, else `compact_hard_tokens`. A failure is
-    /// reported and the turn goes on.
-    pub(super) fn soft_compact(&mut self) -> Result<()> {
-        let profile = &self.cfg.profile;
-        if !self.full(profile.compact_soft_tokens.or(profile.compact_hard_tokens)) {
-            return Ok(());
-        }
-        match self.compact(self.compact_prompt.clone()) {
-            Err(error) if error.name() == "Cancelled" => Err(error),
-            _ => Ok(()),
-        }
-    }
     /// Compacts mid-turn, after a batch, once the last response reached
-    /// `compact_hard_tokens`; then the resume prompt goes on with the turn.
+    /// `compact_threshold`; then the resume prompt goes on with the turn.
     /// A failure is reported and the turn goes on.
-    pub(super) fn hard_compact(&mut self) -> Result<()> {
-        if self.compacting || !self.full(self.cfg.profile.compact_hard_tokens) {
+    pub(super) fn auto_compact(&mut self) -> Result<()> {
+        if self.compacting || !self.full() {
             return Ok(());
         }
         match self.compact(self.compact_prompt.clone()) {
@@ -41,12 +26,13 @@ impl Turn<'_, '_> {
             Err(_) => Ok(()),
         }
     }
-    /// Whether the last response's tokens reached `limit`.
-    fn full(&self, limit: Option<Int<1, 1_000_000_000>>) -> bool {
+    /// Whether the last response's tokens reached `compact_threshold`.
+    fn full(&self) -> bool {
+        let Some(limit) = self.cfg.profile.compact_threshold else {
+            return false;
+        };
         let last = self.session.history.usage.last;
-        limit.zip(last).is_some_and(|(limit, last)| {
-            last.prompt_tokens + last.completion_tokens >= u64::from(limit.0)
-        })
+        last.is_some_and(|last| last.prompt_tokens + last.completion_tokens >= u64::from(limit.0))
     }
     /// Sends `prompt` as a user message and keeps its summary. On failure
     /// nothing changes.

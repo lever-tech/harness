@@ -285,32 +285,18 @@ impl Turn<'_, '_> {
         })?;
         match task {
             Task::Prompt(prompt) => {
-                self.soft_compact()?;
                 self.record(Message::text(Role::User, prompt.clone()), None)?;
-                self.converse()
+                self.steps()
             }
             Task::Compact(text) => {
                 let prompt = text.clone().unwrap_or_else(|| self.compact_prompt.clone());
                 self.compact(prompt)?;
                 // A prompt queued during the compaction goes on in this turn.
-                match self.deliver()? {
-                    true => self.converse(),
-                    false => Ok(Outcome::Completed),
+                if self.deliver()? {
+                    self.steps()
+                } else {
+                    Ok(Outcome::Completed)
                 }
-            }
-        }
-    }
-    /// Steps until the model stops calling tools and nothing waits. A soft
-    /// compaction runs between turns; a prompt queued during it goes on.
-    fn converse(&mut self) -> Result<Outcome> {
-        loop {
-            let outcome = self.steps()?;
-            if outcome != Outcome::Completed {
-                return Ok(outcome);
-            }
-            self.soft_compact()?;
-            if !self.deliver()? {
-                return Ok(Outcome::Completed);
             }
         }
     }
@@ -335,7 +321,7 @@ impl Turn<'_, '_> {
             if self.batch(&calls, &response.replaced)? {
                 return Ok(Outcome::ApprovalRequired);
             }
-            self.hard_compact()?;
+            self.auto_compact()?;
         }
     }
     /// Record the prompts the user sent while the turn ran, in the order they
