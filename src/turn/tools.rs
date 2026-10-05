@@ -6,7 +6,7 @@ use crate::{
     conversation::{Call, Message, OUTPUT_LIMIT, RUN_LIMIT, Status, ToolResult},
     error::{Error, Result},
     executor::{self, ShellCall},
-    file::{self, Open},
+    file::Open,
     policy::{self, Action, Approval, Decision},
     session::{self, PolicyRecord, Record},
 };
@@ -52,14 +52,13 @@ impl Turn<'_, '_> {
             return Err(format!("more than {RUN_LIMIT} calls in one reply"));
         }
         let args = call.arguments()?;
-        let cwd = file::resolve(&self.cfg.cwd, Path::new(&args.cwd))
-            .map_err(|error| format!("invalid cwd ({})", error.name()))?;
         Ok(ShellCall {
             tool_call_id: call.id.clone(),
-            cwd,
+            cwd: self.cfg.cwd.clone(),
             command: args.command,
+            description: args.description,
             shell: self.shell.clone(),
-            timeout_ms: (args.timeout_ms).unwrap_or(self.cfg.file.command_timeout_ms.0),
+            timeout_s: (args.timeout_s).unwrap_or(self.cfg.file.command_timeout_s.0),
         })
     }
     /// Decide, record, and run or skip one call. Returns why the batch stops.

@@ -243,7 +243,8 @@ fn configure(root: &Path, endpoint: &str) {
         support::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,"policy":"policy.json",
                    "context_tokens":10000,
-                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0}}),
+                   "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0},
+                   "colors":{"background":"#000000"}}),
         ),
     );
     write(
@@ -254,7 +255,7 @@ fn configure(root: &Path, endpoint: &str) {
 fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
     let delta = match command {
         Some(command) => {
-            json!({"content":text,"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"shell","arguments":json!({"command":command,"cwd":"."}).to_string()}}]})
+            json!({"content":text,"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"shell","arguments":json!({"command":command}).to_string()}}]})
         }
         None => json!({"content":text}),
     };
@@ -268,13 +269,31 @@ fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
 
 fn batch(commands: &[(&str, &str)]) -> Vec<u8> {
     let calls: Vec<_> = commands.iter().enumerate().map(|(index, (id, command))| {
-        json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":json!({"command":command,"cwd":".","timeout_ms":2000}).to_string()}})
+        json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":json!({"command":command,"timeout_s":2}).to_string()}})
     }).collect();
     response(
         &(events(&[
             json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
         ]) + "data: [DONE]\n\n"),
     )
+}
+/// The local date the UI shows for now, from the same `libc` call.
+fn today() -> String {
+    // SAFETY: localtime_r writes the broken-down time it is given.
+    unsafe {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        assert!(!libc::localtime_r(&raw const seconds, &mut tm).is_null());
+        format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        )
+    }
 }
 fn session_path(root: &Path) -> std::path::PathBuf {
     fs::read_dir(root.join("state/harness/sessions"))
@@ -488,6 +507,53 @@ fn policy_deny_never_offers_an_override() {
     assert!(String::from_utf8_lossy(&requests[1].body).contains("not run: denied by policy"));
 }
 
+/// A reply that calls `shell` with a description the user must not see.
+fn described(command: &str, description: &str) -> Vec<u8> {
+    let arguments = json!({"command":command,"description":description}).to_string();
+    response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tool-1","type":"function","function":{"name":"shell","arguments":arguments}}]},"finish_reason":"tool_calls"}]}),
+        ]) + "data: [DONE]\n\n"),
+    )
+}
+
+#[test]
+fn literal_command_mode_shows_the_command_and_not_the_description() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        described("printf literal-row", "HIDDEN SENTENCE"),
+        chat(None, "done"),
+    ]);
+    let dir = tmp.path().join("config/harness");
+    fs::create_dir_all(&dir).unwrap();
+    write(
+        &dir.join("config.json"),
+        support::config(
+            json!({"version":1,"endpoint":format!("{}/model",peer.url),"model":"fixture","allow_http":true,"cwd":tmp.path(),"policy":"policy.json","command_descriptions":false}),
+        ),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.turn("literal", "done");
+    assert!(
+        find(&tui.output, ":tool 0 printf literal-row").is_some(),
+        "{}",
+        tui.output
+    );
+    assert!(
+        find(&tui.output, "HIDDEN SENTENCE").is_none(),
+        "{}",
+        tui.output
+    );
+    tui.send(b"\x04");
+    tui.finish(0);
+    peer.finish();
+}
+
 #[test]
 fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let tmp = support::tempdir();
@@ -515,17 +581,18 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.send(b"\r");
     tui.until("› hello");
     tui.until("Checking.");
-    tui.until("$ for w in top");
-    tui.until("  4 lines · :out 0");
-    tui.until("d-row");
+    // The finished record leads with :tool, then its metadata, never output.
+    tui.until(":tool 0 for w in top");
+    tui.until("4 lines");
     tui.until("**plain reply**");
     // Each turn ends with its time, tokens, and cost.
     tui.until("s · 2k in, 200 out · ~$0.0024");
     tui.until("1.1k/10k ctx · ~$0.0024");
     tui.idle();
-    // Only the tail is shown; `:out` pages the whole output.
+    // Output is never printed to the chat; `:tool` pages the whole record.
     assert!(!tui.output.contains("top-row"));
-    tui.send(b":out\r");
+    tui.send(b":tool\r");
+    tui.until("command: for w in top");
     tui.until("top-row");
     // Bracketed paste comes back on with raw mode, once the pager is done.
     tui.until("\x1b[?2004h");
@@ -565,6 +632,111 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
         fs::read(session.join("conversation.jsonl")).unwrap(),
         "opening history wrote to it"
     );
+}
+
+#[test]
+fn a_prompt_sent_while_a_command_runs_joins_the_turn_at_its_next_request() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        batch(&[("one", "sleep 1")]),
+        chat(None, "after the queue"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b"first\r");
+    tui.until("$ sleep 1");
+    // Enter while the command runs keeps the prompt and shows it waiting.
+    tui.send(b"second\r");
+    tui.until("» second");
+    // The turn takes it once the command is done, and answers it.
+    tui.until("› second");
+    tui.until("after the queue");
+    tui.idle();
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let body = String::from_utf8_lossy(&requests[1].body);
+    assert!(body.contains("second"), "{body}");
+    let session = session_path(tmp.path());
+    let users: Vec<_> = (log(&session).iter())
+        .filter(|r| r["message"]["role"] == "user")
+        .map(|r| r["message"]["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(users, ["first", "second"]);
+}
+
+#[test]
+fn a_prompt_sent_while_the_model_writes_goes_on_in_the_same_turn() {
+    use std::{io::Write, net::TcpListener, thread, time::Duration};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let serving = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        support::read_request(&mut socket);
+        let piece = events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"tick "},"finish_reason":null}]}),
+        ]);
+        let end = chat(None, "finished");
+        let body = piece.repeat(3).into_bytes();
+        let mut body = body;
+        body.extend_from_slice(&end);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).unwrap();
+        for _ in 0..3 {
+            socket.write_all(piece.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        }
+        socket.write_all(&end).unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().unwrap();
+        let second = support::read_request(&mut socket);
+        let _ = socket.write_all(&chat(None, "second reply"));
+        second
+    });
+    let tmp = support::tempdir();
+    configure(tmp.path(), &format!("{endpoint}/model"));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b"first\r");
+    tui.until("tick");
+    // Sent while the reply streams: it waits, then goes on in this turn.
+    tui.send(b"second\r");
+    tui.until("» second");
+    tui.until("› second");
+    tui.idle();
+    tui.send(b"\x04");
+    tui.finish(0);
+    let second = serving.join().unwrap();
+    let body = String::from_utf8_lossy(&second.body);
+    assert!(body.contains("second"), "{body}");
+    assert!(body.contains("tick tick tick"), "{body}");
+}
+
+#[test]
+fn cancel_returns_a_queued_prompt_to_the_prompt() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![batch(&[("one", "sleep 10")])]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b"first\r");
+    tui.until("$ sleep 10");
+    tui.send(b"second\r");
+    tui.until("» second");
+    tui.send(b"\x03");
+    tui.until("cancelled · ");
+    tui.until("returned 1 queued prompt");
+    // The prompt holds it again, ready to edit or send.
+    tui.until("› second");
+    tui.idle();
+    tui.send(b"\x15\x04");
+    tui.finish(0);
+    assert_eq!(peer.finish().len(), 1);
 }
 
 #[test]
@@ -681,6 +853,44 @@ fn rewind_drops_the_last_prompt_and_returns_it_for_editing() {
         log(&session)
             .iter()
             .any(|r| r == &json!({"type":"edit","messages":[0,1,2]}))
+    );
+}
+
+#[test]
+fn ctrl_z_takes_back_input_without_suspending_and_ctrl_shift_z_puts_it_back() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    // A paste is one change; Ctrl-Z in raw mode is a key, never SIGTSTP.
+    tui.send(b"\x1b[200~pasted words\x1b[201~");
+    tui.until("pasted words");
+    tui.send(b"\x1a");
+    tui.send(b"replacement\r");
+    tui.until("alpha reply");
+    tui.idle();
+    // The kitty encoding of Ctrl-Shift-Z puts the same paste back.
+    tui.send(b"\x1b[200~pasted words\x1b[201~");
+    tui.send(b"\x1a");
+    tui.send(b"\x1b[90;6u");
+    tui.send(b"\r");
+    tui.until("beta reply");
+    tui.idle();
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    let sent = |index: usize| String::from_utf8_lossy(&requests[index].body).into_owned();
+    let first = sent(0);
+    assert!(
+        first.contains("replacement") && !first.contains("pasted words"),
+        "the paste was sent back: {first}"
+    );
+    let second = sent(1);
+    assert!(
+        second.contains("pasted words"),
+        "the paste was not put back: {second}"
     );
 }
 
@@ -854,14 +1064,22 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
         .find(|path| session_cwd(path) != project_text)
         .unwrap()
         .clone();
-    // `:resume` lists newest first without loading history.
+    // `:resume` lists newest first without loading history: the name an
+    // unnamed session does not have, its short id, the day it began, the
+    // cwd under the test's HOME, and its model.
+    let day = today();
     let mut picker = Pty::start(tmp.path(), &[]);
     picker.until(READY);
     picker.idle();
     picker.send(b":resume\r");
-    // The short id, and the cwd under the test's HOME.
-    picker.until(&format!(" 1  {}  ~/project  fixture", &session_id(&b)[..8]));
-    picker.until(&format!(" 2  {}  ~  fixture", &session_id(&a)[..8]));
+    picker.until(&format!(
+        " 1  -  {}  {day}  ~/project  fixture",
+        &session_id(&b)[..8]
+    ));
+    picker.until(&format!(
+        " 2  -  {}  {day}  ~  fixture",
+        &session_id(&a)[..8]
+    ));
     picker.idle();
     assert!(
         !picker.output.contains("beta reply"),
@@ -918,6 +1136,143 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
 }
 
 #[test]
+fn a_name_can_be_given_while_a_call_runs() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        batch(&[("one", "sleep 2")]),
+        chat(None, "after the call"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.send(b"run it\r");
+    // The call is running: `:name` is not a change the turn holds.
+    tui.until("$ sleep 2");
+    tui.send(b":name during\r");
+    tui.until("\x1b]2;harness \u{b7} during\x07");
+    tui.until("name during");
+    tui.until("after the call");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let path = session_path(tmp.path());
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "during");
+    peer.finish();
+}
+
+#[test]
+fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        chat(None, "first reply"),
+        chat(None, "second reply"),
+        chat(None, "third reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
+    // The name is in the title and on the badge before anything was sent:
+    // the row's background sets its text, and the accent the badge.
+    tui.until("\x1b]2;harness \u{b7} parser\x07");
+    tui.until("\x1b[48;2;0;0;0m\x1b[39m\x1b[38;2;0;0;0m\x1b[48;5;3m parser \x1b[48;2;0;0;0m\x1b[38;5;8m · ");
+    // A bad name is refused before the session exists too: it is never
+    // shown, so nothing could be saved that would not load back.
+    tui.send(b":name .hidden\r");
+    // The error is reported, and the badge still carries the name that was
+    // good: the failed name reached neither the record nor the screen.
+    tui.until("InvalidName");
+    tui.until("\x1b[38;2;0;0;0m\x1b[48;5;3m parser \x1b[48;2;0;0;0m");
+    tui.turn("one", "first reply");
+    let sessions = tmp.path().join("state/harness/sessions");
+    let path = session_path(tmp.path());
+    // The name was written beside the log, with the date it began.
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "parser");
+    assert!(meta["created_ms"].as_u64().unwrap() > 0);
+    assert!(
+        !fs::read_to_string(path.join("conversation.jsonl"))
+            .unwrap()
+            .contains("parser"),
+        "the name must stay out of the log the model sees"
+    );
+    // `:name` renames now, with a note; the status line and the title
+    // follow. The title is written before the note of the same redraw.
+    tui.send(b":name planning\r");
+    tui.until("\x1b]2;harness \u{b7} planning\x07");
+    tui.until("name planning");
+    // A name with spaces is the rest of the line.
+    tui.send(b":name MiMo V2.6 Pro [EXPENSIVE]\r");
+    tui.until("\x1b]2;harness \u{b7} MiMo V2.6 Pro [EXPENSIVE]\x07");
+    tui.until("name MiMo V2.6 Pro [EXPENSIVE]");
+    // Clearing takes the badge and the title back to plain.
+    tui.send(b":name\r");
+    tui.until("\x1b]2;harness\x07");
+    tui.until("name cleared");
+    // An invalid name is refused, and changes nothing.
+    tui.send(b":name .hidden\r");
+    tui.until("InvalidName");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(path.join("meta.json")).unwrap())
+            .unwrap()["name"],
+        Value::Null
+    );
+    tui.send(b":name final\r");
+    tui.until("\x1b]2;harness \u{b7} final\x07");
+    tui.until("name final");
+    tui.turn("two", "second reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    // The picker shows the name, and the renamed session resumes by name.
+    let mut picker = Pty::start(tmp.path(), &[]);
+    picker.until(READY);
+    picker.idle();
+    picker.send(b":resume\r");
+    picker.until(&format!(
+        " 1  final  {}  {}  ~  fixture",
+        &session_id(&path)[..8],
+        today()
+    ));
+    picker.idle();
+    // Resuming keeps the name: a second name on it replaces the first.
+    picker.send(b":resume 1\r");
+    // The resumed session's name is back in the title and the badge.
+    picker.until("\x1b]2;harness \u{b7} final\x07");
+    picker.until("first reply");
+    picker.send(b":name again\r");
+    picker.until("\x1b]2;harness \u{b7} again\x07");
+    picker.until("name again");
+    picker.turn("three", "third reply");
+    picker.send(b"\x04");
+    picker.finish(0);
+    let records = log(&path);
+    assert!(
+        records
+            .iter()
+            .any(|record| record["message"]["content"] == "three"),
+        "the rename must not start a new session"
+    );
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "again");
+    // `--name` renames a session that already exists, as the UI opens it.
+    let mut renamed = Pty::start(
+        tmp.path(),
+        &["--session-id", &session_id(&path), "--name", "titled"],
+    );
+    renamed.until("\x1b]2;harness \u{b7} titled\x07");
+    renamed.until("third reply");
+    renamed.send(b"\x04");
+    renamed.finish(0);
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "titled");
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
+    assert_eq!(peer.finish().len(), 3);
+}
+
+#[test]
 fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
     let tmp = support::tempdir();
     let output = support::harness(tmp.path()).output().unwrap();
@@ -951,7 +1306,7 @@ fn broken_stream_text_stays_visible_and_is_continued() {
 }
 
 #[test]
-fn reasoning_is_shown_dim_on_request_and_sent_back() {
+fn thinking_is_shown_dim_on_request_and_sent_back() {
     let tmp = support::tempdir();
     let stream = response(
         &(events(&[
@@ -964,14 +1319,43 @@ fn reasoning_is_shown_dim_on_request_and_sent_back() {
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
-    tui.send(b":reasoning\r");
-    tui.until("reasoning shown");
+    tui.send(b":thinking\r");
+    tui.until("thinking shown");
     tui.send(b"think\r");
     tui.until("\x1b[38;5;8mweighing options");
     tui.until("chosen answer");
     tui.idle();
     // The trace is stored with the assistant message and echoed back on the
     // next request.
+    tui.turn("next", "second reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("weighing options"));
+}
+
+#[test]
+fn hidden_thinking_leaves_one_collapsed_line() {
+    let tmp = support::tempdir();
+    let stream = response(
+        &(events(&[
+            json!({"choices":[{"index":0,"delta":{"reasoning":"weighing options"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"chosen answer"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"reasoning_tokens":4,"total_tokens":110}}),
+        ]) + "data: [DONE]\n\n"),
+    );
+    let peer = Peer::start(vec![stream, chat(None, "second reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(READY);
+    tui.turn("think", "chosen answer");
+    // Hidden by default: the trace never streams; the reply's history keeps
+    // one gray line for the work, with the time the deltas took.
+    assert!(tui.output.contains("thoughts \u{b7} "), "{}", tui.output);
+    assert!(!tui.output.contains("weighing options"), "{}", tui.output);
+    // The trace is still stored with the assistant message and echoed back
+    // on the next request.
     tui.turn("next", "second reply");
     tui.send(b"\x04");
     tui.finish(0);

@@ -1,7 +1,7 @@
 //! The terminal: raw mode, frames, and lending it to another program.
 use super::{
     input::Keys,
-    line::{Line, Style},
+    line::{Line, Style, safe},
     state::State,
     width::columns,
 };
@@ -19,6 +19,7 @@ use std::{
 
 const HIDE: &str = "\x1b[?25l";
 const SHOW: &str = "\x1b[?25h";
+const TITLE: &str = "\x1b]2;";
 const CLEAR_DOWN: &str = "\x1b[J";
 const CLEAR_LINE: &str = "\x1b[K";
 const RESET: &str = "\x1b[0m";
@@ -50,6 +51,8 @@ pub(super) struct Terminal {
     lost: Option<Error>,
     /// The size at the last draw.
     size: (u16, u16),
+    /// The window title at the last draw; written only when it changes.
+    title: String,
     pub(super) colors: Colors,
     pub(super) keys: Keys,
 }
@@ -60,6 +63,7 @@ impl Terminal {
             column: 0,
             lost: None,
             size: (0, 0),
+            title: String::new(),
             colors,
             keys: Keys::default(),
         };
@@ -89,6 +93,17 @@ impl Terminal {
     pub(super) fn draw(&mut self, state: &mut State) -> Result<()> {
         if let Some(error) = self.lost {
             return Err(error);
+        }
+        // The name in the window title is how a pane is found when the
+        // status line is not visible; an unnamed session resets it. Written
+        // only when it changes, so no redraw the terminal does not need.
+        let title = match state.meta.name.as_deref() {
+            Some(name) => format!("harness \u{b7} {name}"),
+            None => "harness".into(),
+        };
+        if title != self.title {
+            show(&format!("{TITLE}{}\x07", safe(&title)))?;
+            self.title = title;
         }
         let (width, height) = size()?;
         self.size = (width, height);
@@ -219,15 +234,26 @@ impl Drop for Terminal {
         restore();
     }
 }
-/// Each span in its style's color. A set background fills the row.
+/// Each span in its style's color. A set background fills the row; a
+/// `Style::Name` span carries its own background instead, the accent, with
+/// the text in the background color: the badge is set on top of it, so it
+/// keeps the row's shade of the accent. With a `default` background the
+/// badge has no background color to name in, and a `default` accent none
+/// to fill with: both read in the foreground plain.
 fn print(frame: &mut String, line: &Line, colors: &Colors) {
     let background = colors.background != Color::Default;
+    // Back to the row's own background: the terminal's default when the
+    // configuration sets none.
+    let fill = |frame: &mut String| match background {
+        true => color(frame, 48, colors.background),
+        false => frame.push_str("\x1b[49m"),
+    };
     if background {
         color(frame, 48, colors.background);
     }
     for (style, text) in &line.0 {
         let foreground = match style {
-            Style::Plain | Style::Bold => colors.foreground,
+            Style::Plain | Style::Bold | Style::Name => colors.foreground,
             Style::Gray => colors.gray,
             Style::Accent => colors.accent,
         };
@@ -235,6 +261,12 @@ fn print(frame: &mut String, line: &Line, colors: &Colors) {
         match style {
             Style::Bold => {
                 let _ = write!(frame, "\x1b[1m{text}\x1b[22m");
+            }
+            Style::Name if background && colors.accent != Color::Default => {
+                color(frame, 38, colors.background);
+                color(frame, 48, colors.accent);
+                frame.push_str(text);
+                fill(frame);
             }
             _ => frame.push_str(text),
         }
@@ -256,9 +288,18 @@ fn color(frame: &mut String, layer: u8, color: Color) {
 pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
     pub(super) fn new(text: &str) -> Result<Self> {
+        Self::from_parts(&[text.as_bytes()])
+    }
+    /// A temporary file holding `parts` in order: the header text, then the
+    /// raw command output.
+    pub(super) fn from_parts(parts: &[&[u8]]) -> Result<Self> {
         let temp =
             Self(std::env::temp_dir().join(format!("harness-{}.md", crate::file::random()?)));
-        crate::file::create_file(&temp.0, text.as_bytes())?;
+        let mut bytes = Vec::new();
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        crate::file::create_file(&temp.0, &bytes)?;
         Ok(temp)
     }
 }

@@ -69,7 +69,7 @@ also send `prompt_cache_key`, the same hash of the session path.
 ## Terminal UI
 
 ```text
-harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID]
+harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID] [--name TEXT]
 ```
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
@@ -78,37 +78,57 @@ printed a whole line at a time and the terminal wraps them. On resize, the
 redraw assumes the terminal rewraps lines, as most do. Wide characters take
 two columns, by Unicode 16; emoji sequences are counted one character at a time. Two blank lines go
 before each turn; a reply keeps at most one in a row. A turn shows the prompt
-after `›`, the reply, and each command as `$ COMMAND`, then its line count (and
-any exit code but 0), then its last 3 lines after `│`. It ends with a line in
+after `›`, the reply, and each call. With `command_descriptions` on, the model
+describes a call in one short sentence, shown in place of the command: `:tool 3
+rename the plan file · 1.2s · exit 1 · 4 lines`; off, the command's first line
+is shown, with ` …` when the command goes on. `:tool N` leads, so the record is
+the first thing to open; then what happened: the exit code or status, how long
+it took, and its line count. A command's output itself is never printed to the
+chat; `:tool` opens it. A status other than success, and a nonzero exit, need
+attention. A running call shows its text and time so far.
+
+Thinking is hidden by default (`:thinking`): a reply that thought still shows
+one gray line where it happened, `thoughts · 2m34s`, timing its streamed
+deltas from first to last; a reply replayed from the log shows `thoughts`
+alone, with no time a log keeps. Shown thinking streams the trace in gray, as
+it arrives, and then no extra line goes out.
+
+It ends with a line in
 accent that gives how it ended if not well (`cancelled`, `failed: NAME`), time
 taken, tokens in and out, encode and decode speed, and cost: `3.2s · 850 in,
 136 out · 800/s enc, ~45/s dec · $0.00583`. A speed shows when known, a
 measured one only after a second of output. Tokens count in thousands, even
 past a million (`1200k`). A cost shows in cents from one cent (`$0.12`), else to
-three digits. A running command shows its time so far.
+three digits.
 
-The status line shows messages, then the profile and effort, context use
-(`1.1k/10k ctx`: the last response's tokens against the profile's
-`context_tokens`), total cost, activity with its time, and `HTTP allowed` when
-`allow_http` is on. On a narrow terminal it drops the Ctrl-C hint, then the
-profile, then cost, then context. `~` marks a number the harness worked out
-itself: a cost estimated from the profile's `cost` rates, or a rate measured
-from the stream. Until the first prompt is sent, the empty prompt lists the
-main keys; the `›` is gray while a turn runs. On exit the UI prints the command
-that resumes the session.
+The status line shows messages, then the session's own name when it has one
+(` parser ` in the foreground color on the accent background, before the
+profile), then the profile and effort, context use (`1.1k/10k ctx`: the last
+response's tokens against the profile's `context_tokens`), total cost, activity
+with its time, and `HTTP allowed` when `allow_http` is on. The name is dropped
+last, so a narrow terminal still shows it: after that go the Ctrl-C hint, the
+profile, cost, and context, in that order. `~` marks a number the harness
+worked out itself: a cost estimated from the profile's `cost` rates, or a rate
+measured from the stream. The name is also the window title, `harness · name`,
+which names a pane even where the status line is scrolled away. Until the first
+prompt is sent, the empty prompt lists the main keys; the `›` is gray while a
+turn runs. On exit the UI prints the command that resumes the session.
 
 The UI uses four colors (`colors` in the config): the background; foreground
-for replies, prompts, and commands; gray for output, reasoning, notes, and the
-status line; and accent for the `›` and `$` markers, the line that ends a turn,
-and whatever needs attention: a failed command or turn, an approval question,
-errors, activity.
+for replies, prompts, each call's description or command, and the name badge's
+text; gray for output, thinking, notes, and the status line; and accent for
+the `›`, `$`, and `:tool` markers, the line that ends a turn, the name badge's
+background, and whatever needs attention: a failed command or turn, an approval
+question, errors, activity. A `default` accent has no color to fill with, so
+the badge reads as foreground text instead.
 
 | Key | Action |
 | --- | --- |
-| Enter / Shift-Enter | Send / newline |
+| Enter / Shift-Enter | Send, or queue while a turn runs / newline |
 | Esc | Edit the conversation and the prompt in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move a line, or step through sent prompts |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
+| Ctrl-Z / Ctrl-Shift-Z | Take back the last change to the prompt / put it back |
 | Ctrl-C | Cancel the turn; else clear the prompt; else exit |
 | Ctrl-D on an empty prompt | Exit |
 
@@ -118,16 +138,40 @@ kitty, WezTerm, foot); elsewhere it is plain Enter. A prompt that starts with
 `:` is a command; Tab completes it. Commands are not echoed: one that changes
 a setting confirms it in a note, such as `effort high`.
 
+Ctrl-Z takes back the last change to the prompt; Ctrl-Shift-Z puts it back.
+Redo needs the kitty protocol, since most terminals send Ctrl-Shift-Z as
+Ctrl-Z. A change is one step whatever made it: typing or erasing since the
+last step, a paste, a snippet Tab, a word deletion, a recalled prompt, or the
+text an editor returned. A new change forgets what was taken back, and a sent
+prompt is not taken back at all.
+
+Tab also inserts a snippet: a word ending at the cursor and starting with `$`
+is replaced by a file's text. A path starts with `/`, `~/`, or `./` (the last
+two from `$HOME` and the working directory); any other `$` word is a name
+looked up in the config's `snippets` paths, in order. One match inserts the
+file, trailing newlines dropped; several extend the word to their common
+prefix and list themselves. No match leaves the word, so a snippet name you
+never defined stays literal. In prose, `$x` is inert unless you press Tab.
+
+While a turn runs, Enter queues the prompt instead of sending it: it waits
+above the prompt as `» text`, and the turn takes it at its next pause — after
+the reply being written and the commands it ran, before the next request — so
+the model answers it in the same turn. A turn that ends before taking it — it
+finished, was cancelled, or failed — puts it back into the prompt, ready to
+edit or send. A compaction takes none of them: they go in after it. The queue
+holds 64 prompts, 256 KiB in all.
+
 | Command | Action |
 | --- | --- |
 | `:new` | New session in the current directory |
+| `:name [TEXT]` | Name this session (the whole rest of the line), or clear the name |
 | `:profile [TEXT]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
-| `:resume [N]` | Open session N, or list the 64 newest |
+| `:resume [N]` | Open session N, or list the 64 newest (`N name id date cwd model`) |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
 | `:compact [TEXT]` | Compact now, with TEXT as the prompt, else the compaction prompt (see Compaction) |
-| `:out [N]` | Show all of command output N (default: the last) in `$PAGER` |
-| `:reasoning` | Show or hide reasoning (hidden by default) |
+| `:tool [N]` | Show tool call N's record (default: the last) in `$PAGER` |
+| `:thinking` | Show or hide thinking (hidden by default) |
 | `:help`, `:q` | Help, quit |
 
 Esc opens the whole conversation, prompt last, as blocks. Each block starts
@@ -140,10 +184,10 @@ list the files
 ::: assistant 2
 Looking.
 
-::: shell {"cwd":"src"}
+::: shell {"timeout_s":30}
 ls
 
-::: result 3 -- :out 0
+::: result 3 -- :tool 0
 exit 0
 
 notes.txt
@@ -153,17 +197,17 @@ notes.txt
 
 `N` ties a block to the message it came from; blocks you add have none. The
 kinds are `system` (read-only), `user`, `compact` (a compaction prompt),
-`resume` (the prompt that goes on after one), `reasoning`, `assistant`,
-`shell`, `result`, and `prompt`. Reasoning, text, and shell blocks in that order
+`resume` (the prompt that goes on after one), `thinking`, `assistant`,
+`shell`, `result`, and `prompt`. Thinking, text, and shell blocks in that order
 form one reply, numbered on its first block; a block with another number starts
 a new one. Each result answers the oldest shell block without one. A shell
-block's arguments are its call's as a JSON object, without the command and a `.`
-cwd. Change, delete, or add blocks; the prompt block comes back to the prompt.
+block's arguments are its call's as a JSON object, without the command.
+Change, delete, or add blocks; the prompt block comes back to the prompt.
 Notes after `--` are ignored. If a line of text could pass for a marker, markers
 get more colons.
 
 Unchanged messages are kept exactly, so the provider's cache still matches up
-to the first change; a changed result is marked `edited`. Responses reasoning
+to the first change; a changed result is marked `edited`. Responses thinking
 is shown as its summary, or empty when hidden: keep or delete it, but it cannot
 be changed. A mistake reopens the text with the problem on top; text without
 blocks, or saved again unchanged, is discarded. During a turn, or before the
@@ -203,6 +247,8 @@ harness recover --session ./s1
   from the current config. Recorded tools never rerun: a call left without a
   result by a stopped process is recorded as `interrupted` and the turn goes on.
 - `--profile`, `--model`, and `--effort` override the config for one call.
+- `--name TEXT` names the session, renaming one that already exists. The name
+  is only ever shown: it is not sent to the provider.
 - `recover` (`--session DIR` or `--session-id ID`) makes a damaged log load
   again. A process that dies while writing can leave a broken last line:
   `recover` copies the log to `damaged-N.jsonl`, drops that line, and prints
@@ -218,11 +264,16 @@ The system message is the instructions, then the working directory, shell, and
 OS. It is built from the session header when the session loads, so it is not
 stored and continuing still matches.
 
-The only tool is `shell` with `command` and optional `cwd` and `timeout_ms`. Its
-description tells the model how calls run and names the default timeout. A
-relative `cwd` starts at the working directory; a missing, empty, or `null` one
-is the working directory. A `null` `timeout_ms` is the default. Every call needs
-a result, in order. Unknown fields and duplicate keys fail.
+The only tool is `shell`: `command`, optional `timeout_s` in whole
+seconds, and, while `command_descriptions` is on, a required `description`. Its
+description tells the model how calls run and names the default timeout.
+`description` is one short sentence the user reads in place of the command, so
+the model writes it for the user; off, the field is neither offered nor
+mentioned, since that work would be invisible, and the command itself is shown.
+A call that still carries one, as an older log may, is accepted. Every call
+runs in the working directory, so a command that needs another directory
+starts with `cd`. A `null` `timeout_s` is the default. Every call needs a
+result, in order. Unknown fields and duplicate keys fail.
 
 A call that cannot run (another tool, bad arguments, or past the 16th in one
 reply) gets an `invalid` result that says why, naming the argument and the bad
@@ -236,7 +287,8 @@ happened and is never sent: `status` (`exited`, `signaled`, `cancelled`,
 `timeout`, `output_limit`, `spawn_failed`, `capture_failed`, `cleanup_failed`,
 `failed`, `interrupted`, `denied`, `declined`, `approval_required`, `not_run`,
 `invalid`, `edited`),
-and when known `exit_code`, `signal`, `output_bytes`, `artifact`, `error`.
+and when known `exit_code`, `signal`, `output_bytes`, `elapsed_ms`,
+`artifact`, `error`.
 
 `--json` prints one JSON object per line, keyed by `type`:
 
@@ -323,11 +375,13 @@ dot.
 | `instructions` | The system prompt file, before the working directory, shell, and OS; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
 | `compact` | The compaction prompt file; built in: [src/prompts/compact.md](src/prompts/compact.md) |
 | `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
+| `snippets` | Dirs and files Tab reads a `$name` from, in order; a dir lists its children (files only); relative paths resolve against the config file |
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off; on, `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy` apply |
 | `idle_timeout_ms` | 120000 (max 600000): longest silence within a response |
-| `command_timeout_ms` | 60000 (max 300000) |
+| `command_timeout_s` | 60 (max 300): default time limit for a shell call |
+| `command_descriptions` | On: the model must describe each call in one short sentence, shown in place of the command; off: the command's first line is shown and the field is dropped from the tool schema |
 | `retry_max`, `retry_base_ms`, `retry_max_ms` | 4 (max 16), 500, 8000 |
 | `colors` | `{"background": "default", "foreground": "default", "gray": 8, "accent": 3}`: `"default"` is the terminal's own, a number 0–255 is a palette entry (it follows the terminal's theme), or `"#rrggbb"` |
 
@@ -412,8 +466,13 @@ was; Esc can delete it.
 ## Sessions
 
 A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the UI)
-with a log, `conversation.jsonl`, and output files, locked to one writer. The log
-starts with `{"type":"session","version":4,...}`, then holds `message`,
+with a log, `conversation.jsonl`, output files, and `meta.json`, locked to one
+writer. `meta.json` holds the session's name and the millisecond it began, and
+nothing else reads it: it is written beside the log, never in it, so a rename
+changes no conversation and the model never sees the name. A missing, foreign,
+or damaged record is simply no name and no date, like `last.json`; a session
+from before the record existed shows `?` for its date and `-` for its name. The
+log starts with `{"type":"session","version":5,...}`, then holds `message`,
 `policy`, and `edit` records. `{"type":"edit","messages":[0,1,{...}]}`
 replaces the conversation: a number keeps that message, in order; an object is
 a new message. A rewind is an edit that keeps the messages before the dropped
@@ -452,5 +511,8 @@ jq -c '[.turn_ms, .event.type, .event.error]' DIR/debug.jsonl # what happened wh
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
 | Debug log line / file | 64 KiB / 2 MiB, two files |
 | UI prompt / sent prompts kept | 256 KiB / 1 MiB |
+| Prompt undo: steps / remembered | 128 / 1 MiB |
+| Snippet Tab: children scanned / names listed | 256 / 64 |
+| Queued prompts | 64 / 256 KiB |
 
 Limits bound work; they are not exact memory or time guarantees.

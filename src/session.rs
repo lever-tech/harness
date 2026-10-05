@@ -1,10 +1,12 @@
-//! One locked append log. Loading history never executes or repairs anything;
-//! only `recover` drops a damaged last line.
+//! One locked append log, and the record that names it. Loading history never
+//! executes or repairs anything; only `recover` drops a damaged last line.
 mod history;
 mod list;
+mod meta;
 
 pub use history::{Entry, History, PolicyRecord, Record};
 pub use list::{Inventory, Listing, header, inventory, valid_id};
+pub use meta::Meta;
 
 use crate::{
     cancel::{self, Flag},
@@ -24,7 +26,7 @@ use std::{
 };
 
 const LOG: &str = "conversation.jsonl";
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
@@ -488,7 +490,7 @@ mod tests {
         let mut assistant = Message::text(Role::Assistant, String::new());
         assistant.tool_calls.push(Call::shell(
             id.into(),
-            r#"{"command":"printf unsafe >> counter","cwd":"."}"#.into(),
+            r#"{"command":"printf unsafe >> counter"}"#.into(),
         ));
         message(session, assistant);
     }

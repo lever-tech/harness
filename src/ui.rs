@@ -5,6 +5,7 @@ mod edit;
 mod input;
 mod line;
 mod prompt;
+mod snippet;
 mod state;
 mod terminal;
 mod width;
@@ -18,6 +19,7 @@ use crate::{
     error::{Error, Result},
     last::Last,
     policy::Approval,
+    queue::Queue,
     session,
     turn::{self, Task},
     wire::Effort,
@@ -29,7 +31,7 @@ use state::{Action, Meta, State};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::mpsc::TryRecvError,
+    sync::{Arc, mpsc::TryRecvError},
     time::{Duration, Instant},
 };
 use terminal::{Temp, Terminal, program, restore};
@@ -41,7 +43,7 @@ const SESSION_LIMIT: usize = 64;
 /// typing that was meant for the prompt cannot answer.
 const GUARD: Duration = Duration::from_millis(400);
 
-fn meta(cfg: &Config) -> Meta {
+fn meta(cfg: &Config, name: Option<&str>) -> Meta {
     let mut head = vec![cfg.name.clone()];
     if let Some(effort) = cfg
         .profile
@@ -53,11 +55,16 @@ fn meta(cfg: &Config) -> Meta {
     Meta {
         profiles: cfg.profiles.clone(),
         efforts: cfg.efforts().to_vec(),
+        name: name.map(str::to_owned),
         // One status part: spaces, not the ` · ` between parts.
         head: head.join(" "),
         context_tokens: cfg.profile.context_tokens.map(|n| n.0.into()),
         cost: cfg.profile.cost,
         http: cfg.file.allow_http,
+        snippets: cfg.file.snippets.clone().unwrap_or_default(),
+        cwd: cfg.cwd.clone(),
+        home: std::env::var_os("HOME").map(PathBuf::from),
+        described: cfg.file.command_descriptions,
     }
 }
 
@@ -71,6 +78,13 @@ struct Ui<'a> {
     cfg: Config,
     config_path: &'a Path,
     sessions: &'a Path,
+    /// The name given at launch, until a turn creates the session and it can
+    /// be written. A name given for a session that already exists is written
+    /// as the session opens.
+    pending: Option<String>,
+    /// The name shown now: the pending one, or the one the session carries.
+    /// Held here, so no redraw re-reads the record beside the log.
+    name: Option<String>,
     /// Where `:profile` and `:effort` record what the next start repeats.
     last_path: &'a Path,
     path: PathBuf,
@@ -80,15 +94,20 @@ struct Ui<'a> {
     listing: Vec<session::Listing>,
     state: State,
     worker: Option<Worker>,
+    /// Prompts sent while a turn runs, shared with its thread.
+    queue: Arc<Queue>,
 }
 
-/// `effort` is the one already applied to `cfg`, kept across profile switches.
+/// `effort` is the one already applied to `cfg`, kept across profile switches;
+/// `name` is the one given on the command line, to write as the session
+/// opens (or as it is created, if it does not exist yet).
 pub fn run(
     cfg: Config,
     config_path: &Path,
     paths: &Paths,
     selected: Option<&Path>,
     effort: Option<Effort>,
+    name: Option<String>,
 ) -> Result<()> {
     let path = match selected {
         Some(path) => crate::file::absolute(path)?,
@@ -98,12 +117,15 @@ pub fn run(
         cfg: cfg.clone(),
         config_path,
         sessions: &paths.sessions,
+        pending: name,
+        name: None,
         last_path: &paths.last,
         path: PathBuf::new(),
         effort,
         listing: Vec::new(),
         state: State::new(Meta::default()),
         worker: None,
+        queue: Arc::new(Queue::default()),
     };
     // Check the session and policy before raw mode, even before the first
     // prompt.
@@ -221,10 +243,21 @@ impl Ui<'_> {
     fn act(&mut self, action: Action, term: &mut Terminal) -> Result<bool> {
         match action {
             Action::None => {}
-            Action::Send(text) => {
-                self.state.user(&text);
-                self.start(Task::Prompt(text))?;
-            }
+            Action::Send(text) => match &self.worker {
+                // A turn holds the model and the session: the prompt waits
+                // for its next pause instead of being refused.
+                Some(_) => match self.queue.push(&text) {
+                    Ok(()) => self.state.queued(&text),
+                    Err(error) => {
+                        self.state.message = error.name().into();
+                        self.state.prompt.set(text);
+                    }
+                },
+                None => {
+                    self.state.user(&text);
+                    self.start(Task::Prompt(text))?;
+                }
+            },
             Action::Run(command) => return Ok(self.run(command, term)),
             Action::Edit => self.edit(term),
             Action::Cancel => self.cancel(),
@@ -233,7 +266,12 @@ impl Ui<'_> {
         Ok(false)
     }
     fn start(&mut self, task: Task) -> Result<()> {
-        let worker = Worker::start(self.cfg.clone(), self.path.clone(), task)?;
+        let worker = Worker::start(
+            self.cfg.clone(),
+            self.path.clone(),
+            task,
+            Arc::clone(&self.queue),
+        )?;
         self.worker = Some(worker);
         self.state.activity = Some("working");
         self.state.since = Some(Instant::now());
@@ -281,6 +319,14 @@ impl Ui<'_> {
                     let elapsed = active.started.elapsed();
                     self.worker = None;
                     self.state.finished(&result, elapsed);
+                    // A turn that ended before taking them gives the prompts
+                    // back, so nothing typed is lost.
+                    self.state.returned(self.queue.take());
+                    // The first turn creates the session; a name given
+                    // before it can be written now.
+                    if self.path.exists() {
+                        self.flush_pending();
+                    }
                     return Ok(true);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -341,7 +387,7 @@ impl Ui<'_> {
         if let Err(error) = self.command(command, term) {
             self.state.message = error.name().into();
         }
-        self.state.meta = meta(&self.cfg);
+        self.state.meta = meta(&self.cfg, self.name.as_deref());
         term.colors = self.cfg.file.colors;
         false
     }
@@ -349,20 +395,21 @@ impl Ui<'_> {
         let number = command.number();
         match (command.name, command.arg) {
             ("help", _) => self.state.note(command::HELP),
-            ("reasoning", _) => {
+            ("thinking", _) => {
                 self.state.reasoning ^= true;
                 let shown = if self.state.reasoning {
                     "shown"
                 } else {
                     "hidden"
                 };
-                self.state.note(&format!("reasoning {shown}"));
+                self.state.note(&format!("thinking {shown}"));
             }
             ("profile", None) => self.profiles(),
             ("effort", None) => self.efforts(),
             ("effort", Some(value)) => self.set_effort(&value)?,
             ("resume", None) => self.sessions()?,
-            ("out", _) => self.page(number, term)?,
+            ("tool", _) => self.page(number, term)?,
+            ("name", arg) => self.set_name(arg.as_deref())?,
             // The rest change the session, which a turn holds.
             _ if self.worker.is_some() => return Err(Error::new("Busy")),
             ("new", _) => self.open(self.cfg.clone(), fresh(self.sessions)?)?,
@@ -401,6 +448,40 @@ impl Ui<'_> {
         self.state.note(&format!("effort {}", effort.label()));
         Ok(())
     }
+    /// Name the session: written beside the log, not in it, so a rename
+    /// changes no conversation and a session from before has none. Before
+    /// the session exists it waits for the first turn to create it.
+    fn set_name(&mut self, name: Option<&str>) -> Result<()> {
+        if let Some(name) = name {
+            session::Meta::check_name(name)?;
+        }
+        match self.path.exists() {
+            true => session::Meta::set_name(&self.path, name)?,
+            // Nothing sent means nothing saved: the name waits for the
+            // session, and the badge shows it already.
+            false => self.pending = name.map(str::to_owned),
+        }
+        self.name = name.map(str::to_owned);
+        self.state.meta.name = self.name.clone();
+        let note = match name {
+            Some(name) => format!("name {name}"),
+            None => "name cleared".into(),
+        };
+        self.state.note(&note);
+        Ok(())
+    }
+    /// Write the name given before the session existed, now that the first
+    /// turn has created it. The date is already there; this adds the name.
+    fn flush_pending(&mut self) {
+        let Some(name) = self.pending.take() else {
+            return;
+        };
+        if let Err(error) = session::Meta::set_name(&self.path, Some(&name)) {
+            // The badge keeps showing it; the message says why it did not
+            // reach the record.
+            self.state.message = error.name().into();
+        }
+    }
     /// Record the profile and explicit effort for the next start. Best
     /// effort: a store that cannot be written does not stop the command.
     fn remember(&mut self) {
@@ -413,17 +494,24 @@ impl Ui<'_> {
         self.state.rewound(count, prompt, history.usage);
         Ok(())
     }
-    /// Show a command's full output in the pager.
+    /// Show a tool call's full record -- input, metadata, and output -- in the
+    /// pager. The output itself is never printed to the chat.
     fn page(&mut self, number: Option<usize>, term: &mut Terminal) -> Result<()> {
-        let number = number.or(self.state.last_artifact);
-        let path = number.map(|number| self.path.join(session::artifact(number)));
-        match path {
-            Some(path) if path.is_file() => {
-                let pager = program(&["PAGER"], "less");
-                term.lend(&mut self.state, &pager, &path, "PagerFailed")
-            }
-            _ => Err(Error::new("NoOutput")),
+        let number = number
+            .or(self.state.last_tool)
+            .ok_or(Error::new("NoOutput"))?;
+        let output = self.path.join(session::artifact(number));
+        if !output.is_file() {
+            return Err(Error::new("NoOutput"));
         }
+        let header = self.state.record(number).unwrap_or("").to_owned();
+        let bytes = crate::file::read_all(
+            std::fs::File::open(&output)?,
+            crate::conversation::OUTPUT_LIMIT,
+        )?;
+        let temp = Temp::from_parts(&[header.as_bytes(), b"\n", &bytes])?;
+        let pager = program(&["PAGER"], "less");
+        term.lend(&mut self.state, &pager, &temp.0, "PagerFailed")
     }
     /// Re-read the configuration and adopt another profile. The working
     /// directory stays with the session; a change of endpoint, model, wire,
@@ -481,7 +569,17 @@ impl Ui<'_> {
             session::History::default()
         };
         cfg.policy()?;
-        self.state.meta = meta(&cfg);
+        // A name given for a session that already exists renames it now; a
+        // session that does not exist yet keeps it until the first turn
+        // creates it, and shows it meanwhile.
+        if existing && let Some(pending) = self.pending.take() {
+            session::Meta::set_name(&path, Some(&pending))?;
+        }
+        self.name = self
+            .pending
+            .clone()
+            .or_else(|| session::Meta::load(&path).and_then(|meta| meta.name));
+        self.state.meta = meta(&cfg, self.name.as_deref());
         self.state.replay(&history.messages, history.usage);
         let new = if existing { "" } else { "new " };
         let id = short(&path.file_name().unwrap_or_default().to_string_lossy());
@@ -497,8 +595,13 @@ impl Ui<'_> {
             return Err(Error::new("NoSessions"));
         }
         for (index, entry) in inventory.entries.iter().enumerate() {
+            // The name it was given, its id, the day it began, where, and
+            // its model. A session from before its record existed has no
+            // name (`-`) and no day (`?`).
+            let name = entry.name.as_deref().unwrap_or("-");
+            let date = entry.created_ms.map(line::date).unwrap_or("?".into());
             let text = format!(
-                "{:>2}  {}  {}  {}",
+                "{:>2}  {name}  {}  {date}  {}  {}",
                 index + 1,
                 short(&entry.id),
                 home(&entry.cwd),

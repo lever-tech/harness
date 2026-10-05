@@ -6,6 +6,7 @@ use crate::{
     error::{Error, Result},
     executor::ShellCall,
     policy::Approval,
+    queue::Queue,
     turn::{self, Event as TurnEvent, Outcome, Sink, Task},
 };
 use std::{
@@ -33,7 +34,7 @@ pub(super) struct Worker {
     pub(super) asking: Option<Asking>,
 }
 impl Worker {
-    pub(super) fn start(cfg: Config, path: PathBuf, task: Task) -> Result<Self> {
+    pub(super) fn start(cfg: Config, path: PathBuf, task: Task, queue: Arc<Queue>) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(8);
         let flag = Arc::new(Flag::new(false));
         let cancel = flag.clone();
@@ -45,6 +46,7 @@ impl Worker {
                 &mut Sink {
                     emit: &mut |event| post(&sender, Message::Event(event)),
                     approve: Some(&mut |request| await_approval(&sender, request, &flag)),
+                    queued: Some(&queue),
                 },
                 &flag,
             );

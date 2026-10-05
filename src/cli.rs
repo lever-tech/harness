@@ -28,7 +28,7 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[(&str, &str, Handler)] = &[
     (
         "",
-        "[--config FILE] [--session DIR | --session-id ID] [--profile NAME] [--model ID] [--effort VALUE]",
+        "[--config FILE] [--session DIR | --session-id ID] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]",
         tui,
     ),
     (
@@ -87,6 +87,9 @@ impl<'a> Invocation<'a> {
             && (self.get("model")).is_none_or(|model| text::valid(model, 256))
             && (self.get("effort")).is_none_or(|effort| Effort::parse(effort).is_some())
             && (self.get("session-id")).is_none_or(session::valid_id)
+            // A name is a label shown as written, like a profile name; an
+            // empty one clears it, which `--name ""` cannot.
+            && (self.get("name")).is_none_or(config::valid_name)
     }
 }
 /// The command whose words start `args`. Bare options open the UI.
@@ -218,6 +221,7 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
         &mut Sink {
             emit: &mut emit,
             approve: None,
+            queued: None,
         },
         &cancel::CANCELLED,
     )?;
@@ -310,7 +314,8 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
         cfg.profile.reasoning_effort = Some(remembered);
         effort = Some(remembered);
     }
-    ui::run(cfg, &path, &paths, session.as_deref(), effort)?;
+    let name = invocation.get("name").map(str::to_owned);
+    ui::run(cfg, &path, &paths, session.as_deref(), effort, name)?;
     Ok(0)
 }
 /// The session `--session` or `--session-id` names, if any.
@@ -462,6 +467,7 @@ mod tests {
             "--session x --session-id y",
             "--session-id a/b",
             "--session-id ..",
+            "--name",
             "--help --json",
         ] {
             assert!(parse(&args(line)).is_err(), "{line}");

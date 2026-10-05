@@ -28,9 +28,11 @@ use std::{
 pub struct ShellCall {
     pub tool_call_id: String,
     pub command: String,
+    /// Shown to the user instead of the command.
+    pub description: String,
     pub cwd: PathBuf,
     pub shell: PathBuf,
-    pub timeout_ms: u32,
+    pub timeout_s: u32,
 }
 /// Runs `call` with only `environment`; stdout and stderr go to `sink`, and
 /// about `keep` bytes from their start and end stay in memory.
@@ -48,7 +50,7 @@ pub fn execute(
         .current_dir(&call.cwd)
         .env_clear()
         .envs(environment.iter().cloned());
-    let deadline = Instant::now() + Duration::from_millis(call.timeout_ms.into());
+    let deadline = Instant::now() + Duration::from_secs(call.timeout_s.into());
     supervise(command, true, sink, (limit, keep), deadline, flag)
 }
 
@@ -92,10 +94,13 @@ pub fn supervise(
         return Ok(capture.end(Status::SpawnFailed, None));
     };
     let mut child = OwnedChild(Some(child));
+    let started = Instant::now();
     let mut status = capture.watch(child.pid(), deadline, flag);
     let exit = child.stop(&mut capture, &mut status)?;
     capture.drain(&mut status);
-    Ok(capture.end(status, Some(exit)))
+    let mut run = capture.end(status, Some(exit));
+    run.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    Ok(run)
 }
 
 /// What a supervised child did, and the start and end of its output.
@@ -105,6 +110,8 @@ pub struct Run {
     pub total: usize,
     /// Newlines in all the output.
     pub lines: usize,
+    /// How long the call took, set once it ends.
+    pub elapsed_ms: u64,
     pub head: Vec<u8>,
     pub tail: Vec<u8>,
 }
@@ -162,6 +169,7 @@ impl Run {
             exit_code: self.exit.and_then(|e| e.code()),
             signal: self.exit.and_then(|e| e.signal()),
             output_bytes: self.total,
+            elapsed_ms: Some(self.elapsed_ms),
             artifact: Some(artifact.into()),
             ..ToolResult::new(self.status)
         };
@@ -170,8 +178,8 @@ impl Run {
             Status::Timeout => {
                 let most = conversation::TIMEOUT_LIMIT;
                 text += &format!(
-                    "\ntime limit {} ms; timeout_ms can be up to {most}",
-                    call.timeout_ms
+                    "\ntime limit {}s; timeout_s can be up to {most}",
+                    call.timeout_s
                 );
             }
             Status::SpawnFailed if !call.cwd.is_dir() => {
@@ -313,6 +321,7 @@ impl Capture<'_> {
             exit,
             total: self.total,
             lines: self.lines,
+            elapsed_ms: 0,
             head: self.head,
             tail: self.tail.into(),
         }

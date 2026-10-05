@@ -1,6 +1,8 @@
 //! One turn: request → check the whole batch → policy → tools → record, until
-//! the model stops calling tools. A broken stream retries or continues from the
-//! text so far; every attempt and decision is reported as an `Event`.
+//! the model stops calling tools. Prompts the user sends while it runs wait in
+//! a queue and go in at the next pause: after a reply and its batch, before
+//! the next request. A broken stream retries or continues from the text so
+//! far; every attempt and decision is reported as an `Event`.
 mod compact;
 mod model;
 mod tools;
@@ -15,7 +17,8 @@ use crate::{
     file,
     http::Client,
     policy::{Approval, Decision, Policy},
-    session::{Auth, Header, Record, Session},
+    queue::Queue,
+    session::{Auth, Header, Meta, Record, Session},
     usage::{Speed, Usage},
 };
 use serde::Serialize;
@@ -42,8 +45,15 @@ pub enum Event {
     Text {
         content: String,
     },
+    /// A prompt the user sent while the turn ran, taken from the queue and
+    /// recorded where it entered the conversation.
+    User {
+        message: Message,
+    },
     Reasoning {
         content: String,
+        /// Since the turn began, when this delta arrived.
+        elapsed_ms: u64,
     },
     /// One HTTP exchange. `retry_ms` is set when another attempt follows;
     /// `speed` when it succeeded.
@@ -102,6 +112,9 @@ pub struct Sink<'a> {
     pub emit: &'a mut dyn FnMut(Event) -> Result<()>,
     /// Without an approver, `ask` ends the turn with `approval_required`.
     pub approve: Option<&'a mut Approve<'a>>,
+    /// Prompts the user sent while the turn runs; `None` in scripted runs,
+    /// which cannot type.
+    pub queued: Option<&'a Queue>,
 }
 
 /// What a run does.
@@ -154,6 +167,9 @@ pub fn run(
     cancel::check(flag)?;
     if created {
         session.start(header)?;
+        // When it began, and the file a :name goes in. Best effort: a
+        // session without it is simply undated and unnamed.
+        let _ = Meta::begin(&path);
     }
     let mut turn = Turn {
         cfg,
@@ -271,26 +287,49 @@ impl Turn<'_, '_> {
             Task::Prompt(prompt) => {
                 self.soft_compact()?;
                 self.record(Message::text(Role::User, prompt.clone()), None)?;
-                let outcome = self.steps()?;
-                if outcome == Outcome::Completed {
-                    self.soft_compact()?;
-                }
-                Ok(outcome)
+                self.converse()
             }
             Task::Compact(text) => {
                 let prompt = text.clone().unwrap_or_else(|| self.compact_prompt.clone());
-                self.compact(prompt)
+                self.compact(prompt)?;
+                // A prompt queued during the compaction goes on in this turn.
+                match self.deliver()? {
+                    true => self.converse(),
+                    false => Ok(Outcome::Completed),
+                }
             }
         }
     }
-    /// Model calls and tool batches until the model stops calling tools.
+    /// Steps until the model stops calling tools and nothing waits. A soft
+    /// compaction runs between turns; a prompt queued during it goes on.
+    fn converse(&mut self) -> Result<Outcome> {
+        loop {
+            let outcome = self.steps()?;
+            if outcome != Outcome::Completed {
+                return Ok(outcome);
+            }
+            self.soft_compact()?;
+            if !self.deliver()? {
+                return Ok(Outcome::Completed);
+            }
+        }
+    }
+    /// Model calls and tool batches until the model stops calling tools and
+    /// nothing waits to go in.
     fn steps(&mut self) -> Result<Outcome> {
         loop {
             cancel::check(self.flag)?;
+            // A prompt sent while the last reply or its commands ran goes in
+            // here: after the batch, before the next request.
+            self.deliver()?;
             let response = self.respond()?;
             let calls = response.message.tool_calls.clone();
             self.record(response.message, response.usage)?;
             if calls.is_empty() {
+                // The turn would end; a queued prompt keeps it going.
+                if self.deliver()? {
+                    continue;
+                }
                 return Ok(Outcome::Completed);
             }
             if self.batch(&calls, &response.replaced)? {
@@ -298,6 +337,28 @@ impl Turn<'_, '_> {
             }
             self.hard_compact()?;
         }
+    }
+    /// Record the prompts the user sent while the turn ran, in the order they
+    /// were sent, so the next request carries them. False when none waited.
+    /// A compaction takes none: its edit would delete them again.
+    fn deliver(&mut self) -> Result<bool> {
+        if self.compacting {
+            return Ok(false);
+        }
+        let Some(queue) = self.sink.queued else {
+            return Ok(false);
+        };
+        let mut delivered = false;
+        // A prompt leaves the queue only once it is recorded, so a failure
+        // gives it back to the prompt instead of losing it.
+        while let Some(text) = queue.first() {
+            self.record(Message::text(Role::User, text), None)?;
+            let message = self.session.history.messages.last().unwrap().clone();
+            (self.sink.emit)(Event::User { message })?;
+            queue.pop();
+            delivered = true;
+        }
+        Ok(delivered)
     }
 
     /// Append the message to the session, then report it.

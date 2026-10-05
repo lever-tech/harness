@@ -14,6 +14,9 @@ pub mod cancel;
 // Text checks and escaping.
 pub mod text;
 
+// Prompts the user sends while a turn runs, taken at its next pause.
+pub mod queue;
+
 // URL-safe base64.
 pub mod base64;
 

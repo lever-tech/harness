@@ -14,8 +14,10 @@ pub const RUN_LIMIT: usize = 16;
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub const COMMAND_LIMIT: usize = 60 * 1024;
-/// The longest time limit a call may ask for.
-pub const TIMEOUT_LIMIT: u32 = 1_800_000;
+/// Bytes of the one-sentence description shown in place of the command.
+pub const DESCRIPTION_LIMIT: usize = 512;
+/// The longest time limit a call may ask for, in seconds.
+pub const TIMEOUT_LIMIT: u32 = 1800;
 /// Bytes of the reason an `invalid` result gives.
 pub const REASON_LIMIT: usize = 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
@@ -114,25 +116,32 @@ impl Call {
                 ));
             }
         };
-        // A missing or empty cwd is the working directory.
-        let cwd = match take("cwd") {
-            None => ".".into(),
-            Some(Value::String(cwd)) if cwd.is_empty() => ".".into(),
-            Some(Value::String(cwd)) if text::valid(&cwd, 4096) => cwd,
-            Some(Value::String(_)) => {
-                return Err("cwd must be at most 4096 bytes, without NUL".into());
+        let description = match take("description") {
+            None => String::new(),
+            Some(Value::String(description)) if text::valid(&description, DESCRIPTION_LIMIT) => {
+                description
             }
-            Some(other) => return Err(format!("cwd must be a string, not {}", kind(&other))),
+            Some(Value::String(_)) => {
+                return Err(format!(
+                    "description must be 1 to {DESCRIPTION_LIMIT} bytes, without NUL"
+                ));
+            }
+            Some(other) => {
+                return Err(format!(
+                    "description must be a string, not {}",
+                    kind(&other)
+                ));
+            }
         };
-        let timeout_ms = match take("timeout_ms") {
+        let timeout_s = match take("timeout_s") {
             None => None,
             Some(value) => {
-                let ms = (value.as_f64()).filter(|ms| ms.fract() == 0.0);
-                match ms.filter(|ms| (1.0..=TIMEOUT_LIMIT.into()).contains(ms)) {
-                    Some(ms) => Some(ms as u32),
+                let s = (value.as_f64()).filter(|s| s.fract() == 0.0);
+                match s.filter(|s| (1.0..=TIMEOUT_LIMIT.into()).contains(s)) {
+                    Some(s) => Some(s as u32),
                     None => {
                         return Err(format!(
-                            "timeout_ms must be a whole number from 1 to {TIMEOUT_LIMIT}, not {}",
+                            "timeout_s must be a whole number from 1 to {TIMEOUT_LIMIT}, not {}",
                             text::prefix(&value.to_string(), 64)
                         ));
                     }
@@ -141,8 +150,8 @@ impl Call {
         };
         Ok(Arguments {
             command,
-            cwd,
-            timeout_ms,
+            description,
+            timeout_s,
         })
     }
 }
@@ -317,6 +326,9 @@ pub struct ToolResult {
     /// Bytes of output, all kept in `artifact`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub output_bytes: usize,
+    /// Wall-clock milliseconds the call took, when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
     /// The harness error behind `failed`, or why an `invalid` call cannot run.
@@ -333,6 +345,7 @@ impl ToolResult {
             exit_code: None,
             signal: None,
             output_bytes: 0,
+            elapsed_ms: None,
             artifact: None,
             error: None,
         }
@@ -370,14 +383,16 @@ impl ToolResult {
         }
     }
 }
-/// The shell call's arguments; `cwd` is `.` when left out.
+/// The shell call's arguments; a missing `timeout_s` means the default.
 #[derive(Debug)]
 pub struct Arguments {
     pub command: String,
-    pub cwd: String,
-    pub timeout_ms: Option<u32>,
+    /// One sentence shown to the user instead of the command; empty when a
+    /// model left it out.
+    pub description: String,
+    pub timeout_s: Option<u32>,
 }
-const ARGUMENTS: [&str; 3] = ["command", "cwd", "timeout_ms"];
+const ARGUMENTS: [&str; 3] = ["command", "description", "timeout_s"];
 
 pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
@@ -470,23 +485,45 @@ impl Transcript {
         Ok(())
     }
 }
-/// The one tool. `timeout_ms` is the default time limit.
-pub fn shell_schema(timeout_ms: u32) -> Value {
+/// The one tool. `timeout_s` is the default time limit, in seconds.
+/// `described` means the user reads each call's one-sentence description, so
+/// it is required; otherwise the command itself is what the user sees, and
+/// the field is neither offered nor mentioned to the model.
+pub fn shell_schema(timeout_s: u32, described: bool) -> Value {
+    let seen = if described {
+        "The user sees only each call's `description` and its last few lines \
+         of output, never the command, so write the description for the user."
+    } else {
+        "The user sees each command and its last few lines of output."
+    };
+    let command = if described {
+        "Shell code to run, as one string. The user does not see it."
+    } else {
+        "Shell code to run, as one string."
+    };
     let description = format!(
         "Run shell code and get its exit status, then stdout and stderr together. \
          Each call is a new process: cd, variables, and background jobs end with it, \
-         so chain steps with && or set cwd. Stdin is empty and there is no terminal: \
-         use flags that do not ask or page. Calls in one reply run in order, at most \
-         {RUN_LIMIT}. Long output is cut in the middle, and the result names the file \
-         with all of it. This tool can be batched for greater efficency"
+         so chain steps with && and use cd to change directory. Stdin is empty and \
+         there is no terminal: use flags that do not ask or page. Calls in one reply \
+         run in order, at most {RUN_LIMIT}. {seen} Long output is cut in the middle, \
+         and the result names the file with all of it. This tool can be batched for \
+         greater efficency"
     );
+    let mut properties = json!({
+        "command":{"type":"string","description":command},
+        "timeout_s":{"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("Time limit in seconds. Leave out for {timeout_s}.")}
+    });
+    if described {
+        properties["description"] = json!({"type":"string","maxLength":DESCRIPTION_LIMIT,"description":"One short sentence, shown to the user in place of the command: what it does and why, as dense and specific as possible."});
+    }
+    let required = if described {
+        json!(["command", "description"])
+    } else {
+        json!(["command"])
+    };
     json!({"name":"shell","description":description,"parameters":{
-        "type":"object","properties":{
-            "command":{"type":"string","description":"Shell code to run, as one string."},
-            "cwd":{"type":"string","description":"Directory to run in, relative to the working directory. Leave out to use the working directory."},
-            "timeout_ms":{"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("Time limit in milliseconds. Leave out for {timeout_ms}.")}
-        },
-        "required":["command"],"additionalProperties":false
+        "type":"object","properties":properties,"required":required,"additionalProperties":false
     }})
 }
 
@@ -494,33 +531,24 @@ pub fn shell_schema(timeout_ms: u32) -> Value {
 mod tests {
     use super::*;
     #[test]
-    fn a_missing_or_empty_cwd_is_the_working_directory() {
-        for arguments in [r#"{"command":"pwd"}"#, r#"{"command":"pwd","cwd":""}"#] {
-            let args = Call::shell("c".into(), arguments.into())
-                .arguments()
-                .unwrap();
-            assert_eq!(args.cwd, ".");
-        }
+    fn the_arguments_are_the_command_and_an_optional_timeout() {
         let args = |arguments: &str| Call::shell("c".into(), arguments.into()).arguments();
-        let args = |arguments: &str| args(arguments).map(|a| (a.command, a.cwd, a.timeout_ms));
+        let args = |arguments: &str| args(arguments).map(|a| (a.command, a.timeout_s));
         assert_eq!(
-            args(r#"{"command":"ls","cwd":null,"timeout_ms":null}"#),
-            Ok(("ls".into(), ".".into(), None))
+            args(r#"{"command":"ls","timeout_s":null}"#),
+            Ok(("ls".into(), None))
         );
         assert_eq!(
-            args(r#"{"command":"ls","cwd":"src","timeout_ms":5000.0}"#),
-            Ok(("ls".into(), "src".into(), Some(5000)))
+            args(r#"{"command":"ls","timeout_s":30.0}"#),
+            Ok(("ls".into(), Some(30)))
         );
         let long = format!(r#"{{"command":"{}"}}"#, "a".repeat(COMMAND_LIMIT));
         assert!(args(&long).is_ok());
         for (arguments, error) in [
-            (
-                r#"{"command":"pwd","cwd":"\u0000"}"#,
-                "cwd must be at most 4096 bytes, without NUL",
-            ),
+            (r#"{}"#, "command is missing: give shell code as one string"),
             (
                 r#"{"cwd":"."}"#,
-                "command is missing: give shell code as one string",
+                r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout_s"]"#,
             ),
             (
                 r#"{"command":["ls","-la"]}"#,
@@ -531,20 +559,20 @@ mod tests {
                 "command must be 1 to 61440 bytes, without NUL",
             ),
             (
-                r#"{"command":"ls","cwd":1}"#,
-                "cwd must be a string, not a number",
+                r#"{"command":"ls","timeout_s":"60s"}"#,
+                r#"timeout_s must be a whole number from 1 to 1800, not "60s""#,
             ),
             (
-                r#"{"command":"ls","timeout_ms":"60s"}"#,
-                r#"timeout_ms must be a whole number from 1 to 1800000, not "60s""#,
+                r#"{"command":"ls","timeout_s":0}"#,
+                "timeout_s must be a whole number from 1 to 1800, not 0",
             ),
             (
-                r#"{"command":"ls","timeout_ms":0}"#,
-                "timeout_ms must be a whole number from 1 to 1800000, not 0",
+                r#"{"command":"ls","timeout_s":1801}"#,
+                "timeout_s must be a whole number from 1 to 1800, not 1801",
             ),
             (
                 r#"{"command":"ls","dir":"."}"#,
-                r#"unknown argument "dir"; the arguments are ["command", "cwd", "timeout_ms"]"#,
+                r#"unknown argument "dir"; the arguments are ["command", "description", "timeout_s"]"#,
             ),
         ] {
             assert_eq!(args(arguments).unwrap_err(), error, "{arguments}");
@@ -553,8 +581,32 @@ mod tests {
         assert!(args(&long).is_err());
     }
     #[test]
+    fn the_schema_asks_for_descriptions_only_when_they_are_shown() {
+        let described = shell_schema(60, true);
+        let parameters = &described["parameters"];
+        assert_eq!(parameters["required"], json!(["command", "description"]));
+        assert_eq!(
+            parameters["properties"]["description"]["maxLength"],
+            json!(DESCRIPTION_LIMIT)
+        );
+        assert!(
+            described["description"]
+                .as_str()
+                .unwrap()
+                .contains("write the description")
+        );
+        let literal = shell_schema(60, false);
+        let parameters = &literal["parameters"];
+        assert_eq!(parameters["required"], json!(["command"]));
+        assert!(parameters["properties"].get("description").is_none());
+        let text = literal["description"].as_str().unwrap();
+        assert!(!text.contains("description"), "{text}");
+        assert!(text.contains("The user sees each command"), "{text}");
+    }
+
+    #[test]
     fn incremental_transcript_requires_ordered_results_and_globally_unique_ids() {
-        let call = |id: &str| Call::shell(id.into(), r#"{"command":"pwd","cwd":"."}"#.into());
+        let call = |id: &str| Call::shell(id.into(), r#"{"command":"pwd"}"#.into());
         let mut assistant = Message::text(Role::Assistant, String::new());
         assistant.tool_calls = vec![call("one"), call("two")];
         let result = ToolResult::new(Status::NotRun);

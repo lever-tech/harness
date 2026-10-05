@@ -1,6 +1,6 @@
 //! Reading sessions without taking them: the first record alone, and the
 //! newest sessions for the picker.
-use super::{HEADER_LIMIT, Header, LOG, parse_header, read_line, shared};
+use super::{HEADER_LIMIT, Header, LOG, Meta, parse_header, read_line, shared};
 use crate::error::{Error, Result};
 use std::{
     io::BufReader,
@@ -19,12 +19,18 @@ pub fn header(path: &Path) -> Result<Header> {
 }
 
 /// One picker row. Deliberately not a full `Header`: instructions are bounded
-/// but large, and a bounded list must not retain one copy per session.
+/// but large, and a bounded list must not retain one copy per session. The
+/// name and start come from the session's own small record, so a row costs
+/// one bounded read beside the header's.
 pub struct Listing {
     pub id: String,
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub model: String,
+    /// The session's own name, as `:name` set it.
+    pub name: Option<String>,
+    /// When it began, unix milliseconds.
+    pub created_ms: Option<u64>,
 }
 pub struct Inventory {
     pub entries: Vec<Listing>,
@@ -59,12 +65,22 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
     let mut unavailable = 0;
     for (_, id, path) in candidates {
         match header(&path) {
-            Ok(header) => entries.push(Listing {
-                id,
-                path,
-                cwd: header.cwd,
-                model: header.model,
-            }),
+            Ok(header) => {
+                // An unreadable record is no name and no date, never an
+                // unavailable session: the log is what makes one.
+                let (name, created_ms) = match Meta::load(&path) {
+                    Some(meta) => (meta.name, meta.created_ms),
+                    None => (None, None),
+                };
+                entries.push(Listing {
+                    id,
+                    path,
+                    cwd: header.cwd,
+                    model: header.model,
+                    name,
+                    created_ms,
+                });
+            }
             Err(_) => unavailable += 1,
         }
     }

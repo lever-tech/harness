@@ -3,7 +3,8 @@ use super::width::{char_columns, columns};
 use crate::text;
 
 /// What a span is, which picks its color: the text to read, the user's own
-/// words, what surrounds them, and what needs attention.
+/// words, what surrounds them, what needs attention, and the session's name,
+/// which fills its own background.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
     #[default]
@@ -11,6 +12,7 @@ pub enum Style {
     Bold,
     Gray,
     Accent,
+    Name,
 }
 
 /// One terminal line, already escaped, as styled spans.
@@ -107,6 +109,30 @@ pub fn dollars(cost: f64) -> String {
     let decimals = (2 - cost.log10().floor() as i32) as usize;
     let text = format!("{cost:.decimals$}");
     format!("${}", text.trim_end_matches('0'))
+}
+/// The day a session began, `2026-10-04`, in the local time zone, the one
+/// the user reads dates in; `?` for a session from before its record existed,
+/// or a time too far out to hold a date.
+pub fn date(ms: u64) -> String {
+    let zero = || "?".into();
+    let Some(seconds) = i64::try_from(ms / 1000).ok().filter(|s| *s >= 0) else {
+        return zero();
+    };
+    // SAFETY: `localtime_r` writes the broken-down time it is given, and
+    // reads no shared state; the value is copied out before it can change.
+    let local = unsafe {
+        let time = libc::time_t::from(seconds);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&raw const time, &mut tm).is_null() {
+            return zero();
+        }
+        (tm.tm_year, tm.tm_mon, tm.tm_mday)
+    };
+    let (year, month, day) = (i64::from(local.0) + 1900, local.1 + 1, local.2);
+    match year {
+        -9999..=9999 => format!("{year:04}-{month:02}-{day:02}"),
+        _ => zero(),
+    }
 }
 /// `1 line`, `2 lines`.
 pub fn plural(count: usize, word: &str) -> String {
