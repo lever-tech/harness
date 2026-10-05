@@ -80,11 +80,12 @@ two columns, by Unicode 16; emoji sequences are counted one character at a time.
 before each turn; a reply keeps at most one in a row. A turn shows the prompt
 after `›`, the reply, and each call. With `command_descriptions` on, the model
 describes a call in one short sentence, shown in place of the command: `:tool 3
-rename the plan file · 1.2s · exit 1 · 4 lines`; off, the command's first line
-is shown, with ` …` when the command goes on. `:tool N` leads, so the record is
-the first thing to open; then what happened: the exit code or status, how long
-it took, and its line count. A command's output itself is never printed to the
-chat; `:tool` opens it. A status other than success, and a nonzero exit, need
+rename the plan file · 1.2s · exit 1`; off, the command's first line is shown,
+with ` …` when the command goes on. `:tool N` leads, so the record is the first
+thing to open; then what happened: the exit code or status, and how long it
+took. A call under a tenth of a second shows no time, and its full time lives
+in the `:tool` record. A command's output itself is never printed to the chat;
+`:tool` opens it. A status other than success, and a nonzero exit, need
 attention. A running call shows its text and time so far.
 
 Thinking is hidden by default (`:thinking`): a reply that thought still shows
