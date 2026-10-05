@@ -129,10 +129,9 @@ pub struct Profile {
     pub cost: Option<Cost>,
     /// Context window, shown against the last response's tokens.
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
-    /// Compact when a turn ends with the context at least this big.
-    pub compact_soft_tokens: Option<Int<1, 1_000_000_000>>,
-    /// Compact mid-turn, before a request, once the context reaches this.
-    pub compact_hard_tokens: Option<Int<1, 1_000_000_000>>,
+    /// Compact mid-turn, after a batch, once the last response's tokens
+    /// reach this.
+    pub compact_threshold: Option<Int<1, 1_000_000_000>>,
     /// Bytes of each command's output the model reads, from its start and
     /// end; the output file keeps all of it.
     #[serde(default)]
@@ -202,8 +201,6 @@ impl Profile {
         text::valid(&self.model, 256)
             && efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort))
             && self.cost.is_none_or(|cost| cost.valid())
-            && (self.compact_soft_tokens.zip(self.compact_hard_tokens))
-                .is_none_or(|(soft, hard)| soft.0 <= hard.0)
     }
     /// One credential source, and no key over plaintext HTTP unless allowed.
     fn validate_auth(&self, file: &File) -> Result<()> {
@@ -1001,9 +998,7 @@ mod tests {
 
     #[test]
     fn explicit_cwd_is_relative_to_the_file() {
-        let bounds = json!({"compact_soft_tokens": 150_000, "compact_hard_tokens": 100_000});
-        assert_eq!(error(profile(bounds)), "InvalidConfig");
-        let mut file = profile(json!({"context_tokens": 200_000, "compact_soft_tokens": 150_000}));
+        let mut file = profile(json!({"context_tokens": 200_000, "compact_threshold": 150_000}));
         file["cwd"] = json!(".");
         file["compact"] = json!("compact.md");
         let cfg = config(file.clone()).unwrap();

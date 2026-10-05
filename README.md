@@ -363,8 +363,7 @@ dot.
 | `reasoning_efforts` | Allowed efforts, in picker order; `[]` offers none, for a model with no effort setting |
 | `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |
 | `context_tokens` | Context window for the status line, 1–10⁹ |
-| `compact_soft_tokens` | Compact between turns once the last response's tokens reach this, 1–10⁹; unset uses `compact_hard_tokens` |
-| `compact_hard_tokens` | Compact mid-turn once the last response's tokens reach this, 1–10⁹, at least the soft one |
+| `compact_threshold` | Compact mid-turn once the last response's tokens reach this, 1–10⁹; unset never compacts on its own |
 | `command_output_bytes` | Bytes of each command's output the model reads, 1024–1048576; default 32768 |
 | `extra_body` | Object (≤ 4 KiB) merged into the request; may not set fields the harness sets |
 
@@ -451,16 +450,13 @@ no text of its own. Nothing is erased from the log, so the prompt can point
 the model to it. With no user message since the last compaction prompt, there
 is nothing to compact.
 
-Two bounds start one, each on the last response's tokens. Past
-`compact_soft_tokens`, a turn compacts after its last answer, while the cache
-is warm, and again before the next prompt if that did not happen. Past
-`compact_hard_tokens`, a turn compacts in the middle, after a batch of
-results, then sends the `resume` prompt and goes on; a reply that is streaming
-is never cut. Set the hard bound below the model's context minus
-`max_tokens`, with room for one batch of output. A compaction that fails
-changes nothing and reports why, and the turn goes on; it is not retried until
-the next response. One that a crash cut short stays in the conversation as it
-was; Esc can delete it.
+One bound starts one, on the last response's tokens. Past
+`compact_threshold`, a turn compacts after a batch of results, then sends the
+`resume` prompt and goes on; a reply that is streaming is never cut. Set the
+threshold below the model's context minus `max_tokens`, with room for one
+batch of output. A compaction that fails changes nothing and reports why, and
+the turn goes on; it is not retried until the next response. One that a crash
+cut short stays in the conversation as it was; Esc can delete it.
 `:compact` compacts now, and `:rewind` skips compaction prompts.
 
 ## Sessions

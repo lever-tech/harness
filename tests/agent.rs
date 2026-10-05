@@ -1518,76 +1518,40 @@ fn sent(wire: &str, captured: &support::Captured) -> Vec<(String, String)> {
 }
 
 #[test]
-fn compaction_extends_the_cached_request_then_keeps_only_the_summary() {
-    for wire in ["chat_completions", "openai_responses"] {
-        let replies = vec![
-            response(&stream(
-                wire,
-                Some(json!([call(0, "call-1", "echo tool-output")])),
-            )),
-            answer(wire, "first answer"),
-            answer(wire, "the summary"),
-            answer(wire, "second answer"),
-        ];
-        let extra = json!({"wire":wire,"compact":"compact.md","compact_soft_tokens":100});
-        let (tmp, peer) = fixture(replies, extra);
-        fs::write(tmp.path().join("compact.md"), "Summarize.").unwrap();
-        support::succeeded(&run(tmp.path(), "first"));
-        // Text mode: the summary is not the answer.
-        let output =
-            support::output(harness(tmp.path()).args(&turn("config", "session", "second")[..7]));
-        support::succeeded(&output);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "second answer\n",
-            "{wire}"
-        );
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 4, "{wire}");
-        // The compaction request is the one before plus the prompt.
-        assert_prefix_stable(wire, &requests[..3]);
-        let last = sent(wire, &requests[2]).pop().unwrap();
-        assert_eq!(last, ("user".into(), "Summarize.".into()), "{wire}");
-        let mut expected = sent(wire, &requests[0])[..1].to_vec();
-        for (role, text) in [
-            ("user", "Summarize."),
-            ("assistant", "the summary"),
-            ("user", "second"),
-        ] {
-            expected.push((role.into(), text.into()));
-        }
-        assert_eq!(sent(wire, &requests[3]), expected, "{wire}");
-        assert!(!String::from_utf8_lossy(&requests[3].body).contains("first"));
-        let records = records(&tmp.path().join("session/conversation.jsonl"));
-        let edit = records.iter().find(|r| r["type"] == "edit").unwrap();
-        assert_eq!(edit["messages"], json!([0, 5, 6]), "{wire}");
-        assert!(records.iter().any(|r| r["message"]["prompt"] == "compact"));
-    }
-}
-
-#[test]
-fn the_hard_bound_compacts_mid_turn_and_the_resume_prompt_goes_on() {
+fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary() {
     for wire in ["chat_completions", "openai_responses"] {
         let calls = json!([call(0, "call-1", "echo tool-output")]);
         let replies = vec![
             reported(wire, &stream(wire, Some(calls)), 100),
             answer(wire, "the summary"),
-            reported(wire, &stream(wire, None), 10),
+            answer(wire, "after the compaction"),
+            answer(wire, "second answer"),
         ];
         let extra = json!({"wire":wire,"compact":"compact.md","resume":"resume.md",
-            "compact_hard_tokens":100});
+            "compact_threshold":100});
         let (tmp, peer) = fixture(replies, extra);
         fs::write(tmp.path().join("compact.md"), "Summarize.").unwrap();
         fs::write(tmp.path().join("resume.md"), "Go on.").unwrap();
-        let output = run(tmp.path(), "first");
+        // Text mode: the summary is not the answer.
+        let output =
+            support::output(harness(tmp.path()).args(&turn("config", "session", "first")[..7]));
         support::succeeded(&output);
-        assert_eq!(kinds(&output, "compacting"), 1, "{wire}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "after the compaction\n",
+            "{wire}"
+        );
+        support::succeeded(&run(tmp.path(), "second"));
         let requests = peer.finish();
-        assert_eq!(requests.len(), 3, "{wire}");
-        // The compaction request is the one before, its results, and the prompt.
+        assert_eq!(requests.len(), 4, "{wire}");
+        // Each request repeats the one before it, until the edit deletes.
         assert_prefix_stable(wire, &requests[..2]);
+        assert_prefix_stable(wire, &requests[2..]);
+        // The compaction request is the one before, its results, and the prompt.
         let last = sent(wire, &requests[1]).pop().unwrap();
         assert_eq!(last, ("user".into(), "Summarize.".into()), "{wire}");
+        // The turn goes on after the resume prompt, and the second turn
+        // carries none of what the edit deleted.
         let mut expected = sent(wire, &requests[0])[..1].to_vec();
         for (role, text) in [
             ("user", "Summarize."),
@@ -1597,21 +1561,29 @@ fn the_hard_bound_compacts_mid_turn_and_the_resume_prompt_goes_on() {
             expected.push((role.into(), text.into()));
         }
         assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
+        expected.extend([
+            ("assistant".into(), "after the compaction".into()),
+            ("user".into(), "second".into()),
+        ]);
+        assert_eq!(sent(wire, &requests[3]), expected, "{wire}");
         let records = records(&tmp.path().join("session/conversation.jsonl"));
-        assert!(records.iter().any(|r| r["message"]["prompt"] == "resume"));
+        let edit = records.iter().find(|r| r["type"] == "edit").unwrap();
+        assert_eq!(edit["messages"], json!([0, 4, 5]), "{wire}");
+        assert!(records.iter().any(|r| r["message"]["prompt"] == "compact"));
     }
 }
 
 #[test]
 fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
     let wire = "chat_completions";
+    let calls = json!([call(0, "call-1", "echo tool-output")]);
     let replies = vec![
-        answer(wire, "first answer"),
+        reported(wire, &stream(wire, Some(calls)), 100),
         error_reply("400 Bad Request"),
-        answer(wire, "second answer"),
+        answer(wire, "after the failure"),
     ];
-    let (tmp, peer) = fixture(replies, json!({"compact_soft_tokens":100}));
-    // The turn compacts at its end, fails, and still succeeds.
+    let (tmp, peer) = fixture(replies, json!({"compact_threshold":100}));
+    // The turn compacts after the batch, fails, and still succeeds.
     let output = run(tmp.path(), "first");
     support::succeeded(&output);
     assert_eq!(kinds(&output, "compacting"), 1);
@@ -1620,18 +1592,15 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
         compacted.contains(r#""type":"compacted","removed":0,"error":"HttpStatus""#),
         "{compacted}"
     );
-    // A failed compaction is not retried before the next prompt.
-    support::succeeded(&run(tmp.path(), "second"));
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);
-    // Unset `compact` sends the built-in prompt.
+    // Unset `compact` sends the built-in prompt; the failure left the
+    // conversation as it was.
     let prompt = sent(wire, &requests[1]).pop().unwrap().1;
     assert_eq!(prompt, include_str!("../src/prompts/compact.md"));
-    let roles: Vec<_> = sent(wire, &requests[2])
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect();
-    assert_eq!(roles[1..], ["first", "first answer", "second"]);
+    let after = String::from_utf8_lossy(&requests[2].body).into_owned();
+    assert!(after.contains("tool-output"), "{after}");
+    assert!(!after.contains("The context is nearly full"), "{after}");
 }
 
 /// A reply whose answer arrives in one burst measured no rate: the span times
