@@ -223,20 +223,30 @@ impl Read for Response<'_> {
 mod tests {
     use super::*;
     use crate::test_support::{Peer, read_request, response};
-    use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod};
+    use rustls::pki_types::pem::PemObject;
     use std::{io::Write, net::TcpListener, sync::atomic::Ordering, thread, time::Instant};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata");
 
     /// A TLS server for `localhost`, signed by the fixture root.
-    fn acceptor() -> SslAcceptor {
-        let mut tls = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-        tls.set_private_key_file(Path::new(FIXTURES).join("server.key"), SslFiletype::PEM)
+    fn acceptor() -> Arc<rustls::ServerConfig> {
+        let key =
+            rustls::pki_types::PrivateKeyDer::from_pem_file(Path::new(FIXTURES).join("server.key"))
+                .unwrap();
+        let certs = rustls::pki_types::CertificateDer::pem_file_iter(
+            Path::new(FIXTURES).join("server.pem"),
+        )
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
             .unwrap();
-        tls.set_certificate_chain_file(Path::new(FIXTURES).join("server.pem"))
-            .unwrap();
-        tls.check_private_key().unwrap();
-        tls.build()
+        Arc::new(tls)
     }
     fn proxied(var: &str, value: &str, ca: Option<&Path>) -> Client {
         let proxies = Proxies::parse(|name| (name == var).then(|| value.to_owned())).unwrap();
@@ -333,7 +343,8 @@ mod tests {
                 socket
                     .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     .unwrap();
-                let mut stream = tls.accept(socket).unwrap();
+                let connection = rustls::ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
                 let request = read_request_tls(&mut stream);
                 assert!(request.starts_with("POST /v1 HTTP/1.1\r\nhost: localhost:8443\r\n"));
                 stream
@@ -416,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_tls_peer_checks_root_and_hostname() {
+    fn tls_peer_checks_root_and_hostname() {
         for mode in ["trusted", "untrusted", "wrong-host"] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -429,9 +440,11 @@ mod tests {
                 socket
                     .set_write_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
-                let Ok(mut stream) = tls.accept(socket) else {
+                let connection = rustls::ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                if stream.conn.complete_io(&mut stream.sock).is_err() {
                     return false;
-                };
+                }
                 let mut request = Vec::new();
                 let mut byte = [0];
                 while !request.ends_with(b"\r\n\r\n") {
