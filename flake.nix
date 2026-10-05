@@ -14,7 +14,7 @@
           default = pkgs.mkShell {
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.gitMinimal
-              pkgs.pkg-config pkgs.openssl.dev pkgs.openssl.out pkgs.cacert
+              pkgs.cacert
             ];
           };
         });
@@ -27,7 +27,7 @@
             version = "0.0.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            doCheck = false; # integration tests need openssl; not wired here yet
+            doCheck = false; # the binary tests are not wired into the sandbox yet
           };
         });
 

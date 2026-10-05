@@ -10,11 +10,12 @@ Nothing is downloaded at runtime.
 | `rustls` (ring), `rustls-native-certs` | TLS, system roots |
 | `ring` | SHA-256 (PKCE, session IDs), random IDs |
 | `libc` | Files, signals, process groups, the terminal |
-| `openssl` (tests) | Independent TLS peer |
 
-29 crates and about 400k lines of Rust on macOS, down from 174 entries in the
-lock to 56. Most of the rest is `libc` (bindings for every platform), `syn`
-(serde's derive), and `rustls`.
+29 crates and about 400k lines of Rust on macOS, unchanged by the openssl
+removal: the lock holds 48 entries, down from 174 before the dependency cut.
+Most of the rest is `libc` (bindings for every platform), `syn` (serde's
+derive), and `rustls`. Tests compile nothing the release build does not
+already build.
 
 Written here instead, each small and tested on its own:
 
@@ -40,8 +41,11 @@ Notes:
   literal prefixes would be smaller to audit and easier to port; this needs a
   policy format change.
 - `subtle` and `getrandom` remain, pulled in by rustls and ring.
-- On Linux, rustls-native-certs also needs `openssl-probe`, which is in the
-  lock but not yet downloaded here.
+- On Linux, rustls-native-certs also needs `openssl-probe`: certificate paths
+  only, no OpenSSL library.
+- Tests serve TLS from rustls itself (`src/http.rs`), so the suite no longer
+  checks the client against a second TLS implementation. The fixtures and their
+  assertions are unchanged.
 - ChatGPT login follows OpenAI Codex
   [`f45115a`](https://github.com/openai/codex/tree/f45115a13746bca56274551136cb9bc6dbcbf203/codex-rs)
   (not a stable API): device login, own identity, no borrowed credentials.
@@ -51,6 +55,11 @@ Notes:
 All tests, Clippy, and fmt passed offline after the dependency cut. The binary
 tests also pass with `HARNESS_BIN` set to the built binary. Release binary
 3.10 MB (4.47 MB before).
+
+Dropping the openssl test peer (2026-10-05, Linux x86_64, rustc 1.97): fmt,
+Clippy, and all 244 tests pass offline with no system OpenSSL and no pkg-config;
+the lock drops from 56 to 48 entries; the release binary is byte-identical
+(sha256 `181b6e5f`). macOS and the nix `doCheck` path are unverified.
 
 Unverified: Linux, real accounts and billing, real proxies, cancelling a slow
 connect (tests only reach loopback), power loss, large-load memory, grapheme
