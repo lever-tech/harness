@@ -73,6 +73,16 @@ works, and keeps the suite out of a plain build: `nix build .#tests` or
 needs substitutes this machine cannot reach offline, so `nix run` and the
 sandboxed suite are unverified.
 
+The session banner (`lever harness v0.0.0 · <id>` on stdout, the same name in
+the window title and `--version`; `src/lib.rs` `NAME`) (2026-10-06, Linux
+x86_64, rustc 1.97.1): fmt, Clippy, and all 255 tests pass offline in a fresh
+target directory. The hint in the empty prompt now follows whether anything
+is on the screen, not whether a prompt was sent: it shows while the prompt is
+empty and no note, turn, or replayed session has written a line, so typing and
+erasing brings it back. A new session's banner was also read back by hand in a
+pty; a resumed one is covered by the pty suite, which opens a session by
+`--session` and by `--session-id`.
+
 Unverified: Linux, real accounts and billing, real proxies, cancelling a slow
 connect (tests only reach loopback), power loss, large-load memory, grapheme
 editing. No license chosen yet.

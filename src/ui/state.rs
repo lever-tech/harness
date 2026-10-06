@@ -100,8 +100,6 @@ pub struct State {
     /// Set while a turn runs, since `since`.
     pub activity: Option<&'static str>,
     pub since: Option<Instant>,
-    /// Keys are hinted in the empty prompt until the first one is sent.
-    hint: bool,
     asking: Option<Ask>,
     pub reasoning: bool,
     pub usage: UsageTotal,
@@ -159,7 +157,6 @@ impl State {
         Self {
             width: 80,
             height: 24,
-            hint: true,
             meta,
             ..Self::default()
         }
@@ -300,7 +297,6 @@ impl State {
         };
         self.prompt.sent();
         self.prompt.remember(&text);
-        self.hint = false;
         action
     }
     /// Complete the last word of a `:` line. Several matches extend to
@@ -974,7 +970,14 @@ impl State {
                     _ => Line::raw(Style::Plain, text),
                 }),
             );
-            if self.hint && self.prompt.text.is_empty() && self.activity.is_none() {
+            // Keys are hinted in the empty prompt until anything is
+            // written: a note, a replayed session, or a turn all count.
+            if self.prompt.text.is_empty()
+                && self.activity.is_none()
+                && !self.printed
+                && self.out.is_empty()
+                && top.is_empty()
+            {
                 let hint = clip("enter sends · esc edits in $EDITOR · :help", width - 2);
                 rows[waiting] = rows[waiting].clone().and(Style::Gray, hint);
             }
@@ -1755,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn the_empty_prompt_hints_keys_until_the_first_send() {
+    fn the_empty_prompt_hints_keys_until_anything_is_written() {
         let mut ui = state();
         let (live, row, column) = ui.live(10);
         assert_eq!(
@@ -1763,9 +1766,31 @@ mod tests {
             "› enter sends · esc edits in $EDITOR · :help"
         );
         assert_eq!((row, column), (0, 2));
+        // Typing and erasing leaves the prompt as it was, so the hint returns.
+        press(&mut ui, "hi");
+        let (live, _, _) = ui.live(10);
+        assert_eq!(live[0].text(), "› hi");
+        press(&mut ui, "\x08\x08");
+        let (live, _, _) = ui.live(10);
+        assert_eq!(
+            live[0].text(),
+            "› enter sends · esc edits in $EDITOR · :help"
+        );
+        // A sent prompt leaves nothing yet, so the hint stays until a note
+        // or a turn puts something in the scrollback.
         press(&mut ui, "hi\r");
         let (live, _, _) = ui.live(10);
-        assert_eq!(live[0].text(), "› ");
+        assert_eq!(
+            live[0].text(),
+            "› enter sends · esc edits in $EDITOR · :help"
+        );
+        // A note is flushed to the scrollback before the live rows are
+        // drawn, exactly as a real draw does; it takes the hint away.
+        ui.note("a note");
+        assert_eq!(texts(&ui.take()), ["a note"]);
+        let (live, _, _) = ui.live(10);
+        // The status line is the last row `live` returns.
+        assert_eq!(texts(&live), ["", "", "› ", "fast"], "the hint is gone");
     }
 
     #[test]

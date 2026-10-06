@@ -45,6 +45,9 @@ must justify its code, context, and maintenance cost.
   UI has four colors, picked by role (`ui/line.rs` `Style`); add a role
   before a color. A session's own name lives beside its log (`meta.json`),
   never in it: a rename must change no conversation and no request.
+- No placeholder, ever. Anything shown is real: the line that opens a session
+  carries the program, its version, and that session's id (`lib.rs` `NAME`),
+  and the keys hinted in the empty prompt give way as soon as the user writes.
 - One wording. Counts put the number first (`850 in`, `4 lines`,
   `1.1k/10k ctx`); names and states put the name first (`profile work`,
   `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.

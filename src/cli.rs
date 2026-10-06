@@ -161,7 +161,7 @@ pub fn main() -> u8 {
         match args.as_slice() {
             [arg] if arg == "--help" => help(&mut out).map(|()| 0),
             [arg] if arg == "--version" => {
-                writeln!(out, "lh {}", env!("CARGO_PKG_VERSION"))?;
+                writeln!(out, "{}", crate::NAME)?;
                 Ok(0)
             }
             _ => {
