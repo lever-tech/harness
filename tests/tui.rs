@@ -425,10 +425,6 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
         !reopened.output.contains("y runs it once"),
         "history is not a live permission request"
     );
-    assert!(
-        !reopened.output.contains("enter sends"),
-        "a replayed session is something written, so no keys are hinted"
-    );
     reopened.send(b"\x04");
     reopened.finish(0);
     assert_eq!(fs::read(path.join("conversation.jsonl")).unwrap(), original);
@@ -1304,13 +1300,17 @@ fn the_startup_line_names_the_program_its_version_and_the_session() {
     let (name, id) = banner.rsplit_once(" \u{b7} ").unwrap();
     assert_eq!(name, NAME);
     assert_eq!(id.len(), 8);
-    // The empty prompt hints the keys; a draft takes the hint away, and
-    // erasing it brings the hint back.
-    tui.until("enter sends · esc edits in $EDITOR · :help");
+    // The empty prompt is blank, with no placeholder; a draft shows, and
+    // erasing it leaves the prompt blank again.
+    tui.until("\u{203a} ");
     tui.send(b"a draft");
     tui.until("\u{203a} a draft");
     tui.send(b"\x08\x08\x08\x08\x08\x08\x08");
-    tui.until("enter sends · esc edits in $EDITOR · :help");
+    tui.idle();
+    assert!(
+        !tui.output.contains("enter sends"),
+        "the empty prompt never hints keys"
+    );
     tui.send(b"\x04");
     tui.finish(0);
 }
