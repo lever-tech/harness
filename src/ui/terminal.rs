@@ -94,12 +94,13 @@ impl Terminal {
         if let Some(error) = self.lost {
             return Err(error);
         }
-        // The name in the window title is how a pane is found when the
-        // status line is not visible; an unnamed session resets it. Written
-        // only when it changes, so no redraw the terminal does not need.
+        // The session's name in the window title is how a pane is found when
+        // the status line is not visible; an unnamed session shows the program
+        // alone. Written only when it changes, so no redraw the terminal does
+        // not need.
         let title = match state.meta.name.as_deref() {
-            Some(name) => format!("lh \u{b7} {name}"),
-            None => "lh".into(),
+            Some(name) => format!("{} \u{b7} {name}", crate::NAME),
+            None => crate::NAME.into(),
         };
         if title != self.title {
             show(&format!("{TITLE}{}\x07", safe(&title)))?;

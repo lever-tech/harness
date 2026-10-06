@@ -108,6 +108,10 @@ measured one only after a second of output. Tokens count in thousands, even
 past a million (`1200k`). A cost shows in cents from one cent (`$0.12`), else to
 three digits.
 
+A session opens with a line on stdout, so the terminal's own scrollback keeps
+it: `lever harness v0.0.0 · 3f9c1a20`, the program, its version, and this
+session's id. Every value is real; nothing is a placeholder.
+
 The status line shows messages, then the session's own name when it has one
 (` parser ` in the foreground color on the accent background, before the
 profile), then the profile and effort, context use (`1.1k/10k ctx`: the last
@@ -116,10 +120,11 @@ with its time, and `HTTP allowed` when `allow_http` is on. The name is dropped
 last, so a narrow terminal still shows it: after that go the Ctrl-C hint, the
 profile, cost, and context, in that order. `~` marks a number the harness
 worked out itself: a cost estimated from the profile's `cost` rates, or a rate
-measured from the stream. The name is also the window title, `lh · name`,
-which names a pane even where the status line is scrolled away. Until the first
-prompt is sent, the empty prompt lists the main keys; the `›` is gray while a
-turn runs. On exit the UI prints the command that resumes the session.
+measured from the stream. The name is also the window title, `lever harness
+v0.0.0 · name`, which names a pane even where the status line is scrolled away.
+While the prompt is empty and nothing has been written yet — no note, turn, or
+replayed session — it lists the main keys; the `›` is gray while a turn runs.
+On exit the UI prints the command that resumes the session.
 
 The UI uses four colors (`colors` in the config): the background; foreground
 for replies, prompts, each call's description or command, and the name badge's

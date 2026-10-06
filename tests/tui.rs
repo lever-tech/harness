@@ -339,7 +339,13 @@ fn find(output: &str, text: &str) -> Option<usize> {
     }
     plain.find(text).map(|start| ends[start + text.len() - 1])
 }
-const READY: &str = "enter sends";
+/// The program and its version, taken from the crate so the tests follow the
+/// one value the startup line, the window title, and `--version` share.
+const NAME: &str = lh::NAME;
+/// A fresh TUI is ready once its startup line, `NAME · <id>`, is out.
+fn ready() -> String {
+    format!("{NAME} \u{b7} ")
+}
 
 #[test]
 fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
@@ -360,7 +366,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     );
     let original_policy = fs::read(&policy).unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"request\r");
     tui.until("? mkdir once");
     tui.until("timeout 2s");
@@ -412,12 +418,16 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     assert_eq!(statuses, ["exited", "declined", "declined"]);
     let original = fs::read(path.join("conversation.jsonl")).unwrap();
     let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
+    reopened.until(&ready());
     reopened.until("approval completed");
-    reopened.until(READY);
     reopened.idle();
     assert!(
         !reopened.output.contains("y runs it once"),
         "history is not a live permission request"
+    );
+    assert!(
+        !reopened.output.contains("enter sends"),
+        "a replayed session is something written, so no keys are hinted"
     );
     reopened.send(b"\x04");
     reopened.finish(0);
@@ -444,7 +454,7 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
             json!({"version":1,"fallback":"ask","fragments":[]}),
         );
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until(READY);
+        tui.until(&ready());
         tui.send(b"request\r");
         tui.until("y runs it once");
         let path = session_path(tmp.path());
@@ -496,7 +506,7 @@ fn policy_deny_never_offers_an_override() {
         json!({"version":1,"fallback":"deny","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("request", "denied as requested");
     assert!(!tui.output.contains("y runs it once"));
     assert!(!tmp.path().join("never").exists());
@@ -537,7 +547,7 @@ fn literal_command_mode_shows_the_command_and_not_the_description() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("literal", "done");
     assert!(
         find(&tui.output, ":tool 0 printf literal-row").is_some(),
@@ -565,7 +575,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     // Bracketed paste must not submit the embedded newline.
     tui.send(b"\x1b[200~hello\nworld\x1b[201~");
     // Shift-Enter, as the kitty keyboard protocol sends it, adds a newline.
@@ -642,7 +652,7 @@ fn a_prompt_sent_while_a_command_runs_joins_the_turn_at_its_next_request() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"first\r");
     tui.until("$ sleep 1");
     // Enter while the command runs keeps the prompt and shows it waiting.
@@ -700,7 +710,7 @@ fn a_prompt_sent_while_the_model_writes_goes_on_in_the_same_turn() {
     let tmp = support::tempdir();
     configure(tmp.path(), &format!("{endpoint}/model"));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"first\r");
     tui.until("tick");
     // Sent while the reply streams: it waits, then goes on in this turn.
@@ -722,7 +732,7 @@ fn cancel_returns_a_queued_prompt_to_the_prompt() {
     let peer = Peer::start(vec![batch(&[("one", "sleep 10")])]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"first\r");
     tui.until("$ sleep 10");
     tui.send(b"second\r");
@@ -745,7 +755,7 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
         let peer = Peer::start(vec![chat(Some("sleep 10"), "Waiting.")]);
         configure(tmp.path(), &format!("{}/model", peer.url));
         let mut tui = Pty::start(tmp.path(), &[]);
-        tui.until(READY);
+        tui.until(&ready());
         tui.send(b"wait\r");
         tui.until("$ sleep 10");
         thread::sleep(Duration::from_millis(100));
@@ -791,7 +801,7 @@ fn profile_command_switches_models_and_sessions() {
     );
     let sessions = tmp.path().join("state/lh/sessions");
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("one", "first reply");
     tui.send(b":profile\r");
     tui.until("* first");
@@ -827,7 +837,7 @@ fn rewind_drops_the_last_prompt_and_returns_it_for_editing() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b":rewind\r");
     tui.until("NothingToRewind");
     tui.turn("alpha", "alpha reply");
@@ -861,7 +871,7 @@ fn ctrl_z_takes_back_input_without_suspending_and_ctrl_shift_z_puts_it_back() {
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     // A paste is one change; Ctrl-Z in raw mode is a key, never SIGTSTP.
     tui.send(b"\x1b[200~pasted words\x1b[201~");
     tui.until("pasted words");
@@ -903,7 +913,7 @@ fn compact_command_keeps_only_its_prompt_and_the_summary() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b":compact\r");
     tui.until("NothingToCompact");
     tui.turn("alpha", "alpha reply");
@@ -929,7 +939,7 @@ fn escape_edits_the_whole_conversation() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("alpha", "alpha reply");
     tui.turn("beta", "beta reply");
     let editor = tmp.path().join("editor.sh");
@@ -981,14 +991,14 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
     configure(tmp.path(), &format!("{}/model", peer.url));
     let sessions = tmp.path().join("state/lh/sessions");
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("alpha", "alpha reply");
     let first = session_path(tmp.path());
     let cwd = session_cwd(&first);
     // `:new` with a name starts the session named, shown in the title now
     // and written beside the log once the first turn creates it.
     tui.send(b":new planning\r");
-    tui.until("\x1b]2;lh \u{b7} planning\x07");
+    tui.until(&format!("\x1b]2;{NAME} · planning\x07"));
     tui.until("new session");
     tui.turn("beta", "beta reply");
     tui.send(b"\x04");
@@ -1044,12 +1054,12 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
         })),
     );
     let mut root = Pty::start(tmp.path(), &[]);
-    root.until(READY);
+    root.until(&ready());
     root.turn("alpha", "alpha reply");
     root.send(b"\x04");
     root.finish(0);
     let mut outside = Pty::start(tmp.path(), &["--config", other.to_str().unwrap()]);
-    outside.until(READY);
+    outside.until(&ready());
     outside.turn("beta", "beta reply");
     outside.send(b"\x04");
     outside.finish(0);
@@ -1075,7 +1085,7 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
     // cwd under the test's HOME, and its model.
     let day = today();
     let mut picker = Pty::start(tmp.path(), &[]);
-    picker.until(READY);
+    picker.until(&ready());
     picker.idle();
     picker.send(b":resume\r");
     picker.until(&format!(
@@ -1150,12 +1160,12 @@ fn a_name_can_be_given_while_a_call_runs() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"run it\r");
     // The call is running: `:name` is not a change the turn holds.
     tui.until("$ sleep 2");
     tui.send(b":name during\r");
-    tui.until("\x1b]2;lh \u{b7} during\x07");
+    tui.until(&format!("\x1b]2;{NAME} · during\x07"));
     tui.until("name during");
     tui.until("after the call");
     tui.send(b"\x04");
@@ -1179,7 +1189,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
     // The name is in the title and on the badge before anything was sent:
     // the row's background sets its text, and the accent the badge.
-    tui.until("\x1b]2;lh \u{b7} parser\x07");
+    tui.until(&format!("\x1b]2;{NAME} · parser\x07"));
     tui.until("\x1b[48;2;0;0;0m\x1b[39m\x1b[38;2;0;0;0m\x1b[48;5;3m parser \x1b[48;2;0;0;0m\x1b[38;5;8m · ");
     // A bad name is refused before the session exists too: it is never
     // shown, so nothing could be saved that would not load back.
@@ -1205,15 +1215,15 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     // `:name` renames now, with a note; the status line and the title
     // follow. The title is written before the note of the same redraw.
     tui.send(b":name planning\r");
-    tui.until("\x1b]2;lh \u{b7} planning\x07");
+    tui.until(&format!("\x1b]2;{NAME} · planning\x07"));
     tui.until("name planning");
     // A name with spaces is the rest of the line.
     tui.send(b":name MiMo V2.6 Pro [EXPENSIVE]\r");
-    tui.until("\x1b]2;lh \u{b7} MiMo V2.6 Pro [EXPENSIVE]\x07");
+    tui.until(&format!("\x1b]2;{NAME} · MiMo V2.6 Pro [EXPENSIVE]\x07"));
     tui.until("name MiMo V2.6 Pro [EXPENSIVE]");
     // Clearing takes the badge and the title back to plain.
     tui.send(b":name\r");
-    tui.until("\x1b]2;lh\x07");
+    tui.until(&format!("\x1b]2;{NAME}\x07"));
     tui.until("name cleared");
     // An invalid name is refused, and changes nothing.
     tui.send(b":name .hidden\r");
@@ -1224,14 +1234,14 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
         Value::Null
     );
     tui.send(b":name final\r");
-    tui.until("\x1b]2;lh \u{b7} final\x07");
+    tui.until(&format!("\x1b]2;{NAME} · final\x07"));
     tui.until("name final");
     tui.turn("two", "second reply");
     tui.send(b"\x04");
     tui.finish(0);
     // The picker shows the name, and the renamed session resumes by name.
     let mut picker = Pty::start(tmp.path(), &[]);
-    picker.until(READY);
+    picker.until(&ready());
     picker.idle();
     picker.send(b":resume\r");
     picker.until(&format!(
@@ -1243,10 +1253,10 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     // Resuming keeps the name: a second name on it replaces the first.
     picker.send(b":resume 1\r");
     // The resumed session's name is back in the title and the badge.
-    picker.until("\x1b]2;lh \u{b7} final\x07");
+    picker.until(&format!("\x1b]2;{NAME} · final\x07"));
     picker.until("first reply");
     picker.send(b":name again\r");
-    picker.until("\x1b]2;lh \u{b7} again\x07");
+    picker.until(&format!("\x1b]2;{NAME} · again\x07"));
     picker.until("name again");
     picker.turn("three", "third reply");
     picker.send(b"\x04");
@@ -1267,7 +1277,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
         tmp.path(),
         &["--session-id", &session_id(&path), "--name", "titled"],
     );
-    renamed.until("\x1b]2;lh \u{b7} titled\x07");
+    renamed.until(&format!("\x1b]2;{NAME} · titled\x07"));
     renamed.until("third reply");
     renamed.send(b"\x04");
     renamed.finish(0);
@@ -1276,6 +1286,33 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     assert_eq!(meta["name"], "titled");
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
     assert_eq!(peer.finish().len(), 3);
+}
+
+/// The line that opens a session, and the keys hinted in the empty prompt
+/// only until anything is written.
+#[test]
+fn the_startup_line_names_the_program_its_version_and_the_session() {
+    let tmp = support::tempdir();
+    // Nothing is sent, so no request reaches this endpoint.
+    configure(tmp.path(), "http://127.0.0.1:1/model");
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    // The line is the program and its version, then this session's id, on
+    // stdout: no placeholder ever stands in for a value. Nothing is on disk
+    // yet, so the id comes from the line itself.
+    let banner = tui.output.split("\r\n").next().unwrap();
+    let (name, id) = banner.rsplit_once(" \u{b7} ").unwrap();
+    assert_eq!(name, NAME);
+    assert_eq!(id.len(), 8);
+    // The empty prompt hints the keys; a draft takes the hint away, and
+    // erasing it brings the hint back.
+    tui.until("enter sends · esc edits in $EDITOR · :help");
+    tui.send(b"a draft");
+    tui.until("\u{203a} a draft");
+    tui.send(b"\x08\x08\x08\x08\x08\x08\x08");
+    tui.until("enter sends · esc edits in $EDITOR · :help");
+    tui.send(b"\x04");
+    tui.finish(0);
 }
 
 #[test]
@@ -1299,7 +1336,7 @@ fn broken_stream_text_stays_visible_and_is_continued() {
     let peer = Peer::start(vec![partial, chat(None, "recovered reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"first\r");
     tui.until("provisional-only");
     tui.until("recovered reply");
@@ -1324,7 +1361,7 @@ fn thinking_is_shown_dim_on_request_and_sent_back() {
     let peer = Peer::start(vec![stream, chat(None, "second reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b":thinking\r");
     tui.until("thinking shown");
     tui.send(b"think\r");
@@ -1354,7 +1391,7 @@ fn hidden_thinking_leaves_one_collapsed_line() {
     let peer = Peer::start(vec![stream, chat(None, "second reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("think", "chosen answer");
     // Hidden by default: the trace never streams; the reply's history keeps
     // one gray line for the work, with the time the deltas took.
@@ -1398,7 +1435,7 @@ fn profile_default_and_effort_command_change_requests() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("one", "one reply");
     tui.send(b":effort\r");
     tui.until("* medium");
@@ -1460,7 +1497,7 @@ fn effort_flag_overrides_the_profile_default() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &["--effort", "high"]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("one", "flagged reply");
     tui.send(b"\x04");
     tui.finish(0);
@@ -1507,7 +1544,7 @@ fn effort_allowlist_bounds_the_list_and_cost_uses_cache_rates() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.send(b"one\r");
     // 600 uncached * 1 + 400 read * 0.5 + 100 out * 2 = $0.001.
     tui.until("~$0.001");
@@ -1556,7 +1593,7 @@ fn provider_reported_cost_is_displayed_and_persists() {
     // Provider-reported cost wins over the profile's local rates.
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(READY);
+    tui.until(&ready());
     tui.turn("one", "· $0.0042");
     tui.send(b"\x04");
     tui.finish(0);

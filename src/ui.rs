@@ -96,6 +96,8 @@ struct Ui<'a> {
     worker: Option<Worker>,
     /// Prompts sent while a turn runs, shared with its thread.
     queue: Arc<Queue>,
+    /// The first `open` is the startup line on stdout; later ones are notes.
+    opened: bool,
 }
 
 /// `effort` is the one already applied to `cfg`, kept across profile switches;
@@ -126,6 +128,7 @@ pub fn run(
         state: State::new(Meta::default()),
         worker: None,
         queue: Arc::new(Queue::default()),
+        opened: false,
     };
     // Check the session and policy before raw mode, even before the first
     // prompt.
@@ -137,6 +140,11 @@ pub fn run(
         restore();
         eprintln!("lh: InternalFailure");
     }));
+    // The line that opens a session, on stdout before the UI takes the
+    // screen, so the terminal's own scrollback keeps it: the program, its
+    // version, and this session.
+    let banner = format!("{} · {}\n", crate::NAME, ui.id());
+    crate::output::text(&mut io::stdout(), &banner)?;
     let result = ui.terminal();
     std::panic::set_hook(previous_hook);
     // Nothing sent means nothing saved: name only a session that exists.
@@ -581,12 +589,22 @@ impl Ui<'_> {
             .or_else(|| session::Meta::load(&path).and_then(|meta| meta.name));
         self.state.meta = meta(&cfg, self.name.as_deref());
         self.state.replay(&history.messages, history.usage);
-        let new = if existing { "" } else { "new " };
-        let id = short(&path.file_name().unwrap_or_default().to_string_lossy());
-        let cwd = home(&cfg.cwd);
-        self.state.note(&format!("{new}session {id} · {cwd}"));
+        // The first open already printed this on stdout as the startup
+        // line; a later one is a note, since the UI owns the screen by then.
+        if std::mem::replace(&mut self.opened, true) {
+            let new = if existing { "" } else { "new " };
+            let id = path.file_name().unwrap_or_default().to_string_lossy();
+            let cwd = home(&cfg.cwd);
+            self.state
+                .note(&format!("{new}session {} · {cwd}", short(&id)));
+        }
         (self.cfg, self.path) = (cfg, path);
         Ok(())
+    }
+    /// This session's id, as the startup line and the notes show it.
+    fn id(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        short(&name)
     }
     /// Start a session here, optionally named. Nothing is written yet, so
     /// the name waits for the first turn, like `:name` before one.
