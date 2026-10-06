@@ -1,5 +1,5 @@
 {
-  description = "Native agent harness — Rust development environment";
+  description = "Lever Harness — Rust development environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/c043004d1c6985732bcc1cbc5a9c9aecbbb4e0f0";
 
@@ -8,6 +8,20 @@
       systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
+      # The build artifact, built hermetically with vendored-by-lockfile deps.
+      # `meta.mainProgram` is what `nix run` execs. Tests are off unless a
+      # build asks for them: they spawn the binary and bind loopback, which
+      # the sandbox allows.
+      lh = system: doCheck:
+        (pkgsFor system).rustPlatform.buildRustPackage {
+          pname = "lh";
+          version = "0.0.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          inherit doCheck;
+          meta.mainProgram = "lh";
+          __darwinAllowLocalNetworking = true;
+        };
     in {
       devShells = forAll (system:
         let pkgs = pkgsFor system; in {
@@ -19,22 +33,18 @@
           };
         });
 
-      # The build artifact, built hermetically with vendored-by-lockfile deps.
-      packages = forAll (system:
-        let pkgs = pkgsFor system; in {
-          default = pkgs.rustPlatform.buildRustPackage {
-            pname = "harness";
-            version = "0.0.0";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            doCheck = false; # the binary tests are not wired into the sandbox yet
-          };
-        });
+      # `nix build` and `nix profile install` take the binary, `nix run` runs
+      # it, and `nix build .#tests` runs the suite as part of the build.
+      packages = forAll (system: {
+        default = lh system false;
+        tests = lh system true;
+      });
 
       # Checks are derivations: content-hashed and cached in the store.
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
-          fmt = pkgs.runCommand "harness-fmt-check" {
+          tests = lh system true;
+          fmt = pkgs.runCommand "lh-fmt-check" {
             nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
           } ''
             cp -r ${./.} source

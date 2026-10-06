@@ -161,6 +161,8 @@ pub struct UsageTotal {
     pub cached: u64,
     /// Recorded explicit cache writes; totals only.
     pub cache_write: u64,
+    /// Recorded reasoning output; totals only.
+    pub reasoning: u64,
     pub last: Option<Usage>,
     /// Every response so far reported usage, and the sums did not overflow.
     pub complete: bool,
@@ -177,6 +179,7 @@ impl Default for UsageTotal {
             completion: 0,
             cached: 0,
             cache_write: 0,
+            reasoning: 0,
             last: None,
             complete: true,
             cost_usd: Some(0.0),
@@ -202,12 +205,15 @@ impl UsageTotal {
             self.cached.checked_add(usage.cached_tokens.unwrap_or(0)),
             self.cache_write
                 .checked_add(usage.cache_write_tokens.unwrap_or(0)),
+            self.reasoning
+                .checked_add(usage.reasoning_tokens.unwrap_or(0)),
         ) {
-            (Some(prompt), Some(completion), Some(cached), Some(cache_write)) => {
+            (Some(prompt), Some(completion), Some(cached), Some(cache_write), Some(reasoning)) => {
                 self.prompt = prompt;
                 self.completion = completion;
                 self.cached = cached;
                 self.cache_write = cache_write;
+                self.reasoning = reasoning;
             }
             _ => self.complete = false,
         }
@@ -308,6 +314,23 @@ mod tests {
         let inconsistent = usage(10, 1, Some(6), Some(6)).sanitize();
         assert_eq!(inconsistent.cached_tokens, None);
         assert_eq!(inconsistent.cache_write_tokens, None);
+    }
+
+    #[test]
+    fn reasoning_tokens_sum_over_a_turn() {
+        let usage = |reasoning| Usage {
+            prompt_tokens: 10,
+            completion_tokens: 100,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: reasoning,
+            cost_usd: None,
+        };
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(Some(60))));
+        total.add(Some(usage(None)));
+        total.add(Some(usage(Some(20))));
+        assert_eq!(total.reasoning, 80);
     }
 
     #[test]

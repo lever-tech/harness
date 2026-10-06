@@ -176,6 +176,36 @@ impl Session {
         self.failed = false;
         Ok(())
     }
+    /// The next turn's number: one past the turns this session already ran,
+    /// counted from the debug log so a process that restarts goes on
+    /// numbering. A log that cannot be read simply starts the count again.
+    pub fn turns(&self) -> u64 {
+        let read = |name| -> Option<Vec<u8>> {
+            let file = self.dir.file(name, Open::Read).ok()?;
+            file::read_all(file, DEBUG_LIMIT as usize).ok()
+        };
+        // Only a line that parses and says `started` counts: a damaged line,
+        // or one that merely mentions the word, never moves a turn number.
+        let count = |bytes: Vec<u8>| {
+            String::from_utf8(bytes).map_or(0, |text| {
+                text.lines()
+                    .filter(|line| line.contains("\"started\""))
+                    .filter(|line| {
+                        json::value(line.as_bytes())
+                            .ok()
+                            .is_some_and(|line| line["event"]["type"] == "started")
+                    })
+                    .count() as u64
+            })
+        };
+        // The whole history, older file first: a rotation must not restart it.
+        let turns: u64 = [DEBUG_OLD, DEBUG]
+            .into_iter()
+            .filter_map(read)
+            .map(count)
+            .sum();
+        turns + 1
+    }
     /// Best effort: the debug log never stops a turn. Oversized lines are dropped.
     pub fn debug(&mut self, value: &impl Serialize) {
         let _ = self.try_debug(value);
@@ -923,6 +953,33 @@ mod tests {
         session.log.set_len(HISTORY_LIMIT as u64 + 1).unwrap();
         drop(session);
         assert_eq!(read(&path).err().unwrap().name(), "HistoryLimit");
+    }
+
+    #[test]
+    fn turns_are_numbered_across_processes_and_rotations() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        assert_eq!(session.turns(), 1, "a fresh session runs turn 1");
+        session.debug(&json!({"event":{"type":"started"}}));
+        assert_eq!(session.turns(), 2);
+        // Another process goes on numbering, not back to one.
+        drop(session);
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.debug(&json!({"event":{"type":"started"}}));
+        assert_eq!(session.turns(), 3);
+        // A rotated turn still counts: both files are read.
+        drop(session);
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.dir.rename(DEBUG, DEBUG_OLD).unwrap();
+        assert_eq!(session.turns(), 3);
+        session.debug(&json!({"event":{"type":"started"}}));
+        assert_eq!(session.turns(), 4);
+        // A line that is not a turn, and one that does not load, count for
+        // nothing: the next number is the one after the last turn.
+        session.debug(&json!({"event":{"type":"tool"}}));
+        session.debug(&"not json, but a line in the log".to_string());
+        assert_eq!(session.turns(), 4);
     }
 
     #[test]

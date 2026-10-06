@@ -19,7 +19,8 @@ use crate::{
     policy::{Approval, Decision, Policy},
     queue::Queue,
     session::{Auth, Header, Meta, Record, Session},
-    usage::{Speed, Usage},
+    usage::{Speed, Usage, UsageTotal},
+    wire::Wire,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -37,9 +38,16 @@ use tools::environment;
 pub enum Event {
     Started {
         session: PathBuf,
+        /// The turn's number in this session, from the session's own log.
+        turn: u64,
         continued: bool,
         cwd: PathBuf,
         shell: PathBuf,
+        /// Who is answering: the profile, model, effort, and wire.
+        profile: String,
+        model: String,
+        effort: Option<&'static str>,
+        wire: Wire,
     },
     /// Streamed text. It is final once its `assistant` message arrives.
     Text {
@@ -97,6 +105,25 @@ pub enum Event {
         outcome: Option<Outcome>,
         error: Option<&'static str>,
     },
+}
+
+/// One turn's totals: what it did, what it cost, and how long it took. Only
+/// the debug log writes them, on the line that ends the turn. Token counts are
+/// the recorded usage of its replies; a reply that reported none leaves a
+/// count short rather than wrong.
+#[derive(Serialize)]
+struct Totals {
+    /// Replies recorded in this turn.
+    replies: u64,
+    /// Calls the model asked for, run or not.
+    calls: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    /// Provider-reported cost, when every response reported one.
+    cost_usd: Option<f64>,
+    /// Milliseconds since the turn began.
+    ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -171,6 +198,7 @@ pub fn run(
         // session without it is simply undated and unnamed.
         let _ = Meta::begin(&path);
     }
+    let number = session.turns();
     let mut turn = Turn {
         cfg,
         client,
@@ -186,14 +214,18 @@ pub fn run(
         sink,
         flag,
         started: Instant::now(),
+        turn: number,
+        replies: 0,
+        calls: 0,
+        usage: UsageTotal::default(),
     };
     let result = turn.start(task, !created);
     let (outcome, error) = match &result {
         Ok(outcome) => (Some(*outcome), None),
         Err(error) => (None, Some(error.name())),
     };
-    // The caller reports the end; the debug log records it too.
-    turn.debug(&Event::Done { outcome, error });
+    // The caller reports the end; the debug log records it too, with totals.
+    turn.end(outcome, error);
     result
 }
 
@@ -252,6 +284,14 @@ struct Turn<'a, 'b> {
     sink: &'a mut Sink<'b>,
     flag: &'a Flag,
     started: Instant,
+    /// The turn's number in the session, stamped on every debug line.
+    turn: u64,
+    /// Assistant replies recorded in this turn.
+    replies: u64,
+    /// Tool calls the model asked for in this turn.
+    calls: u64,
+    /// Usage recorded in this turn, for its totals.
+    usage: UsageTotal,
 }
 impl Turn<'_, '_> {
     fn start(&mut self, task: &Task, continued: bool) -> Result<Outcome> {
@@ -279,9 +319,14 @@ impl Turn<'_, '_> {
         let (cfg, path, shell) = (self.cfg, self.path, self.shell.clone());
         self.emit(Event::Started {
             session: path.into(),
+            turn: self.turn,
             continued,
             cwd: cfg.cwd.clone(),
             shell,
+            profile: cfg.name.clone(),
+            model: cfg.profile.model.clone(),
+            effort: cfg.profile.reasoning_effort.map(|effort| effort.label()),
+            wire: cfg.profile.wire,
         })?;
         match task {
             Task::Prompt(prompt) => {
@@ -310,6 +355,7 @@ impl Turn<'_, '_> {
             self.deliver()?;
             let response = self.respond()?;
             let calls = response.message.tool_calls.clone();
+            self.calls += calls.len() as u64;
             self.record(response.message, response.usage)?;
             if calls.is_empty() {
                 // The turn would end; a queued prompt keeps it going.
@@ -351,6 +397,10 @@ impl Turn<'_, '_> {
     fn record(&mut self, message: Message, usage: Option<Usage>) -> Result<()> {
         self.session.append(Record::Message { message, usage })?;
         let message = self.session.history.messages.last().unwrap().clone();
+        if message.role == Role::Assistant {
+            self.replies += 1;
+            self.usage.add(usage);
+        }
         self.debug(&summary(&message, usage));
         match message.role {
             Role::Assistant => (self.sink.emit)(Event::Assistant { message, usage }),
@@ -362,23 +412,51 @@ impl Turn<'_, '_> {
         self.debug(&event);
         (self.sink.emit)(event)
     }
+    /// Every line says which turn and which of its replies it belongs to, so
+    /// a reader groups rounds without rescanning: `reply` counts the turn's
+    /// replies so far, and the line of a reply and of the calls it asked for
+    /// carry the same number.
     fn debug(&mut self, value: &impl Serialize) {
         let at = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
+        let (turn, reply) = (self.turn, self.replies);
         let ms = self.started.elapsed().as_millis() as u64;
         self.session
-            .debug(&json!({"at_ms":at,"turn_ms":ms,"event":value}));
+            .debug(&json!({"at_ms":at,"turn":turn,"reply":reply,"turn_ms":ms,"event":value}));
+    }
+    /// Record the end of the turn: the `done` event, and its totals with it.
+    fn end(&mut self, outcome: Option<Outcome>, error: Option<&'static str>) {
+        let totals = Totals {
+            replies: self.replies,
+            calls: self.calls,
+            prompt_tokens: self.usage.prompt,
+            completion_tokens: self.usage.completion,
+            reasoning_tokens: self.usage.reasoning,
+            cost_usd: self.usage.provider_cost(),
+            ms: self.started.elapsed().as_millis() as u64,
+        };
+        self.debug(&json!({"type":"done","outcome":outcome,"error":error,"totals":totals}));
     }
 }
 
-/// Debug-log form of a recorded message: sizes and statuses, not content.
+/// Debug-log form of a recorded message: sizes, statuses, and what a command
+/// did, never content. A tool line carries the whole result, so a reader need
+/// not join the conversation log to see exit codes and timings.
 fn summary(message: &Message, usage: Option<Usage>) -> serde_json::Value {
     let text = message.content.as_ref().map_or(0, String::len);
     match message.role {
         Role::Tool => {
-            let status = message.result.as_ref().map(|r| r.status);
-            json!({"type":"tool","tool_call_id":message.tool_call_id,"status":status})
+            let result = message.result.as_ref();
+            json!({"type":"tool",
+                "tool_call_id":message.tool_call_id,
+                "status":result.map(|r| r.status),
+                "exit_code":result.and_then(|r| r.exit_code),
+                "signal":result.and_then(|r| r.signal),
+                "output_bytes":result.map_or(0, |r| r.output_bytes),
+                "elapsed_ms":result.and_then(|r| r.elapsed_ms),
+                "artifact":result.and_then(|r| r.artifact.as_deref()),
+                "error":result.and_then(|r| r.error.as_deref())})
         }
         role => json!({"type":"message","role":role,"bytes":text,
             "reasoning_bytes":message.reasoning.as_ref().map_or(0, String::len),

@@ -98,8 +98,8 @@ impl Terminal {
         // status line is not visible; an unnamed session resets it. Written
         // only when it changes, so no redraw the terminal does not need.
         let title = match state.meta.name.as_deref() {
-            Some(name) => format!("harness \u{b7} {name}"),
-            None => "harness".into(),
+            Some(name) => format!("lh \u{b7} {name}"),
+            None => "lh".into(),
         };
         if title != self.title {
             show(&format!("{TITLE}{}\x07", safe(&title)))?;
@@ -293,8 +293,7 @@ impl Temp {
     /// A temporary file holding `parts` in order: the header text, then the
     /// raw command output.
     pub(super) fn from_parts(parts: &[&[u8]]) -> Result<Self> {
-        let temp =
-            Self(std::env::temp_dir().join(format!("harness-{}.md", crate::file::random()?)));
+        let temp = Self(std::env::temp_dir().join(format!("lh-{}.md", crate::file::random()?)));
         let mut bytes = Vec::new();
         for part in parts {
             bytes.extend_from_slice(part);

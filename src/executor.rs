@@ -124,7 +124,7 @@ impl Run {
     /// The result and the text the model reads: what happened, notes, a
     /// blank line, then the output, cut in the middle if it is long.
     pub fn report(mut self, call: &ShellCall, artifact: &str) -> (ToolResult, String) {
-        let full = format!("$HARNESS_SESSION_DIR/{artifact}");
+        let full = format!("$LH_SESSION_DIR/{artifact}");
         let mut gap = String::new();
         if self.head.len() + self.tail.len() < self.total {
             // Cut at line ends if one is near, else between characters.

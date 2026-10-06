@@ -182,10 +182,10 @@ impl Decoder {
     /// by call ID, and why.
     fn items(&self) -> Result<(Vec<Value>, Replaced)> {
         if self.slots.is_empty() {
-            return Err(Error::new("IncompleteResponse"));
+            return Err(Error::new("EmptyResponse"));
         }
         let mut items: Vec<Value> = (self.slots.iter())
-            .map(|s| s.item.clone().ok_or(Error::new("IncompleteResponse")))
+            .map(|s| s.item.clone().ok_or(Error::new("EmptyResponse")))
             .collect::<Result<_>>()?;
         let mut replaced = Vec::new();
         for item in items
@@ -253,7 +253,11 @@ fn assemble(items: &[Value]) -> Result<Message> {
         match item_kind(item)? {
             "message" => output_text(item, message.content.as_mut().unwrap())?,
             "function_call" => message.tool_calls.push(Call {
-                id: id(item, "call_id")?.into(),
+                // A call ID the harness cannot send back is a dropped reply:
+                // the same request can ask again, so it is retried.
+                id: id(item, "call_id")
+                    .map_err(|_| Error::new("InvalidToolCall"))?
+                    .into(),
                 kind: CallKind::Function,
                 function: Function {
                     name: text(item, "name")?.into(),
@@ -265,7 +269,7 @@ fn assemble(items: &[Value]) -> Result<Message> {
     }
     conversation::validate_calls(&message.tool_calls)?;
     if message.content.as_deref() == Some("") && message.tool_calls.is_empty() {
-        return Err(Error::new("IncompleteResponse"));
+        return Err(Error::new("EmptyResponse"));
     }
     message.provider_state = Some(Replay {
         output: items.to_vec(),
@@ -499,6 +503,79 @@ mod tests {
         assert!(edited(&replay(vec![message])).is_none());
         edited_reply.provider_state = None;
         assert!(request("test", tool(), &[edited_reply], None, None).is_ok());
+    }
+    #[test]
+    fn a_cut_refusal_and_empty_reply_each_carry_their_own_name() {
+        let reply = |stream: &str| -> Result<ModelResult> {
+            let mut d = Decoder::default();
+            feed(&mut d, stream.as_bytes(), 64)?;
+            d.result()
+        };
+        let events = |values: Vec<Value>| {
+            values
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>()
+        };
+        let created = json!({"type":"response.created","response":{"id":"r"}});
+        let item = |status: &str, content: Value| json!({"id":"m","type":"message","role":"assistant","status":status,"content":content});
+        let complete = |status: &str, content: Value| {
+            events(vec![
+                created.clone(),
+                json!({"type":"response.output_item.added","output_index":0,"item":item(status, content.clone())}),
+                json!({"type":"response.output_item.done","output_index":0,"item":item(status, content)}),
+                json!({"type":"response.completed","response":{"id":"r"}}),
+            ])
+        };
+        // A cut stream names the provider's own end, and is final.
+        assert_eq!(
+            reply(&events(vec![
+                created.clone(),
+                json!({"type":"response.incomplete","response":{"id":"r"}}),
+            ]))
+            .unwrap_err()
+            .name(),
+            "IncompleteResponse"
+        );
+        assert_eq!(
+            reply(&complete("in_progress", json!([])))
+                .unwrap_err()
+                .name(),
+            "IncompleteResponse"
+        );
+        // A refusal is final too.
+        let refusal = json!([{"type":"refusal","refusal":"no"}]);
+        assert_eq!(
+            reply(&complete("completed", refusal)).unwrap_err().name(),
+            "ProviderRefusal"
+        );
+        // A completed reply with nothing to send was dropped, and is retried.
+        assert_eq!(
+            reply(&complete("completed", json!([]))).unwrap_err().name(),
+            "EmptyResponse"
+        );
+        assert_eq!(
+            reply(&events(vec![
+                created.clone(),
+                json!({"type":"response.completed","response":{"id":"r","output":[]}}),
+            ]))
+            .unwrap_err()
+            .name(),
+            "EmptyResponse"
+        );
+        // A call ID the harness cannot send back is a dropped reply as well.
+        let call = json!({"id":"i","type":"function_call","call_id":"","name":"shell","arguments":"{}","status":"completed"});
+        assert_eq!(
+            reply(&events(vec![
+                created.clone(),
+                json!({"type":"response.output_item.added","output_index":0,"item":call.clone()}),
+                json!({"type":"response.output_item.done","output_index":0,"item":call}),
+                json!({"type":"response.completed","response":{"id":"r"}}),
+            ]))
+            .unwrap_err()
+            .name(),
+            "InvalidToolCall"
+        );
     }
     #[test]
     fn incomplete_or_modified_replay_is_rejected() {

@@ -1,4 +1,4 @@
--- harness tasks. `mk` runs this. Bodies are argv values; no shell.
+-- lh tasks. `mk` runs this. Bodies are argv values; no shell.
 default("check")
 
 local cargo = bin("cargo")
@@ -17,7 +17,7 @@ task("test", cargo("test", "--offline", "--locked"))
 task("test-release", cargo("test", "--offline", "--locked", "--release"))
 task("build", cargo("build", "--offline", "--locked", "--release"))
 -- `mk run` opens the TUI; `mk run -- auth login` (or `-- --config FILE`) passes
--- arguments through to the harness.
+-- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))
 
 task("check", needs("fmt-check", "clippy", "test"))

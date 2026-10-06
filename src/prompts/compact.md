@@ -30,6 +30,6 @@ A request you have answered is done.
 ## Lessons
 What was decided or failed, and why, so it is not tried again; exact errors.
 
-Under 2,000 words. The full log is `$HARNESS_SESSION_DIR/conversation.jsonl`;
-command output is `$HARNESS_SESSION_DIR/tool-N.bin`. Then answer new messages
+Under 2,000 words. The full log is `$LH_SESSION_DIR/conversation.jsonl`;
+command output is `$LH_SESSION_DIR/tool-N.bin`. Then answer new messages
 as usual.

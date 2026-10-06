@@ -1,9 +1,9 @@
 [package]
-name = "harness"
+name = "lh"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "A small native agent: streaming inference, policy-checked shell commands, and private conversation logs"
+description = "Lever Harness: a small native agent — streaming inference, policy-checked shell commands, and private conversation logs"
 
 [dependencies]
 libc = "0.2"

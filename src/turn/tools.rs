@@ -196,13 +196,13 @@ pub(super) fn environment(session: &Path, key: Option<&str>) -> Vec<(OsString, O
         let upper = name.to_ascii_uppercase();
         upper.ends_with("_API_KEY")
             || upper.ends_with("_PROXY")
-            || ["BASH_ENV", "ENV", "HARNESS_SESSION_DIR"].contains(&name)
+            || ["BASH_ENV", "ENV", "LH_SESSION_DIR"].contains(&name)
     };
     let mut environment: Vec<_> = std::env::vars_os()
         .filter(|(name, value)| {
             !name.to_str().is_some_and(strip) && key.is_none_or(|key| value != key)
         })
         .collect();
-    environment.push(("HARNESS_SESSION_DIR".into(), session.as_os_str().into()));
+    environment.push(("LH_SESSION_DIR".into(), session.as_os_str().into()));
     environment
 }

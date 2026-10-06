@@ -71,7 +71,7 @@ impl Pty {
             fs::write(&editor, "printf 'from editor\\n' >> \"$1\"\n").unwrap();
         }
         let before = termios(&master);
-        let mut command = support::harness(root);
+        let mut command = support::lh(root);
         command
             .args(args)
             .env("TERM", "xterm-256color")
@@ -236,7 +236,7 @@ fn termios(file: &File) -> libc::termios {
     }
 }
 fn configure(root: &Path, endpoint: &str) {
-    let dir = root.join("config/harness");
+    let dir = root.join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
@@ -296,7 +296,7 @@ fn today() -> String {
     }
 }
 fn session_path(root: &Path) -> std::path::PathBuf {
-    fs::read_dir(root.join("state/harness/sessions"))
+    fs::read_dir(root.join("state/lh/sessions"))
         .unwrap()
         .next()
         .unwrap()
@@ -353,7 +353,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
         chat(None, "approval completed"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
-    let policy = tmp.path().join("config/harness/policy.json");
+    let policy = tmp.path().join("config/lh/policy.json");
     write(
         &policy,
         json!({"version":1,"fallback":"ask","fragments":[]}),
@@ -440,7 +440,7 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         ])]);
         configure(tmp.path(), &format!("{}/model", peer.url));
         write(
-            &tmp.path().join("config/harness/policy.json"),
+            &tmp.path().join("config/lh/policy.json"),
             json!({"version":1,"fallback":"ask","fragments":[]}),
         );
         let mut tui = Pty::start(tmp.path(), &[]);
@@ -492,7 +492,7 @@ fn policy_deny_never_offers_an_override() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     write(
-        &tmp.path().join("config/harness/policy.json"),
+        &tmp.path().join("config/lh/policy.json"),
         json!({"version":1,"fallback":"deny","fragments":[]}),
     );
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -524,7 +524,7 @@ fn literal_command_mode_shows_the_command_and_not_the_description() {
         described("printf literal-row", "HIDDEN SENTENCE"),
         chat(None, "done"),
     ]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
@@ -573,7 +573,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("!");
     assert!(
         !tmp.path()
-            .join("state/harness/sessions")
+            .join("state/lh/sessions")
             .read_dir()
             .unwrap()
             .any(|_| true)
@@ -611,7 +611,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let id = session.file_name().unwrap().to_str().unwrap();
     assert!(
         tui.output
-            .contains(&format!("Resume: harness --session-id {id}\r\n"))
+            .contains(&format!("Resume: lh --session-id {id}\r\n"))
     );
     let captured = peer.finish();
     assert_eq!(captured.len(), 3);
@@ -770,7 +770,7 @@ fn profile_command_switches_models_and_sessions() {
     let tmp = support::tempdir();
     let first = Peer::start(vec![chat(None, "first reply"), chat(None, "third reply")]);
     let second = Peer::start(vec![chat(None, "second reply")]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
@@ -789,7 +789,7 @@ fn profile_command_switches_models_and_sessions() {
         &dir.join("policy.json"),
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    let sessions = tmp.path().join("state/harness/sessions");
+    let sessions = tmp.path().join("state/lh/sessions");
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
     tui.turn("one", "first reply");
@@ -979,7 +979,7 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
-    let sessions = tmp.path().join("state/harness/sessions");
+    let sessions = tmp.path().join("state/lh/sessions");
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(READY);
     tui.turn("alpha", "alpha reply");
@@ -988,7 +988,7 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
     // `:new` with a name starts the session named, shown in the title now
     // and written beside the log once the first turn creates it.
     tui.send(b":new planning\r");
-    tui.until("\x1b]2;harness \u{b7} planning\x07");
+    tui.until("\x1b]2;lh \u{b7} planning\x07");
     tui.until("new session");
     tui.turn("beta", "beta reply");
     tui.send(b"\x04");
@@ -1031,7 +1031,7 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     // The same provider and model, started in another working directory.
-    let other = tmp.path().join("config/harness/project.json");
+    let other = tmp.path().join("config/lh/project.json");
     write(
         &other,
         support::config(json!({
@@ -1053,7 +1053,7 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
     outside.turn("beta", "beta reply");
     outside.send(b"\x04");
     outside.finish(0);
-    let sessions = tmp.path().join("state/harness/sessions");
+    let sessions = tmp.path().join("state/lh/sessions");
     let paths: Vec<_> = fs::read_dir(&sessions)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1155,7 +1155,7 @@ fn a_name_can_be_given_while_a_call_runs() {
     // The call is running: `:name` is not a change the turn holds.
     tui.until("$ sleep 2");
     tui.send(b":name during\r");
-    tui.until("\x1b]2;harness \u{b7} during\x07");
+    tui.until("\x1b]2;lh \u{b7} during\x07");
     tui.until("name during");
     tui.until("after the call");
     tui.send(b"\x04");
@@ -1179,7 +1179,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
     // The name is in the title and on the badge before anything was sent:
     // the row's background sets its text, and the accent the badge.
-    tui.until("\x1b]2;harness \u{b7} parser\x07");
+    tui.until("\x1b]2;lh \u{b7} parser\x07");
     tui.until("\x1b[48;2;0;0;0m\x1b[39m\x1b[38;2;0;0;0m\x1b[48;5;3m parser \x1b[48;2;0;0;0m\x1b[38;5;8m · ");
     // A bad name is refused before the session exists too: it is never
     // shown, so nothing could be saved that would not load back.
@@ -1189,7 +1189,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     tui.until("InvalidName");
     tui.until("\x1b[38;2;0;0;0m\x1b[48;5;3m parser \x1b[48;2;0;0;0m");
     tui.turn("one", "first reply");
-    let sessions = tmp.path().join("state/harness/sessions");
+    let sessions = tmp.path().join("state/lh/sessions");
     let path = session_path(tmp.path());
     // The name was written beside the log, with the date it began.
     let meta: Value =
@@ -1205,15 +1205,15 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     // `:name` renames now, with a note; the status line and the title
     // follow. The title is written before the note of the same redraw.
     tui.send(b":name planning\r");
-    tui.until("\x1b]2;harness \u{b7} planning\x07");
+    tui.until("\x1b]2;lh \u{b7} planning\x07");
     tui.until("name planning");
     // A name with spaces is the rest of the line.
     tui.send(b":name MiMo V2.6 Pro [EXPENSIVE]\r");
-    tui.until("\x1b]2;harness \u{b7} MiMo V2.6 Pro [EXPENSIVE]\x07");
+    tui.until("\x1b]2;lh \u{b7} MiMo V2.6 Pro [EXPENSIVE]\x07");
     tui.until("name MiMo V2.6 Pro [EXPENSIVE]");
     // Clearing takes the badge and the title back to plain.
     tui.send(b":name\r");
-    tui.until("\x1b]2;harness\x07");
+    tui.until("\x1b]2;lh\x07");
     tui.until("name cleared");
     // An invalid name is refused, and changes nothing.
     tui.send(b":name .hidden\r");
@@ -1224,7 +1224,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
         Value::Null
     );
     tui.send(b":name final\r");
-    tui.until("\x1b]2;harness \u{b7} final\x07");
+    tui.until("\x1b]2;lh \u{b7} final\x07");
     tui.until("name final");
     tui.turn("two", "second reply");
     tui.send(b"\x04");
@@ -1243,10 +1243,10 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     // Resuming keeps the name: a second name on it replaces the first.
     picker.send(b":resume 1\r");
     // The resumed session's name is back in the title and the badge.
-    picker.until("\x1b]2;harness \u{b7} final\x07");
+    picker.until("\x1b]2;lh \u{b7} final\x07");
     picker.until("first reply");
     picker.send(b":name again\r");
-    picker.until("\x1b]2;harness \u{b7} again\x07");
+    picker.until("\x1b]2;lh \u{b7} again\x07");
     picker.until("name again");
     picker.turn("three", "third reply");
     picker.send(b"\x04");
@@ -1267,7 +1267,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
         tmp.path(),
         &["--session-id", &session_id(&path), "--name", "titled"],
     );
-    renamed.until("\x1b]2;harness \u{b7} titled\x07");
+    renamed.until("\x1b]2;lh \u{b7} titled\x07");
     renamed.until("third reply");
     renamed.send(b"\x04");
     renamed.finish(0);
@@ -1281,7 +1281,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
 #[test]
 fn nonterminal_and_missing_configuration_fail_without_network_or_sessions() {
     let tmp = support::tempdir();
-    let output = support::harness(tmp.path()).output().unwrap();
+    let output = support::lh(tmp.path()).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("TuiRequiresTerminal"));
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -1378,7 +1378,7 @@ fn profile_default_and_effort_command_change_requests() {
         chat(None, "two reply"),
         chat(None, "three reply"),
     ]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
@@ -1428,7 +1428,7 @@ fn profile_default_and_effort_command_change_requests() {
     );
     assert!(!bodies[2].contains("reasoning_effort"), "{}", bodies[2]);
     assert_eq!(
-        fs::read_dir(tmp.path().join("state/harness/sessions"))
+        fs::read_dir(tmp.path().join("state/lh/sessions"))
             .unwrap()
             .count(),
         1,
@@ -1440,7 +1440,7 @@ fn profile_default_and_effort_command_change_requests() {
 fn effort_flag_overrides_the_profile_default() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![chat(None, "flagged reply")]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
@@ -1481,7 +1481,7 @@ fn effort_allowlist_bounds_the_list_and_cost_uses_cache_rates() {
         ]) + "data: [DONE]\n\n"),
     );
     let peer = Peer::start(vec![cached, chat(None, "second reply")]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.json"),
@@ -1577,7 +1577,7 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
         chat(None, "beta reply"),
         chat(None, "gamma reply"),
     ]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     // No `default`: the last used profile applies, else the first by name.
     write(
@@ -1598,7 +1598,7 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
         &dir.join("policy.json"),
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    let last = tmp.path().join("state/harness/last.json");
+    let last = tmp.path().join("state/lh/last.json");
     // Nothing remembered yet: the first profile sorts in.
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until("first");
@@ -1640,7 +1640,7 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
 fn a_default_and_a_flag_win_over_the_profile_used_last() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
-    let dir = tmp.path().join("config/harness");
+    let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     let config = |default: Option<&str>| {
         let mut file = json!({
@@ -1662,7 +1662,7 @@ fn a_default_and_a_flag_win_over_the_profile_used_last() {
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
     // A memory naming a profile the file no longer has is ignored.
-    let last = tmp.path().join("state/harness/last.json");
+    let last = tmp.path().join("state/lh/last.json");
     fs::create_dir_all(last.parent().unwrap()).unwrap();
     fs::write(&last, "{\"version\":1,\"profile\":\"gone\"}").unwrap();
     config(Some("second"));

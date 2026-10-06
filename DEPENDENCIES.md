@@ -53,13 +53,25 @@ Notes:
 ## Verification (2026-10-02, macOS ARM64)
 
 All tests, Clippy, and fmt passed offline after the dependency cut. The binary
-tests also pass with `HARNESS_BIN` set to the built binary. Release binary
+tests also pass with `LH_BIN` set to the built binary. Release binary
 3.10 MB (4.47 MB before).
 
 Dropping the openssl test peer (2026-10-05, Linux x86_64, rustc 1.97): fmt,
 Clippy, and all 244 tests pass offline with no system OpenSSL and no pkg-config;
 the lock drops from 56 to 48 entries; the release binary is byte-identical
 (sha256 `181b6e5f`). macOS and the nix `doCheck` path are unverified.
+
+Renamed the package and binary `harness` → `lh` (2026-10-06, Linux x86_64,
+rustc 1.97.1): fmt, Clippy, and all 254 tests pass offline. `nix develop` does
+not work offline on this machine (the bootstrap sources have no substitutes),
+so the store's `rustfmt-1.97.1` and `clippy-1.97.1` were put on `PATH` beside
+the system cargo. The ChatGPT `originator` header keeps the value `harness`: it
+is a protocol identifier, and no live endpoint was contacted to check it.
+The flake builds the binary as `lh`, sets `meta.mainProgram` so `nix run`
+works, and keeps the suite out of a plain build: `nix build .#tests` or
+`nix flake check` runs it. Neither was built here, since realizing a stdenv
+needs substitutes this machine cannot reach offline, so `nix run` and the
+sandboxed suite are unverified.
 
 Unverified: Linux, real accounts and billing, real proxies, cancelling a slow
 connect (tests only reach loopback), power loss, large-load memory, grapheme

@@ -1,7 +1,7 @@
 mod support;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
-use support::{Peer, harness, output, write};
+use support::{Peer, lh, output, write};
 
 const KEY: &str = "sk-or-synthetic-secret";
 
@@ -17,9 +17,9 @@ fn configure(dir: &Path, file: Value) {
     let policy = json!({"version":1,"fallback":"deny","fragments":[]});
     write(&dir.join("policy.json"), policy);
 }
-/// `harness run` in `dir` with its configuration and `dir/session`.
+/// `lh run` in `dir` with its configuration and `dir/session`.
 fn run(dir: &Path) -> Command {
-    let mut command = harness(dir);
+    let mut command = lh(dir);
     command.args(["run", "--config", "config.json", "--session", "session"]);
     command
 }
@@ -33,8 +33,8 @@ fn sent(peer: Peer) -> Value {
 #[test]
 fn init_writes_an_ask_only_starter_and_never_overwrites() {
     let tmp = support::tempdir();
-    let dir = tmp.path().join("config/harness");
-    let init = || output(harness(tmp.path()).arg("init"));
+    let dir = tmp.path().join("config/lh");
+    let init = || output(lh(tmp.path()).arg("init"));
     let first = init();
     support::succeeded(&first);
     assert!(String::from_utf8_lossy(&first.stdout).contains("api_key_command"));
@@ -43,11 +43,11 @@ fn init_writes_an_ask_only_starter_and_never_overwrites() {
         let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{name}");
     }
-    let policy = output(harness(tmp.path()).args([
+    let policy = output(lh(tmp.path()).args([
         "policy",
         "check",
         "--policy",
-        "config/harness/policy.json",
+        "config/lh/policy.json",
         "--command",
         "pwd",
     ]));
