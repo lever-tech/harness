@@ -122,9 +122,8 @@ profile, cost, and context, in that order. `~` marks a number the harness
 worked out itself: a cost estimated from the profile's `cost` rates, or a rate
 measured from the stream. The name is also the window title, `lever harness
 v0.0.0 · name`, which names a pane even where the status line is scrolled away.
-While the prompt is empty and nothing has been written yet — no note, turn, or
-replayed session — it lists the main keys; the `›` is gray while a turn runs.
-On exit the UI prints the command that resumes the session.
+The `›` is gray while a turn runs. On exit the UI prints the command that
+resumes the session.
 
 The UI uses four colors (`colors` in the config): the background; foreground
 for replies, prompts, each call's description or command, and the name badge's
