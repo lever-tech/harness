@@ -1,7 +1,7 @@
 //! Tests that start processes. They have their own binary: until it execs, a
 //! forked child shares every open file, and with them the session locks of
 //! tests running beside it.
-use harness::{
+use lh::{
     auth::command_key,
     cancel::Flag,
     conversation::Status,
@@ -37,7 +37,7 @@ fn run_in(
     };
     let mut output = Vec::new();
     // The executor clears the environment; awk and sleep need PATH, which the
-    // harness passes in real runs.
+    // lh passes in real runs.
     let environment = [(
         OsString::from("PATH"),
         std::env::var_os("PATH").unwrap_or_default(),
@@ -87,7 +87,7 @@ fn output_exit_timeout_and_limit() {
 #[test]
 fn a_missing_cwd_is_named() {
     let flag = Flag::new(false);
-    let missing = std::env::temp_dir().join("harness-missing-cwd");
+    let missing = std::env::temp_dir().join("lh-missing-cwd");
     let (result, text) = run_in("pwd", &missing, 1, (1024, 1024), &flag);
     assert_eq!(result.status, Status::SpawnFailed);
     let note = format!("\ncwd {} is not a directory", missing.display());
@@ -98,7 +98,7 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
     let run = |command, keep| run_in(command, &std::env::temp_dir(), 5, (1 << 20, keep), &flag);
     let (_, text) = run("printf 'a\\377b'", 1024);
-    let full = "$HARNESS_SESSION_DIR/tool-N.bin";
+    let full = "$LH_SESSION_DIR/tool-N.bin";
     assert_eq!(
         text,
         format!("exit 0\nnot UTF-8: shown with U+FFFD; exact bytes in {full}\n\na\u{fffd}b")

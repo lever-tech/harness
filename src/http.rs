@@ -152,7 +152,7 @@ impl Client {
 /// The header lines after the request line. Names are sent in lowercase.
 fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
     let mut head = format!(
-        "host: {}\r\nuser-agent: harness/{}\r\naccept-encoding: identity\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "host: {}\r\nuser-agent: lh/{}\r\naccept-encoding: identity\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
         url.authority(),
         env!("CARGO_PKG_VERSION"),
         options.content_type,
@@ -280,7 +280,7 @@ mod tests {
             let requests = peer.finish();
             assert_eq!(requests[0].body, b"\x00binary\xff");
             assert!(requests[0].head.contains("Bearer synthetic"));
-            assert!(requests[0].head.contains("harness/0.0.0"));
+            assert!(requests[0].head.contains("lh/0.0.0"));
         }
     }
 

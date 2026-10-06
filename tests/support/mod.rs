@@ -29,7 +29,7 @@ pub fn tempdir() -> TempDir {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     loop {
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("harness-test-{}-{count}", process::id());
+        let name = format!("lh-test-{}-{count}", process::id());
         let path = std::env::temp_dir().join(name);
         // A directory left by a killed run with the same process ID is skipped.
         match fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -122,21 +122,21 @@ pub fn read_request(stream: &mut TcpStream) -> Captured {
 pub fn response(body: &str) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
 }
-/// The harness binary run in `dir`, with `HOME` and the XDG directories in it.
-/// `HARNESS_BIN` names another build to test, such as a port.
+/// The `lh` binary run in `dir`, with `HOME` and the XDG directories in it.
+/// `LH_BIN` names another build to test, such as a port.
 // Unit tests share this module but have no binary.
 #[allow(clippy::option_env_unwrap)]
-pub fn harness(dir: &Path) -> Command {
-    let binary = match std::env::var_os("HARNESS_BIN") {
+pub fn lh(dir: &Path) -> Command {
+    let binary = match std::env::var_os("LH_BIN") {
         Some(binary) => binary,
-        None => option_env!("CARGO_BIN_EXE_harness")
+        None => option_env!("CARGO_BIN_EXE_lh")
             .expect("an integration test")
             .into(),
     };
     let mut command = Command::new(binary);
     command
         .current_dir(dir)
-        .env_remove("HARNESS_BIN")
+        .env_remove("LH_BIN")
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"));

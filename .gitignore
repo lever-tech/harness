@@ -7,5 +7,6 @@
 /chatgpt.json
 /chatgpt.json.policy.json
 /session-*/
+/.lh-chatgpt/
 /.harness-chatgpt/
 /plan/

@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn a_record_round_trips_and_an_absent_one_is_empty() {
         let tmp = tempdir();
-        let path = tmp.path().join("state/harness/last.json");
+        let path = tmp.path().join("state/lh/last.json");
         assert_eq!(Last::load(&path), Last::default());
         let last = Last::new(Some("work".into()), Some(Effort::High));
         last.save(&path).unwrap();
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn a_damaged_or_foreign_record_is_no_memory() {
         let tmp = tempdir();
-        let dir = tmp.path().join("state/harness");
+        let dir = tmp.path().join("state/lh");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("last.json");
         for bytes in [

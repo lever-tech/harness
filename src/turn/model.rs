@@ -50,8 +50,8 @@ impl Turn<'_, '_> {
                 Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers)?,
             };
             let error = result.as_ref().err().copied();
-            let continuable = error.is_some_and(|e| continuable(e, status));
-            let delay = (continuable && attempt < self.cfg.file.retry_max.0).then(|| {
+            let retryable = error.is_some_and(|e| retryable(e, status));
+            let delay = (retryable && attempt < self.cfg.file.retry_max.0).then(|| {
                 backoff(
                     self.cfg.file.retry_base_ms.0,
                     self.cfg.file.retry_max_ms.0,
@@ -71,8 +71,10 @@ impl Turn<'_, '_> {
                 Ok(result) => return Ok(result),
                 Err(error) => error,
             };
-            // Untrusted streams are dropped whole.
-            if continuable || error.name() == "Cancelled" {
+            // Text still trusted: a fault that left a stream which framed
+            // correctly, or a cancellation mid-stream. A semantic finish
+            // keeps nothing: it carries no reply.
+            if retryable || error.name() == "Cancelled" {
                 self.keep_shown(content, reasoning)?;
             }
             let Some(delay) = delay else {
@@ -257,15 +259,16 @@ fn opencode(endpoint: &str) -> bool {
     Url::parse(endpoint).is_ok_and(|url| url.scheme == "https" && url.host == "opencode.ai")
 }
 
-/// Faults where the text so far is still trusted: drops, timeouts, truncation,
-/// refusals, provider errors, retryable HTTP statuses, and tool calls that
-/// cannot be answered (no usable or a reused ID, too many). Malformed data,
-/// authorization, and validation failures are final.
-fn continuable(error: Error, status: u16) -> bool {
+/// Faults that left no reply and may leave one on a repeat: drops, timeouts,
+/// a stream cut before its end, an empty reply, provider errors, retryable HTTP
+/// statuses, and tool calls that cannot be answered (no usable or a reused ID,
+/// too many). Malformed data, authorization, and a reply the provider ended
+/// itself — a cap, a filter, a refusal — are final: the same request gets the
+/// same bytes.
+fn retryable(error: Error, status: u16) -> bool {
     match error.name() {
-        "TransportFailed" | "RequestTimeout" | "IncompleteStream" | "IncompleteResponse"
-        | "ProviderError" | "ProviderRefusal" | "InvalidToolCall" | "DuplicateToolCall"
-        | "ToolLimit" => true,
+        "TransportFailed" | "RequestTimeout" | "IncompleteStream" | "EmptyResponse"
+        | "ProviderError" | "InvalidToolCall" | "DuplicateToolCall" | "ToolLimit" => true,
         // Request timeout, too-early, rate limit, or any server error.
         "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
         _ => false,
@@ -423,12 +426,12 @@ mod tests {
         assert_eq!(backoff(u32::MAX, 600_000, 16), ms(600_000));
     }
     #[test]
-    fn only_trusted_faults_continue() {
+    fn only_dropped_replies_are_retried() {
         for (name, status, expected) in [
             ("TransportFailed", 0, true),
             ("RequestTimeout", 0, true),
             ("IncompleteStream", 0, true),
-            ("IncompleteResponse", 0, true),
+            ("EmptyResponse", 0, true),
             ("ProviderError", 0, true),
             ("HttpStatus", 503, true),
             ("HttpStatus", 429, true),
@@ -440,9 +443,13 @@ mod tests {
             ("InvalidJson", 0, false),
             ("Cancelled", 0, false),
             ("DuplicateToolCall", 0, true),
+            // A reply the provider ended itself: the same request repeats it.
+            ("IncompleteResponse", 0, false),
+            ("ProviderRefusal", 0, false),
+            ("UnsupportedResponse", 0, false),
         ] {
             assert_eq!(
-                continuable(Error::new(name), status),
+                retryable(Error::new(name), status),
                 expected,
                 "{name}/{status}"
             );

@@ -136,7 +136,11 @@ impl Decoder {
         // Reasoning traces are provider extensions the harness displays, records,
         // and replays on later requests. They are bounded like content and
         // tolerated, not rejected, so reasoning-capable providers work.
-        if present(delta, "refusal").is_some() || present(delta, "function_call").is_some() {
+        if present(delta, "refusal").is_some() {
+            return Err(Error::new("ProviderRefusal"));
+        }
+        // The legacy `function_call` delta is a shape this wire does not carry.
+        if present(delta, "function_call").is_some() {
             return Err(Error::new("UnsupportedResponse"));
         }
         append_reasoning(&mut self.reasoning, delta)?;
@@ -150,8 +154,8 @@ impl Decoder {
         }
         if let Some(reason) = optional(choice, "finish_reason")? {
             if !matches!(reason, "stop" | "tool_calls") {
-                // A semantic finish (`length`, `content_filter`, ...) repeats
-                // with the same request, so it is never retried.
+                // A semantic finish (`length`, `content_filter`, ...): the
+                // provider ended the reply for its own reason, not a fault.
                 return Err(Error::new("IncompleteResponse"));
             }
             self.finish = Some(reason.into());
@@ -534,6 +538,25 @@ mod tests {
         .unwrap();
         let value = body;
         assert_eq!(value["messages"][0]["reasoning"], "thinking more");
+    }
+    #[test]
+    fn a_semantic_finish_and_a_refusal_are_replies_the_provider_ended() {
+        // Both names must be final: the same request gets the same reply.
+        let length = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        assert_eq!(
+            feed(&mut d, length.as_bytes(), 64).unwrap_err().name(),
+            "IncompleteResponse"
+        );
+        let refusal = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"}}]}\n\n";
+        let mut d = Decoder::default();
+        assert_eq!(
+            feed(&mut d, refusal.as_bytes(), 64).unwrap_err().name(),
+            "ProviderRefusal"
+        );
     }
     #[test]
     fn content_after_terminal_event_is_rejected() {

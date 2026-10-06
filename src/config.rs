@@ -384,16 +384,29 @@ impl Paths {
         let root = |xdg: Option<PathBuf>, fallback: &str, error| {
             xdg.filter(|path| path.is_absolute())
                 .or_else(|| home.as_ref().map(|home| home.join(fallback)))
-                .map(|root| root.join("harness"))
                 .ok_or(Error::new(error))
         };
         let config = root(config, ".config", "ConfigPathUnavailable")?;
         let state = root(state, ".local/state", "StatePathUnavailable")?;
         Ok(Self {
-            config: config.join("config.json"),
-            sessions: state.join("sessions"),
-            last: state.join("last.json"),
+            config: app_path(&config, "config.json"),
+            sessions: app_path(&state, "sessions"),
+            last: app_path(&state, "last.json"),
         })
+    }
+}
+
+/// `root/lh/rest`, or the `root/harness/rest` an earlier version wrote while
+/// that is the only one there: a config, its sessions, and the remembered
+/// profile survive the rename, and nothing is orphaned. Remove once no user
+/// can still have the old directory.
+fn app_path(root: &Path, rest: &str) -> PathBuf {
+    let new = root.join("lh").join(rest);
+    let old = root.join("harness").join(rest);
+    if new.exists() || !old.exists() {
+        new
+    } else {
+        old
     }
 }
 
@@ -411,7 +424,7 @@ fn uncomment(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-const TEMPLATE: &str = r##"// harness configuration: JSON plus whole-line // comments.
+const TEMPLATE: &str = r##"// lh configuration: JSON plus whole-line // comments.
 // Every field is described in the README under "Configuration".
 {
   "profiles": {
@@ -425,7 +438,7 @@ const TEMPLATE: &str = r##"// harness configuration: JSON plus whole-line // com
       // Optional: "context_tokens": 200000, "reasoning_effort": "high",
       // "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
     }
-    // ChatGPT subscription: harness auth login --auth-dir DIR, then
+    // ChatGPT subscription: lh auth login --auth-dir DIR, then
     // "chatgpt": {"endpoint": "https://chatgpt.com/backend-api/codex/responses",
     //   "wire": "openai_responses", "auth_dir": "DIR", "model": "MODEL"}
   },
@@ -984,7 +997,7 @@ mod tests {
     #[test]
     fn init_template_loads_and_defaults_cwd_to_the_start_directory() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("harness/config.json");
+        let path = tmp.path().join("lh/config.json");
         let policy = init(&path).unwrap();
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
         assert!(explain(&path).is_none());
@@ -1016,22 +1029,49 @@ mod tests {
     fn xdg_paths_win_over_home_and_relative_values_are_ignored() {
         let path = |p: &str| Some(PathBuf::from(p));
         let paths = Paths::from(path("/xdg/config"), path("relative"), path("/home/t")).unwrap();
-        assert_eq!(paths.config, Path::new("/xdg/config/harness/config.json"));
+        assert_eq!(paths.config, Path::new("/xdg/config/lh/config.json"));
         assert_eq!(
             paths.sessions,
-            Path::new("/home/t/.local/state/harness/sessions")
+            Path::new("/home/t/.local/state/lh/sessions")
         );
-        assert_eq!(
-            paths.last,
-            Path::new("/home/t/.local/state/harness/last.json")
-        );
+        assert_eq!(paths.last, Path::new("/home/t/.local/state/lh/last.json"));
         let paths = Paths::from(None, None, path("/home/t")).unwrap();
-        assert_eq!(
-            paths.config,
-            Path::new("/home/t/.config/harness/config.json")
-        );
+        assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.json"));
         assert!(Paths::from(None, None, path("relative")).is_err());
         assert!(Paths::from(path("/c"), None, None).is_err());
+    }
+
+    #[test]
+    fn a_config_under_the_old_name_still_loads() {
+        let tmp = crate::test_support::tempdir();
+        let old = tmp.path().join("config/harness");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("config.json"), b"{}").unwrap();
+        let given = || {
+            (
+                Some(tmp.path().join("config")),
+                Some(tmp.path().join("state")),
+            )
+        };
+        let (config, state) = given();
+        assert_eq!(
+            Paths::from(config, state, None).unwrap().config,
+            old.join("config.json")
+        );
+        // The new directory wins as soon as it holds the same file.
+        let new = tmp.path().join("config/lh");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("config.json"), b"{}").unwrap();
+        let (config, state) = given();
+        assert_eq!(
+            Paths::from(config, state, None).unwrap().config,
+            new.join("config.json")
+        );
+        // Sessions and the remembered profile fall back the same way.
+        let sessions = tmp.path().join("state/harness/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let (config, state) = given();
+        assert_eq!(Paths::from(config, state, None).unwrap().sessions, sessions);
     }
 
     #[test]

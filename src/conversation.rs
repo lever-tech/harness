@@ -497,25 +497,29 @@ pub fn shell_schema(timeout_s: u32, described: bool) -> Value {
         "The user sees each command and its last few lines of output."
     };
     let command = if described {
-        "Shell code to run, as one string. The user does not see it."
+        "Shell code for this one step, as one string. The user does not see it."
     } else {
-        "Shell code to run, as one string."
+        "Shell code for this one step, as one string."
     };
     let description = format!(
-        "Run shell code and get its exit status, then stdout and stderr together. \
-         Each call is a new process: cd, variables, and background jobs end with it, \
-         so chain steps with && and use cd to change directory. Stdin is empty and \
-         there is no terminal: use flags that do not ask or page. Calls in one reply \
-         run in order, at most {RUN_LIMIT}. {seen} Long output is cut in the middle, \
-         and the result names the file with all of it. This tool can be batched for \
-         greater efficency"
+        "Run one shell command and get its exit status, then stdout and stderr \
+         together. Each call is a new process: cd, variables, and background jobs \
+         end with it. Send as many calls in one reply as the work needs: they run \
+         in order, at most {RUN_LIMIT}, and the user sees each one on its own. So \
+         split the work into one call per thing to do: give each independent step \
+         its own call, and never merge several into one long command joined with \
+         && or ;. A step that truly needs the one before it belongs in the same \
+         call, chained with &&. Separate short calls are far easier for the user \
+         to follow and check than one big command. Stdin is empty and there is no \
+         terminal: use flags that do not ask or page. {seen} Long output is cut in \
+         the middle, and the result names the file with all of it."
     );
     let mut properties = json!({
         "command":{"type":"string","description":command},
         "timeout_s":{"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("Time limit in seconds. Leave out for {timeout_s}.")}
     });
     if described {
-        properties["description"] = json!({"type":"string","maxLength":DESCRIPTION_LIMIT,"description":"One short sentence, shown to the user in place of the command: what it does and why, as dense and specific as possible."});
+        properties["description"] = json!({"type":"string","maxLength":DESCRIPTION_LIMIT,"description":"One short sentence, shown to the user in place of the command: what this one step does and why, as dense and specific as possible."});
     }
     let required = if described {
         json!(["command", "description"])
@@ -602,6 +606,31 @@ mod tests {
         let text = literal["description"].as_str().unwrap();
         assert!(!text.contains("description"), "{text}");
         assert!(text.contains("The user sees each command"), "{text}");
+    }
+
+    #[test]
+    fn the_schema_asks_for_separate_calls_rather_than_one_long_command() {
+        for described in [true, false] {
+            let text = shell_schema(60, described)["description"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Many calls in one reply, each seen on its own.
+            assert!(text.contains("as many calls in one reply"), "{text}");
+            assert!(text.contains("at most 16"), "{text}");
+            assert!(text.contains("the user sees each one on its own"), "{text}");
+            // Split into one call per step; never merge with && or ;.
+            assert!(
+                text.contains("never merge several into one long command"),
+                "{text}"
+            );
+            assert!(text.contains("far easier for the user"), "{text}");
+            // A real dependency still chains inside one call.
+            assert!(text.contains("chained with &&"), "{text}");
+            assert!(!text.contains("efficency"), "{text}");
+            // The model must never learn that a call needed or met approval.
+            assert!(!text.contains("approv"), "{text}");
+        }
     }
 
     #[test]

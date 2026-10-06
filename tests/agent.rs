@@ -1,9 +1,9 @@
 mod support;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-use support::{Peer, chat, events, harness, records, response, write};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use support::{Peer, chat, events, lh, records, response, write};
 
-/// `harness run` of one prompt with JSON output.
+/// `lh run` of one prompt with JSON output.
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
     [
         "run",
@@ -16,9 +16,9 @@ fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] 
         "--json",
     ]
 }
-/// `harness run` of one prompt with `dir/config` and `dir/session`.
+/// `lh run` of one prompt with `dir/config` and `dir/session`.
 fn run(dir: &Path, prompt: &str) -> std::process::Output {
-    support::output(harness(dir).args(turn("config", "session", prompt)))
+    support::output(lh(dir).args(turn("config", "session", prompt)))
 }
 /// Write `dir/config` from a flat single-profile configuration.
 fn configure(dir: &Path, config: Value) {
@@ -406,13 +406,13 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         json!({"type":"done","outcome":null,"error":"InvalidJson"})
     );
     assert_eq!(
-        support::output(harness(tmp.path()).args(["--help", "--json"]))
+        support::output(lh(tmp.path()).args(["--help", "--json"]))
             .status
             .code(),
         Some(2)
     );
     assert!(
-        support::output(harness(tmp.path()).arg("--help"))
+        support::output(lh(tmp.path()).arg("--help"))
             .status
             .success()
     );
@@ -427,7 +427,7 @@ fn policy_rust_dialect_and_safe_defaults() {
     for (text, exit) in [("pwd", 0), ("pwd\n", 4), ("echo pwd", 4)] {
         assert_eq!(
             support::output(
-                harness(tmp.path())
+                lh(tmp.path())
                     .args(["policy", "check", "--policy", "policy"])
                     .args(["--command", text])
             )
@@ -452,7 +452,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
     );
     policy(tmp.path(), "allow");
     let result = support::output(
-        harness(tmp.path())
+        lh(tmp.path())
             .env("FIXTURE_KEY", "synthetic-selected")
             .env("KEY_COPY", "synthetic-selected")
             .env("OPENAI_API_KEY", "synthetic-known")
@@ -475,7 +475,7 @@ fn proxy_variables_count_only_with_proxy_env() {
     // Ignored by default: this proxy port is closed.
     let (tmp, peer) = fixture(vec![response(&chat(None))], json!({}));
     let direct = support::output(
-        harness(tmp.path())
+        lh(tmp.path())
             .env("http_proxy", "http://127.0.0.1:9")
             .args(turn("config", "session", "fixture")),
     );
@@ -489,7 +489,7 @@ fn proxy_variables_count_only_with_proxy_env() {
         json!({"endpoint":endpoint,"proxy_env":true}),
     );
     let proxied = support::output(
-        harness(tmp.path())
+        lh(tmp.path())
             .env("http_proxy", &proxy.url)
             .env("no_proxy", "")
             .args(turn("config", "session", "fixture")),
@@ -528,7 +528,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"policy":"policy"}),
     );
     policy(tmp.path(), "allow");
-    let mut child = harness(tmp.path())
+    let mut child = lh(tmp.path())
         .args(turn("config", "session", "fixture"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -585,7 +585,7 @@ fn broken_required_output_is_not_success() {
     drop(reader);
     let writer: OwnedFd = writer.into();
     let tmp = support::tempdir();
-    let mut child = harness(tmp.path())
+    let mut child = lh(tmp.path())
         .arg("--help")
         .stdout(Stdio::from(writer))
         .stderr(Stdio::null())
@@ -627,7 +627,7 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
         json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"policy":"policy"}),
     );
     policy(tmp.path(), "ask");
-    let mut child = harness(tmp.path())
+    let mut child = lh(tmp.path())
         .args(turn("config", "session", "fixture"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -695,7 +695,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
         json!({"version":1,"fallback":"ask","fragments":[{"name":"one","rules":[{"pattern":"printf x","action":"allow"}]}]}),
     );
     let first = support::output(
-        harness(tmp.path())
+        lh(tmp.path())
             .env("FIRST_SYNTHETIC_KEY", "synthetic-first")
             .args(turn("config", "session", "one")),
     );
@@ -710,7 +710,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
             json!({"version":1,"fallback":policy,"fragments":[]}),
         );
         let result = support::output(
-            harness(tmp.path())
+            lh(tmp.path())
                 .env("SECOND_SYNTHETIC_KEY", "synthetic-second")
                 .args(turn("config", "session", "new message")),
         );
@@ -842,11 +842,11 @@ fn damaged_history_is_never_repaired_or_executed() {
         let damaged = fs::read(&log).unwrap();
         if damage == "interior" {
             let recover = ["recover", "--session", "session"];
-            let output = support::output(harness(tmp.path()).args(recover));
+            let output = support::output(lh(tmp.path()).args(recover));
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(
                 String::from_utf8(output.stderr).unwrap(),
-                "harness: line 2 does not load (InvalidJson); later lines depend on it\nharness: DamagedSession\n"
+                "lh: line 2 does not load (InvalidJson); later lines depend on it\nlh: DamagedSession\n"
             );
         }
         let result = run_in(tmp.path());
@@ -1029,6 +1029,91 @@ fn reasoning_only_truncation_continues() {
     assert_eq!(last["reasoning"], "half a thought");
 }
 
+/// The debug log alone answers the questions an analysis asks of a past
+/// session: who answered, which turn and reply each line belongs to, what each
+/// command did, and what the turn cost.
+#[test]
+fn the_debug_log_numbers_turns_and_replies_and_carries_the_facts() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "call-1", "printf one")])))),
+        response(&chat(Some(json!([
+            call(0, "call-2", "printf two"),
+            call(1, "call-3", "printf three")
+        ])))),
+        response(&chat(None)),
+    ]);
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "policy":"policy","retry_max":0,"reasoning_effort":"low"}),
+    );
+    policy(tmp.path(), "allow");
+    support::succeeded(&run(tmp.path(), "fixture"));
+    peer.finish();
+    let log = records(&tmp.path().join("session/debug.jsonl"));
+    let field = |line: &Value, name: &str| line["event"][name].clone();
+    // Identity, so a profile and effort need no guesswork.
+    let started = &log[0];
+    assert_eq!(field(started, "type"), "started");
+    assert_eq!(field(started, "profile"), "fixture");
+    assert_eq!(field(started, "model"), "fixture");
+    assert_eq!(field(started, "effort"), "low");
+    assert_eq!(field(started, "wire"), "chat_completions");
+    // One turn, numbered from one, and every line says which reply it belongs
+    // to: the reply that asked for a call and the call's own lines agree.
+    for line in &log {
+        assert_eq!(line["turn"], 1, "{line}");
+    }
+    let replies: Vec<_> = log
+        .iter()
+        .filter(|line| field(line, "type") == "message" && field(line, "role") == "assistant")
+        .map(|line| (line["reply"].as_u64().unwrap(), field(line, "tool_calls")))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![(1, json!(1)), (2, json!(2)), (3, json!(0))],
+        "{log:#?}"
+    );
+    let tools: Vec<_> = log
+        .iter()
+        .filter(|line| field(line, "type") == "tool")
+        .collect();
+    assert_eq!(tools.len(), 3);
+    // The first call answers reply 1, the next two reply 2: the reply line and
+    // the tool lines agree on the round.
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool["reply"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 2]
+    );
+    for (index, tool) in tools.iter().enumerate() {
+        assert_eq!(field(tool, "status"), "exited");
+        assert_eq!(field(tool, "exit_code"), 0);
+        assert_eq!(field(tool, "artifact"), format!("tool-{index}.bin"));
+        assert!(field(tool, "elapsed_ms").is_u64(), "{tool}");
+        assert!(field(tool, "error").is_null(), "{tool}");
+    }
+    // The policy lines carry the reply too, so a decision joins its call.
+    let policy: Vec<_> = log
+        .iter()
+        .filter(|line| field(line, "type") == "policy")
+        .map(|line| line["reply"].as_u64().unwrap())
+        .collect();
+    assert_eq!(policy, vec![1, 2, 2]);
+    // Totals close the turn: 3 replies, 3 calls, and the recorded tokens.
+    let done = log.last().unwrap();
+    assert_eq!(field(done, "type"), "done");
+    assert_eq!(field(done, "outcome"), "completed");
+    let totals = field(done, "totals");
+    assert_eq!(totals["replies"], 3);
+    assert_eq!(totals["calls"], 3);
+    assert!(totals["ms"].is_u64());
+    assert!(totals["prompt_tokens"].is_u64() && totals["completion_tokens"].is_u64());
+}
+
 #[test]
 fn a_failing_provider_gets_exactly_five_attempts() {
     let (tmp, peer) = fixture(vec![error_reply("503 Service Unavailable"); 5], json!({}));
@@ -1079,6 +1164,163 @@ fn a_failed_request_without_a_message_reports_only_the_status() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains(r#""provider "#), "{stdout}");
     assert!(stdout.contains(r#""error":"HttpStatus""#), "{stdout}");
+}
+
+/// A peer that answers every request with `reply` for `window`, so a test can
+/// count how many requests a fault produced.
+fn repeating_peer(reply: Vec<u8>, window: Duration) -> (String, std::thread::JoinHandle<usize>) {
+    use std::{io::Write, net::TcpListener, thread, time::Instant};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + window;
+        let mut count = 0;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    support::read_request(&mut stream);
+                    let _ = stream.write_all(&reply);
+                    count += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        count
+    });
+    (url, handle)
+}
+
+#[test]
+fn a_capped_or_filtered_reply_is_final_on_both_wires() {
+    for wire in ["chat_completions", "openai_responses"] {
+        let tmp = support::tempdir();
+        let capped = if wire == "chat_completions" {
+            response(
+                &(events(&[
+                    json!({"choices":[{"index":0,"delta":{"content":"cut off"},"finish_reason":"length"}]}),
+                ]) + "data: [DONE]\n\n"),
+            )
+        } else {
+            response(&events(&[
+                json!({"type":"response.created","response":{"id":"response-fixture"}}),
+                json!({"type":"response.incomplete","response":{"id":"response-fixture"}}),
+            ]))
+        };
+        let (url, served) = repeating_peer(capped, Duration::from_millis(300));
+        configure(
+            tmp.path(),
+            json!({"version":1,"endpoint":url,"model":"fixture","wire":wire,
+                "allow_http":true,"policy":"policy","retry_max":4,"retry_base_ms":1}),
+        );
+        policy(tmp.path(), "allow");
+        let output = run_in(tmp.path());
+        assert_eq!(output.status.code(), Some(1), "{wire}");
+        // A semantic stop repeats the same request, so it is never retried.
+        assert_eq!(served.join().unwrap(), 1, "{wire}");
+        let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
+        assert!(!log.contains("cut off"), "{wire}");
+    }
+}
+
+#[test]
+fn a_refusal_is_final_on_both_wires() {
+    for wire in ["chat_completions", "openai_responses"] {
+        let tmp = support::tempdir();
+        let refused = if wire == "chat_completions" {
+            response(
+                &(events(&[json!({"choices":[{"index":0,"delta":{"refusal":"I cannot help"}}]})])
+                    + "data: [DONE]\n\n"),
+            )
+        } else {
+            let message = json!({"id":"m","type":"message","role":"assistant","status":"completed",
+                "content":[{"type":"refusal","refusal":"I cannot help"}]});
+            response(&events(&[
+                json!({"type":"response.created","response":{"id":"response-fixture"}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":message.clone()}),
+                json!({"type":"response.output_item.done","output_index":0,"item":message}),
+                json!({"type":"response.completed","response":{"id":"response-fixture"}}),
+            ]))
+        };
+        let (url, served) = repeating_peer(refused, Duration::from_millis(300));
+        configure(
+            tmp.path(),
+            json!({"version":1,"endpoint":url,"model":"fixture","wire":wire,
+                "allow_http":true,"policy":"policy","retry_max":4,"retry_base_ms":1}),
+        );
+        policy(tmp.path(), "allow");
+        let output = run_in(tmp.path());
+        assert_eq!(output.status.code(), Some(1), "{wire}");
+        assert_eq!(served.join().unwrap(), 1, "{wire}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("ProviderRefusal"),
+            "{wire}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_completed_reply_with_nothing_to_send_is_retried() {
+    let empty = events(&[
+        json!({"type":"response.created","response":{"id":"response-fixture"}}),
+        json!({"type":"response.completed","response":{"id":"response-fixture","output":[]}}),
+    ]);
+    let (tmp, peer) = fixture(
+        vec![
+            response(&empty),
+            response(&stream("openai_responses", None)),
+        ],
+        json!({"wire":"openai_responses","retry_max":2,"retry_base_ms":1}),
+    );
+    let output = run_in(tmp.path());
+    support::succeeded(&output);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+}
+
+#[test]
+fn a_reply_whose_call_id_cannot_be_sent_back_is_retried() {
+    for wire in ["chat_completions", "openai_responses"] {
+        let tmp = support::tempdir();
+        let bad_id = if wire == "chat_completions" {
+            response(&chat(Some(json!([call(0, "", "pwd")]))))
+        } else {
+            let item = json!({"id":"i","type":"function_call","call_id":"","name":"shell",
+                "arguments":"{}","status":"completed"});
+            response(
+                &(events(&[
+                    json!({"type":"response.created","response":{"id":"response-fixture"}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":item.clone()}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    json!({"type":"response.completed","response":{"id":"response-fixture"}}),
+                ])),
+            )
+        };
+        let peer = Peer::start(vec![bad_id, response(&stream(wire, None))]);
+        configure(
+            tmp.path(),
+            json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,
+                "allow_http":true,"policy":"policy","retry_max":2,"retry_base_ms":1}),
+        );
+        policy(tmp.path(), "allow");
+        let output = run_in(tmp.path());
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{wire}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(peer.finish().len(), 2, "{wire}");
+    }
 }
 
 #[test]
@@ -1177,7 +1419,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
             "allow_http":true,"policy":"policy"}),
     );
     policy(tmp.path(), "allow");
-    let mut child = harness(tmp.path())
+    let mut child = lh(tmp.path())
         .args(turn("config", "session", "first"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1239,7 +1481,7 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
     fs::write(&log, &damaged).unwrap();
     assert_eq!(run_in(tmp.path()).status.code(), Some(1));
     let recover = ["recover", "--session", "session"];
-    let output = support::output(harness(tmp.path()).args(recover));
+    let output = support::output(lh(tmp.path()).args(recover));
     support::succeeded(&output);
     let line = values.len() + 1;
     assert_eq!(
@@ -1333,7 +1575,7 @@ fn headless_effort_flag_overrides_the_profile_default() {
     );
     policy(tmp.path(), "allow");
     let run = |session: &str, effort: Option<&str>| {
-        let mut command = harness(tmp.path());
+        let mut command = lh(tmp.path());
         command.args([
             "run",
             "--config",
@@ -1533,8 +1775,7 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         fs::write(tmp.path().join("compact.md"), "Summarize.").unwrap();
         fs::write(tmp.path().join("resume.md"), "Go on.").unwrap();
         // Text mode: the summary is not the answer.
-        let output =
-            support::output(harness(tmp.path()).args(&turn("config", "session", "first")[..7]));
+        let output = support::output(lh(tmp.path()).args(&turn("config", "session", "first")[..7]));
         support::succeeded(&output);
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),

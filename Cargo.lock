@@ -58,7 +58,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness"
+name = "lh"
 version = "0.0.0"
 dependencies = [
  "libc",

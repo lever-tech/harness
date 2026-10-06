@@ -1,8 +1,8 @@
-# harness
+# lh
 
-A small native agent: streaming inference, policy-checked shell commands, and
-private conversation logs. One Unix executable for people and scripts.
-Experimental; Linux and macOS.
+Lever Harness: a small native agent — streaming inference, policy-checked
+shell commands, and private conversation logs. One Unix executable for people
+and scripts. Experimental; Linux and macOS.
 
 See [CONVENTIONS](CONVENTIONS.md) and [DEPENDENCIES](DEPENDENCIES.md).
 
@@ -13,11 +13,14 @@ CARGO_HOME="$PWD/.cargo-home" nix develop --no-update-lock-file   # add --offlin
 mk fetch          # download dependencies once
 mk                # fmt-check, clippy, test
 mk build          # release build
-mk run -- ARGS    # run the harness
+mk run -- ARGS    # run lh
+nix build         # the binary, at result/bin/lh
+nix run -- ARGS   # run it without installing
+nix build .#tests # the same build, running the suite with it
 ```
 
-`HARNESS_BIN=PATH cargo test --offline --test agent --test setup --test tui`
-runs the binary tests against another build of the harness.
+`LH_BIN=PATH cargo test --offline --test agent --test setup --test tui`
+runs the binary tests against another build of lh.
 
 `mk` (`axseem.task`) runs `Taskfile.lua`. A missing tool is a setup gap, not a
 reason to update locks or install globally. Keep flake files tracked by Git. The
@@ -26,13 +29,16 @@ macOS build links Nix-store libiconv, so it is not a standalone release.
 ## Setup
 
 ```text
-harness init                       # starter config.json and ask-only policy.json
-harness auth login --auth-dir DIR  # optional: ChatGPT subscription (experimental)
+lh init                            # starter config.json and ask-only policy.json
+lh auth login --auth-dir DIR       # optional: ChatGPT subscription (experimental)
 ```
 
-- `init` writes `$XDG_CONFIG_HOME/harness/config.json` (or `--config FILE`)
+- `init` writes `$XDG_CONFIG_HOME/lh/config.json` (or `--config FILE`)
   with comments and a `policy.json` beside it that asks before every command.
   It never replaces a file. Edit the model and `api_key_command`.
+- The XDG directories are named `lh`. A config, session directory, or
+  `last.json` still under the old `harness` name is read as before, so an
+  upgrade keeps them.
 - `api_key_command` is a shell command that prints the API key, such as
   `printenv OPENROUTER_API_KEY`, `pass show openrouter`, or
   `security find-generic-password -s openrouter -w`. It runs once per turn in
@@ -59,7 +65,7 @@ Providers:
   Spark Contributor models) need `"wire": "openai_responses"`; the rest answer
   on Chat Completions.
   Anthropic-wire models are unsupported.
-- Every request sends the user agent `harness/VERSION`.
+- Every request sends the user agent `lh/VERSION`.
 
 Prompt caching: each request repeats the one before it byte for byte and adds
 to the end, so providers that cache by prefix reuse it. Only your own changes
@@ -69,7 +75,7 @@ also send `prompt_cache_key`, the same hash of the session path.
 ## Terminal UI
 
 ```text
-harness [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID] [--name TEXT]
+lh [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID] [--name TEXT]
 ```
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
@@ -110,7 +116,7 @@ with its time, and `HTTP allowed` when `allow_http` is on. The name is dropped
 last, so a narrow terminal still shows it: after that go the Ctrl-C hint, the
 profile, cost, and context, in that order. `~` marks a number the harness
 worked out itself: a cost estimated from the profile's `cost` rates, or a rate
-measured from the stream. The name is also the window title, `harness · name`,
+measured from the stream. The name is also the window title, `lh · name`,
 which names a pane even where the status line is scrolled away. Until the first
 prompt is sent, the empty prompt lists the main keys; the `›` is gray while a
 turn runs. On exit the UI prints the command that resumes the session.
@@ -217,7 +223,7 @@ first, Esc opens only the prompt.
 Switching profiles rereads the config. A change of endpoint, model, wire,
 instructions, or shell starts a new session; other changes continue the current
 one. `:profile` and `:effort` record the pair for the next start in
-`$XDG_STATE_HOME/harness/last.json`: one private record for every config, and
+`$XDG_STATE_HOME/lh/last.json`: one private record for every config, and
 a missing or damaged one means no memory. `default` in the config always wins
 over it. Resuming a session adopts its recorded working directory, and shows
 a call a stopped process left without a result as `no result`; the next turn
@@ -235,9 +241,9 @@ asks again, and reopened sessions grant nothing.
 ## Scripted use
 
 ```text
-harness policy check --policy examples/policy.json --command pwd
-harness run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
-harness recover --session ./s1
+lh policy check --policy examples/policy.json --command pwd
+lh run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
+lh recover --session ./s1
 ```
 
 - `run` sends one user message (`--prompt`, `--prompt-file`, or `--stdin`). A
@@ -267,7 +273,11 @@ stored and continuing still matches.
 
 The only tool is `shell`: `command`, optional `timeout_s` in whole
 seconds, and, while `command_descriptions` is on, a required `description`. Its
-description tells the model how calls run and names the default timeout.
+description tells the model how calls run, names the default timeout, and asks
+it to send many calls in one reply and to give each independent step its own
+call rather than merging steps into one long `&&` command: separate calls are
+easier for the user to read and approve, since each is shown and approved on
+its own.
 `description` is one short sentence the user reads in place of the command, so
 the model writes it for the user; off, the field is neither offered nor
 mentioned, since that work would be invisible, and the command itself is shown.
@@ -295,7 +305,7 @@ and when known `exit_code`, `signal`, `output_bytes`, `elapsed_ms`,
 
 | Event | Fields |
 | --- | --- |
-| `started` | `session`, `continued`, `cwd`, `shell` |
+| `started` | `session`, `turn`, `continued`, `cwd`, `shell`, `profile`, `model`, `effort`, `wire` |
 | `text`, `reasoning`, `warning` | `content` |
 | `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms`, `speed` |
 | `assistant`, `tool` | `message` (and `usage`), as recorded |
@@ -335,7 +345,7 @@ Strict JSON plus whole-line `//` comments. An unknown field, a repeated key, or
 a number out of range fails, naming its line. Paths are relative to the file.
 `--profile` picks a profile, else `default`, else the only one. The UI, with
 no default and several profiles, takes the profile used last
-(`$XDG_STATE_HOME/harness/last.json`), else the first by name; its effort is
+(`$XDG_STATE_HOME/lh/last.json`), else the first by name; its effort is
 `--effort`, else the effort used last when the profile offers it, else the
 profile's own. Scripts (`run`) use `load` and keep to `--profile` and
 `default`. A profile name is a label shown as written: at most 64 characters,
@@ -371,7 +381,7 @@ dot.
 | Shared field | Default |
 | --- | --- |
 | `policy` | Required by `run` |
-| `cwd`, `shell` | Where harness starts, `/bin/bash` or `/bin/sh` |
+| `cwd`, `shell` | Where lh starts, `/bin/bash` or `/bin/sh` |
 | `instructions` | The system prompt file, before the working directory, shell, and OS; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
 | `compact` | The compaction prompt file; built in: [src/prompts/compact.md](src/prompts/compact.md) |
 | `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
@@ -392,13 +402,16 @@ goes through a `CONNECT` tunnel, so the proxy sees the host but not the
 request, and a refused tunnel is `ProxyRefused`. `no_proxy` lists hosts,
 their subdomains, or `*`.
 
-Retries cover transport errors, silence, streams cut before their end, provider
-errors, HTTP 408/425/429/5xx, and replies whose calls cannot be answered (a
-missing, bad, or reused call ID, or more than 64 calls), with doubling delays.
-Text already shown is kept as an assistant message, so the retry continues it
-instead of starting over; the model sees exactly what the user saw. Malformed
-streams are not retried; stream lines must end with LF or CRLF. Each attempt is
-billed; failed attempts report no usage, so recorded cost is then a lower bound.
+A retry covers a fault that left no reply: a transport error, silence, a
+stream cut before its end, an empty reply, a provider error, HTTP
+408/425/429/5xx, or a reply whose calls cannot be answered (a missing, bad, or
+reused call ID, or more than 64 calls). Delays double. Malformed streams,
+authorization, and a reply the provider ended itself — a cap, a content filter,
+or a refusal — are final: the same request gets the same bytes. Text already
+shown is kept as an assistant message, so a retry continues it instead of
+starting over; the model sees exactly what the user saw. Stream lines must end
+with LF or CRLF. Each attempt is billed; failed attempts report no usage, so
+recorded cost is then a lower bound.
 No redirects, fallbacks, or model guessing. A failed request's own
 `error.message`, when its JSON body names one, is shown on one bounded line
 and never recorded: a body may echo the request, so it reaches the terminal
@@ -420,7 +433,7 @@ the command text. **It is not a sandbox.**
 Commands run one at a time in a fresh shell (`-c`, empty stdin, merged output).
 Variables named `*_API_KEY` or `*_PROXY` (any case), any variable holding the
 turn's key, `BASH_ENV`, and `ENV` are removed from its environment.
-`HARNESS_SESSION_DIR` names the session directory, which holds the output files.
+`LH_SESSION_DIR` names the session directory, which holds the output files.
 When a command ends or is stopped, its process group gets TERM, then KILL after
 200 ms, or as soon as the shell has exited and the output has closed.
 
@@ -432,7 +445,7 @@ around a denial or a declined call, that the turn stopped before a call ran, and
 when the output was not UTF-8 (then shown with U+FFFD). Output longer than the
 profile's `command_output_bytes` keeps its first quarter and the rest from its
 end, cut at line ends when one is within 1 KiB, with a line between them like
-`[1118 lines omitted; full output in $HARNESS_SESSION_DIR/tool-3.bin]`. The text is made
+`[1118 lines omitted; full output in $LH_SESSION_DIR/tool-3.bin]`. The text is made
 once and stored, so later requests repeat it byte for byte. A nonzero exit, a
 timeout, the output limit, and a shell that fails to start are data for the
 model. A cancel, or failing to capture the output or stop the process group,
@@ -462,7 +475,7 @@ cut short stays in the conversation as it was; Esc can delete it.
 
 ## Sessions
 
-A session is a private directory (`$XDG_STATE_HOME/harness/sessions/` in the UI)
+A session is a private directory (`$XDG_STATE_HOME/lh/sessions/` in the UI)
 with a log, `conversation.jsonl`, output files, and `meta.json`, locked to one
 writer. `meta.json` holds the session's name and the millisecond it began, and
 nothing else reads it: it is written beside the log, never in it, so a rename
@@ -484,13 +497,47 @@ an edited reply keeps only its reasoning items. Sessions are never deleted
 automatically.
 
 `debug.jsonl` records each attempt, policy decision, and command with
-timestamps; of messages it keeps only sizes and statuses. When it reaches 2 MiB
-it becomes `debug.1.jsonl` and a new one starts. One command per question:
+timestamps; of messages it keeps only sizes, statuses, and what a command did,
+never content. Every line says which turn it belongs to and which of that
+turn's replies, so a session reads in order without joining the conversation
+log:
+
+| Field | Meaning |
+| --- | --- |
+| `at_ms` / `turn_ms` | Unix milliseconds, and milliseconds since this run began |
+| `turn` | The turn's number in the session, from 1, counted across runs |
+| `reply` | The turn's assistant replies so far: a reply's line and the lines of the calls it asked for share the number |
+| `event.type` | `started`, `attempt`, `message` (assistant or user, sizes only), `tool`, `policy`, `approval_required`, `compacting`, `compacted`, `done` |
+| `event.tool_calls` | On an assistant `message`: how many calls that reply asked for |
+| `event.*` (tool) | `status`, `exit_code`, `signal`, `output_bytes`, `elapsed_ms`, `artifact`, `error` |
+
+A `started` line names the `profile`, `model`, `effort`, and `wire` of its
+run, and the `done` line closes the turn with `totals` (`replies`, `calls`,
+`prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `cost_usd`, `ms`),
+which only the log carries. Lines written before these fields existed simply
+lack them. When the file reaches 2 MiB it becomes `debug.1.jsonl` and a new
+one starts; turn numbering spans both.
+
+One command per question:
 
 ```sh
-jq -c 'select(.usage) | .usage' DIR/conversation.jsonl        # each response's tokens and cost
-jq -c '.event | select(.type == "attempt" and .error)' DIR/debug.jsonl  # failed requests
-jq -c '[.turn_ms, .event.type, .event.error]' DIR/debug.jsonl # what happened when
+# Each reply: the round it was, its token cost, and how many commands it asked for.
+jq -c 'select(.event.type=="message" and .event.role=="assistant")
+  | [.turn,.reply,.event.tool_calls,.event.usage.completion_tokens]' DIR/debug.jsonl
+# Whether the model thought before acting: reasoning bytes per reply.
+jq -c 'select(.event.type=="message" and .event.role=="assistant")
+  | [.turn,.reply,.event.reasoning_bytes,.event.usage.reasoning_tokens]' DIR/debug.jsonl
+# Which profile, model, and effort each turn used.
+jq -c 'select(.event.type=="started")
+  | [.turn,.event.profile,.event.model,.event.effort]' DIR/debug.jsonl
+# Every command: the round it belonged to, how long it took, what it exited with.
+jq -c 'select(.event.type=="tool")
+  | [.turn,.reply,.event.status,.event.exit_code,.event.elapsed_ms,.event.output_bytes]' DIR/debug.jsonl
+# Per-turn totals: replies, calls, tokens, cost, milliseconds.
+jq -c 'select(.event.type=="done") | [.turn,.event.totals]' DIR/debug.jsonl
+# Failed requests, and what happened when.
+jq -c '.event | select(.type=="attempt" and .error)' DIR/debug.jsonl
+jq -c '[.turn,.reply,.event.type,.event.error]' DIR/debug.jsonl
 ```
 
 ## Limits

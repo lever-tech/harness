@@ -20,7 +20,7 @@ must justify its code, context, and maintenance cost.
 - One concept per file. A module that grows splits into private child files
   behind the same paths. `lib.rs` is the module map. Unit tests sit with the
   code they test; `tests/` only runs the built binary, plus `spawn.rs`, which
-  needs a process of its own. The binary tests take `HARNESS_BIN`, so they can
+  needs a process of its own. The binary tests take `LH_BIN`, so they can
   check a port; put behavior a port must keep there.
 - One definition of validity. Parse into types that reject bad values, so
   errors name their line. A writer applies a record before writing it, so
@@ -32,6 +32,10 @@ must justify its code, context, and maintenance cost.
   parsed, not repeated in tables.
 - Keep token refresh, session append, and `init` writes separate: their
   guarantees differ.
+- The debug log is read by people and agents, not by the harness: a line names
+  its turn and reply, and carries the facts a reader would otherwise join from
+  the conversation log. Add fields, never rename one: the event names are also
+  `--json` output, and old lines are read as they were written.
 - The UI is inline: the terminal owns scrollback, search, and copy. Keep its
   logic in plain state (`ui/state.rs`: keys in, lines out; `ui/prompt.rs`: one
   text buffer) tested without a terminal; pty tests cover only what needs one.
@@ -46,7 +50,7 @@ must justify its code, context, and maintenance cost.
   `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.
   Tokens go through `tokens`, times through `clock`, costs through `dollars`,
   counted words through `plural`; zero parts are left out. UI lines are lowercase fragments, CLI
-  output is sentences, and stderr lines start with `harness: `. `~` marks a
+  output is sentences, and stderr lines start with `lh: `. `~` marks a
   number the harness worked out; a failure shows its error name; spell it
   `cancelled`. Commands are not echoed; one that changes a setting confirms it
   with a note `name value`.

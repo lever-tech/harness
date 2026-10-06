@@ -135,7 +135,7 @@ pub fn run(
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {
         restore();
-        eprintln!("harness: InternalFailure");
+        eprintln!("lh: InternalFailure");
     }));
     let result = ui.terminal();
     std::panic::set_hook(previous_hook);
@@ -178,7 +178,7 @@ fn quote(word: &str) -> String {
 impl Ui<'_> {
     /// The command that reopens this session with the same profile and model.
     fn resume_command(&self, default_config: &Path) -> String {
-        let mut words = vec!["harness".to_owned()];
+        let mut words = vec!["lh".to_owned()];
         let mut flag = |name: &str, value: &str| words.push(format!("--{name} {}", quote(value)));
         if self.config_path != default_config {
             flag("config", &self.config_path.to_string_lossy());

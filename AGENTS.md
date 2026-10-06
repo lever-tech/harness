@@ -26,6 +26,6 @@ commands in `sh -c '...'`.
 - Change README in the same change as the behavior it describes. Write docs
   concisely, in plain words.
 - Never delete ignored user data in the repo root: `chatgpt.json*`,
-  `session-*/`, `.harness-chatgpt/`.
+  `session-*/`, `.lh-chatgpt/` and `.harness-chatgpt/`.
 - Search with `git ls-files` or exclude `.cargo-home/` and `target/`.
 - Commit only when asked.

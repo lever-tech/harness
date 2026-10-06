@@ -139,15 +139,15 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
 fn help(out: &mut dyn Write) -> Result<()> {
     writeln!(
         out,
-        "harness — streaming inference, policy-checked shell commands, and private logs\n"
+        "lh — lever harness: streaming inference, policy-checked shell commands, and private logs\n"
     )?;
     for (words, usage, _) in SPECS {
         let space = if words.is_empty() { "" } else { " " };
-        writeln!(out, "  harness {words}{space}{usage}")?;
+        writeln!(out, "  lh {words}{space}{usage}")?;
     }
     writeln!(
         out,
-        "  harness --help\n  harness --version\n\nBare harness opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. recover drops a damaged last line of a session log, keeping a copy.\ninit writes a starter config. Policy matches command text; it is not\na sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. recover drops a damaged last line of a session log, keeping a copy.\ninit writes a starter config. Policy matches command text; it is not\na sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -161,7 +161,7 @@ pub fn main() -> u8 {
         match args.as_slice() {
             [arg] if arg == "--help" => help(&mut out).map(|()| 0),
             [arg] if arg == "--version" => {
-                writeln!(out, "harness {}", env!("CARGO_PKG_VERSION"))?;
+                writeln!(out, "lh {}", env!("CARGO_PKG_VERSION"))?;
                 Ok(0)
             }
             _ => {
@@ -229,7 +229,7 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
         writeln!(out)?;
         out.flush()?;
         if outcome == Outcome::ApprovalRequired {
-            writeln!(std::io::stderr(), "harness: approval_required")?;
+            writeln!(std::io::stderr(), "lh: approval_required")?;
         }
     }
     Ok(outcome)
@@ -263,7 +263,7 @@ fn apply(cfg: Result<Config>, path: &Path, invocation: &Invocation<'_>) -> Resul
         if error.name() == "InvalidJson"
             && let Some(reason) = config::explain(path)
         {
-            let _ = writeln!(std::io::stderr(), "harness: {reason}");
+            let _ = writeln!(std::io::stderr(), "lh: {reason}");
         }
     })?;
     if let Some(model) = invocation.get("model") {
@@ -275,7 +275,7 @@ fn apply(cfg: Result<Config>, path: &Path, invocation: &Invocation<'_>) -> Resul
     Ok(cfg)
 }
 fn failure(error: Error) -> u8 {
-    let _ = writeln!(std::io::stderr(), "harness: {}", error.name());
+    let _ = writeln!(std::io::stderr(), "lh: {}", error.name());
     if cancel::check(&cancel::CANCELLED).is_err() {
         return 130;
     }
@@ -294,7 +294,7 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let mut cfg = match load_start(&path, invocation, last.profile.as_deref()) {
         Err(error) if error.name() == "FileNotFound" && given.is_none() => {
             let hint = format!(
-                "harness: no config at {}; create one with: harness init\n",
+                "lh: no config at {}; create one with: lh init\n",
                 path.display()
             );
             output::text(&mut std::io::stderr(), &hint)?;
@@ -341,7 +341,7 @@ fn recover(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let Some(saved) = recovery.saved else {
         writeln!(
             std::io::stderr(),
-            "harness: line {line} does not load ({error}); later lines depend on it"
+            "lh: line {line} does not load ({error}); later lines depend on it"
         )?;
         return Err(Error::new("DamagedSession"));
     };
