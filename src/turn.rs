@@ -64,7 +64,9 @@ pub enum Event {
         elapsed_ms: u64,
     },
     /// One HTTP exchange. `retry_ms` is set when another attempt follows;
-    /// `speed` when it succeeded.
+    /// `speed` when it succeeded. `body_sha256` is a short hash of the
+    /// request body, never its text: two requests that share a prefix share
+    /// it, so a cache hit or a prefix break is auditable.
     Attempt {
         attempt: u32,
         http_status: u16,
@@ -73,6 +75,7 @@ pub enum Event {
         ms: u64,
         retry_ms: Option<u64>,
         speed: Option<Speed>,
+        body_sha256: String,
     },
     /// A recorded assistant message: a full answer, or the text kept from a
     /// broken or cancelled stream (never with tool calls).
@@ -330,6 +333,13 @@ impl Turn<'_, '_> {
         })?;
         match task {
             Task::Prompt(prompt) => {
+                // The last response may have already filled the context, and
+                // no batch follows this reply. Compact before the user's
+                // message is recorded, so the edit cannot delete it: a
+                // chat-only session then compacts just like one that calls
+                // tools. The resume prompt would only ask for what the user
+                // is already asking, so the turn goes on without it.
+                self.auto_compact(false)?;
                 self.record(Message::text(Role::User, prompt.clone()), None)?;
                 self.steps()
             }
@@ -367,7 +377,9 @@ impl Turn<'_, '_> {
             if self.batch(&calls, &response.replaced)? {
                 return Ok(Outcome::ApprovalRequired);
             }
-            self.auto_compact()?;
+            // The batch answered every call, so the results end a completed
+            // exchange; the resume prompt then goes on with the turn.
+            self.auto_compact(true)?;
         }
     }
     /// Record the prompts the user sent while the turn ran, in the order they

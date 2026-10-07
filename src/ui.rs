@@ -421,6 +421,7 @@ impl Ui<'_> {
             // The rest change the session, which a turn holds.
             _ if self.worker.is_some() => return Err(Error::new("Busy")),
             ("new", name) => self.new_session(name)?,
+            ("cd", Some(dir)) => self.change_dir(&dir)?,
             ("profile", Some(name)) => self.switch(&name)?,
             ("resume", Some(_)) => self.resume(number.unwrap_or(0))?,
             ("rewind", _) => self.rewind(number.unwrap_or(1))?,
@@ -614,6 +615,25 @@ impl Ui<'_> {
         }
         self.pending = name;
         self.open(self.cfg.clone(), fresh(self.sessions)?)
+    }
+    /// Change the working directory in place: later commands run here, and
+    /// `$./` paths start here. The session's identity and history are
+    /// unchanged, so the conversation goes on and the provider's cache still
+    /// matches; the directory a session began in is what a resume adopts, so
+    /// a `:cd` is not remembered. The path is parsed like a `$` path -- `/`,
+    /// `~/`, or `./`, folded -- and must be an existing directory. The
+    /// current directory itself is a quiet no-op.
+    fn change_dir(&mut self, arg: &str) -> Result<()> {
+        let path = snippet::path(arg, &self.state.meta)?.ok_or(Error::new("InvalidPath"))?;
+        if !path.is_dir() {
+            return Err(Error::new("InvalidDirectory"));
+        }
+        if path == self.cfg.cwd {
+            return Ok(());
+        }
+        self.cfg.cwd = path;
+        self.state.note(&format!("cwd {}", home(&self.cfg.cwd)));
+        Ok(())
     }
     fn sessions(&mut self) -> Result<()> {
         let inventory = crate::file::missing(session::inventory(self.sessions, SESSION_LIMIT))?

@@ -19,6 +19,13 @@ Use `mk` tasks from `Taskfile.lua`, not ad-hoc scripts. Never fetch, update
 locks, or install without approval. The user's shell is fish: wrap multi-step
 commands in `sh -c '...'`.
 
+`nix develop` cannot build its devshell offline here (the bootstrap sources
+have no substitutes), so `rustfmt` and `clippy` are not on `PATH` as the shell
+above assumes. Put the store's `rustfmt-1.97.1` and `clippy-1.97.1` on `PATH`
+(and `rustc-1.97.1/lib` on `LD_LIBRARY_PATH`) beside the system cargo, so `mk`
+still runs. A change is not done until `mk` passes, or the note says which of
+fmt, clippy, and test could not run and why.
+
 ## Rules
 
 - Tests are offline: loopback peers, temporary `HOME`/`XDG_*` for every spawned

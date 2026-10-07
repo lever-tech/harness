@@ -13,14 +13,17 @@ CARGO_HOME="$PWD/.cargo-home" nix develop --no-update-lock-file   # add --offlin
 mk fetch          # download dependencies once
 mk                # fmt-check, clippy, test
 mk build          # release build
+mk test-bin       # the binary tests, against target/debug/lh
 mk run -- ARGS    # run lh
 nix build         # the binary, at result/bin/lh
 nix run -- ARGS   # run it without installing
 nix build .#tests # the same build, running the suite with it
 ```
 
-`LH_BIN=PATH cargo test --offline --test agent --test setup --test tui`
-runs the binary tests against another build of lh.
+`mk test-bin` runs the binary tests against `target/debug/lh`, and
+`LH_BIN=PATH mk test-bin` or
+`LH_BIN=PATH cargo test --offline --test agent --test setup --test tui` against
+another build of lh.
 
 `mk` (`axseem.task`) runs `Taskfile.lua`. A missing tool is a setup gap, not a
 reason to update locks or install globally. Keep flake files tracked by Git. The
@@ -103,10 +106,12 @@ it arrives, and then no extra line goes out.
 It ends with a line in
 accent that gives how it ended if not well (`cancelled`, `failed: NAME`), time
 taken, tokens in and out, encode and decode speed, and cost: `3.2s · 850 in,
-136 out · 800/s enc, ~45/s dec · $0.00583`. A speed shows when known, a
-measured one only after a second of output. Tokens count in thousands, even
-past a million (`1200k`). A cost shows in cents from one cent (`$0.12`), else to
-three digits.
+136 out, 700 cached · 800/s enc, ~45/s dec · $0.00583`. A speed shows when
+known, a measured one only after a second of output. Cached input is the part
+of the prompt the provider reported reading from its cache, and shows only once
+a reply reported one; it makes the byte-for-byte prefix promise visible.
+Tokens count in thousands, even past a million (`1200k`). A cost shows in cents
+from one cent (`$0.12`), else to three digits.
 
 A session opens with a line on stdout, so the terminal's own scrollback keeps
 it: `lever harness v0.0.0 · 3f9c1a20`, the program, its version, and this
@@ -137,7 +142,9 @@ the badge reads as foreground text instead.
 | --- | --- |
 | Enter / Shift-Enter | Send, or queue while a turn runs / newline |
 | Esc | Edit the conversation and the prompt in `$VISUAL` or `$EDITOR` |
-| Up, Down | Move a line, or step through sent prompts |
+| Left, Right / Home, End | Move by a character or to the line's start and end |
+| Up, Down | Move between visual lines, then step through sent prompts at the edges |
+| Backspace, Delete | Delete before, or after, the cursor |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-Z / Ctrl-Shift-Z | Take back the last change to the prompt / put it back |
 | Ctrl-C | Cancel the turn; else clear the prompt; else exit |
@@ -178,6 +185,7 @@ holds 64 prompts, 256 KiB in all.
 | `:name [TEXT]` | Name this session (the whole rest of the line), or clear the name |
 | `:profile [TEXT]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
+| `:cd [DIR]` | Move the working directory in place, for later commands and `$./` paths; a path (`/`, `~/`, `./`), folded |
 | `:resume [N]` | Open session N, or list the 64 newest (`N name id date cwd model`) |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
 | `:compact [TEXT]` | Compact now, with TEXT as the prompt, else the compaction prompt (see Compaction) |
@@ -227,11 +235,19 @@ first, Esc opens only the prompt.
 Switching profiles rereads the config. A change of endpoint, model, wire,
 instructions, or shell starts a new session; other changes continue the current
 one. `:profile` and `:effort` record the pair for the next start in
-`$XDG_STATE_HOME/lh/last.json`: one private record for every config, and
-a missing or damaged one means no memory. `default` in the config always wins
-over it. Resuming a session adopts its recorded working directory, and shows
+`$XDG_STATE_HOME/lh/last.json`: one private record, shared by every config, of
+the profile and effort used last, and a missing or damaged one means no memory.
+`default` in the config always wins over it. A remembered profile only takes
+effect where a config is ambiguous — no default and several profiles — so
+same-named profiles in two configs share one memory rather than clobbering each
+other. Resuming a session adopts its recorded working directory, and shows
 a call a stopped process left without a result as `no result`; the next turn
-records it as `interrupted`. Old sessions stay on disk.
+records it as `interrupted`. Old sessions stay on disk. The working directory
+is not part of the session: `:cd DIR` moves it in place, so later commands and
+`$./` paths follow, and the conversation and the provider's cache go on
+unchanged. It takes a path -- `/`, `~/`, or `./`, folded like a `$` path -- and
+must be an existing directory; the current one is a quiet no-op. A `$HOME` or
+system fact the model needs is a snippet or an instruction, never injected.
 
 A policy `ask` shows the exact command, cwd, shell, and timeout above the
 prompt, and removes them once answered; one taller than half the terminal goes
@@ -247,19 +263,24 @@ asks again, and reopened sessions grant nothing.
 ```text
 lh policy check --policy examples/policy.json --command pwd
 lh run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
+lh run --config examples/config.json --session-id 3f9c1a20 --prompt "And now?" --json
 lh recover --session ./s1
 ```
 
 - `run` sends one user message (`--prompt`, `--prompt-file`, or `--stdin`). A
   missing session is created; an existing one is continued. The turn runs until
-  the model stops calling tools, a call needs approval, or it fails.
-- Continuing requires matching endpoint, model, wire, auth mode, cwd, shell, and
-  instructions. Otherwise it fails without writing. Policy and credentials come
-  from the current config. Recorded tools never rerun: a call left without a
+  the model stops calling tools, a call needs approval, or it fails. The
+  session is named by `--session DIR` or, for a session under the sessions
+  root, by `--session-id ID`, exactly one of the two, as in the UI.
+- Continuing requires matching endpoint, model, wire, auth mode, shell, and
+  instructions. The working directory is not part of the session: a changed
+  `cwd` continues the same log. A mismatch fails without writing. Policy and
+  credentials come from the current config. Recorded tools never rerun: a call left without a
   result by a stopped process is recorded as `interrupted` and the turn goes on.
 - `--profile`, `--model`, and `--effort` override the config for one call.
 - `--name TEXT` names the session, renaming one that already exists. The name
-  is only ever shown: it is not sent to the provider.
+  is only ever shown: it is not sent to the provider, and a script sets it the
+  same way the UI's `:name` does.
 - `recover` (`--session DIR` or `--session-id ID`) makes a damaged log load
   again. A process that dies while writing can leave a broken last line:
   `recover` copies the log to `damaged-N.jsonl`, drops that line, and prints
@@ -271,9 +292,11 @@ lh recover --session ./s1
 Messages: `role` (`system`, `user`, `assistant`, `tool`), `content`, and
 optional `tool_calls`, `tool_call_id`, `reasoning`, `provider_state`, `result`,
 and `prompt` (`compact` or `resume` on a prompt from the config; never sent).
-The system message is the instructions, then the working directory, shell, and
-OS. It is built from the session header when the session loads, so it is not
-stored and continuing still matches.
+The system message is the user's instructions alone. The harness injects
+nothing about the session, the working directory, the shell, or the OS: what
+the model needs is a snippet or an instruction the user writes. It is built
+from the session header when the session loads, so it is not stored and
+continuing still matches.
 
 The only tool is `shell`: `command`, optional `timeout_s` in whole
 seconds, and, while `command_descriptions` is on, a required `description`. Its
@@ -311,7 +334,7 @@ and when known `exit_code`, `signal`, `output_bytes`, `elapsed_ms`,
 | --- | --- |
 | `started` | `session`, `turn`, `continued`, `cwd`, `shell`, `profile`, `model`, `effort`, `wire` |
 | `text`, `reasoning`, `warning` | `content` |
-| `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms`, `speed` |
+| `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms`, `speed`, `body_sha256` |
 | `assistant`, `tool` | `message` (and `usage`), as recorded |
 | `approval_required` | `tool_call_id`, `command`, `cwd`, `shell`, `decision` |
 | `compacting`, `compacted` | A compaction starts / ends: `removed` messages, or the `error` that undid it |
@@ -329,10 +352,17 @@ token, is not a measurement, so decode is then null instead of an absurd rate.
 Encode is not measured: the wait for the first output also holds the network
 and the queue.
 
+`body_sha256` is the first 8 bytes of the request body's SHA-256 as 16 hex
+characters, never its text: two requests that share a prefix share it, so a
+cache hit or a broken prefix is visible in the log without recording a prompt.
+It is the same on every attempt of one prepared request.
+
 Every run ends with one `done`, even one that fails before it starts. Without
 `--json`, the answer goes to stdout and `started`, `attempt` errors, warnings,
 `approval_required`, and failed compactions go to stderr as JSON. A summary is
-not the answer and is not printed.
+not the answer and is not printed. A configuration warning is one stderr line,
+`lh: warning: NAME`, before the run: `ContextWindowWithoutCompaction` when
+`context_tokens` is set with no `compact_threshold`.
 
 | Exit | Meaning |
 | --- | --- |
@@ -376,9 +406,9 @@ dot.
 | `max_tokens` | Output cap, 1 or more; unset sends nothing, and a provider rejects a value above its own ceiling |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `reasoning_efforts` | Allowed efforts, in picker order; `[]` offers none, for a model with no effort setting |
-| `cost` | USD per million: `input_`, `output_`, optional `cache_read_`, `cache_write_usd_per_million` |
+| `cost` | USD per million: `input_usd_per_million`, `output_usd_per_million`, optional `cache_read_usd_per_million`, `cache_write_usd_per_million` |
 | `context_tokens` | Context window for the status line, 1–10⁹ |
-| `compact_threshold` | Compact mid-turn once the last response's tokens reach this, 1–10⁹; unset never compacts on its own |
+| `compact_threshold` | Compact once the last response's tokens reach this, 1–10⁹; unset never compacts on its own, and with `context_tokens` set it warns |
 | `command_output_bytes` | Bytes of each command's output the model reads, 1024–1048576; default 32768 |
 | `extra_body` | Object (≤ 4 KiB) merged into the request; may not set fields the harness sets |
 
@@ -386,7 +416,7 @@ dot.
 | --- | --- |
 | `policy` | Required by `run` |
 | `cwd`, `shell` | Where lh starts, `/bin/bash` or `/bin/sh` |
-| `instructions` | The system prompt file, before the working directory, shell, and OS; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
+| `instructions` | The system prompt file, the whole system message; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
 | `compact` | The compaction prompt file; built in: [src/prompts/compact.md](src/prompts/compact.md) |
 | `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
 | `snippets` | Dirs and files Tab reads a `$name` from, in order; a dir lists its children (files only); relative paths resolve against the config file |
@@ -436,8 +466,11 @@ the command text. **It is not a sandbox.**
 
 Commands run one at a time in a fresh shell (`-c`, empty stdin, merged output).
 Variables named `*_API_KEY` or `*_PROXY` (any case), any variable holding the
-turn's key, `BASH_ENV`, and `ENV` are removed from its environment.
-`LH_SESSION_DIR` names the session directory, which holds the output files.
+turn's key, and the shell startup files, credential-agent sockets and stores a
+command could otherwise join (`BASH_ENV`, `ENV`, `SSH_AUTH_SOCK`,
+`SSH_AGENT_PID`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `KRB5_CONFIG`, `NETRC`,
+`GNUPGHOME`) are removed from its environment. `LH_SESSION_DIR` names the
+session directory, which holds the output files.
 When a command ends or is stopped, its process group gets TERM, then KILL after
 200 ms, or as soon as the shell has exited and the output has closed.
 
@@ -468,13 +501,19 @@ no text of its own. Nothing is erased from the log, so the prompt can point
 the model to it. With no user message since the last compaction prompt, there
 is nothing to compact.
 
-One bound starts one, on the last response's tokens. Past
-`compact_threshold`, a turn compacts after a batch of results, then sends the
-`resume` prompt and goes on; a reply that is streaming is never cut. Set the
-threshold below the model's context minus `max_tokens`, with room for one
-batch of output. A compaction that fails changes nothing and reports why, and
-the turn goes on; it is not retried until the next response. One that a crash
-cut short stays in the conversation as it was; Esc can delete it.
+One bound starts one, on the last response's tokens. Past `compact_threshold`
+a turn compacts once the response that reached it is on record. After a batch
+of results it compacts and sends the `resume` prompt, then goes on. A reply
+that called no tool ends its turn, so it compacts before the next prompt is
+recorded, and that prompt carries the turn on without a `resume` prompt to
+repeat it: a chat-only session compacts like any other. A prompt already
+queued for the previous turn still goes in first, so its compaction follows
+one turn later. A reply that is streaming is never cut. Set the threshold below
+the model's context minus `max_tokens`, with room for one batch of output; a
+`context_tokens` with no `compact_threshold` is shown but never acted on, so
+it earns a warning. A compaction that fails changes nothing and reports why,
+and the turn goes on; it is not retried until the next response. One that a
+crash cut short stays in the conversation as it was; Esc can delete it.
 `:compact` compacts now, and `:rewind` skips compaction prompts.
 
 ## Sessions

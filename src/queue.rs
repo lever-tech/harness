@@ -32,10 +32,6 @@ impl Queue {
         queued.push_back(text.into());
         Ok(())
     }
-    /// Whether a prompt waits.
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
     /// The oldest prompt, still waiting.
     pub fn first(&self) -> Option<String> {
         self.lock().front().cloned()
@@ -63,14 +59,14 @@ mod tests {
     #[test]
     fn prompts_are_taken_once_in_order() {
         let queue = Queue::default();
-        assert!(queue.is_empty());
+        assert_eq!(queue.first(), None);
         for text in ["one", "two"] {
             queue.push(text).unwrap();
         }
         assert_eq!(queue.first().as_deref(), Some("one"));
         queue.pop();
         assert_eq!(queue.take(), ["two"]);
-        assert!(queue.is_empty());
+        assert_eq!(queue.first(), None);
     }
 
     #[test]
@@ -87,7 +83,7 @@ mod tests {
         for bad in ["", "a\0b"] {
             assert_eq!(queue.push(bad).err().unwrap().name(), "InvalidPrompt");
         }
-        assert!(queue.is_empty());
+        assert_eq!(queue.first(), None);
     }
 
     #[test]

@@ -22,6 +22,23 @@
           meta.mainProgram = "lh";
           __darwinAllowLocalNetworking = true;
         };
+
+      # A lint pass. `buildRustPackage` already vendors the lockfile's crates
+      # and points cargo at them, so the pass runs offline with the very
+      # sources the build uses. Its buildPhase is the check, and it installs
+      # nothing: the derivation itself is the result.
+      lint = system: name: command:
+        let pkgs = pkgsFor system; in
+          pkgs.rustPlatform.buildRustPackage {
+            pname = "lh-${name}-check";
+            version = "0.0.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ];
+            doCheck = false;
+            buildPhase = command;
+            installPhase = "touch $out";
+          };
     in {
       devShells = forAll (system:
         let pkgs = pkgsFor system; in {
@@ -44,6 +61,9 @@
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
           tests = lh system true;
+          # `fmt` needs no dependencies, so it stays a plain command with
+          # nothing to resolve; `clippy` compiles every target and so uses the
+          # same offline, lockfile-pinned vendoring the build does.
           fmt = pkgs.runCommand "lh-fmt-check" {
             nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
           } ''
@@ -53,6 +73,7 @@
             cargo fmt --all -- --check
             touch $out
           '';
+          clippy = lint system "clippy" "cargo clippy --offline --locked --all-targets -- -D warnings";
         });
 
       # Task-runner style entry points: `nix run .#fmt`.
@@ -65,6 +86,14 @@
               runtimeInputs = [ pkgs.cargo pkgs.rustfmt ];
               text = "cargo fmt --all -- --check";
             }}/bin/fmt";
+          };
+          clippy = {
+            type = "app";
+            program = "${pkgs.writeShellApplication {
+              name = "clippy";
+              runtimeInputs = [ pkgs.cargo pkgs.clippy ];
+              text = "cargo clippy --offline --locked --all-targets -- -D warnings";
+            }}/bin/clippy";
           };
         });
     };

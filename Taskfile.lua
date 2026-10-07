@@ -20,4 +20,14 @@ task("build", cargo("build", "--offline", "--locked", "--release"))
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))
 
+-- The binary tests against another build of lh, the port workflow the README
+-- documents: `mk test-bin` checks target/debug/lh, and `LH_BIN=PATH mk test-bin`
+-- checks a build of your own.
+-- The path must be absolute: a binary test runs from a temporary directory.
+local built = (os.getenv("PWD") or ".") .. "/target/debug/lh"
+task("test-bin", seq(
+  cargo("build", "--offline", "--locked"),
+  with_env({ LH_BIN = os.getenv("LH_BIN") or built }, cargo("test", "--offline", "--locked", "--test", "agent", "--test", "setup", "--test", "tui"))
+))
+
 task("check", needs("fmt-check", "clippy", "test"))

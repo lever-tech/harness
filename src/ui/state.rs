@@ -785,11 +785,18 @@ impl State {
         self.asking = None;
         let mut parts = vec![clock(elapsed, true)];
         if self.turn.complete && self.turn.last.is_some() {
-            parts.push(format!(
+            // The provider's own counts. Cached input is a breakdown of the
+            // prompt, so it shares the part and appears only once a reply
+            // reported one: it makes the byte-for-byte prefix promise visible.
+            let mut counts = format!(
                 "{} in, {} out",
                 tokens(self.turn.prompt),
                 tokens(self.turn.completion)
-            ));
+            );
+            if self.turn.cached > 0 {
+                counts += &format!(", {} cached", tokens(self.turn.cached));
+            }
+            parts.push(counts);
             let speeds: Vec<String> = [(self.turn.encode, "enc"), (self.turn.decode, "dec")]
                 .into_iter()
                 .filter_map(|(speed, name)| rate(speed).map(|rate| format!("{rate} {name}")))
@@ -1664,6 +1671,7 @@ mod tests {
                 ms: 0,
                 retry_ms: None,
                 speed: Some(speed),
+                body_sha256: "0000000000000000".into(),
             });
         }
         ui.update(Event::Assistant {
@@ -1678,6 +1686,7 @@ mod tests {
             }),
         });
         ui.finished(&Ok(Outcome::Completed), Duration::from_millis(3240));
+        // No reply reported a cache read, so the part is left out entirely.
         let end = "3.2s · 850 in, 2.5k out · 800/s enc, ~5.3/s dec · ~$0.00585";
         assert_eq!(texts(&ui.take()), ["› hi", "ok", end]);
         // Only turns are set apart.
@@ -1706,6 +1715,28 @@ mod tests {
             live[live.len() - 2].0[0],
             (Style::Gray, "› ".into()),
             "busy prompt"
+        );
+    }
+
+    #[test]
+    fn a_reported_cache_read_shows_in_the_end_of_turn_line() {
+        let mut ui = state();
+        ui.update(Event::Assistant {
+            message: Message::text(Role::Assistant, "ok".into()),
+            usage: Some(Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 100,
+                cached_tokens: Some(700),
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+            }),
+        });
+        ui.finished(&Ok(Outcome::Completed), Duration::from_millis(1200));
+        assert_eq!(
+            texts(&ui.take()),
+            ["ok", "1.2s · 1k in, 100 out, 700 cached"],
+            "the cached part sits with the prompt it breaks down"
         );
     }
 
