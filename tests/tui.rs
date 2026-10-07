@@ -242,7 +242,10 @@ fn configure(root: &Path, endpoint: &str) {
         &dir.join("config.json"),
         support::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,"policy":"policy.json",
-                   "context_tokens":10000,
+                   // A window for the status line, with a threshold that no
+                   // test reaches, so the fixture is coherent and silent; the
+                   // compaction tests set their own.
+                   "context_tokens":10000,"compact_threshold":1000000000,
                    "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0},
                    "colors":{"background":"#000000"}}),
         ),
@@ -1022,6 +1025,51 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
     assert!(has(&first, "alpha") && !has(&first, "beta"));
     assert!(has(&second, "beta") && !has(&second, "alpha"));
     assert_eq!(peer.finish().len(), 2);
+}
+
+#[test]
+fn cd_moves_the_directory_in_place_without_touching_the_session() {
+    let tmp = support::tempdir();
+    let sub = tmp.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(Some("pwd"), "Checking."),
+        chat(None, "delta reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let sessions = tmp.path().join("state/lh/sessions");
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.turn("alpha", "alpha reply");
+    let first = session_path(tmp.path());
+    let before = log(&first).len();
+    // A relative word is not a path: `:cd` accepts `/`, `~/`, or `./`.
+    tui.send(b":cd sub\r");
+    tui.until("InvalidPath");
+    // The path forms are folded like a `$` path; the note shows it under HOME.
+    tui.send(b":cd ./sub\r");
+    tui.until("cwd ~/sub");
+    // The same session: no new directory, and the conversation goes on. The
+    // command runs in the new directory.
+    tui.turn("run it", "delta reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
+    let records = log(&first);
+    assert!(records.len() > before);
+    assert!(records.iter().any(|r| r["message"]["content"] == "run it"));
+    // The next call's recorded cwd is the one `:cd` moved to.
+    let call = records.iter().find(|r| r["type"] == "policy").unwrap();
+    assert_eq!(call["cwd"], sub.to_str().unwrap());
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        !system.contains(sub.to_str().unwrap()) && !system.contains("Working directory"),
+        "the working directory is not injected into the request: {system}"
+    );
 }
 
 #[test]

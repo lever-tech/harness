@@ -1,7 +1,8 @@
 # Dependencies and verification
 
-`Cargo.lock` and `flake.lock` pin everything (nixpkgs `c043004d`, rustc 1.97.1).
-Nothing is downloaded at runtime.
+`Cargo.lock` and `flake.lock` pin everything (nixpkgs `c043004d`, rustc 1.97.1,
+which `rust-toolchain.toml` also names for a rustup shell). Nothing is
+downloaded at runtime.
 
 | Crate | Use |
 | --- | --- |
@@ -57,25 +58,26 @@ tests also pass with `LH_BIN` set to the built binary. Release binary
 3.10 MB (4.47 MB before).
 
 Dropping the openssl test peer (2026-10-05, Linux x86_64, rustc 1.97): fmt,
-Clippy, and all 244 tests pass offline with no system OpenSSL and no pkg-config;
+Clippy, and every test passes offline with no system OpenSSL and no pkg-config;
 the lock drops from 56 to 48 entries; the release binary is byte-identical
-(sha256 `181b6e5f`). macOS and the nix `doCheck` path are unverified.
+(sha256 `181b6e5f`). macOS and the nix `doCheck` path were then unverified
+(the `doCheck` path was reached later; see below).
 
 Renamed the package and binary `harness` → `lh` (2026-10-06, Linux x86_64,
-rustc 1.97.1): fmt, Clippy, and all 254 tests pass offline. `nix develop` does
+rustc 1.97.1): fmt, Clippy, and every test passes offline. `nix develop` does
 not work offline on this machine (the bootstrap sources have no substitutes),
 so the store's `rustfmt-1.97.1` and `clippy-1.97.1` were put on `PATH` beside
 the system cargo. The ChatGPT `originator` header keeps the value `harness`: it
 is a protocol identifier, and no live endpoint was contacted to check it.
 The flake builds the binary as `lh`, sets `meta.mainProgram` so `nix run`
 works, and keeps the suite out of a plain build: `nix build .#tests` or
-`nix flake check` runs it. Neither was built here, since realizing a stdenv
-needs substitutes this machine cannot reach offline, so `nix run` and the
-sandboxed suite are unverified.
+`nix flake check` runs it. At the time, none of it was built here, since
+realizing a stdenv then needed substitutes this machine could not reach
+offline.
 
 The session banner (`lever harness v0.0.0 · <id>` on stdout, the same name in
 the window title and `--version`; `src/lib.rs` `NAME`) (2026-10-06, Linux
-x86_64, rustc 1.97.1): fmt, Clippy, and all 255 tests pass offline in a fresh
+x86_64, rustc 1.97.1): fmt, Clippy, and every test passes offline in a fresh
 target directory. The hint in the empty prompt now follows whether anything
 is on the screen, not whether a prompt was sent: it shows while the prompt is
 empty and no note, turn, or replayed session has written a line, so typing and
@@ -83,9 +85,17 @@ erasing brings it back. A new session's banner was also read back by hand in a
 pty; a resumed one is covered by the pty suite, which opens a session by
 `--session` and by `--session-id`.
 
-Unverified: Linux, real accounts and billing, real proxies, cancelling a slow
-connect (tests only reach loopback), power loss, large-load memory, grapheme
-editing. No license chosen yet.
+The flake's checks were built offline (2026-10-06, Linux x86_64, rustc
+1.97.1): `nix build .#checks.x86_64-linux.fmt`, `…​.clippy`, and `…​.tests`
+each produced a store path with no network and no `nix develop`, so the
+`doCheck` path the earlier entries could not reach is now covered. `clippy`
+runs through `buildRustPackage`, which vendors the lockfile's crates for it;
+the pass found three `-D warnings` hits in the new tests, which are fixed. The
+devshell itself still does not realize offline here.
+
+Unverified: macOS since the rename, real accounts and billing, real proxies,
+cancelling a slow connect (tests only reach loopback), power loss, large-load
+memory, grapheme editing. No license chosen yet.
 
 Verified live (2026-10-03, Linux, one OpenCode Go key): Chat Completions and
 Responses wire replies, a shell tool round trip, prompt caching, and the 400

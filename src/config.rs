@@ -322,6 +322,20 @@ impl Config {
         Ok(config)
     }
 
+    /// Warnings this configuration earns without being invalid. Empty for a
+    /// coherent one; each is a name the caller prints, not an error.
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let profile = &self.profile;
+        let mut warnings = Vec::new();
+        // A context window is shown, but nothing acts on it: only a
+        // `compact_threshold` starts a compaction, so the two are set
+        // together.
+        if profile.context_tokens.is_some() && profile.compact_threshold.is_none() {
+            warnings.push("ContextWindowWithoutCompaction");
+        }
+        warnings
+    }
+
     pub fn validate(&self) -> Result<()> {
         let (file, profile) = (&self.file, &self.profile);
         if file.retry_max_ms.0 < file.retry_base_ms.0 || !profile.valid() {
@@ -578,6 +592,24 @@ mod tests {
     }
 
     #[test]
+    fn a_context_window_without_a_compaction_threshold_warns() {
+        // Only a `compact_threshold` acts on the context, so a window alone
+        // is worth one warning, and never an error.
+        let alone = config(profile(json!({"context_tokens": 10000}))).unwrap();
+        assert_eq!(alone.warnings(), ["ContextWindowWithoutCompaction"]);
+        let paired = config(profile(
+            json!({"context_tokens": 10000, "compact_threshold": 8000}),
+        ))
+        .unwrap();
+        assert!(paired.warnings().is_empty());
+        let neither = config(profile(json!({}))).unwrap();
+        assert!(neither.warnings().is_empty());
+        // A threshold with no window is complete on its own.
+        let threshold = config(profile(json!({"compact_threshold": 8000}))).unwrap();
+        assert!(threshold.warnings().is_empty());
+    }
+
+    #[test]
     fn a_single_profile_needs_no_default_and_a_selected_profile_overrides_it() {
         let file = json!({
             "default": "second",
@@ -633,6 +665,25 @@ mod tests {
             .name,
             "first"
         );
+    }
+
+    #[test]
+    fn a_remembered_profile_only_decides_an_ambiguous_config() {
+        // One shared record: a config that names a profile ignores it, so
+        // two configs with a profile of the same name cannot disagree.
+        let one = json!({
+            "default": "work",
+            "profiles": {"work": {"endpoint": "https://a.invalid/v1/chat/completions", "model": "one"}},
+        });
+        let resolved = Config::merge(
+            serde_json::from_value(one).unwrap(),
+            None,
+            Fallback::Ui(Some("work")),
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert_eq!(resolved.name, "work");
+        assert_eq!(resolved.profile.model, "one");
     }
 
     #[test]

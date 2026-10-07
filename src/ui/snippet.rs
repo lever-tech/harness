@@ -51,7 +51,8 @@ pub fn complete(rest: &str, room: usize, meta: &Meta) -> Result<Option<Completio
 }
 
 /// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
-fn path(rest: &str, meta: &Meta) -> Result<Option<PathBuf>> {
+/// Shared with `:cd`, which accepts exactly these forms.
+pub(super) fn path(rest: &str, meta: &Meta) -> Result<Option<PathBuf>> {
     if rest.starts_with('/') {
         return file::resolve(Path::new("/"), Path::new(rest)).map(Some);
     }

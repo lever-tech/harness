@@ -139,8 +139,9 @@ fn both_wires_execute_and_continue_with_recorded_output() {
         };
         let system = input[0]["content"].as_str().unwrap();
         let instructions = include_str!("../src/prompts/instructions.md");
-        assert!(system.starts_with(&(instructions.to_owned() + "\nWorking directory: /")));
-        assert!(system.contains("\nShell: /bin/"), "{system}");
+        // The system message is the user's instructions alone: nothing about
+        // the session, its working directory, or the system is injected.
+        assert_eq!(system, instructions.trim_end());
         assert_eq!(input[1]["content"], "fixture");
         assert_eq!(
             input.as_array().unwrap().last().unwrap()["content"],
@@ -740,7 +741,6 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
 fn incompatible_configuration_leaves_history_unchanged() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
-    fs::create_dir(tmp.path().join("different-cwd")).unwrap();
     fs::write(tmp.path().join("different-shell"), "#!/bin/sh\n").unwrap();
     fs::write(tmp.path().join("instructions"), "original instructions").unwrap();
     let config = support::config(
@@ -756,7 +756,6 @@ fn incompatible_configuration_leaves_history_unchanged() {
         ("model", json!("different-model"), true),
         ("endpoint", json!(format!("{}/different", peer.url)), true),
         ("wire", json!("openai_responses"), true),
-        ("cwd", json!("different-cwd"), false),
         ("shell", json!("different-shell"), false),
     ] {
         let mut changed = config.clone();
@@ -780,6 +779,33 @@ fn incompatible_configuration_leaves_history_unchanged() {
     assert!(String::from_utf8_lossy(&run_in(tmp.path()).stderr).contains("SessionConfigMismatch"));
     fs::write(tmp.path().join("instructions"), "original instructions").unwrap();
     assert!(run_in(tmp.path()).status.success());
+    assert_eq!(peer.finish().len(), 2);
+}
+
+#[test]
+fn a_changed_working_directory_continues_the_session() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    fs::create_dir(tmp.path().join("different-cwd")).unwrap();
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture",
+        "allow_http":true,"policy":"policy"}),
+    );
+    policy(tmp.path(), "allow");
+    assert!(run_in(tmp.path()).status.success());
+    let log = tmp.path().join("session/conversation.jsonl");
+    let before = records(&log).len();
+    // The working directory is not part of a session's identity, so pointing
+    // the config elsewhere continues the same log instead of failing.
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture",
+        "allow_http":true,"policy":"policy","cwd":"different-cwd"}),
+    );
+    assert!(run_in(tmp.path()).status.success());
+    assert!(records(&log).len() > before, "the turn continued the log");
+    assert_eq!(prompts(&tmp.path().join("session")), 2);
     assert_eq!(peer.finish().len(), 2);
 }
 
@@ -1112,6 +1138,34 @@ fn the_debug_log_numbers_turns_and_replies_and_carries_the_facts() {
     assert_eq!(totals["calls"], 3);
     assert!(totals["ms"].is_u64());
     assert!(totals["prompt_tokens"].is_u64() && totals["completion_tokens"].is_u64());
+}
+
+#[test]
+fn a_context_window_without_a_compaction_threshold_warns_on_stderr() {
+    let wire = "chat_completions";
+    let (tmp, peer) = fixture(vec![answer(wire, "ok")], json!({"context_tokens":10000}));
+    let output = run(tmp.path(), "one");
+    support::succeeded(&output);
+    assert_eq!(peer.finish().len(), 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("lh: warning: ContextWindowWithoutCompaction"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Setting the threshold too makes the configuration silent.
+    let (tmp, peer) = fixture(
+        vec![answer(wire, "ok")],
+        json!({"context_tokens":10000,"compact_threshold":9000}),
+    );
+    let output = run(tmp.path(), "one");
+    support::succeeded(&output);
+    assert_eq!(peer.finish().len(), 1);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("warning"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1630,9 +1684,23 @@ fn retryable_failures_repeat_the_same_request_with_growing_backoff() {
     support::succeeded(&output);
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);
-    // Every attempt is byte-for-byte the same prepared request.
+    // Every attempt is byte-for-byte the same prepared request, and the
+    // attempt event says so with one shared `body_sha256`; the hash never
+    // carries the request text.
     assert_eq!(requests[0].body, requests[1].body);
     assert_eq!(requests[1].body, requests[2].body);
+    let hashes: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "attempt")
+        .map(|event| event["body_sha256"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(hashes.len(), 3);
+    assert_eq!(hashes[0], hashes[1], "a repeat of one body shares its hash");
+    assert_eq!(hashes[1], hashes[2]);
+    let hash = &hashes[0];
+    assert_eq!(hash.len(), 16, "eight bytes as hex: {hash}");
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
 }
 
 #[test]
@@ -1842,6 +1910,178 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
     let after = String::from_utf8_lossy(&requests[2].body).into_owned();
     assert!(after.contains("tool-output"), "{after}");
     assert!(!after.contains("The context is nearly full"), "{after}");
+}
+
+#[test]
+fn a_scripted_run_names_its_session_like_the_ui_does() {
+    let wire = "chat_completions";
+    let (tmp, peer) = fixture(vec![answer(wire, "done")], json!({}));
+    let named = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "session",
+        "--prompt",
+        "p",
+        "--json",
+        "--name",
+        "parser",
+    ]));
+    support::succeeded(&named);
+    let meta: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("session/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "parser");
+    // The name is a label, never sent: the request holds the prompt alone.
+    let requests = peer.finish();
+    assert_eq!(
+        sent(wire, &requests[0]).last().unwrap(),
+        &("user".into(), "p".into())
+    );
+    // The grammar refuses a bad name before any turn runs, so nothing is
+    // created and nothing is spent.
+    let (tmp, _peer) = fixture(vec![answer(wire, "done")], json!({}));
+    let bad = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "session",
+        "--prompt",
+        "p",
+        "--name",
+        "bad\u{7}name",
+    ]));
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "an invalid name is a grammar error"
+    );
+    assert!(!tmp.path().join("session").exists(), "nothing was written");
+}
+
+#[test]
+fn a_scripted_run_resumes_a_session_by_id() {
+    let wire = "chat_completions";
+    let (tmp, peer) = fixture(
+        vec![answer(wire, "first"), answer(wire, "second")],
+        json!({}),
+    );
+    // A session under the sessions root, named as the UI would. The first
+    // turn opens it by its directory, the way `:new` does.
+    let sessions = tmp.path().join("state/lh/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let id = "abc_DEF-123";
+    let first = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        sessions.join(id).to_str().unwrap(),
+        "--prompt",
+        "one",
+        "--json",
+    ]));
+    support::succeeded(&first);
+    // A script resumes it by id, exactly as the UI and `recover` do.
+    let output = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session-id",
+        id,
+        "--prompt",
+        "two",
+        "--json",
+    ]));
+    support::succeeded(&output);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 2);
+    // The second request carries the first turn's conversation.
+    let second = sent(wire, &requests[1]);
+    assert_eq!(second.last().unwrap(), &("user".into(), "two".into()));
+    assert!(
+        second
+            .iter()
+            .any(|(role, text)| role == "assistant" && text == "first"),
+        "the session by id continued its own history"
+    );
+    // An unknown id fails without creating anything.
+    let missing = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session-id",
+        "nope",
+        "--prompt",
+        "x",
+    ]));
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("UnknownSession"));
+}
+
+#[test]
+fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
+    for wire in ["chat_completions", "openai_responses"] {
+        // No tool call at all: each reply ends its turn, so nothing but the
+        // threshold can start a compaction.
+        let replies = vec![
+            reported(wire, &stream(wire, None), 100),
+            answer(wire, "the summary"),
+            answer(wire, "second answer"),
+        ];
+        let extra = json!({"wire":wire,"compact":"compact.md","resume":"resume.md",
+            "compact_threshold":100});
+        let (tmp, peer) = fixture(replies, extra);
+        fs::write(tmp.path().join("compact.md"), "Summarize.").unwrap();
+        fs::write(tmp.path().join("resume.md"), "Go on.").unwrap();
+        let first = run(tmp.path(), "first");
+        support::succeeded(&first);
+        assert_eq!(
+            kinds(&first, "compacting"),
+            0,
+            "nothing to compact yet: {wire}"
+        );
+        // The first turn left the context at the threshold. The next prompt
+        // compacts before it is recorded, then asks it against the summary.
+        let second = run(tmp.path(), "second");
+        support::succeeded(&second);
+        assert_eq!(kinds(&second, "compacting"), 1, "{wire}");
+        let output = String::from_utf8_lossy(&second.stdout);
+        assert!(
+            output.contains(r#""content":"second answer""#),
+            "the user is answered, not summarized: {output}"
+        );
+        let requests = peer.finish();
+        // The first turn's request, the compaction, and the answered prompt.
+        assert_eq!(requests.len(), 3, "{wire}");
+        // The compaction request is the first turn's reply, results, and the
+        // summary prompt; the user's second prompt follows the edit.
+        assert_eq!(
+            sent(wire, &requests[1]).last().unwrap(),
+            &("user".into(), "Summarize.".into()),
+            "{wire}"
+        );
+        let mut expected = sent(wire, &requests[0])[..1].to_vec();
+        expected.push(("user".into(), "Summarize.".into()));
+        expected.push(("assistant".into(), "the summary".into()));
+        expected.push(("user".into(), "second".into()));
+        assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
+        let records = records(&tmp.path().join("session/conversation.jsonl"));
+        assert!(
+            records.iter().any(|r| r["message"]["prompt"] == "compact"),
+            "{wire}"
+        );
+        // The user's prompt survives the edit that dropped the first request.
+        assert!(
+            records.iter().any(|r| r["message"]["content"] == "second"),
+            "{wire}"
+        );
+        assert!(
+            !records.iter().any(|r| r["message"]["prompt"] == "resume"),
+            "the user's own prompt asks it, so no resume prompt is sent: {wire}"
+        );
+    }
 }
 
 /// A reply whose answer arrives in one burst measured no rate: the span times

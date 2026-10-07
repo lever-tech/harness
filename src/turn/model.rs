@@ -45,6 +45,7 @@ impl Turn<'_, '_> {
                 reasoning,
                 status,
                 bytes,
+                body_sha256,
             } = match self.cfg.profile.wire {
                 Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers)?,
                 Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers)?,
@@ -66,6 +67,7 @@ impl Turn<'_, '_> {
                 ms: started.elapsed().as_millis() as u64,
                 retry_ms: delay.map(|d| d.as_millis() as u64),
                 speed: result.as_ref().ok().map(|result| result.speed),
+                body_sha256,
             })?;
             let error = match result {
                 Ok(result) => return Ok(result),
@@ -104,6 +106,7 @@ impl Turn<'_, '_> {
             timeout_ms: cfg.file.idle_timeout_ms.0,
             ..Request::default()
         };
+        let body_sha256 = fingerprint(&request.body);
         let mut decoder = D::default();
         let (flag, emit) = (self.flag, &mut self.sink.emit);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
@@ -145,6 +148,7 @@ impl Turn<'_, '_> {
             reasoning: thought[..shown.1].into(),
             status,
             bytes,
+            body_sha256,
         })
     }
 }
@@ -157,6 +161,10 @@ struct Attempt {
     reasoning: String,
     status: u16,
     bytes: usize,
+    /// The first 8 bytes of the request body's SHA-256, as 16 hex characters:
+    /// a stable fingerprint that shows cache hits and prefix breaks without
+    /// ever carrying request text into a log.
+    body_sha256: String,
 }
 /// When a stream's output first and last grew: all of it, and the answer
 /// alone.
@@ -246,6 +254,16 @@ fn body(cfg: &Config, messages: &[Message], session: &Path) -> Result<Vec<u8>> {
         body.extend(extra.clone());
     }
     json::encode(&body, 4 * 1024 * 1024)
+}
+
+/// The first 8 bytes of a request body's SHA-256, as 16 lowercase hex
+/// characters. Enough to tell one body from another in a log without being
+/// reversible, so a prefix that broke the cache is visible and no request
+/// text is ever recorded.
+fn fingerprint(body: &[u8]) -> String {
+    let digest = crate::file::sha256(body);
+    let hex = |byte: u8| format!("{byte:02x}");
+    (digest[..8].iter()).map(|byte| hex(*byte)).collect()
 }
 
 /// A per-session ID for prompt caches: a hash of the session path, stable

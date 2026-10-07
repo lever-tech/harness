@@ -33,7 +33,7 @@ const SPECS: &[(&str, &str, Handler)] = &[
     ),
     (
         "run",
-        "--config FILE --session DIR (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--json]",
+        "--config FILE (--session DIR | --session-id ID) (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
     ),
     ("recover", "(--session DIR | --session-id ID)", recover),
@@ -214,10 +214,23 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
             _ => Ok(()),
         }
     };
+    // `--session DIR` or `--session-id ID`: grammatically one is required, so
+    // the unwrap is an invariant, not a guess.
+    let path = session(invocation)?.expect("required by grammar");
+    // The name is a label shown, never sent; the grammar already refused an
+    // invalid one. A session that exists is renamed before the turn, beside
+    // the log and apart from it. One the turn creates takes its name the
+    // moment it exists, which is just after; the same split the UI makes
+    // between a rename and a name that waits for the first turn.
+    let name = invocation.get("name");
+    let existing = path.is_dir();
+    if existing && let Some(name) = name {
+        session::Meta::set_name(&path, Some(name))?;
+    }
     let outcome = turn::run(
         &cfg,
         &Task::Prompt(prompt),
-        Path::new(invocation.required("session")),
+        &path,
         &mut Sink {
             emit: &mut emit,
             approve: None,
@@ -225,6 +238,9 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
         },
         &cancel::CANCELLED,
     )?;
+    if !existing && let Some(name) = name {
+        session::Meta::set_name(&path, Some(name))?;
+    }
     if !json {
         writeln!(out)?;
         out.flush()?;
@@ -271,6 +287,11 @@ fn apply(cfg: Result<Config>, path: &Path, invocation: &Invocation<'_>) -> Resul
     }
     if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
         cfg.set_effort(effort)?;
+    }
+    // A coherent configuration is silent; a warning is a fact the user needs
+    // once, on the same stderr the failures use, never a reason to stop.
+    for warning in cfg.warnings() {
+        let _ = writeln!(std::io::stderr(), "lh: warning: {warning}");
     }
     Ok(cfg)
 }
@@ -432,7 +453,7 @@ mod tests {
             groups(SPECS[1].1),
             [
                 (true, one("config", true)),
-                (true, one("session", true)),
+                (true, vec![("session", true), ("session-id", true)]),
                 (
                     true,
                     vec![("prompt", true), ("prompt-file", true), ("stdin", false)]
@@ -440,6 +461,7 @@ mod tests {
                 (false, one("profile", true)),
                 (false, one("model", true)),
                 (false, one("effort", true)),
+                (false, one("name", true)),
                 (false, one("json", false)),
             ]
         );
@@ -447,6 +469,22 @@ mod tests {
         let line = args("run --config x --session s --stdin --json");
         let run = parse(&line).unwrap();
         assert!(run.has("stdin") && run.has("json") && run.get("session") == Some("s"));
+        // `run` names its session like the UI does, with the same grammar.
+        let named = args("run --config x --session s --prompt a --name parser");
+        let named = parse(&named).unwrap();
+        assert_eq!(named.get("name"), Some("parser"));
+        // Either names the session; both at once is refused, as in the UI.
+        let by_id = args("run --config x --session-id abc_DEF-123 --stdin");
+        let by_id = parse(&by_id).unwrap();
+        assert_eq!(by_id.get("session-id"), Some("abc_DEF-123"));
+        assert!(
+            parse(&args(
+                "run --config x --session s --session-id abc_DEF-123 --stdin"
+            ))
+            .is_err()
+        );
+        // A value is never empty, so no option can pass one to clear a name.
+        assert!(parse(&args("run --config x --session s --prompt a --name")).is_err());
     }
     #[test]
     fn grammar_rejects_ambiguity() {

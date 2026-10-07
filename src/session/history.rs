@@ -67,7 +67,9 @@ enum Expected {
 }
 impl History {
     pub(super) fn new(header: Header) -> Self {
-        let instructions = Message::text(Role::System, header.system());
+        // The system message is the user's instructions alone: the harness
+        // injects nothing about the session or the system around it.
+        let instructions = Message::text(Role::System, header.instructions.trim_end().to_owned());
         Self {
             header: Some(header),
             messages: vec![instructions],
@@ -76,7 +78,15 @@ impl History {
     }
     pub(super) fn check(&self, expected: &Header) -> Result<()> {
         let header = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
-        if header != expected {
+        // The working directory is not part of the session's identity: it is
+        // where commands happen to run, and `:cd` may move it mid-session.
+        if header.endpoint != expected.endpoint
+            || header.model != expected.model
+            || header.wire != expected.wire
+            || header.auth_mode != expected.auth_mode
+            || header.shell != expected.shell
+            || header.instructions != expected.instructions
+        {
             return Err(Error::new("SessionConfigMismatch"));
         }
         Ok(())
@@ -135,7 +145,9 @@ impl History {
             })
             .ok_or_else(invalid)?;
         let args = (call.arguments()).map_err(|_| Error::new("InvalidToolArguments"))?;
-        if policy.command != args.command || policy.cwd != self.header.as_ref().unwrap().cwd {
+        // The recorded `cwd` is audit detail, not identity: a `:cd` may have
+        // moved where the call ran, so only the command must still match.
+        if policy.command != args.command {
             return Err(invalid());
         }
         let skip = policy::skip_reason(policy.decision.map(|d| d.action), policy.approval)?;

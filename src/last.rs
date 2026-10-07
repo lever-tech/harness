@@ -15,7 +15,8 @@ const VERSION: u32 = 1;
 const LIMIT: usize = 4096;
 
 /// What the next start repeats when the configuration names no default. One
-/// file, shared by every configuration.
+/// file, shared by every configuration: a remembered profile only decides a
+/// configuration that is ambiguous, so no two files can disagree about it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Last {

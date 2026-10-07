@@ -1,6 +1,8 @@
 //! Compaction: a turn whose prompt asks for a summary, then an edit that only
-//! deletes. It keeps the system prompt, the prompt, and its summary, followed
-//! by the resume prompt. The harness writes no text.
+//! deletes. It keeps the system prompt, the prompt, and its summary. The
+//! turn then sends the resume prompt, unless the compaction answered a reply
+//! that ended the turn, where the summary is the last word. The harness
+//! writes no text of its own.
 use super::{Event, Outcome, Turn};
 use crate::{
     conversation::{Message, Prompt, Role},
@@ -9,19 +11,27 @@ use crate::{
 };
 
 impl Turn<'_, '_> {
-    /// Compacts mid-turn, after a batch, once the last response reached
-    /// `compact_threshold`; then the resume prompt goes on with the turn.
-    /// A failure is reported and the turn goes on.
-    pub(super) fn auto_compact(&mut self) -> Result<()> {
-        if self.compacting || !self.full() {
+    /// Compacts once the last response reached `compact_threshold`. `resume`
+    /// sends the resume prompt so the turn goes on after the summary; without
+    /// it the summary is the turn's last word. A failure is reported and the
+    /// turn goes on; it is not retried until another response reports usage.
+    ///
+    /// Called after a batch, and once at the start of a prompt turn: a reply
+    /// that ends a turn leaves no batch behind it, so the check happens one
+    /// turn later, before the next user message rather than after it.
+    pub(super) fn auto_compact(&mut self, resume: bool) -> Result<()> {
+        // Nothing new for the user since the last summary is nothing to
+        // compact: a no-op, not the failure the explicit `:compact` reports.
+        if self.compacting || !self.full() || !fresh(&self.session.history.messages) {
             return Ok(());
         }
         match self.compact(self.compact_prompt.clone()) {
-            Ok(_) => {
+            Ok(_) if resume => {
                 let mut message = Message::text(Role::User, self.resume_prompt.clone());
                 message.prompt = Some(Prompt::Resume);
                 self.record(message, None)
             }
+            Ok(_) => Ok(()),
             Err(error) if error.name() == "Cancelled" => Err(error),
             Err(_) => Ok(()),
         }
@@ -83,14 +93,15 @@ impl Turn<'_, '_> {
     }
 }
 
-/// Whether a user message came after the last compaction prompt, so there is
-/// something new to compact.
+/// Whether the user wrote something after the last compaction prompt, so
+/// there is something new to compact. A prompt the harness sent for itself --
+/// a resume prompt, say -- is not the user's, so it never counts.
 fn fresh(messages: &[Message]) -> bool {
     let compacted = messages
         .iter()
         .rposition(|m| m.prompt == Some(Prompt::Compact));
     let start = compacted.map_or(0, |n| n + 1);
-    (messages[start..].iter()).any(|m| m.role == Role::User)
+    (messages[start..].iter()).any(Message::typed)
 }
 
 /// Where the summary starts: the assistant messages without calls that end
@@ -132,7 +143,20 @@ mod tests {
         assert!(!fresh(std::slice::from_ref(&system)));
         assert!(fresh(&[system.clone(), text(Role::User, "u")]));
         assert!(!fresh(&[system.clone(), prompt(), summary.clone()]));
-        assert!(fresh(&[system.clone(), prompt(), summary.clone(), resume]));
+        // The resume prompt is the harness's own, so it is nothing to compact.
+        assert!(!fresh(&[
+            system.clone(),
+            prompt(),
+            summary.clone(),
+            resume.clone()
+        ]));
+        assert!(!fresh(&[
+            system.clone(),
+            prompt(),
+            summary.clone(),
+            resume,
+            text(Role::Assistant, "a")
+        ]));
         assert!(fresh(&[system, prompt(), summary, text(Role::User, "u")]));
     }
 

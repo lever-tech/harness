@@ -59,17 +59,6 @@ pub enum Auth {
     Chatgpt,
 }
 impl Header {
-    /// The system message: the instructions, then where commands run.
-    pub fn system(&self) -> String {
-        let instructions = self.instructions.trim_end();
-        let gap = if instructions.is_empty() { "" } else { "\n\n" };
-        format!(
-            "{instructions}{gap}Working directory: {}\nShell: {}\nOS: {}",
-            self.cwd.display(),
-            self.shell.display(),
-            std::env::consts::OS
-        )
-    }
     fn validate(&self) -> Result<()> {
         let endpoint =
             config::endpoint_url(&self.endpoint).map_err(|_| Error::new("InvalidSession"))?;
@@ -573,13 +562,7 @@ mod tests {
         assert_eq!(history.messages.len(), 3);
         assert_eq!(
             history.messages[0].content.as_deref(),
-            Some(
-                format!(
-                    "fixture instructions\n\nWorking directory: /fixture\nShell: /bin/sh\nOS: {}",
-                    std::env::consts::OS
-                )
-                .as_str()
-            )
+            Some("fixture instructions")
         );
         assert!(history.transcript.pending().is_empty());
         assert_eq!(history.tool_index, 0);

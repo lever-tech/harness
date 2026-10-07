@@ -301,6 +301,8 @@ impl Prompt {
             Code::Char('z') if control => self.undo(),
             Code::Char('w') if control => self.delete(self.word_back(at), at),
             Code::Char('u') if control => self.delete(self.start(at), at),
+            Code::Char('a') if control => self.focus(self.start(at)),
+            Code::Char('e') if control => self.focus(self.end(at)),
             Code::Char(ch) if !control && !alt => {
                 return self.type_text(ch.encode_utf8(&mut [0; 4]));
             }
@@ -500,6 +502,37 @@ mod tests {
         assert_eq!((prompt.text.as_str(), prompt.cursor), ("ab", 1));
         prompt.undo();
         assert_eq!(prompt.text, "", "both sides of the move are whole steps");
+    }
+
+    #[test]
+    fn ctrl_a_and_ctrl_e_move_to_the_lines_ends() {
+        let mut prompt = at("one\ntw|o\nthree");
+        control(&mut prompt, 'a');
+        assert_eq!(prompt.cursor, 4, "Ctrl-A goes to the line's start");
+        control(&mut prompt, 'e');
+        assert_eq!(prompt.cursor, 7, "Ctrl-E goes to its end, not the text's");
+        type_text(&mut prompt, "X");
+        control(&mut prompt, 'a');
+        assert_eq!(prompt.cursor, 4, "Ctrl-A on the changed line");
+        control(&mut prompt, 'e');
+        assert_eq!(prompt.cursor, 8, "Ctrl-E after the inserted character");
+        // Down puts the cursor on the last line; its end is the text's end.
+        press(&mut prompt, Code::Down);
+        control(&mut prompt, 'e');
+        assert_eq!(
+            (prompt.text.as_str(), prompt.cursor),
+            ("one\ntwoX\nthree", 14)
+        );
+        control(&mut prompt, 'a');
+        assert_eq!(prompt.cursor, 9, "Ctrl-A on the last line");
+        // A move is a cursor step, so it never becomes an undo step.
+        prompt.undo();
+        assert_eq!(prompt.text, "one\ntwo\nthree");
+        prompt.undo();
+        assert_eq!(
+            prompt.text, "one\ntwo\nthree",
+            "a move alone undoes nothing"
+        );
     }
 
     #[test]
