@@ -19,6 +19,8 @@ use std::{
 };
 
 pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+/// Bytes of a configuration file.
+const LIMIT: usize = 1024 * 1024;
 
 /// A whole number in `MIN..=MAX`, `DEF` when absent. Out of range fails the
 /// parse, so `explain` names the line.
@@ -216,15 +218,14 @@ impl Profile {
         {
             return Err(Error::new("InvalidOAuthConfig"));
         }
-        let keyed = self.api_key_command.is_some();
-        match url.scheme.as_str() {
-            "https" => {}
-            "http" if !file.allow_http => return Err(Error::new("InvalidTransport")),
-            "http" if keyed && !file.allow_http_credentials && !loopback(&url) => {
+        if url.scheme == "http" {
+            if !file.allow_http {
+                return Err(Error::new("InvalidTransport"));
+            }
+            let keyed = self.api_key_command.is_some();
+            if keyed && !file.allow_http_credentials && !loopback(&url) {
                 return Err(Error::new("PlaintextCredentialsNotAllowed"));
             }
-            "http" => {}
-            _ => return Err(Error::new("InvalidTransport")),
         }
         let command = self.api_key_command.as_deref();
         if !command.is_none_or(|command| text::valid(command, 4096)) {
@@ -252,10 +253,16 @@ pub struct Config {
 }
 impl Config {
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
-        let path = absolute(path)?;
-        let file = parse(&uncomment(&read(&path, 1024 * 1024)?))?;
-        let base = path.parent().ok_or(Error::new("InvalidPath"))?;
-        Self::merge(file, profile, Fallback::Strict, base)
+        let (file, base) = open(path)?;
+        Self::merge(file, profile, Fallback::Strict, &base)
+    }
+
+    /// The file's `ca_file` and `proxy_env` alone, for a command that needs
+    /// no profile.
+    pub fn transport(path: &Path) -> Result<(Option<PathBuf>, bool)> {
+        let (file, base) = open(path)?;
+        let ca = file.ca_file.map(|ca| resolve(&base, &ca)).transpose()?;
+        Ok((ca, file.proxy_env))
     }
 
     /// The UI's start, where a file with no default and several profiles
@@ -263,10 +270,8 @@ impl Config {
     /// Scripts keep the strict `load`, so a remembered name never changes
     /// which model `run` uses.
     pub fn start(path: &Path, profile: Option<&str>, remembered: Option<&str>) -> Result<Self> {
-        let path = absolute(path)?;
-        let file = parse(&uncomment(&read(&path, 1024 * 1024)?))?;
-        let base = path.parent().ok_or(Error::new("InvalidPath"))?;
-        Self::merge(file, profile, Fallback::Ui(remembered), base)
+        let (file, base) = open(path)?;
+        Self::merge(file, profile, Fallback::Ui(remembered), &base)
     }
 
     /// Merge the selected profile with the shared settings. `base` is the
@@ -487,8 +492,16 @@ pub fn init(path: &Path) -> Result<PathBuf> {
 /// Why a configuration file fails to parse, with its line and column. Config
 /// holds no secrets, so the parser's message is safe to show.
 pub fn explain(path: &Path) -> Option<String> {
-    let error = parse(&uncomment(&read(path, 1024 * 1024).ok()?)).err()?;
+    let error = parse(&uncomment(&read(path, LIMIT).ok()?)).err()?;
     Some(format!("{}: {error}", path.display()))
+}
+/// The file at `path`, and its directory, which relative paths resolve
+/// against.
+fn open(path: &Path) -> Result<(File, PathBuf)> {
+    let path = absolute(path)?;
+    let file = parse(&uncomment(&read(&path, LIMIT)?))?;
+    let base = path.parent().ok_or(Error::new("InvalidPath"))?;
+    Ok((file, base.to_owned()))
 }
 /// Strict JSON first, so a repeated key is an error too, then the typed file
 /// with its line numbers.
@@ -904,7 +917,7 @@ mod tests {
             ),
             (
                 json!({"endpoint": "ftp://provider.invalid/x"}),
-                "InvalidTransport",
+                "InvalidEndpoint",
             ),
             (
                 json!({"endpoint": "http://provider.invalid/x"}),
@@ -1058,6 +1071,20 @@ mod tests {
         assert_eq!(cfg.file.policy.as_deref(), Some(policy.as_path()));
         assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
         crate::policy::Policy::new(&read(&policy, 1024).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn transport_needs_no_profile() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"ca_file": "ca.pem", "proxy_env": true, "profiles": {}}"#,
+        )
+        .unwrap();
+        let (ca, proxy_env) = Config::transport(&path).unwrap();
+        assert_eq!(ca, Some(tmp.path().join("ca.pem")));
+        assert!(proxy_env);
     }
 
     #[test]

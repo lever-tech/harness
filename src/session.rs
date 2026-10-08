@@ -11,7 +11,7 @@ pub use meta::Meta;
 use crate::{
     cancel::{self, Flag},
     config,
-    conversation::Message,
+    conversation::{self, Message},
     error::{Error, Result},
     file::{self, Directory, Open},
     json, text,
@@ -60,13 +60,11 @@ pub enum Auth {
 }
 impl Header {
     fn validate(&self) -> Result<()> {
-        let endpoint =
-            config::endpoint_url(&self.endpoint).map_err(|_| Error::new("InvalidSession"))?;
-        if !matches!(endpoint.scheme.as_str(), "http" | "https")
+        if config::endpoint_url(&self.endpoint).is_err()
             || !text::valid(&self.model, 256)
             || (self.auth_mode == Auth::Chatgpt
                 && (self.wire != Wire::OpenaiResponses || self.endpoint != config::CODEX_ENDPOINT))
-            || self.instructions.len() > 256 * 1024
+            || self.instructions.len() > conversation::PROMPT_LIMIT
             || !self.cwd.is_absolute()
             || !self.shell.is_absolute()
         {
@@ -93,19 +91,22 @@ pub struct Session {
     records: usize,
 }
 impl Session {
+    /// Opens the session at `path`, and whether it is new: start it next,
+    /// else load it.
     pub fn open(path: &Path) -> Result<(Self, bool)> {
         let (dir, created) = match Directory::create(path) {
             Ok(dir) => (dir, true),
             Err(error) if error.name() == "PathAlreadyExists" => (Directory::open(path)?, false),
             Err(error) => return Err(error),
         };
-        // An existing directory without a log is not an empty/new session.
         Ok((Self::lock(dir, created)?, created))
     }
     /// A session that exists; load it next.
     pub fn existing(path: &Path) -> Result<Self> {
         Self::lock(Directory::open(path)?, false)
     }
+    /// An existing directory without a log is not a new session: the log
+    /// is only created along with the directory.
     fn lock(dir: Directory, created: bool) -> Result<Self> {
         let log = dir.file(LOG, if created { Open::New } else { Open::Write })?;
         if !file::lock(&log, true)? {
@@ -135,6 +136,10 @@ impl Session {
         record["version"] = VERSION.into();
         record["type"] = "session".into();
         let line = self.encode(&record)?;
+        // The picker reads the header alone, within a smaller bound.
+        if line.len() > HEADER_LIMIT {
+            return Err(Error::new("JsonLimit"));
+        }
         self.history = History::new(header);
         self.write(line)
     }
@@ -156,44 +161,32 @@ impl Session {
         }
         Ok(line)
     }
+    /// A write that fails takes back what it wrote, best effort, so the log
+    /// still loads; the session takes no more.
     fn write(&mut self, line: Vec<u8>) -> Result<()> {
         self.failed = true;
-        self.log.write_all(&line)?;
-        self.log.flush()?;
+        if let Err(error) = self.log.write_all(&line).and_then(|()| self.log.flush()) {
+            let _ = self.log.set_len(self.bytes as u64);
+            return Err(error.into());
+        }
         self.bytes += line.len();
         self.records += 1;
         self.failed = false;
         Ok(())
     }
-    /// The next turn's number: one past the turns this session already ran,
-    /// counted from the debug log so a process that restarts goes on
-    /// numbering. A log that cannot be read simply starts the count again.
+    /// The next turn's number: one past the last line's `turn` in the debug
+    /// log, so a process that restarts goes on numbering. The newer file is
+    /// read first, so a rotation never restarts the count; a log that cannot
+    /// be read does.
     pub fn turns(&self) -> u64 {
-        let read = |name| -> Option<Vec<u8>> {
+        let last = |name| -> Option<u64> {
             let file = self.dir.file(name, Open::Read).ok()?;
-            file::read_all(file, DEBUG_LIMIT as usize).ok()
+            let bytes = file::read_all(file, DEBUG_LIMIT as usize).ok()?;
+            // A damaged line never moves a turn number.
+            (bytes.split(|&b| b == b'\n').rev())
+                .find_map(|line| json::value(line).ok()?["turn"].as_u64())
         };
-        // Only a line that parses and says `started` counts: a damaged line,
-        // or one that merely mentions the word, never moves a turn number.
-        let count = |bytes: Vec<u8>| {
-            String::from_utf8(bytes).map_or(0, |text| {
-                text.lines()
-                    .filter(|line| line.contains("\"started\""))
-                    .filter(|line| {
-                        json::value(line.as_bytes())
-                            .ok()
-                            .is_some_and(|line| line["event"]["type"] == "started")
-                    })
-                    .count() as u64
-            })
-        };
-        // The whole history, older file first: a rotation must not restart it.
-        let turns: u64 = [DEBUG_OLD, DEBUG]
-            .into_iter()
-            .filter_map(read)
-            .map(count)
-            .sum();
-        turns + 1
+        [DEBUG, DEBUG_OLD].into_iter().find_map(last).unwrap_or(0) + 1
     }
     /// Best effort: the debug log never stops a turn. Oversized lines are dropped.
     pub fn debug(&mut self, value: &impl Serialize) {
@@ -447,6 +440,7 @@ pub fn artifact_index(name: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::conversation::{Call, Role};
+    use crate::test_support::{Rng, fuzz};
     use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool};
 
@@ -545,6 +539,13 @@ mod tests {
         Directory::create(&empty).unwrap();
         assert_eq!(Session::open(&empty).err().unwrap().name(), "FileNotFound");
         assert!(!empty.join(LOG).exists());
+        // A header the picker could not read is never written.
+        let escaped = Header {
+            instructions: "\u{1}".repeat(100_000),
+            ..header()
+        };
+        let (mut session, _) = Session::open(&tmp.path().join("escaped")).unwrap();
+        assert_eq!(session.start(escaped).unwrap_err().name(), "JsonLimit");
     }
 
     #[test]
@@ -944,25 +945,26 @@ mod tests {
         let path = tmp.path().join("session");
         let mut session = start(&path);
         assert_eq!(session.turns(), 1, "a fresh session runs turn 1");
-        session.debug(&json!({"event":{"type":"started"}}));
+        session.debug(&json!({"turn":1}));
         assert_eq!(session.turns(), 2);
         // Another process goes on numbering, not back to one.
         drop(session);
         let (mut session, _) = Session::open(&path).unwrap();
-        session.debug(&json!({"event":{"type":"started"}}));
+        session.debug(&json!({"turn":2}));
         assert_eq!(session.turns(), 3);
-        // A rotated turn still counts: both files are read.
-        drop(session);
-        let (mut session, _) = Session::open(&path).unwrap();
-        session.dir.rename(DEBUG, DEBUG_OLD).unwrap();
-        assert_eq!(session.turns(), 3);
-        session.debug(&json!({"event":{"type":"started"}}));
-        assert_eq!(session.turns(), 4);
-        // A line that is not a turn, and one that does not load, count for
-        // nothing: the next number is the one after the last turn.
-        session.debug(&json!({"event":{"type":"tool"}}));
+        // A rotation keeps the count, however often it happens.
+        for turn in 3..5 {
+            drop(session);
+            (session, _) = Session::open(&path).unwrap();
+            session.dir.rename(DEBUG, DEBUG_OLD).unwrap();
+            session.dir.file(DEBUG, Open::New).unwrap();
+            assert_eq!(session.turns(), turn);
+            session.debug(&json!({ "turn": turn }));
+        }
+        assert_eq!(session.turns(), 5);
+        // A line that does not load counts for nothing.
         session.debug(&"not json, but a line in the log".to_string());
-        assert_eq!(session.turns(), 4);
+        assert_eq!(session.turns(), 5);
     }
 
     #[test]
@@ -1097,5 +1099,216 @@ mod tests {
         );
         let listed = inventory(tmp.path(), 8).unwrap();
         assert_eq!(listed.unavailable, 2);
+    }
+
+    /// What a log loads to: its messages, pending calls, and output count.
+    type Snapshot = (Vec<Message>, Vec<String>, usize);
+    fn snapshot(history: &History) -> Snapshot {
+        let pending = history.transcript.pending().iter().cloned().collect();
+        (history.messages.clone(), pending, history.tool_index)
+    }
+    /// A record a writer may be asked to append: often one that fits the
+    /// conversation so far, often one that does not.
+    fn record(rng: &mut Rng, session: &Session, last: &Value) -> Value {
+        let history = &session.history;
+        let pending = history.transcript.pending().front();
+        // How the last policy record says the call ends, if it came last.
+        let policy = serde_json::from_value::<PolicyRecord>(last.clone()).ok();
+        let skip = policy.map(|p| {
+            let skip = crate::policy::skip_reason(p.decision.map(|d| d.action), p.approval);
+            skip.unwrap()
+                .map(|status| serde_json::to_value(status).unwrap())
+        });
+        let id = match pending {
+            Some(id) if !rng.chance(10) => id.clone(),
+            _ => rng.pick(&["c0", "x"]).to_string(),
+        };
+        let calls = history.messages.iter().flat_map(|m| &m.tool_calls);
+        let called = calls
+            .filter(|c| c.id == id)
+            .find_map(|c| c.arguments().ok());
+        let command = match called {
+            Some(arguments) if !rng.chance(10) => arguments.command,
+            _ => "true".into(),
+        };
+        let message = |message: Value| json!({"type": "message", "message": message});
+        // A pending call is mostly answered; otherwise the turn goes on.
+        let kind = match (pending, &skip) {
+            (Some(_), Some(_)) => *rng.pick(&["result", "result", "result", "policy", "user"]),
+            (Some(_), None) => *rng.pick(&["policy", "policy", "policy", "result", "edit"]),
+            (None, _) => *rng.pick(&["user", "answer", "calls", "calls", "edit", "result"]),
+        };
+        match kind {
+            "user" => message(json!({"role": "user", "content": rng.pick(&["ask", "é", ""])})),
+            "answer" => {
+                let mut record = message(json!({"role": "assistant", "content": "answer"}));
+                if rng.chance(50) {
+                    record["usage"] = json!({"prompt_tokens": 3, "completion_tokens": 1});
+                }
+                record
+            }
+            "calls" => {
+                let mut assistant = Message::text(Role::Assistant, String::new());
+                for n in 0..rng.range(1..=3) {
+                    let id = format!("c{}", history.messages.len() * 4 + n);
+                    let arguments = json!({"command": rng.pick(&["printf a", "true"])});
+                    (assistant.tool_calls).push(Call::shell(id, arguments.to_string()));
+                }
+                message(serde_json::to_value(assistant).unwrap())
+            }
+            "policy" => {
+                let decision = [
+                    json!(null),
+                    json!({"action": "allow"}),
+                    json!({"action": "deny"}),
+                ];
+                let approval = [json!(null), json!(null), json!("allow_once"), json!("deny")];
+                json!({"type": "policy", "tool_call_id": id, "command": command, "cwd": "/fixture",
+                    "decision": rng.pick(&decision), "approval": rng.pick(&approval)})
+            }
+            "result" => {
+                // Mostly the status the policy allows, sometimes any.
+                let ran = ["exited", "exited", "signaled", "failed"];
+                let status = match &skip {
+                    _ if rng.chance(10) => json!(rng.pick(&["exited", "interrupted", "denied"])),
+                    Some(Some(status)) => status.clone(),
+                    Some(None) => json!(rng.pick(&ran)),
+                    None => json!("interrupted"),
+                };
+                let mut result = json!({"status": status});
+                match status.as_str().unwrap() {
+                    "exited" => result["exit_code"] = json!(rng.below(3)),
+                    "signaled" => result["signal"] = json!(9),
+                    "failed" => result["error"] = json!("Broken"),
+                    _ => {}
+                }
+                if rng.chance(if result.get("error").is_none() {
+                    80
+                } else {
+                    10
+                }) {
+                    // The next output file, or one out of turn.
+                    let name = artifact(history.tool_index + rng.chance(10) as usize);
+                    let _ = session.dir.file(&name, Open::New);
+                    result["artifact"] = json!(name);
+                    result["output_bytes"] = json!(rng.below(3));
+                }
+                message(
+                    json!({"role": "tool", "tool_call_id": id, "content": "x", "result": result}),
+                )
+            }
+            _ => {
+                let all = history.messages.len();
+                let kept = if rng.chance(50) {
+                    all
+                } else {
+                    rng.range(1..=all)
+                };
+                let mut messages: Vec<_> = (0..kept).map(Entry::Keep).collect();
+                if rng.chance(50) {
+                    let prompt = Message::text(Role::User, "new".into());
+                    messages.push(Entry::New(Box::new(prompt)));
+                }
+                serde_json::to_value(Record::Edit { messages }).unwrap()
+            }
+        }
+    }
+    /// Writes a random conversation and returns what each line of its log
+    /// loads to. A record the writer refuses must change nothing.
+    fn conversation(rng: &mut Rng, path: &Path) -> Vec<Snapshot> {
+        let mut session = start(path);
+        let (mut snapshots, mut last) = (vec![snapshot(&session.history)], Value::Null);
+        for _ in 0..rng.range(0..=40) {
+            let record = record(rng, &session, &last);
+            let before = (
+                snapshot(&session.history),
+                fs::read(path.join(LOG)).unwrap(),
+            );
+            let parsed = serde_json::from_value(record.clone());
+            let taken = parsed.is_ok_and(|r| session.append(r).is_ok());
+            let after = (
+                snapshot(&session.history),
+                fs::read(path.join(LOG)).unwrap(),
+            );
+            if taken {
+                snapshots.push(after.0);
+                last = record;
+            } else {
+                assert!(before == after, "a refused record changed the session");
+            }
+        }
+        snapshots
+    }
+
+    #[test]
+    fn every_whole_line_prefix_loads_and_a_torn_tail_recovers() {
+        fuzz(50, |rng| {
+            let tmp = crate::test_support::tempdir();
+            let path = tmp.path().join("session");
+            let snapshots = conversation(rng, &path);
+            let log = fs::read(path.join(LOG)).unwrap();
+            let ends: Vec<usize> = (1..=log.len()).filter(|&n| log[n - 1] == b'\n').collect();
+            assert_eq!(ends.len(), snapshots.len());
+            for (&end, expected) in ends.iter().zip(&snapshots) {
+                fs::write(path.join(LOG), &log[..end]).unwrap();
+                assert!(read(&path).ok().map(|h| snapshot(&h)).as_ref() == Some(expected));
+            }
+            // A crash mid-write leaves a log cut at any byte.
+            let cut = rng.below(log.len());
+            let whole = ends.iter().filter(|&&end| end <= cut).count();
+            fs::write(path.join(LOG), &log[..cut]).unwrap();
+            let torn = !(cut == 0 || ends.contains(&cut));
+            let loaded = read(&path).err().map(|error| error.name());
+            let recovered = recover(&path, &flag());
+            if !torn {
+                assert_eq!(recovered.err().unwrap().name(), "NothingToRecover");
+                assert_eq!(fs::read(path.join(LOG)).unwrap(), &log[..cut]);
+                return;
+            }
+            assert_eq!(loaded, Some("IncompleteRecord"));
+            if whole == 0 {
+                assert_eq!(recovered.err().unwrap().name(), "IncompleteRecord");
+                assert_eq!(fs::read(path.join(LOG)).unwrap(), &log[..cut]);
+                return;
+            }
+            let recovery = recovered.unwrap();
+            assert_eq!(recovery.line, whole + 1);
+            assert_eq!(recovery.saved.as_deref(), Some("damaged-1.jsonl"));
+            assert_eq!(fs::read(path.join("damaged-1.jsonl")).unwrap(), &log[..cut]);
+            assert_eq!(fs::read(path.join(LOG)).unwrap(), &log[..ends[whole - 1]]);
+            assert!(snapshot(&read(&path).unwrap()) == snapshots[whole - 1]);
+        });
+    }
+
+    #[test]
+    fn damaged_logs_load_recover_or_fail_by_name_and_never_panic() {
+        fuzz(100, |rng| {
+            let tmp = crate::test_support::tempdir();
+            let path = tmp.path().join("session");
+            conversation(rng, &path);
+            let damaged = rng.mutate(&fs::read(path.join(LOG)).unwrap());
+            fs::write(path.join(LOG), &damaged).unwrap();
+            let loaded = read(&path);
+            let log = || fs::read(path.join(LOG)).unwrap();
+            match recover(&path, &flag()) {
+                Ok(recovery) => {
+                    assert!(loaded.is_err());
+                    if recovery.saved.is_none() {
+                        assert_eq!(log(), damaged);
+                        return;
+                    }
+                    // What is left is whole lines of the damaged log, and loads.
+                    let kept = log();
+                    assert!(damaged.starts_with(&kept) && kept.ends_with(b"\n"));
+                    let again = recover(&path, &flag()).err().unwrap();
+                    assert_eq!(again.name(), "NothingToRecover");
+                }
+                Err(error) => {
+                    assert!(!error.name().is_empty());
+                    assert!(loaded.is_err() || error.name() == "NothingToRecover");
+                    assert_eq!(log(), damaged);
+                }
+            }
+        });
     }
 }

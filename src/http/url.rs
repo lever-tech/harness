@@ -1,4 +1,4 @@
-//! URLs as the harness sends them: a scheme, an ASCII host, an optional port,
+//! URLs as the harness sends them: `http` or `https`, an ASCII host, a port,
 //! a path, and a query. Stricter than browsers and never normalized, so the
 //! URL that was checked is the one that is sent.
 use crate::error::{Error, Result};
@@ -6,11 +6,12 @@ use std::net::Ipv6Addr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
-    /// Lowercase.
+    /// `http` or `https`.
     pub scheme: String,
     /// Lowercase; an IPv6 address keeps its brackets.
     pub host: String,
-    pub port: Option<u16>,
+    /// As written, else the scheme's own.
+    pub port: u16,
     /// Starts with `/`.
     pub path: String,
     pub query: Option<String>,
@@ -25,12 +26,12 @@ impl Url {
             return Err(invalid());
         }
         let (scheme, rest) = text.split_once("://").ok_or_else(invalid)?;
-        let mut letters = scheme.bytes();
-        if !letters.next().is_some_and(|b| b.is_ascii_alphabetic())
-            || !letters.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return Err(invalid());
-        }
+        let scheme = scheme.to_ascii_lowercase();
+        let default = match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return Err(invalid()),
+        };
         let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, rest) = rest.split_at(split);
         let (host, port) = match authority.strip_prefix('[') {
@@ -52,7 +53,7 @@ impl Url {
             return Err(invalid());
         }
         let port = match port {
-            "" => None,
+            "" => default,
             port => {
                 let digits = port.strip_prefix(':').ok_or_else(invalid)?;
                 if digits.is_empty()
@@ -61,7 +62,7 @@ impl Url {
                 {
                     return Err(invalid());
                 }
-                Some(digits.parse().ok().filter(|&n| n > 0).ok_or_else(invalid)?)
+                digits.parse().ok().filter(|&n| n > 0).ok_or_else(invalid)?
             }
         };
         let (path, query) = match rest.split_once('?') {
@@ -75,16 +76,19 @@ impl Url {
             return Err(invalid());
         }
         Ok(Self {
-            scheme: scheme.to_ascii_lowercase(),
+            scheme,
             host: host.to_ascii_lowercase(),
             port,
             path: if path.is_empty() { "/" } else { path }.into(),
             query: query.map(Into::into),
         })
     }
-    /// The port, or the scheme's own for `http` and `https`.
-    pub fn port(&self) -> Option<u16> {
-        self.port.or(self.scheme_port())
+    /// The host as a name to look up or verify: an IPv6 address without
+    /// its brackets.
+    pub fn name(&self) -> &str {
+        (self.host.strip_prefix('['))
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&self.host)
     }
     /// The path and query: what the request line asks for.
     pub fn target(&self) -> String {
@@ -95,16 +99,9 @@ impl Url {
     }
     /// The host and, when it is not the scheme's own, the port.
     pub fn authority(&self) -> String {
-        match self.port {
-            Some(port) if self.port != self.scheme_port() => format!("{}:{port}", self.host),
-            _ => self.host.clone(),
-        }
-    }
-    fn scheme_port(&self) -> Option<u16> {
-        match self.scheme.as_str() {
-            "http" => Some(80),
-            "https" => Some(443),
-            _ => None,
+        match (self.scheme.as_str(), self.port) {
+            ("http", 80) | ("https", 443) => self.host.clone(),
+            (_, port) => format!("{}:{port}", self.host),
         }
     }
 }
@@ -152,14 +149,16 @@ mod tests {
         let url = Url::parse("HTTPS://API.Example.com:8443/v1/x?a=b%20c").unwrap();
         assert_eq!(url.scheme, "https");
         assert_eq!(url.host, "api.example.com");
-        assert_eq!((url.port, url.port()), (Some(8443), Some(8443)));
+        assert_eq!(url.port, 8443);
         assert_eq!(url.target(), "/v1/x?a=b%20c");
         assert_eq!(url.authority(), "api.example.com:8443");
         let url = Url::parse("http://[::1]").unwrap();
-        assert_eq!((url.host.as_str(), url.port()), ("[::1]", Some(80)));
+        assert_eq!(
+            (url.host.as_str(), url.name(), url.port),
+            ("[::1]", "::1", 80)
+        );
         assert_eq!(url.target(), "/");
         assert_eq!(Url::parse("https://h:443/").unwrap().authority(), "h");
-        assert_eq!(Url::parse("ftp://h/x").unwrap().port(), None);
         for bad in [
             "https://user@h/",
             "https://u:p@h/",
@@ -177,6 +176,8 @@ mod tests {
             "https://h\\x/",
             "h/x",
             "1http://h/",
+            "ftp://h/x",
+            "httpx://h/",
             "https://h/\u{0}",
         ] {
             assert_eq!(

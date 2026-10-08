@@ -38,7 +38,7 @@ impl Turn<'_, '_> {
         let mut attempt = 0;
         loop {
             cancel::check(self.flag)?;
-            let started = Instant::now();
+            let started = self.client.clock().now();
             let Attempt {
                 result,
                 content,
@@ -64,7 +64,7 @@ impl Turn<'_, '_> {
                 http_status: status,
                 error: error.map(Error::name),
                 bytes,
-                ms: started.elapsed().as_millis() as u64,
+                ms: self.client.clock().since(started).as_millis() as u64,
                 retry_ms: delay.map(|d| d.as_millis() as u64),
                 speed: result.as_ref().ok().map(|result| result.speed),
                 body_sha256,
@@ -82,7 +82,7 @@ impl Turn<'_, '_> {
             let Some(delay) = delay else {
                 return Err(error);
             };
-            cancel::sleep(self.flag, delay)?;
+            self.client.clock().sleep(self.flag, delay)?;
             attempt += 1;
         }
     }
@@ -100,31 +100,45 @@ impl Turn<'_, '_> {
     }
     fn attempt<D: Decode + Default>(&mut self, headers: &[(String, String)]) -> Result<Attempt> {
         let cfg = self.cfg;
+        let body = body(cfg, &self.session.history.messages, self.path)?;
         let request = Request {
-            body: body(cfg, &self.session.history.messages, self.path)?,
+            body: &body,
             headers,
             timeout_ms: cfg.file.idle_timeout_ms.0,
             ..Request::default()
         };
-        let body_sha256 = fingerprint(&request.body);
+        let body_sha256 = fingerprint(&body);
         let mut decoder = D::default();
         let (flag, emit) = (self.flag, &mut self.sink.emit);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
         let mut timed = Timed::default();
-        let started = Instant::now();
+        let clock = self.client.clock();
+        let started = clock.now();
         let result = (self.client.post(&cfg.profile.endpoint, request, flag))
             .and_then(|mut response| {
                 status = response.status;
                 let result = match status {
-                    200 => wire::decode(&mut decoder, BufReader::new(&mut response), &mut |d| {
-                        timed.saw(d.streamed());
-                        show(d, &mut shown, started, emit)
-                    }),
+                    200 => {
+                        let result =
+                            wire::decode(&mut decoder, BufReader::new(&mut response), &mut |d| {
+                                let now = clock.now();
+                                timed.saw(d.streamed(), now);
+                                show(d, &mut shown, now - started, emit)
+                            });
+                        if let Some(line) = decoder.failure().and_then(provider_line) {
+                            (emit)(Event::Warning {
+                                content: format!("provider: {line}"),
+                            })?;
+                        }
+                        result
+                    }
                     _ => {
                         // Shown, never recorded: a body may echo request
                         // text, and the debug log keeps only names.
-                        if let Some(content) = provider_message(&mut response, status) {
-                            (emit)(Event::Warning { content })?;
+                        if let Some(line) = provider_message(&mut response) {
+                            (emit)(Event::Warning {
+                                content: format!("provider {status}: {line}"),
+                            })?;
                         }
                         Err(Error::new("HttpStatus"))
                     }
@@ -175,8 +189,7 @@ struct Timed {
     answer: Option<(Instant, Instant)>,
 }
 impl Timed {
-    fn saw(&mut self, (answer, reasoning): (usize, usize)) {
-        let now = Instant::now();
+    fn saw(&mut self, (answer, reasoning): (usize, usize), now: Instant) {
         let grow = |span: &mut Option<(Instant, Instant)>| span.get_or_insert((now, now)).1 = now;
         if answer > self.seen.0 {
             grow(&mut self.answer);
@@ -209,19 +222,19 @@ impl Timed {
     }
 }
 /// Emit the text and reasoning added since `shown`, then advance it. Each
-/// reasoning event carries when it arrived, so the UI can say how long the
-/// thinking took.
+/// reasoning event carries how far into the attempt it arrived, so the UI can
+/// say how long the thinking took.
 fn show(
     decoder: &impl Decode,
     (content, reasoning): &mut (usize, usize),
-    since: Instant,
+    elapsed: Duration,
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<()> {
     let (text, thought) = decoder.shown();
     if thought.len() > *reasoning {
         emit(Event::Reasoning {
             content: thought[*reasoning..].to_owned(),
-            elapsed_ms: since.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed.as_millis() as u64,
         })?;
         *reasoning = thought.len();
     }
@@ -253,7 +266,7 @@ fn body(cfg: &Config, messages: &[Message], session: &Path) -> Result<Vec<u8>> {
     if let (Some(extra), Some(body)) = (&profile.extra_body, body.as_object_mut()) {
         body.extend(extra.clone());
     }
-    json::encode(&body, 4 * 1024 * 1024)
+    json::encode(&body, crate::http::BODY_LIMIT)
 }
 
 /// The first 8 bytes of a request body's SHA-256, as 16 lowercase hex
@@ -285,8 +298,9 @@ fn opencode(endpoint: &str) -> bool {
 /// same bytes.
 fn retryable(error: Error, status: u16) -> bool {
     match error.name() {
-        "TransportFailed" | "RequestTimeout" | "IncompleteStream" | "EmptyResponse"
-        | "ProviderError" | "InvalidToolCall" | "DuplicateToolCall" | "ToolLimit" => true,
+        "LookupFailed" | "ConnectFailed" | "TransportFailed" | "RequestTimeout"
+        | "IncompleteStream" | "EmptyResponse" | "ProviderError" | "InvalidToolCall"
+        | "DuplicateToolCall" | "ToolLimit" => true,
         // Request timeout, too-early, rate limit, or any server error.
         "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
         _ => false,
@@ -295,18 +309,18 @@ fn retryable(error: Error, status: u16) -> bool {
 
 /// The message a failed request's JSON body names, if any. Bounded, so a body
 /// cannot flood the terminal or the caller.
-fn provider_message(response: &mut Response<'_>, status: u16) -> Option<String> {
+fn provider_message(response: &mut Response<'_>) -> Option<String> {
     const BODY: u64 = 8 * 1024;
     let mut bytes = Vec::new();
     let mut reader = (&mut *response).take(BODY);
     reader.read_to_end(&mut bytes).ok()?;
     let value = json::value(&bytes).ok()?;
     let message = json::text(json::field(&value, "error").ok()?, "message").ok()?;
-    provider_line(status, message)
+    provider_line(message)
 }
-/// A failed request's own words on one line: status, message, and a mark when
-/// the message was cut. Control characters become spaces, and empty is `None`.
-fn provider_line(status: u16, message: &str) -> Option<String> {
+/// A provider's own words on one line, with a mark when they were cut.
+/// Control and bidi characters become spaces, and empty is `None`.
+fn provider_line(message: &str) -> Option<String> {
     const SHOWN: usize = 200;
     let clipped: String = message.chars().take(SHOWN).map(plain).collect();
     let text = clipped.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -318,11 +332,11 @@ fn provider_line(status: u16, message: &str) -> Option<String> {
     } else {
         ""
     };
-    Some(format!("provider {status}: {text}{cut}"))
+    Some(format!("{text}{cut}"))
 }
-/// A control character never reaches the terminal.
+/// A control or bidi character never reaches the terminal.
 fn plain(ch: char) -> char {
-    if ch.is_control() { ' ' } else { ch }
+    if crate::text::moves(ch) { ' ' } else { ch }
 }
 /// `base * 2^attempt` for the zero-based attempt, saturating at `ceiling`.
 fn backoff(base_ms: u32, ceiling_ms: u32, attempt: u32) -> Duration {
@@ -336,15 +350,15 @@ mod tests {
     #[test]
     fn a_provider_message_is_one_bounded_safe_line() {
         assert_eq!(
-            provider_line(400, "Upstream failed:\n  this model\ttrains on data. ").as_deref(),
-            Some("provider 400: Upstream failed: this model trains on data.")
+            provider_line("Upstream failed:\n  this model\ttrains on data. ").as_deref(),
+            Some("Upstream failed: this model trains on data.")
         );
-        assert_eq!(provider_line(500, " \n\t "), None);
+        assert_eq!(provider_line(" \n\t "), None);
         let long = "x".repeat(400);
-        let line = provider_line(503, &long).unwrap();
-        assert_eq!(line, format!("provider 503: {} …", "x".repeat(200)));
-        let escaped = provider_line(400, "a\u{1b}[31mred\u{7}").unwrap();
-        assert_eq!(escaped, "provider 400: a [31mred");
+        let line = provider_line(&long).unwrap();
+        assert_eq!(line, format!("{} …", "x".repeat(200)));
+        let escaped = provider_line("a\u{1b}[31mred\u{7}").unwrap();
+        assert_eq!(escaped, "a [31mred");
     }
 
     #[test]
@@ -446,7 +460,10 @@ mod tests {
     #[test]
     fn only_dropped_replies_are_retried() {
         for (name, status, expected) in [
+            ("LookupFailed", 0, true),
+            ("ConnectFailed", 0, true),
             ("TransportFailed", 0, true),
+            ("UntrustedCertificate", 0, false),
             ("RequestTimeout", 0, true),
             ("IncompleteStream", 0, true),
             ("EmptyResponse", 0, true),

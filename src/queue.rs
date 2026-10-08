@@ -2,6 +2,7 @@
 //! takes them at its next pause. Bounded, so a turn that never pauses cannot
 //! grow the queue without limit, and what waits still fits a prompt.
 use crate::{
+    conversation::PROMPT_LIMIT,
     error::{Error, Result},
     text,
 };
@@ -10,11 +11,9 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-/// Prompts kept at once, bytes for all of them together, and bytes of one:
-/// a prompt.
+/// Prompts kept at once. Together they fit one prompt, so all of them can
+/// return to the prompt when a turn ends without them.
 const COUNT_LIMIT: usize = 64;
-const BYTES_LIMIT: usize = 256 * 1024;
-const PROMPT_LIMIT: usize = 256 * 1024;
 
 #[derive(Default)]
 pub struct Queue(Mutex<VecDeque<String>>);
@@ -26,7 +25,7 @@ impl Queue {
         }
         let mut queued = self.lock();
         let bytes = queued.iter().map(String::len).sum::<usize>() + text.len();
-        if queued.len() >= COUNT_LIMIT || bytes > BYTES_LIMIT {
+        if queued.len() >= COUNT_LIMIT || bytes > PROMPT_LIMIT {
             return Err(Error::new("QueueFull"));
         }
         queued.push_back(text.into());
@@ -95,7 +94,7 @@ mod tests {
         assert_eq!(many.push("y").err().unwrap().name(), "QueueFull");
         assert_eq!(many.take().len(), COUNT_LIMIT);
         let heavy = Queue::default();
-        heavy.push(&"y".repeat(BYTES_LIMIT)).unwrap();
+        heavy.push(&"y".repeat(PROMPT_LIMIT)).unwrap();
         assert_eq!(heavy.push("y").err().unwrap().name(), "QueueFull");
         assert_eq!(heavy.take().len(), 1);
     }

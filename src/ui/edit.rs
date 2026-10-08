@@ -227,7 +227,8 @@ pub fn parse(text: &str, messages: &[Message], wire: Wire) -> Result<Edit, Strin
         _ => String::new(),
     };
     if prompt.len() > super::prompt::INPUT_LIMIT {
-        return Err("the prompt is longer than 256 KiB".into());
+        let limit = super::prompt::INPUT_LIMIT / 1024;
+        return Err(format!("the prompt is longer than {limit} KiB"));
     }
     if let Some(block) = blocks.iter().find(|b| b.kind == Kind::Prompt) {
         return Err(format!(
@@ -551,7 +552,10 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::Replay;
+    use crate::{
+        conversation::Replay,
+        test_support::{Rng, fuzz},
+    };
     use serde_json::json;
 
     fn conversation() -> Vec<Message> {
@@ -809,5 +813,130 @@ mod tests {
         ))
         .unwrap_err();
         assert!(problem.ends_with("cannot be written or changed; keep or delete it"));
+    }
+
+    /// Lines a block could be mistaken for, and blank ones.
+    fn text(rng: &mut Rng) -> String {
+        let lines = [
+            "a",
+            "",
+            "  ",
+            "é ",
+            "::: user",
+            ":::: prompt 3",
+            ":::",
+            "-- b",
+            "x\r",
+        ];
+        let lines: Vec<_> = (0..rng.range(1..=4)).map(|_| *rng.pick(&lines)).collect();
+        lines.join("\n")
+    }
+    /// A random whole conversation: every call has its result.
+    fn random(rng: &mut Rng) -> Vec<Message> {
+        let mut messages = vec![Message::text(Role::System, text(rng))];
+        let mut id = 0;
+        for _ in 0..rng.below(4) {
+            messages.push(Message::text(Role::User, format!("ask {}", text(rng))));
+            loop {
+                let content = if rng.chance(60) {
+                    text(rng)
+                } else {
+                    String::new()
+                };
+                let mut reply = Message::text(Role::Assistant, content);
+                if rng.chance(30) {
+                    reply.reasoning = Some(text(rng));
+                }
+                let mut results = Vec::new();
+                for _ in 0..rng.below(3) {
+                    id += 1;
+                    let mut arguments = json!({"command": text(rng)});
+                    if rng.chance(50) {
+                        arguments["timeout_s"] = rng.range(1..=600).into();
+                    }
+                    let call = Call::shell(format!("c{id}"), arguments.to_string());
+                    let result = ToolResult {
+                        exit_code: Some(0),
+                        ..ToolResult::new(Status::Exited)
+                    };
+                    results.push(Message::tool(call.id.clone(), result, text(rng)));
+                    reply.tool_calls.push(call);
+                }
+                let done = results.is_empty() || rng.chance(30);
+                messages.push(reply);
+                messages.extend(results);
+                if done {
+                    break;
+                }
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn random_conversations_read_back_unchanged() {
+        fuzz(500, |rng| {
+            let messages = random(rng);
+            let prompt = text(rng).replace('\r', "");
+            let edit = chat(&render(&messages, &prompt), &messages).unwrap();
+            assert_eq!(edit.entries, None);
+            assert_eq!(edit.prompt, prompt.trim_matches('\n'));
+        });
+    }
+    /// Whatever the user makes of the text, it reads back as a valid
+    /// conversation or as a plain error, never a panic.
+    #[test]
+    fn edited_text_reads_back_valid_or_fails() {
+        fuzz(1000, |rng| {
+            let messages = random(rng);
+            let text = render(&messages, "");
+            let fence = text.split(' ').next().unwrap();
+            let mut lines: Vec<String> = text.lines().map(Into::into).collect();
+            for _ in 0..rng.range(1..=4) {
+                let at = rng.below(lines.len() + 1);
+                match rng.below(4) {
+                    0 if at < lines.len() => {
+                        lines.remove(at);
+                    }
+                    1 if at < lines.len() => lines.insert(at, lines[at].clone()),
+                    2 if at < lines.len() => lines[at].push_str(" x"),
+                    _ => {
+                        let kinds = [
+                            "user",
+                            "assistant",
+                            "thinking",
+                            "shell",
+                            "result",
+                            "user 1",
+                            "shell {\"timeout_s\":5}",
+                            "result 3",
+                            "prompt",
+                        ];
+                        lines.insert(at, format!("{fence} {}", rng.pick(&kinds)));
+                    }
+                }
+            }
+            let Ok(edit) = chat(&lines.join("\n"), &messages) else {
+                return;
+            };
+            let Some(entries) = edit.entries else {
+                return;
+            };
+            assert_eq!(entries[0], Entry::Keep(0));
+            let mut last = 0;
+            let mut conversation = Vec::new();
+            for entry in entries {
+                match entry {
+                    Entry::Keep(n) => {
+                        assert!(n == 0 || n > last, "kept messages stay in order");
+                        last = n;
+                        conversation.push(messages[n].clone());
+                    }
+                    Entry::New(message) => conversation.push(*message),
+                }
+            }
+            let transcript = crate::conversation::Transcript::new(&conversation).unwrap();
+            assert!(transcript.pending().is_empty());
+        });
     }
 }

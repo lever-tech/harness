@@ -2,6 +2,7 @@
 //! cleanup. The leader is not reaped until group cleanup.
 use crate::{
     cancel::{self, Flag},
+    clock::Clock,
     conversation::{self, Status, ToolResult},
     error::{Error, Result},
 };
@@ -42,6 +43,7 @@ pub fn execute(
     sink: &mut dyn Write,
     (limit, keep): (usize, usize),
     flag: &Flag,
+    clock: &Clock,
 ) -> Result<Run> {
     let mut command = Command::new(&call.shell);
     command
@@ -50,21 +52,22 @@ pub fn execute(
         .current_dir(&call.cwd)
         .env_clear()
         .envs(environment.iter().cloned());
-    let deadline = Instant::now() + Duration::from_secs(call.timeout_s.into());
-    supervise(command, true, sink, (limit, keep), deadline, flag)
+    let timeout = Duration::from_secs(call.timeout_s.into());
+    supervise(command, true, sink, (limit, keep), timeout, flag, clock)
 }
 
 /// Runs `command` in its own process group with empty stdin, and copies at
 /// most `limit` bytes of its stdout (and stderr with `merge`) to `sink`,
 /// keeping the first quarter of `keep` and the last of the rest. The group is
-/// stopped when the leader exits, at `deadline`, or when `flag` is set.
+/// stopped when the leader exits, after `timeout`, or when `flag` is set.
 pub fn supervise(
     mut command: Command,
     merge: bool,
     sink: &mut dyn Write,
     (limit, keep): (usize, usize),
-    deadline: Instant,
+    timeout: Duration,
     flag: &Flag,
+    clock: &Clock,
 ) -> Result<Run> {
     cancel::check(flag)?;
     let (input, output) = UnixStream::pair()?;
@@ -76,30 +79,36 @@ pub fn supervise(
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(output)))
         .process_group(0);
+    // Timed from before the spawn: a command can move a test clock at once.
+    let started = clock.now();
     let child = command.spawn();
     // The command keeps its copy of the pipe; EOF needs it closed.
     drop(command);
     let mut capture = Capture {
         input,
         sink,
-        head: Vec::with_capacity(keep / 4),
-        tail: VecDeque::with_capacity(keep - keep / 4),
-        keep: (keep / 4, keep - keep / 4),
-        total: 0,
-        lines: 0,
-        limit,
+        output: Output::new(limit, keep),
         eof: false,
+        clock,
     };
-    let Ok(child) = child else {
-        return Ok(capture.end(Status::SpawnFailed, None));
+    let child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            let mut run = capture.end(Status::SpawnFailed, None);
+            run.spawn_error = Some(error.to_string());
+            return Ok(run);
+        }
     };
     let mut child = OwnedChild(Some(child));
-    let started = Instant::now();
-    let mut status = capture.watch(child.pid(), deadline, flag);
+    let mut status = capture.watch(child.pid(), started + timeout, flag);
     let exit = child.stop(&mut capture, &mut status)?;
     capture.drain(&mut status);
     let mut run = capture.end(status, Some(exit));
-    run.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    run.elapsed_ms = clock
+        .since(started)
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX);
     Ok(run)
 }
 
@@ -114,6 +123,8 @@ pub struct Run {
     pub elapsed_ms: u64,
     pub head: Vec<u8>,
     pub tail: Vec<u8>,
+    /// Why the shell did not start, as the system says it.
+    pub spawn_error: Option<String>,
 }
 impl Run {
     /// The output as kept, when none was left out.
@@ -160,9 +171,16 @@ impl Run {
             };
             gap = format!("{newline}[{omitted} omitted; full output in {full}]\n");
         }
+        // Output that fits is decoded whole: the split between head and tail
+        // may fall inside a character.
+        let (head, tail) = if gap.is_empty() {
+            ([self.head, self.tail].concat(), Vec::new())
+        } else {
+            (self.head, self.tail)
+        };
         let (head, tail) = (
-            String::from_utf8_lossy(&self.head),
-            String::from_utf8_lossy(&self.tail),
+            String::from_utf8_lossy(&head),
+            String::from_utf8_lossy(&tail),
         );
         let lossy = matches!(head, Cow::Owned(_)) || matches!(tail, Cow::Owned(_));
         let result = ToolResult {
@@ -184,6 +202,11 @@ impl Run {
             }
             Status::SpawnFailed if !call.cwd.is_dir() => {
                 text += &format!("\ncwd {} is not a directory", call.cwd.display());
+            }
+            Status::SpawnFailed => {
+                if let Some(error) = &self.spawn_error {
+                    text += &format!("\n{error}");
+                }
             }
             _ => {}
         }
@@ -218,9 +241,8 @@ fn whole_chars(bytes: &[u8]) -> usize {
     len
 }
 
-struct Capture<'a> {
-    input: UnixStream,
-    sink: &'a mut dyn Write,
+/// The output so far: its size, its lines, and its first and last bytes.
+struct Output {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     /// The most bytes `head` and `tail` hold.
@@ -228,7 +250,44 @@ struct Capture<'a> {
     total: usize,
     lines: usize,
     limit: usize,
+}
+impl Output {
+    /// At most `limit` bytes, keeping the first quarter of `keep` and the
+    /// last of the rest.
+    fn new(limit: usize, keep: usize) -> Self {
+        Self {
+            head: Vec::with_capacity(keep / 4),
+            tail: VecDeque::with_capacity(keep - keep / 4),
+            keep: (keep / 4, keep - keep / 4),
+            total: 0,
+            lines: 0,
+            limit,
+        }
+    }
+    /// How many more bytes the limit lets in.
+    fn room(&self) -> usize {
+        self.limit - self.total
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.room());
+        self.total += bytes.len();
+        self.lines += bytes.iter().filter(|&&b| b == b'\n').count();
+        let room = self.keep.0 - self.head.len();
+        let (head, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(head);
+        let tail = self.keep.1;
+        let discard = (self.tail.len() + rest.len()).saturating_sub(tail);
+        self.tail.drain(..discard.min(self.tail.len()));
+        self.tail.extend(&rest[rest.len().saturating_sub(tail)..]);
+    }
+}
+
+struct Capture<'a> {
+    input: UnixStream,
+    sink: &'a mut dyn Write,
+    output: Output,
     eof: bool,
+    clock: &'a Clock,
 }
 impl Capture<'_> {
     fn tick(&mut self) -> Result<()> {
@@ -240,19 +299,10 @@ impl Capture<'_> {
         match self.input.read(&mut bytes) {
             Ok(0) => self.eof = true,
             Ok(count) => {
-                let keep = count.min(self.limit - self.total);
-                let bytes = &bytes[..keep];
-                self.sink.write_all(bytes)?;
-                self.total += keep;
-                self.lines += bytes.iter().filter(|&&b| b == b'\n').count();
-                let room = self.keep.0 - self.head.len();
-                let (head, rest) = bytes.split_at(room.min(keep));
-                self.head.extend_from_slice(head);
-                let tail = self.keep.1;
-                let discard = (self.tail.len() + rest.len()).saturating_sub(tail);
-                self.tail.drain(..discard.min(self.tail.len()));
-                self.tail.extend(&rest[rest.len().saturating_sub(tail)..]);
-                if keep != count {
+                let fits = &bytes[..count.min(self.output.room())];
+                self.sink.write_all(fits)?;
+                self.output.add(fits);
+                if fits.len() != count {
                     return Err(Error::new("OutputLimit"));
                 }
             }
@@ -267,9 +317,9 @@ impl Capture<'_> {
     }
     /// One tick, then a short sleep if nothing happened.
     fn poll(&mut self) -> Result<()> {
-        let before = (self.total, self.eof);
+        let before = (self.output.total, self.eof);
         let result = self.tick();
-        if (self.total, self.eof) == before {
+        if (self.output.total, self.eof) == before {
             std::thread::sleep(Duration::from_millis(5));
         }
         result
@@ -289,15 +339,15 @@ impl Capture<'_> {
                 Ok(false) => {}
                 Err(_) => return Status::CleanupFailed,
             }
-            if Instant::now() >= deadline {
+            if self.clock.now() >= deadline {
                 return Status::Timeout;
             }
         }
     }
     /// Reads what the group left in the pipe, for at most a second.
     fn drain(&mut self, status: &mut Status) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !self.eof && Instant::now() < deadline {
+        let deadline = self.clock.now() + Duration::from_secs(1);
+        while !self.eof && self.clock.now() < deadline {
             if let Err(error) = self.poll() {
                 if *status == Status::Exited {
                     *status = failed(&error);
@@ -319,11 +369,12 @@ impl Capture<'_> {
         Run {
             status,
             exit,
-            total: self.total,
-            lines: self.lines,
+            total: self.output.total,
+            lines: self.output.lines,
             elapsed_ms: 0,
-            head: self.head,
-            tail: self.tail.into(),
+            head: self.output.head,
+            tail: self.output.tail.into(),
+            spawn_error: None,
         }
     }
 }
@@ -332,16 +383,19 @@ impl OwnedChild {
     fn pid(&self) -> libc::pid_t {
         self.0.as_ref().unwrap().id() as libc::pid_t
     }
-    /// TERM the group, keep reading during a grace period that ends early
-    /// once the leader exited and the output closed, KILL the group, then
-    /// reap the leader.
+    /// TERM the group, CONT it so a stopped process sees the TERM, keep
+    /// reading during a grace period that ends early once the leader exited
+    /// and the output closed, KILL the group, then reap the leader.
     fn stop(&mut self, capture: &mut Capture<'_>, status: &mut Status) -> Result<ExitStatus> {
-        if signal_group(self.pid(), libc::SIGTERM).is_err() {
+        let pid = self.pid();
+        if (signal_group(pid, libc::SIGTERM).and_then(|()| signal_group(pid, libc::SIGCONT)))
+            .is_err()
+        {
             *status = Status::CleanupFailed;
         }
         // Drain during grace so a full output pipe does not prevent graceful exit.
-        let grace = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < grace && !(capture.eof && exited(self.pid()).unwrap_or(false)) {
+        let grace = capture.clock.now() + Duration::from_millis(200);
+        while capture.clock.now() < grace && !(capture.eof && exited(self.pid()).unwrap_or(false)) {
             if let Err(error) = capture.poll()
                 && *status == Status::Exited
             {
@@ -384,7 +438,9 @@ fn exited(pid: libc::pid_t) -> Result<bool> {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             ) == 0
             {
-                return Ok(info.si_pid() == pid);
+                // macOS also reports a stopped child here.
+                let gone = [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED];
+                return Ok(info.si_pid() == pid && gone.contains(&info.si_code));
             }
         }
         let error = std::io::Error::last_os_error();
@@ -403,16 +459,17 @@ fn signal_group(pid: libc::pid_t, signal: i32) -> Result<()> {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    if error.raw_os_error() == Some(libc::EPERM) && only_zombie_leader(pid) {
+    if error.raw_os_error() == Some(libc::EPERM) && only_zombies(pid) {
         return Ok(());
     }
     Err(error.into())
 }
+/// Darwin returns EPERM for a group of only zombies, such as an exited leader
+/// and a child its init has yet to reap. A live member's error stands.
 #[cfg(target_os = "macos")]
-fn only_zombie_leader(pid: libc::pid_t) -> bool {
+fn only_zombies(pid: libc::pid_t) -> bool {
     let mut pids = [0i32; 1024];
     // SAFETY: libproc PROC_PGRP_ONLY is 2; buffer is writable and length is in bytes.
-    // Darwin returns EPERM for zombie-only groups; never suppress a live-member error.
     let bytes = unsafe {
         libc::proc_listpids(
             2,
@@ -425,8 +482,22 @@ fn only_zombie_leader(pid: libc::pid_t) -> bool {
         && (bytes as usize) < std::mem::size_of_val(&pids)
         && pids[..bytes as usize / 4]
             .iter()
-            .all(|&p| p == 0 || p == pid)
-        && exited(pid).unwrap_or(false)
+            .all(|&p| p == 0 || zombie(p))
+}
+/// Whether `pid` is a zombie, or already gone.
+#[cfg(target_os = "macos")]
+fn zombie(pid: libc::pid_t) -> bool {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: zeroed plain-data storage of exactly `size` bytes.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        if read == size {
+            info.pbi_status == libc::SZOMB
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    }
 }
 
 /// The status for a capture that stopped with `error`.
@@ -434,5 +505,134 @@ fn failed(error: &Error) -> Status {
     match error.name() {
         "OutputLimit" => Status::OutputLimit,
         _ => Status::CaptureFailed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Rng, fuzz};
+
+    /// Random output: lines of text in several scripts, some long, and with
+    /// `damaged`, stray bytes.
+    fn output(rng: &mut Rng, damaged: bool) -> Vec<u8> {
+        let long = "a".repeat(1500);
+        let pieces = ["a", "xy z", "é", "€", "😀", "\n", "\n\n", &long];
+        let most = *rng.pick(&[0, 3, 50, 400]);
+        let mut bytes = Vec::new();
+        for _ in 0..rng.range(0..=most) {
+            bytes.extend_from_slice(rng.pick(&pieces).as_bytes());
+        }
+        if damaged { rng.mutate(&bytes) } else { bytes }
+    }
+    fn keep(rng: &mut Rng) -> usize {
+        *rng.pick(&[0, 1, 2, 5, 9, 40, 400, 6000]) + rng.below(4)
+    }
+    fn newlines(bytes: &[u8]) -> usize {
+        bytes.iter().filter(|&&b| b == b'\n').count()
+    }
+
+    #[test]
+    fn output_keeps_its_start_and_end_and_stops_at_the_limit() {
+        fuzz(1000, |rng| {
+            let damaged = rng.chance(30);
+            let bytes = output(rng, damaged);
+            let keep = keep(rng);
+            let limit = match rng.chance(30) {
+                true => rng.below(bytes.len() + 1),
+                false => usize::MAX,
+            };
+            let mut output = Output::new(limit, keep);
+            let mut seen = 0;
+            for piece in rng.split(&bytes, 8192) {
+                let fits = piece.len().min(output.room());
+                output.add(&piece[..fits]);
+                seen += fits;
+                let all = &bytes[..seen];
+                let head = seen.min(keep / 4);
+                let tail = (seen - head).min(keep - keep / 4);
+                assert_eq!(output.head, &all[..head]);
+                assert!(output.tail.iter().eq(&all[seen - tail..]));
+                assert_eq!((output.total, output.lines), (seen, newlines(all)));
+                if fits < piece.len() {
+                    break;
+                }
+            }
+            assert_eq!(seen, bytes.len().min(limit));
+        });
+    }
+
+    #[test]
+    fn reports_cut_near_line_ends_never_inside_a_character_and_count_the_gap() {
+        let call = ShellCall {
+            tool_call_id: "c".into(),
+            command: "true".into(),
+            description: String::new(),
+            cwd: "/".into(),
+            shell: "/bin/sh".into(),
+            timeout_s: 1,
+        };
+        fuzz(1000, |rng| {
+            let damaged = rng.chance(30);
+            let bytes = output(rng, damaged);
+            let keep = keep(rng);
+            let mut output = Output::new(usize::MAX, keep);
+            for piece in rng.split(&bytes, 8192) {
+                output.add(piece);
+            }
+            let first = output.head.clone();
+            let run = Run {
+                status: Status::Exited,
+                exit: None,
+                total: output.total,
+                lines: output.lines,
+                elapsed_ms: 0,
+                head: output.head,
+                tail: output.tail.into(),
+                spawn_error: None,
+            };
+            let (result, text) = run.report(&call, "tool-0.bin");
+            assert_eq!(result.output_bytes, bytes.len());
+            let valid = std::str::from_utf8(&bytes).is_ok();
+            assert!(!valid || !text.contains("\nnot UTF-8"));
+            let Some((_, shown)) = text.split_once("\n\n") else {
+                return assert!(bytes.is_empty());
+            };
+            if bytes.len() <= keep {
+                return assert_eq!(shown, String::from_utf8_lossy(&bytes));
+            }
+            let gap = " omitted; full output in $LH_SESSION_DIR/tool-0.bin]\n";
+            let (before, tail) = shown.split_once(gap).unwrap();
+            let (head, omitted) = before.split_at(before.rfind('[').unwrap());
+            if !valid {
+                return;
+            }
+            // The gap starts its own line; the head may end in a cut line.
+            assert!(head.is_empty() || head.ends_with('\n'));
+            let near = first.len().saturating_sub(CUT_SEARCH);
+            let at_line = first[near..].contains(&b'\n');
+            let fits = |head: &str| {
+                if !bytes.starts_with(head.as_bytes()) {
+                    return false;
+                }
+                let rest = bytes.len() - head.len() - tail.len();
+                let lines =
+                    newlines(&bytes) - newlines(head.as_bytes()) - newlines(tail.as_bytes());
+                let named = match lines {
+                    0 => format!("[{rest} bytes"),
+                    1 => "[1 line".into(),
+                    _ => format!("[{lines} lines"),
+                };
+                omitted == named
+                    && head.ends_with('\n') == at_line
+                    && head.len() <= keep / 4
+                    && head.len() + CUT_SEARCH >= keep / 4
+            };
+            let cut = head.strip_suffix('\n').filter(|_| !at_line);
+            assert!(fits(head) || cut.is_some_and(fits), "{head:?} {omitted:?}");
+            assert!(bytes.ends_with(tail.as_bytes()));
+            let most = keep - keep / 4;
+            assert!(tail.len() <= most && tail.len() + CUT_SEARCH >= most);
+        });
     }
 }

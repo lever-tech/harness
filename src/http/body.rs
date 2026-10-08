@@ -12,11 +12,13 @@ pub(super) struct Head {
     pub headers: Vec<(String, Vec<u8>)>,
 }
 impl Head {
-    /// The final head. Interim `1xx` replies are skipped; a protocol switch
-    /// is a failure.
+    /// The final head. Interim `1xx` replies are skipped, within the same
+    /// byte bound as the head, so a stream of them cannot stall a request; a
+    /// protocol switch is a failure.
     pub fn read(reader: &mut impl BufRead) -> Result<Self> {
+        let mut left = HEAD_LIMIT;
         loop {
-            let head = Self::one(reader)?;
+            let head = Self::one(reader, &mut left)?;
             match head.status {
                 101 => return Err(failed()),
                 100..=199 => {}
@@ -24,12 +26,11 @@ impl Head {
             }
         }
     }
-    fn one(reader: &mut impl BufRead) -> Result<Self> {
-        let mut left = HEAD_LIMIT;
-        let status = status(&line(reader, &mut left)?).ok_or_else(failed)?;
+    fn one(reader: &mut impl BufRead, left: &mut u64) -> Result<Self> {
+        let status = status(&line(reader, left)?).ok_or_else(failed)?;
         let mut headers = Vec::new();
         loop {
-            let text = line(reader, &mut left)?;
+            let text = line(reader, left)?;
             if text.is_empty() {
                 return Ok(Self { status, headers });
             }
@@ -149,14 +150,17 @@ fn status(line: &[u8]) -> Option<u16> {
 fn header(line: &[u8]) -> Option<(String, Vec<u8>)> {
     let colon = line.iter().position(|&b| b == b':')?;
     let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
-    let token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
-    if name.is_empty() || !name.iter().all(token) || controls(value) {
+    if name.is_empty() || !name.iter().copied().all(token) || controls(value) {
         return None;
     }
     Some((
         String::from_utf8(name.to_ascii_lowercase()).ok()?,
         value.to_vec(),
     ))
+}
+/// A byte a header name may hold.
+pub(super) fn token(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 /// Any control byte but tab.
 fn controls(bytes: &[u8]) -> bool {
@@ -185,6 +189,8 @@ fn failed() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Pieces, Rng, fuzz};
+    use std::io::BufReader;
 
     fn body(framing: Framing, bytes: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
@@ -249,6 +255,9 @@ mod tests {
         }
         let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "a".repeat(70_000));
         assert_eq!(parse(&long).err(), Some(failed()));
+        // Interim replies share the head's bound: a flood of them fails.
+        let flood = "HTTP/1.1 100 Continue\r\n\r\n".repeat(3000) + "HTTP/1.1 200 OK\r\n\r\n";
+        assert_eq!(parse(&flood).err(), Some(failed()));
     }
 
     #[test]
@@ -299,5 +308,123 @@ mod tests {
         ] {
             assert_eq!(body(framing, bytes).err(), Some(failed()));
         }
+    }
+
+    fn end(rng: &mut Rng) -> &'static [u8] {
+        rng.pick(&[&b"\r\n"[..], b"\n"])
+    }
+    /// `content` in chunks of random size, with extensions and trailers.
+    fn chunked(rng: &mut Rng, content: &[u8]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for chunk in rng.split(content, 40) {
+            let size = format!("{:x}", chunk.len());
+            let size = if rng.chance(50) {
+                size.to_uppercase()
+            } else {
+                size
+            };
+            wire.extend(size.as_bytes());
+            if rng.chance(20) {
+                wire.extend(b";name=value");
+            }
+            wire.extend(end(rng));
+            wire.extend(chunk);
+            wire.extend(end(rng));
+        }
+        wire.extend(b"0");
+        wire.extend(end(rng));
+        for _ in 0..rng.below(3) {
+            wire.extend(b"trailer: t");
+            wire.extend(end(rng));
+        }
+        wire.extend(end(rng));
+        wire
+    }
+    fn read(rng: &mut Rng, framing: Framing, wire: &[u8]) -> Result<Vec<u8>> {
+        let width = *rng.pick(&[1, 3, 64, 8192]);
+        let mut out = Vec::new();
+        let mut body = Body {
+            reader: BufReader::with_capacity(width, Pieces::new(wire, rng)),
+            framing,
+        };
+        body.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn random_bodies_come_back_whole_or_fail_when_cut() {
+        fuzz(1000, |rng| {
+            let content = rng.bytes(300);
+            let (framing, mut wire) = match rng.below(3) {
+                0 => (Framing::Length(content.len() as u64), content.clone()),
+                1 => (Framing::Close, content.clone()),
+                _ => (Framing::Chunked(Chunks::Size), chunked(rng, &content)),
+            };
+            let close = matches!(framing, Framing::Close);
+            let cut = if rng.chance(50) {
+                wire.len()
+            } else {
+                rng.below(wire.len() + 1)
+            };
+            let whole = cut == wire.len();
+            wire.truncate(cut);
+            if whole && !close {
+                // A framed body ends where its framing says.
+                wire.extend(b"HTTP/1.1 200 OK");
+            }
+            let got = read(rng, framing, &wire);
+            match (close, whole) {
+                (true, _) => assert_eq!(got.unwrap(), content[..cut]),
+                (false, true) => assert_eq!(got.unwrap(), content),
+                (false, false) => assert_eq!(got.err(), Some(failed())),
+            }
+        });
+    }
+    #[test]
+    fn random_heads_are_read_back() {
+        fuzz(1000, |rng| {
+            let mut wire = Vec::new();
+            for _ in 0..rng.below(3) {
+                wire.extend(b"HTTP/1.1 100 Continue");
+                wire.extend(end(rng));
+                wire.extend(end(rng));
+            }
+            let status = rng.range(200..=599) as u16;
+            let reason = *rng.pick(&["", " OK", " Not\tFound", " "]);
+            wire.extend(format!("HTTP/1.{} {status}{reason}", rng.below(2)).as_bytes());
+            wire.extend(end(rng));
+            let mut headers = Vec::new();
+            for _ in 0..rng.below(6) {
+                let name = *rng.pick(&["X-Id", "content-type", "Retry-After", "x"]);
+                let value = *rng.pick(&["", "a", " a b ", "\t1\t", "é"]);
+                wire.extend(format!("{name}:{value}").as_bytes());
+                wire.extend(end(rng));
+                headers.push((name.to_ascii_lowercase(), value.trim().as_bytes().to_vec()));
+            }
+            wire.extend(end(rng));
+            let width = *rng.pick(&[1, 3, 64, 8192]);
+            let mut reader = BufReader::with_capacity(width, Pieces::new(&wire, rng));
+            let head = Head::read(&mut reader).unwrap();
+            assert_eq!((head.status, head.headers), (status, headers));
+        });
+    }
+    #[test]
+    fn damaged_replies_fail_by_name_and_never_panic() {
+        fuzz(2000, |rng| {
+            let content = rng.bytes(100);
+            let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            wire.extend(chunked(rng, &content));
+            let wire = rng.mutate(&wire);
+            let mut reader = BufReader::with_capacity(64, Pieces::new(&wire, rng));
+            let result = Head::read(&mut reader).and_then(|head| {
+                let framing = head.framing()?;
+                let mut out = Vec::new();
+                Body { reader, framing }.read_to_end(&mut out)?;
+                Ok(out)
+            });
+            if let Err(error) = result {
+                assert_eq!(error, failed());
+            }
+        });
     }
 }

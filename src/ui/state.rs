@@ -9,8 +9,9 @@ use super::{
     width::columns,
 };
 use crate::{
+    clock::Clock,
     conversation::{self, Message, Role},
-    error::Result,
+    error::{Error, Result},
     executor::ShellCall,
     turn::{Event, Outcome},
     usage::{Cost, Rate, UsageTotal},
@@ -129,6 +130,8 @@ pub struct State {
     thought: Option<Thought>,
     /// A compaction runs inside the turn.
     compacting: bool,
+    /// Times the turn and its calls.
+    clock: Clock,
 }
 
 /// `45/s`, tokens per second, when known; `~` when measured.
@@ -142,7 +145,7 @@ fn rate(rate: Rate) -> Option<String> {
 }
 /// `12s`, or `12.3s` with `tenths`; `1m15s` from a minute; `1h02m` from an
 /// hour. Cut, not rounded, so a running clock never shows `60.0s`.
-pub(super) fn clock(elapsed: Duration, tenths: bool) -> String {
+pub(super) fn duration(elapsed: Duration, tenths: bool) -> String {
     let secs = elapsed.as_secs();
     match secs {
         0..60 if tenths => format!("{secs}.{}s", elapsed.subsec_millis() / 100),
@@ -153,11 +156,12 @@ pub(super) fn clock(elapsed: Duration, tenths: bool) -> String {
 }
 
 impl State {
-    pub fn new(meta: Meta) -> Self {
+    pub fn new(meta: Meta, clock: Clock) -> Self {
         Self {
             width: 80,
             height: 24,
             meta,
+            clock,
             ..Self::default()
         }
     }
@@ -194,8 +198,12 @@ impl State {
         self.width.saturating_sub(1).max(2)
     }
 
-    pub fn paste(&mut self, text: &str) {
-        if let Err(error) = self.prompt.insert(text) {
+    /// Pasted text, or `None` for a paste too long to keep.
+    pub fn paste(&mut self, text: Option<&str>) {
+        let inserted = text.map_or(Err(Error::new("InputLimit")), |text| {
+            self.prompt.insert(text)
+        });
+        if let Err(error) = inserted {
             self.message = error.name().into();
         }
     }
@@ -302,7 +310,7 @@ impl State {
     /// Complete the last word of a `:` line. Several matches extend to
     /// their common prefix and are listed in the message.
     fn complete(&mut self, line: &str) -> String {
-        let text = &line[1..];
+        let text = line[1..].trim_start();
         // A `[TEXT]` argument is the whole rest of the line, so all of it is
         // the word to complete.
         let command = text.split_whitespace().next().unwrap_or("");
@@ -472,8 +480,11 @@ impl State {
         }
         let elapsed = Duration::from_millis(thought.since);
         self.out.push(
-            Line::new(Style::Gray, &format!("thoughts · {}", clock(elapsed, true)))
-                .clip(self.limit()),
+            Line::new(
+                Style::Gray,
+                &format!("thoughts · {}", duration(elapsed, true)),
+            )
+            .clip(self.limit()),
         );
         true
     }
@@ -530,7 +541,7 @@ impl State {
                         id: call.id.clone(),
                         description,
                         command,
-                        since: Instant::now(),
+                        since: self.clock.now(),
                     });
                 }
             }
@@ -543,7 +554,7 @@ impl State {
                     id: String::new(),
                     description: String::new(),
                     command: "?".into(),
-                    since: Instant::now(),
+                    since: self.clock.now(),
                 });
                 self.result(&call, message);
             }
@@ -571,7 +582,7 @@ impl State {
         );
         // A call under a tenth of a second shows no time; the record keeps it.
         if let Some(ms) = result.and_then(|r| r.elapsed_ms).filter(|ms| *ms >= 100) {
-            note.push((Style::Gray, clock(Duration::from_millis(ms), true)));
+            note.push((Style::Gray, duration(Duration::from_millis(ms), true)));
         }
         let number = result
             .and_then(|r| r.artifact.as_deref())
@@ -614,7 +625,10 @@ impl State {
         if let Some(result) = result {
             head.push(format!("status: {}", result.headline()));
             if let Some(ms) = result.elapsed_ms {
-                head.push(format!("time: {}", clock(Duration::from_millis(ms), true)));
+                head.push(format!(
+                    "time: {}",
+                    duration(Duration::from_millis(ms), true)
+                ));
             }
             head.push(format!("output: {} bytes", result.output_bytes));
         }
@@ -741,7 +755,7 @@ impl State {
                 "cwd {} · shell {} · timeout {}",
                 request.cwd.as_os_str().as_encoded_bytes().escape_ascii(),
                 request.shell.as_os_str().as_encoded_bytes().escape_ascii(),
-                clock(timeout, false)
+                duration(timeout, false)
             ),
             live: true,
         };
@@ -783,7 +797,7 @@ impl State {
         self.activity = None;
         self.since = None;
         self.asking = None;
-        let mut parts = vec![clock(elapsed, true)];
+        let mut parts = vec![duration(elapsed, true)];
         if self.turn.complete && self.turn.last.is_some() {
             // The provider's own counts. Cached input is a breakdown of the
             // prompt, so it shares the part and appears only once a reply
@@ -893,7 +907,7 @@ impl State {
         }
         if let Some(activity) = self.activity {
             let text = match self.since {
-                Some(since) => format!("{activity} {}", clock(since.elapsed(), false)),
+                Some(since) => format!("{activity} {}", duration(self.clock.since(since), false)),
                 None => activity.into(),
             };
             parts.push((0, Style::Accent, text));
@@ -938,7 +952,7 @@ impl State {
         {
             let note = Line::raw(
                 Style::Gray,
-                format!("  {}", clock(call.since.elapsed(), false)),
+                format!("  {}", duration(self.clock.since(call.since), false)),
             );
             top.push(self.call(Line::raw(Style::Accent, "$".into()), call, Some(note)));
         }
@@ -1002,19 +1016,21 @@ mod tests {
     use super::*;
     use crate::{
         conversation::{Call as ToolCall, ToolResult},
-        error::Error,
         ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
 
     fn state() -> State {
-        State::new(Meta {
-            profiles: vec!["fast".into(), "fable".into(), "local".into()],
-            efforts: vec![Effort::Low, Effort::High],
-            head: "fast".into(),
-            described: true,
-            ..Meta::default()
-        })
+        State::new(
+            Meta {
+                profiles: vec!["fast".into(), "fable".into(), "local".into()],
+                efforts: vec![Effort::Low, Effort::High],
+                head: "fast".into(),
+                described: true,
+                ..Meta::default()
+            },
+            Clock::test(None),
+        )
     }
     fn press(state: &mut State, keys: &str) -> Action {
         let mut last = Action::None;
@@ -1172,10 +1188,16 @@ mod tests {
     fn paste_is_bounded() {
         let mut ui = state();
         let long = "z".repeat(INPUT_LIMIT);
-        ui.paste(&long);
-        ui.paste("more");
+        ui.paste(Some(&long));
+        ui.paste(Some("more"));
         assert_eq!(ui.message, "InputLimit");
         assert_eq!(ui.prompt.text.len(), INPUT_LIMIT);
+        let mut ui = state();
+        ui.paste(None);
+        assert_eq!(
+            (ui.message.as_str(), ui.prompt.text.as_str()),
+            ("InputLimit", "")
+        );
     }
 
     #[test]
@@ -1195,6 +1217,9 @@ mod tests {
             })
         );
         assert_eq!(ui.prompt.text, "");
+        press(&mut ui, ":\u{3000}profile f\t");
+        assert_eq!(ui.prompt.text, ":profile fa", "leading space of any width");
+        ui.prompt.clear();
         let mut spaced = state();
         spaced.meta.profiles = vec![
             "GLM 5.3 Flash".into(),
@@ -1704,10 +1729,15 @@ mod tests {
         });
         assert_eq!(texts(&ui.take()), ["a", "", "b"]);
         ui.activity = Some("working");
-        ui.since = Some(Instant::now());
+        ui.since = Some(ui.clock.now());
         assert_eq!(
             ui.status(80).text(),
             "work high · working 0s · ctrl-c cancels · HTTP allowed"
+        );
+        ui.clock.advance(Duration::from_secs(75));
+        assert_eq!(
+            ui.status(80).text(),
+            "work high · working 1m15s · ctrl-c cancels · HTTP allowed"
         );
         ui.prompt.clear();
         let (live, _, _) = ui.live(10);
@@ -1741,12 +1771,12 @@ mod tests {
     }
 
     #[test]
-    fn clocks_cut_to_their_unit() {
+    fn durations_cut_to_their_unit() {
         let at = |ms| Duration::from_millis(ms);
-        assert_eq!(clock(at(59_960), true), "59.9s");
-        assert_eq!(clock(at(59_960), false), "59s");
-        assert_eq!(clock(at(75_000), true), "1m15s");
-        assert_eq!(clock(at(3_725_000), false), "1h02m");
+        assert_eq!(duration(at(59_960), true), "59.9s");
+        assert_eq!(duration(at(59_960), false), "59s");
+        assert_eq!(duration(at(75_000), true), "1m15s");
+        assert_eq!(duration(at(3_725_000), false), "1h02m");
     }
 
     #[test]

@@ -9,10 +9,7 @@ use crate::{
     json,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::Path;
 
 const VERSION: u32 = 1;
 const METADATA: &str = "meta.json";
@@ -37,17 +34,18 @@ impl Meta {
     pub fn load(path: &Path) -> Option<Self> {
         Self::read(path).ok()
     }
-    /// Start the record of a session that begins now. A record that is
-    /// already there is kept whole: the name written in the meantime, and
-    /// the date of the first creation, both outrank a stray later call.
-    pub fn begin(path: &Path) -> Result<()> {
+    /// Start the record of a session that begins at `created_ms`, in Unix
+    /// milliseconds. A record that is already there is kept whole: the name
+    /// written in the meantime, and the date of the first creation, both
+    /// outrank a stray later call.
+    pub fn begin(path: &Path, created_ms: u64) -> Result<()> {
         if Self::load(path).is_some() {
             return Ok(());
         }
         let meta = Self {
             version: VERSION,
             name: None,
-            created_ms: Some(now()),
+            created_ms: Some(created_ms),
         };
         meta.save(path)
     }
@@ -55,10 +53,10 @@ impl Meta {
     /// profile name. Checked wherever one is taken, so no name is ever
     /// shown or saved that the record would not load back.
     pub fn check_name(name: &str) -> Result<()> {
-        match valid_name(name) {
-            true => Ok(()),
-            false => Err(Error::new("InvalidName")),
+        if !valid_name(name) {
+            return Err(Error::new("InvalidName"));
         }
+        Ok(())
     }
     /// Write `name` for the session at `path`, keeping when it began;
     /// `None` clears the name. A session that has no date yet keeps none.
@@ -95,12 +93,6 @@ impl Meta {
         file::replace(&dir, METADATA, &json::encode(self, LIMIT - 1)?)
     }
 }
-/// The wall clock in unix milliseconds.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
-}
 
 #[cfg(test)]
 mod tests {
@@ -128,10 +120,10 @@ mod tests {
         let tmp = tempdir();
         let path = session(&tmp, "sessions/one");
         assert_eq!(Meta::load(&path), None, "no session yet");
-        Meta::begin(&path).unwrap();
+        Meta::begin(&path, 1000).unwrap();
         let begun = Meta::load(&path).unwrap();
         assert_eq!(begun.name, None);
-        assert!(begun.created_ms.is_some_and(|ms| ms > 0), "{begun:?}");
+        assert_eq!(begun.created_ms, Some(1000));
         Meta::set_name(&path, Some("parser")).unwrap();
         let named = Meta::load(&path).unwrap();
         assert_eq!(named.name.as_deref(), Some("parser"));
@@ -154,20 +146,19 @@ mod tests {
     fn beginning_again_keeps_the_name_and_the_first_date() {
         let tmp = tempdir();
         let path = session(&tmp, "sessions/one");
-        Meta::begin(&path).unwrap();
-        let begun = Meta::load(&path).unwrap();
+        Meta::begin(&path, 1000).unwrap();
         Meta::set_name(&path, Some("keep")).unwrap();
-        Meta::begin(&path).unwrap();
+        Meta::begin(&path, 2000).unwrap();
         let again = Meta::load(&path).unwrap();
         assert_eq!(again.name.as_deref(), Some("keep"));
-        assert_eq!(again.created_ms, begun.created_ms);
+        assert_eq!(again.created_ms, Some(1000));
     }
 
     #[test]
     fn a_bad_name_is_refused_before_it_is_written() {
         let tmp = tempdir();
         let path = session(&tmp, "sessions/one");
-        Meta::begin(&path).unwrap();
+        Meta::begin(&path, 1000).unwrap();
         for bad in ["", ".hidden", " trailing", "leading ", "over\nline"] {
             assert_eq!(
                 Meta::set_name(&path, Some(bad)).unwrap_err().name(),
@@ -183,7 +174,7 @@ mod tests {
     fn writing_never_creates_the_session() {
         let tmp = tempdir();
         let path = tmp.path().join("sessions/one");
-        assert!(Meta::begin(&path).is_err());
+        assert!(Meta::begin(&path, 1000).is_err());
         assert!(Meta::set_name(&path, Some("a")).is_err());
         assert!(!path.exists(), "a name must not start a session");
     }

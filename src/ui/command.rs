@@ -2,19 +2,19 @@
 use crate::error::{Error, Result};
 
 /// The keys, then the `:` commands. Each command line is its grammar: the
-/// name, then an optional argument, `[N]` for a number, `[TEXT]` for the
-/// rest of the prompt.
+/// name, then its argument, bracketed when optional: `N` a number, `TEXT`
+/// and `DIR` the rest of the line.
 pub const HELP: &str = "\
 enter sends, or queues while a turn runs · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears, or exits
 ctrl-w ctrl-u delete a word, to the line start · ctrl-a ctrl-e jump to the line's start or end
 ctrl-z ctrl-shift-z take back a change, or put it back
 left, right, home, end, backspace and delete move and edit
-up and down move between visual lines, then step through sent prompts at the edges · tab completes
+up and down move between lines, then step through sent prompts at the edges · tab completes
 :new [TEXT]         start a new session, named TEXT
 :name [TEXT]        name this session, or clear the name
 :profile [TEXT]     switch profile, or list
 :effort [VALUE]     set reasoning effort, or list
-:cd [DIR]           change the working directory, as a path (/, ~/, or ./)
+:cd DIR             change the working directory, as a path (/, ~/, or ./)
 :resume [N]         open session N, or list
 :rewind [N]         drop the last N prompts (default 1) and edit the first
 :compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
@@ -27,7 +27,12 @@ up and down move between visual lines, then step through sent prompts at the edg
 pub fn usages() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
     HELP.lines().filter_map(|line| {
         let mut words = line.strip_prefix(':')?.split_whitespace();
-        Some((words.next()?, words.next().filter(|w| w.starts_with('['))))
+        let argument = |word: &&str| {
+            word.trim_matches(['[', ']'])
+                .bytes()
+                .all(|b| b.is_ascii_uppercase())
+        };
+        Some((words.next()?, words.next().filter(argument)))
     })
 }
 
@@ -46,12 +51,11 @@ pub fn parse(text: &str) -> Result<Command> {
     let mut words = text.split_whitespace();
     let name = words.next().unwrap_or("");
     let (name, usage) = (usages().find(|(n, _)| *n == name)).ok_or(Error::new("UnknownCommand"))?;
-    // `[TEXT]` and `[DIR]` both take the rest of the line; `[DIR]` requires
-    // it, so it can hold a path with spaces.
-    if matches!(usage, Some("[TEXT]") | Some("[DIR]")) {
+    // `TEXT` and `DIR` take the rest of the line, so a path may hold spaces.
+    if matches!(usage, Some("[TEXT]") | Some("DIR")) {
         let rest = text.trim_start()[name.len()..].trim();
         let arg = (!rest.is_empty()).then(|| rest.to_owned());
-        if usage == Some("[DIR]") && arg.is_none() {
+        if usage == Some("DIR") && arg.is_none() {
             return Err(Error::new("InvalidArgument"));
         }
         return Ok(Command { name, arg });

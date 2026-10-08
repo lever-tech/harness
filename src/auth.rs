@@ -3,13 +3,14 @@ pub mod chatgpt;
 
 use crate::{
     cancel::{self, Flag},
+    clock::Clock,
     conversation::Status,
     error::{Error, Result},
     executor,
 };
 use std::{
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// A bearer token: printable ASCII without spaces, at most 8 KiB.
@@ -23,13 +24,13 @@ pub fn token(value: &str) -> Result<()> {
 /// The key an `api_key_command` prints. It runs under `/bin/sh` in its own
 /// process group with no input and its stderr discarded, for at most a minute;
 /// one trailing newline is dropped. Cancel kills it.
-pub fn command_key(command: &str, flag: &Flag) -> Result<String> {
+pub fn command_key(command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let failed = || Error::new("ApiKeyCommandFailed");
     let mut shell = Command::new("/bin/sh");
     shell.arg("-c").arg(command).stderr(Stdio::null());
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let bounds = (8193, 8193);
-    let run = executor::supervise(shell, false, &mut std::io::sink(), bounds, deadline, flag)?;
+    let (bounds, timeout) = ((8193, 8193), Duration::from_secs(60));
+    let mut sink = std::io::sink();
+    let run = executor::supervise(shell, false, &mut sink, bounds, timeout, flag, clock)?;
     cancel::check(flag)?;
     if run.status != Status::Exited || !run.exit.is_some_and(|e| e.success()) {
         return Err(failed());

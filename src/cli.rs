@@ -2,9 +2,11 @@
 use crate::{
     auth,
     cancel::{self, Signals},
+    clock::Clock,
     config::{self, Config, Paths},
     error::{Error, Result},
     file,
+    http::Client,
     last::Last,
     output,
     policy::{Action, Policy},
@@ -38,7 +40,7 @@ const SPECS: &[(&str, &str, Handler)] = &[
     ),
     ("recover", "(--session DIR | --session-id ID)", recover),
     ("policy check", "--policy FILE --command TEXT", check),
-    ("auth login", "--auth-dir DIR", login),
+    ("auth login", "--auth-dir DIR [--config FILE]", login),
     ("init", "[--config FILE]", init),
 ];
 /// The groups of a usage line: whether one option is required, and each
@@ -174,7 +176,7 @@ pub fn main() -> u8 {
 }
 /// The prompt from `--prompt`, stdin, or `--prompt-file`.
 fn prompt(invocation: &Invocation<'_>) -> Result<String> {
-    let limit = 256 * 1024;
+    let limit = crate::conversation::PROMPT_LIMIT;
     let bytes = if let Some(prompt) = invocation.get("prompt") {
         prompt.as_bytes().to_vec()
     } else if invocation.has("stdin") {
@@ -192,10 +194,21 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
     let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
     let cfg = load(Path::new(invocation.required("config")), invocation)?;
+    // `--session DIR` or `--session-id ID`: grammatically one is required, so
+    // the unwrap is an invariant, not a guess.
+    let path = session(invocation)?.expect("required by grammar");
+    // The name is a label shown, never sent; the grammar already refused an
+    // invalid one. It is written beside the log once the session is open or
+    // created, before any request: a session that does not match is not
+    // renamed, and one the turn creates is named even if the turn fails.
+    let name = invocation.get("name");
     // Text mode: the answer on stdout, anything the caller must act on
     // as JSON lines on stderr. A compaction's summary is not the answer.
     let mut compacting = false;
     let mut emit = |event: Event| -> Result<()> {
+        if let (Event::Started { .. }, Some(name)) = (&event, name) {
+            session::Meta::set_name(&path, Some(name))?;
+        }
         if json {
             return output::json(out, &event);
         }
@@ -214,19 +227,6 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
             _ => Ok(()),
         }
     };
-    // `--session DIR` or `--session-id ID`: grammatically one is required, so
-    // the unwrap is an invariant, not a guess.
-    let path = session(invocation)?.expect("required by grammar");
-    // The name is a label shown, never sent; the grammar already refused an
-    // invalid one. A session that exists is renamed before the turn, beside
-    // the log and apart from it. One the turn creates takes its name the
-    // moment it exists, which is just after; the same split the UI makes
-    // between a rename and a name that waits for the first turn.
-    let name = invocation.get("name");
-    let existing = path.is_dir();
-    if existing && let Some(name) = name {
-        session::Meta::set_name(&path, Some(name))?;
-    }
     let outcome = turn::run(
         &cfg,
         &Task::Prompt(prompt),
@@ -237,10 +237,8 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
             queued: None,
         },
         &cancel::CANCELLED,
+        &Clock::from_env(),
     )?;
-    if !existing && let Some(name) = name {
-        session::Meta::set_name(&path, Some(name))?;
-    }
     if !json {
         writeln!(out)?;
         out.flush()?;
@@ -345,7 +343,8 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     {
         cfg.cwd = cwd;
     }
-    ui::run(cfg, &path, &paths, session.as_deref(), effort, name)?;
+    let clock = Clock::from_env();
+    ui::run(cfg, &path, &paths, session.as_deref(), effort, name, clock)?;
     Ok(0)
 }
 /// The session `--session` or `--session-id` names, if any.
@@ -391,7 +390,13 @@ fn recover(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
+    // The configuration's proxy and CA reach login too.
+    let (ca, proxy_env) = match invocation.get("config") {
+        Some(path) => Config::transport(Path::new(path))?,
+        None => (None, false),
+    };
     auth::chatgpt::login(
+        &Client::new(ca.as_deref(), proxy_env, Clock::from_env())?,
         Path::new(invocation.required("auth-dir")),
         out,
         &cancel::CANCELLED,
@@ -522,6 +527,7 @@ mod tests {
         for (line, expected) in [
             ("--profile p", ""),
             ("auth login --auth-dir x", "auth login"),
+            ("auth login --auth-dir x --config c", "auth login"),
             ("init", "init"),
             ("init --config x.json", "init"),
             ("--effort high", ""),

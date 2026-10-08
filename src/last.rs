@@ -34,12 +34,7 @@ pub struct Last {
 }
 impl Default for Last {
     fn default() -> Self {
-        Self {
-            version: VERSION,
-            profile: None,
-            effort: None,
-            cwd: None,
-        }
+        Self::new(None, None, None)
     }
 }
 impl Last {
@@ -52,16 +47,9 @@ impl Last {
         }
     }
     fn validate(&self) -> Result<()> {
-        if self.version != VERSION
-            || self
-                .profile
-                .as_deref()
-                .is_some_and(|name| !valid_name(name))
-            || self
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| cwd.as_os_str().is_empty() || !cwd.is_absolute())
-        {
+        let profile_valid = self.profile.as_deref().is_none_or(valid_name);
+        let cwd_valid = self.cwd.as_deref().is_none_or(Path::is_absolute);
+        if self.version != VERSION || !profile_valid || !cwd_valid {
             return Err(Error::new("InvalidLast"));
         }
         Ok(())
@@ -75,7 +63,6 @@ impl Last {
     /// directory behind.
     fn read(path: &Path) -> Result<Self> {
         let (parent, name) = parts(path)?;
-        let name = name.to_str().ok_or(Error::new("InvalidPath"))?;
         let dir = Directory::open(parent)?;
         let bytes = file::read_all(dir.file(name, Open::Read)?, LIMIT)?;
         let last: Self = json::parse(&bytes)?;
@@ -86,7 +73,6 @@ impl Last {
         self.validate()?;
         let (parent, name) = parts(path)?;
         file::create_dir(parent)?;
-        let name = name.to_str().ok_or(Error::new("InvalidPath"))?;
         file::replace(
             &Directory::open(parent)?,
             name,
@@ -94,10 +80,11 @@ impl Last {
         )
     }
 }
-/// The record's parent directory, and its file name as bytes; neither is
-/// created or checked here.
-fn parts(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
-    let name = path.file_name().ok_or(Error::new("InvalidPath"))?;
+/// The record's parent directory and file name; neither is created or
+/// checked here.
+fn parts(path: &Path) -> Result<(&Path, &str)> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.ok_or(Error::new("InvalidPath"))?;
     let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
     Ok((parent, name))
 }

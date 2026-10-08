@@ -121,6 +121,8 @@ pub trait Decode {
     fn streamed(&self) -> (usize, usize);
     /// The reply, once the end marker was seen.
     fn result(&self) -> Result<ModelResult>;
+    /// The `message` of an error the provider streamed, if it gave one.
+    fn failure(&self) -> Option<&str>;
 }
 /// Feeds `input`'s events to `decoder` up to its end marker, calling `each`
 /// after every event.
@@ -145,4 +147,235 @@ pub fn decode<D: Decode>(
 pub fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()> {
     let input = std::io::BufReader::with_capacity(width, input);
     decode(decoder, input, &mut |_| Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Pieces, Rng, fuzz};
+    use serde_json::{Value, json};
+    use std::io::BufReader;
+
+    /// What a random reply holds, streamed in pieces.
+    struct Reply {
+        text: Vec<String>,
+        reasoning: Vec<String>,
+        /// Call ID and the pieces of its arguments.
+        calls: Vec<(String, Vec<String>)>,
+    }
+    /// Text with the characters JSON and SSE treat apart.
+    fn text(rng: &mut Rng) -> String {
+        let parts = ["a", " ", "\n", "\r\n\r\n", "\"", "\\", "é", "🙂", "data: x"];
+        (0..rng.range(1..=6)).map(|_| *rng.pick(&parts)).collect()
+    }
+    fn pieces(rng: &mut Rng, text: &str) -> Vec<String> {
+        let mut pieces = vec![String::new()];
+        for c in text.chars() {
+            if rng.chance(30) {
+                pieces.push(String::new());
+            }
+            pieces.last_mut().unwrap().push(c);
+        }
+        pieces.retain(|piece| !piece.is_empty());
+        pieces
+    }
+    fn reply(rng: &mut Rng) -> Reply {
+        let mut reply = Reply {
+            text: Vec::new(),
+            reasoning: Vec::new(),
+            calls: Vec::new(),
+        };
+        if rng.chance(50) {
+            let reasoning = text(rng);
+            reply.reasoning = pieces(rng, &reasoning);
+        }
+        for index in 0..rng.below(3) {
+            let arguments = json!({"command": text(rng)}).to_string();
+            reply
+                .calls
+                .push((format!("call_{index}"), pieces(rng, &arguments)));
+        }
+        if reply.calls.is_empty() || rng.chance(50) {
+            let text = text(rng);
+            reply.text = pieces(rng, &text);
+        }
+        reply
+    }
+    /// `values` as SSE events, with random line ends and comments.
+    fn sse(rng: &mut Rng, values: &[Value]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for value in values {
+            let end = *rng.pick(&["\n", "\r\n"]);
+            if rng.chance(10) {
+                stream.extend(format!(": keep-alive{end}").as_bytes());
+            }
+            let value = match value {
+                Value::String(marker) => marker.clone(),
+                value => value.to_string(),
+            };
+            stream.extend(format!("data: {value}{end}{end}").as_bytes());
+        }
+        stream
+    }
+    fn chat(rng: &mut Rng, reply: &Reply) -> Vec<u8> {
+        let delta = |delta: Value| json!({"choices":[{"index":0,"delta":delta}]});
+        let mut values: Vec<_> = (reply.reasoning.iter())
+            .map(|piece| delta(json!({"reasoning_content": piece})))
+            .collect();
+        values.extend(
+            reply
+                .text
+                .iter()
+                .map(|piece| delta(json!({"content": piece}))),
+        );
+        for (index, (id, arguments)) in reply.calls.iter().enumerate() {
+            for (n, piece) in arguments.iter().enumerate() {
+                let call = match n {
+                    0 => {
+                        json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":piece}})
+                    }
+                    _ => json!({"index":index,"function":{"arguments":piece}}),
+                };
+                values.push(delta(json!({"tool_calls":[call]})));
+            }
+        }
+        let reason = if reply.calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        values.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}));
+        if rng.chance(50) {
+            values.push(json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}));
+        }
+        values.push("[DONE]".into());
+        sse(rng, &values)
+    }
+    fn responses(rng: &mut Rng, reply: &Reply) -> Vec<u8> {
+        let mut values = vec![json!({"type":"response.created","response":{"id":"resp"}})];
+        let mut items = Vec::new();
+        let mut item = |values: &mut Vec<Value>, start: Value, deltas: Vec<Value>, done: Value| {
+            let index = items.len();
+            values.push(
+                json!({"type":"response.output_item.added","output_index":index,"item":start}),
+            );
+            for mut delta in deltas {
+                delta["output_index"] = index.into();
+                values.push(delta);
+            }
+            values
+                .push(json!({"type":"response.output_item.done","output_index":index,"item":done}));
+            items.push(done);
+        };
+        if !reply.reasoning.is_empty() {
+            let deltas = (reply.reasoning.iter())
+                .map(|piece| json!({"type":"response.reasoning_summary_text.delta","item_id":"rs","summary_index":0,"delta":piece}))
+                .collect();
+            let summary = [json!({"type":"summary_text","text":reply.reasoning.concat()})];
+            item(
+                &mut values,
+                json!({"id":"rs","type":"reasoning","summary":[]}),
+                deltas,
+                json!({"id":"rs","type":"reasoning","summary":summary}),
+            );
+        }
+        if !reply.text.is_empty() {
+            let deltas = (reply.text.iter())
+                .map(|piece| json!({"type":"response.output_text.delta","item_id":"msg","content_index":0,"delta":piece}))
+                .collect();
+            let content = [json!({"type":"output_text","text":reply.text.concat()})];
+            item(
+                &mut values,
+                json!({"id":"msg","type":"message","role":"assistant","content":[],"status":"in_progress"}),
+                deltas,
+                json!({"id":"msg","type":"message","role":"assistant","content":content,"status":"completed"}),
+            );
+        }
+        for (id, arguments) in &reply.calls {
+            let item_id = format!("fc_{id}");
+            let deltas = (arguments.iter())
+                .map(|piece| json!({"type":"response.function_call_arguments.delta","item_id":item_id,"delta":piece}))
+                .collect();
+            let call = |arguments: String| json!({"id":item_id,"type":"function_call","call_id":id,"name":"shell","arguments":arguments,"status":"completed"});
+            item(
+                &mut values,
+                call(String::new()),
+                deltas,
+                call(arguments.concat()),
+            );
+        }
+        let mut response = json!({"id":"resp","status":"completed","output":items});
+        if rng.chance(50) {
+            response["usage"] = json!({"input_tokens":3,"output_tokens":2,"total_tokens":5});
+        }
+        values.push(json!({"type":"response.completed","response":response}));
+        sse(rng, &values)
+    }
+
+    /// Decodes `stream` in random pieces, checking after every event that
+    /// the text shown only grows: the screen prints it as it comes.
+    fn read<D: Decode + Default>(rng: &mut Rng, stream: &[u8]) -> (D, Result<()>) {
+        let width = *rng.pick(&[1, 5, 64, 8192]);
+        let input = BufReader::with_capacity(width, Pieces::new(stream, rng));
+        let mut decoder = D::default();
+        let mut last = (String::new(), String::new(), (0, 0));
+        let result = decode(&mut decoder, input, &mut |decoder: &D| {
+            let (text, reasoning) = decoder.shown();
+            let streamed = decoder.streamed();
+            assert!(text.starts_with(&last.0) && reasoning.starts_with(&last.1));
+            assert!(streamed.0 >= last.2.0 && streamed.1 >= last.2.1);
+            last = (text.into(), reasoning.into(), streamed);
+            Ok(())
+        });
+        (decoder, result)
+    }
+    fn check<D: Decode + Default>(rng: &mut Rng, reply: &Reply, stream: &[u8]) {
+        let (decoder, result) = read::<D>(rng, stream);
+        result.unwrap();
+        let message = decoder.result().unwrap().message;
+        assert_eq!(
+            message.content.as_deref().unwrap_or(""),
+            reply.text.concat()
+        );
+        let calls: Vec<_> = (message.tool_calls.iter())
+            .map(|call| (call.id.clone(), call.function.arguments.clone()))
+            .collect();
+        let expected: Vec<_> = (reply.calls.iter())
+            .map(|(id, arguments)| (id.clone(), arguments.concat()))
+            .collect();
+        assert_eq!(calls, expected);
+        assert_eq!(decoder.shown().1, reply.reasoning.concat());
+        let whole = format!("{:?}", decoder.result());
+        // Cut short, the reply is whole or a failure, never another reply.
+        let cut = rng.below(stream.len());
+        let (decoder, result) = read::<D>(rng, &stream[..cut]);
+        if result.is_ok()
+            && let Ok(reply) = decoder.result()
+        {
+            assert_eq!(format!("{:?}", Ok::<_, Error>(reply)), whole);
+        }
+        // Damaged, it fails by name or decodes; it never panics.
+        let damaged = rng.mutate(stream);
+        let (decoder, result) = read::<D>(rng, &damaged);
+        if result.is_ok() {
+            let _ = decoder.result();
+        }
+    }
+
+    #[test]
+    fn random_chat_replies_decode_whole_from_any_pieces() {
+        fuzz(500, |rng| {
+            let reply = reply(rng);
+            let stream = chat(rng, &reply);
+            check::<chat::Decoder>(rng, &reply, &stream);
+        });
+    }
+    #[test]
+    fn random_responses_replies_decode_whole_from_any_pieces() {
+        fuzz(500, |rng| {
+            let reply = reply(rng);
+            let stream = responses(rng, &reply);
+            check::<responses::Decoder>(rng, &reply, &stream);
+        });
+    }
 }

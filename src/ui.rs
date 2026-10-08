@@ -15,33 +15,30 @@ pub use terminal::require_terminal;
 
 use crate::{
     cancel,
+    clock::Clock,
     config::{Config, Paths},
     error::{Error, Result},
     last::Last,
-    policy::Approval,
     queue::Queue,
     session,
     turn::{self, Task},
     wire::Effort,
 };
 use command::Command;
-use input::{Code, Input};
+use input::Input;
 use line::plural;
 use state::{Action, Meta, State};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc::TryRecvError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use terminal::{Temp, Terminal, program, restore};
-use worker::{Asking, Message, Worker};
+use worker::{Answer, Asking, Message, Worker};
 
 /// Resumable sessions listed by `:resume`. Older ones are counted, not read.
 const SESSION_LIMIT: usize = 64;
-/// An approval key counts only after this long without other input, so
-/// typing that was meant for the prompt cannot answer.
-const GUARD: Duration = Duration::from_millis(400);
 
 fn meta(cfg: &Config, name: Option<&str>) -> Meta {
     let mut head = vec![cfg.name.clone()];
@@ -74,13 +71,21 @@ fn fresh(sessions: &Path) -> Result<PathBuf> {
     Ok(sessions.join(crate::file::random()?))
 }
 
+/// A session checked and read, ready to become the current one.
+struct Opened {
+    cfg: Config,
+    path: PathBuf,
+    existing: bool,
+    history: session::History,
+    name: Option<String>,
+}
+
 struct Ui<'a> {
     cfg: Config,
     config_path: &'a Path,
     sessions: &'a Path,
-    /// The name given at launch, until a turn creates the session and it can
-    /// be written. A name given for a session that already exists is written
-    /// as the session opens.
+    /// A name for a session that does not exist yet, written once a turn
+    /// creates it.
     pending: Option<String>,
     /// The name shown now: the pending one, or the one the session carries.
     /// Held here, so no redraw re-reads the record beside the log.
@@ -98,6 +103,7 @@ struct Ui<'a> {
     queue: Arc<Queue>,
     /// The first `open` is the startup line on stdout; later ones are notes.
     opened: bool,
+    clock: Clock,
 }
 
 /// `effort` is the one already applied to `cfg`, kept across profile switches;
@@ -110,6 +116,7 @@ pub fn run(
     selected: Option<&Path>,
     effort: Option<Effort>,
     name: Option<String>,
+    clock: Clock,
 ) -> Result<()> {
     let path = match selected {
         Some(path) => crate::file::absolute(path)?,
@@ -119,20 +126,21 @@ pub fn run(
         cfg: cfg.clone(),
         config_path,
         sessions: &paths.sessions,
-        pending: name,
+        pending: None,
         name: None,
         last_path: &paths.last,
         path: PathBuf::new(),
         effort,
         listing: Vec::new(),
-        state: State::new(Meta::default()),
+        state: State::new(Meta::default(), clock.clone()),
         worker: None,
         queue: Arc::new(Queue::default()),
         opened: false,
+        clock,
     };
     // Check the session and policy before raw mode, even before the first
     // prompt.
-    ui.open(cfg, path)?;
+    ui.open(cfg, path, name)?;
     // Restore before the ordinary panic reporter prints. The hook is
     // process-wide; this executable owns its UI.
     let previous_hook = std::panic::take_hook();
@@ -221,7 +229,7 @@ impl Ui<'_> {
             cancel::check(&cancel::CANCELLED)?;
             dirty |= self.drain(term)?;
             dirty |= term.resized()?;
-            let now = self.state.since.map(|since| since.elapsed().as_secs());
+            let now = (self.state.since).map(|since| self.clock.since(since).as_secs());
             dirty |= std::mem::replace(&mut tick, now) != now;
             if dirty {
                 term.draw(&mut self.state)?;
@@ -239,7 +247,7 @@ impl Ui<'_> {
                 continue;
             }
             match input {
-                Input::Paste(text) => self.state.paste(&text),
+                Input::Paste(text) => self.state.paste(text.as_deref()),
                 Input::Key(key) => {
                     let action = self.state.key(key);
                     if self.act(action, term)? {
@@ -281,10 +289,11 @@ impl Ui<'_> {
             self.path.clone(),
             task,
             Arc::clone(&self.queue),
+            self.clock.clone(),
         )?;
-        self.worker = Some(worker);
         self.state.activity = Some("working");
-        self.state.since = Some(Instant::now());
+        self.state.since = Some(worker.started);
+        self.worker = Some(worker);
         Ok(())
     }
     fn cancel(&mut self) {
@@ -320,13 +329,10 @@ impl Ui<'_> {
                         continue;
                     }
                     self.state.ask(&request);
-                    active.asking = Some(Asking {
-                        reply,
-                        ready: Instant::now() + GUARD,
-                    });
+                    active.asking = Some(Asking::new(reply, self.clock.now()));
                 }
                 Ok(Message::Finished(result)) => {
-                    let elapsed = active.started.elapsed();
+                    let elapsed = self.clock.since(active.started);
                     self.worker = None;
                     self.state.finished(&result, elapsed);
                     // A turn that ended before taking them gives the prompts
@@ -353,32 +359,14 @@ impl Ui<'_> {
     fn answer(&mut self, input: Input) -> Result<bool> {
         let worker = self.worker.as_mut().unwrap();
         let asking = worker.asking.as_mut().unwrap();
-        let now = Instant::now();
-        let choice = match input {
-            Input::Key(key) => {
-                let control = key.control;
-                let ready = !control && !key.alt && now >= asking.ready;
-                match key.code {
-                    Code::Char('d') if control => return Ok(true),
-                    Code::Char('c') if control => None,
-                    Code::Esc => None,
-                    Code::Char('y') if ready => Some(Approval::AllowOnce),
-                    Code::Char('n') if ready => Some(Approval::Deny),
-                    _ => {
-                        asking.ready = now + GUARD;
-                        return Ok(false);
-                    }
-                }
-            }
-            // Pasted data is never a decision.
-            Input::Paste(_) => {
-                asking.ready = now + GUARD;
+        let choice = match asking.answer(&input, self.clock.now()) {
+            Answer::Choose(choice) => choice,
+            Answer::Cancel => {
+                self.cancel();
                 return Ok(false);
             }
-        };
-        let Some(choice) = choice else {
-            self.cancel();
-            return Ok(false);
+            Answer::Quit => return Ok(true),
+            Answer::Wait => return Ok(false),
         };
         let asking = worker.asking.take().unwrap();
         asking
@@ -519,10 +507,7 @@ impl Ui<'_> {
             return Err(Error::new("NoOutput"));
         }
         let header = self.state.record(number).unwrap_or("").to_owned();
-        let bytes = crate::file::read_all(
-            std::fs::File::open(&output)?,
-            crate::conversation::OUTPUT_LIMIT,
-        )?;
+        let bytes = crate::file::read(&output, crate::conversation::OUTPUT_LIMIT)?;
         let temp = Temp::from_parts(&[header.as_bytes(), b"\n", &bytes])?;
         let pager = program(&["PAGER"], "less");
         term.lend(&mut self.state, &pager, &temp.0, "PagerFailed")
@@ -536,37 +521,48 @@ impl Ui<'_> {
         if !next.cwd.is_dir() {
             return Err(Error::new("InvalidDirectory"));
         }
-        if let Some(effort) = self.effort {
-            if next.efforts().contains(&effort) {
-                next.profile.reasoning_effort = Some(effort);
-            } else {
-                // The effort does not carry over, so it is no longer
-                // remembered either.
-                self.effort = None;
-                self.state.note(&format!(
-                    "effort {} not offered by {}",
-                    effort.label(),
-                    next.name
-                ));
-            }
+        let dropped = self
+            .effort
+            .filter(|effort| !next.efforts().contains(effort));
+        if let (Some(effort), None) = (self.effort, dropped) {
+            next.profile.reasoning_effort = Some(effort);
         }
-        let note = format!("profile {}", next.name);
-        if turn::header(&self.cfg)? == turn::header(&next)? {
-            self.cfg = next;
-            self.state.note(&note);
+        // Everything that can fail comes before anything changes.
+        let opened = if turn::header(&self.cfg)? == turn::header(&next)? {
+            None
         } else {
-            // The cause first: the switch, then the new session it needs.
-            let path = fresh(self.sessions)?;
-            self.state.note(&note);
-            self.open(next, path)?;
+            // A name waiting for the old session goes to the new one.
+            Some(self.prepare(next.clone(), fresh(self.sessions)?, self.pending.clone())?)
+        };
+        // The cause first: the switch, then the new session it needs.
+        if let Some(effort) = dropped {
+            // The effort does not carry over, so it is no longer remembered
+            // either.
+            self.effort = None;
+            let label = effort.label();
+            self.state
+                .note(&format!("effort {label} not offered by {}", next.name));
+        }
+        self.state.note(&format!("profile {}", next.name));
+        match opened {
+            Some(opened) => self.adopt(opened),
+            None => self.cfg = next,
         }
         self.remember();
         Ok(())
     }
-    /// Use the session at `path` with `cfg`. A recorded session supplies its
-    /// working directory and must match the rest; a missing one starts here.
-    /// Nothing is written until the next turn.
-    fn open(&mut self, mut cfg: Config, path: PathBuf) -> Result<()> {
+    /// Use the session at `path` with `cfg`, named `name` if given. A
+    /// recorded session supplies its working directory and must match the
+    /// rest; a missing one starts here. Nothing changes on failure.
+    fn open(&mut self, cfg: Config, path: PathBuf, name: Option<String>) -> Result<()> {
+        let opened = self.prepare(cfg, path, name)?;
+        self.adopt(opened);
+        Ok(())
+    }
+    /// The checks and reads of `open`. The one write: a name given for a
+    /// session that exists renames it now; a missing session keeps the name
+    /// until the first turn creates it, and shows it meanwhile.
+    fn prepare(&self, mut cfg: Config, path: PathBuf, name: Option<String>) -> Result<Opened> {
         let existing = match std::fs::symlink_metadata(&path) {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -583,16 +579,27 @@ impl Ui<'_> {
             session::History::default()
         };
         cfg.policy()?;
-        // A name given for a session that already exists renames it now; a
-        // session that does not exist yet keeps it until the first turn
-        // creates it, and shows it meanwhile.
-        if existing && let Some(pending) = self.pending.take() {
-            session::Meta::set_name(&path, Some(&pending))?;
+        if existing && let Some(name) = &name {
+            session::Meta::set_name(&path, Some(name))?;
         }
-        self.name = self
-            .pending
-            .clone()
-            .or_else(|| session::Meta::load(&path).and_then(|meta| meta.name));
+        Ok(Opened {
+            cfg,
+            path,
+            existing,
+            history,
+            name,
+        })
+    }
+    fn adopt(&mut self, opened: Opened) {
+        let Opened {
+            cfg,
+            path,
+            existing,
+            history,
+            name,
+        } = opened;
+        self.pending = name.clone().filter(|_| !existing);
+        self.name = name.or_else(|| session::Meta::load(&path).and_then(|meta| meta.name));
         self.state.meta = meta(&cfg, self.name.as_deref());
         self.state.replay(&history.messages, history.usage);
         // The first open already printed this on stdout as the startup
@@ -605,7 +612,6 @@ impl Ui<'_> {
                 .note(&format!("{new}session {} · {cwd}", short(&id)));
         }
         (self.cfg, self.path) = (cfg, path);
-        Ok(())
     }
     /// This session's id, as the startup line and the notes show it.
     fn id(&self) -> String {
@@ -618,8 +624,7 @@ impl Ui<'_> {
         if let Some(name) = name.as_deref() {
             session::Meta::check_name(name)?;
         }
-        self.pending = name;
-        self.open(self.cfg.clone(), fresh(self.sessions)?)
+        self.open(self.cfg.clone(), fresh(self.sessions)?, name)
     }
     /// Change the working directory in place: later commands run here, and
     /// `$./` paths start here. The session's identity and history are
@@ -682,7 +687,7 @@ impl Ui<'_> {
             .checked_sub(1)
             .and_then(|index| self.listing.get(index))
             .ok_or(Error::new("UnknownSession"))?;
-        self.open(self.cfg.clone(), listing.path.clone())
+        self.open(self.cfg.clone(), listing.path.clone(), None)
     }
     /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
     /// During a turn, or before the first, only the prompt. Failures show in

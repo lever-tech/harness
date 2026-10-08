@@ -20,8 +20,8 @@ impl Turn<'_, '_> {
     /// that ends a turn leaves no batch behind it, so the check happens one
     /// turn later, before the next user message rather than after it.
     pub(super) fn auto_compact(&mut self, resume: bool) -> Result<()> {
-        // Nothing new for the user since the last summary is nothing to
-        // compact: a no-op, not the failure the explicit `:compact` reports.
+        // Nothing new since the last summary is nothing to compact: a no-op,
+        // not the failure the explicit `:compact` reports.
         if self.compacting || !self.full() || !fresh(&self.session.history.messages) {
             return Ok(());
         }
@@ -46,7 +46,7 @@ impl Turn<'_, '_> {
     }
     /// Sends `prompt` as a user message and keeps its summary. On failure
     /// nothing changes.
-    pub(super) fn compact(&mut self, prompt: String) -> Result<Outcome> {
+    pub(super) fn compact(&mut self, prompt: String) -> Result<()> {
         if !fresh(&self.session.history.messages) {
             return Err(Error::new("NothingToCompact"));
         }
@@ -55,13 +55,19 @@ impl Turn<'_, '_> {
         self.compacting = false;
         result
     }
-    fn summarize(&mut self, prompt: String) -> Result<Outcome> {
+    fn summarize(&mut self, prompt: String) -> Result<()> {
         let before = self.session.history.messages.len();
         let mut message = Message::text(Role::User, prompt);
         message.prompt = Some(Prompt::Compact);
         self.emit(Event::Compacting)?;
-        let result = self.record(message, None).and_then(|()| self.steps());
-        let result = result.and_then(|_| {
+        let result = self
+            .record(message, None)
+            .and_then(|()| match self.steps()? {
+                Outcome::Completed => Ok(()),
+                // A call that waits for approval leaves no summary behind it.
+                Outcome::ApprovalRequired => Err(Error::new("ApprovalRequired")),
+            });
+        let result = result.and_then(|()| {
             let messages = &self.session.history.messages;
             let start = summary(messages, before + 1).ok_or(Error::new("EmptySummary"))?;
             let mut entries = vec![Entry::Keep(0), Entry::Keep(before)];
@@ -76,7 +82,7 @@ impl Turn<'_, '_> {
                     removed,
                     error: None,
                 })?;
-                return Ok(Outcome::Completed);
+                return Ok(());
             }
             Err(error) => error,
         };
@@ -93,15 +99,16 @@ impl Turn<'_, '_> {
     }
 }
 
-/// Whether the user wrote something after the last compaction prompt, so
-/// there is something new to compact. A prompt the harness sent for itself --
-/// a resume prompt, say -- is not the user's, so it never counts.
+/// Whether the user wrote something, or a command ran, after the last
+/// compaction prompt, so there is something new to compact. A prompt the
+/// harness sent for itself -- a resume prompt, say -- never counts, and a
+/// summary alone is nothing new.
 fn fresh(messages: &[Message]) -> bool {
     let compacted = messages
         .iter()
         .rposition(|m| m.prompt == Some(Prompt::Compact));
     let start = compacted.map_or(0, |n| n + 1);
-    (messages[start..].iter()).any(Message::typed)
+    (messages[start..].iter()).any(|m| m.typed() || m.role == Role::Tool)
 }
 
 /// Where the summary starts: the assistant messages without calls that end
@@ -120,7 +127,7 @@ fn summary(messages: &[Message], from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::Call;
+    use crate::conversation::{Call, Status, ToolResult};
 
     fn text(role: Role, content: &str) -> Message {
         Message::text(role, content.into())
@@ -133,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_user_message_since_the_last_compaction_needs_one() {
+    fn only_new_work_since_the_last_compaction_needs_one() {
         let system = text(Role::System, "s");
         let summary = text(Role::Assistant, "summary");
         let resume = Message {
@@ -157,7 +164,16 @@ mod tests {
             resume,
             text(Role::Assistant, "a")
         ]));
-        assert!(fresh(&[system, prompt(), summary, text(Role::User, "u")]));
+        assert!(fresh(&[
+            system.clone(),
+            prompt(),
+            summary.clone(),
+            text(Role::User, "u")
+        ]));
+        // A long task that runs commands after the resume prompt can fill
+        // the context again on its own.
+        let result = Message::tool("c1".into(), ToolResult::new(Status::Exited), "ok".into());
+        assert!(fresh(&[system, prompt(), summary, result]));
     }
 
     #[test]

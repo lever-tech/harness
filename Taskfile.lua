@@ -15,6 +15,9 @@ task("clean", cargo("clean"))
 task("clippy", cargo("clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"))
 task("test", cargo("test", "--offline", "--locked"))
 task("test-release", cargo("test", "--offline", "--locked", "--release"))
+-- The seeded tests with 20 times their cases, on new seeds; a failure prints
+-- the `LH_SEED` that replays it.
+task("fuzz", with_env({ LH_RUNS = "20" }, cargo("test", "--offline", "--locked", "--lib", "--test", "faults")))
 task("build", cargo("build", "--offline", "--locked", "--release"))
 -- `mk run` opens the TUI; `mk run -- auth login` (or `-- --config FILE`) passes
 -- arguments through to lh.
@@ -27,7 +30,7 @@ task("run", cargo("run", "--offline", "--locked", "--", args()))
 local built = (os.getenv("PWD") or ".") .. "/target/debug/lh"
 task("test-bin", seq(
   cargo("build", "--offline", "--locked"),
-  with_env({ LH_BIN = os.getenv("LH_BIN") or built }, cargo("test", "--offline", "--locked", "--test", "agent", "--test", "setup", "--test", "tui"))
+  with_env({ LH_BIN = os.getenv("LH_BIN") or built }, cargo("test", "--offline", "--locked", "--test", "agent", "--test", "faults", "--test", "setup", "--test", "tui"))
 ))
 
 task("check", needs("fmt-check", "clippy", "test"))

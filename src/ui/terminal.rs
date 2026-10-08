@@ -243,12 +243,6 @@ impl Drop for Terminal {
 /// to fill with: both read in the foreground plain.
 fn print(frame: &mut String, line: &Line, colors: &Colors) {
     let background = colors.background != Color::Default;
-    // Back to the row's own background: the terminal's default when the
-    // configuration sets none.
-    let fill = |frame: &mut String| match background {
-        true => color(frame, 48, colors.background),
-        false => frame.push_str("\x1b[49m"),
-    };
     if background {
         color(frame, 48, colors.background);
     }
@@ -267,7 +261,7 @@ fn print(frame: &mut String, line: &Line, colors: &Colors) {
                 color(frame, 38, colors.background);
                 color(frame, 48, colors.accent);
                 frame.push_str(text);
-                fill(frame);
+                color(frame, 48, colors.background);
             }
             _ => frame.push_str(text),
         }

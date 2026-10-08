@@ -17,6 +17,9 @@ pub mod error;
 // The cancel flag and signals.
 pub mod cancel;
 
+// Real or test time.
+pub mod clock;
+
 // Text checks and escaping.
 pub mod text;
 

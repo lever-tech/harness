@@ -11,25 +11,35 @@ pub use url::{Url, form};
 
 use crate::{
     cancel::{self, Flag},
+    clock::Clock,
     error::{Error, Result},
 };
-use body::{Body, Head};
+use body::{Body, Head, token};
 use proxy::Proxies;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
     io::{self, BufReader, Read, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use stream::Stream;
 
+/// Bytes of a request body.
+pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
+
 pub struct Client {
-    tls: Arc<ClientConfig>,
+    /// The roots `ca` gave; the system's when `None`.
+    ca: Option<RootCertStore>,
+    /// Made at the first HTTPS request: the system's roots are slow to load,
+    /// and plain HTTP never needs them.
+    tls: OnceLock<Arc<ClientConfig>>,
     proxies: Proxies,
+    /// Times connects and waits for data.
+    clock: Clock,
 }
 pub struct Request<'a> {
-    pub body: Vec<u8>,
+    pub body: &'a [u8],
     pub headers: &'a [(String, String)],
     pub timeout_ms: u32,
     pub response_limit: usize,
@@ -38,13 +48,19 @@ pub struct Request<'a> {
 impl Default for Request<'_> {
     fn default() -> Self {
         Self {
-            body: Vec::new(),
+            body: &[],
             headers: &[],
             timeout_ms: 120_000,
             response_limit: 16 * 1024 * 1024,
             content_type: "application/json",
         }
     }
+}
+/// A request ready to go on an open connection: nothing of it has left yet.
+pub struct Unsent<'a> {
+    stream: Stream<'a>,
+    bytes: Vec<u8>,
+    limit: usize,
 }
 pub struct Response<'a> {
     pub status: u16,
@@ -57,17 +73,17 @@ pub struct Response<'a> {
 impl Client {
     /// Trusts only `ca` when given, else the system's roots. Proxies come
     /// from the environment only with `proxy_env`.
-    pub fn new(ca: Option<&Path>, proxy_env: bool) -> Result<Self> {
+    pub fn new(ca: Option<&Path>, proxy_env: bool, clock: Clock) -> Result<Self> {
         let proxies = match proxy_env {
             true => Proxies::from_env()?,
             false => Proxies::default(),
         };
-        Self::with(ca, proxies)
+        Self::with(ca, proxies, clock)
     }
-    fn with(ca: Option<&Path>, proxies: Proxies) -> Result<Self> {
-        let mut roots = RootCertStore::empty();
-        match ca {
+    fn with(ca: Option<&Path>, proxies: Proxies, clock: Clock) -> Result<Self> {
+        let ca = match ca {
             Some(path) => {
+                let mut roots = RootCertStore::empty();
                 let bytes = crate::file::read(path, 1024 * 1024)?;
                 for cert in CertificateDer::pem_slice_iter(&bytes) {
                     let cert = cert.map_err(|_| Error::new("InvalidCertificate"))?;
@@ -78,52 +94,71 @@ impl Client {
                 if roots.is_empty() {
                     return Err(Error::new("InvalidCertificate"));
                 }
+                Some(roots)
             }
-            None => {
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            }
+            None => None,
+        };
+        Ok(Self {
+            ca,
+            tls: OnceLock::new(),
+            proxies,
+            clock,
+        })
+    }
+    fn tls(&self) -> Result<&Arc<ClientConfig>> {
+        if let Some(tls) = self.tls.get() {
+            return Ok(tls);
         }
+        let roots = self.ca.clone().unwrap_or_else(|| {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            roots
+        });
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|_| Error::new("TransportSetup"))?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Self {
-            tls: Arc::new(tls),
-            proxies,
-        })
+        Ok(self.tls.get_or_init(|| Arc::new(tls)))
+    }
+    pub fn clock(&self) -> &Clock {
+        &self.clock
     }
 
     /// Sends one POST and waits for the response head. Callers act on the
-    /// status; error bodies are never read.
+    /// status; `body` reads only a 200.
     pub fn post<'a>(
         &'a self,
         url: &str,
         options: Request<'_>,
         flag: &'a Flag,
     ) -> Result<Response<'a>> {
+        self.connect(url, options, flag)?.send()
+    }
+    /// Connects for one POST, through any proxy and the TLS handshake, and
+    /// sends nothing yet: a failure here is one the server never saw.
+    pub fn connect<'a>(
+        &'a self,
+        url: &str,
+        options: Request<'_>,
+        flag: &'a Flag,
+    ) -> Result<Unsent<'a>> {
         cancel::check(flag)?;
-        if options.body.len() > 4 * 1024 * 1024 || options.timeout_ms == 0 {
+        if options.body.len() > BODY_LIMIT || options.timeout_ms == 0 {
             return Err(Error::new("RequestLimit"));
         }
         let url = Url::parse(url)?;
-        if !matches!(url.scheme.as_str(), "http" | "https") {
-            return Err(Error::new("InvalidEndpoint"));
-        }
         let idle = Duration::from_millis(options.timeout_ms.into());
         let head = request(&url, &options)?;
         let proxy = self.proxies.get(&url);
-        let port = url.port().unwrap_or_default();
-        let mut stream = match proxy {
-            Some(proxy) => Stream::connect(&proxy.host, proxy.port().unwrap_or(80), flag, idle)?,
-            None => Stream::connect(&url.host, port, flag, idle)?,
-        };
+        let peer = proxy.unwrap_or(&url);
+        let mut stream = Stream::connect(peer.name(), peer.port, flag, idle, &self.clock)?;
         if url.scheme == "https" {
             if proxy.is_some() {
                 stream = tunnel(stream, &url)?;
             }
-            stream = stream.tls(&self.tls, &url.host)?;
+            stream = stream.tls(self.tls()?, url.name())?;
         }
         // Through a proxy, plain HTTP names the whole URL.
         let target = match proxy {
@@ -132,11 +167,22 @@ impl Client {
             }
             _ => url.target(),
         };
-        stream.write_all(format!("POST {target} HTTP/1.1\r\n").as_bytes())?;
-        stream.write_all(&head)?;
-        stream.write_all(&options.body)?;
-        stream.flush()?;
-        let mut reader = BufReader::new(stream);
+        let mut bytes = format!("POST {target} HTTP/1.1\r\n").into_bytes();
+        bytes.extend_from_slice(&head);
+        bytes.extend_from_slice(options.body);
+        Ok(Unsent {
+            stream,
+            bytes,
+            limit: options.response_limit,
+        })
+    }
+}
+impl<'a> Unsent<'a> {
+    /// Sends the request and waits for the response head.
+    pub fn send(mut self) -> Result<Response<'a>> {
+        self.stream.write_all(&self.bytes)?;
+        self.stream.flush()?;
+        let mut reader = BufReader::new(self.stream);
         let head = Head::read(&mut reader)?;
         Ok(Response {
             status: head.status,
@@ -145,7 +191,7 @@ impl Client {
                 framing: head.framing()?,
                 reader,
             },
-            limit: options.response_limit,
+            limit: self.limit,
         })
     }
 }
@@ -163,7 +209,6 @@ fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
         .iter()
         .map(|(n, v)| (n.as_str(), v.as_str()))
     {
-        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
         let text = |b: u8| b == b'\t' || (b' '..=b'~').contains(&b);
         if name.is_empty() || !name.bytes().all(token) || !value.bytes().all(text) {
             return Err(Error::new("InvalidHeader"));
@@ -182,7 +227,7 @@ fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
 }
 /// Asks the proxy for a tunnel to the URL's host and port.
 fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
-    let authority = format!("{}:{}", url.host, url.port().unwrap_or(443));
+    let authority = format!("{}:{}", url.host, url.port);
     stream.write_all(
         format!("CONNECT {authority} HTTP/1.1\r\nhost: {authority}\r\n\r\n").as_bytes(),
     )?;
@@ -222,9 +267,9 @@ impl Read for Response<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Peer, read_request, response};
+    use crate::test_support::{Peer, read_request, response, until_closed};
     use rustls::pki_types::pem::PemObject;
-    use std::{io::Write, net::TcpListener, sync::atomic::Ordering, thread, time::Instant};
+    use std::{io::Write, net::TcpListener, sync::atomic::Ordering, thread};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata");
 
@@ -250,10 +295,10 @@ mod tests {
     }
     fn proxied(var: &str, value: &str, ca: Option<&Path>) -> Client {
         let proxies = Proxies::parse(|name| (name == var).then(|| value.to_owned())).unwrap();
-        Client::with(ca, proxies).unwrap()
+        Client::with(ca, proxies, Clock::test(None)).unwrap()
     }
     fn collect(url: &str, request: Request<'_>, flag: &Flag) -> Result<Vec<u8>> {
-        let client = Client::new(None, false).unwrap();
+        let client = Client::new(None, false, Clock::test(None)).unwrap();
         client.post(url, request, flag)?.body()
     }
 
@@ -268,7 +313,7 @@ mod tests {
         ] {
             let peer = Peer::start(vec![reply]);
             let request = Request {
-                body: b"\x00binary\xff".to_vec(),
+                body: b"\x00binary\xff",
                 headers: &[("authorization".into(), "Bearer synthetic".into())],
                 ..Request::default()
             };
@@ -345,7 +390,7 @@ mod tests {
                     .unwrap();
                 let connection = rustls::ServerConnection::new(tls.clone()).unwrap();
                 let mut stream = rustls::StreamOwned::new(connection, socket);
-                let request = read_request_tls(&mut stream);
+                let request = read_request(&mut stream).head;
                 assert!(request.starts_with("POST /v1 HTTP/1.1\r\nhost: localhost:8443\r\n"));
                 stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
@@ -368,16 +413,6 @@ mod tests {
             }
         }
     }
-    fn read_request_tls(stream: &mut impl Read) -> String {
-        let mut request = Vec::new();
-        let mut byte = [0];
-        while !request.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).unwrap();
-            request.push(byte[0]);
-        }
-        String::from_utf8(request).unwrap()
-    }
-
     #[test]
     fn response_limit_stops_exchange() {
         let peer = Peer::start(vec![response("too much")]);
@@ -396,25 +431,24 @@ mod tests {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let flag = Flag::new(false);
-            let start = Instant::now();
+            let clock = Clock::test(None);
+            let client = Client::new(None, false, clock.clone()).unwrap();
             thread::scope(|scope| {
                 let flag = &flag;
                 scope.spawn(move || {
+                    // The request arrives; no reply ever does.
                     let (mut stream, _) = listener.accept().unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
                     read_request(&mut stream);
-                    if cancelled {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                    thread::sleep(Duration::from_millis(100));
+                    until_closed(&mut stream, || match cancelled {
+                        true => flag.store(true, Ordering::Relaxed),
+                        false => clock.advance(Duration::from_millis(500)),
+                    });
                 });
                 let request = Request {
-                    timeout_ms: if cancelled { 1000 } else { 30 },
+                    timeout_ms: 1000,
                     ..Request::default()
                 };
-                let error = collect(&url, request, flag).unwrap_err();
+                let error = client.post(&url, request, flag).err().unwrap();
                 let expected = if cancelled {
                     "Cancelled"
                 } else {
@@ -422,7 +456,6 @@ mod tests {
                 };
                 assert_eq!(error.name(), expected);
             });
-            assert!(start.elapsed() < Duration::from_secs(2));
         }
     }
 
@@ -461,8 +494,12 @@ mod tests {
                 true
             });
             let ca = Path::new(FIXTURES).join("ca.pem");
-            let client =
-                Client::new(if mode == "untrusted" { None } else { Some(&ca) }, false).unwrap();
+            let client = Client::new(
+                if mode == "untrusted" { None } else { Some(&ca) },
+                false,
+                Clock::test(None),
+            )
+            .unwrap();
             let host = if mode == "wrong-host" {
                 "127.0.0.1"
             } else {
@@ -475,7 +512,11 @@ mod tests {
             let flag = Flag::new(false);
             let result = (client.post(&format!("https://{host}:{port}/"), request, &flag))
                 .and_then(|response| response.body());
-            assert_eq!(result.is_ok(), mode == "trusted", "{mode}");
+            let expected = match mode {
+                "trusted" => Ok(b"fixture".to_vec()),
+                _ => Err(Error::new("UntrustedCertificate")),
+            };
+            assert_eq!(result, expected, "{mode}");
             assert_eq!(
                 peer.join().unwrap(),
                 mode == "trusted",

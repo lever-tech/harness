@@ -62,6 +62,8 @@ pub struct Decision {
     pub rule: Option<usize>,
     pub pattern: Option<String>,
 }
+/// Bytes of a policy file.
+const LIMIT: usize = 1024 * 1024;
 /// Rules in order, each with the decision it gives when its pattern matches.
 pub struct Policy {
     fallback: Action,
@@ -70,24 +72,18 @@ pub struct Policy {
 
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
-        Self::new(&file::read(path, 1024 * 1024)?)
+        Self::new(&file::read(path, LIMIT)?)
     }
     pub fn new(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() > LIMIT {
             return Err(Error::new("PolicyLimit"));
         }
         let document: Document = json::parse(bytes)?;
         if document.version != 1 {
             return Err(Error::new("UnsupportedVersion"));
         }
-        if document.fragments.len() > 64
-            || document
-                .fragments
-                .iter()
-                .map(|f| f.rules.len())
-                .sum::<usize>()
-                > 256
-        {
+        let rules: usize = document.fragments.iter().map(|f| f.rules.len()).sum();
+        if document.fragments.len() > 64 || rules > 256 {
             return Err(Error::new("PolicyLimit"));
         }
         let mut names = HashSet::new();
@@ -180,5 +176,36 @@ mod tests {
             let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"fallback":"allow","fragments":[{"name":"x","rules":[{"pattern":pattern,"action":"deny"}]}]})).unwrap();
             assert!(Policy::new(&bytes).is_err());
         }
+    }
+    #[test]
+    fn policy_limits_hold() {
+        let error = |fragments: serde_json::Value| {
+            let document = serde_json::json!({"version":1,"fallback":"ask","fragments":fragments});
+            let bytes = serde_json::to_vec(&document).unwrap();
+            Policy::new(&bytes).err().map(|e| e.name())
+        };
+        let rule = serde_json::json!({"pattern":"a","action":"allow"});
+        let fragment = |name: String, rules: usize| serde_json::json!({"name":name,"rules":vec![rule.clone(); rules]});
+        let fragments = |count: usize, rules: usize| {
+            (0..count)
+                .map(|i| fragment(i.to_string(), rules))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(error(fragments(64, 4).into()), None);
+        assert_eq!(error(fragments(65, 0).into()), Some("PolicyLimit"));
+        assert_eq!(error(fragments(2, 129).into()), Some("PolicyLimit"));
+        let named = |name: &str| fragment(name.into(), 1);
+        assert_eq!(
+            error(vec![named("a"), named("a")].into()),
+            Some("InvalidFragment")
+        );
+        assert_eq!(error(vec![named("")].into()), Some("InvalidFragment"));
+        let long = serde_json::json!([{"name":"x","rules":[{"pattern":"a".repeat(8193),"action":"deny"}]}]);
+        assert_eq!(error(long), Some("PatternLimit"));
+        let padded = [b" ".repeat(LIMIT), b"{}".to_vec()].concat();
+        assert_eq!(
+            Policy::new(&padded).err().map(|e| e.name()),
+            Some("PolicyLimit")
+        );
     }
 }

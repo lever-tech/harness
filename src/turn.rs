@@ -10,8 +10,9 @@ mod tools;
 use crate::{
     auth,
     cancel::{self, Flag},
+    clock::Clock,
     config::Config,
-    conversation::{Message, Role, Status, ToolResult},
+    conversation::{Message, PROMPT_LIMIT, Role, Status, ToolResult},
     error::{Error, Result},
     executor::ShellCall,
     file,
@@ -27,12 +28,15 @@ use serde_json::json;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 use tools::environment;
 
-/// Everything a turn reports. `--json` prints these one per line, the UI draws
-/// them, and the session's debug log keeps all but the streamed text.
+/// Everything a turn reports. `--json` prints these one per line and the UI
+/// draws them. The session's debug log keeps `started`, `attempt`,
+/// `approval_required`, the compaction events, and `done` as they are, and
+/// recorded messages in short form, never their content; streamed text and
+/// warnings stay out.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -161,6 +165,7 @@ pub fn run(
     path: &Path,
     sink: &mut Sink<'_>,
     flag: &Flag,
+    clock: &Clock,
 ) -> Result<Outcome> {
     let policy = cfg.policy()?;
     let header = header(cfg)?;
@@ -170,10 +175,14 @@ pub fn run(
             content: "Plaintext HTTP explicitly enabled".into(),
         })?;
     }
-    let client = Client::new(cfg.file.ca_file.as_deref(), cfg.file.proxy_env)?;
+    let client = Client::new(
+        cfg.file.ca_file.as_deref(),
+        cfg.file.proxy_env,
+        clock.clone(),
+    )?;
     let key = cfg.profile.api_key_command.as_deref();
     let key = key
-        .map(|command| auth::command_key(command, flag))
+        .map(|command| auth::command_key(command, flag, clock))
         .transpose()?;
     let compact_prompt = prompt(cfg.file.compact.as_deref(), DEFAULT_COMPACT)?;
     let resume_prompt = prompt(cfg.file.resume.as_deref(), DEFAULT_RESUME)?;
@@ -190,17 +199,16 @@ pub fn run(
             session => (session?, false),
         },
     };
-    if !created {
-        session.load(&header, flag)?;
-    }
     let shell = header.shell.clone();
-    cancel::check(flag)?;
     if created {
         session.start(header)?;
         // When it began, and the file a :name goes in. Best effort: a
         // session without it is simply undated and unnamed.
-        let _ = Meta::begin(&path);
+        let _ = Meta::begin(&path, clock.wall_ms());
+    } else {
+        session.load(&header, flag)?;
     }
+    cancel::check(flag)?;
     let number = session.turns();
     let mut turn = Turn {
         cfg,
@@ -209,14 +217,14 @@ pub fn run(
         session,
         path: &path,
         shell,
-        environment: environment(&path, key.as_deref()),
+        environment: environment(std::env::vars_os(), &path, key.as_deref()),
         key,
         compact_prompt,
         resume_prompt,
         compacting: false,
         sink,
         flag,
-        started: Instant::now(),
+        started: clock.now(),
         turn: number,
         replies: 0,
         calls: 0,
@@ -268,7 +276,7 @@ fn prompt(path: Option<&Path>, default: &str) -> Result<String> {
     let Some(path) = path else {
         return Ok(default.into());
     };
-    String::from_utf8(file::read(path, 256 * 1024)?).map_err(|_| Error::new("InvalidUtf8"))
+    String::from_utf8(file::read(path, PROMPT_LIMIT)?).map_err(|_| Error::new("InvalidUtf8"))
 }
 
 struct Turn<'a, 'b> {
@@ -393,14 +401,14 @@ impl Turn<'_, '_> {
             return Ok(false);
         };
         let mut delivered = false;
-        // A prompt leaves the queue only once it is recorded, so a failure
-        // gives it back to the prompt instead of losing it.
+        // A prompt leaves the queue once it is recorded, so a failure to
+        // record gives it back to the prompt instead of losing it.
         while let Some(text) = queue.first() {
             self.record(Message::text(Role::User, text), None)?;
-            let message = self.session.history.messages.last().unwrap().clone();
-            (self.sink.emit)(Event::User { message })?;
             queue.pop();
             delivered = true;
+            let message = self.session.history.messages.last().unwrap().clone();
+            (self.sink.emit)(Event::User { message })?;
         }
         Ok(delivered)
     }
@@ -413,7 +421,7 @@ impl Turn<'_, '_> {
             self.replies += 1;
             self.usage.add(usage);
         }
-        self.debug(&summary(&message, usage));
+        self.debug(&debug_line(&message, usage));
         match message.role {
             Role::Assistant => (self.sink.emit)(Event::Assistant { message, usage }),
             Role::Tool => (self.sink.emit)(Event::Tool { message }),
@@ -429,11 +437,10 @@ impl Turn<'_, '_> {
     /// replies so far, and the line of a reply and of the calls it asked for
     /// carry the same number.
     fn debug(&mut self, value: &impl Serialize) {
-        let at = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+        let clock = self.client.clock();
+        let at = clock.wall_ms();
         let (turn, reply) = (self.turn, self.replies);
-        let ms = self.started.elapsed().as_millis() as u64;
+        let ms = clock.since(self.started).as_millis() as u64;
         self.session
             .debug(&json!({"at_ms":at,"turn":turn,"reply":reply,"turn_ms":ms,"event":value}));
     }
@@ -446,7 +453,7 @@ impl Turn<'_, '_> {
             completion_tokens: self.usage.completion,
             reasoning_tokens: self.usage.reasoning,
             cost_usd: self.usage.provider_cost(),
-            ms: self.started.elapsed().as_millis() as u64,
+            ms: self.client.clock().since(self.started).as_millis() as u64,
         };
         self.debug(&json!({"type":"done","outcome":outcome,"error":error,"totals":totals}));
     }
@@ -455,7 +462,7 @@ impl Turn<'_, '_> {
 /// Debug-log form of a recorded message: sizes, statuses, and what a command
 /// did, never content. A tool line carries the whole result, so a reader need
 /// not join the conversation log to see exit codes and timings.
-fn summary(message: &Message, usage: Option<Usage>) -> serde_json::Value {
+fn debug_line(message: &Message, usage: Option<Usage>) -> serde_json::Value {
     let text = message.content.as_ref().map_or(0, String::len);
     match message.role {
         Role::Tool => {

@@ -3,6 +3,7 @@
 use crate::{
     base64,
     cancel::{self, Flag},
+    clock::Clock,
     error::{Error, Result},
 };
 use std::{
@@ -14,7 +15,7 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// A private directory of whole-file records, held under an exclusive lock.
@@ -24,19 +25,22 @@ pub struct Store {
     _lock: File,
 }
 impl Store {
-    pub fn open(path: &Path, create: bool, flag: &Flag) -> Result<Self> {
+    /// Waits for the lock while `flag` allows, up to a minute: longer than a
+    /// token refresh holds it.
+    pub fn open(path: &Path, create: bool, flag: &Flag, clock: &Clock) -> Result<Self> {
         cancel::check(flag)?;
         if create {
             create_dir(path)?;
         }
         let dir = Directory::open(path)?;
         let held = dir.file("lock", if create { Open::Either } else { Open::Write })?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = clock.now() + Duration::from_secs(60);
         while !lock(&held, true)? {
-            if Instant::now() >= deadline {
+            if clock.now() >= deadline {
                 return Err(Error::new("StoreBusy"));
             }
-            cancel::sleep(flag, Duration::from_millis(5))?;
+            cancel::check(flag)?;
+            std::thread::sleep(Duration::from_millis(5));
         }
         cancel::check(flag)?;
         Ok(Self { dir, _lock: held })
