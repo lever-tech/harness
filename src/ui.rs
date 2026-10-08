@@ -17,7 +17,7 @@ use crate::{
     cancel,
     clock::Clock,
     config::{Config, Paths},
-    error::{Error, Result},
+    error::{Error, Result, home},
     last::Last,
     queue::Queue,
     session,
@@ -167,18 +167,6 @@ pub fn run(
     result?;
     summary
 }
-/// `path` with the home directory shown as `~`.
-fn home(path: &Path) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match home
-        .as_deref()
-        .and_then(|home| path.strip_prefix(home).ok())
-    {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
-}
 /// A session id as notes and lists show it; the full one resumes it.
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
@@ -267,7 +255,7 @@ impl Ui<'_> {
                 Some(_) => match self.queue.push(&text) {
                     Ok(()) => self.state.queued(&text),
                     Err(error) => {
-                        self.state.message = error.name().into();
+                        self.state.fail(&error);
                         self.state.prompt.set(text);
                     }
                 },
@@ -383,7 +371,7 @@ impl Ui<'_> {
             return true;
         }
         if let Err(error) = self.command(command, term) {
-            self.state.message = error.name().into();
+            self.state.fail(&error);
         }
         self.state.meta = meta(&self.cfg, self.name.as_deref());
         term.colors = self.cfg.file.colors;
@@ -478,7 +466,7 @@ impl Ui<'_> {
         if let Err(error) = session::Meta::set_name(&self.path, Some(&name)) {
             // The badge keeps showing it; the message says why it did not
             // reach the record.
-            self.state.message = error.name().into();
+            self.state.fail(&error);
         }
     }
     /// Record the profile and explicit effort for the next start. Best
@@ -515,9 +503,7 @@ impl Ui<'_> {
     fn switch(&mut self, name: &str) -> Result<()> {
         let mut next = Config::load(self.config_path, Some(name))?;
         next.cwd = self.cfg.cwd.clone();
-        if !next.cwd.is_dir() {
-            return Err(Error::new("InvalidDirectory"));
-        }
+        crate::file::directory(&next.cwd)?;
         let dropped = self
             .effort
             .filter(|effort| !next.efforts().contains(effort));
@@ -567,9 +553,8 @@ impl Ui<'_> {
         };
         let history = if existing {
             cfg.cwd = session::cwd(&path)?;
-            if !cfg.cwd.is_dir() {
-                return Err(Error::new("InvalidDirectory"));
-            }
+            let back = crate::file::directory(&cfg.cwd);
+            back.map_err(|error| error.during("returning to the session's directory"))?;
             session::history(&path, &turn::header(&cfg)?, &cancel::CANCELLED)?
         } else {
             turn::header(&cfg)?;
@@ -632,9 +617,7 @@ impl Ui<'_> {
     /// existing directory. The current directory itself is a quiet no-op.
     fn change_dir(&mut self, arg: &str) -> Result<()> {
         let path = snippet::path(arg, &self.state.meta)?.ok_or(Error::new("InvalidPath"))?;
-        if !path.is_dir() {
-            return Err(Error::new("InvalidDirectory"));
-        }
+        crate::file::directory(&path)?;
         if path == self.cfg.cwd {
             return Ok(());
         }
@@ -700,7 +683,7 @@ impl Ui<'_> {
             self.edit_conversation(term)
         };
         if let Err(error) = result {
-            self.state.message = error.name().into();
+            self.state.fail(&error);
         }
     }
     /// Reopens the text with the problem on top until it reads back. Text

@@ -1,5 +1,8 @@
 //! Serde owns JSON syntax. This visitor adds duplicate-key and depth rejection.
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Fact, Result},
+    text,
+};
 use serde::{
     Serialize,
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -13,6 +16,29 @@ use std::{
 pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(value(bytes)?)?)
 }
+
+/// A file the user writes, such as the configuration or a policy: strict
+/// JSON, then the typed value with its positions. Its error keeps the
+/// parser's reason, which may quote the file: the user's own, without secrets.
+pub fn document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let parse = || -> serde_json::Result<T> {
+        strict(bytes)?;
+        serde_json::from_slice(bytes)
+    };
+    parse().map_err(|error| {
+        let reason = error.to_string();
+        let position = format!(" at line {} column {}", error.line(), error.column());
+        let reason = reason.strip_suffix(&position).unwrap_or(&reason);
+        let mut cut = text::prefix(reason, REASON).to_owned();
+        if cut.len() < reason.len() {
+            cut.push('…');
+        }
+        Error::from(error).with(Fact::Reason(cut))
+    })
+}
+
+/// Bytes of a parser's reason: room for the fields it expected.
+const REASON: usize = 512;
 
 pub fn value(bytes: &[u8]) -> Result<Value> {
     Ok(strict(bytes)?)

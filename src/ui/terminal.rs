@@ -8,7 +8,7 @@ use super::{
 use crate::{
     cancel,
     config::{Color, Colors},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
 };
 use std::{
     fmt::Write as _,
@@ -91,8 +91,8 @@ impl Terminal {
         Ok(size()? != self.size)
     }
     pub(super) fn draw(&mut self, state: &mut State) -> Result<()> {
-        if let Some(error) = self.lost {
-            return Err(error);
+        if let Some(error) = &self.lost {
+            return Err(error.clone());
         }
         // The session's name in the window title is how a pane is found when
         // the status line is not visible; an unnamed session shows the program
@@ -170,11 +170,14 @@ impl Terminal {
         });
         match lent {
             Err(error) => {
-                self.lost = Some(error);
+                self.lost = Some(error.clone());
                 Err(error)
             }
             Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(_)) => Err(Error::new(failed)),
+            Ok(Ok(status)) => Err(match status.code() {
+                Some(code) => Error::new(failed).with(Fact::Exit(code)),
+                None => Error::new(failed),
+            }),
             Ok(Err(error)) => Err(error.into()),
         }
     }

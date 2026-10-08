@@ -54,14 +54,19 @@ must justify its code, context, and maintenance cost.
   `1.1k/10k ctx`); names and states put the name first (`profile work`,
   `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.
   Tokens go through `tokens`, times through `duration`, costs through `dollars`,
-  counted words through `plural`; zero parts are left out. UI lines are lowercase fragments, CLI
-  output is sentences, and stderr lines start with `lh: `. `~` marks a
-  number the harness worked out; a failure shows its error name; spell it
-  `cancelled`. Commands are not echoed; one that changes a setting confirms it
-  with a note `name value`.
+  counted words through `plural`; zero parts are left out. UI lines are
+  lowercase fragments, CLI output is sentences, and a stderr message starts
+  with `lh: `. `~` marks a number the harness worked out. A failure shows its
+  error name, then the facts that locate it: indented `label: value` lines on
+  stderr, ` · ` parts on one line elsewhere. Spell it `cancelled`. Commands are
+  not echoed; one that changes a setting confirms it with a note `name value`.
 - Validate external data with errors; assert only internal invariants. Bound
   every retained buffer and operation, and test each limit.
 - Never leak credentials through errors, logs, argv, or child environments.
+  An error's detail travels only as a `Fact` (`error.rs`): typed paths, fields,
+  numbers, and hosts. The only outside text is the parser's reason and quoted
+  line from a file the user wrote, and the provider's bounded message. Add a
+  fact where the cause is known, in shared functions, not per call site.
 - Choose dependencies by whole-system cost: a small protocol or table written
   here can beat a crate tree. Never write your own TLS, DNS, JSON, crypto, or
   regex engine. A data table names its source and rule.

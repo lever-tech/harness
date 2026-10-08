@@ -4,7 +4,7 @@ use crate::{
     base64,
     cancel::{self, Flag},
     clock::Clock,
-    error::{Error, Result},
+    error::{Error, Fact, Result},
 };
 use std::{
     ffi::CString,
@@ -37,7 +37,7 @@ impl Store {
         let deadline = clock.now() + Duration::from_secs(60);
         while !lock(&held, true)? {
             if clock.now() >= deadline {
-                return Err(Error::new("StoreBusy"));
+                return Err(Error::new("StoreBusy").path(path));
             }
             cancel::check(flag)?;
             std::thread::sleep(Duration::from_millis(5));
@@ -73,20 +73,24 @@ pub fn replace(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
 }
 /// A private directory and any missing parents.
 pub fn create_dir(path: &Path) -> Result<()> {
-    Ok(fs::DirBuilder::new()
+    let created = fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)?)
+        .create(path);
+    created.map_err(|error| Error::from(error).path(path))
 }
 /// A new private file holding `bytes`. Never replaces an existing one.
 pub fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    let mut file = options
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    Ok(file.write_all(bytes)?)
+    let create = || -> Result<()> {
+        let mut options = OpenOptions::new();
+        let mut file = options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(file.write_all(bytes)?)
+    };
+    create().map_err(|error| error.path(path))
 }
 pub fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
@@ -120,16 +124,19 @@ pub fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 /// A regular UTF-8 file of at most `limit` bytes. Unlike `Directory`, it may be
 /// any user's file: config, policy, prompt, CA bundle.
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::new("NotRegularFile"));
-    }
-    let bytes = read_all(file, limit)?;
-    std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
-    Ok(bytes)
+    let read = || -> Result<Vec<u8>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new("NotRegularFile"));
+        }
+        let bytes = read_all(file, limit)?;
+        std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
+        Ok(bytes)
+    };
+    read().map_err(|error| error.path(path))
 }
 /// `path` against `base`, with `.` and `..` folded away lexically.
 pub fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
@@ -149,6 +156,17 @@ pub fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
     }
     Ok(result)
 }
+/// `Ok` for an existing directory; else `InvalidDirectory`, naming the path
+/// and the system's reason.
+#[track_caller]
+pub fn directory(path: &Path) -> Result<()> {
+    let os = match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => libc::ENOTDIR,
+        Err(error) => error.raw_os_error().unwrap_or(libc::ENOTDIR),
+    };
+    Err(Error::new("InvalidDirectory").with(Fact::Os(os)).path(path))
+}
 /// `path` against the current directory.
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     resolve(&std::env::current_dir()?, path)
@@ -164,21 +182,41 @@ pub enum Open {
     Either,
 }
 
-pub struct Directory(File);
+/// A held directory. Its path is kept only to name it in an error.
+pub struct Directory {
+    file: File,
+    path: PathBuf,
+}
 impl Directory {
     pub fn create(path: &Path) -> Result<Self> {
-        fs::DirBuilder::new().mode(0o700).create(path)?;
+        let created = fs::DirBuilder::new().mode(0o700).create(path);
+        created.map_err(|error| Error::from(error).path(path))?;
         Self::open(path)
     }
     pub fn open(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(path)?;
-        check(&file, true)?;
-        Ok(Self(file))
+        let open = || -> Result<File> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(path)?;
+            check(&file, true)?;
+            Ok(file)
+        };
+        let file = open().map_err(|error| error.path(path))?;
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+        })
+    }
+    /// `error`, naming `name` inside this directory.
+    fn named(&self, name: &str, error: Error) -> Error {
+        error.path(&self.path.join(name))
     }
     pub fn file(&self, name: &str, open: Open) -> Result<File> {
+        self.open_file(name, open)
+            .map_err(|error| self.named(name, error))
+    }
+    fn open_file(&self, name: &str, open: Open) -> Result<File> {
         let name = name_c(name)?;
         let flags = libc::O_CLOEXEC
             | libc::O_NOFOLLOW
@@ -193,7 +231,7 @@ impl Directory {
         // SAFETY: owned directory descriptor, validated NUL-terminated single component.
         let fd = unsafe {
             libc::openat(
-                self.0.as_raw_fd(),
+                self.file.as_raw_fd(),
                 name.as_ptr(),
                 flags,
                 0o600 as libc::c_uint,
@@ -207,34 +245,40 @@ impl Directory {
         check(&file, false)?;
         Ok(file)
     }
+    /// Fails naming `to`: the record a failed rename leaves stale.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let from = name_c(from)?;
-        let to = name_c(to)?;
-        // SAFETY: both names are validated and relative to the held directory.
-        if unsafe {
-            libc::renameat(
-                self.0.as_raw_fd(),
-                from.as_ptr(),
-                self.0.as_raw_fd(),
-                to.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(())
+        let rename = || -> Result<()> {
+            let (from, to) = (name_c(from)?, name_c(to)?);
+            // SAFETY: both names are validated and relative to the held directory.
+            if unsafe {
+                libc::renameat(
+                    self.file.as_raw_fd(),
+                    from.as_ptr(),
+                    self.file.as_raw_fd(),
+                    to.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        };
+        rename().map_err(|error| self.named(to, error))
     }
     pub fn remove(&self, name: &str) -> Result<()> {
-        let name = name_c(name)?;
-        // SAFETY: one validated component, held descriptor, no directory removal.
-        if unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(())
+        let remove = || -> Result<()> {
+            let name = name_c(name)?;
+            // SAFETY: one validated component, held descriptor, no directory removal.
+            if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        };
+        remove().map_err(|error| self.named(name, error))
     }
     pub fn sync(&self) -> Result<()> {
-        self.0.sync_all()?;
-        Ok(())
+        let synced = self.file.sync_all();
+        synced.map_err(|error| Error::from(error).path(&self.path))
     }
 }
 fn name_c(name: &str) -> Result<CString> {
