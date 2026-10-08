@@ -481,13 +481,10 @@ impl Ui<'_> {
             self.state.message = error.name().into();
         }
     }
-    /// Record the profile, explicit effort, and working directory for the
-    /// next start. The directory is kept only when the config names none:
-    /// otherwise a remembered one would never be read, since config wins.
-    /// Best effort: a store that cannot be written does not stop the command.
+    /// Record the profile and explicit effort for the next start. Best
+    /// effort: a store that cannot be written does not stop the command.
     fn remember(&mut self) {
-        let cwd = self.cfg.file.cwd.is_none().then(|| self.cfg.cwd.clone());
-        let last = Last::new(Some(self.cfg.name.clone()), self.effort, cwd);
+        let last = Last::new(Some(self.cfg.name.clone()), self.effort);
         let _ = last.save(self.last_path);
     }
     fn rewind(&mut self, count: usize) -> Result<()> {
@@ -569,7 +566,7 @@ impl Ui<'_> {
             Err(error) => return Err(error.into()),
         };
         let history = if existing {
-            cfg.cwd = session::header(&path)?.cwd;
+            cfg.cwd = session::cwd(&path)?;
             if !cfg.cwd.is_dir() {
                 return Err(Error::new("InvalidDirectory"));
             }
@@ -629,11 +626,10 @@ impl Ui<'_> {
     /// Change the working directory in place: later commands run here, and
     /// `$./` paths start here. The session's identity and history are
     /// unchanged, so the conversation goes on and the provider's cache still
-    /// matches; a resumed session still adopts its own recorded directory.
-    /// The path is parsed like a `$` path -- `/`, `~/`, or `./`, folded --
-    /// and must be an existing directory. The current directory is a quiet
-    /// no-op. The new directory is remembered for the next start, unless the
-    /// configuration fixes `cwd` itself.
+    /// matches. The session keeps the directory beside its log, so a resume
+    /// continues here; a new session starts where lh does. The path is parsed
+    /// like a `$` path -- `/`, `~/`, or `./`, folded -- and must be an
+    /// existing directory. The current directory itself is a quiet no-op.
     fn change_dir(&mut self, arg: &str) -> Result<()> {
         let path = snippet::path(arg, &self.state.meta)?.ok_or(Error::new("InvalidPath"))?;
         if !path.is_dir() {
@@ -642,8 +638,12 @@ impl Ui<'_> {
         if path == self.cfg.cwd {
             return Ok(());
         }
+        // A session not created yet records the directory in its log's first
+        // line instead.
+        if self.path.exists() {
+            session::Meta::set_cwd(&self.path, &path)?;
+        }
         self.cfg.cwd = path;
-        self.remember();
         self.state.note(&format!("cwd {}", home(&self.cfg.cwd)));
         Ok(())
     }

@@ -1671,6 +1671,67 @@ fn provider_reported_cost_is_displayed_and_persists() {
 }
 
 #[test]
+fn a_new_session_starts_where_lh_was_launched_and_a_resumed_one_where_it_was_left() {
+    let tmp = support::tempdir();
+    let sub = tmp.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let peer = Peer::start(vec![
+        chat(None, "alpha reply"),
+        chat(None, "beta reply"),
+        chat(Some("pwd"), "Checking."),
+        chat(None, "delta reply"),
+    ]);
+    let dir = tmp.path().join("config/lh");
+    fs::create_dir_all(&dir).unwrap();
+    // No `cwd`: a new session starts where lh is launched.
+    write(
+        &dir.join("config.json"),
+        json!({
+            "profiles": {"fixture": {"endpoint": format!("{}/model", peer.url), "model": "fixture"}},
+            "allow_http": true,
+            "policy": "policy.json"
+        }),
+    );
+    write(
+        &dir.join("policy.json"),
+        json!({"version":1,"fallback":"allow","fragments":[]}),
+    );
+    let sessions = tmp.path().join("state/lh/sessions");
+    let find = |text: &str| {
+        (fs::read_dir(&sessions).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .find(|path| log(path).iter().any(|r| r["message"]["content"] == text))
+            .unwrap()
+    };
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.turn("alpha", "alpha reply");
+    tui.send(b":cd ./sub\r");
+    tui.until("cwd ~/sub");
+    tui.send(b"\x04");
+    tui.finish(0);
+    let first = find("alpha");
+    // A new session does not follow the `:cd` of another.
+    let mut fresh = Pty::start(tmp.path(), &[]);
+    fresh.until(&ready());
+    fresh.turn("beta", "beta reply");
+    fresh.send(b"\x04");
+    fresh.finish(0);
+    assert_eq!(session_cwd(&find("beta")), tmp.path().to_str().unwrap());
+    // The session the `:cd` moved continues there.
+    let mut resumed = Pty::start(tmp.path(), &["--session-id", &session_id(&first)]);
+    resumed.until(&ready());
+    resumed.turn("run it", "delta reply");
+    resumed.send(b"\x04");
+    resumed.finish(0);
+    let call = (log(&first).into_iter())
+        .find(|r| r["type"] == "policy")
+        .unwrap();
+    assert_eq!(call["cwd"], sub.to_str().unwrap());
+    assert_eq!(peer.finish().len(), 4);
+}
+
+#[test]
 fn the_profile_and_effort_used_last_return_on_the_next_start() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
@@ -1735,82 +1796,6 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
     flagged.until("first high");
     flagged.send(b"\x04");
     flagged.finish(0);
-}
-
-#[test]
-fn a_cd_is_remembered_for_the_next_start_and_loses_to_a_configured_cwd() {
-    let tmp = support::tempdir();
-    let sub = tmp.path().join("sub");
-    fs::create_dir(&sub).unwrap();
-    let peer = Peer::start(vec![
-        chat(None, "alpha reply"),
-        chat(None, "beta reply"),
-        chat(None, "gamma reply"),
-    ]);
-    let dir = tmp.path().join("config/lh");
-    fs::create_dir_all(&dir).unwrap();
-    // No `cwd`: the directory a `:cd` moves to is remembered.
-    write(
-        &dir.join("config.json"),
-        json!({
-            "profiles": {"fixture": {"endpoint": format!("{}/model", peer.url), "model": "fixture"}},
-            "allow_http": true,
-            "policy": "policy.json"
-        }),
-    );
-    write(
-        &dir.join("policy.json"),
-        json!({"version":1,"fallback":"allow","fragments":[]}),
-    );
-    let last = tmp.path().join("state/lh/last.json");
-    let mut tui = Pty::start(tmp.path(), &[]);
-    tui.until(&ready());
-    tui.turn("alpha", "alpha reply");
-    tui.send(b":cd ./sub\r");
-    tui.until("cwd ~/sub");
-    tui.send(b"\x04");
-    tui.finish(0);
-    // The record names the directory, absolute.
-    let record: Value = serde_json::from_str(&fs::read_to_string(&last).unwrap()).unwrap();
-    assert_eq!(record["cwd"], sub.to_str().unwrap());
-    // A fresh start opens a new session in the remembered directory.
-    let mut again = Pty::start(tmp.path(), &[]);
-    again.until(&ready());
-    again.turn("beta", "beta reply");
-    again.send(b"\x04");
-    again.finish(0);
-    let sessions = tmp.path().join("state/lh/sessions");
-    let latest = (fs::read_dir(&sessions).unwrap())
-        .map(|entry| entry.unwrap().path())
-        .find(|path| log(path).iter().any(|r| r["message"]["content"] == "beta"))
-        .unwrap();
-    assert_eq!(session_cwd(&latest), sub.to_str().unwrap());
-    // A config that names `cwd` outranks the memory.
-    write(
-        &dir.join("config.json"),
-        json!({
-            "profiles": {"fixture": {"endpoint": format!("{}/model", peer.url), "model": "fixture"}},
-            "allow_http": true,
-            "cwd": tmp.path(),
-            "policy": "policy.json"
-        }),
-    );
-    let mut fixed = Pty::start(tmp.path(), &[]);
-    fixed.until(&ready());
-    fixed.turn("gamma", "gamma reply");
-    fixed.send(b"\x04");
-    fixed.finish(0);
-    let remembered = fs::read_dir(&sessions)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| log(path).iter().any(|r| r["message"]["content"] == "gamma"))
-        .unwrap();
-    assert_eq!(
-        session_cwd(&remembered),
-        tmp.path().to_str().unwrap(),
-        "the configured cwd wins over the remembered one"
-    );
-    assert_eq!(peer.finish().len(), 3);
 }
 
 #[test]

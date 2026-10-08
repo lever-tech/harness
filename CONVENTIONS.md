@@ -8,8 +8,8 @@ must justify its code, context, and maintenance cost.
   only model tool. Everything else (editing, search, MCP, model serving) is a
   separate program, composed through files, streams, and exit codes.
 - One workflow over overlapping options. Configuration is validated data.
-  The one remembered state is the UI's last profile, effort, and working
-  directory; config always outranks it, and it never reaches a script.
+  The one remembered state is the UI's last profile and effort; config
+  `default` always outranks it, and it never reaches a script.
 - Minimal, complete API: unify same-meaning operations, separate different
   effects, no implicit state. Redesign when a clearly better design exists.
 - Concrete types, narrow modules, explicit state, owned resources, RAII. No
@@ -44,8 +44,9 @@ must justify its code, context, and maintenance cost.
   have one form: a prompt that starts with `:`. A snippet expands in the
   buffer on Tab, never on send: nothing rewrites a prompt the user sent. The
   UI has four colors, picked by role (`ui/line.rs` `Style`); add a role
-  before a color. A session's own name lives beside its log (`meta.json`),
-  never in it: a rename must change no conversation and no request.
+  before a color. A session's own name and directory live beside its log
+  (`meta.json`), never in it: a rename or a `:cd` must change no conversation
+  and no request.
 - No placeholder, ever. Anything shown is real: the line that opens a session
   carries the program, its version, and that session's id, glyphs and all
   (`lib.rs` `NAME`); the name reads in the accent, the session in gray.

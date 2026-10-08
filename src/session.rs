@@ -5,7 +5,7 @@ mod list;
 mod meta;
 
 pub use history::{Entry, History, PolicyRecord, Record};
-pub use list::{Inventory, Listing, header, inventory, valid_id};
+pub use list::{Inventory, Listing, cwd, header, inventory, valid_id};
 pub use meta::Meta;
 
 use crate::{

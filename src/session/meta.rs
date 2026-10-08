@@ -1,7 +1,8 @@
-//! The record that names a session and says when it began. It lives beside
-//! the log, never in it: a name is a label that may change, and listing many
-//! sessions reads one small file each. Best effort, like `last.json`: a
-//! damaged record is no name.
+//! The record that names a session, says when it began, and where `:cd` last
+//! moved it. It lives beside the log, never in it: a name and a directory may
+//! change without changing the conversation, and listing many sessions reads
+//! one small file each. Best effort, like `last.json`: a damaged record is no
+//! name, and the directory the log's header records.
 use crate::{
     config::valid_name,
     error::{Error, Result},
@@ -9,15 +10,16 @@ use crate::{
     json,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
 const METADATA: &str = "meta.json";
 /// A record this small, with room for the newline the writer adds.
 const LIMIT: usize = 4096;
 
-/// What the user calls a session, and when it began. An absent name or date
-/// is unknown: a session that started before its record existed has neither.
+/// What the user calls a session, when it began, and where it works now. An
+/// absent name or date is unknown: a session that started before its record
+/// existed has neither. An absent directory is the one the session began in.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
@@ -27,10 +29,23 @@ pub struct Meta {
     /// Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_ms: Option<u64>,
+    /// Where `:cd` last moved the session, absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+impl Default for Meta {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            name: None,
+            created_ms: None,
+            cwd: None,
+        }
+    }
 }
 impl Meta {
     /// The record of the session at `path`. A missing, foreign, or damaged
-    /// one is `None`, and only ever a label: nothing else reads this.
+    /// one is `None`: no name, and the directory the session began in.
     pub fn load(path: &Path) -> Option<Self> {
         Self::read(path).ok()
     }
@@ -43,9 +58,8 @@ impl Meta {
             return Ok(());
         }
         let meta = Self {
-            version: VERSION,
-            name: None,
             created_ms: Some(created_ms),
+            ..Self::default()
         };
         meta.save(path)
     }
@@ -58,17 +72,22 @@ impl Meta {
         }
         Ok(())
     }
-    /// Write `name` for the session at `path`, keeping when it began;
-    /// `None` clears the name. A session that has no date yet keeps none.
+    /// Write `name` for the session at `path`, keeping the rest; `None`
+    /// clears the name. A session that has no date yet keeps none.
     pub fn set_name(path: &Path, name: Option<&str>) -> Result<()> {
         if let Some(name) = name {
             Self::check_name(name)?;
         }
-        let meta = Self {
-            version: VERSION,
-            name: name.map(str::to_owned),
-            created_ms: Self::load(path).and_then(|meta| meta.created_ms),
-        };
+        Self::update(path, |meta| meta.name = name.map(str::to_owned))
+    }
+    /// Write where `:cd` moved the session at `path`, keeping the rest.
+    pub fn set_cwd(path: &Path, cwd: &Path) -> Result<()> {
+        Self::update(path, |meta| meta.cwd = Some(cwd.to_owned()))
+    }
+    /// Change the record at `path`; a missing or damaged one starts empty.
+    fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
+        let mut meta = Self::load(path).unwrap_or_default();
+        change(&mut meta);
         meta.save(path)
     }
     fn read(path: &Path) -> Result<Self> {
@@ -80,7 +99,10 @@ impl Meta {
     }
     fn validate(&self) -> Result<()> {
         let name_valid = self.name.as_deref().is_none_or(valid_name);
-        if self.version != VERSION || !name_valid || self.created_ms == Some(0) {
+        // Absolute and already folded, like the directory in the log's header.
+        let cwd_valid = (self.cwd.as_deref())
+            .is_none_or(|cwd| file::resolve(Path::new("/"), cwd).is_ok_and(|folded| folded == cwd));
+        if self.version != VERSION || !name_valid || !cwd_valid || self.created_ms == Some(0) {
             return Err(Error::new("InvalidSessionMeta"));
         }
         Ok(())
@@ -155,6 +177,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cd_and_a_rename_keep_each_other() {
+        let tmp = tempdir();
+        let path = session(&tmp, "sessions/one");
+        Meta::begin(&path, 1000).unwrap();
+        Meta::set_name(&path, Some("parser")).unwrap();
+        Meta::set_cwd(&path, Path::new("/work/sub")).unwrap();
+        Meta::set_name(&path, Some("lexer")).unwrap();
+        let meta = Meta::load(&path).unwrap();
+        assert_eq!(meta.name.as_deref(), Some("lexer"));
+        assert_eq!(meta.created_ms, Some(1000));
+        assert_eq!(meta.cwd.as_deref(), Some(Path::new("/work/sub")));
+        // Only an absolute, folded directory is written.
+        for bad in ["", "relative", "/a/../b"] {
+            assert!(Meta::set_cwd(&path, Path::new(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(Meta::load(&path).unwrap(), meta);
+    }
+
+    #[test]
     fn a_bad_name_is_refused_before_it_is_written() {
         let tmp = tempdir();
         let path = session(&tmp, "sessions/one");
@@ -204,6 +245,9 @@ mod tests {
             "{\"version\":1,\"name\":\".hidden\"}",
             "{\"version\":1,\"name\":\"a \"}",
             "{\"version\":1,\"created_ms\":0}",
+            "{\"version\":1,\"cwd\":\"\"}",
+            "{\"version\":1,\"cwd\":\"relative\"}",
+            "{\"version\":1,\"cwd\":\"/a/../b\"}",
         ] {
             write_private(&meta, bytes);
             assert_eq!(Meta::load(&path), None, "{bytes:?}");
