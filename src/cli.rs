@@ -336,6 +336,15 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
         effort = Some(remembered);
     }
     let name = invocation.get("name").map(str::to_owned);
+    // Where `:cd` last moved the working directory, when the configuration
+    // names none: a new session then starts there, and the UI remembers it
+    // again. A resumed session still adopts its own recorded directory.
+    if cfg.file.cwd.is_none()
+        && let Some(cwd) = last.cwd
+        && cwd.is_dir()
+    {
+        cfg.cwd = cwd;
+    }
     ui::run(cfg, &path, &paths, session.as_deref(), effort, name)?;
     Ok(0)
 }

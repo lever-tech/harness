@@ -1,5 +1,6 @@
-//! The profile and effort the terminal UI used last, so the next start can
-//! repeat them. Best effort: a missing or damaged file is simply no memory.
+//! The profile, effort, and working directory the terminal UI used last, so
+//! the next start can repeat them. Best effort: a missing or damaged file is
+//! simply no memory.
 use crate::{
     config::valid_name,
     error::{Error, Result},
@@ -8,15 +9,16 @@ use crate::{
     wire::Effort,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
 /// A record this small, with room for the newline the writer adds.
 const LIMIT: usize = 4096;
 
-/// What the next start repeats when the configuration names no default. One
-/// file, shared by every configuration: a remembered profile only decides a
-/// configuration that is ambiguous, so no two files can disagree about it.
+/// What the next start repeats. One file, shared by every configuration: a
+/// remembered profile only decides a configuration that is ambiguous, and a
+/// remembered working directory only fills in when the configuration names
+/// none, so no two files can disagree about either.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Last {
@@ -25,6 +27,10 @@ pub struct Last {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Where `:cd` last moved the working directory, absolute; a start in a
+    /// directory the configuration does not fix reopens here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 impl Default for Last {
     fn default() -> Self {
@@ -32,15 +38,17 @@ impl Default for Last {
             version: VERSION,
             profile: None,
             effort: None,
+            cwd: None,
         }
     }
 }
 impl Last {
-    pub fn new(profile: Option<String>, effort: Option<Effort>) -> Self {
+    pub fn new(profile: Option<String>, effort: Option<Effort>, cwd: Option<PathBuf>) -> Self {
         Self {
             version: VERSION,
             profile,
             effort,
+            cwd,
         }
     }
     fn validate(&self) -> Result<()> {
@@ -49,6 +57,10 @@ impl Last {
                 .profile
                 .as_deref()
                 .is_some_and(|name| !valid_name(name))
+            || self
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| cwd.as_os_str().is_empty() || !cwd.is_absolute())
         {
             return Err(Error::new("InvalidLast"));
         }
@@ -101,20 +113,30 @@ mod tests {
         let tmp = tempdir();
         let path = tmp.path().join("state/lh/last.json");
         assert_eq!(Last::load(&path), Last::default());
-        let last = Last::new(Some("work".into()), Some(Effort::High));
+        let last = Last::new(
+            Some("work".into()),
+            Some(Effort::High),
+            Some(PathBuf::from("/tmp")),
+        );
         last.save(&path).unwrap();
         assert_eq!(Last::load(&path), last);
         let bytes = fs::read_to_string(&path).unwrap();
         assert_eq!(
             bytes,
-            "{\"version\":1,\"profile\":\"work\",\"effort\":\"high\"}\n"
+            "{\"version\":1,\"profile\":\"work\",\"effort\":\"high\",\"cwd\":\"/tmp\"}\n"
         );
-        // The effort is optional, and so is the profile.
-        Last::new(None, Some(Effort::Default)).save(&path).unwrap();
-        assert_eq!(Last::load(&path), Last::new(None, Some(Effort::Default)));
-        Last::new(Some("a".into()), None).save(&path).unwrap();
+        // Every field but the version is optional.
+        Last::new(None, Some(Effort::Default), None)
+            .save(&path)
+            .unwrap();
+        assert_eq!(
+            Last::load(&path),
+            Last::new(None, Some(Effort::Default), None)
+        );
+        Last::new(Some("a".into()), None, None).save(&path).unwrap();
         assert_eq!(Last::load(&path).profile.as_deref(), Some("a"));
         assert_eq!(Last::load(&path).effort, None);
+        assert_eq!(Last::load(&path).cwd, None);
     }
 
     #[test]
@@ -132,6 +154,8 @@ mod tests {
             "{\"version\":1,\"profile\":\"\"}",
             "{\"version\":1,\"profile\":\".hidden\"}",
             "{\"version\":1,\"effort\":\"enormous\"}",
+            "{\"version\":1,\"cwd\":\"\"}",
+            "{\"version\":1,\"cwd\":\"relative/dir\"}",
         ] {
             fs::write(&path, bytes).unwrap();
             assert_eq!(Last::load(&path), Last::default(), "{bytes:?}");
@@ -150,7 +174,7 @@ mod tests {
         let tmp = tempdir();
         let path = tmp.path().join("last.json");
         for profile in [None, Some("GLM 5.3 Flash".to_owned())] {
-            let last = Last::new(profile, Some(Effort::XHigh));
+            let last = Last::new(profile, Some(Effort::XHigh), Some(PathBuf::from("/x")));
             last.save(&path).unwrap();
             assert_eq!(Last::load(&path), last);
         }

@@ -491,10 +491,13 @@ impl Ui<'_> {
             self.state.message = error.name().into();
         }
     }
-    /// Record the profile and explicit effort for the next start. Best
-    /// effort: a store that cannot be written does not stop the command.
+    /// Record the profile, explicit effort, and working directory for the
+    /// next start. The directory is kept only when the config names none:
+    /// otherwise a remembered one would never be read, since config wins.
+    /// Best effort: a store that cannot be written does not stop the command.
     fn remember(&mut self) {
-        let last = Last::new(Some(self.cfg.name.clone()), self.effort);
+        let cwd = self.cfg.file.cwd.is_none().then(|| self.cfg.cwd.clone());
+        let last = Last::new(Some(self.cfg.name.clone()), self.effort, cwd);
         let _ = last.save(self.last_path);
     }
     fn rewind(&mut self, count: usize) -> Result<()> {
@@ -619,10 +622,11 @@ impl Ui<'_> {
     /// Change the working directory in place: later commands run here, and
     /// `$./` paths start here. The session's identity and history are
     /// unchanged, so the conversation goes on and the provider's cache still
-    /// matches; the directory a session began in is what a resume adopts, so
-    /// a `:cd` is not remembered. The path is parsed like a `$` path -- `/`,
-    /// `~/`, or `./`, folded -- and must be an existing directory. The
-    /// current directory itself is a quiet no-op.
+    /// matches; a resumed session still adopts its own recorded directory.
+    /// The path is parsed like a `$` path -- `/`, `~/`, or `./`, folded --
+    /// and must be an existing directory. The current directory is a quiet
+    /// no-op. The new directory is remembered for the next start, unless the
+    /// configuration fixes `cwd` itself.
     fn change_dir(&mut self, arg: &str) -> Result<()> {
         let path = snippet::path(arg, &self.state.meta)?.ok_or(Error::new("InvalidPath"))?;
         if !path.is_dir() {
@@ -632,6 +636,7 @@ impl Ui<'_> {
             return Ok(());
         }
         self.cfg.cwd = path;
+        self.remember();
         self.state.note(&format!("cwd {}", home(&self.cfg.cwd)));
         Ok(())
     }
