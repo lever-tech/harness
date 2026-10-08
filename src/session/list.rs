@@ -18,6 +18,15 @@ pub fn header(path: &Path) -> Result<Header> {
     parse_header(&line)
 }
 
+/// Where the session at `path` works: where `:cd` last moved it, else where
+/// it began.
+pub fn cwd(path: &Path) -> Result<PathBuf> {
+    let header = header(path)?;
+    Ok(Meta::load(path)
+        .and_then(|meta| meta.cwd)
+        .unwrap_or(header.cwd))
+}
+
 /// One picker row. Deliberately not a full `Header`: instructions are bounded
 /// but large, and a bounded list must not retain one copy per session. The
 /// name and start come from the session's own small record, so a row costs
@@ -68,14 +77,14 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
             Ok(header) => {
                 // An unreadable record is no name and no date, never an
                 // unavailable session: the log is what makes one.
-                let (name, created_ms) = match Meta::load(&path) {
-                    Some(meta) => (meta.name, meta.created_ms),
-                    None => (None, None),
+                let (name, created_ms, cwd) = match Meta::load(&path) {
+                    Some(meta) => (meta.name, meta.created_ms, meta.cwd),
+                    None => (None, None, None),
                 };
                 entries.push(Listing {
                     id,
                     path,
-                    cwd: header.cwd,
+                    cwd: cwd.unwrap_or(header.cwd),
                     model: header.model,
                     name,
                     created_ms,
