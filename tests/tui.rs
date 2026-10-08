@@ -1343,10 +1343,19 @@ fn the_startup_line_names_the_program_its_version_and_the_session() {
     tui.until(&ready());
     // The line is the program and its version, then this session's id, on
     // stdout: no placeholder ever stands in for a value. Nothing is on disk
-    // yet, so the id comes from the line itself.
+    // yet, so the id comes from the line itself. The name reads in the
+    // accent and the session in gray, over the configured background: the
+    // pty's own config leaves all three at their defaults.
     let banner = tui.output.split("\r\n").next().unwrap();
     let (name, id) = banner.rsplit_once(" \u{b7} ").unwrap();
-    assert_eq!(name, NAME);
+    assert_eq!(
+        name,
+        format!("\x1b[48;2;0;0;0m\x1b[38;5;3m{NAME}\x1b[38;5;8m")
+    );
+    let id = id
+        .strip_prefix("\x1b[38;5;8m")
+        .and_then(|id| id.strip_suffix("\x1b[K\x1b[0m"))
+        .expect("the session in gray, then a reset");
     assert_eq!(id.len(), 8);
     // The empty prompt is blank, with no placeholder; a draft shows, and
     // erasing it leaves the prompt blank again.
