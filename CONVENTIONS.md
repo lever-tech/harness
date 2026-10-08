@@ -8,8 +8,8 @@ must justify its code, context, and maintenance cost.
   only model tool. Everything else (editing, search, MCP, model serving) is a
   separate program, composed through files, streams, and exit codes.
 - One workflow over overlapping options. Configuration is validated data.
-  The one remembered state is the UI's last profile and effort; config
-  `default` always outranks it, and it never reaches a script.
+  The one remembered state is the UI's last profile, effort, and working
+  directory; config always outranks it, and it never reaches a script.
 - Minimal, complete API: unify same-meaning operations, separate different
   effects, no implicit state. Redesign when a clearly better design exists.
 - Concrete types, narrow modules, explicit state, owned resources, RAII. No

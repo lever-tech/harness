@@ -234,20 +234,24 @@ first, Esc opens only the prompt.
 
 Switching profiles rereads the config. A change of endpoint, model, wire,
 instructions, or shell starts a new session; other changes continue the current
-one. `:profile` and `:effort` record the pair for the next start in
+one. `:profile`, `:effort`, and `:cd` record what the next start repeats in
 `$XDG_STATE_HOME/lh/last.json`: one private record, shared by every config, of
-the profile and effort used last, and a missing or damaged one means no memory.
-`default` in the config always wins over it. A remembered profile only takes
-effect where a config is ambiguous — no default and several profiles — so
-same-named profiles in two configs share one memory rather than clobbering each
-other. Resuming a session adopts its recorded working directory, and shows
-a call a stopped process left without a result as `no result`; the next turn
-records it as `interrupted`. Old sessions stay on disk. The working directory
-is not part of the session: `:cd DIR` moves it in place, so later commands and
+the profile, effort, and working directory used last, and a missing or damaged
+one means no memory. The config always wins over it: `default` decides the
+profile where the file is ambiguous, and a configured `cwd` decides the
+directory. A remembered profile only takes effect where a config has no
+`default` and several profiles, so same-named profiles in two configs share one
+memory rather than clobbering each other; a remembered directory only fills in
+where the config names no `cwd`. Resuming a session adopts its recorded working
+directory, and shows a call a stopped process left without a result as
+`no result`; the next turn records it as `interrupted`. Old sessions stay on
+disk. The working directory is not part of the session: `:cd DIR` moves it in place, so later commands and
 `$./` paths follow, and the conversation and the provider's cache go on
 unchanged. It takes a path -- `/`, `~/`, or `./`, folded like a `$` path -- and
-must be an existing directory; the current one is a quiet no-op. A `$HOME` or
-system fact the model needs is a snippet or an instruction, never injected.
+must be an existing directory; the current one is a quiet no-op. A new session
+then starts there: `:cd` is remembered for the next start, unless the config
+names `cwd` itself. A `$HOME` or system fact the model needs is a snippet or an
+instruction, never injected.
 
 A policy `ask` shows the exact command, cwd, shell, and timeout above the
 prompt, and removes them once answered; one taller than half the terminal goes
@@ -415,7 +419,7 @@ dot.
 | Shared field | Default |
 | --- | --- |
 | `policy` | Required by `run` |
-| `cwd`, `shell` | Where lh starts, `/bin/bash` or `/bin/sh` |
+| `cwd`, `shell` | Where lh starts (else the directory it was launched in, or the one `:cd` last moved to), `/bin/bash` or `/bin/sh` |
 | `instructions` | The system prompt file, the whole system message; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
 | `compact` | The compaction prompt file; built in: [src/prompts/compact.md](src/prompts/compact.md) |
 | `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
