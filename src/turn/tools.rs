@@ -139,17 +139,24 @@ impl Turn<'_, '_> {
     fn execute(&mut self, call: &ShellCall) -> (ToolResult, String, Option<Error>) {
         let artifact = session::artifact(self.session.history.tool_index);
         let (dir, environment, flag) = (&self.session.dir, &self.environment, self.flag);
+        let clock = self.client.clock();
         let run = cancel::check(flag)
             .and_then(|()| dir.file(&artifact, Open::New))
             .and_then(|mut file| {
                 let keep = self.cfg.profile.command_output_bytes.0 as usize;
-                executor::execute(call, environment, &mut file, (OUTPUT_LIMIT, keep), flag)
+                let bounds = (OUTPUT_LIMIT, keep);
+                executor::execute(call, environment, &mut file, bounds, flag, clock)
             });
         match run {
             Ok(run) => {
                 let (result, text) = run.report(call, &artifact);
                 let error = result.status.error();
                 (result, text, error)
+            }
+            // Cancelled before anything was made: the call never ran.
+            Err(error) if error.name() == "Cancelled" && self.claim_artifact().is_none() => {
+                let (result, text) = skipped(Status::NotRun);
+                (result, text, Some(error))
             }
             Err(error) => {
                 let result = ToolResult {
@@ -205,18 +212,21 @@ const STRIPPED: &[&str] = &[
     "GNUPGHOME",
 ];
 
-/// The tools' environment: no API keys, proxies, credentials an agent might
-/// join, or shell startup files, and no variable that holds this turn's key.
-/// A model-run command inherits nothing it could use to reach a provider or a
-/// secret store on the user's behalf.
-pub(super) fn environment(session: &Path, key: Option<&str>) -> Vec<(OsString, OsString)> {
+/// The tools' environment, from `vars`: no `*_API_KEY`, proxy, credential
+/// agent, or shell startup file, and no variable whose value is this turn's
+/// key. Only these names go: a command can still read the user's files.
+pub(super) fn environment(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    session: &Path,
+    key: Option<&str>,
+) -> Vec<(OsString, OsString)> {
     let strip = |name: &str| {
         let upper = name.to_ascii_uppercase();
         upper.ends_with("_API_KEY")
             || upper.ends_with("_PROXY")
             || (STRIPPED.iter()).any(|stripped| upper == *stripped)
     };
-    let mut environment: Vec<_> = std::env::vars_os()
+    let mut environment: Vec<_> = (vars.into_iter())
         .filter(|(name, value)| {
             !name.to_str().is_some_and(strip) && key.is_none_or(|key| value != key)
         })
@@ -229,16 +239,10 @@ pub(super) fn environment(session: &Path, key: Option<&str>) -> Vec<(OsString, O
 mod tests {
     use super::*;
 
-    /// Set `name=value` for the duration of one test, then put it back. The
-    /// environment is process-wide, so each case uses a name of its own and
-    /// no two cases share one.
-    fn with_var(name: &str, value: &str, check: impl FnOnce(&[(OsString, OsString)])) {
-        // SAFETY: single-threaded test setup for a variable no other test reads.
-        unsafe { std::env::set_var(name, value) };
-        let environment = environment(Path::new("/tmp/session"), None);
-        check(&environment);
-        // SAFETY: as above, undoing the set.
-        unsafe { std::env::remove_var(name) };
+    /// The environment a command gets when the harness holds `name=value`.
+    fn with_var(name: &str, value: &str, key: Option<&str>) -> Vec<(OsString, OsString)> {
+        let vars = [("PATH".into(), "/bin".into()), (name.into(), value.into())];
+        environment(vars, Path::new("/tmp/session"), key)
     }
 
     fn has(environment: &[(OsString, OsString)], name: &str) -> bool {
@@ -247,58 +251,44 @@ mod tests {
 
     #[test]
     fn the_shell_keeps_the_users_ordinary_variables_but_no_credential() {
-        with_var("LH_TEST_ORDINARY", "kept", |environment| {
-            assert!(has(environment, "LH_TEST_ORDINARY"));
-        });
+        assert!(has(
+            &with_var("LH_TEST_ORDINARY", "kept", None),
+            "LH_TEST_ORDINARY"
+        ));
         // A session's own directory: set by the harness, never inherited.
-        with_var("LH_SESSION_DIR", "/tmp/hijack", |environment| {
+        let environment = with_var("LH_SESSION_DIR", "/tmp/hijack", None);
+        assert_eq!(
+            environment.last(),
+            Some(&("LH_SESSION_DIR".into(), "/tmp/session".into()))
+        );
+        assert!(
+            !(environment.iter()).any(|(_, value)| value == "/tmp/hijack"),
+            "the session directory is the harness's, not the caller's"
+        );
+        // Credential agents and stores, startup files a caller could point
+        // at a command of its own, keys, and proxies, in any case.
+        let others = ["OPENROUTER_API_KEY", "https_proxy", "HTTPS_PROXY"];
+        for name in STRIPPED
+            .iter()
+            .chain(&others)
+            .filter(|n| **n != "LH_SESSION_DIR")
+        {
             assert!(
-                !(environment.iter())
-                    .any(|(key, value)| key == "LH_SESSION_DIR" && value == "/tmp/hijack"),
-                "the session directory is the harness's, not the caller's"
+                !has(&with_var(name, "x", None), name),
+                "{name} must be stripped"
             );
-        });
-        // Credential-agent sockets and stores: a command must not join them.
-        for name in [
-            "SSH_AUTH_SOCK",
-            "SSH_AGENT_PID",
-            "GPG_AGENT_INFO",
-            "KRB5CCNAME",
-            "KRB5_CONFIG",
-            "NETRC",
-            "GNUPGHOME",
-        ] {
-            with_var(name, "x", |environment| {
-                assert!(!has(environment, name), "{name} must be stripped");
-            });
-        }
-        // Startup files a caller could point at a command of its own.
-        for name in ["BASH_ENV", "ENV"] {
-            with_var(name, "/tmp/startup", |environment| {
-                assert!(!has(environment, name), "{name} must be stripped");
-            });
-        }
-        // Keys, proxies, and the turn's own key, in any case.
-        for name in ["OPENROUTER_API_KEY", "https_proxy", "HTTPS_PROXY"] {
-            with_var(name, "x", |environment| {
-                assert!(!has(environment, name), "{name} must be stripped");
-            });
         }
     }
 
     #[test]
     fn the_turns_own_key_value_is_stripped_whatever_holds_it() {
-        // SAFETY: a unique name no other test reads.
-        unsafe { std::env::set_var("LH_TEST_KEY_HOLDER", "secret-value") };
-        let stripped = super::environment(Path::new("/tmp/session"), Some("secret-value"));
+        let stripped = with_var("LH_TEST_KEY_HOLDER", "secret-value", Some("secret-value"));
         assert!(
             !has(&stripped, "LH_TEST_KEY_HOLDER"),
             "the value of the turn's key never reaches a command"
         );
-        // The same value under no name at all is left alone.
-        let untouched = super::environment(Path::new("/tmp/session"), Some("another-value"));
+        // Another value under that name is left alone.
+        let untouched = with_var("LH_TEST_KEY_HOLDER", "secret-value", Some("another-value"));
         assert!(has(&untouched, "LH_TEST_KEY_HOLDER"));
-        // SAFETY: as above, undoing the set.
-        unsafe { std::env::remove_var("LH_TEST_KEY_HOLDER") };
     }
 }

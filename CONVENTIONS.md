@@ -32,7 +32,8 @@ must justify its code, context, and maintenance cost.
   parsed, not repeated in tables.
 - Keep token refresh, session append, and `init` writes separate: their
   guarantees differ.
-- The debug log is read by people and agents, not by the harness: a line names
+- The debug log is read by people and agents; the harness takes only the last
+  turn number from it. A line names
   its turn and reply, and carries the facts a reader would otherwise join from
   the conversation log. Add fields, never rename one: the event names are also
   `--json` output, and old lines are read as they were written.
@@ -51,7 +52,7 @@ must justify its code, context, and maintenance cost.
 - One wording. Counts put the number first (`850 in`, `4 lines`,
   `1.1k/10k ctx`); names and states put the name first (`profile work`,
   `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.
-  Tokens go through `tokens`, times through `clock`, costs through `dollars`,
+  Tokens go through `tokens`, times through `duration`, costs through `dollars`,
   counted words through `plural`; zero parts are left out. UI lines are lowercase fragments, CLI
   output is sentences, and stderr lines start with `lh: `. `~` marks a
   number the harness worked out; a failure shows its error name; spell it
@@ -66,6 +67,16 @@ must justify its code, context, and maintenance cost.
 - `cargo fmt`, Clippy clean, direct control flow.
 - Test failures, interruptions, and cleanup, not only success. Tests stay
   offline, with synthetic secrets.
+- Test parsers and stateful code with seeded random input against a simple
+  model (`test_support::fuzz`): input split at every point, damaged input,
+  and every limit. An operation that fails changes nothing; check that too.
+  Plant a bug once to see the test catch it.
+- Tests never wait on real time. Time limits, delays, and timestamps read
+  `clock::Clock`, which a test moves; a test waits for an event, never for a
+  duration. Only how often a loop looks again, and the guard that fails a hung
+  test, are real time. A test command that moves the clock `exec`s what
+  follows: a process forked as the stop signal goes out can miss it, and on a
+  test clock the grace period waits for it.
 - Finish a change with diff review, formatter, Clippy, tests, and a note of what
   was not verified.
 - Ask before fetching, installing, live account actions, publishing, or

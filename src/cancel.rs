@@ -1,9 +1,6 @@
 //! Cooperative cancellation while the process owns work. Prompts use OS defaults.
 use crate::error::{Error, Result};
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type Flag = AtomicBool;
 pub static CANCELLED: Flag = Flag::new(false);
@@ -13,18 +10,6 @@ pub fn check(flag: &Flag) -> Result<()> {
         Err(Error::new("Cancelled"))
     } else {
         Ok(())
-    }
-}
-
-pub fn sleep(flag: &Flag, duration: Duration) -> Result<()> {
-    let end = Instant::now() + duration;
-    loop {
-        check(flag)?;
-        let remaining = end.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
 }
 

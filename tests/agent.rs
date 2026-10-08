@@ -1,7 +1,10 @@
 mod support;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
-use support::{Peer, chat, events, lh, records, response, write};
+use support::{
+    Peer, assert_prefix_stable, body, call, chat, events, lh, records, response, responses, stream,
+    write,
+};
 
 /// `lh run` of one prompt with JSON output.
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
@@ -31,40 +34,6 @@ fn policy(dir: &Path, fallback: &str) {
         json!({"version":1,"fallback":fallback,"fragments":[]}),
     );
 }
-fn call(index: usize, id: &str, command: &str) -> Value {
-    json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command})).unwrap()}})
-}
-fn responses(calls: Option<Value>) -> String {
-    let mut values = vec![json!({"type":"response.created","response":{"id":"response-fixture"}})];
-    let mut items = if let Some(calls) = calls {
-        calls.as_array().unwrap().iter().enumerate().map(|(i,c)|json!({"type":"function_call","id":format!("item-{i}"),"call_id":c["id"],"name":c["function"]["name"],"arguments":c["function"]["arguments"],"status":"completed"})).collect::<Vec<_>>()
-    } else {
-        vec![
-            json!({"type":"message","id":"message-fixture","role":"assistant","status":"completed","content":[{"type":"output_text","text":"finished"}]}),
-        ]
-    };
-    items.insert(0, json!({"type":"reasoning","id":"reasoning-fixture","encrypted_content":"opaque-synthetic-reasoning","summary":[]}));
-    for (i, item) in items.iter().enumerate() {
-        let mut added = item.clone();
-        if added["type"] == "function_call" {
-            added["arguments"] = "".into();
-        }
-        values.push(json!({"type":"response.output_item.added","output_index":i,"item":added}));
-        values.push(json!({"type":"response.output_item.done","output_index":i,"item":item}));
-    }
-    values.push(
-        json!({"type":"response.completed","response":{"id":"response-fixture","output":items}}),
-    );
-    events(&values)
-}
-fn stream(wire: &str, calls: Option<Value>) -> String {
-    if wire == "chat_completions" {
-        chat(calls)
-    } else {
-        responses(calls)
-    }
-}
-
 #[test]
 fn both_wires_execute_and_continue_with_recorded_output() {
     for wire in ["chat_completions", "openai_responses"] {
@@ -178,23 +147,6 @@ fn both_wires_execute_and_continue_with_recorded_output() {
 /// Each request repeats the one before it and only adds to its end, across
 /// process restarts too, so prefix caches keep hitting. Equal values encode to
 /// equal bytes: object keys are sorted.
-fn assert_prefix_stable(wire: &str, requests: &[support::Captured]) {
-    let key = if wire == "chat_completions" {
-        "messages"
-    } else {
-        "input"
-    };
-    for pair in requests.windows(2) {
-        let (mut before, mut after) = (body(&pair[0]), body(&pair[1]));
-        let (old, new) = (before[key].take(), after[key].take());
-        let (old, new) = (old.as_array().unwrap(), new.as_array().unwrap());
-        assert!(new.len() > old.len() && new.starts_with(old), "{wire}");
-        assert_eq!(before, after, "{wire}");
-    }
-    if wire == "openai_responses" {
-        assert!(body(&requests[0])["prompt_cache_key"].is_string());
-    }
-}
 #[test]
 fn ask_deny_and_unanswerable_calls_never_execute() {
     for wire in ["chat_completions", "openai_responses"] {
@@ -258,12 +210,16 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
             call(1, "json", "pwd"),
             call(2, "tool", "pwd"),
             call(3, "fields", "pwd"),
-            call(4, "slow", "sleep 5"),
+            call(4, "slow", "sleep 600"),
         ];
         calls[1]["function"]["arguments"] = r#"{"command":"pwd""#.into();
         calls[2]["function"]["name"] = "edit".into();
         calls[3]["function"]["arguments"] = r#"{"command":"pwd","dir":"."}"#.into();
-        calls[4]["function"]["arguments"] = r#"{"command":"sleep 5","timeout_s":1}"#.into();
+        // The command moves its clock past its limit, then waits for good. It
+        // starts no process after the move, so none can miss the stop signal.
+        let slow = r#"echo 1000 > "$LH_CLOCK"; exec sleep 600"#;
+        calls[4]["function"]["arguments"] =
+            json!({"command":slow,"timeout_s":1}).to_string().into();
         calls.extend((5..18).map(|i| call(i, &format!("extra-{i}"), "true")));
         let replies = vec![
             response(&stream(wire, Some(Value::Array(calls)))),
@@ -541,7 +497,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
         stdout.read_to_end(&mut bytes).unwrap();
         bytes
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + support::HANG;
     while !tmp.path().join("ready").exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
@@ -553,7 +509,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     let signaled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(signaled, 0);
     // Startup and the competing-writer probe must not consume the cleanup budget.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + support::HANG;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
@@ -634,13 +590,13 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    receipt.recv_timeout(Duration::from_secs(3)).unwrap();
+    receipt.recv_timeout(support::HANG).unwrap();
     // Receipt-gated: work is active. Deliberately never drain the output pipe.
     thread::sleep(Duration::from_millis(100));
     // SAFETY: only this exact, unreaped fixture child is signaled.
     let signaled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(signaled, 0);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + support::HANG;
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
@@ -981,9 +937,6 @@ fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (support::TempDir, Peer) {
     policy(tmp.path(), "allow");
     (tmp, peer)
 }
-fn body(captured: &support::Captured) -> Value {
-    serde_json::from_slice(&captured.body).unwrap()
-}
 fn kinds(output: &std::process::Output, kind: &str) -> usize {
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -1210,6 +1163,37 @@ fn a_failed_request_shows_the_providers_message_but_never_records_it() {
 }
 
 #[test]
+fn a_streamed_error_shows_the_providers_message_but_never_records_it() {
+    for wire in ["chat_completions", "openai_responses"] {
+        let failed = if wire == "chat_completions" {
+            events(&[json!({"error":{"message":"quota\nspent"}})])
+        } else {
+            events(&[
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.failed","response":{"id":"r","error":{"message":"quota\nspent"}}}),
+            ])
+        };
+        let (tmp, peer) = fixture(vec![response(&failed); 5], json!({"wire":wire}));
+        let output = run_in(tmp.path());
+        assert_eq!(output.status.code(), Some(1), "{wire}");
+        assert_eq!(peer.finish().len(), 5, "{wire}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(r#""content":"provider: quota spent""#),
+            "{wire}: {stdout}"
+        );
+        assert!(
+            stdout.contains(r#""error":"ProviderError""#),
+            "{wire}: {stdout}"
+        );
+        assert!(!debug(tmp.path()).contains("quota"), "{wire}");
+        let conversation =
+            fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
+        assert!(!conversation.contains("quota"), "{wire}");
+    }
+}
+
+#[test]
 fn a_failed_request_without_a_message_reports_only_the_status() {
     let (tmp, peer) = fixture(vec![error_reply("400 Bad Request")], json!({}));
     let output = run_in(tmp.path());
@@ -1220,17 +1204,27 @@ fn a_failed_request_without_a_message_reports_only_the_status() {
     assert!(stdout.contains(r#""error":"HttpStatus""#), "{stdout}");
 }
 
-/// A peer that answers every request with `reply` for `window`, so a test can
-/// count how many requests a fault produced.
-fn repeating_peer(reply: Vec<u8>, window: Duration) -> (String, std::thread::JoinHandle<usize>) {
-    use std::{io::Write, net::TcpListener, thread, time::Instant};
+/// A peer that answers every request with `reply` until the returned stop
+/// is called, which gives how many requests it served. The run under test has
+/// ended by then, so the count does not depend on how fast it started.
+fn repeating_peer(reply: Vec<u8>) -> (String, impl FnOnce() -> usize) {
+    use std::{
+        io::Write,
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let handle = thread::spawn(move || {
-        let deadline = Instant::now() + window;
         let mut count = 0;
-        while Instant::now() < deadline {
+        while !stopped.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
@@ -1249,7 +1243,11 @@ fn repeating_peer(reply: Vec<u8>, window: Duration) -> (String, std::thread::Joi
         }
         count
     });
-    (url, handle)
+    let finish = move || {
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap()
+    };
+    (url, finish)
 }
 
 #[test]
@@ -1268,7 +1266,7 @@ fn a_capped_or_filtered_reply_is_final_on_both_wires() {
                 json!({"type":"response.incomplete","response":{"id":"response-fixture"}}),
             ]))
         };
-        let (url, served) = repeating_peer(capped, Duration::from_millis(300));
+        let (url, served) = repeating_peer(capped);
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":url,"model":"fixture","wire":wire,
@@ -1278,7 +1276,7 @@ fn a_capped_or_filtered_reply_is_final_on_both_wires() {
         let output = run_in(tmp.path());
         assert_eq!(output.status.code(), Some(1), "{wire}");
         // A semantic stop repeats the same request, so it is never retried.
-        assert_eq!(served.join().unwrap(), 1, "{wire}");
+        assert_eq!(served(), 1, "{wire}");
         let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
         assert!(!log.contains("cut off"), "{wire}");
     }
@@ -1303,7 +1301,7 @@ fn a_refusal_is_final_on_both_wires() {
                 json!({"type":"response.completed","response":{"id":"response-fixture"}}),
             ]))
         };
-        let (url, served) = repeating_peer(refused, Duration::from_millis(300));
+        let (url, served) = repeating_peer(refused);
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":url,"model":"fixture","wire":wire,
@@ -1312,7 +1310,7 @@ fn a_refusal_is_final_on_both_wires() {
         policy(tmp.path(), "allow");
         let output = run_in(tmp.path());
         assert_eq!(output.status.code(), Some(1), "{wire}");
-        assert_eq!(served.join().unwrap(), 1, "{wire}");
+        assert_eq!(served(), 1, "{wire}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("ProviderRefusal"),
             "{wire}: {}",
@@ -1393,29 +1391,14 @@ fn malformed_stream_is_final_and_keeps_nothing() {
 
 #[test]
 fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
-    use std::{io::Write, net::TcpListener, thread, time::Duration};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        process::Stdio,
+    };
     for stall in [false, true] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let serving = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            support::read_request(&mut socket);
-            let piece = events(&[
-                json!({"choices":[{"index":0,"delta":{"content":"."},"finish_reason":null}]}),
-            ]);
-            let pieces = 8;
-            let body = piece.repeat(pieces) + &chat(None);
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = socket.write_all(head.as_bytes());
-            for _ in 0..pieces {
-                let _ = socket.write_all(piece.as_bytes());
-                thread::sleep(Duration::from_millis(if stall { 600 } else { 60 }));
-            }
-            let _ = socket.write_all(chat(None).as_bytes());
-        });
         let tmp = support::tempdir();
         configure(
             tmp.path(),
@@ -1423,15 +1406,47 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
                 "allow_http":true,"policy":"policy","idle_timeout_ms":300,"retry_max":0}),
         );
         policy(tmp.path(), "allow");
-        let output = run_in(tmp.path());
+        let mut child = lh(tmp.path())
+            .args(turn("config", "session", "next message"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut socket = support::accept(&listener);
+        support::read_request(&mut socket);
+        let piece = events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"."},"finish_reason":null}]}),
+        ]);
+        let pieces = 8;
+        let body = piece.repeat(pieces) + &chat(None);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).unwrap();
         if stall {
-            assert_eq!(output.status.code(), Some(1));
-            assert!(String::from_utf8_lossy(&output.stderr).contains("RequestTimeout"));
+            socket.write_all(piece.as_bytes()).unwrap();
+            support::until_closed(&mut socket, || {
+                support::advance(tmp.path(), Duration::from_millis(400));
+            });
         } else {
-            // 8 × 60 ms is longer than the idle limit in total, never per gap.
-            support::succeeded(&output);
+            // Each gap is under the idle limit; all of them are far over it.
+            for _ in 0..pieces {
+                support::advance(tmp.path(), Duration::from_millis(200));
+                socket.write_all(piece.as_bytes()).unwrap();
+                // The next gap starts once this piece is through.
+                let text = |line: &str| line.contains(r#""type":"text""#);
+                assert!(lines.by_ref().any(|line| text(&line.unwrap())));
+            }
+            socket.write_all(chat(None).as_bytes()).unwrap();
         }
-        serving.join().unwrap();
+        lines.for_each(drop);
+        let status = child.wait().unwrap();
+        let mut stderr = String::new();
+        child.stderr.unwrap().read_to_string(&mut stderr).unwrap();
+        assert_eq!(status.success(), !stall, "{stderr}");
+        assert_eq!(stderr.contains("RequestTimeout"), stall, "{stderr}");
     }
 }
 
@@ -1493,7 +1508,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
     assert_eq!(child.wait().unwrap().code(), Some(130));
     let output = run_in(tmp.path());
     support::succeeded(&output);
-    let request = next.recv_timeout(Duration::from_secs(5)).unwrap();
+    let request = next.recv_timeout(support::HANG).unwrap();
     serving.join().unwrap();
     let body = body(&request);
     let roles: Vec<_> = body["messages"]
@@ -1932,6 +1947,24 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
     let meta: Value =
         serde_json::from_slice(&fs::read(tmp.path().join("session/meta.json")).unwrap()).unwrap();
     assert_eq!(meta["name"], "parser");
+    // A session the run cannot continue keeps its name.
+    let mismatched = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "session",
+        "--prompt",
+        "p",
+        "--model",
+        "other",
+        "--name",
+        "renamed",
+    ]));
+    assert!(!mismatched.status.success());
+    let meta: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("session/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["name"], "parser");
     // The name is a label, never sent: the request holds the prompt alone.
     let requests = peer.finish();
     assert_eq!(
@@ -1940,7 +1973,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
     );
     // The grammar refuses a bad name before any turn runs, so nothing is
     // created and nothing is spent.
-    let (tmp, _peer) = fixture(vec![answer(wire, "done")], json!({}));
+    let (tmp, peer) = fixture(vec![], json!({}));
     let bad = support::output(lh(tmp.path()).args([
         "run",
         "--config",
@@ -1958,6 +1991,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         "an invalid name is a grammar error"
     );
     assert!(!tmp.path().join("session").exists(), "nothing was written");
+    assert!(peer.finish().is_empty(), "nothing was sent");
 }
 
 #[test]
@@ -2088,9 +2122,11 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
 /// buffering, not the model, so decode is null rather than absurdly fast.
 #[test]
 fn a_burst_of_output_is_not_a_measured_decode_rate() {
-    use std::{io::Write, net::TcpListener, thread, time::Duration};
+    use std::{io::Write, net::TcpListener, thread};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let tmp = support::tempdir();
+    let dir = tmp.path().to_owned();
     let serving = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         support::read_request(&mut socket);
@@ -2106,10 +2142,9 @@ fn a_burst_of_output_is_not_a_measured_decode_rate() {
         );
         // Hold the whole answer back, then hand it over at once: this is what
         // a provider that flushed after server-side reasoning looks like.
-        thread::sleep(Duration::from_millis(200));
+        support::advance(&dir, Duration::from_secs(2));
         let _ = socket.write_all(format!("{head}{body}").as_bytes());
     });
-    let tmp = support::tempdir();
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":endpoint,"model":"fixture",

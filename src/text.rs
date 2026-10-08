@@ -30,6 +30,12 @@ pub fn suffix(text: &str, limit: usize) -> &str {
     }
     &text[start..]
 }
+/// A control or bidi character: one that could move the cursor or reorder a
+/// line if printed.
+pub fn moves(ch: char) -> bool {
+    let bidi = matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    ch.is_control() || bidi
+}
 /// The longest start every word shares; empty for none.
 pub fn common<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
     let mut words = words.into_iter();
@@ -58,8 +64,7 @@ pub fn escape(text: &str, keep: &[char]) -> String {
     out
 }
 pub fn push(out: &mut String, ch: char, keep: &[char]) {
-    let bidi = matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    if (ch.is_control() || bidi) && !keep.contains(&ch) {
+    if moves(ch) && !keep.contains(&ch) {
         let _ = write!(out, "\\u{{{:x}}}", ch as u32);
     } else {
         out.push(ch);

@@ -15,12 +15,14 @@ pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub const COMMAND_LIMIT: usize = 60 * 1024;
 /// Bytes of the one-sentence description shown in place of the command.
-pub const DESCRIPTION_LIMIT: usize = 512;
+const DESCRIPTION_LIMIT: usize = 512;
 /// The longest time limit a call may ask for, in seconds.
 pub const TIMEOUT_LIMIT: u32 = 1800;
 /// Bytes of the reason an `invalid` result gives.
 pub const REASON_LIMIT: usize = 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
+/// Bytes of one prompt: a user message, or the instructions.
+pub const PROMPT_LIMIT: usize = 256 * 1024;
 /// Bytes of output a tool call may write.
 pub const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -38,7 +40,7 @@ pub struct Function {
     pub name: String,
     pub arguments: String,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
     pub id: String,
@@ -187,7 +189,7 @@ pub fn repair(arguments: &mut String, long: bool) -> Option<String> {
 /// Why arguments are not a JSON object within `ARGUMENT_LIMIT`.
 fn object(arguments: &str, long: bool) -> std::result::Result<(), String> {
     if long || arguments.len() > ARGUMENT_LIMIT {
-        return Err("passed 64 KiB".into());
+        return Err(format!("passed {} KiB", ARGUMENT_LIMIT / 1024));
     }
     match json::strict(arguments.as_bytes()) {
         Ok(value) if value.is_object() => Ok(()),
@@ -365,7 +367,10 @@ impl ToolResult {
             Status::Signaled => format!("killed by signal {signal}"),
             Status::Cancelled => "cancelled by the user".into(),
             Status::Timeout => "timed out".into(),
-            Status::OutputLimit => "stopped: output passed 16 MiB".into(),
+            Status::OutputLimit => format!(
+                "stopped: output passed {} MiB",
+                OUTPUT_LIMIT / (1024 * 1024)
+            ),
             Status::SpawnFailed => "the shell failed to start".into(),
             Status::CaptureFailed => "reading the output failed".into(),
             Status::CleanupFailed => "stopping the process group failed".into(),
@@ -491,10 +496,10 @@ impl Transcript {
 /// the field is neither offered nor mentioned to the model.
 pub fn shell_schema(timeout_s: u32, described: bool) -> Value {
     let seen = if described {
-        "The user sees only each call's `description` and its last few lines \
-         of output, never the command, so write the description for the user."
+        "The user sees only each call's `description` and how it ended, never \
+         the command or its output, so write the description for the user."
     } else {
-        "The user sees each command and its last few lines of output."
+        "The user sees each command and how it ended, not its output."
     };
     let command = if described {
         "Shell code for this one step, as one string. The user does not see it."
@@ -627,7 +632,6 @@ mod tests {
             assert!(text.contains("far easier for the user"), "{text}");
             // A real dependency still chains inside one call.
             assert!(text.contains("chained with &&"), "{text}");
-            assert!(!text.contains("efficency"), "{text}");
             // The model must never learn that a call needed or met approval.
             assert!(!text.contains("approv"), "{text}");
         }

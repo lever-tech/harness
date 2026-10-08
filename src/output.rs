@@ -1,9 +1,6 @@
 //! Program output: a stdout that stays cancelable on a slow pipe, and JSON
 //! lines or escaped text written to it.
-use crate::{
-    cancel,
-    error::{Error, Result},
-};
+use crate::{cancel, error::Result};
 use serde::Serialize;
 use std::{
     fs::File,
@@ -67,11 +64,12 @@ impl Write for Stdout {
     }
 }
 
+/// One JSON line, written whole: `Stdout` polls before every write.
 pub fn json(out: &mut dyn Write, value: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut *out, value).map_err(|_| Error::new("OutputFailed"))?;
-    out.write_all(b"\n")
-        .map_err(|_| Error::new("OutputFailed"))?;
-    out.flush().map_err(|_| Error::new("OutputFailed"))?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
+    out.flush()?;
     Ok(())
 }
 pub fn text(out: &mut dyn Write, text: &str) -> Result<()> {

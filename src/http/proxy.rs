@@ -8,7 +8,8 @@ use crate::error::{Error, Result};
 pub(super) struct Proxies {
     http: Option<Url>,
     https: Option<Url>,
-    /// Hosts reached directly: exact names, their subdomains, or `*`.
+    /// Hosts reached directly: exact names, their subdomains, or `*`. IPv6
+    /// addresses without brackets.
     direct: Vec<String>,
 }
 impl Proxies {
@@ -33,16 +34,15 @@ impl Proxies {
             http: proxy("http_proxy")?,
             https: proxy("https_proxy")?,
             direct: (get("no_proxy").unwrap_or_default().split(','))
-                .map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
+                .map(host)
                 .filter(|entry| !entry.is_empty())
                 .collect(),
         })
     }
     /// The proxy for `url`, if any.
     pub(super) fn get(&self, url: &Url) -> Option<&Url> {
-        let host = url.host.trim_start_matches('[').trim_end_matches(']');
+        let host = url.name();
         let direct = self.direct.iter().any(|entry| {
-            let entry = entry.trim_start_matches('[').trim_end_matches(']');
             entry == "*"
                 || host == entry
                 || host
@@ -54,6 +54,19 @@ impl Proxies {
             "https" => self.https.as_ref(),
             _ => self.http.as_ref(),
         }
+    }
+}
+/// The host a `no_proxy` entry names. A port is dropped, so `host:8080`
+/// covers the host on every port.
+fn host(entry: &str) -> String {
+    let entry = entry.trim().trim_start_matches('.').to_ascii_lowercase();
+    if let Some(inner) = entry.strip_prefix('[') {
+        return inner.split(']').next().unwrap_or_default().into();
+    }
+    match entry.split_once(':') {
+        // One colon is a port; more are an IPv6 address.
+        Some((name, port)) if !port.contains(':') => name.into(),
+        _ => entry,
     }
 }
 /// `http://host[:port]`, or `host[:port]`.
@@ -88,7 +101,10 @@ mod tests {
             ("https_proxy", "http://secure:3128"),
             ("HTTPS_PROXY", "http://ignored:1"),
             ("HTTP_PROXY", "plain:8080"),
-            ("no_proxy", "localhost, .internal.example,[::1]"),
+            (
+                "no_proxy",
+                "localhost, .internal.example,[::1],10.0.0.1:443,[fe80::2]:80,fe80::3",
+            ),
         ])
         .unwrap();
         assert_eq!(
@@ -104,6 +120,9 @@ mod tests {
             "https://internal.example/",
             "https://a.internal.example/",
             "http://[::1]:8/",
+            "https://10.0.0.1/",
+            "http://[fe80::2]/",
+            "http://[fe80::3]/",
         ] {
             assert_eq!(via(&set, direct), None, "{direct}");
         }

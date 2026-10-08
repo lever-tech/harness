@@ -1,14 +1,18 @@
 //! Tests that start processes. They have their own binary: until it execs, a
 //! forked child shares every open file, and with them the session locks of
 //! tests running beside it.
+mod support;
+
 use lh::{
     auth::command_key,
     cancel::Flag,
+    clock::{self, Clock},
     conversation::Status,
     conversation::ToolResult,
     executor::{ShellCall, execute},
 };
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{ffi::OsString, path::Path};
+use support::tempdir;
 
 /// Runs `command` and reports it as tool-N.bin, with the output in memory.
 fn run(command: &str, timeout_s: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
@@ -27,22 +31,36 @@ fn run_in(
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
+    run_with(Path::new("/bin/sh"), command, cwd, timeout_s, bounds, flag)
+}
+fn run_with(
+    shell: &Path,
+    command: &str,
+    cwd: &Path,
+    timeout_s: u32,
+    bounds: (usize, usize),
+    flag: &Flag,
+) -> (ToolResult, String) {
     let call = ShellCall {
         tool_call_id: "call".into(),
         command: command.into(),
         description: String::new(),
         cwd: cwd.into(),
-        shell: Path::new("/bin/sh").into(),
+        shell: shell.into(),
         timeout_s,
     };
     let mut output = Vec::new();
+    // A test clock the command moves through `LH_CLOCK`.
+    let dir = tempdir();
+    let file = dir.path().join("clock");
     // The executor clears the environment; awk and sleep need PATH, which the
     // lh passes in real runs.
-    let environment = [(
-        OsString::from("PATH"),
-        std::env::var_os("PATH").unwrap_or_default(),
-    )];
-    let run = execute(&call, &environment, &mut output, bounds, flag).unwrap();
+    let environment = [
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        (OsString::from(clock::VARIABLE), file.clone().into()),
+    ];
+    let clock = Clock::test(Some(file));
+    let run = execute(&call, &environment, &mut output, bounds, flag, &clock).unwrap();
     assert_eq!(output.len(), run.total);
     run.report(&call, "tool-N.bin")
 }
@@ -57,7 +75,12 @@ fn output_exit_timeout_and_limit() {
             1024,
             Status::Exited,
         ),
-        ("while :; do :; done", 1, 1024, Status::Timeout),
+        (
+            "echo 1000 > \"$LH_CLOCK\"; while :; do :; done",
+            1,
+            1024,
+            Status::Timeout,
+        ),
         (
             "while :; do printf 0123456789; done",
             1,
@@ -85,6 +108,19 @@ fn output_exit_timeout_and_limit() {
     }
 }
 #[test]
+fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
+    let flag = Flag::new(false);
+    // Stopped is not exited; at the limit, CONT lets the TERM through.
+    let (result, text) = run(
+        "trap 'printf bye; exit 0' TERM; echo 1000 > \"$LH_CLOCK\"; kill -STOP $$",
+        1,
+        1024,
+        &flag,
+    );
+    assert_eq!(result.status, Status::Timeout, "{text:?} {result:?}");
+    assert!(text.ends_with("bye"), "{text:?}");
+}
+#[test]
 fn a_missing_cwd_is_named() {
     let flag = Flag::new(false);
     let missing = std::env::temp_dir().join("lh-missing-cwd");
@@ -92,6 +128,17 @@ fn a_missing_cwd_is_named() {
     assert_eq!(result.status, Status::SpawnFailed);
     let note = format!("\ncwd {} is not a directory", missing.display());
     assert_eq!(text, "the shell failed to start".to_owned() + &note);
+}
+#[test]
+fn a_shell_that_cannot_start_says_why() {
+    let flag = Flag::new(false);
+    let cwd = std::env::temp_dir();
+    // A directory exists but cannot be executed.
+    let (result, text) = run_with(&cwd, "pwd", &cwd, 1, (1024, 1024), &flag);
+    assert_eq!(result.status, Status::SpawnFailed);
+    let (first, reason) = text.split_once('\n').unwrap();
+    assert_eq!(first, "the shell failed to start");
+    assert!(reason.contains("os error"), "{text:?}");
 }
 #[test]
 fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
@@ -111,6 +158,10 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let omitted = 9000 - head.len() - tail.len();
     let gap = format!("\n[{omitted} bytes omitted; full output in {full}]\n");
     assert_eq!(text, format!("exit 0\n\n{head}{gap}{tail}"));
+    // 300 of them fit, though the head ends inside one.
+    let fits = r#"awk 'BEGIN { for (i = 0; i < 300; i++) printf "\342\202\254" }'"#;
+    let (_, text) = run(fits, 1024);
+    assert_eq!(text, format!("exit 0\n\n{}", "€".repeat(300)));
     // Lines are cut at line ends, and counted.
     let (_, text) = run("seq 1 10000", 1024);
     let (_, output) = text.split_once("\n\n").unwrap();
@@ -135,7 +186,10 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
 }
 #[test]
 fn key_command_prints_one_valid_key_or_fails() {
-    let key = |command: &str| command_key(command, &Flag::new(false));
+    let dir = tempdir();
+    let file = dir.path().join("clock");
+    let clock = Clock::test(Some(file.clone()));
+    let key = |command: &str| command_key(command, &Flag::new(false), &clock);
     assert_eq!(
         key("printf 'synthetic-key\\n'; echo noise >&2").unwrap(),
         "synthetic-key"
@@ -148,10 +202,9 @@ fn key_command_prints_one_valid_key_or_fails() {
     ] {
         assert!(key(bad).is_err(), "{bad}");
     }
-    let started = std::time::Instant::now();
-    assert_eq!(
-        command_key("sleep 5", &Flag::new(true)).unwrap_err().name(),
-        "Cancelled"
-    );
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // A minute is the limit.
+    let late = format!("echo 60000 > '{}'; exec sleep 600", file.display());
+    assert_eq!(key(&late).unwrap_err().name(), "ApiKeyCommandFailed");
+    let cancelled = command_key("sleep 600", &Flag::new(true), &clock);
+    assert_eq!(cancelled.unwrap_err().name(), "Cancelled");
 }

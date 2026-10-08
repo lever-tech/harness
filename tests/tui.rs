@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::process::CommandExt,
+    os::unix::{ffi::OsStringExt, process::CommandExt},
     path::Path,
     process::{Child, Stdio},
     thread,
@@ -126,7 +126,7 @@ impl Pty {
     }
     /// Wait for `text` after the last match and move past it.
     fn until(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
             if let Some(end) = find(&self.output[self.mark..], text) {
@@ -141,20 +141,9 @@ impl Pty {
             thread::sleep(Duration::from_millis(10));
         }
     }
-    /// Wait for `done`, then match only output that comes after it.
-    fn after(&mut self, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while !done() {
-            self.read();
-            assert!(Instant::now() < deadline, "condition not met");
-            thread::sleep(Duration::from_millis(10));
-        }
-        self.read();
-        self.mark = self.output.len();
-    }
     /// Wait until the latest complete redraw shows no running turn.
     fn idle(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
             let frame = self.output.rsplit("\x1b[?25l").next().unwrap_or("");
@@ -204,7 +193,7 @@ impl Pty {
     /// Wait for exit and return the code. Terminal restoration is not implied:
     /// a failure before raw mode never changed it.
     fn wait_code(&mut self) -> i32 {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -220,7 +209,7 @@ impl Drop for Pty {
     fn drop(&mut self) {
         let _ = self.child.kill();
         // A process exits only once its terminal output is read.
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + support::HANG;
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             self.read();
             thread::sleep(Duration::from_millis(10));
@@ -270,6 +259,17 @@ fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
     )
 }
 
+/// A pipe a command waits on: `cat gate`, run in `dir`, ends once [`open`]
+/// is called.
+fn gate(dir: &Path) {
+    let path = std::ffi::CString::new(dir.join("gate").into_os_string().into_vec()).unwrap();
+    // SAFETY: a valid C string and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+fn open(dir: &Path) {
+    fs::write(dir.join("gate"), "").unwrap();
+}
+
 fn batch(commands: &[(&str, &str)]) -> Vec<u8> {
     let calls: Vec<_> = commands.iter().enumerate().map(|(index, (id, command))| {
         json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":json!({"command":command,"timeout_s":2}).to_string()}})
@@ -280,14 +280,12 @@ fn batch(commands: &[(&str, &str)]) -> Vec<u8> {
         ]) + "data: [DONE]\n\n"),
     )
 }
-/// The local date the UI shows for now, from the same `libc` call.
+/// The local date the UI shows for a session the test clock started, from
+/// the same `libc` call.
 fn today() -> String {
     // SAFETY: localtime_r writes the broken-down time it is given.
     unsafe {
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as libc::time_t;
+        let seconds = (lh::clock::TEST_START_MS / 1000) as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
         assert!(!libc::localtime_r(&raw const seconds, &mut tm).is_null());
         format!(
@@ -374,18 +372,16 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     tui.until("? mkdir once");
     tui.until("timeout 2s");
     tui.until("y runs it once");
-    // Paste and keys typed right after the question cannot answer it.
-    tui.send(b"\x1b[200~y\r\x1b[201~y");
-    thread::sleep(Duration::from_millis(200));
-    assert!(!tmp.path().join("once").exists());
     let path = session_path(tmp.path());
     assert!(!path.join("tool-0.bin").exists());
     assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
-    thread::sleep(Duration::from_millis(600));
+    // A key counts once the question has stood a moment; the unit tests show
+    // that typing and pastes before then do not.
+    support::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"y");
-    // Redraws each second repeat the first question: match only what
-    // follows the run.
-    tui.after(|| tmp.path().join("once").is_dir());
+    // Redraws repeat the first question until the call is done: match the
+    // second one only after the line of the finished call.
+    tui.until(":tool 0 mkdir once");
     tui.until("? mkdir once");
     assert!(tmp.path().join("once").is_dir());
     assert!(path.join("tool-0.bin").is_file());
@@ -397,11 +393,11 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
         log(&path).iter().filter(|v| v["type"] == "policy").count(),
         1
     );
-    thread::sleep(Duration::from_millis(600));
+    support::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"n");
     tui.until("$ mkdir once  not run: the user declined");
     tui.until("? touch never");
-    thread::sleep(Duration::from_millis(600));
+    support::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"n");
     tui.until("approval completed");
     tui.idle();
@@ -646,18 +642,20 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
 fn a_prompt_sent_while_a_command_runs_joins_the_turn_at_its_next_request() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
-        batch(&[("one", "sleep 1")]),
+        batch(&[("one", "cat gate")]),
         chat(None, "after the queue"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
+    gate(tmp.path());
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.send(b"first\r");
-    tui.until("$ sleep 1");
+    tui.until("$ cat gate");
     // Enter while the command runs keeps the prompt and shows it waiting.
     tui.send(b"second\r");
     tui.until("» second");
     // The turn takes it once the command is done, and answers it.
+    open(tmp.path());
     tui.until("› second");
     tui.until("after the queue");
     tui.idle();
@@ -677,9 +675,10 @@ fn a_prompt_sent_while_a_command_runs_joins_the_turn_at_its_next_request() {
 
 #[test]
 fn a_prompt_sent_while_the_model_writes_goes_on_in_the_same_turn() {
-    use std::{io::Write, net::TcpListener, thread, time::Duration};
+    use std::{io::Write, net::TcpListener, sync::mpsc, thread};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (queued, wait) = mpsc::channel();
     let serving = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         support::read_request(&mut socket);
@@ -695,9 +694,11 @@ fn a_prompt_sent_while_the_model_writes_goes_on_in_the_same_turn() {
             body.len()
         );
         socket.write_all(head.as_bytes()).unwrap();
-        for _ in 0..3 {
+        socket.write_all(piece.as_bytes()).unwrap();
+        // The rest of the reply comes once the prompt waits for it.
+        wait.recv().unwrap();
+        for _ in 1..3 {
             socket.write_all(piece.as_bytes()).unwrap();
-            thread::sleep(Duration::from_millis(300));
         }
         socket.write_all(&end).unwrap();
         drop(socket);
@@ -715,6 +716,7 @@ fn a_prompt_sent_while_the_model_writes_goes_on_in_the_same_turn() {
     // Sent while the reply streams: it waits, then goes on in this turn.
     tui.send(b"second\r");
     tui.until("» second");
+    queued.send(()).unwrap();
     tui.until("› second");
     tui.idle();
     tui.send(b"\x04");
@@ -757,7 +759,6 @@ fn cancellation_and_sigterm_join_work_and_restore_terminal() {
         tui.until(&ready());
         tui.send(b"wait\r");
         tui.until("$ sleep 10");
-        thread::sleep(Duration::from_millis(100));
         if signal {
             // SAFETY: the test owns this exact unreaped child PID.
             let result = unsafe { libc::kill(tui.child.id() as i32, libc::SIGTERM) };
@@ -1199,18 +1200,20 @@ fn sessions_resume_and_session_id_use_the_recorded_directory() {
 fn a_name_can_be_given_while_a_call_runs() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
-        batch(&[("one", "sleep 2")]),
+        batch(&[("one", "cat gate")]),
         chat(None, "after the call"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
+    gate(tmp.path());
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.send(b"run it\r");
     // The call is running: `:name` is not a change the turn holds.
-    tui.until("$ sleep 2");
+    tui.until("$ cat gate");
     tui.send(b":name during\r");
     tui.until(&format!("\x1b]2;{NAME} · during\x07"));
     tui.until("name during");
+    open(tmp.path());
     tui.until("after the call");
     tui.send(b"\x04");
     tui.finish(0);
@@ -1294,6 +1297,10 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
         today()
     ));
     picker.idle();
+    // A name waiting for the unsaved session stays with it: resuming
+    // another does not rename that one.
+    picker.send(b":name stray\r");
+    picker.until("name stray");
     // Resuming keeps the name: a second name on it replaces the first.
     picker.send(b":resume 1\r");
     // The resumed session's name is back in the title and the badge.

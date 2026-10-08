@@ -5,7 +5,8 @@ use super::input::{Code, Key};
 use crate::error::{Error, Result};
 use std::collections::VecDeque;
 
-pub const INPUT_LIMIT: usize = 256 * 1024;
+/// The prompt is sent whole, so it is bounded like a sent one.
+pub const INPUT_LIMIT: usize = crate::conversation::PROMPT_LIMIT;
 const HISTORY_LIMIT: usize = 1024 * 1024;
 /// Changes undo keeps, and the text they remember; the oldest go first. The
 /// budget holds the largest change a prompt can make, so the newest step is
@@ -188,6 +189,7 @@ impl Prompt {
         self.redo.push(change);
         self.run = None;
         self.recall = None;
+        self.invariants();
     }
     /// Put back what was taken back, if anything.
     pub fn redo(&mut self) {
@@ -199,6 +201,7 @@ impl Prompt {
         self.undo.push(change);
         self.run = None;
         self.recall = None;
+        self.invariants();
     }
     /// One typed character, joining the run of typing before it.
     fn type_text(&mut self, text: &str) -> Result<()> {
@@ -270,6 +273,7 @@ impl Prompt {
         }
         self.trim();
         self.run = run;
+        self.invariants();
     }
     /// Keep the newest changes within the limits: the oldest go first, and
     /// the newest stays even when alone it is past the byte budget.
@@ -285,6 +289,15 @@ impl Prompt {
     fn focus(&mut self, at: usize) {
         self.cursor = at;
         self.run = None;
+        self.invariants();
+    }
+    /// What every change keeps true, checked in debug builds.
+    fn invariants(&self) {
+        debug_assert!(self.text.is_char_boundary(self.cursor));
+        let held = self.undo.iter().map(Change::bytes).sum::<usize>();
+        debug_assert_eq!(self.undo_bytes, held);
+        debug_assert!(self.undo.len() <= UNDO_STEPS);
+        debug_assert!(self.undo_bytes <= UNDO_BYTES || self.undo.len() == 1);
     }
 
     /// One editing key. Enter here is a newline; sending is the caller's.
@@ -403,6 +416,11 @@ impl Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Rng, fuzz};
+    use std::{
+        collections::HashSet,
+        hash::{BuildHasher, RandomState},
+    };
 
     fn at(text: &str) -> Prompt {
         Prompt {
@@ -709,5 +727,240 @@ mod tests {
         assert_eq!(prompt.text, "sent");
         press(&mut prompt, Code::Down);
         assert_eq!(prompt.text, "draft");
+    }
+
+    /// The text and cursor as characters: what the plain keys must do.
+    struct Model {
+        chars: Vec<char>,
+        cursor: usize,
+    }
+    impl Model {
+        fn of(prompt: &Prompt) -> Self {
+            Self {
+                chars: prompt.text.chars().collect(),
+                cursor: prompt.text[..prompt.cursor].chars().count(),
+            }
+        }
+        fn line_start(&self) -> usize {
+            let before = self.chars[..self.cursor].iter().rposition(|&c| c == '\n');
+            before.map_or(0, |i| i + 1)
+        }
+        fn line_end(&self) -> usize {
+            let after = self.chars[self.cursor..].iter().position(|&c| c == '\n');
+            after.map_or(self.chars.len(), |i| self.cursor + i)
+        }
+        fn word_start(&self) -> usize {
+            let mut at = self.cursor;
+            while at > 0 && self.chars[at - 1].is_whitespace() {
+                at -= 1;
+            }
+            while at > 0 && !self.chars[at - 1].is_whitespace() {
+                at -= 1;
+            }
+            at
+        }
+        fn remove(&mut self, start: usize, end: usize) {
+            self.chars.drain(start..end);
+            self.cursor = start;
+        }
+        fn insert(&mut self, text: &str) {
+            let chars: Vec<char> = text.chars().collect();
+            let at = self.cursor;
+            self.cursor += chars.len();
+            self.chars.splice(at..at, chars);
+        }
+    }
+    fn text(rng: &mut Rng) -> String {
+        let parts = ["a", " ", "é", "😀", "\n", "\t", "\r\n", "\x1b[A", "word "];
+        (0..rng.below(6)).map(|_| *rng.pick(&parts)).collect()
+    }
+    /// A random boundary in `prompt`.
+    fn boundary(rng: &mut Rng, prompt: &Prompt) -> usize {
+        let mut at = rng.below(prompt.text.len() + 1);
+        while !prompt.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+    fn check(prompt: &Prompt) {
+        assert!(prompt.text.is_char_boundary(prompt.cursor));
+        let held: usize = prompt.undo.iter().map(Change::bytes).sum();
+        assert_eq!(prompt.undo_bytes, held);
+        assert!(prompt.undo.len() <= UNDO_STEPS);
+        assert!(prompt.undo_bytes <= UNDO_BYTES || prompt.undo.len() == 1);
+    }
+
+    /// Random keys and edits do what plain editing means, keep the undo
+    /// accounts, and undo only ever returns to text the prompt held.
+    #[test]
+    fn random_edits_match_a_model_and_undo_back() {
+        fuzz(300, |rng| {
+            let mut prompt = Prompt::default();
+            // The texts since the last send, hashed: undo may return to any.
+            let state = RandomState::new();
+            let hash = |text: &str| state.hash_one(text);
+            let mut seen = HashSet::from([hash("")]);
+            let mut large = false;
+            for _ in 0..rng.below(80) {
+                let mut model = Model::of(&prompt);
+                let (len, chars) = (model.chars.len(), model.cursor);
+                let mut modeled = true;
+                let key = |prompt: &mut Prompt, code, control, shift| {
+                    let key = Key {
+                        control,
+                        shift,
+                        ..Key::new(code)
+                    };
+                    // Only typing can fail, and only past the limit.
+                    let typed = match code {
+                        Code::Char(ch) if !control => ch.len_utf8(),
+                        Code::Enter | Code::Tab => 1,
+                        _ => 0,
+                    };
+                    let fits = prompt.text.len() + typed <= INPUT_LIMIT;
+                    assert_eq!(prompt.key(key).is_ok(), fits);
+                    fits
+                };
+                let op = rng.below(24);
+                match op {
+                    0..=5 => {
+                        let ch = *rng.pick(&['a', ' ', 'é', '😀', 'Z']);
+                        if key(&mut prompt, Code::Char(ch), false, false) {
+                            model.insert(&ch.to_string());
+                        }
+                    }
+                    6 => {
+                        if key(&mut prompt, Code::Enter, false, false) {
+                            model.insert("\n");
+                        }
+                    }
+                    7 => {
+                        if key(&mut prompt, Code::Tab, false, false) {
+                            model.insert("\t");
+                        }
+                    }
+                    8 => {
+                        key(&mut prompt, Code::Backspace, false, false);
+                        if chars > 0 {
+                            model.remove(chars - 1, chars);
+                        }
+                    }
+                    9 => {
+                        key(&mut prompt, Code::Delete, false, false);
+                        if chars < len {
+                            model.chars.remove(chars);
+                        }
+                    }
+                    10 => {
+                        key(&mut prompt, Code::Left, false, false);
+                        model.cursor = chars.saturating_sub(1);
+                    }
+                    11 => {
+                        key(&mut prompt, Code::Right, false, false);
+                        model.cursor = (chars + 1).min(len);
+                    }
+                    12 => {
+                        let (code, control) =
+                            *rng.pick(&[(Code::Home, false), (Code::Char('a'), true)]);
+                        key(&mut prompt, code, control, false);
+                        model.cursor = model.line_start();
+                    }
+                    13 => {
+                        key(&mut prompt, Code::End, false, false);
+                        model.cursor = model.line_end();
+                    }
+                    14 => {
+                        key(&mut prompt, Code::Char('u'), true, false);
+                        model.remove(model.line_start(), chars);
+                    }
+                    15 => {
+                        key(&mut prompt, Code::Char('w'), true, false);
+                        model.remove(model.word_start(), chars);
+                    }
+                    16 => {
+                        let code = *rng.pick(&[Code::Up, Code::Down]);
+                        key(&mut prompt, code, false, false);
+                        modeled = false;
+                    }
+                    17 | 18 => {
+                        let redo = rng.chance(40);
+                        key(&mut prompt, Code::Char('z'), true, redo);
+                        assert!(seen.contains(&hash(&prompt.text)), "{:?}", prompt.text);
+                        modeled = false;
+                    }
+                    19 => {
+                        let text = if rng.chance(5) {
+                            large = true;
+                            "x".repeat(rng.range(INPUT_LIMIT - 8..=INPUT_LIMIT))
+                        } else {
+                            text(rng)
+                        };
+                        let cleaned = clean(&text);
+                        let fits = prompt.text.len() + cleaned.len() <= INPUT_LIMIT;
+                        assert_eq!(prompt.insert(&text).is_ok(), fits);
+                        if fits {
+                            model.insert(&cleaned);
+                        }
+                    }
+                    20 => {
+                        let (a, b) = (boundary(rng, &prompt), boundary(rng, &prompt));
+                        let (start, end) = (a.min(b), a.max(b));
+                        let count = |at: usize| prompt.text[..at].chars().count();
+                        let range = count(start)..count(end);
+                        let text = text(rng);
+                        prompt.splice(start, end, &text).unwrap();
+                        // Replacing nothing with nothing is no change.
+                        if !(range.is_empty() && clean(&text).is_empty()) {
+                            model.cursor = range.start + clean(&text).chars().count();
+                            model.chars.splice(range, clean(&text).chars());
+                        }
+                    }
+                    21 => {
+                        let text = text(rng);
+                        match rng.below(3) {
+                            0 => prompt.set(text.clone()),
+                            1 => prompt.replace(text.clone()),
+                            _ => prompt.remember(&text),
+                        }
+                        modeled = false;
+                    }
+                    22 => {
+                        prompt.sent();
+                        seen = HashSet::from([hash("")]);
+                        large = false;
+                        modeled = false;
+                    }
+                    _ => {
+                        // Taking back some steps and putting them back
+                        // leaves the text as it was.
+                        let text = prompt.text.clone();
+                        let steps = rng.below(prompt.undo.len() + 1);
+                        (0..steps).for_each(|_| prompt.undo());
+                        (0..steps).for_each(|_| prompt.redo());
+                        assert_eq!(prompt.text, text);
+                        modeled = false;
+                    }
+                }
+                check(&prompt);
+                if modeled {
+                    let model_text: String = model.chars.iter().collect();
+                    assert_eq!(prompt.text, model_text, "op {op}");
+                    let cursor = prompt.text[..prompt.cursor].chars().count();
+                    assert_eq!(cursor, model.cursor, "op {op}: {:?}", prompt.text);
+                }
+                seen.insert(hash(&prompt.text));
+            }
+            // With nothing trimmed, undo goes back to the empty prompt, and
+            // redo all the way forward again.
+            let text = prompt.text.clone();
+            let steps = prompt.undo.len();
+            (0..steps).for_each(|_| prompt.undo());
+            if !large {
+                assert_eq!(prompt.text, "");
+            }
+            (0..steps).for_each(|_| prompt.redo());
+            assert_eq!(prompt.text, text);
+            check(&prompt);
+        });
     }
 }

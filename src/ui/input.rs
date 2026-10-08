@@ -5,7 +5,7 @@
 use crate::error::{Error, Result};
 use std::time::Duration;
 
-/// Pastes longer than this arrive in several parts.
+/// A longer paste is dropped whole.
 const PASTE_LIMIT: usize = 1024 * 1024;
 const PASTE_END: &[u8] = b"\x1b[201~";
 /// A control sequence longer than this is garbage.
@@ -64,13 +64,16 @@ impl Key {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
     Key(Key),
-    Paste(String),
+    /// Pasted text, or `None` for a paste over the limit.
+    Paste(Option<String>),
 }
 
 #[derive(Default)]
 pub struct Decoder {
     bytes: Vec<u8>,
     pasting: bool,
+    /// The current paste went over the limit.
+    dropping: bool,
 }
 enum Step {
     Key(Key, usize),
@@ -112,25 +115,21 @@ impl Decoder {
             }
         }
     }
-    /// Pasted text up to its end mark, or a long paste's first part.
+    /// Pasted text once its end mark arrives. Past the limit, the bytes go
+    /// as they come, all but a possible start of the end mark.
     fn paste(&mut self) -> Option<Input> {
-        let (cut, skip) = match find(&self.bytes, PASTE_END) {
-            Some(at) => {
-                self.pasting = false;
-                (at, PASTE_END.len())
+        let Some(at) = find(&self.bytes, PASTE_END) else {
+            if self.bytes.len() > PASTE_LIMIT {
+                self.dropping = true;
+                self.bytes.drain(..self.bytes.len() - (PASTE_END.len() - 1));
             }
-            None if self.bytes.len() > PASTE_LIMIT => {
-                // Keep a partial end mark and never split a character.
-                let mut cut = self.bytes.len() - (PASTE_END.len() - 1);
-                while cut > 0 && self.bytes[cut] & 0xc0 == 0x80 {
-                    cut -= 1;
-                }
-                (cut, 0)
-            }
-            None => return None,
+            debug_assert!(self.bytes.len() <= PASTE_LIMIT);
+            return None;
         };
-        let text = String::from_utf8_lossy(&self.bytes[..cut]).into_owned();
-        self.bytes.drain(..cut + skip);
+        self.pasting = false;
+        let text = (!std::mem::take(&mut self.dropping))
+            .then(|| String::from_utf8_lossy(&self.bytes[..at]).into_owned());
+        self.bytes.drain(..at + PASTE_END.len());
         Some(Input::Paste(text))
     }
 }
@@ -320,6 +319,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Rng, fuzz};
 
     fn decode(bytes: &[u8]) -> Vec<Input> {
         let mut decoder = Decoder::default();
@@ -433,7 +433,7 @@ mod tests {
             decode(b"a\x1b[200~y\r\x1b[A\x1b[201~y"),
             [
                 Input::Key(Key::new(Code::Char('a'))),
-                Input::Paste("y\r\x1b[A".into()),
+                Input::Paste(Some("y\r\x1b[A".into())),
                 Input::Key(Key::new(Code::Char('y'))),
             ]
         );
@@ -444,17 +444,183 @@ mod tests {
         decoder.push(b"lo\x1b[20");
         assert_eq!(decoder.next(true), None);
         decoder.push(b"1~");
-        assert_eq!(decoder.next(false), Some(Input::Paste("hello".into())));
+        assert_eq!(
+            decoder.next(false),
+            Some(Input::Paste(Some("hello".into())))
+        );
         let mut decoder = Decoder::default();
-        let long = "é".repeat(PASTE_LIMIT);
+        let fits = "é".repeat(PASTE_LIMIT / 2);
         decoder.push(b"\x1b[200~");
-        decoder.push(long.as_bytes());
+        decoder.push(fits.as_bytes());
         decoder.push(PASTE_END);
-        let mut parts = String::new();
-        while let Some(input) = decoder.next(false) {
-            let Input::Paste(text) = input else { panic!() };
-            parts.push_str(&text);
+        assert_eq!(decoder.next(false), Some(Input::Paste(Some(fits))));
+    }
+
+    #[test]
+    fn a_paste_over_the_limit_is_dropped_whole() {
+        let mut decoder = Decoder::default();
+        decoder.push(b"\x1b[200~");
+        // Continuation bytes alone: nothing to split between.
+        for _ in 0..3 {
+            decoder.push(&[0x80; PASTE_LIMIT]);
+            assert_eq!(decoder.next(false), None);
+            assert!(decoder.bytes.len() <= PASTE_LIMIT, "memory stays bounded");
         }
-        assert_eq!(parts, long, "parts split between characters");
+        decoder.push(b"\x1b[20");
+        assert_eq!(decoder.next(false), None);
+        decoder.push(b"1~a");
+        assert_eq!(decoder.next(false), Some(Input::Paste(None)));
+        assert_eq!(
+            decoder.next(false),
+            Some(Input::Key(Key::new(Code::Char('a'))))
+        );
+        decoder.push(b"\x1b[200~b\x1b[201~");
+        assert_eq!(
+            decoder.next(false),
+            Some(Input::Paste(Some("b".into()))),
+            "the next one is new"
+        );
+    }
+
+    /// A random input and one of the ways a terminal may send it. A lone
+    /// Esc is left out: only the time after it tells it from Alt.
+    fn input(rng: &mut Rng) -> (Input, Vec<u8>) {
+        let modifiers = rng.range(1..=8) as u32;
+        let kitty = |code: u32| format!("\x1b[{code};{modifiers}u").into_bytes();
+        let codes = [
+            (Code::Enter, b"\r", 13),
+            (Code::Tab, b"\t", 9),
+            (Code::Backspace, b"\x7f", 127),
+        ];
+        let named = [
+            (Code::Up, 'A'),
+            (Code::Down, 'B'),
+            (Code::Right, 'C'),
+            (Code::Left, 'D'),
+            (Code::Home, 'H'),
+            (Code::End, 'F'),
+        ];
+        let ch = *rng.pick(&['a', 'Z', '[', 'O', '~', 'é', '€', '😀']);
+        let key = |key: Key| Input::Key(key);
+        match rng.below(8) {
+            0 => {
+                let shift = ch.is_uppercase();
+                (
+                    key(Key {
+                        shift,
+                        ..Key::new(Code::Char(ch))
+                    }),
+                    ch.to_string().into_bytes(),
+                )
+            }
+            1 => (
+                key(Key::new(Code::Char(ch)).with(modifiers)),
+                kitty(ch as u32),
+            ),
+            2 => {
+                let (code, byte, number) = *rng.pick(&codes);
+                match rng.chance(50) {
+                    true => (key(Key::new(code)), byte.to_vec()),
+                    false => (key(Key::new(code).with(modifiers)), kitty(number)),
+                }
+            }
+            3 => (key(Key::new(Code::Esc).with(modifiers)), kitty(27)),
+            4 => {
+                let (code, last) = *rng.pick(&named);
+                let bytes = match rng.below(3) {
+                    0 => format!("\x1b[{last}"),
+                    1 if !matches!(code, Code::Home | Code::End) => format!("\x1bO{last}"),
+                    _ => format!("\x1b[1;{modifiers}{last}"),
+                };
+                let modifiers = if bytes.contains(';') { modifiers } else { 1 };
+                (key(Key::new(code).with(modifiers)), bytes.into_bytes())
+            }
+            5 => {
+                let letter = *rng.pick(b"acuz");
+                (
+                    key(Key::control(char::from(letter))),
+                    vec![letter - b'a' + 1],
+                )
+            }
+            6 => {
+                let ch = *rng.pick(&['a', 'Z', '~', 'é']);
+                let alt = Key {
+                    alt: true,
+                    shift: ch.is_uppercase(),
+                    ..Key::new(Code::Char(ch))
+                };
+                (key(alt), format!("\x1b{ch}").into_bytes())
+            }
+            _ => {
+                let parts = ["a", "é", "\r\n", "\x1b", "\x1b[A", "\x1b[20", "\x1b[200~"];
+                let text: String = (0..rng.below(6)).map(|_| *rng.pick(&parts)).collect();
+                let bytes = [b"\x1b[200~", text.as_bytes(), PASTE_END].concat();
+                (Input::Paste(Some(text)), bytes)
+            }
+        }
+    }
+    /// Pushes `bytes` in random pieces, taking every input as it completes.
+    fn feed(rng: &mut Rng, bytes: &[u8]) -> Vec<Input> {
+        let mut decoder = Decoder::default();
+        let mut inputs = Vec::new();
+        for piece in rng.split(bytes, 9) {
+            decoder.push(piece);
+            let end = rng.chance(5);
+            inputs.extend(std::iter::from_fn(|| decoder.next(end)));
+            let limit = if decoder.pasting {
+                PASTE_LIMIT
+            } else {
+                SEQUENCE_LIMIT
+            };
+            assert!(decoder.bytes.len() <= limit);
+            assert!(!end || decoder.pasting || decoder.bytes.is_empty());
+        }
+        inputs.extend(std::iter::from_fn(|| decoder.next(true)));
+        inputs
+    }
+
+    #[test]
+    fn random_inputs_in_any_pieces_decode_back() {
+        fuzz(2000, |rng| {
+            let (mut inputs, mut bytes) = (Vec::new(), Vec::new());
+            for _ in 0..rng.below(8) {
+                let (input, encoded) = input(rng);
+                inputs.push(input);
+                bytes.extend(encoded);
+            }
+            // Input that stopped may end in a lone Esc.
+            if rng.chance(20) {
+                inputs.push(Input::Key(Key::new(Code::Esc)));
+                bytes.push(0x1b);
+            }
+            let mut decoder = Decoder::default();
+            let mut got = Vec::new();
+            for piece in rng.split(&bytes, 9) {
+                decoder.push(piece);
+                got.extend(std::iter::from_fn(|| decoder.next(false)));
+            }
+            got.extend(std::iter::from_fn(|| decoder.next(true)));
+            assert_eq!(got, inputs, "{:?}", String::from_utf8_lossy(&bytes));
+        });
+    }
+    #[test]
+    fn random_bytes_never_panic_and_stay_bounded() {
+        fuzz(2000, |rng| {
+            let mut bytes = rng.bytes(200);
+            if rng.chance(30) {
+                let at = rng.below(bytes.len() + 1);
+                bytes.splice(at..at, b"\x1b[200~".iter().copied());
+            }
+            for _ in 0..rng.below(4) {
+                let at = rng.below(bytes.len() + 1);
+                bytes.splice(
+                    at..at,
+                    rng.pick(&[&b"\x1b["[..], b"\x1b", b";", b"1"])
+                        .iter()
+                        .copied(),
+                );
+            }
+            feed(rng, &bytes);
+        });
     }
 }

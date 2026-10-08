@@ -14,6 +14,7 @@ mk fetch          # download dependencies once
 mk                # fmt-check, clippy, test
 mk build          # release build
 mk test-bin       # the binary tests, against target/debug/lh
+mk fuzz           # the seeded tests, 20 times over on new seeds
 mk run -- ARGS    # run lh
 nix build         # the binary, at result/bin/lh
 nix run -- ARGS   # run it without installing
@@ -22,8 +23,21 @@ nix build .#tests # the same build, running the suite with it
 
 `mk test-bin` runs the binary tests against `target/debug/lh`, and
 `LH_BIN=PATH mk test-bin` or
-`LH_BIN=PATH cargo test --offline --test agent --test setup --test tui` against
-another build of lh.
+`LH_BIN=PATH cargo test --offline --test agent --test faults --test setup --test tui`
+against another build of lh.
+
+Parsers, buffers, the session log, and the prompt are tested with random
+input from a seed, checked against a plain model of what should happen;
+`tests/faults.rs` does the same with a provider that fails at random. A test
+tries the same seeds each run. A failure prints `replay: LH_SEED=N cargo test
+NAME`, which runs that case alone; `LH_RUNS=N` tries N times as many new
+seeds.
+
+Tests never wait on real time. `LH_CLOCK=FILE` runs lh on a test clock that
+starts at 2023-11-14 and stands still. It moves only when lh sleeps, which then
+takes no time, or when the number of milliseconds in FILE grows. Shell commands
+inherit the variable, so a test command can move the clock too. Never set it
+outside tests: time limits stop working.
 
 `mk` (`axseem.task`) runs `Taskfile.lua`. A missing tool is a setup gap, not a
 reason to update locks or install globally. Keep flake files tracked by Git. The
@@ -49,9 +63,11 @@ lh auth login --auth-dir DIR       # optional: ChatGPT subscription (experimenta
   output is discarded and one trailing newline is dropped.
   The key is never written to config, sessions, or logs.
 - `auth login` prints a code to enter at the ChatGPT device page; the starter
-  config shows the matching profile. Credentials
+  config shows the matching profile. With `--config FILE`, its `ca_file` and
+  `proxy_env` apply. Credentials
   are unencrypted files; keep `DIR` outside projects. Refresh is locked and
-  saves a marker first: if a refresh ends unclear, log in again. No logout.
+  saves a marker once connected, before the request: if a refresh ends
+  unclear, log in again. No logout.
 
 Providers:
 
@@ -147,7 +163,7 @@ the harness itself defaults to (palette 3, yellow), so it still stands out.
 | Enter / Shift-Enter | Send, or queue while a turn runs / newline |
 | Esc | Edit the conversation and the prompt in `$VISUAL` or `$EDITOR` |
 | Left, Right / Home, End | Move by a character or to the line's start and end |
-| Up, Down | Move between visual lines, then step through sent prompts at the edges |
+| Up, Down | Move between lines, then step through sent prompts at the edges |
 | Backspace, Delete | Delete before, or after, the cursor |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-Z / Ctrl-Shift-Z | Take back the last change to the prompt / put it back |
@@ -189,7 +205,7 @@ holds 64 prompts, 256 KiB in all.
 | `:name [TEXT]` | Name this session (the whole rest of the line), or clear the name |
 | `:profile [TEXT]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
-| `:cd [DIR]` | Move the working directory in place, for later commands and `$./` paths; a path (`/`, `~/`, `./`), folded |
+| `:cd DIR` | Move the working directory in place, for later commands and `$./` paths; a path (`/`, `~/`, `./`), folded |
 | `:resume [N]` | Open session N, or list the 64 newest (`N name id date cwd model`) |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
 | `:compact [TEXT]` | Compact now, with TEXT as the prompt, else the compaction prompt (see Compaction) |
@@ -442,7 +458,10 @@ With `proxy_env`, each variable is read in lowercase, then uppercase. A proxy
 is plain `http://host:port` without credentials (else `InvalidProxy`); HTTPS
 goes through a `CONNECT` tunnel, so the proxy sees the host but not the
 request, and a refused tunnel is `ProxyRefused`. `no_proxy` lists hosts,
-their subdomains, or `*`.
+their subdomains, or `*`; a port on an entry is ignored. A host name that does
+not resolve is `LookupFailed`, a host that does not answer `ConnectFailed`, and
+a certificate the roots (or `ca_file`) do not trust for the host
+`UntrustedCertificate`, which is not retried.
 
 A retry covers a fault that left no reply: a transport error, silence, a
 stream cut before its end, an empty reply, a provider error, HTTP
@@ -455,9 +474,9 @@ starting over; the model sees exactly what the user saw. Stream lines must end
 with LF or CRLF. Each attempt is billed; failed attempts report no usage, so
 recorded cost is then a lower bound.
 No redirects, fallbacks, or model guessing. A failed request's own
-`error.message`, when its JSON body names one, is shown on one bounded line
-and never recorded: a body may echo the request, so it reaches the terminal
-only.
+`error.message`, from its JSON body or from an error event in the stream, is
+shown on one bounded line and never recorded: it may echo the request, so it
+reaches the terminal only.
 
 ## Policy and execution
 
@@ -485,7 +504,8 @@ When a command ends or is stopped, its process group gets TERM, then KILL after
 Output goes to private `tool-N.bin` files. The model reads plain text: a line
 that says what happened (`exit 1`, `killed by signal 9`, `not run: denied by
 policy`, ...), notes, a blank line, and the output. Notes say what to do next:
-the time limit after a timeout, a `cwd` that is not a directory, not to work
+the time limit after a timeout, a `cwd` that is not a directory or the
+system's reason when the shell did not start, not to work
 around a denial or a declined call, that the turn stopped before a call ran, and
 when the output was not UTF-8 (then shown with U+FFFD). Output longer than the
 profile's `command_output_bytes` keeps its first quarter and the rest from its
@@ -506,8 +526,8 @@ that end the turn, is the summary. Then an edit deletes everything but the
 system prompt, the compaction prompt, and the summary: your messages and
 earlier summaries go too, so each summary must stand alone. The harness adds
 no text of its own. Nothing is erased from the log, so the prompt can point
-the model to it. With no user message since the last compaction prompt, there
-is nothing to compact.
+the model to it. With no user message or command result since the last
+compaction prompt, there is nothing to compact.
 
 One bound starts one, on the last response's tokens. Past `compact_threshold`
 a turn compacts once the response that reached it is on record. After a batch
@@ -567,7 +587,7 @@ run, and the `done` line closes the turn with `totals` (`replies`, `calls`,
 `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `cost_usd`, `ms`),
 which only the log carries. Lines written before these fields existed simply
 lack them. When the file reaches 2 MiB it becomes `debug.1.jsonl` and a new
-one starts; turn numbering spans both.
+one starts; turn numbers go on from the last line.
 
 One command per question:
 

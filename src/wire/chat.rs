@@ -22,6 +22,7 @@ pub struct Decoder {
     done: bool,
     usage: Option<Usage>,
     speed: Speed,
+    failure: Option<String>,
 }
 impl Decode for Decoder {
     const LIMIT: usize = 256 * 1024;
@@ -39,6 +40,9 @@ impl Decode for Decoder {
     }
     fn streamed(&self) -> (usize, usize) {
         (self.content.len() + self.arguments, self.reasoning.len())
+    }
+    fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
     fn result(&self) -> Result<ModelResult> {
         if !self.done {
@@ -80,7 +84,8 @@ impl Decoder {
             return Ok(());
         }
         let chunk = json::value(bytes)?;
-        if present(&chunk, "error").is_some() {
+        if let Some(error) = present(&chunk, "error") {
+            self.failure = error["message"].as_str().map(Into::into);
             return Err(Error::new("ProviderError"));
         }
         self.usage(&chunk)?;
@@ -113,29 +118,21 @@ impl Decoder {
             return Ok(());
         };
         let usage = Usage::parse(usage)?;
-        match self.usage {
+        self.usage = Some(match self.usage {
             // Some providers account twice: on the frame that ends the reply
             // and again after it (OpenCode Go). The repeat may fill in a
             // breakdown the first frame left out, such as the cache counts;
             // it may not change a count already reported.
-            Some(first) => {
-                self.usage = Some(first.refine(usage).ok_or(Error::new("InvalidStream"))?);
-                Ok(())
-            }
-            None => {
-                self.usage = Some(usage);
-                Ok(())
-            }
-        }
+            Some(first) => first.refine(usage).ok_or(Error::new("InvalidStream"))?,
+            None => usage,
+        });
+        Ok(())
     }
     fn choice(&mut self, choice: &Value) -> Result<()> {
         let delta = field(choice, "delta")?;
         if !delta.is_object() || optional(delta, "role")?.is_some_and(|v| v != "assistant") {
             return Err(Error::new("InvalidStream"));
         }
-        // Reasoning traces are provider extensions the harness displays, records,
-        // and replays on later requests. They are bounded like content and
-        // tolerated, not rejected, so reasoning-capable providers work.
         if present(delta, "refusal").is_some() {
             return Err(Error::new("ProviderRefusal"));
         }
@@ -143,6 +140,9 @@ impl Decoder {
         if present(delta, "function_call").is_some() {
             return Err(Error::new("UnsupportedResponse"));
         }
+        // Reasoning traces are provider extensions the harness displays, records,
+        // and replays on later requests. They are bounded like content and
+        // tolerated, not rejected, so reasoning-capable providers work.
         append_reasoning(&mut self.reasoning, delta)?;
         if let Some(content) = optional(delta, "content")? {
             append(&mut self.content, content, conversation::TEXT_LIMIT)?;
@@ -173,17 +173,12 @@ impl Decoder {
         }
         self.calls
             .resize_with(self.calls.len().max(index + 1), || None);
-        let (call, long) = self.calls[index].get_or_insert_with(|| {
-            let function = Function::default();
-            let call = Call {
-                id: String::new(),
-                kind: Default::default(),
-                function,
-            };
-            (call, false)
-        });
-        if let Some(id) = optional(value, "id")? {
-            append(&mut call.id, id, 256)?;
+        let (call, long) = self.calls[index].get_or_insert_default();
+        // Some servers repeat the whole id and name on every fragment, so
+        // these replace, as OpenAI's own client does; arguments append. Each
+        // event is bounded, and `Call::validate` checks the final lengths.
+        if let Some(id) = optional(value, "id")?.filter(|id| !id.is_empty()) {
+            call.id = id.into();
         }
         let Some(function) = present(value, "function") else {
             return Ok(());
@@ -192,8 +187,8 @@ impl Decoder {
             return Err(Error::new("InvalidToolCall"));
         }
         let Function { name, arguments } = &mut call.function;
-        if let Some(text) = optional(function, "name")? {
-            append(name, text, 128)?;
+        if let Some(text) = optional(function, "name")?.filter(|name| !name.is_empty()) {
+            *name = text.into();
         }
         // Arguments past the limit are dropped; `repair` replaces them.
         if let Some(text) = optional(function, "arguments")? {
@@ -305,8 +300,7 @@ mod tests {
             Some(Effort::Low),
         )
         .unwrap();
-        let value = body;
-        assert_eq!(value["reasoning_effort"], "low");
+        assert_eq!(body["reasoning_effort"], "low");
         let body = request(
             "m",
             tool(),
@@ -315,8 +309,7 @@ mod tests {
             Some(Effort::Disabled),
         )
         .unwrap();
-        let value = body;
-        assert_eq!(value["reasoning_effort"], "none");
+        assert_eq!(body["reasoning_effort"], "none");
         let body = request("m", tool(), &[message], None, Some(Effort::Default)).unwrap();
         assert!(body.get("reasoning_effort").is_none());
         // No limit is sent unless the profile sets one.
@@ -403,12 +396,33 @@ mod tests {
         );
         let start = format!("They began: \"{}\"", "x".repeat(256));
         assert!(result.replaced[0].1.ends_with(&start));
+        // Fragments may repeat the whole id and name; arguments add up.
+        let calls = json!([
+            call(0, "c", "shell", r#"{"command""#),
+            call(0, "c", "shell", r#":"pwd"}"#),
+            {"index":0,"id":"","function":{"name":"","arguments":""}},
+        ]);
+        let result = decode(calls).unwrap();
+        let got = &result.message.tool_calls[0];
+        let function = &got.function;
+        assert_eq!(
+            (
+                got.id.as_str(),
+                function.name.as_str(),
+                function.arguments.as_str()
+            ),
+            ("c", "shell", r#"{"command":"pwd"}"#)
+        );
         // A call without a usable ID, or one too many, cannot be answered.
         let args = r#"{"command":"pwd"}"#;
         for (calls, error) in [
             (json!([call(0, "", "shell", args)]), "InvalidToolCall"),
             (json!([call(0, "a", "", args)]), "InvalidToolCall"),
             (json!([call(0, "a", "she ll", args)]), "InvalidToolCall"),
+            (
+                json!([call(0, &"a".repeat(257), "shell", args)]),
+                "InvalidToolCall",
+            ),
             (
                 json!([call(0, "a", "shell", args), call(1, "a", "shell", args)]),
                 "DuplicateToolCall",
@@ -536,8 +550,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let value = body;
-        assert_eq!(value["messages"][0]["reasoning"], "thinking more");
+        assert_eq!(body["messages"][0]["reasoning"], "thinking more");
     }
     #[test]
     fn a_semantic_finish_and_a_refusal_are_replies_the_provider_ended() {

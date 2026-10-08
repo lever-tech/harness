@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
+/// Output items of one reply.
+const ITEM_LIMIT: usize = 64;
 /// An output item: streamed until its final form arrives. Only final items
 /// are recorded and run; streamed tool arguments are ignored.
 struct Slot {
@@ -28,8 +30,10 @@ pub struct Decoder {
     retained: usize,
     /// Bytes of tool arguments streamed.
     arguments: usize,
-    done: bool,
     usage: Option<Usage>,
+    /// The reply, set by `response.completed`.
+    reply: Option<(Message, Replaced)>,
+    failure: Option<String>,
 }
 impl Decode for Decoder {
     const LIMIT: usize = REPLAY_LIMIT;
@@ -40,7 +44,7 @@ impl Decode for Decoder {
             return Err(Error::new("InvalidStream"));
         }
         self.data(&value, name)?;
-        Ok(self.done)
+        Ok(self.reply.is_some())
     }
     /// The reasoning is a display-only summary: the item itself stays in the
     /// opaque replay.
@@ -50,16 +54,16 @@ impl Decode for Decoder {
     fn streamed(&self) -> (usize, usize) {
         (self.content.len() + self.arguments, self.reasoning.len())
     }
+    fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
     fn result(&self) -> Result<ModelResult> {
-        if !self.done {
-            // The transport ended without `response.completed`; no terminal
-            // event was seen. Transient, unlike a semantically incomplete
-            // response, so a retry before any output is safe.
-            return Err(Error::new("IncompleteStream"));
-        }
-        let (items, replaced) = self.items()?;
+        // Without `response.completed` no terminal event was seen. Transient,
+        // unlike a semantically incomplete response, so a retry before any
+        // output is safe.
+        let (message, replaced) = self.reply.clone().ok_or(Error::new("IncompleteStream"))?;
         Ok(ModelResult {
-            message: assemble(&items)?,
+            message,
             usage: self.usage,
             speed: Default::default(),
             replaced,
@@ -70,8 +74,19 @@ impl Decoder {
     fn data(&mut self, value: &Value, name: &str) -> Result<()> {
         let started = self.id.is_some();
         match name {
-            "error" | "response.failed" => Err(Error::new("ProviderError")),
+            "error" | "response.failed" => {
+                let error = match name {
+                    "error" => value,
+                    _ => &value["response"]["error"],
+                };
+                self.failure = error["message"].as_str().map(Into::into);
+                Err(Error::new("ProviderError"))
+            }
             "response.incomplete" => Err(Error::new("IncompleteResponse")),
+            // Streamed before the item that holds it.
+            "response.refusal.delta" | "response.refusal.done" => {
+                Err(Error::new("ProviderRefusal"))
+            }
             "response.created" if !started => {
                 self.id = Some(id(field(value, "response")?, "id")?.into());
                 Ok(())
@@ -84,6 +99,10 @@ impl Decoder {
                 self.delta(value, "reasoning")
             }
             "response.completed" => self.completed(field(value, "response")?),
+            // Parts are shown apart, as `summary` joins them on replay.
+            "response.reasoning_summary_part.added" if !self.reasoning.is_empty() => {
+                append(&mut self.reasoning, "\n\n", conversation::TEXT_LIMIT)
+            }
             // Counted only to time the stream: the final item is what runs.
             "response.function_call_arguments.delta" => {
                 self.arguments += value
@@ -156,8 +175,9 @@ impl Decoder {
         {
             return Err(Error::new("IncompleteResponse"));
         }
-        let full = assemble(&self.items()?.0)?;
-        let content = full.content.as_deref().unwrap_or("");
+        let (items, replaced) = self.items()?;
+        let message = assemble(&items)?;
+        let content = message.content.as_deref().unwrap_or("");
         if !self.content.is_empty() && self.content != content {
             return Err(Error::new("ConflictingResponse"));
         }
@@ -165,7 +185,7 @@ impl Decoder {
         if let Some(value) = present(response, "usage") {
             self.usage = Some(Usage::parse(value)?);
         }
-        self.done = true;
+        self.reply = Some((message, replaced));
         Ok(())
     }
     fn streaming(&mut self, value: &Value, id: &str) -> Result<&mut Slot> {
@@ -203,7 +223,7 @@ impl Decoder {
 fn index(value: &Value) -> Result<usize> {
     field(value, "output_index")?
         .as_u64()
-        .filter(|&i| i < 64)
+        .filter(|&i| i < ITEM_LIMIT as u64)
         .map(|i| i as usize)
         .ok_or(Error::new("InvalidResponseIndex"))
 }
@@ -238,7 +258,7 @@ fn output_text(item: &Value, content: &mut String) -> Result<()> {
     Ok(())
 }
 fn assemble(items: &[Value]) -> Result<Message> {
-    if items.len() > 64 || json::encode(&items, REPLAY_LIMIT).is_err() {
+    if !bounded(items) {
         return Err(Error::new("ResponseLimit"));
     }
     let mut message = Message::text(Role::Assistant, String::new());
@@ -335,7 +355,7 @@ pub fn validate_replay(message: &Message) -> Result<()> {
         return Err(Error::new("IncompatibleContinuation"));
     }
     if only_reasoning(&replay.output) {
-        if replay.output.is_empty() || json::encode(&replay.output, REPLAY_LIMIT).is_err() {
+        if replay.output.is_empty() || !bounded(&replay.output) {
             return Err(Error::new("IncompatibleContinuation"));
         }
         return Ok(());
@@ -345,6 +365,9 @@ pub fn validate_replay(message: &Message) -> Result<()> {
         return Err(Error::new("IncompatibleContinuation"));
     }
     Ok(())
+}
+fn bounded(items: &[Value]) -> bool {
+    items.len() <= ITEM_LIMIT && json::encode(&items, REPLAY_LIMIT).is_ok()
 }
 fn only_reasoning(items: &[Value]) -> bool {
     items.iter().all(|item| item["type"] == "reasoning")
@@ -390,8 +413,7 @@ mod tests {
             Some(Effort::High),
         )
         .unwrap();
-        let value = body;
-        assert_eq!(value["reasoning"], json!({"effort": "high"}));
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
         let body = request(
             "m",
             tool(),
@@ -400,11 +422,9 @@ mod tests {
             Some(Effort::Disabled),
         )
         .unwrap();
-        let value = body;
-        assert_eq!(value["reasoning"], json!({"effort": "none"}));
+        assert_eq!(body["reasoning"], json!({"effort": "none"}));
         let body = request("m", tool(), &[message], None, Some(Effort::Default)).unwrap();
-        let value = body;
-        assert!(value.get("reasoning").is_none());
+        assert!(body.get("reasoning").is_none());
     }
     fn stream() -> String {
         let item = json!({"id":"m","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}],"status":"completed"});
@@ -505,6 +525,28 @@ mod tests {
         assert!(request("test", tool(), &[edited_reply], None, None).is_ok());
     }
     #[test]
+    fn summary_parts_stream_apart_as_they_replay() {
+        let part = |n: usize| json!({"type":"response.reasoning_summary_part.added","item_id":"r","output_index":0,"summary_index":n,"part":{"type":"summary_text","text":""}});
+        let delta = |n: usize, text: &str| json!({"type":"response.reasoning_summary_text.delta","item_id":"r","output_index":0,"summary_index":n,"delta":text});
+        let reasoning = json!({"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"one"},{"type":"summary_text","text":"two"}]});
+        let values = [
+            json!({"type":"response.created","response":{"id":"resp"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"r","type":"reasoning","summary":[]}}),
+            part(0),
+            delta(0, "one"),
+            part(1),
+            delta(1, "two"),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        ];
+        let stream: String = values.iter().map(|v| format!("data: {v}\n\n")).collect();
+        let mut d = Decoder::default();
+        feed(&mut d, stream.as_bytes(), 64).unwrap();
+        let replay = Replay {
+            output: vec![reasoning],
+        };
+        assert_eq!(d.shown().1, summary(&replay).unwrap());
+    }
+    #[test]
     fn a_cut_refusal_and_empty_reply_each_carry_their_own_name() {
         let reply = |stream: &str| -> Result<ModelResult> {
             let mut d = Decoder::default();
@@ -543,7 +585,16 @@ mod tests {
                 .name(),
             "IncompleteResponse"
         );
-        // A refusal is final too.
+        // A refusal is final too, streamed or not.
+        assert_eq!(
+            reply(&events(vec![
+                created.clone(),
+                json!({"type":"response.refusal.delta","item_id":"m","output_index":0,"content_index":0,"delta":"no"}),
+            ]))
+            .unwrap_err()
+            .name(),
+            "ProviderRefusal"
+        );
         let refusal = json!([{"type":"refusal","refusal":"no"}]);
         assert_eq!(
             reply(&complete("completed", refusal)).unwrap_err().name(),

@@ -4,9 +4,10 @@ use super::token;
 use crate::{
     base64,
     cancel::{self, Flag},
+    clock::Clock,
     error::{Error, Result},
     file::Store,
-    http::{Client, Request, Response},
+    http::{Client, Request, Response, Unsent},
     json,
 };
 use serde::{Deserialize, Serialize};
@@ -14,13 +15,15 @@ use serde_json::{Value, json};
 use std::{
     io::Write,
     path::Path,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const ISSUER: &str = "https://auth.openai.com";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const RECORD_LIMIT: usize = 32 * 1024;
 const FILE: &str = "credentials.json";
+/// Names this client to the issuer and the backend.
+const ORIGINATOR: &str = "harness";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -55,8 +58,13 @@ impl Record {
         }
         Ok(())
     }
-    pub fn usable(&self) -> Result<bool> {
-        Ok(self.expires_at > now()?.saturating_add(60))
+    /// Whether the token still has a minute left.
+    fn usable(&self, clock: &Clock) -> Result<bool> {
+        let now = clock.wall_ms() / 1000;
+        if now == 0 {
+            return Err(Error::new("InvalidClock"));
+        }
+        Ok(self.expires_at > now.saturating_add(60))
     }
     pub fn headers(&self) -> [(String, String); 3] {
         [
@@ -65,15 +73,9 @@ impl Record {
                 format!("Bearer {}", self.access_token),
             ),
             ("chatgpt-account-id".into(), self.account_id.clone()),
-            ("originator".into(), "harness".into()),
+            ("originator".into(), ORIGINATOR.into()),
         ]
     }
-}
-fn now() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::new("InvalidClock"))?
-        .as_secs())
 }
 fn load(store: &Store) -> Result<Record> {
     let bytes = store
@@ -88,9 +90,9 @@ fn save(store: &Store, record: &Record) -> Result<()> {
     store.write(FILE, &json::encode(record, RECORD_LIMIT - 1)?)
 }
 /// Checks a token response and saves the record it gives.
-fn keep(store: &Store, bytes: &[u8], previous: Option<&Record>) -> Result<Record> {
+fn keep(store: &Store, bytes: &[u8], previous: Option<&Record>, clock: &Clock) -> Result<Record> {
     let record = from_tokens(bytes, previous)?;
-    if !record.usable()? {
+    if !record.usable(clock)? {
         return Err(Error::new("InvalidCredential"));
     }
     save(store, &record).map_err(|_| Error::new("AuthSaveUncertain"))?;
@@ -170,25 +172,34 @@ fn post<'a>(
     content_type: &str,
     flag: &'a Flag,
 ) -> Result<Response<'a>> {
+    connect(client, url, body, content_type, flag)?.send()
+}
+fn connect<'a>(
+    client: &'a Client,
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+    flag: &'a Flag,
+) -> Result<Unsent<'a>> {
     let request = Request {
-        body: body.to_vec(),
+        body,
         content_type,
-        headers: &[("originator".into(), "harness".into())],
+        headers: &[("originator".into(), ORIGINATOR.into())],
         response_limit: RECORD_LIMIT,
         timeout_ms: 30_000,
     };
-    client.post(url, request, flag)
+    client.connect(url, request, flag)
 }
 pub fn credential(client: &Client, path: &Path, flag: &Flag) -> Result<Record> {
     credential_at(client, path, flag, ISSUER)
 }
 fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Result<Record> {
-    let store = Store::open(path, false, flag)?;
+    let store = Store::open(path, false, flag, client.clock())?;
     let mut old = load(&store)?;
     if old.state != State::Ready {
         return Err(Error::new("AuthRefreshUncertain"));
     }
-    if old.usable()? {
+    if old.usable(client.clock())? {
         return Ok(old);
     }
     cancel::check(flag)?;
@@ -196,10 +207,13 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
         &json!({"client_id":CLIENT_ID,"grant_type":"refresh_token","refresh_token":old.refresh_token}),
         RECORD_LIMIT,
     )?;
+    // A refresh token may be spent once the request leaves, so the marker
+    // goes down first; a connection that fails spends nothing.
+    let url = format!("{issuer}/oauth/token");
+    let unsent = connect(client, &url, &body, "application/json", flag)?;
     old.state = State::Refreshing;
     save(&store, &old)?;
-    let url = format!("{issuer}/oauth/token");
-    let bytes = post(client, &url, &body, "application/json", flag)
+    let bytes = (unsent.send())
         .and_then(|reply| match reply.status {
             400 | 401 | 403 => Err(Error::new("ReauthenticationRequired")),
             _ => reply.body(),
@@ -208,19 +222,24 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
             "Cancelled" | "ReauthenticationRequired" => e,
             _ => Error::new("AuthRefreshUncertain"),
         })?;
-    keep(&store, &bytes, Some(&old))
+    keep(&store, &bytes, Some(&old), client.clock())
 }
 
-pub fn login(path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
-    login_at(path, out, flag, ISSUER)
+pub fn login(client: &Client, path: &Path, out: &mut dyn Write, flag: &Flag) -> Result<()> {
+    login_at(client, path, out, flag, ISSUER)
 }
 
 // Private seam for an owned synthetic issuer; never selected by configuration.
-fn login_at(path: &Path, out: &mut dyn Write, flag: &Flag, issuer: &str) -> Result<()> {
-    let store = Store::open(path, true, flag)?;
-    let client = Client::new(None, false)?;
-    let deadline = Instant::now() + Duration::from_secs(900);
-    let (code, verifier) = device(&client, out, flag, deadline, issuer)?;
+fn login_at(
+    client: &Client,
+    path: &Path,
+    out: &mut dyn Write,
+    flag: &Flag,
+    issuer: &str,
+) -> Result<()> {
+    let store = Store::open(path, true, flag, client.clock())?;
+    let deadline = client.clock().now() + Duration::from_secs(900);
+    let (code, verifier) = device(client, out, flag, deadline, issuer)?;
     let redirect = format!("{issuer}/deviceauth/callback");
     let body = crate::http::form(&[
         ("grant_type", "authorization_code"),
@@ -230,27 +249,24 @@ fn login_at(path: &Path, out: &mut dyn Write, flag: &Flag, issuer: &str) -> Resu
         ("redirect_uri", &redirect),
     ]);
     let bytes = post(
-        &client,
+        client,
         &format!("{issuer}/oauth/token"),
         body.as_bytes(),
         "application/x-www-form-urlencoded",
         flag,
     )?
     .body()?;
-    keep(&store, &bytes, None)?;
-    writeln!(
-        out,
-        "Login saved in the explicitly selected private auth directory."
-    )?;
+    keep(&store, &bytes, None, client.clock())?;
+    writeln!(out, "Login saved in {}", path.display())?;
     out.flush()?;
     Ok(())
 }
 fn challenge(verifier: &str) -> String {
     base64::encode(&crate::file::sha256(verifier.as_bytes()))
 }
-fn tick(flag: &Flag, deadline: Instant) -> Result<()> {
+fn tick(flag: &Flag, clock: &Clock, deadline: Instant) -> Result<()> {
     cancel::check(flag)?;
-    if Instant::now() >= deadline {
+    if clock.now() >= deadline {
         return Err(Error::new("LoginTimeout"));
     }
     Ok(())
@@ -264,12 +280,12 @@ fn device(
     deadline: Instant,
     issuer: &str,
 ) -> Result<(String, String)> {
-    let post = |path: &str, body: &[u8]| {
+    let deviceauth = |path: &str, body: &[u8]| {
         let url = format!("{issuer}/api/accounts/deviceauth/{path}");
         post(client, &url, body, "application/json", flag)
     };
     let body = json::encode(&json!({"client_id":CLIENT_ID}), RECORD_LIMIT)?;
-    let start: UserCode = json::parse(&post("usercode", &body)?.body()?)?;
+    let start: UserCode = json::parse(&deviceauth("usercode", &body)?.body()?)?;
     let interval = start.interval()?;
     writeln!(
         out,
@@ -282,12 +298,13 @@ fn device(
         RECORD_LIMIT,
     )?;
     loop {
-        tick(flag, deadline)?;
-        let reply = post("token", &body)?;
+        tick(flag, client.clock(), deadline)?;
+        let reply = deviceauth("token", &body)?;
         // Not approved yet.
         if matches!(reply.status, 403 | 404) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            cancel::sleep(flag, Duration::from_secs(interval.max(1)).min(left))?;
+            let clock = client.clock();
+            let left = deadline.saturating_duration_since(clock.now());
+            clock.sleep(flag, Duration::from_secs(interval.max(1)).min(left))?;
             continue;
         }
         return json::parse::<Proof>(&reply.body()?)?.verified();
@@ -360,7 +377,7 @@ mod tests {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
-        let store = Store::open(&path, true, &flag).unwrap();
+        let store = Store::open(&path, true, &flag, &Clock::test(None)).unwrap();
         save(&store, &record()).unwrap();
         assert_eq!(load(&store).unwrap().account_id, "fixture");
         let mut uncertain = record();
@@ -368,10 +385,14 @@ mod tests {
         save(&store, &uncertain).unwrap();
         drop(store);
         assert_eq!(
-            credential(&Client::new(None, false).unwrap(), &path, &flag)
-                .err()
-                .unwrap()
-                .name(),
+            credential(
+                &Client::new(None, false, Clock::test(None)).unwrap(),
+                &path,
+                &flag
+            )
+            .err()
+            .unwrap()
+            .name(),
             "AuthRefreshUncertain"
         );
     }
@@ -384,7 +405,7 @@ mod tests {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
-        let store = Store::open(&path, true, &flag).unwrap();
+        let store = Store::open(&path, true, &flag, &Clock::test(None)).unwrap();
         save(&store, &record()).unwrap();
         fs::set_permissions(
             path.join("credentials.json"),
@@ -408,7 +429,7 @@ mod tests {
     }
 
     fn expired_store(path: &Path) {
-        let store = Store::open(path, true, &Flag::new(false)).unwrap();
+        let store = Store::open(path, true, &Flag::new(false), &Clock::test(None)).unwrap();
         let record = from_tokens(&grant("fixture", 1, "old-refresh"), None).unwrap();
         save(&store, &record).unwrap();
     }
@@ -440,11 +461,11 @@ mod tests {
                 ),
             };
             let peer = Peer::start(vec![reply]);
-            let client = Client::new(None, false).unwrap();
+            let client = Client::new(None, false, Clock::test(None)).unwrap();
             let flag = Flag::new(false);
             let result = credential_at(&client, &path, &flag, &peer.url);
             assert_eq!(result.is_ok(), mode == "success", "{mode}");
-            let store = Store::open(&path, false, &flag).unwrap();
+            let store = Store::open(&path, false, &flag, &Clock::test(None)).unwrap();
             let saved = load(&store).unwrap();
             assert_eq!(saved.state == State::Ready, mode == "success");
             drop(store);
@@ -466,6 +487,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_that_never_connects_can_be_tried_again() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("auth");
+        expired_store(&path);
+        // A port nothing listens on: the request never leaves.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = Client::new(None, false, Clock::test(None)).unwrap();
+        let flag = Flag::new(false);
+        for _ in 0..2 {
+            let result = credential_at(&client, &path, &flag, &issuer);
+            assert_eq!(result.err().unwrap().name(), "ConnectFailed");
+        }
+        let store = Store::open(&path, false, &flag, &Clock::test(None)).unwrap();
+        assert!(load(&store).unwrap().state == State::Ready);
+    }
+
+    #[test]
     fn concurrent_refresh_owners_reload_the_winner() {
         use crate::test_support::{Peer, response};
         let tmp = crate::test_support::tempdir();
@@ -476,7 +516,7 @@ mod tests {
         )]);
         std::thread::scope(|scope| {
             let run = || {
-                let client = Client::new(None, false).unwrap();
+                let client = Client::new(None, false, Clock::test(None)).unwrap();
                 let result = credential_at(&client, &path, &Flag::new(false), &peer.url).unwrap();
                 assert_eq!(result.refresh_token, "new-refresh");
             };
@@ -516,13 +556,13 @@ mod tests {
                 );
                 stream.write_all(&response).unwrap();
             });
-            let client = Client::new(None, false).unwrap();
+            let client = Client::new(None, false, Clock::test(None)).unwrap();
             let result = credential_at(&client, path, &Flag::new(false), &issuer);
             peer.join().unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(result.err().unwrap().name(), "AuthSaveUncertain");
         });
-        let store = Store::open(&path, false, &Flag::new(false)).unwrap();
+        let store = Store::open(&path, false, &Flag::new(false), &Clock::test(None)).unwrap();
         assert!(load(&store).unwrap().state == State::Refreshing);
     }
 
@@ -548,6 +588,7 @@ mod tests {
         let tmp = crate::test_support::tempdir();
         let mut out = Vec::new();
         login_at(
+            &Client::new(None, false, Clock::test(None)).unwrap(),
             &tmp.path().join("auth"),
             &mut out,
             &Flag::new(false),

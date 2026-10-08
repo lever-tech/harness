@@ -3,7 +3,9 @@
 //! whole or not at all.
 use super::{Header, artifact_index};
 use crate::{
-    conversation::{self, Message, REASON_LIMIT, Role, Status, ToolResult, Transcript},
+    conversation::{
+        self, Message, PROMPT_LIMIT, REASON_LIMIT, Role, Status, ToolResult, Transcript,
+    },
     error::{Error, Result},
     policy::{self, Approval, Decision},
     text,
@@ -77,15 +79,24 @@ impl History {
         }
     }
     pub(super) fn check(&self, expected: &Header) -> Result<()> {
-        let header = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
-        // The working directory is not part of the session's identity: it is
-        // where commands happen to run, and `:cd` may move it mid-session.
-        if header.endpoint != expected.endpoint
-            || header.model != expected.model
-            || header.wire != expected.wire
-            || header.auth_mode != expected.auth_mode
-            || header.shell != expected.shell
-            || header.instructions != expected.instructions
+        // Named field by field, so a new one cannot be missed.
+        let Header {
+            endpoint,
+            model,
+            wire,
+            auth_mode,
+            // Not part of the session's identity: it is where commands
+            // happen to run, and `:cd` may move it mid-session.
+            cwd: _,
+            shell,
+            instructions,
+        } = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
+        if *endpoint != expected.endpoint
+            || *model != expected.model
+            || *wire != expected.wire
+            || *auth_mode != expected.auth_mode
+            || *shell != expected.shell
+            || *instructions != expected.instructions
         {
             return Err(Error::new("SessionConfigMismatch"));
         }
@@ -230,7 +241,7 @@ fn check(wire: Wire, message: &Message) -> Result<()> {
     wire.check(message)?;
     let valid = match message.role {
         Role::System => false,
-        Role::User => content.is_some_and(|s| !s.is_empty() && s.len() <= 256 * 1024),
+        Role::User => content.is_some_and(|s| !s.is_empty() && s.len() <= PROMPT_LIMIT),
         Role::Assistant => true,
         Role::Tool => message.result.is_some(),
     };
