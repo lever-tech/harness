@@ -74,7 +74,8 @@ pub enum Event {
     Attempt {
         attempt: u32,
         http_status: u16,
-        error: Option<&'static str>,
+        #[serde(flatten)]
+        failure: Failure,
         bytes: usize,
         ms: u64,
         retry_ms: Option<u64>,
@@ -106,12 +107,41 @@ pub enum Event {
     /// changed nothing.
     Compacted {
         removed: usize,
-        error: Option<&'static str>,
+        #[serde(flatten)]
+        failure: Failure,
     },
+    /// `totals` only in the debug log.
     Done {
         outcome: Option<Outcome>,
-        error: Option<&'static str>,
+        #[serde(flatten)]
+        failure: Failure,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        totals: Option<Totals>,
     },
+}
+
+/// How an event records a failure: `error`, the name scripts match; then,
+/// for a failure, `detail`, its facts in one line, when it has any, and
+/// `at`, where in lh it was made.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Failure {
+    pub error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+impl Failure {
+    pub fn of<T>(result: &Result<T>) -> Self {
+        let Err(error) = result else {
+            return Self::default();
+        };
+        Self {
+            error: Some(error.name()),
+            detail: (!error.facts().is_empty()).then(|| error.to_string()),
+            at: Some(error.location().to_string()),
+        }
+    }
 }
 
 /// One turn's totals: what it did, what it cost, and how long it took. Only
@@ -119,7 +149,7 @@ pub enum Event {
 /// the recorded usage of its replies; a reply that reported none leaves a
 /// count short rather than wrong.
 #[derive(Serialize)]
-struct Totals {
+pub struct Totals {
     /// Replies recorded in this turn.
     replies: u64,
     /// Calls the model asked for, run or not.
@@ -184,8 +214,8 @@ pub fn run(
     let key = key
         .map(|command| auth::command_key(command, flag, clock))
         .transpose()?;
-    let compact_prompt = prompt(cfg.file.compact.as_deref(), DEFAULT_COMPACT)?;
-    let resume_prompt = prompt(cfg.file.resume.as_deref(), DEFAULT_RESUME)?;
+    let compact_prompt = prompt(cfg, "compact", &cfg.file.compact, DEFAULT_COMPACT)?;
+    let resume_prompt = prompt(cfg, "resume", &cfg.file.resume, DEFAULT_RESUME)?;
     if compact_prompt.is_empty() || resume_prompt.is_empty() {
         return Err(Error::new("InvalidPrompt"));
     }
@@ -231,18 +261,19 @@ pub fn run(
         usage: UsageTotal::default(),
     };
     let result = turn.start(task, !created);
-    let (outcome, error) = match &result {
-        Ok(outcome) => (Some(*outcome), None),
-        Err(error) => (None, Some(error.name())),
-    };
     // The caller reports the end; the debug log records it too, with totals.
-    turn.end(outcome, error);
+    turn.end(result.as_ref().ok().copied(), Failure::of(&result));
     result
 }
 
 /// The same identity is used for read-only UI history and turn execution.
 pub fn header(cfg: &Config) -> Result<Header> {
-    let instructions = prompt(cfg.file.instructions.as_deref(), DEFAULT_INSTRUCTIONS)?;
+    let instructions = prompt(
+        cfg,
+        "instructions",
+        &cfg.file.instructions,
+        DEFAULT_INSTRUCTIONS,
+    )?;
     let shell = cfg.file.shell.clone().unwrap_or_else(|| {
         if Path::new("/bin/bash").is_file() {
             "/bin/bash".into()
@@ -251,7 +282,11 @@ pub fn header(cfg: &Config) -> Result<Header> {
         }
     });
     if !shell.is_file() {
-        return Err(Error::new("InvalidShell"));
+        let error = Error::new("InvalidShell").path(&shell);
+        return Err(match cfg.file.shell {
+            Some(_) => cfg.named("shell", error),
+            None => error,
+        });
     }
     Ok(Header {
         endpoint: cfg.profile.endpoint.clone(),
@@ -272,11 +307,19 @@ const DEFAULT_INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
 const DEFAULT_COMPACT: &str = include_str!("prompts/compact.md");
 const DEFAULT_RESUME: &str = include_str!("prompts/resume.md");
 /// The text of the prompt file at `path`, else the default.
-fn prompt(path: Option<&Path>, default: &str) -> Result<String> {
+/// The prompt file at `path`, which the configuration's `field` names, else
+/// `default`.
+fn prompt(
+    cfg: &Config,
+    field: &'static str,
+    path: &Option<PathBuf>,
+    default: &str,
+) -> Result<String> {
     let Some(path) = path else {
         return Ok(default.into());
     };
-    String::from_utf8(file::read(path, PROMPT_LIMIT)?).map_err(|_| Error::new("InvalidUtf8"))
+    let bytes = file::read(path, PROMPT_LIMIT).map_err(|error| cfg.named(field, error))?;
+    String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
 }
 
 struct Turn<'a, 'b> {
@@ -445,7 +488,7 @@ impl Turn<'_, '_> {
             .debug(&json!({"at_ms":at,"turn":turn,"reply":reply,"turn_ms":ms,"event":value}));
     }
     /// Record the end of the turn: the `done` event, and its totals with it.
-    fn end(&mut self, outcome: Option<Outcome>, error: Option<&'static str>) {
+    fn end(&mut self, outcome: Option<Outcome>, failure: Failure) {
         let totals = Totals {
             replies: self.replies,
             calls: self.calls,
@@ -455,7 +498,11 @@ impl Turn<'_, '_> {
             cost_usd: self.usage.provider_cost(),
             ms: self.client.clock().since(self.started).as_millis() as u64,
         };
-        self.debug(&json!({"type":"done","outcome":outcome,"error":error,"totals":totals}));
+        self.debug(&Event::Done {
+            outcome,
+            failure,
+            totals: Some(totals),
+        });
     }
 }
 

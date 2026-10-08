@@ -174,7 +174,9 @@ The prompt is plain text; for anything more than typing, Esc opens it in your
 editor. Shift-Enter needs a terminal with the kitty keyboard protocol (Ghostty,
 kitty, WezTerm, foot); elsewhere it is plain Enter. A prompt that starts with
 `:` is a command; Tab completes it. Commands are not echoed: one that changes
-a setting confirms it in a note, such as `effort high`.
+a setting confirms it in a note, such as `effort high`. A failure shows its
+name in the status line and, when lh knows where it came from, a note with the
+detail: `InvalidDirectory: No such file or directory (os error 2) · path ~/gone`.
 
 Ctrl-Z takes back the last change to the prompt; Ctrl-Shift-Z puts it back.
 Redo needs the kitty protocol, since most terminals send Ctrl-Shift-Z as
@@ -362,6 +364,9 @@ and when known `exit_code`, `signal`, `output_bytes`, `elapsed_ms`,
 | `compacting`, `compacted` | A compaction starts / ends: `removed` messages, or the `error` that undid it |
 | `done` | `outcome` (`completed`, `approval_required`, or null), `error` |
 
+Beside `error`, an `attempt`, `compacted`, or `done` event has `at`, the line of
+lh's source that failed, and `detail`, the cause on one line, when lh knows it.
+
 `speed` is set on a successful attempt: `encode` (reading the prompt) and
 `decode` (writing the reply), each `tokens`, `ms`, and `measured`, or null.
 Both come from llama.cpp's `timings` when the server sends them; its encode
@@ -395,10 +400,29 @@ not the answer and is not printed. A configuration warning is one stderr line,
 | 4 | Approval required |
 | 130 | Cancelled |
 
+A failure prints its name, then what lh knows about the cause: the system's
+reason, the file, the configuration field that named it, the host, the HTTP
+status, or the exit code. A mistake in a file you wrote quotes its line:
+
+```text
+lh: FileNotFound: No such file or directory (os error 2)
+  path: ~/rules.json
+  in: field `policy` of ~/.config/lh/config.json
+lh: InvalidJson: key must be a string
+  path: ~/.config/lh/config.json
+  line: 3, column 16
+  3 |   "model": "x",,
+    |                ^
+```
+
+With `LH_DEBUG=1` it also prints `at:`, the line of lh's source that failed.
+Only paths, field names, numbers, hosts, the parser's reason, and the
+provider's own message are shown: never a key or a reply body.
+
 ## Configuration
 
 Strict JSON plus whole-line `//` comments. An unknown field, a repeated key, or
-a number out of range fails, naming its line. Paths are relative to the file.
+a number out of range fails, quoting its line. Paths are relative to the file.
 `--profile` picks a profile, else `default`, else the only one. The UI, with
 no default and several profiles, takes the profile used last
 (`$XDG_STATE_HOME/lh/last.json`), else the first by name; its effort is
@@ -583,7 +607,8 @@ log:
 A `started` line names the `profile`, `model`, `effort`, and `wire` of its
 run, and the `done` line closes the turn with `totals` (`replies`, `calls`,
 `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `cost_usd`, `ms`),
-which only the log carries. Lines written before these fields existed simply
+which only the log carries. A failed `attempt`, `compacted`, or `done` line
+has `error`, `detail`, and `at` as in `--json`. Lines written before these fields existed simply
 lack them. When the file reaches 2 MiB it becomes `debug.1.jsonl` and a new
 one starts; turn numbers go on from the last line.
 

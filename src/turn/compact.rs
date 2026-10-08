@@ -3,7 +3,7 @@
 //! turn then sends the resume prompt, unless the compaction answered a reply
 //! that ended the turn, where the summary is the last word. The harness
 //! writes no text of its own.
-use super::{Event, Outcome, Turn};
+use super::{Event, Failure, Outcome, Turn};
 use crate::{
     conversation::{Message, Prompt, Role},
     error::{Error, Result},
@@ -80,7 +80,7 @@ impl Turn<'_, '_> {
             Ok(removed) => {
                 self.emit(Event::Compacted {
                     removed,
-                    error: None,
+                    failure: Failure::default(),
                 })?;
                 return Ok(());
             }
@@ -91,11 +91,12 @@ impl Turn<'_, '_> {
         if self.session.history.messages.len() > before {
             self.session.append(Record::Edit { messages })?;
         }
+        let result = Err(error);
         self.emit(Event::Compacted {
             removed: 0,
-            error: Some(error.name()),
+            failure: Failure::of(&result),
         })?;
-        Err(error)
+        result
     }
 }
 

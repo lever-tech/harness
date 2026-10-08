@@ -2,7 +2,7 @@
 //! profiles. Exactly one profile is selected per invocation.
 use crate::{
     error::{Error, Result},
-    file::{absolute, read, resolve},
+    file::{absolute, directory, read, resolve},
     http::Url,
     json, text,
     usage::Cost,
@@ -23,7 +23,7 @@ pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/response
 const LIMIT: usize = 1024 * 1024;
 
 /// A whole number in `MIN..=MAX`, `DEF` when absent. Out of range fails the
-/// parse, so `explain` names the line.
+/// parse, so the error quotes the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Int<const MIN: u32, const MAX: u32, const DEF: u32 = MIN>(pub u32);
 impl<'de, const MIN: u32, const MAX: u32, const DEF: u32> Deserialize<'de> for Int<MIN, MAX, DEF> {
@@ -206,7 +206,7 @@ impl Profile {
     }
     /// One credential source, and no key over plaintext HTTP unless allowed.
     fn validate_auth(&self, file: &File) -> Result<()> {
-        let url = endpoint_url(&self.endpoint)?;
+        let url = endpoint_url(&self.endpoint).map_err(|e| e.field("endpoint"))?;
         if self.auth_dir.is_some()
             && (self.wire != Wire::OpenaiResponses
                 || self.endpoint != CODEX_ENDPOINT
@@ -216,20 +216,20 @@ impl Profile {
                 || self.max_tokens.is_some()
                 || self.extra_body.is_some())
         {
-            return Err(Error::new("InvalidOAuthConfig"));
+            return Err(Error::new("InvalidOAuthConfig").field("auth_dir"));
         }
         if url.scheme == "http" {
             if !file.allow_http {
-                return Err(Error::new("InvalidTransport"));
+                return Err(Error::new("InvalidTransport").field("endpoint"));
             }
             let keyed = self.api_key_command.is_some();
             if keyed && !file.allow_http_credentials && !loopback(&url) {
-                return Err(Error::new("PlaintextCredentialsNotAllowed"));
+                return Err(Error::new("PlaintextCredentialsNotAllowed").field("api_key_command"));
             }
         }
         let command = self.api_key_command.as_deref();
         if !command.is_none_or(|command| text::valid(command, 4096)) {
-            return Err(Error::new("InvalidCredentialSource"));
+            return Err(Error::new("InvalidCredentialSource").field("api_key_command"));
         }
         Ok(())
     }
@@ -250,18 +250,22 @@ pub struct Config {
     pub cwd: PathBuf,
     pub profile: Profile,
     pub file: File,
+    /// The configuration file, which an error names.
+    pub path: PathBuf,
 }
 impl Config {
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
-        let (file, base) = open(path)?;
-        Self::merge(file, profile, Fallback::Strict, &base)
+        Self::read(path, profile, Fallback::Strict)
     }
 
     /// The file's `ca_file` and `proxy_env` alone, for a command that needs
     /// no profile.
     pub fn transport(path: &Path) -> Result<(Option<PathBuf>, bool)> {
-        let (file, base) = open(path)?;
-        let ca = file.ca_file.map(|ca| resolve(&base, &ca)).transpose()?;
+        let path = absolute(path)?;
+        let file = open(&path)?;
+        let ca = (file.ca_file.map(|ca| resolve(base(&path)?, &ca)))
+            .transpose()
+            .map_err(|error| error.field("ca_file").path(&path))?;
         Ok((ca, file.proxy_env))
     }
 
@@ -270,26 +274,40 @@ impl Config {
     /// Scripts keep the strict `load`, so a remembered name never changes
     /// which model `run` uses.
     pub fn start(path: &Path, profile: Option<&str>, remembered: Option<&str>) -> Result<Self> {
-        let (file, base) = open(path)?;
-        Self::merge(file, profile, Fallback::Ui(remembered), &base)
+        Self::read(path, profile, Fallback::Ui(remembered))
     }
 
-    /// Merge the selected profile with the shared settings. `base` is the
-    /// configuration file's directory; relative paths resolve against it.
-    pub fn from_file(file: File, profile: Option<&str>, base: &Path) -> Result<Self> {
-        Self::merge(file, profile, Fallback::Strict, base)
+    /// Merge the selected profile with the shared settings. `path` is where
+    /// the file was read; relative paths resolve against its directory.
+    pub fn from_file(file: File, profile: Option<&str>, path: &Path) -> Result<Self> {
+        Self::merge(file, profile, Fallback::Strict, path)
+    }
+
+    /// `error`, naming `field` of this file as where its path came from.
+    pub fn named(&self, field: &'static str, error: Error) -> Error {
+        error.field(field).path(&self.path)
+    }
+
+    /// The file at `path`, merged; any error names the file.
+    fn read(path: &Path, profile: Option<&str>, fallback: Fallback<'_>) -> Result<Self> {
+        let path = absolute(path)?;
+        let merged = open(&path).and_then(|file| Self::merge(file, profile, fallback, &path));
+        merged.map_err(|error| error.path(&path))
     }
 
     fn merge(
         file: File,
         profile: Option<&str>,
         fallback: Fallback<'_>,
-        base: &Path,
+        path: &Path,
     ) -> Result<Self> {
+        let base = base(path)?;
         let name = select(&file, profile, fallback)?;
         let cwd = match &file.cwd {
-            Some(cwd) if cwd.as_os_str().is_empty() => return Err(Error::new("InvalidConfig")),
-            Some(cwd) => resolve(base, cwd)?,
+            Some(cwd) if cwd.as_os_str().is_empty() => {
+                return Err(Error::new("InvalidConfig").field("cwd"));
+            }
+            Some(cwd) => resolve(base, cwd).map_err(|error| error.field("cwd"))?,
             None => std::env::current_dir()?,
         };
         let mut config = Self {
@@ -302,28 +320,28 @@ impl Config {
             name,
             cwd,
             file,
+            path: path.to_owned(),
         };
         config.validate()?;
-        for path in [
-            &mut config.profile.auth_dir,
-            &mut config.file.instructions,
-            &mut config.file.compact,
-            &mut config.file.resume,
-            &mut config.file.policy,
-            &mut config.file.shell,
-            &mut config.file.ca_file,
+        let snippets = config.file.snippets.iter_mut().flatten();
+        for (field, path) in [
+            ("auth_dir", config.profile.auth_dir.as_mut()),
+            ("instructions", config.file.instructions.as_mut()),
+            ("compact", config.file.compact.as_mut()),
+            ("resume", config.file.resume.as_mut()),
+            ("policy", config.file.policy.as_mut()),
+            ("shell", config.file.shell.as_mut()),
+            ("ca_file", config.file.ca_file.as_mut()),
         ]
         .into_iter()
-        .flatten()
+        .chain(snippets.map(|path| ("snippets", Some(path))))
         {
-            *path = resolve(base, path)?;
+            if let Some(path) = path {
+                *path = resolve(base, path).map_err(|error| error.field(field))?;
+            }
         }
-        for path in config.file.snippets.iter_mut().flatten() {
-            *path = resolve(base, path)?;
-        }
-        if !config.cwd.is_dir() {
-            return Err(Error::new("InvalidDirectory"));
-        }
+        let named = config.file.cwd.is_some();
+        directory(&config.cwd).map_err(|error| if named { error.field("cwd") } else { error })?;
         Ok(config)
     }
 
@@ -357,8 +375,10 @@ impl Config {
     }
 
     pub fn policy(&self) -> Result<crate::policy::Policy> {
-        let path = self.file.policy.as_ref();
-        crate::policy::Policy::load(path.ok_or(Error::new("MissingPolicy"))?)
+        let Some(path) = &self.file.policy else {
+            return Err(Error::new("MissingPolicy").path(&self.path));
+        };
+        crate::policy::Policy::load(path).map_err(|error| self.named("policy", error))
     }
 
     /// Effort values this profile offers: its allowlist, else the full
@@ -489,25 +509,16 @@ pub fn init(path: &Path) -> Result<PathBuf> {
     Ok(policy)
 }
 
-/// Why a configuration file fails to parse, with its line and column. Config
-/// holds no secrets, so the parser's message is safe to show.
-pub fn explain(path: &Path) -> Option<String> {
-    let error = parse(&uncomment(&read(path, LIMIT).ok()?)).err()?;
-    Some(format!("{}: {error}", path.display()))
+/// The file at `path`. A mistake quotes its line: configuration holds no
+/// secret.
+fn open(path: &Path) -> Result<File> {
+    let bytes = read(path, LIMIT)?;
+    json::document(&uncomment(&bytes)).map_err(|error| error.quote(&bytes).path(path))
 }
-/// The file at `path`, and its directory, which relative paths resolve
+/// The directory of the file at `path`, which its relative paths resolve
 /// against.
-fn open(path: &Path) -> Result<(File, PathBuf)> {
-    let path = absolute(path)?;
-    let file = parse(&uncomment(&read(&path, LIMIT)?))?;
-    let base = path.parent().ok_or(Error::new("InvalidPath"))?;
-    Ok((file, base.to_owned()))
-}
-/// Strict JSON first, so a repeated key is an error too, then the typed file
-/// with its line numbers.
-fn parse(bytes: &[u8]) -> serde_json::Result<File> {
-    json::strict(bytes)?;
-    serde_json::from_slice(bytes)
+fn base(path: &Path) -> Result<&Path> {
+    path.parent().ok_or(Error::new("InvalidPath"))
 }
 
 fn loopback(url: &Url) -> bool {
@@ -588,7 +599,7 @@ mod tests {
         Config::from_file(
             serde_json::from_value(value).map_err(|_| Error::new("InvalidJson"))?,
             None,
-            Path::new("/tmp"),
+            Path::new("/tmp/config.json"),
         )
     }
     fn error(value: Value) -> &'static str {
@@ -634,7 +645,7 @@ mod tests {
         let selected = Config::from_file(
             serde_json::from_value(file.clone()).unwrap(),
             Some("first"),
-            Path::new("/tmp"),
+            Path::new("/tmp/config.json"),
         )
         .unwrap();
         assert_eq!(selected.name, "first");
@@ -660,7 +671,7 @@ mod tests {
                 serde_json::from_value(file.clone()).unwrap(),
                 None,
                 Fallback::Ui(remembered),
-                Path::new("/tmp"),
+                Path::new("/tmp/config.json"),
             )
             .unwrap()
             .name
@@ -672,7 +683,7 @@ mod tests {
                 serde_json::from_value(file.clone()).unwrap(),
                 Some("first"),
                 Fallback::Ui(Some("first")),
-                Path::new("/tmp"),
+                Path::new("/tmp/config.json"),
             )
             .unwrap()
             .name,
@@ -692,7 +703,7 @@ mod tests {
             serde_json::from_value(one).unwrap(),
             None,
             Fallback::Ui(Some("work")),
-            Path::new("/tmp"),
+            Path::new("/tmp/config.json"),
         )
         .unwrap();
         assert_eq!(resolved.name, "work");
@@ -712,7 +723,7 @@ mod tests {
                 serde_json::from_value(file.clone()).unwrap(),
                 None,
                 Fallback::Ui(remembered),
-                Path::new("/tmp"),
+                Path::new("/tmp/config.json"),
             )
             .unwrap()
             .name
@@ -730,7 +741,7 @@ mod tests {
                 serde_json::from_value(one).unwrap(),
                 None,
                 Fallback::Ui(Some("other")),
-                Path::new("/tmp"),
+                Path::new("/tmp/config.json"),
             )
             .unwrap()
             .name,
@@ -768,7 +779,7 @@ mod tests {
         });
         let choose = |profile: Option<&str>| {
             let file = serde_json::from_value(file.clone()).unwrap();
-            Config::from_file(file, profile, Path::new("/tmp"))
+            Config::from_file(file, profile, Path::new("/tmp/config.json"))
                 .err()
                 .unwrap()
                 .name()
@@ -800,7 +811,7 @@ mod tests {
             let mut profiles = serde_json::Map::new();
             profiles.insert(name.to_owned(), one.clone());
             let file = serde_json::from_value(json!({"profiles": profiles})).unwrap();
-            Config::from_file(file, None, Path::new("/tmp")).map(|config| config.name)
+            Config::from_file(file, None, Path::new("/tmp/config.json")).map(|config| config.name)
         };
         for name in [
             "GLM 5.3 Flash",
@@ -1028,7 +1039,7 @@ mod tests {
             },
         });
         let file = serde_json::from_value(file).unwrap();
-        let cfg = Config::from_file(file, Some("a"), Path::new("/tmp")).unwrap();
+        let cfg = Config::from_file(file, Some("a"), Path::new("/tmp/config.json")).unwrap();
         assert_eq!(cfg.profile.api_key_command.as_deref(), Some("printenv KEY"));
     }
 
@@ -1064,7 +1075,6 @@ mod tests {
         let path = tmp.path().join("lh/config.json");
         let policy = init(&path).unwrap();
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
-        assert!(explain(&path).is_none());
         let cfg = Config::load(&path, None).unwrap();
         assert_eq!(cfg.name, "main");
         assert!(cfg.profile.api_key_command.is_some());
@@ -1196,9 +1206,10 @@ mod tests {
     }
 
     #[test]
-    fn explain_names_the_file_field_and_line() {
+    fn a_mistake_names_the_file_and_quotes_its_line() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.json");
+        let shown = crate::error::home(&path);
         for (body, reason) in [
             ("\"version\": 1", "unknown field `version`"),
             (
@@ -1210,9 +1221,41 @@ mod tests {
             std::fs::write(&path, format!("// old format\n{{\n  {body}\n}}\n")).unwrap();
             let error = Config::load(&path, None).err().unwrap();
             assert_eq!(error.name(), "InvalidJson");
-            let text = explain(&path).unwrap();
-            assert!(text.starts_with(&path.display().to_string()), "{text}");
-            assert!(text.contains(reason) && text.contains("line 3"), "{text}");
+            let report = error.report(false);
+            let head = report.lines().next().unwrap();
+            assert!(head.starts_with("InvalidJson: ") && head.contains(reason));
+            assert!(report.contains(&format!("\n  path: {shown}\n  line: 3, column ")));
+            assert!(
+                report.contains(&format!("\n  3 |   {body}\n    |   ")),
+                "{report}"
+            );
         }
+    }
+
+    #[test]
+    fn a_missing_file_or_directory_names_the_field_that_named_it() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        let shown = crate::error::home(&path);
+        let mut file = profile(json!({}));
+        file["policy"] = json!("rules.json");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let error = Config::load(&path, None).unwrap().policy().err().unwrap();
+        assert_eq!(error.name(), "FileNotFound");
+        let policy = crate::error::home(&tmp.path().join("rules.json"));
+        let lines = format!("\n  path: {policy}\n  in: field `policy` of {shown}");
+        assert!(error.report(false).ends_with(&lines), "{error}");
+        file["cwd"] = json!("gone");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let error = Config::load(&path, None).err().unwrap();
+        assert_eq!(error.name(), "InvalidDirectory");
+        let gone = crate::error::home(&tmp.path().join("gone"));
+        let lines = format!("\n  path: {gone}\n  in: field `cwd` of {shown}");
+        assert!(error.report(false).ends_with(&lines), "{error}");
+        assert!(
+            error
+                .facts()
+                .contains(&crate::error::Fact::Os(libc::ENOENT))
+        );
     }
 }

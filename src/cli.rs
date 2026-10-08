@@ -11,7 +11,7 @@ use crate::{
     output,
     policy::{Action, Policy},
     session, text,
-    turn::{self, Event, Outcome, Sink, Task},
+    turn::{self, Event, Failure, Outcome, Sink, Task},
     ui,
     wire::Effort,
 };
@@ -222,8 +222,14 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
             Event::Started { .. }
             | Event::ApprovalRequired { .. }
             | Event::Warning { .. }
-            | Event::Compacted { error: Some(_), .. }
-            | Event::Attempt { error: Some(_), .. } => output::json(&mut std::io::stderr(), &event),
+            | Event::Compacted {
+                failure: Failure { error: Some(_), .. },
+                ..
+            }
+            | Event::Attempt {
+                failure: Failure { error: Some(_), .. },
+                ..
+            } => output::json(&mut std::io::stderr(), &event),
             _ => Ok(()),
         }
     };
@@ -251,11 +257,7 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
 /// The configuration with the invocation's profile, model, and effort. The
 /// strict selection: scripts need the same profile on every run.
 fn load(path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
-    apply(
-        Config::load(path, invocation.get("profile")),
-        path,
-        invocation,
-    )
+    apply(Config::load(path, invocation.get("profile")), invocation)
 }
 /// `load` for the UI, where a remembered profile fills in for a missing
 /// default.
@@ -266,20 +268,12 @@ fn load_start(
 ) -> Result<Config> {
     apply(
         Config::start(path, invocation.get("profile"), remembered),
-        path,
         invocation,
     )
 }
-/// The invocation's `--model` and `--effort` over the loaded profile, and the
-/// configuration's own reason when it does not parse.
-fn apply(cfg: Result<Config>, path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
-    let mut cfg = cfg.inspect_err(|error| {
-        if error.name() == "InvalidJson"
-            && let Some(reason) = config::explain(path)
-        {
-            let _ = writeln!(std::io::stderr(), "lh: {reason}");
-        }
-    })?;
+/// The invocation's `--model` and `--effort` over the loaded profile.
+fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
+    let mut cfg = cfg?;
     if let Some(model) = invocation.get("model") {
         cfg.profile.model = model.into();
     }
@@ -293,8 +287,11 @@ fn apply(cfg: Result<Config>, path: &Path, invocation: &Invocation<'_>) -> Resul
     }
     Ok(cfg)
 }
+/// The error's name and the facts that locate it; with `LH_DEBUG` set, also
+/// where in lh it was made.
 fn failure(error: Error) -> u8 {
-    let _ = writeln!(std::io::stderr(), "lh: {}", error.name());
+    let debug = std::env::var_os("LH_DEBUG").is_some();
+    let _ = writeln!(std::io::stderr(), "lh: {}", error.report(debug));
     if cancel::check(&cancel::CANCELLED).is_err() {
         return 130;
     }
@@ -400,11 +397,12 @@ fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let result = run(invocation, out, json);
     // Exactly one `done` ends every JSON run, even one that never started.
     if json {
-        let (outcome, error) = match &result {
-            Ok(outcome) => (Some(*outcome), None),
-            Err(error) => (None, Some(error.name())),
+        let done = Event::Done {
+            outcome: result.as_ref().ok().copied(),
+            failure: Failure::of(&result),
+            totals: None,
         };
-        output::json(out, &Event::Done { outcome, error })?;
+        output::json(out, &done)?;
     }
     Ok(match result? {
         Outcome::ApprovalRequired => 4,

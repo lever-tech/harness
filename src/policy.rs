@@ -71,14 +71,16 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// A mistake quotes its line: a policy holds no secret.
     pub fn load(path: &Path) -> Result<Self> {
-        Self::new(&file::read(path, LIMIT)?)
+        let bytes = file::read(path, LIMIT)?;
+        Self::new(&bytes).map_err(|error| error.quote(&bytes).path(path))
     }
     pub fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > LIMIT {
             return Err(Error::new("PolicyLimit"));
         }
-        let document: Document = json::parse(bytes)?;
+        let document: Document = json::document(bytes)?;
         if document.version != 1 {
             return Err(Error::new("UnsupportedVersion"));
         }

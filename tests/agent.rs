@@ -359,8 +359,32 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
     let stdout = String::from_utf8(result.stdout).unwrap();
     let done: Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(
-        done,
-        json!({"type":"done","outcome":null,"error":"InvalidJson"})
+        [&done["type"], &done["outcome"], &done["error"]],
+        [&json!("done"), &Value::Null, &json!("InvalidJson")]
+    );
+    // The facts that locate it: the parser's reason, the file, the line.
+    let detail = done["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("InvalidJson: unknown field `unknown`"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(" · path ~/config · line 1, column "),
+        "{detail}"
+    );
+    assert!(done["at"].as_str().unwrap().starts_with("src/"), "{done}");
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        stderr.starts_with("lh: InvalidJson: unknown field `unknown`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\"unknown\":true") && stderr.contains("^"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("  at: "),
+        "only LH_DEBUG shows where in lh: {stderr}"
     );
     assert_eq!(
         support::output(lh(tmp.path()).args(["--help", "--json"]))
@@ -372,6 +396,31 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         support::output(lh(tmp.path()).arg("--help"))
             .status
             .success()
+    );
+}
+#[test]
+fn a_missing_directory_names_the_field_and_file_that_named_it() {
+    let tmp = support::tempdir();
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true,"cwd":"gone"}),
+    );
+    let result = support::output(
+        lh(tmp.path())
+            .env("LH_DEBUG", "1")
+            .args(turn("config", "session", "x")),
+    );
+    assert_eq!(result.status.code(), Some(1));
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.starts_with("lh: InvalidDirectory: "), "{stderr}");
+    assert!(stderr.contains("\n  path: ~/gone\n"), "{stderr}");
+    assert!(
+        stderr.contains("\n  in: field `cwd` of ~/config"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("\n  at: src/"),
+        "LH_DEBUG shows where in lh: {stderr}"
     );
 }
 #[test]

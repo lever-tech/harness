@@ -182,6 +182,14 @@ impl State {
             self.out.push(Line::new(Style::Gray, line));
         }
     }
+    /// A failure: its name on the status line and, when facts locate its
+    /// cause, the whole of it in a note.
+    pub fn fail(&mut self, error: &Error) {
+        self.message = error.name().into();
+        if !error.facts().is_empty() {
+            self.note(&error.to_string());
+        }
+    }
     /// One entry of a list, marked if it is the current one.
     pub fn item(&mut self, current: bool, text: &str) {
         let line = match current {
@@ -204,7 +212,7 @@ impl State {
             self.prompt.insert(text)
         });
         if let Err(error) = inserted {
-            self.message = error.name().into();
+            self.fail(&error);
         }
     }
     /// The session dropped `count` prompts; the first of them returns to the
@@ -248,7 +256,7 @@ impl State {
             Code::Tab => match snippet::word(&prompt.text, prompt.cursor) {
                 None => {
                     if let Err(error) = prompt.key(key) {
-                        self.message = error.name().into();
+                        self.fail(&error);
                     }
                 }
                 Some((start, rest)) => {
@@ -261,16 +269,16 @@ impl State {
                         // No match: the word stays as typed.
                         Ok(None) => {}
                         // A path or a name that could not be read names why.
-                        Err(error) => self.message = error.name().into(),
+                        Err(error) => self.fail(&error),
                         Ok(Some(Completion::Insert(text))) => {
                             if let Err(error) = prompt.splice(start, prompt.cursor, &text) {
-                                self.message = error.name().into();
+                                self.fail(&error);
                             }
                         }
                         Ok(Some(Completion::Names { common, names })) => {
                             let word = format!("${common}");
                             if let Err(error) = prompt.splice(start, prompt.cursor, &word) {
-                                self.message = error.name().into();
+                                self.fail(&error);
                             } else {
                                 self.message = safe(&names.join(" "));
                             }
@@ -280,7 +288,7 @@ impl State {
             },
             _ => {
                 if let Err(error) = prompt.key(key) {
-                    self.message = error.name().into();
+                    self.fail(&error);
                 }
             }
         }
@@ -299,7 +307,7 @@ impl State {
         let action = match parsed {
             Ok(action) => action,
             Err(error) => {
-                self.message = error.name().into();
+                self.fail(&error);
                 return Action::None;
             }
         };
@@ -699,12 +707,12 @@ impl State {
                 self.think(&content, elapsed_ms);
             }
             Event::Attempt {
-                error,
+                failure,
                 retry_ms: Some(_),
                 ..
             } => {
                 self.activity = Some("retrying");
-                self.message = error.unwrap_or("retry").into();
+                self.message = failure.error.unwrap_or("retry").into();
             }
             Event::Attempt {
                 speed: Some(speed), ..
@@ -725,18 +733,21 @@ impl State {
                 self.activity = Some(self.working());
                 self.note(COMPACTING);
             }
-            Event::Compacted { removed, error } => {
+            Event::Compacted { removed, failure } => {
                 self.flush();
                 self.compacting = false;
                 self.activity = Some(self.working());
-                match error {
+                match failure.error {
                     None => {
                         self.usage.last = None;
                         let messages = plural(removed, "message");
                         self.note(&format!("compacted: {messages} removed"));
                     }
                     Some(error) => {
-                        self.alert(&format!("compaction failed: {error}; nothing changed"))
+                        self.alert(&format!("compaction failed: {error}; nothing changed"));
+                        if let Some(detail) = &failure.detail {
+                            self.note(detail);
+                        }
                     }
                 }
             }
@@ -832,6 +843,11 @@ impl State {
         // In accent, so the end of a turn is easy to find.
         let line = Line::parts(parts.iter().map(|part| (Style::Accent, safe(part))));
         self.out.push(line.clip(self.limit()));
+        if let Err(error) = result
+            && !error.facts().is_empty()
+        {
+            self.note(&error.to_string());
+        }
     }
     /// Provider-reported cost, else an estimate from profile rates.
     fn cost(&self, usage: &UsageTotal) -> Option<String> {
@@ -1691,7 +1707,7 @@ mod tests {
             ui.update(Event::Attempt {
                 attempt: 1,
                 http_status: 200,
-                error: None,
+                failure: Default::default(),
                 bytes: 0,
                 ms: 0,
                 retry_ms: None,
@@ -1792,7 +1808,7 @@ mod tests {
         assert_eq!(ui.activity, Some("compacting"), "text keeps the activity");
         ui.update(Event::Compacted {
             removed: 1,
-            error: None,
+            failure: Default::default(),
         });
         assert_eq!(ui.activity, Some("working"));
         assert_eq!(

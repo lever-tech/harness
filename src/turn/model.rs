@@ -1,10 +1,10 @@
 //! The model call: the request, its attempts, and what a broken stream keeps.
-use super::{Event, Turn};
+use super::{Event, Failure, Turn};
 use crate::{
     auth, base64, cancel,
     config::Config,
     conversation::{self, Message, Role},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     http::{Request, Response, Url},
     json,
     usage::{Rate, Speed, Usage},
@@ -21,7 +21,9 @@ impl Turn<'_, '_> {
     fn headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
         if let Some(path) = &self.cfg.profile.auth_dir {
-            headers.extend(auth::chatgpt::credential(&self.client, path, self.flag)?.headers());
+            let login = auth::chatgpt::credential(&self.client, path, self.flag)
+                .map_err(|e| e.during("reading the ChatGPT login"))?;
+            headers.extend(login.headers());
         } else if let Some(key) = &self.key {
             headers.push(("authorization".into(), format!("Bearer {key}")));
         }
@@ -50,8 +52,7 @@ impl Turn<'_, '_> {
                 Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers)?,
                 Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers)?,
             };
-            let error = result.as_ref().err().copied();
-            let retryable = error.is_some_and(|e| retryable(e, status));
+            let retryable = (result.as_ref()).is_err_and(|e| retryable(e, status));
             let delay = (retryable && attempt < self.cfg.file.retry_max.0).then(|| {
                 backoff(
                     self.cfg.file.retry_base_ms.0,
@@ -62,7 +63,7 @@ impl Turn<'_, '_> {
             self.emit(Event::Attempt {
                 attempt: attempt + 1,
                 http_status: status,
-                error: error.map(Error::name),
+                failure: Failure::of(&result),
                 bytes,
                 ms: self.client.clock().since(started).as_millis() as u64,
                 retry_ms: delay.map(|d| d.as_millis() as u64),
@@ -140,7 +141,7 @@ impl Turn<'_, '_> {
                                 content: format!("provider {status}: {line}"),
                             })?;
                         }
-                        Err(Error::new("HttpStatus"))
+                        Err(Error::new("HttpStatus").with(Fact::Status(status)))
                     }
                 };
                 bytes = response.bytes;
@@ -296,7 +297,7 @@ fn opencode(endpoint: &str) -> bool {
 /// too many). Malformed data, authorization, and a reply the provider ended
 /// itself — a cap, a filter, a refusal — are final: the same request gets the
 /// same bytes.
-fn retryable(error: Error, status: u16) -> bool {
+fn retryable(error: &Error, status: u16) -> bool {
     match error.name() {
         "LookupFailed" | "ConnectFailed" | "TransportFailed" | "RequestTimeout"
         | "IncompleteStream" | "EmptyResponse" | "ProviderError" | "InvalidToolCall"
@@ -484,7 +485,7 @@ mod tests {
             ("UnsupportedResponse", 0, false),
         ] {
             assert_eq!(
-                retryable(Error::new(name), status),
+                retryable(&Error::new(name), status),
                 expected,
                 "{name}/{status}"
             );

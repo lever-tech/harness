@@ -12,7 +12,7 @@ pub use url::{Url, form};
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
-    error::{Error, Result},
+    error::{Error, Fact, Result},
 };
 use body::{Body, Head, token};
 use proxy::Proxies;
@@ -153,12 +153,16 @@ impl Client {
         let head = request(&url, &options)?;
         let proxy = self.proxies.get(&url);
         let peer = proxy.unwrap_or(&url);
-        let mut stream = Stream::connect(peer.name(), peer.port, flag, idle, &self.clock)?;
+        // Host and port only: a URL's path or query can hold a key.
+        let host = |url: &Url| Fact::Host(format!("{}:{}", url.host, url.port));
+        let mut stream = Stream::connect(peer.name(), peer.port, flag, idle, &self.clock)
+            .map_err(|error| error.with(host(peer)))?;
         if url.scheme == "https" {
             if proxy.is_some() {
-                stream = tunnel(stream, &url)?;
+                stream = tunnel(stream, &url).map_err(|error| error.with(host(peer)))?;
             }
-            stream = stream.tls(self.tls()?, url.name())?;
+            let tls = stream.tls(self.tls()?, url.name());
+            stream = tls.map_err(|error| error.with(host(&url)))?;
         }
         // Through a proxy, plain HTTP names the whole URL.
         let target = match proxy {
@@ -236,7 +240,7 @@ fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
     let head = Head::read(&mut reader)?;
     // The proxy speaks first only to refuse; TLS must start clean.
     if !(200..300).contains(&head.status) || !reader.buffer().is_empty() {
-        return Err(Error::new("ProxyRefused"));
+        return Err(Error::new("ProxyRefused").with(Fact::Status(head.status)));
     }
     Ok(reader.into_inner())
 }
@@ -244,7 +248,7 @@ impl Response<'_> {
     /// The whole body of a 200 reply; any other status is `HttpStatus`.
     pub fn body(mut self) -> Result<Vec<u8>> {
         if self.status != 200 {
-            return Err(Error::new("HttpStatus"));
+            return Err(Error::new("HttpStatus").with(Fact::Status(self.status)));
         }
         let mut bytes = Vec::new();
         self.read_to_end(&mut bytes)?;

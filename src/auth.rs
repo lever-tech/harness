@@ -5,7 +5,7 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
     conversation::Status,
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     executor,
 };
 use std::{
@@ -33,7 +33,10 @@ pub fn command_key(command: &str, flag: &Flag, clock: &Clock) -> Result<String> 
     let run = executor::supervise(shell, false, &mut sink, bounds, timeout, flag, clock)?;
     cancel::check(flag)?;
     if run.status != Status::Exited || !run.exit.is_some_and(|e| e.success()) {
-        return Err(failed());
+        return Err(match run.exit.and_then(|exit| exit.code()) {
+            Some(code) => failed().with(Fact::Exit(code)),
+            None => failed(),
+        });
     }
     let key = String::from_utf8(run.whole().ok_or_else(failed)?).map_err(|_| failed())?;
     let key = key.strip_suffix('\n').unwrap_or(&key);

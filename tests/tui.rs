@@ -1048,6 +1048,10 @@ fn cd_moves_the_directory_in_place_without_touching_the_session() {
     // A relative word is not a path: `:cd` accepts `/`, `~/`, or `./`.
     tui.send(b":cd sub\r");
     tui.until("InvalidPath");
+    // A failure names its cause in a note under the prompt.
+    tui.send(b":cd ./gone\r");
+    tui.until("InvalidDirectory");
+    tui.until("path ~/gone");
     // The path forms are folded like a `$` path; the note shows it under HOME.
     tui.send(b":cd ./sub\r");
     tui.until("cwd ~/sub");
