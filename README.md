@@ -114,8 +114,9 @@ Tokens count in thousands, even past a million (`1200k`). A cost shows in cents
 from one cent (`$0.12`), else to three digits.
 
 A session opens with a line on stdout, so the terminal's own scrollback keeps
-it: `lever harness v0.0.0 · 3f9c1a20`, the program, its version, and this
-session's id. Every value is real; nothing is a placeholder.
+it: `🭊🭊 lever harness v0.0.0 · 3f9c1a20`, the program, its version, and this
+session's id, the name in the accent and the session in gray. Every value is
+real; nothing is a placeholder.
 
 The status line shows messages, then the session's own name when it has one
 (` parser ` in the foreground color on the accent background, before the
@@ -125,18 +126,21 @@ with its time, and `HTTP allowed` when `allow_http` is on. The name is dropped
 last, so a narrow terminal still shows it: after that go the Ctrl-C hint, the
 profile, cost, and context, in that order. `~` marks a number the harness
 worked out itself: a cost estimated from the profile's `cost` rates, or a rate
-measured from the stream. The name is also the window title, `lever harness
-v0.0.0 · name`, which names a pane even where the status line is scrolled away.
+measured from the stream. The name is also the window title, `🭊🭊 lever
+harness v0.0.0 · name`, which names a pane even where the status line is
+scrolled away.
 The `›` is gray while a turn runs. On exit the UI prints the command that
 resumes the session.
 
 The UI uses four colors (`colors` in the config): the background; foreground
 for replies, prompts, each call's description or command, and the name badge's
-text; gray for output, thinking, notes, and the status line; and accent for
-the `›`, `$`, and `:tool` markers, the line that ends a turn, the name badge's
-background, and whatever needs attention: a failed command or turn, an approval
-question, errors, activity. A `default` accent has no color to fill with, so
-the badge reads as foreground text instead.
+text; gray for output, thinking, notes, the status line, and the startup
+line's session; and accent for the `›`, `$`, and `:tool` markers, the line
+that ends a turn, the name badge's background, the name on the startup line,
+and whatever needs attention: a failed command or turn, an approval question,
+errors, activity. A `default` accent has no color to fill with, so the badge
+reads as foreground text instead; the startup line's name takes the accent
+the harness itself defaults to (palette 3, yellow), so it still stands out.
 
 | Key | Action |
 | --- | --- |

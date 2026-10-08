@@ -4,9 +4,10 @@
 #![cfg(unix)]
 
 /// The program and its version, as the line that opens a session, the window
-/// title, and `--version` show them: `lever harness v0.0.0`. The version is
-/// the package's, the same one the user agent carries.
-pub const NAME: &str = concat!("lever harness v", env!("CARGO_PKG_VERSION"));
+/// title, and `--version` show them: `🭊🭊 lever harness v0.0.0`. The glyphs
+/// are part of the name; the version is the package's, the same one the user
+/// agent carries.
+pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSION"));
 
 // ======== Primitives
 

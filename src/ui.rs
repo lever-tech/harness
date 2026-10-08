@@ -29,7 +29,7 @@ use input::{Code, Input};
 use line::plural;
 use state::{Action, Meta, State};
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc::TryRecvError},
     time::{Duration, Instant},
@@ -142,9 +142,11 @@ pub fn run(
     }));
     // The line that opens a session, on stdout before the UI takes the
     // screen, so the terminal's own scrollback keeps it: the program, its
-    // version, and this session.
-    let banner = format!("{} · {}\n", crate::NAME, ui.id());
-    crate::output::text(&mut io::stdout(), &banner)?;
+    // version, and this session, in the UI's own colors.
+    let banner = terminal::banner(&ui.cfg.file.colors, &ui.id());
+    let mut out = io::stdout();
+    out.write_all(banner.as_bytes())?;
+    out.flush()?;
     let result = ui.terminal();
     std::panic::set_hook(previous_hook);
     // Nothing sent means nothing saved: name only a session that exists.
