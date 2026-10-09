@@ -489,12 +489,16 @@ impl Turn<'_, '_> {
         self.session
             .debug(&json!({"at_ms":at,"turn":turn,"reply":reply,"turn_ms":ms,"event":value}));
     }
-    /// `error`, noting the files if the provider refused the request or a
-    /// stored file is gone or changed: removing them may fix it.
+    /// `error`, noting the files if the provider refused the request, the
+    /// request outgrew lh's limit, or a stored file is gone or changed:
+    /// removing them may fix it.
     fn files(&self, error: Error) -> Error {
         let refused = match error.name() {
             "HttpStatus" => (error.facts().iter()).any(|f| matches!(f, Fact::Status(400 | 413))),
-            name => matches!(name, "MissingMedia" | "MediaChanged" | "UnsupportedMedia"),
+            name => matches!(
+                name,
+                "MissingMedia" | "MediaChanged" | "UnsupportedMedia" | "JsonLimit" | "RequestLimit"
+            ),
         };
         let messages = &self.session.history.messages;
         match refused && messages.iter().any(|m| !m.files.is_empty()) {

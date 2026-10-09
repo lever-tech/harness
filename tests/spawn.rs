@@ -191,6 +191,45 @@ fn a_file_past_its_limit_stops_the_command() {
     assert_eq!((run.status, file.len()), (Status::FileLimit, 1000));
 }
 #[test]
+fn a_command_that_closes_its_pipes_is_waited_for_not_spun_on() {
+    // This thread's CPU time, in ms.
+    fn cpu_ms() -> i64 {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a live timespec for the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+    }
+    for (view, script) in [
+        (false, "exec >/dev/null 2>&1; sleep 1"),
+        (true, "exec 2>&-; sleep 1"),
+    ] {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        let mut file = Vec::new();
+        let streams = match view {
+            true => Streams::Apart(&mut file, 1000),
+            false => Streams::Merged,
+        };
+        let before = cpu_ms();
+        let run = supervise(
+            command,
+            streams,
+            &mut Vec::new(),
+            (1024, 1024),
+            Duration::from_secs(20),
+            &Flag::new(false),
+            &Clock::default(),
+        )
+        .unwrap();
+        assert_eq!(run.status, Status::Exited);
+        let spent = cpu_ms() - before;
+        assert!(spent < 300, "{script}: {spent} ms of CPU for a 1 s sleep");
+    }
+}
+#[test]
 fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
     let flag = Flag::new(false);
     // Stopped is not exited; at the limit, CONT lets the TERM through.
