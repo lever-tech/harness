@@ -340,6 +340,10 @@ impl<'a> Stream<'a> {
     /// an output flood cannot starve cancellation or deadlines. Returns
     /// whether anything happened.
     fn tick(&mut self) -> Result<bool> {
+        // An ended pipe moves nothing: counting it would spin until the exit.
+        if self.eof {
+            return Ok(false);
+        }
         let mut bytes = [0u8; 65536];
         let mut read = 0;
         while !self.eof && read < 1 << 20 {
