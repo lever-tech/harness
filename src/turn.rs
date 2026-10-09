@@ -13,7 +13,7 @@ use crate::{
     clock::Clock,
     config::Config,
     conversation::{Message, PROMPT_LIMIT, Role, Status, ToolResult},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     executor::ShellCall,
     file,
     http::Client,
@@ -260,7 +260,9 @@ pub fn run(
         calls: 0,
         usage: UsageTotal::default(),
     };
-    let result = turn.start(task, !created);
+    let result = turn
+        .start(task, !created)
+        .map_err(|error| turn.files(error));
     // The caller reports the end; the debug log records it too, with totals.
     turn.end(result.as_ref().ok().copied(), Failure::of(&result));
     result
@@ -487,6 +489,19 @@ impl Turn<'_, '_> {
         self.session
             .debug(&json!({"at_ms":at,"turn":turn,"reply":reply,"turn_ms":ms,"event":value}));
     }
+    /// `error`, noting the files if the provider refused the request or a
+    /// stored file is gone or changed: removing them may fix it.
+    fn files(&self, error: Error) -> Error {
+        let refused = match error.name() {
+            "HttpStatus" => (error.facts().iter()).any(|f| matches!(f, Fact::Status(400 | 413))),
+            name => matches!(name, "MissingMedia" | "MediaChanged" | "UnsupportedMedia"),
+        };
+        let messages = &self.session.history.messages;
+        match refused && messages.iter().any(|m| !m.files.is_empty()) {
+            true => error.with(Fact::Files(self.path.to_owned())),
+            false => error,
+        }
+    }
     /// Record the end of the turn: the `done` event, and its totals with it.
     fn end(&mut self, outcome: Option<Outcome>, failure: Failure) {
         let totals = Totals {
@@ -522,7 +537,9 @@ fn debug_line(message: &Message, usage: Option<Usage>) -> serde_json::Value {
                 "output_bytes":result.map_or(0, |r| r.output_bytes),
                 "elapsed_ms":result.and_then(|r| r.elapsed_ms),
                 "artifact":result.and_then(|r| r.artifact.as_deref()),
-                "error":result.and_then(|r| r.error.as_deref())})
+                "error":result.and_then(|r| r.error.as_deref()),
+                "files":message.files.len(),
+                "file_bytes":message.files.iter().map(|f| f.bytes).sum::<usize>()})
         }
         role => json!({"type":"message","role":role,"bytes":text,
             "reasoning_bytes":message.reasoning.as_ref().map_or(0, String::len),

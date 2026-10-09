@@ -191,10 +191,7 @@ mod tests {
             }
         }
         found.sort();
-        let polls = [
-            ("executor.rs", "thread::sleep", 1),
-            ("file.rs", "thread::sleep", 1),
-        ];
+        let polls = [("file.rs", "thread::sleep", 1)];
         assert_eq!(
             found,
             polls.map(|(name, call, count)| (name.to_owned(), call, count))

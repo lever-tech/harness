@@ -11,7 +11,7 @@ use super::{
 use crate::{
     clock::Clock,
     conversation::{self, Message, Role},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     executor::ShellCall,
     turn::{Event, Outcome},
     usage::{Cost, Rate, UsageTotal},
@@ -89,6 +89,8 @@ struct Call {
     /// descriptions are on; empty when the model gave none.
     description: String,
     command: String,
+    /// Stdout is a file for the model.
+    view: bool,
     since: Instant,
 }
 
@@ -541,14 +543,15 @@ impl State {
                 self.flush();
                 self.streamed = false;
                 for call in &message.tool_calls {
-                    let (command, description) = call.arguments().map_or_else(
-                        |_| ("?".into(), String::new()),
-                        |a| (a.command, a.description),
+                    let (command, description, view) = call.arguments(true).map_or_else(
+                        |_| ("?".into(), String::new(), false),
+                        |a| (a.command, a.description, a.view),
                     );
                     self.calls.push(Call {
                         id: call.id.clone(),
                         description,
                         command,
+                        view,
                         since: self.clock.now(),
                     });
                 }
@@ -562,6 +565,7 @@ impl State {
                     id: String::new(),
                     description: String::new(),
                     command: "?".into(),
+                    view: false,
                     since: self.clock.now(),
                 });
                 self.result(&call, message);
@@ -588,6 +592,19 @@ impl State {
                 .map(|r| (style, safe(&r.headline())))
                 .filter(|_| !(fine && exited)),
         );
+        // A view call's file, or why it has none.
+        note.extend(
+            message
+                .files
+                .iter()
+                .map(|file| (Style::Gray, safe(&file.label()))),
+        );
+        if let Some(why) = result
+            .and_then(|r| r.error.as_deref())
+            .filter(|_| fine && exited)
+        {
+            note.push((Style::Accent, safe(&format!("no file: {why}"))));
+        }
         // A call under a tenth of a second shows no time; the record keeps it.
         if let Some(ms) = result.and_then(|r| r.elapsed_ms).filter(|ms| *ms >= 100) {
             note.push((Style::Gray, duration(Duration::from_millis(ms), true)));
@@ -597,7 +614,7 @@ impl State {
             .and_then(crate::session::artifact_index);
         if let Some(number) = number {
             self.last_tool = Some(number);
-            let header = self.tool_header(number, call, result);
+            let header = self.tool_header(number, call, message);
             self.records.retain(|(n, _)| *n != number);
             if self.records.len() == RECORD_LIMIT {
                 self.records.remove(0);
@@ -618,19 +635,15 @@ impl State {
     }
     /// The head of tool call `number`'s full record, for `:tool`: its input,
     /// its description, and what happened. The output follows it in the file.
-    fn tool_header(
-        &self,
-        number: usize,
-        call: &Call,
-        result: Option<&conversation::ToolResult>,
-    ) -> String {
+    fn tool_header(&self, number: usize, call: &Call, message: &Message) -> String {
         let mut head = vec![format!("# tool {number}")];
         if !call.description.is_empty() {
             head.push(format!("description: {}", call.description));
         }
         let command = call.command.trim_end_matches('\n');
-        head.push(format!("command: {command}"));
-        if let Some(result) = result {
+        let view = if call.view { " (view)" } else { "" };
+        head.push(format!("command{view}: {command}"));
+        if let Some(result) = &message.result {
             head.push(format!("status: {}", result.headline()));
             if let Some(ms) = result.elapsed_ms {
                 head.push(format!(
@@ -638,7 +651,12 @@ impl State {
                     duration(Duration::from_millis(ms), true)
                 ));
             }
-            head.push(format!("output: {} bytes", result.output_bytes));
+            let output = if call.view { "stderr" } else { "output" };
+            head.push(format!("{output}: {} bytes", result.output_bytes));
+        }
+        for file in &message.files {
+            let (label, name) = (file.label(), file.file());
+            head.push(format!("file: {label}, $LH_SESSION_DIR/{name}"));
         }
         head.join("\n")
     }
@@ -763,10 +781,15 @@ impl State {
             id: request.tool_call_id.clone(),
             command: request.command.as_bytes().escape_ascii().to_string(),
             details: format!(
-                "cwd {} · shell {} · timeout {}",
+                "cwd {} · shell {} · timeout {}{}",
                 request.cwd.as_os_str().as_encoded_bytes().escape_ascii(),
                 request.shell.as_os_str().as_encoded_bytes().escape_ascii(),
-                duration(timeout, false)
+                duration(timeout, false),
+                if request.view {
+                    " · view: stdout goes to the model as a file"
+                } else {
+                    ""
+                },
             ),
             live: true,
         };
@@ -847,6 +870,12 @@ impl State {
             && !error.facts().is_empty()
         {
             self.note(&error.to_string());
+        }
+        // A provider's refusal, or a stored file gone or changed.
+        if let Err(error) = result
+            && (error.facts().iter()).any(|f| matches!(f, Fact::Files(_)))
+        {
+            self.note("the conversation holds files: Esc removes them");
         }
     }
     /// Provider-reported cost, else an estimate from profile rates.
@@ -1594,6 +1623,7 @@ mod tests {
             cwd: "/fixture".into(),
             shell: "/bin/sh".into(),
             timeout_s: 1,
+            view: false,
         });
         assert!(
             ui.take().is_empty(),
@@ -1628,6 +1658,7 @@ mod tests {
             cwd: "/fixture".into(),
             shell: "/bin/sh".into(),
             timeout_s: 1,
+            view: false,
         });
         assert_eq!(
             texts(&ui.take()),
@@ -1916,5 +1947,53 @@ mod tests {
         };
         assert!(pending("$ ls") && !pending("$ pwd"));
         assert!(lines.last().unwrap().text().starts_with("$ ls  no result"));
+    }
+    #[test]
+    fn a_view_call_shows_its_file_or_why_it_has_none() {
+        let mut ui = state();
+        let mut reply = Message::text(Role::Assistant, String::new());
+        for id in ["a", "b", "c"] {
+            let arguments = format!(r#"{{"command":"{id}","view":true}}"#);
+            reply.tool_calls.push(ToolCall::shell(id.into(), arguments));
+        }
+        let result = |id: &str, error: Option<&str>| {
+            let result = ToolResult {
+                exit_code: Some(0),
+                error: error.map(Into::into),
+                ..ToolResult::new(conversation::Status::Exited)
+            };
+            Message::tool(id.into(), result, "exit 0".into())
+        };
+        let mut viewed = result("a", None);
+        viewed.files = vec![crate::media::Media {
+            kind: crate::media::Kind::Png,
+            bytes: 10,
+            width: 1,
+            height: 1,
+            sha256: "a".repeat(64),
+            name: None,
+        }];
+        // The last lost its file to the user: it shows no reason.
+        let messages = [
+            Message::text(Role::User, "q".into()),
+            reply,
+            viewed,
+            result("b", Some("stdout was empty")),
+            result("c", None),
+        ];
+        ui.replay(&messages, UsageTotal::default());
+        let lines: Vec<String> = ui.take().iter().map(Line::text).collect();
+        let line = |command: &str| lines.iter().find(|l| l.starts_with(command)).unwrap();
+        assert!(line("$ a").contains("image/png 1x1, 10 bytes"), "{lines:?}");
+        assert!(line("$ b").contains("no file: stdout was empty"));
+        assert!(!line("$ c").contains("no file"));
+        // A refusal in a conversation that holds files says how to fix it.
+        let refused = Error::new("HttpStatus").with(Fact::Status(400));
+        ui.finished(&Err(refused.clone()), Duration::ZERO);
+        let hint = "the conversation holds files: Esc removes them";
+        assert!(!ui.take().iter().any(|l| l.text() == hint));
+        let files = refused.with(Fact::Files("/s".into()));
+        ui.finished(&Err(files), Duration::ZERO);
+        assert!(ui.take().iter().any(|l| l.text() == hint));
     }
 }

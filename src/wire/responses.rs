@@ -4,6 +4,7 @@ use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     error::{Error, Result},
     json::{self, field, present, text},
+    media::{Media, Urls},
     sse,
     text::append,
     usage::Usage,
@@ -301,6 +302,7 @@ pub fn request(
     model: &str,
     mut tool: Value,
     messages: &[Message],
+    urls: &mut Urls,
     max_tokens: Option<u32>,
     effort: Option<Effort>,
 ) -> Result<Value> {
@@ -317,15 +319,31 @@ pub fn request(
                 // Kept reasoning of an edited reply, then the reply itself.
                 input.extend_from_slice(output.unwrap_or_default());
                 if message.content.as_deref().is_some_and(|c| !c.is_empty()) {
-                    input.push(json!({"type":"message","role":"assistant","content":message.content}));
+                    input.push(
+                        json!({"type":"message","role":"assistant","content":message.content}),
+                    );
                 }
                 for call in &message.tool_calls {
                     input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}));
                 }
             }
-            Role::Tool => input.push(json!({"type":"function_call_output","call_id":message.tool_call_id,"output":message.content})),
-            Role::System => input.push(json!({"type":"message","role":"developer","content":message.content})),
-            Role::User => input.push(json!({"type":"message","role":"user","content":message.content})),
+            Role::Tool => {
+                let mut output = json!(message.content);
+                if !message.files.is_empty() {
+                    output = parts(message.content.as_deref(), &message.files, urls, false).into();
+                }
+                input.push(json!({"type":"function_call_output","call_id":message.tool_call_id,"output":output}));
+            }
+            Role::System => {
+                input.push(json!({"type":"message","role":"developer","content":message.content}))
+            }
+            Role::User => {
+                let mut content = json!(message.content);
+                if !message.files.is_empty() {
+                    content = parts(message.content.as_deref(), &message.files, urls, true).into();
+                }
+                input.push(json!({"type":"message","role":"user","content":content}));
+            }
         }
     }
     tool["type"] = "function".into();
@@ -338,6 +356,24 @@ pub fn request(
         request["max_output_tokens"] = count.into();
     }
     Ok(request)
+}
+
+/// Content parts: the text, then each file, after its label if `labeled`.
+fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) -> Vec<Value> {
+    let part = |text: &str| json!({"type":"input_text","text":text});
+    let text = text.filter(|text| !text.is_empty());
+    let mut parts: Vec<_> = text.map(part).into_iter().collect();
+    for file in files {
+        if labeled {
+            parts.push(part(&file.label()));
+        }
+        let url = urls.take(&file.sha256);
+        parts.push(match file.kind.pixels() {
+            true => json!({"type":"input_image","image_url":url}),
+            false => json!({"type":"input_file","filename":file.filename(),"file_data":url}),
+        });
+    }
+    parts
 }
 
 /// A reply's state is the provider's items, which must say exactly what the
@@ -400,7 +436,7 @@ mod tests {
     use super::*;
     use crate::wire::feed;
     fn tool() -> Value {
-        conversation::shell_schema(60, true)
+        conversation::shell_schema(60, true, &[])
     }
     #[test]
     fn reasoning_effort_is_encoded_and_default_is_omitted() {
@@ -409,6 +445,7 @@ mod tests {
             "m",
             tool(),
             std::slice::from_ref(&message),
+            &mut Urls::default(),
             None,
             Some(Effort::High),
         )
@@ -418,13 +455,76 @@ mod tests {
             "m",
             tool(),
             std::slice::from_ref(&message),
+            &mut Urls::default(),
             None,
             Some(Effort::Disabled),
         )
         .unwrap();
         assert_eq!(body["reasoning"], json!({"effort": "none"}));
-        let body = request("m", tool(), &[message], None, Some(Effort::Default)).unwrap();
+        let body = request(
+            "m",
+            tool(),
+            &[message],
+            &mut Urls::default(),
+            None,
+            Some(Effort::Default),
+        )
+        .unwrap();
         assert!(body.get("reasoning").is_none());
+    }
+    #[test]
+    fn files_go_in_the_call_output_and_the_user_content() {
+        let file = |sha: char| Media {
+            kind: crate::media::Kind::Png,
+            bytes: 10,
+            width: 1,
+            height: 1,
+            sha256: sha.to_string().repeat(64),
+            name: None,
+        };
+        let mut urls = Urls::default();
+        urls.insert(file('a').sha256, "data:a".into());
+        urls.insert(file('b').sha256, "data:b".into());
+        let mut user = Message::text(Role::User, String::new());
+        user.files = vec![Media {
+            name: Some("x.png".into()),
+            ..file('a')
+        }];
+        let mut call = Message::text(Role::Assistant, String::new());
+        call.tool_calls = vec![Call::shell("c1".into(), "{}".into())];
+        let result = conversation::ToolResult::new(conversation::Status::Exited);
+        let mut viewed = Message::tool("c1".into(), result, "exit 0".into());
+        viewed.files = vec![file('b')];
+        let mut document = Message::text(Role::User, String::new());
+        document.files = vec![Media {
+            kind: crate::media::Kind::Pdf,
+            width: 0,
+            height: 0,
+            name: Some("x.pdf".into()),
+            ..file('c')
+        }];
+        urls.insert(file('c').sha256, "data:c".into());
+        let messages = [user, call, viewed, document];
+        let body = request("m", tool(), &messages, &mut urls, None, None).unwrap();
+        // A document goes as a file, under the user's name for it.
+        assert_eq!(
+            body["input"][3]["content"],
+            json!([
+                {"type":"input_text","text":"x.pdf, application/pdf, 10 bytes"},
+                {"type":"input_file","filename":"x.pdf","file_data":"data:c"}
+            ])
+        );
+        let text = |text: &str| json!({"type":"input_text","text":text});
+        let image = |url: &str| json!({"type":"input_image","image_url":url});
+        assert_eq!(
+            body["input"][0]["content"],
+            json!([text("x.png, image/png 1x1, 10 bytes"), image("data:a")])
+        );
+        assert_eq!(
+            body["input"][2]["output"],
+            json!([text("exit 0"), image("data:b")])
+        );
+        assert_eq!(body["parallel_tool_calls"], true);
     }
     fn stream() -> String {
         let item = json!({"id":"m","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}],"status":"completed"});
@@ -446,7 +546,17 @@ mod tests {
             feed(&mut d, stream.as_bytes(), width).unwrap();
             let result = d.result().unwrap();
             assert_eq!(result.message.content.as_deref(), Some("hello"));
-            assert!(request("test", tool(), &[result.message], None, None).is_ok());
+            assert!(
+                request(
+                    "test",
+                    tool(),
+                    &[result.message],
+                    &mut Urls::default(),
+                    None,
+                    None
+                )
+                .is_ok()
+            );
         }
         let trailing = stream + "oops";
         assert!(feed(&mut Decoder::default(), trailing.as_bytes(), 64).is_err());
@@ -480,6 +590,7 @@ mod tests {
             "test",
             tool(),
             std::slice::from_ref(&result.message),
+            &mut Urls::default(),
             None,
             None,
         )
@@ -495,6 +606,7 @@ mod tests {
                 "test",
                 tool(),
                 std::slice::from_ref(&edited_reply),
+                &mut Urls::default(),
                 None,
                 None
             )
@@ -505,6 +617,7 @@ mod tests {
             "test",
             tool(),
             std::slice::from_ref(&edited_reply),
+            &mut Urls::default(),
             None,
             None,
         )
@@ -522,7 +635,17 @@ mod tests {
         assert_eq!(summary(&replay(vec![message.clone()])), None);
         assert!(edited(&replay(vec![message])).is_none());
         edited_reply.provider_state = None;
-        assert!(request("test", tool(), &[edited_reply], None, None).is_ok());
+        assert!(
+            request(
+                "test",
+                tool(),
+                &[edited_reply],
+                &mut Urls::default(),
+                None,
+                None
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn summary_parts_stream_apart_as_they_replay() {
@@ -634,7 +757,7 @@ mod tests {
         feed(&mut d, stream().as_bytes(), 64).unwrap();
         let mut message = d.result().unwrap().message;
         message.content = Some("different".into());
-        assert!(request("test", tool(), &[message], None, None).is_err());
+        assert!(request("test", tool(), &[message], &mut Urls::default(), None, None).is_err());
         let mut d = Decoder::default();
         assert!(
             feed(

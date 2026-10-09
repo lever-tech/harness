@@ -26,7 +26,7 @@ use std::{
 use stream::Stream;
 
 /// Bytes of a request body.
-pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
+pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
 
 pub struct Client {
     /// The roots `ca` gave; the system's when `None`.

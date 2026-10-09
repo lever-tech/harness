@@ -5,7 +5,8 @@ ordinary interfaces. Fewer mechanisms, never weaker guarantees. Every feature
 must justify its code, context, and maintenance cost.
 
 - Scope: inference, controlled execution, conversation continuity. Shell is the
-  only model tool. Everything else (editing, search, MCP, model serving) is a
+  only model tool; `view` is how stdout becomes a file, and lh never reads a
+  file the model names. Everything else (editing, search, MCP, model serving) is a
   separate program, composed through files, streams, and exit codes.
 - One workflow over overlapping options. Configuration is validated data.
   The one remembered state is the UI's last profile and effort; config

@@ -148,6 +148,122 @@ fn both_wires_execute_and_continue_with_recorded_output() {
 /// process restarts too, so prefix caches keep hitting. Equal values encode to
 /// equal bytes: object keys are sorted.
 #[test]
+fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
+    // A synthetic PNG: 1x1, with chunks the reader skips.
+    let chunk = |kind: &[u8], data: &[u8]| {
+        [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
+    };
+    let png = [
+        &b"\x89PNG\r\n\x1a\n"[..],
+        &chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]),
+        &chunk(b"IDAT", b"x"),
+        &chunk(b"IEND", b""),
+    ]
+    .concat();
+    for wire in ["chat_completions", "openai_responses"] {
+        let view = json!({"command":"cat shot.png; printf noise >&2","view":true}).to_string();
+        let calls = json!([
+            {"index":0,"id":"call-1","type":"function","function":{"name":"shell","arguments":view}},
+            call(1, "call-2", "printf plain"),
+        ]);
+        let (tmp, peer) = fixture(
+            vec![
+                response(&stream(wire, Some(calls))),
+                response(&stream(wire, None)),
+                response(&stream(wire, None)),
+                error_reply("413 Payload Too Large"),
+            ],
+            json!({"wire":wire,"media":["image/png"]}),
+        );
+        fs::write(tmp.path().join("shot.png"), &png).unwrap();
+        support::succeeded(&run(tmp.path(), "look"));
+        let session = tmp.path().join("session");
+        let stored: Vec<_> = (fs::read_dir(&session).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("/media-"))
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(fs::read(&stored[0]).unwrap(), png);
+        support::succeeded(&run(tmp.path(), "again"));
+        // A provider's refusal says how to remove the files.
+        let output = run(tmp.path(), "too big");
+        let fix = format!(
+            "lh: the conversation holds files: open it with `lh --session {}` and remove them with Esc",
+            session.display()
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&fix));
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 4);
+        assert_prefix_stable(wire, &requests);
+        let body = body(&requests[1]);
+        let url = "data:image/png;base64,iVBORw0KGgo";
+        // Chat sends the file in a user message after the batch.
+        let (input, viewed) = match wire {
+            "chat_completions" => (&body["messages"], &body["messages"][5]),
+            _ => (&body["input"], &body["input"][5]["output"]),
+        };
+        assert!(viewed.to_string().contains(url), "{input}");
+        assert!(
+            input
+                .to_string()
+                .contains("attached: image/png 1x1, 58 bytes\\n\\nnoise")
+        );
+        // So does a stored file changed, gone, or of a type the profile no
+        // longer takes; each stops the request before it is sent.
+        let fails = |name: &str| {
+            let output = run(tmp.path(), "once more");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains(name) && stderr.contains(&fix), "{stderr}");
+        };
+        fs::write(&stored[0], b"changed").unwrap();
+        fails("MediaChanged");
+        fs::remove_file(&stored[0]).unwrap();
+        fails("MissingMedia");
+        let config = fs::read_to_string(tmp.path().join("config")).unwrap();
+        fs::write(
+            tmp.path().join("config"),
+            config.replace("image/png", "image/jpeg"),
+        )
+        .unwrap();
+        fails("UnsupportedMedia");
+    }
+}
+/// A view call that gives no file says why, and how stdout starts.
+#[test]
+fn a_view_call_without_a_file_says_why() {
+    for wire in ["chat_completions", "openai_responses"] {
+        let view = |command: &str| json!({"command":command,"view":true}).to_string();
+        let calls = json!([
+            {"index":0,"id":"call-1","type":"function","function":{"name":"shell","arguments":view("printf 'usage: x'")}},
+            {"index":1,"id":"call-2","type":"function","function":{"name":"shell","arguments":view("exit 3")}},
+        ]);
+        let (tmp, peer) = fixture(
+            vec![
+                response(&stream(wire, Some(calls))),
+                response(&stream(wire, None)),
+            ],
+            json!({"wire":wire,"media":["image/png"]}),
+        );
+        support::succeeded(&run(tmp.path(), "look"));
+        let requests = peer.finish();
+        let sent = body(&requests[1]).to_string();
+        let refused = r#"no file attached: stdout is not PNG: convert it; it starts \"usage: x\""#;
+        assert!(sent.contains(refused), "{sent}");
+        assert!(
+            sent.contains("exit 3\\nno file attached: the command failed"),
+            "{sent}"
+        );
+        // The record keeps why a call that succeeded gave no file.
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        let errors: Vec<_> = (log.iter())
+            .filter_map(|r| r["message"]["result"].as_object())
+            .map(|result| result.get("error").cloned())
+            .collect();
+        assert_eq!(errors, [Some(json!("stdout is not PNG: convert it")), None]);
+    }
+}
+#[test]
 fn ask_deny_and_unanswerable_calls_never_execute() {
     for wire in ["chat_completions", "openai_responses"] {
         for mode in ["ask", "deny", "duplicate", "partial"] {

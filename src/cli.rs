@@ -4,7 +4,7 @@ use crate::{
     cancel::{self, Signals},
     clock::Clock,
     config::{self, Config, Paths},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
     file,
     http::Client,
     last::Last,
@@ -292,6 +292,15 @@ fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
 fn failure(error: Error) -> u8 {
     let debug = std::env::var_os("LH_DEBUG").is_some();
     let _ = writeln!(std::io::stderr(), "lh: {}", error.report(debug));
+    for fact in error.facts() {
+        if let Fact::Files(dir) = fact {
+            let dir = crate::ui::quote(&dir.to_string_lossy());
+            let _ = writeln!(
+                std::io::stderr(),
+                "lh: the conversation holds files: open it with `lh --session {dir}` and remove them with Esc"
+            );
+        }
+    }
     if cancel::check(&cancel::CANCELLED).is_err() {
         return 130;
     }

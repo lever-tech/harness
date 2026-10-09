@@ -30,7 +30,15 @@ pub fn command_key(command: &str, flag: &Flag, clock: &Clock) -> Result<String> 
     shell.arg("-c").arg(command).stderr(Stdio::null());
     let (bounds, timeout) = ((8193, 8193), Duration::from_secs(60));
     let mut sink = std::io::sink();
-    let run = executor::supervise(shell, false, &mut sink, bounds, timeout, flag, clock)?;
+    let run = executor::supervise(
+        shell,
+        executor::Streams::Stdout,
+        &mut sink,
+        bounds,
+        timeout,
+        flag,
+        clock,
+    )?;
     cancel::check(flag)?;
     if run.status != Status::Exited || !run.exit.is_some_and(|e| e.success()) {
         return Err(match run.exit.and_then(|exit| exit.code()) {

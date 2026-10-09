@@ -2,10 +2,13 @@
 //! block starts with a marker line: `::: kind [N] [{arguments}] [-- info]`.
 //! `N` is the number of the message the block came from; new blocks have
 //! none. A shell block's arguments are its call's, as a JSON object, less the
-//! command. Info is only for reading. Unchanged messages are kept exactly as
-//! they were, so the cached prefix stays.
+//! command. A file block follows its user or result block: its argument is
+//! the stored file's `sha256`, or a new one's text is a path. Info is only
+//! for reading. Unchanged messages are kept exactly as they were, so the
+//! cached prefix stays.
 use crate::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
+    media::Media,
     session::{Entry, artifact_index},
     wire::{Wire, responses},
 };
@@ -27,9 +30,11 @@ enum Kind {
     Assistant,
     Shell,
     Result,
+    /// A file of the user or result block above.
+    File,
     Prompt,
 }
-const KINDS: [(&str, Kind); 9] = [
+const KINDS: [(&str, Kind); 10] = [
     ("system", Kind::System),
     ("user", Kind::User),
     ("compact", Kind::Compact),
@@ -38,6 +43,7 @@ const KINDS: [(&str, Kind); 9] = [
     ("assistant", Kind::Assistant),
     ("shell", Kind::Shell),
     ("result", Kind::Result),
+    ("file", Kind::File),
     ("prompt", Kind::Prompt),
 ];
 impl Kind {
@@ -86,8 +92,22 @@ fn norm(text: &str) -> String {
     lines.join("\n").trim_matches('\n').into()
 }
 
-/// The blocks of message `n`.
+/// The blocks of message `n`, then its files.
 fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
+    let mut blocks = text_blocks(n, message);
+    for file in &message.files {
+        let mut args = Map::new();
+        args.insert("sha256".into(), file.sha256.clone().into());
+        blocks.push(Block {
+            number: None,
+            args,
+            info: file.label(),
+            ..Block::new(Kind::File, n, "")
+        });
+    }
+    blocks
+}
+fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
     let content = message.content.as_deref().unwrap_or("");
     match message.role {
         Role::System => vec![Block {
@@ -138,7 +158,7 @@ fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
                     continue;
                 };
                 // A call that cannot run shows its arguments as they are.
-                let command = call.arguments().map_or_else(
+                let command = call.arguments(true).map_or_else(
                     |_| String::new(),
                     |shell| {
                         args.remove("command");
@@ -218,9 +238,15 @@ pub struct Edit {
     pub removed: usize,
 }
 
-/// Read the text back against the messages it was made from. Errors are
-/// plain sentences for the top of the reopened text.
-pub fn parse(text: &str, messages: &[Message], wire: Wire) -> Result<Edit, String> {
+/// Read the text back against the messages it was made from; `attach` takes
+/// in a file the user adds. Errors are plain sentences for the top of the
+/// reopened text.
+pub fn parse(
+    text: &str,
+    messages: &[Message],
+    wire: Wire,
+    attach: &mut dyn FnMut(&str) -> Result<Media, String>,
+) -> Result<Edit, String> {
     let mut blocks = split(text)?;
     let prompt = match blocks.last() {
         Some(block) if block.kind == Kind::Prompt => blocks.pop().unwrap().text,
@@ -248,6 +274,7 @@ pub fn parse(text: &str, messages: &[Message], wire: Wire) -> Result<Edit, Strin
     let mut builder = Builder {
         messages,
         wire,
+        attach,
         ids: (messages.iter().flat_map(|m| &m.tool_calls))
             .map(|c| c.id.clone())
             .collect(),
@@ -351,8 +378,8 @@ fn block(line: usize, rest: &str) -> Result<Block, String> {
     if rest.starts_with('{') {
         let mut values = serde_json::Deserializer::from_str(rest).into_iter();
         match values.next() {
-            Some(Ok(object)) if kind == Kind::Shell => args = object,
-            Some(Ok(_)) => return fail("only a shell block takes arguments".into()),
+            Some(Ok(object)) if matches!(kind, Kind::Shell | Kind::File) => args = object,
+            Some(Ok(_)) => return fail("only shell and file blocks take arguments".into()),
             _ => return fail("the arguments are not a JSON object".into()),
         }
         rest = rest[values.byte_offset()..].trim_start();
@@ -375,9 +402,13 @@ fn word(text: &str) -> (&str, &str) {
     let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
     (word, rest.trim_start())
 }
-/// Whether `next` continues the reply that `head` starts and `last` ends: it
-/// has no number or the head's, and comes later in a reply.
+/// Whether `next` continues the message that `head` starts and `last` ends:
+/// a file without a number under a user or result block, or, with no number
+/// or the head's, a later part of a reply.
 fn joins(head: &Block, last: &Block, next: &Block) -> bool {
+    if next.kind == Kind::File {
+        return next.number.is_none() && matches!(head.kind, Kind::User | Kind::Result);
+    }
     let (Some(a), Some(b)) = (last.kind.rank(), next.kind.rank()) else {
         return false;
     };
@@ -387,6 +418,8 @@ fn joins(head: &Block, last: &Block, next: &Block) -> bool {
 struct Builder<'a> {
     messages: &'a [Message],
     wire: Wire,
+    /// Reads and stores a file the user adds, by its path.
+    attach: &'a mut dyn FnMut(&str) -> Result<Media, String>,
     /// Call IDs in use, so new ones are unique.
     ids: HashSet<String>,
     /// Calls still waiting for their result block.
@@ -424,7 +457,15 @@ impl Builder<'_> {
         }
         let message = match head.kind {
             Kind::System => return Err(format!("line {line}: the system block must come first")),
-            Kind::User | Kind::Compact | Kind::Resume if head.text.is_empty() => {
+            Kind::File => {
+                return Err(format!(
+                    "line {line}: a file block goes under a user or result block"
+                ));
+            }
+            Kind::User if head.text.is_empty() && blocks.len() == 1 => {
+                return Err(format!("line {line}: a user block needs text or a file"));
+            }
+            Kind::Compact | Kind::Resume if head.text.is_empty() => {
                 return Err(format!(
                     "line {line}: a {} block needs text",
                     head.kind.name()
@@ -438,10 +479,11 @@ impl Builder<'_> {
                         Kind::Resume => Some(Prompt::Resume),
                         _ => None,
                     },
+                    files: self.files(&blocks[1..], base, true)?,
                     ..Message::text(Role::User, head.text.clone())
                 },
             },
-            Kind::Result => self.result(head, base, unchanged)?,
+            Kind::Result => self.result(blocks, base, unchanged)?,
             _ => self.reply(blocks, base, unchanged)?,
         };
         if message.role != Role::Tool && !self.pending.is_empty() {
@@ -459,34 +501,95 @@ impl Builder<'_> {
             _ => Ok(Entry::New(Box::new(message))),
         }
     }
-    /// A result answers the oldest call without one.
+    /// A result answers the oldest call without one. One that only lost its
+    /// file keeps its result, and says the user removed it.
     fn result(
         &mut self,
-        block: &Block,
+        blocks: &[Block],
         base: Option<(usize, &Message)>,
         unchanged: bool,
     ) -> Result<Message, String> {
+        let block = &blocks[0];
         let Some(id) = self.pending.pop_front() else {
             return Err(format!(
                 "line {}: this result answers no shell block",
                 block.line
             ));
         };
-        let original = base.map(|(_, m)| m).filter(|m| m.role == Role::Tool);
+        let files = self.files(&blocks[1..], base, false)?;
+        let original = base.filter(|(_, m)| m.role == Role::Tool);
+        let kept = original.is_some_and(|(n, m)| text_blocks(n, m)[0].same(block));
+        let original = original.map(|(_, m)| m);
         Ok(match original {
             Some(message) if unchanged => Message {
                 tool_call_id: Some(id),
                 ..message.clone()
             },
+            Some(message) if kept => {
+                let mut content = message.content.clone().unwrap_or_default();
+                for file in message.files.iter().filter(|f| !files.contains(f)) {
+                    let label = file.label();
+                    let removed = format!("removed by the user: {label}");
+                    content = content.replacen(&format!("attached: {label}"), &removed, 1);
+                }
+                Message {
+                    tool_call_id: Some(id),
+                    content: Some(content),
+                    files,
+                    ..message.clone()
+                }
+            }
             _ => {
                 let artifact = original.and_then(|m| m.result.as_ref()?.artifact.clone());
                 let result = ToolResult {
                     artifact,
                     ..ToolResult::new(Status::Edited)
                 };
-                Message::tool(id, result, block.text.clone())
+                Message {
+                    files,
+                    ..Message::tool(id, result, block.text.clone())
+                }
             }
         })
+    }
+    /// The files under a user or result block. A kept one names its
+    /// `sha256`, which must be a file of the message it follows; a new one,
+    /// under a user block only, is a path.
+    fn files(
+        &mut self,
+        blocks: &[Block],
+        base: Option<(usize, &Message)>,
+        user: bool,
+    ) -> Result<Vec<Media>, String> {
+        let mut files = Vec::new();
+        for block in blocks {
+            let line = block.line;
+            let sha256 = block.args.get("sha256").and_then(Value::as_str);
+            let file = match sha256 {
+                Some(sha256) if block.args.len() == 1 && block.text.is_empty() => {
+                    let own = base.and_then(|(_, m)| m.files.iter().find(|f| f.sha256 == sha256));
+                    own.cloned().ok_or_else(|| {
+                        format!("line {line}: this file is not one of the message's above; files do not move between messages")
+                    })?
+                }
+                None if block.args.is_empty() && !block.text.is_empty() && user => {
+                    (self.attach)(&block.text).map_err(|why| format!("line {line}: {why}"))?
+                }
+                None if block.args.is_empty() && !user => {
+                    return Err(format!("line {line}: files are added under a user block"));
+                }
+                _ => {
+                    return Err(format!(
+                        "line {line}: a file block holds a path, or the sha256 of a file it had"
+                    ));
+                }
+            };
+            if files.contains(&file) {
+                return Err(format!("line {line}: this file is in the message already"));
+            }
+            files.push(file);
+        }
+        Ok(files)
     }
     /// A reply: reasoning, text, and calls, in that order.
     fn reply(
@@ -543,7 +646,7 @@ impl Builder<'_> {
                 e.name()
             )
         })?;
-        call.arguments()
+        call.arguments(true)
             .map_err(|why| format!("line {line}: the shell arguments are not valid: {why}"))?;
         Ok(call)
     }
@@ -580,7 +683,9 @@ mod tests {
         ]
     }
     fn chat(text: &str, messages: &[Message]) -> Result<Edit, String> {
-        parse(text, messages, Wire::ChatCompletions)
+        parse(text, messages, Wire::ChatCompletions, &mut |_| {
+            Err("no".into())
+        })
     }
     fn entries(edit: &Edit) -> Vec<String> {
         let entries = edit.entries.as_ref().unwrap();
@@ -667,6 +772,115 @@ mod tests {
         assert_eq!(result.result, messages[3].result);
     }
     #[test]
+    fn files_show_after_their_message_and_can_be_removed_or_added() {
+        let mut messages = conversation();
+        let file = |sha: char, name: Option<&str>| Media {
+            kind: crate::media::Kind::Png,
+            bytes: 2048,
+            width: 3,
+            height: 2,
+            sha256: sha.to_string().repeat(64),
+            name: name.map(Into::into),
+        };
+        let (viewed, given) = (file('a', None), file('b', Some("x.png")));
+        messages[1].files = vec![given.clone()];
+        messages[3].files = vec![viewed.clone()];
+        messages[3].content = Some("exit 0\nattached: image/png 3x2, 2 KiB\n\na\n".into());
+        let text = render(&messages, "");
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let user = format!(
+            ":::: user 1\nhi\n\n:::: file {{\"sha256\":\"{b}\"}} -- x.png, image/png 3x2, 2 KiB\n"
+        );
+        assert!(text.contains(&user), "{text}");
+        let result = format!(":::: file {{\"sha256\":\"{a}\"}} -- image/png 3x2, 2 KiB\n");
+        assert!(text.contains(&result));
+        let mut added = Vec::new();
+        let mut attach = |path: &str| {
+            added.push(path.to_owned());
+            Ok(file('c', Some(path)))
+        };
+        assert_eq!(
+            parse(&text, &messages, Wire::ChatCompletions, &mut attach)
+                .unwrap()
+                .entries,
+            None
+        );
+
+        // Removed from a result: the result stays, and says so.
+        let edit = chat(&text.replace(&result, ""), &messages).unwrap();
+        let Entry::New(tool) = &edit.entries.as_ref().unwrap()[3] else {
+            panic!()
+        };
+        assert_eq!((tool.files.len(), &tool.result), (0, &messages[3].result));
+        let removed = "exit 0\nremoved by the user: image/png 3x2, 2 KiB\n\na\n";
+        assert_eq!(tool.content.as_deref(), Some(removed));
+
+        // Added under a user block, beside the one it had.
+        let more = user.clone() + ":::: file\nshot.png\n";
+        let edit = parse(
+            &text.replace(&user, &more),
+            &messages,
+            Wire::ChatCompletions,
+            &mut attach,
+        );
+        let Entry::New(prompt) = &edit.unwrap().entries.unwrap()[1] else {
+            panic!()
+        };
+        assert_eq!(prompt.files, [given, file('c', Some("shot.png"))]);
+        assert_eq!(added, ["shot.png"]);
+
+        // A user block may hold only files.
+        let edit = chat(
+            &text.replace(&user, &user.replacen("hi\n", "", 1)),
+            &messages,
+        );
+        let Entry::New(prompt) = &edit.unwrap().entries.unwrap()[1] else {
+            panic!()
+        };
+        assert_eq!(
+            (prompt.content.as_deref(), &prompt.files[..]),
+            (Some(""), &messages[1].files[..])
+        );
+
+        // Files do not move, and are added only under a user block.
+        let moved = text.replace(&result, "").replace(
+            ":::: prompt",
+            &format!("{}:::: prompt", result.replace(&a, &b)),
+        );
+        let cases = [
+            (
+                text.replace(&result, &result.replace(&a, &b)),
+                "line 25: this file is not one of the message's above; files do not move between messages",
+            ),
+            (
+                text.replace(&result, ":::: file\nshot.png\n"),
+                "line 25: files are added under a user block",
+            ),
+            (
+                text.replace(&user, &(user.clone() + ":::: file {\"x\":1}\n")),
+                "line 8: a file block holds a path, or the sha256 of a file it had",
+            ),
+            (
+                moved,
+                "line 29: a file block goes under a user or result block",
+            ),
+            (
+                text.replace(
+                    &user,
+                    &(user.clone() + &user[user.find(":::: file").unwrap()..]),
+                ),
+                "line 8: this file is in the message already",
+            ),
+            (
+                text.replace(&user, ":::: user 1\n"),
+                "line 4: a user block needs text or a file",
+            ),
+        ];
+        for (text, problem) in cases {
+            assert_eq!(chat(&text, &messages).unwrap_err(), problem);
+        }
+    }
+    #[test]
     fn compaction_prompts_keep_their_kind() {
         let mut messages = conversation();
         messages[1].prompt = Some(Prompt::Compact);
@@ -723,7 +937,7 @@ mod tests {
             ),
             (
                 text.replace(":::: user 1", ":::: user 1 {}"),
-                "line 4: only a shell block takes arguments",
+                "line 4: only shell and file blocks take arguments",
             ),
             (
                 text.replace(r#"{"timeout_s":30}"#, r#"{"timeout_s":0}"#),
@@ -785,7 +999,11 @@ mod tests {
             Message::text(Role::User, "hi".into()),
             reply,
         ];
-        let responses = |text: &str| parse(text, &messages, Wire::OpenaiResponses);
+        let responses = |text: &str| {
+            parse(text, &messages, Wire::OpenaiResponses, &mut |_| {
+                Err("no".into())
+            })
+        };
         let text = render(&messages, "");
         assert!(text.contains("::: thinking 2 -- read-only; keep or delete\nplan\n"));
         let edit = responses(&text.replace("\nanswer\n", "\nbetter\n")).unwrap();

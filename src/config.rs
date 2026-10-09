@@ -4,7 +4,9 @@ use crate::{
     error::{Error, Result},
     file::{absolute, directory, read, resolve},
     http::Url,
-    json, text,
+    json,
+    media::Kind,
+    text,
     usage::Cost,
     wire::{Effort, Wire},
 };
@@ -138,6 +140,9 @@ pub struct Profile {
     /// end; the output file keeps all of it.
     #[serde(default)]
     pub command_output_bytes: Int<1024, 1_048_576, 32_768>,
+    /// Types of file the model takes. With any, `shell` offers `view`.
+    #[serde(default)]
+    pub media: Vec<Kind>,
     pub extra_body: Option<Map<String, Value>>,
 }
 
@@ -365,6 +370,10 @@ impl Config {
             return Err(Error::new("InvalidConfig"));
         }
         profile.validate_auth(file)?;
+        let media = &profile.media;
+        if (media.iter().enumerate()).any(|(index, kind)| media[..index].contains(kind)) {
+            return Err(Error::new("InvalidConfig").field("media"));
+        }
         let bad_key = |key: &String| key.is_empty() || key.len() > 64 || profile.wire.reserved(key);
         if let Some(extra) = &profile.extra_body
             && (json::encode(extra, 4096).is_err() || extra.keys().any(bad_key))
@@ -479,7 +488,8 @@ const TEMPLATE: &str = r##"// lh configuration: JSON plus whole-line // comments
     }
     // ChatGPT subscription: lh auth login --auth-dir DIR, then
     // "chatgpt": {"endpoint": "https://chatgpt.com/backend-api/codex/responses",
-    //   "wire": "openai_responses", "auth_dir": "DIR", "model": "MODEL"}
+    //   "wire": "openai_responses", "auth_dir": "DIR", "model": "MODEL",
+    //   "media": ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]}
   },
   // With several profiles, "default" names the one used without --profile.
   // UI colors, each "default", a palette number 0-255, or "#rrggbb":
@@ -945,6 +955,11 @@ mod tests {
             (json!({"context_tokens": 1_000_000_001u64}), "InvalidJson"),
             (json!({"command_output_bytes": 1023}), "InvalidJson"),
             (json!({"command_output_bytes": 1_048_577}), "InvalidJson"),
+            (json!({"media": ["audio/wav"]}), "InvalidJson"),
+            (
+                json!({"media": ["image/png", "image/png"]}),
+                "InvalidConfig",
+            ),
         ] {
             assert_eq!(error(profile(fields.clone())), name, "{fields}");
         }

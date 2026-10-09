@@ -333,6 +333,7 @@ pub fn config(value: Value) -> Value {
         "context_tokens",
         "compact_threshold",
         "extra_body",
+        "media",
     ] {
         if let Some(field) = map.remove(key) {
             profile.insert(key.into(), field);

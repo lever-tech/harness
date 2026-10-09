@@ -845,6 +845,21 @@ mod tests {
         assert_eq!((users, history.tool_index), (vec!["zero", "one", "two"], 1));
         let (prompt, _) = rewind(&path, &header(), 2, &flag()).unwrap();
         assert_eq!(prompt, "one");
+        // A prompt holds text, files, or both.
+        let seen = super::history(&path, &header(), &flag()).unwrap().messages;
+        let mut only = Message::text(Role::User, String::new());
+        let prompt = |message: &Message| vec![keep(0), new(message.clone())];
+        let refused = edit(&path, &header(), &seen, prompt(&only), &flag());
+        assert_eq!(refused.err().unwrap().name(), "InvalidRecord");
+        only.files = vec![crate::media::Media {
+            kind: crate::media::Kind::Png,
+            bytes: 10,
+            width: 1,
+            height: 1,
+            sha256: "a".repeat(64),
+            name: None,
+        }];
+        edit(&path, &header(), &seen, prompt(&only), &flag()).unwrap();
     }
 
     #[test]
@@ -1126,7 +1141,7 @@ mod tests {
         let calls = history.messages.iter().flat_map(|m| &m.tool_calls);
         let called = calls
             .filter(|c| c.id == id)
-            .find_map(|c| c.arguments().ok());
+            .find_map(|c| c.arguments(true).ok());
         let command = match called {
             Some(arguments) if !rng.chance(10) => arguments.command,
             _ => "true".into(),

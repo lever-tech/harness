@@ -45,6 +45,8 @@ pub enum Fact {
     Host(String),
     /// The step that failed: "loading the configuration".
     During(&'static str),
+    /// The session, at this directory, holds files the user may remove.
+    Files(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -178,7 +180,11 @@ impl Error {
                 Fact::Exit(code) => ("exit", code.to_string()),
                 Fact::Host(host) => ("host", plain(host)),
                 Fact::During(step) => ("while", (*step).to_owned()),
-                Fact::Line { .. } | Fact::Quote(_) | Fact::Reason(_) | Fact::Os(_) => continue,
+                Fact::Line { .. }
+                | Fact::Quote(_)
+                | Fact::Reason(_)
+                | Fact::Os(_)
+                | Fact::Files(_) => continue,
             };
             parts.push(part);
         }
