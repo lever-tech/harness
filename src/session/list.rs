@@ -1,45 +1,71 @@
-//! Reading sessions without taking them: the first record alone, and the
-//! newest sessions for the picker.
-use super::{HEADER_LIMIT, Header, LOG, Meta, parse_header, read_line, shared};
-use crate::error::{Error, Result};
+//! Reading sessions without taking them: the first record, the newest
+//! settings, and the newest sessions for the picker.
+use super::{HEADER_LIMIT, Header, LOG, RECORD_LIMIT, Record, Settings, parse_header, shared};
+use crate::{
+    error::{Error, Result},
+    json,
+};
 use std::{
+    fs::File,
     io::BufReader,
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
 /// Read only the first record. Never validates or repairs the rest of the log,
 /// so a damaged tail cannot hide a resumable header from the picker.
 pub fn header(path: &Path) -> Result<Header> {
-    let (_dir, log) = shared(path)?;
-    let (count, line) = read_line(&mut BufReader::new(log), HEADER_LIMIT)?;
-    if count == 0 || count > HEADER_LIMIT || line.last() != Some(&b'\n') {
+    header_of(&shared(path)?.1)
+}
+fn header_of(log: &File) -> Result<Header> {
+    let line = crate::file::line(&mut BufReader::new(log), HEADER_LIMIT + 1)?;
+    if line.len() > HEADER_LIMIT || line.last() != Some(&b'\n') {
         return Err(Error::new("InvalidSession"));
     }
     parse_header(&line)
 }
 
-/// Where the session at `path` works: where `:cd` last moved it, else where
-/// it began.
-pub fn cwd(path: &Path) -> Result<PathBuf> {
-    let header = header(path)?;
-    Ok(Meta::load(path)
-        .and_then(|meta| meta.cwd)
-        .unwrap_or(header.cwd))
+/// The newest `settings` or `started` record's settings, read backward from
+/// the end, at most a record's size. Unchecked: a hint for the picker and the
+/// next start, never a gate.
+fn settings(log: &File) -> Option<Settings> {
+    const CHUNK: usize = 64 * 1024;
+    let end = log.metadata().ok()?.len() as usize;
+    let marks: [&[u8]; 2] = [b"\n{\"type\":\"settings\"", b"\n{\"type\":\"started\""];
+    let (mut tail, mut start) = (Vec::new(), end);
+    while start > 0 && end - start < RECORD_LIMIT {
+        let step = start.min(CHUNK);
+        start -= step;
+        let mut chunk = vec![0; step];
+        log.read_exact_at(&mut chunk, start as u64).ok()?;
+        chunk.extend_from_slice(&tail);
+        tail = chunk;
+        // Only marks that begin in the new chunk are new.
+        let found = (0..step)
+            .rev()
+            .find(|&at| marks.iter().any(|m| tail[at..].starts_with(m)));
+        let Some(at) = found else { continue };
+        let line = &tail[at + 1..];
+        let line = &line[..=line.iter().position(|&b| b == b'\n')?];
+        return match json::parse(line).ok()? {
+            Record::Settings(settings) | Record::Started { settings, .. } => Some(settings),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// One picker row. Deliberately not a full `Header`: instructions are bounded
-/// but large, and a bounded list must not retain one copy per session. The
-/// name and start come from the session's own small record, so a row costs
-/// one bounded read beside the header's.
+/// but large, and a bounded list must not retain one copy per session.
 pub struct Listing {
     pub id: String,
     pub path: PathBuf,
     pub cwd: PathBuf,
     pub model: String,
-    /// The session's own name, as `:name` set it.
-    pub name: Option<String>,
     /// When it began, unix milliseconds.
-    pub created_ms: Option<u64>,
+    pub created_ms: u64,
+    /// The newest settings, if any were recorded.
+    pub settings: Option<Settings>,
 }
 pub struct Inventory {
     pub entries: Vec<Listing>,
@@ -73,23 +99,16 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
     let mut entries = Vec::new();
     let mut unavailable = 0;
     for (_, id, path) in candidates {
-        match header(&path) {
-            Ok(header) => {
-                // An unreadable record is no name and no date, never an
-                // unavailable session: the log is what makes one.
-                let (name, created_ms, cwd) = match Meta::load(&path) {
-                    Some(meta) => (meta.name, meta.created_ms, meta.cwd),
-                    None => (None, None, None),
-                };
-                entries.push(Listing {
-                    id,
-                    path,
-                    cwd: cwd.unwrap_or(header.cwd),
-                    model: header.model,
-                    name,
-                    created_ms,
-                });
-            }
+        let log = shared(&path).map(|(_, log)| log);
+        match log.and_then(|log| Ok((header_of(&log)?, settings(&log)))) {
+            Ok((header, settings)) => entries.push(Listing {
+                id,
+                path,
+                cwd: settings.as_ref().map_or(header.cwd, |s| s.cwd.clone()),
+                model: header.model,
+                created_ms: header.created_ms,
+                settings,
+            }),
             Err(_) => unavailable += 1,
         }
     }

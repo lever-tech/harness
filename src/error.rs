@@ -39,12 +39,10 @@ pub enum Fact {
     Os(i32),
     /// An HTTP status.
     Status(u16),
-    /// A child's exit code.
-    Exit(i32),
-    /// `host:port`, never a URL: a path or query can hold a key.
-    Host(String),
-    /// The step that failed: "loading the configuration".
-    During(&'static str),
+    /// Any other detail, labelled: a child's `exit` code; the `host` as
+    /// `host:port`, never a URL, since a path or query can hold a key; or
+    /// the step that failed, `while` loading the configuration.
+    Detail(&'static str, String),
     /// The session, at this directory, holds files the user may remove.
     Files(PathBuf),
 }
@@ -92,7 +90,7 @@ impl Error {
     }
 
     pub fn during(self, step: &'static str) -> Self {
-        self.with(Fact::During(step))
+        self.with(Fact::Detail("while", step.into()))
     }
 
     /// The line its `Line` fact points at, quoted from `bytes`: a file the
@@ -123,9 +121,7 @@ impl Error {
             if let Some(text) = self.quoted() {
                 let number = line.to_string();
                 let pad = " ".repeat(number.len());
-                let text: String = (text.chars())
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect();
+                let text: String = text.chars().map(crate::text::blank).collect();
                 let mut end = column.saturating_sub(1).min(text.len());
                 while !text.is_char_boundary(end) {
                     end -= 1;
@@ -177,9 +173,7 @@ impl Error {
                     None => continue,
                 },
                 Fact::Status(status) => ("status", status.to_string()),
-                Fact::Exit(code) => ("exit", code.to_string()),
-                Fact::Host(host) => ("host", plain(host)),
-                Fact::During(step) => ("while", (*step).to_owned()),
+                Fact::Detail(label, value) => (*label, plain(value)),
                 Fact::Line { .. }
                 | Fact::Quote(_)
                 | Fact::Reason(_)
@@ -247,17 +241,8 @@ pub fn home(path: &Path) -> String {
     };
     plain(&shown)
 }
-/// `text` with control characters escaped, so it cannot drive a terminal.
 fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    crate::text::escape(text, &[])
 }
 
 /// Lets `Read` and `Write` adapters fail with an error that survives `?`,
@@ -409,6 +394,9 @@ mod tests {
             .path(Path::new("/a\u{1b}[2J"))
             .path(Path::new("/a\u{1b}[2J"));
         assert_eq!(error.report(false), "X\n  path: /a\\u{1b}[2J");
+        // A reason is escaped like any shown text, bidi controls too.
+        let reason = Error::new("X").with(Fact::Reason("a\u{202e}b\nc".into()));
+        assert_eq!(reason.report(false), "X: a\\u{202e}b\\u{a}c");
     }
 
     #[test]

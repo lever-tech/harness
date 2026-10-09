@@ -254,6 +254,8 @@ pub struct Config {
     pub profiles: Vec<String>,
     pub cwd: PathBuf,
     pub profile: Profile,
+    /// The effort chosen over the profile's, if any.
+    pub effort: Option<Effort>,
     pub file: File,
     /// The configuration file, which an error names.
     pub path: PathBuf,
@@ -324,6 +326,7 @@ impl Config {
             profiles: file.profiles.keys().cloned().collect(),
             name,
             cwd,
+            effort: None,
             file,
             path: path.to_owned(),
         };
@@ -405,6 +408,7 @@ impl Config {
             return Err(Error::new("InvalidEffort"));
         }
         self.profile.reasoning_effort = Some(effort);
+        self.effort = Some(effort);
         Ok(())
     }
 }
@@ -415,8 +419,6 @@ impl Config {
 pub struct Paths {
     pub config: PathBuf,
     pub sessions: PathBuf,
-    /// The profile and effort the UI used last.
-    pub last: PathBuf,
 }
 impl Paths {
     pub fn discover() -> Result<Self> {
@@ -439,14 +441,13 @@ impl Paths {
         Ok(Self {
             config: app_path(&config, "config.json"),
             sessions: app_path(&state, "sessions"),
-            last: app_path(&state, "last.json"),
         })
     }
 }
 
 /// `root/lh/rest`, or the `root/harness/rest` an earlier version wrote while
-/// that is the only one there: a config, its sessions, and the remembered
-/// profile survive the rename, and nothing is orphaned. Remove once no user
+/// that is the only one there: a config and its sessions survive the rename,
+/// and nothing is orphaned. Remove once no user
 /// can still have the old directory.
 fn app_path(root: &Path, rest: &str) -> PathBuf {
     let new = root.join("lh").join(rest);
@@ -1137,7 +1138,6 @@ mod tests {
             paths.sessions,
             Path::new("/home/t/.local/state/lh/sessions")
         );
-        assert_eq!(paths.last, Path::new("/home/t/.local/state/lh/last.json"));
         let paths = Paths::from(None, None, path("/home/t")).unwrap();
         assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.json"));
         assert!(Paths::from(None, None, path("relative")).is_err());

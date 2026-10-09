@@ -1,5 +1,6 @@
 //! The model call: the request, its attempts, and what a broken stream keeps.
 use super::{Event, Failure, Turn};
+use crate::session::{Attempt, Record};
 use crate::{
     auth, base64, cancel,
     config::Config,
@@ -9,7 +10,8 @@ use crate::{
     http::{Request, Response, Url},
     json,
     media::{self, FILE_LIMIT, Urls},
-    usage::{Rate, Speed, Usage},
+    text,
+    usage::Speed,
     wire::{self, Decode, ModelResult, Wire, chat, responses},
 };
 use std::{
@@ -30,48 +32,65 @@ impl Turn<'_, '_> {
             headers.push(("authorization".into(), format!("Bearer {key}")));
         }
         if opencode(&self.cfg.profile.endpoint) {
-            headers.push(("x-opencode-session".into(), session_id(self.path)));
+            headers.push(("x-opencode-session".into(), session_id(&self.path)));
         }
         Ok(headers)
     }
-    /// One model call: up to `retry_max + 1` attempts. After a broken stream
-    /// the text so far is recorded as an assistant message, so the next
-    /// attempt continues from exactly what the user saw.
+    /// One model call: up to `retry_max + 1` attempts, plus one after a 401
+    /// with the key command run again. After a broken stream the text so far
+    /// is recorded as an assistant message, so the next attempt continues from
+    /// exactly what the user saw; otherwise every attempt sends the same body.
+    /// A failure of the request itself sets `request_failed`.
     pub(super) fn respond(&mut self) -> Result<ModelResult> {
-        let headers = self.headers()?;
-        let mut attempt = 0;
+        let request = self
+            .headers()
+            .and_then(|headers| Ok((headers, self.body()?)));
+        let (mut headers, mut body) = request.inspect_err(|_| self.request_failed = true)?;
+        let (mut attempt, mut retries, mut renewed) = (0, 0, false);
         loop {
             cancel::check(self.flag)?;
             let started = self.client.clock().now();
-            let Attempt {
+            let Exchange {
                 result,
                 content,
                 reasoning,
                 status,
                 bytes,
-                body_sha256,
+                output_ms,
+                answer_ms,
             } = match self.cfg.profile.wire {
-                Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers)?,
-                Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers)?,
+                Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers, &body),
+                Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers, &body),
             };
+            // A short-lived key may have expired since the turn began.
+            let renew = status == 401 && !renewed && self.cfg.profile.api_key_command.is_some();
             let retryable = (result.as_ref()).is_err_and(|e| retryable(e, status));
-            let delay = (retryable && attempt < self.cfg.file.retry_max.0).then(|| {
-                backoff(
-                    self.cfg.file.retry_base_ms.0,
-                    self.cfg.file.retry_max_ms.0,
-                    attempt,
-                )
-            });
-            self.emit(Event::Attempt {
+            let delay = match renew {
+                true => Some(Duration::ZERO),
+                false => (retryable && retries < self.cfg.file.retry_max.0).then(|| {
+                    let (base, ceiling) =
+                        (self.cfg.file.retry_base_ms.0, self.cfg.file.retry_max_ms.0);
+                    backoff(base, ceiling, retries)
+                }),
+            };
+            let Failure { error, detail, at } = Failure::of(&result);
+            let reply = result.as_ref().ok();
+            let timings = reply.map(|r| r.speed).filter(|s| *s != Speed::default());
+            self.log(Record::Attempt(Attempt {
                 attempt: attempt + 1,
                 http_status: status,
-                failure: Failure::of(&result),
+                error,
+                detail,
+                at,
                 bytes,
                 ms: self.client.clock().since(started).as_millis() as u64,
                 retry_ms: delay.map(|d| d.as_millis() as u64),
-                speed: result.as_ref().ok().map(|result| result.speed),
-                body_sha256,
-            })?;
+                output_ms,
+                answer_ms,
+                usage: reply.and_then(|r| r.usage),
+                timings,
+                body_sha256: body.sha256.clone(),
+            }))?;
             let error = match result {
                 Ok(result) => return Ok(result),
                 Err(error) => error,
@@ -79,40 +98,73 @@ impl Turn<'_, '_> {
             // Text still trusted: a fault that left a stream which framed
             // correctly, or a cancellation mid-stream. A semantic finish
             // keeps nothing: it carries no reply.
-            if retryable || error.name() == "Cancelled" {
-                self.keep_shown(content, reasoning)?;
+            // The next attempt then sends the conversation with that text.
+            if (retryable || error.name() == "Cancelled") && self.keep_shown(content, reasoning)? {
+                body = self.body().inspect_err(|_| self.request_failed = true)?;
             }
             let Some(delay) = delay else {
+                self.request_failed = error.name() != "Cancelled";
                 return Err(error);
             };
             self.client.clock().sleep(self.flag, delay)?;
+            if renew {
+                self.renew_key()
+                    .inspect_err(|_| self.request_failed = true)?;
+                headers = self.headers()?;
+                renewed = true;
+            } else {
+                retries += 1;
+            }
             attempt += 1;
         }
     }
-    /// Record the text a broken stream showed. Its tool calls are never
-    /// kept, run, or sent back.
-    fn keep_shown(&mut self, content: String, reasoning: String) -> Result<()> {
+    /// Runs the key command again, for a key that expired during the turn.
+    /// Commands lose any variable that holds either key.
+    fn renew_key(&mut self) -> Result<()> {
+        let command = self
+            .cfg
+            .profile
+            .api_key_command
+            .as_deref()
+            .unwrap_or_default();
+        let key = auth::command_key(command, self.flag, self.client.clock())?;
+        self.environment.retain(|(_, value)| *value != *key);
+        self.key = Some(key);
+        Ok(())
+    }
+    /// Record the text a broken stream showed, if any. Its tool calls are
+    /// never kept, run, or sent back.
+    fn keep_shown(&mut self, content: String, reasoning: String) -> Result<bool> {
         let chat = self.cfg.profile.wire == Wire::ChatCompletions;
         let reasoning = (chat && !reasoning.is_empty()).then_some(reasoning);
         if content.is_empty() && reasoning.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let mut message = Message::text(Role::Assistant, content);
         message.reasoning = reasoning;
-        self.record(message, None)
+        self.record(message)?;
+        Ok(true)
     }
-    fn attempt<D: Decode + Default>(&mut self, headers: &[(String, String)]) -> Result<Attempt> {
-        let cfg = self.cfg;
-        let messages = &self.session.history.messages;
+    /// The request body for the conversation so far, its files read back.
+    fn body(&self) -> Result<Body> {
+        let (cfg, messages) = (self.cfg, &self.session.history.messages);
         let mut urls = urls(cfg, messages, &self.session.dir)?;
-        let body = body(cfg, messages, &mut urls, self.path)?;
+        let bytes = body(cfg, messages, &mut urls, &self.path)?;
+        let sha256 = fingerprint(&bytes);
+        Ok(Body { bytes, sha256 })
+    }
+    fn attempt<D: Decode + Default>(
+        &mut self,
+        headers: &[(String, String)],
+        body: &Body,
+    ) -> Exchange {
+        let cfg = self.cfg;
         let request = Request {
-            body: &body,
+            body: &body.bytes,
             headers,
             timeout_ms: cfg.file.idle_timeout_ms.0,
             ..Request::default()
         };
-        let body_sha256 = fingerprint(&body);
         let mut decoder = D::default();
         let (flag, emit) = (self.flag, &mut self.sink.emit);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
@@ -151,39 +203,46 @@ impl Turn<'_, '_> {
                 bytes = response.bytes;
                 result
             })
-            .and_then(|()| decoder.result())
-            .map(|mut result| {
-                result.speed = timed.speed(result.speed, result.usage);
-                result
-            });
+            .and_then(|()| decoder.result());
         // A reply that reuses an earlier call ID cannot be answered.
         let transcript = &self.session.history.transcript;
         let result = result.and_then(|r| transcript.check(&r.message).map(|()| r));
         let result = cancel::check(flag).and(result);
         let (text, thought) = decoder.shown();
-        Ok(Attempt {
+        let ms = |span: Option<(Instant, Instant)>| {
+            span.map(|(first, last)| [first, last].map(|at| (at - started).as_millis() as u64))
+        };
+        Exchange {
             result,
             content: text[..shown.0].into(),
             reasoning: thought[..shown.1].into(),
             status,
             bytes,
-            body_sha256,
-        })
+            output_ms: ms(timed.any),
+            answer_ms: ms(timed.answer),
+        }
     }
 }
 
+/// A request body, built once for all attempts that send it.
+struct Body {
+    bytes: Vec<u8>,
+    /// The first 8 bytes of its SHA-256, as 16 hex characters: a stable
+    /// fingerprint that shows cache hits and prefix breaks without ever
+    /// carrying request text into a log.
+    sha256: String,
+}
 /// One model request: its result, the text and reasoning shown before it,
-/// and its HTTP status and body size.
-struct Attempt {
+/// its HTTP status and body size, and when its output and its answer alone
+/// first and last grew, in ms since it began.
+struct Exchange {
     result: Result<ModelResult>,
     content: String,
     reasoning: String,
     status: u16,
     bytes: usize,
-    /// The first 8 bytes of the request body's SHA-256, as 16 hex characters:
-    /// a stable fingerprint that shows cache hits and prefix breaks without
-    /// ever carrying request text into a log.
-    body_sha256: String,
+    output_ms: Option<[u64; 2]>,
+    answer_ms: Option<[u64; 2]>,
 }
 /// When a stream's output first and last grew: all of it, and the answer
 /// alone.
@@ -203,27 +262,6 @@ impl Timed {
             grow(&mut self.any);
         }
         self.seen = (answer, reasoning);
-    }
-    /// The server's timing, else decode measured from the stream. Reasoning
-    /// counted apart may be hidden, generated before the answer streams, so
-    /// then only the answer and its tokens are timed. A span under a second is
-    /// a burst, not a measurement, and yields no rate.
-    fn speed(&self, server: Speed, usage: Option<Usage>) -> Speed {
-        let measured = usage.and_then(|usage| {
-            let (tokens, (first, last)) = match usage.reasoning_tokens {
-                Some(reasoning) => (
-                    usage.completion_tokens.saturating_sub(reasoning),
-                    self.answer?,
-                ),
-                None => (usage.completion_tokens, self.any?),
-            };
-            // The first token arrives as the timing starts.
-            Rate::measured(tokens.saturating_sub(1), (last - first).as_millis() as u64)
-        });
-        Speed {
-            decode: server.decode.or(measured),
-            ..server
-        }
     }
 }
 /// Emit the text and reasoning added since `shown`, then advance it. Each
@@ -284,15 +322,9 @@ fn body(cfg: &Config, messages: &[Message], urls: &mut Urls, session: &Path) -> 
     let tokens = profile.max_tokens.map(|n| n.0);
     let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
     let tool = conversation::shell_schema(timeout_s, described, &profile.media);
-    let mut body = match profile.wire {
-        Wire::ChatCompletions => chat::request(model, tool, messages, urls, tokens, effort)?,
-        Wire::OpenaiResponses => {
-            let mut body = responses::request(model, tool, messages, urls, tokens, effort)?;
-            // Routes every turn of a session to the same prompt cache.
-            body["prompt_cache_key"] = session_id(session).into();
-            body
-        }
-    };
+    let cache_key = session_id(session);
+    let wire = profile.wire;
+    let mut body = wire.request(model, tool, messages, urls, tokens, effort, &cache_key)?;
     if let (Some(extra), Some(body)) = (&profile.extra_body, body.as_object_mut()) {
         body.extend(extra.clone());
     }
@@ -352,7 +384,7 @@ fn provider_message(response: &mut Response<'_>) -> Option<String> {
 /// Control and bidi characters become spaces, and empty is `None`.
 fn provider_line(message: &str) -> Option<String> {
     const SHOWN: usize = 200;
-    let clipped: String = message.chars().take(SHOWN).map(plain).collect();
+    let clipped: String = message.chars().take(SHOWN).map(text::blank).collect();
     let text = clipped.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return None;
@@ -363,10 +395,6 @@ fn provider_line(message: &str) -> Option<String> {
         ""
     };
     Some(format!("{text}{cut}"))
-}
-/// A control or bidi character never reaches the terminal.
-fn plain(ch: char) -> char {
-    if crate::text::moves(ch) { ' ' } else { ch }
 }
 /// `base * 2^attempt` for the zero-based attempt, saturating at `ceiling`.
 fn backoff(base_ms: u32, ceiling_ms: u32, attempt: u32) -> Duration {
@@ -391,70 +419,6 @@ mod tests {
         assert_eq!(escaped, "a [31mred");
     }
 
-    #[test]
-    fn decode_is_measured_over_the_output_that_was_timed() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let timed = Timed {
-            seen: (0, 0),
-            any: Some((at(0), at(3000))),
-            answer: Some((at(2000), at(3000))),
-        };
-        let usage = |reasoning| Usage {
-            prompt_tokens: 10,
-            completion_tokens: 101,
-            cached_tokens: None,
-            cache_write_tokens: None,
-            reasoning_tokens: reasoning,
-            cost_usd: None,
-        };
-        let decode = |reasoning| timed.speed(Speed::default(), Some(usage(reasoning))).decode;
-        let rate = |tokens, ms| Rate {
-            tokens,
-            ms,
-            measured: true,
-        };
-        assert_eq!(decode(None), Some(rate(100, 3000)), "reasoning streamed");
-        assert_eq!(decode(Some(40)), Some(rate(60, 1000)), "reasoning apart");
-        let burst = Timed {
-            seen: (0, 0),
-            any: Some((at(0), at(300))),
-            answer: Some((at(200), at(300))),
-        };
-        assert_eq!(
-            burst.speed(Speed::default(), Some(usage(None))).decode,
-            None,
-            "a burst is timed by buffering, not by the model"
-        );
-        assert_eq!(
-            timed
-                .speed(
-                    Speed::default(),
-                    Some(Usage {
-                        completion_tokens: 1,
-                        ..usage(None)
-                    })
-                )
-                .decode,
-            None,
-            "a single token leaves no interval to time"
-        );
-        let server = Speed {
-            encode: Some(Rate::default()),
-            decode: Some(Rate::default()),
-        };
-        assert_eq!(
-            timed.speed(server, Some(usage(None))),
-            server,
-            "the server's wins"
-        );
-        assert_eq!(
-            Timed::default()
-                .speed(Speed::default(), Some(usage(None)))
-                .decode,
-            None
-        );
-    }
     #[test]
     fn session_id_is_stable_and_hides_the_path() {
         let path = Path::new("/home/user/private-project/session-001");

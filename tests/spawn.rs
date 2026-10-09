@@ -91,12 +91,7 @@ fn output_exit_timeout_and_limit() {
             1024,
             Status::Timeout,
         ),
-        (
-            "while :; do printf 0123456789; done",
-            1,
-            32,
-            Status::OutputLimit,
-        ),
+        ("while :; do printf 0123456789; done", 1, 32, Status::Limit),
         ("sleep 30 & exit 0", 1, 1024, Status::Exited),
     ]
     .into_iter()
@@ -114,6 +109,9 @@ fn output_exit_timeout_and_limit() {
                 text,
                 "timed out\ntime limit 1s; timeout_s can be up to 1800"
             );
+        }
+        if i == 2 {
+            assert_eq!(result.error.as_deref(), Some("OutputLimit"));
         }
     }
 }
@@ -188,7 +186,10 @@ fn a_file_past_its_limit_stops_the_command() {
         &Clock::default(),
     )
     .unwrap();
-    assert_eq!((run.status, file.len()), (Status::FileLimit, 1000));
+    assert_eq!(
+        (run.status, run.error, file.len()),
+        (Status::Limit, Some("FileLimit"), 1000)
+    );
 }
 #[test]
 fn a_command_that_closes_its_pipes_is_waited_for_not_spun_on() {
@@ -247,7 +248,10 @@ fn a_missing_cwd_is_named() {
     let flag = Flag::new(false);
     let missing = std::env::temp_dir().join("lh-missing-cwd");
     let (result, text) = run_in("pwd", &missing, 1, (1024, 1024), &flag);
-    assert_eq!(result.status, Status::SpawnFailed);
+    assert_eq!(
+        (result.status, result.error.as_deref()),
+        (Status::Failed, Some("SpawnFailed"))
+    );
     let note = format!("\ncwd {} is not a directory", missing.display());
     assert_eq!(text, "the shell failed to start".to_owned() + &note);
 }
@@ -257,7 +261,10 @@ fn a_shell_that_cannot_start_says_why() {
     let cwd = std::env::temp_dir();
     // A directory exists but cannot be executed.
     let (result, text) = run_with(&cwd, "pwd", &cwd, 1, (1024, 1024), &flag);
-    assert_eq!(result.status, Status::SpawnFailed);
+    assert_eq!(
+        (result.status, result.error.as_deref()),
+        (Status::Failed, Some("SpawnFailed"))
+    );
     let (first, reason) = text.split_once('\n').unwrap();
     assert_eq!(first, "the shell failed to start");
     assert!(reason.contains("os error"), "{text:?}");

@@ -10,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 
-/// Calls a reply may hold. Only the first `RUN_LIMIT` may run.
-pub const CALL_LIMIT: usize = 64;
-pub const RUN_LIMIT: usize = 16;
+/// Calls a reply may hold; a reply with more is not answered.
+pub const CALL_LIMIT: usize = 16;
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub const COMMAND_LIMIT: usize = 60 * 1024;
@@ -276,64 +275,50 @@ impl Message {
         }
     }
 }
-/// How a call ended. The first nine come from the executor.
+/// How a call ended. The first six come from the executor.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Exited,
     Signaled,
-    Cancelled,
     Timeout,
-    OutputLimit,
-    FileLimit,
-    SpawnFailed,
-    CaptureFailed,
-    CleanupFailed,
-    /// The harness failed before or while running it; see `error`.
+    Cancelled,
+    /// Stopped at a size limit, named in `error`: `OutputLimit` or `FileLimit`.
+    Limit,
+    /// The shell failed to start, or the harness failed before or while
+    /// running it; `error` names the cause.
     Failed,
     /// The process stopped while the call was pending. It may have run.
     Interrupted,
-    Denied,
-    Declined,
-    ApprovalRequired,
-    NotRun,
-    /// The call cannot run, for the reason in `error`.
-    Invalid,
+    /// It did not run, for the `reason`.
+    Skipped,
     /// The user wrote or changed this result.
     Edited,
 }
-impl Status {
-    /// Why a batch stops after a call that ended like this: the user stopped
-    /// it, or the harness lost its output or processes. Anything else, a
-    /// timeout included, goes back to the model.
-    pub fn error(self) -> Option<Error> {
-        let name = match self {
-            Self::Cancelled => "Cancelled",
-            Self::CaptureFailed => "CaptureFailed",
-            Self::CleanupFailed => "CleanupFailed",
-            _ => return None,
-        };
-        Some(Error::new(name))
-    }
-    /// Statuses of a call that policy let run.
-    pub fn ran(self) -> bool {
-        !matches!(
-            self,
-            Self::Interrupted
-                | Self::Denied
-                | Self::Declined
-                | Self::ApprovalRequired
-                | Self::NotRun
-                | Self::Invalid
-                | Self::Edited
-        )
-    }
+/// Why a call was skipped.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Skip {
+    Denied,
+    Declined,
+    ApprovalRequired,
+    /// The turn stopped before it ran.
+    NotRun,
+    /// It cannot run, for the reason in `error`.
+    Invalid,
 }
+/// Why the executor stopped short, in `error`. The last two stop the batch:
+/// the harness lost the output or the processes.
+pub const SPAWN_FAILED: &str = "SpawnFailed";
+pub const CAPTURE_FAILED: &str = "CaptureFailed";
+pub const CLEANUP_FAILED: &str = "CleanupFailed";
 /// What happened to one call, kept beside the text the model reads.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolResult {
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Skip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,7 +331,7 @@ pub struct ToolResult {
     pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
-    /// The harness error behind `failed`, or why an `invalid` call cannot run.
+    /// The cause of `limit` or `failed`, or why an `invalid` call cannot run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -357,6 +342,7 @@ impl ToolResult {
     pub fn new(status: Status) -> Self {
         Self {
             status,
+            reason: None,
             exit_code: None,
             signal: None,
             output_bytes: 0,
@@ -365,43 +351,67 @@ impl ToolResult {
             error: None,
         }
     }
+    pub fn skipped(reason: Skip) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::new(Status::Skipped)
+        }
+    }
     /// A call that cannot run, and why.
     pub fn invalid(reason: &str) -> Self {
         Self {
             error: Some(text::prefix(reason, REASON_LIMIT).into()),
-            ..Self::new(Status::Invalid)
+            ..Self::skipped(Skip::Invalid)
+        }
+    }
+    /// Why a batch stops after a call that ended like this: the user stopped
+    /// it, or the harness lost its output or processes. Anything else, a
+    /// timeout included, goes back to the model.
+    pub fn stop(&self) -> Option<Error> {
+        match (self.status, self.error.as_deref()) {
+            (Status::Cancelled, _) => Some(Error::new("Cancelled")),
+            (Status::Failed, Some(CAPTURE_FAILED)) => Some(Error::new(CAPTURE_FAILED)),
+            (Status::Failed, Some(CLEANUP_FAILED)) => Some(Error::new(CLEANUP_FAILED)),
+            _ => None,
         }
     }
     /// The first line the model reads: what happened, in words.
     pub fn headline(&self) -> String {
         let (code, signal) = (self.exit_code.unwrap_or(-1), self.signal.unwrap_or(0));
-        match self.status {
-            Status::Exited => format!("exit {code}"),
-            Status::Signaled => format!("killed by signal {signal}"),
-            Status::Cancelled => "cancelled by the user".into(),
-            Status::Timeout => "timed out".into(),
-            Status::OutputLimit => format!(
-                "stopped: output passed {} MiB",
-                OUTPUT_LIMIT / (1024 * 1024)
-            ),
-            Status::FileLimit => format!(
+        let error = self.error.as_deref();
+        match (self.status, self.reason) {
+            (Status::Exited, _) => format!("exit {code}"),
+            (Status::Signaled, _) => format!("killed by signal {signal}"),
+            (Status::Cancelled, _) => "cancelled by the user".into(),
+            (Status::Timeout, _) => "timed out".into(),
+            (Status::Limit, _) if error == Some("FileLimit") => format!(
                 "stopped: the file passed {} MiB",
                 media::FILE_LIMIT / (1024 * 1024)
             ),
-            Status::SpawnFailed => "the shell failed to start".into(),
-            Status::CaptureFailed => "reading the output failed".into(),
-            Status::CleanupFailed => "stopping the process group failed".into(),
-            Status::Failed => format!("failed: {}", self.error.as_deref().unwrap_or("error")),
-            Status::Interrupted => {
+            (Status::Limit, _) => format!(
+                "stopped: output passed {} MiB",
+                OUTPUT_LIMIT / (1024 * 1024)
+            ),
+            (Status::Failed, _) => match error {
+                Some(SPAWN_FAILED) => "the shell failed to start".into(),
+                Some(CAPTURE_FAILED) => "reading the output failed".into(),
+                Some(CLEANUP_FAILED) => "stopping the process group failed".into(),
+                _ => format!("failed: {}", error.unwrap_or("error")),
+            },
+            (Status::Interrupted, _) => {
                 "interrupted: the harness stopped while this call was pending; it may have run"
                     .into()
             }
-            Status::Denied => "not run: denied by policy".into(),
-            Status::Declined => "not run: the user declined".into(),
-            Status::ApprovalRequired => "not run: it needs the user's approval".into(),
-            Status::NotRun => "not run".into(),
-            Status::Invalid => format!("not run: {}", self.error.as_deref().unwrap_or("invalid")),
-            Status::Edited => "edited".into(),
+            (Status::Skipped, Some(Skip::Denied)) => "not run: denied by policy".into(),
+            (Status::Skipped, Some(Skip::Declined)) => "not run: the user declined".into(),
+            (Status::Skipped, Some(Skip::ApprovalRequired)) => {
+                "not run: it needs the user's approval".into()
+            }
+            (Status::Skipped, Some(Skip::Invalid)) => {
+                format!("not run: {}", error.unwrap_or("invalid"))
+            }
+            (Status::Skipped, _) => "not run".into(),
+            (Status::Edited, _) => "edited".into(),
         }
     }
 }
@@ -538,7 +548,7 @@ pub fn shell_schema(timeout_s: u32, described: bool, media: &[Kind]) -> Value {
         "Run one shell command and get its exit status, then stdout and stderr \
          together. Each call is a new process: cd, variables, and background jobs \
          end with it. Send as many calls in one reply as the work needs: they run \
-         in order, at most {RUN_LIMIT}, and the user sees each one on its own. So \
+         in order, at most {CALL_LIMIT}, and the user sees each one on its own. So \
          split the work into one call per thing to do: give each independent step \
          its own call, and never merge several into one long command joined with \
          && or ;. A step that truly needs the one before it belongs in the same \
@@ -721,7 +731,7 @@ mod tests {
         let call = |id: &str| Call::shell(id.into(), r#"{"command":"pwd"}"#.into());
         let mut assistant = Message::text(Role::Assistant, String::new());
         assistant.tool_calls = vec![call("one"), call("two")];
-        let result = ToolResult::new(Status::NotRun);
+        let result = ToolResult::skipped(Skip::NotRun);
         let tool = |id: &str| Message::tool(id.into(), result.clone(), "not run".into());
         let mut transcript = Transcript::new([&assistant]).unwrap();
         assert_eq!(transcript.pending().len(), 2);

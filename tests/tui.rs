@@ -185,6 +185,14 @@ impl Pty {
             self.output.contains("\x1b[<1u"),
             "keyboard protocol not restored"
         );
+        let (saved, restored) = (
+            self.output.rfind("\x1b[22;0t"),
+            self.output.rfind("\x1b[23;0t"),
+        );
+        assert!(
+            saved.is_some() && restored > saved,
+            "window title not restored"
+        );
         assert!(
             !self.output.contains("\x1b[?1049h"),
             "the UI must stay in the normal screen"
@@ -315,6 +323,26 @@ fn session_id(path: &Path) -> String {
 fn log(path: &Path) -> Vec<Value> {
     support::records(&path.join("conversation.jsonl"))
 }
+/// The settings a session's log holds last.
+/// Each tool result's status and skip reason.
+fn statuses(records: &[Value]) -> Vec<(Option<&str>, Option<&str>)> {
+    (records.iter().map(|v| &v["message"]["result"]))
+        .filter(|r| r.is_object())
+        .map(|r| (r["status"].as_str(), r["reason"].as_str()))
+        .collect()
+}
+fn settings(path: &Path) -> Value {
+    let log = log(path);
+    let last = log
+        .iter()
+        .rev()
+        .find_map(|record| match record["type"].as_str() {
+            Some("settings") => Some(record.clone()),
+            Some("started") => Some(record["settings"].clone()),
+            _ => None,
+        });
+    last.unwrap()
+}
 
 /// A fresh session is ready once its first redraw is out.
 /// Where `text` ends in `output`. Color and style codes between its
@@ -411,10 +439,11 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_policy() {
     assert_eq!(policies[0]["decision"]["action"], "ask");
     assert_eq!(policies[0]["approval"], "allow_once");
     assert!(policies[1..].iter().all(|v| v["approval"] == "deny"));
-    let statuses: Vec<_> = (records.iter())
-        .filter_map(|v| v["message"]["result"]["status"].as_str())
-        .collect();
-    assert_eq!(statuses, ["exited", "declined", "declined"]);
+    let declined = (Some("skipped"), Some("declined"));
+    assert_eq!(
+        statuses(&records),
+        [(Some("exited"), None), declined, declined]
+    );
     let original = fs::read(path.join("conversation.jsonl")).unwrap();
     let mut reopened = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
     reopened.until(&ready());
@@ -480,10 +509,8 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         let policies: Vec<_> = records.iter().filter(|v| v["type"] == "policy").collect();
         assert_eq!(policies.len(), 2, "{action}");
         assert_eq!(policies[0]["approval"], "cancelled");
-        let statuses: Vec<_> = (records.iter())
-            .filter_map(|v| v["message"]["result"]["status"].as_str())
-            .collect();
-        assert_eq!(statuses, ["not_run", "not_run"], "{action}");
+        let not_run = (Some("skipped"), Some("not_run"));
+        assert_eq!(statuses(&records), [not_run, not_run], "{action}");
         assert_eq!(peer.finish().len(), 1);
     }
 }
@@ -750,6 +777,37 @@ fn cancel_returns_a_queued_prompt_to_the_prompt() {
 }
 
 #[test]
+fn a_turn_goes_on_while_the_editor_has_the_terminal() {
+    let tmp = support::tempdir();
+    let many: Vec<_> = (0..12).map(|n| (format!("c{n}"), "true")).collect();
+    let many: Vec<_> = many.iter().map(|(id, c)| (id.as_str(), *c)).collect();
+    let peer = Peer::start(vec![
+        batch(&[("one", "cat gate")]),
+        batch(&many),
+        chat(None, "final words"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    gate(tmp.path());
+    // The editor lets the command finish, then waits for the turn's last
+    // reply in the log: more events than the UI's channel holds.
+    let editor = "printf '' > \"$HOME/gate\"\nfor i in $(seq 200); do\n\
+        grep -rqs 'final w''ords' \"$HOME/state\" && { printf waited > \"$1\"; exit 0; }\n\
+        sleep 0.05\ndone\nprintf stalled > \"$1\"\n";
+    fs::write(tmp.path().join("editor.sh"), editor).unwrap();
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"first\r");
+    tui.until("$ cat gate");
+    tui.send(b"\x1b");
+    tui.until("final words");
+    tui.until("› waited");
+    tui.idle();
+    tui.send(b"\x15\x04");
+    tui.finish(0);
+    assert_eq!(peer.finish().len(), 3);
+}
+
+#[test]
 fn cancellation_and_sigterm_join_work_and_restore_terminal() {
     for signal in [false, true] {
         let tmp = support::tempdir();
@@ -1009,10 +1067,8 @@ fn new_command_starts_a_fresh_session_in_the_same_directory() {
         .map(|entry| entry.unwrap().path())
         .find(|path| *path != first)
         .unwrap();
-    let meta: Value =
-        serde_json::from_str(&fs::read_to_string(second.join("meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "planning");
-    assert!(meta["created_ms"].as_u64().unwrap() > 0);
+    assert_eq!(settings(&second)["name"], "planning");
+    assert!(log(&second)[0]["created_ms"].as_u64().unwrap() > 0);
     assert_eq!(
         session_cwd(&second),
         cwd,
@@ -1221,10 +1277,7 @@ fn a_name_can_be_given_while_a_call_runs() {
     tui.until("after the call");
     tui.send(b"\x04");
     tui.finish(0);
-    let path = session_path(tmp.path());
-    let meta: Value =
-        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "during");
+    assert_eq!(settings(&session_path(tmp.path()))["name"], "during");
     peer.finish();
 }
 
@@ -1252,17 +1305,9 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     tui.turn("one", "first reply");
     let sessions = tmp.path().join("state/lh/sessions");
     let path = session_path(tmp.path());
-    // The name was written beside the log, with the date it began.
-    let meta: Value =
-        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "parser");
-    assert!(meta["created_ms"].as_u64().unwrap() > 0);
-    assert!(
-        !fs::read_to_string(path.join("conversation.jsonl"))
-            .unwrap()
-            .contains("parser"),
-        "the name must stay out of the log the model sees"
-    );
+    // The turn's settings carry the name; the header the date it began.
+    assert_eq!(settings(&path)["name"], "parser");
+    assert!(log(&path)[0]["created_ms"].as_u64().unwrap() > 0);
     // `:name` renames now, with a note; the status line and the title
     // follow. The title is written before the note of the same redraw.
     tui.send(b":name planning\r");
@@ -1279,11 +1324,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     // An invalid name is refused, and changes nothing.
     tui.send(b":name .hidden\r");
     tui.until("InvalidName");
-    assert_eq!(
-        serde_json::from_str::<Value>(&fs::read_to_string(path.join("meta.json")).unwrap())
-            .unwrap()["name"],
-        Value::Null
-    );
+    assert_eq!(settings(&path)["name"], Value::Null);
     tui.send(b":name final\r");
     tui.until(&format!("\x1b]2;{NAME} · final\x07"));
     tui.until("name final");
@@ -1324,9 +1365,7 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
         "the rename must not start a new session"
     );
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
-    let meta: Value =
-        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "again");
+    assert_eq!(settings(&path)["name"], "again");
     // `--name` renames a session that already exists, as the UI opens it.
     let mut renamed = Pty::start(
         tmp.path(),
@@ -1336,11 +1375,18 @@ fn a_session_name_shows_in_the_status_line_the_title_and_the_picker() {
     renamed.until("third reply");
     renamed.send(b"\x04");
     renamed.finish(0);
-    let meta: Value =
-        serde_json::from_str(&fs::read_to_string(path.join("meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "titled");
+    assert_eq!(settings(&path)["name"], "titled");
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 1);
-    assert_eq!(peer.finish().len(), 3);
+    // A name is a label, never sent.
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 3);
+    for request in requests {
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(
+            !body.contains("parser") && !body.contains("again"),
+            "{body}"
+        );
+    }
 }
 
 /// The line that opens a session, and the keys hinted in the empty prompt
@@ -1764,7 +1810,6 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
         &dir.join("policy.json"),
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    let last = tmp.path().join("state/lh/last.json");
     // Nothing remembered yet: the first profile sorts in.
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until("first");
@@ -1776,9 +1821,13 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
     tui.turn("two", "beta reply");
     tui.send(b"\x04");
     tui.finish(0);
-    assert_eq!(
-        fs::read_to_string(&last).unwrap(),
-        "{\"version\":1,\"profile\":\"second\",\"effort\":\"high\"}\n"
+    // The newest session's last settings are the memory.
+    let sessions = fs::read_dir(tmp.path().join("state/lh/sessions")).unwrap();
+    let last: Vec<Value> = sessions.map(|e| settings(&e.unwrap().path())).collect();
+    assert!(
+        last.iter()
+            .any(|s| s["profile"] == "second" && s["effort"] == "high"),
+        "{last:?}"
     );
     // The next start repeats both, with no flags.
     let mut again = Pty::start(tmp.path(), &[]);
@@ -1808,12 +1857,14 @@ fn a_default_and_a_flag_win_over_the_profile_used_last() {
     let peer = Peer::start(vec![chat(None, "alpha reply"), chat(None, "beta reply")]);
     let dir = tmp.path().join("config/lh");
     fs::create_dir_all(&dir).unwrap();
-    let config = |default: Option<&str>| {
+    let config = |default: Option<&str>, names: &[&str]| {
+        let profile = |name| json!({"endpoint": format!("{}/model", peer.url), "model": format!("fixture-{name}")});
+        let profiles: serde_json::Map<String, Value> = names
+            .iter()
+            .map(|name| (name.to_string(), profile(name)))
+            .collect();
         let mut file = json!({
-            "profiles": {
-                "first": {"endpoint": format!("{}/model", peer.url), "model": "fixture-first"},
-                "second": {"endpoint": format!("{}/model", peer.url), "model": "fixture-second"}
-            },
+            "profiles": profiles,
             "allow_http": true,
             "cwd": tmp.path(),
             "policy": "policy.json"
@@ -1827,24 +1878,37 @@ fn a_default_and_a_flag_win_over_the_profile_used_last() {
         &dir.join("policy.json"),
         json!({"version":1,"fallback":"allow","fragments":[]}),
     );
-    // A memory naming a profile the file no longer has is ignored.
-    let last = tmp.path().join("state/lh/last.json");
-    fs::create_dir_all(last.parent().unwrap()).unwrap();
-    fs::write(&last, "{\"version\":1,\"profile\":\"gone\"}").unwrap();
-    config(Some("second"));
+    let both = ["first", "second"];
+    config(Some("second"), &both);
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until("second");
     tui.turn("one", "alpha reply");
     tui.send(b"\x04");
     tui.finish(0);
-    // A damaged record is no memory at all: the first profile applies again.
-    fs::write(&last, "not json").unwrap();
-    config(None);
-    let mut damaged = Pty::start(tmp.path(), &[]);
-    damaged.until("first");
-    damaged.turn("two", "beta reply");
-    damaged.send(b"\x04");
-    damaged.finish(0);
+    // The config's default wins over the profile used last.
+    config(Some("first"), &both);
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until("first");
+    tui.turn("two", "beta reply");
+    tui.send(b"\x04");
+    tui.finish(0);
+    // A session that does not load is no memory: the one before it is.
+    let sessions = fs::read_dir(tmp.path().join("state/lh/sessions")).unwrap();
+    let newest = (sessions.map(|e| e.unwrap().path()))
+        .find(|path| log(path).iter().any(|r| r["message"]["content"] == "two"))
+        .unwrap();
+    fs::write(newest.join("conversation.jsonl"), "not json\n").unwrap();
+    config(None, &both);
+    let mut remembered = Pty::start(tmp.path(), &[]);
+    remembered.until("second");
+    remembered.send(b"\x04");
+    remembered.finish(0);
+    // A memory naming a profile the file no longer has is ignored.
+    config(None, &["first", "third"]);
+    let mut gone = Pty::start(tmp.path(), &[]);
+    gone.until("first");
+    gone.send(b"\x04");
+    gone.finish(0);
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
     assert!(String::from_utf8_lossy(&requests[0].body).contains("fixture-second"));

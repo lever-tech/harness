@@ -4,22 +4,15 @@
 use super::state::Meta;
 use crate::{
     error::{Error, Result},
-    file, text,
+    file,
+    text::{self, Choice},
 };
 use std::path::{Path, PathBuf};
 
-/// Children examined per directory entry, and names listed when several
-/// match; both bound one Tab.
+/// Matching children examined per directory entry, and names listed when
+/// several match; both bound one Tab.
 const SCAN_LIMIT: usize = 256;
 const LIST_LIMIT: usize = 64;
-
-/// What Tab does with the `$` word.
-pub enum Completion {
-    /// Replace the word with this text: one snippet file's.
-    Insert(String),
-    /// Replace the word with `$` and `common`, and list `names`.
-    Names { common: String, names: Vec<String> },
-}
 
 /// The `$` word ending at `at`: where it starts, and what follows its `$`.
 /// `None` when no word ends there or it does not start with `$`.
@@ -32,22 +25,18 @@ pub fn word(text: &str, at: usize) -> Option<(usize, &str)> {
     text[start..at].strip_prefix('$').map(|rest| (start, rest))
 }
 
-/// What Tab on the word `rest` does, with `room` left in the prompt. `None`
-/// when no snippet matches; a file that cannot be read names its error.
-pub fn complete(rest: &str, room: usize, meta: &Meta) -> Result<Option<Completion>> {
+/// What Tab on the word `rest` does, with `room` left in the prompt: one
+/// file's text to replace the word, or the names that match. `None` when no
+/// snippet matches; a file that cannot be read names its error.
+pub fn complete(rest: &str, room: usize, meta: &Meta) -> Result<Option<Choice<String>>> {
     if let Some(path) = path(rest, meta)? {
-        return read(&path, room).map(|text| Some(Completion::Insert(text)));
+        return Ok(Some(Choice::One(rest.into(), read(&path, room)?)));
     }
-    let found = candidates(rest, &meta.snippets);
-    match found.len() {
-        0 => Ok(None),
-        1 => read(&found[0].1, room).map(|text| Some(Completion::Insert(text))),
-        _ => {
-            let common = text::common(found.iter().map(|(name, _)| name.as_str()));
-            let names = found.into_iter().map(|(name, _)| name).collect();
-            Ok(Some(Completion::Names { common, names }))
-        }
-    }
+    Ok(match text::choose(rest, candidates(rest, &meta.snippets)) {
+        Some(Choice::One(name, path)) => Some(Choice::One(name, read(&path, room)?)),
+        Some(Choice::Many(common, names)) => Some(Choice::Many(common, names)),
+        None => None,
+    })
 }
 
 /// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
@@ -81,15 +70,16 @@ fn candidates(prefix: &str, entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
             let Ok(children) = std::fs::read_dir(entry) else {
                 continue;
             };
-            for child in children.flatten().take(SCAN_LIMIT) {
+            let matching = children.flatten().filter(|child| {
                 let name = child.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with('.') || !name.starts_with(prefix) {
-                    continue;
-                }
+                !name.starts_with('.') && name.starts_with(prefix)
+            });
+            for child in matching.take(SCAN_LIMIT) {
+                let name = child.file_name().to_string_lossy().into_owned();
                 let path = child.path();
                 if path.is_file() {
-                    found.push((name.into_owned(), path));
+                    found.push((name, path));
                 }
             }
         } else if entry.is_file()
@@ -133,15 +123,15 @@ mod tests {
             ..Meta::default()
         }
     }
-    fn inserted(result: Result<Option<Completion>>) -> String {
+    fn inserted(result: Result<Option<Choice<String>>>) -> String {
         match result.unwrap() {
-            Some(Completion::Insert(text)) => text,
+            Some(Choice::One(_, text)) => text,
             _ => panic!("expected one file"),
         }
     }
-    fn listed(result: Result<Option<Completion>>) -> (String, Vec<String>) {
+    fn listed(result: Result<Option<Choice<String>>>) -> (String, Vec<String>) {
         match result.unwrap() {
-            Some(Completion::Names { common, names }) => (common, names),
+            Some(Choice::Many(common, names)) => (common, names),
             _ => panic!("expected several names"),
         }
     }
@@ -220,6 +210,9 @@ mod tests {
         }
         let (_, deep) = listed(complete("c", 100, &meta));
         assert_eq!(deep.len(), LIST_LIMIT);
+        // Names that do not match never use up the scan.
+        std::fs::write(tmp.path().join("zz"), "last").unwrap();
+        assert_eq!(inserted(complete("zz", 100, &meta)), "last");
     }
 
     #[test]

@@ -2,21 +2,18 @@
 //! changes Ctrl-Z takes back. Real editing is `$EDITOR`'s job. Positions are
 //! byte offsets on character boundaries.
 use super::input::{Code, Key};
-use crate::error::{Error, Result};
-use std::collections::VecDeque;
+use crate::{
+    error::{Error, Result},
+    text::Texts,
+};
 
 /// The prompt is sent whole, so it is bounded like a sent one.
 pub const INPUT_LIMIT: usize = crate::conversation::PROMPT_LIMIT;
 const HISTORY_LIMIT: usize = 1024 * 1024;
-/// Changes undo keeps, and the text they remember; the oldest go first. The
-/// budget holds the largest change a prompt can make, so the newest step is
-/// never evicted.
+/// Steps undo keeps, and the text they remember; the oldest go first. The
+/// newest step stays even when alone it is past the byte budget.
 const UNDO_STEPS: usize = 128;
 const UNDO_BYTES: usize = 1024 * 1024;
-/// Parts one side of a run may hold before folding into one, so a long run
-/// costs about the text it remembers rather than a part per key.
-const PART_LIMIT: usize = 1024;
-const _: () = assert!(UNDO_BYTES >= 2 * INPUT_LIMIT);
 
 /// Keep multiline text, never terminal escape sequences.
 pub fn clean(text: &str) -> String {
@@ -37,77 +34,16 @@ enum Run {
     Erasing,
 }
 
-/// One change to the text and where the cursor was around it. `removed` and
-/// `added` hold the parts a run joined, in order; a side is empty when the
-/// change only adds or only removes.
-struct Change {
-    start: usize,
-    removed: Vec<String>,
-    added: Vec<String>,
-    cursor_before: usize,
-    cursor_after: usize,
+/// The text and cursor at a step: before it for Ctrl-Z, after it for
+/// Ctrl-Shift-Z.
+#[derive(Default)]
+struct Snap {
+    text: String,
+    cursor: usize,
 }
-impl Change {
-    fn removed_bytes(&self) -> usize {
-        self.removed.iter().map(String::len).sum()
-    }
-    fn added_bytes(&self) -> usize {
-        self.added.iter().map(String::len).sum()
-    }
-    /// The text this change remembers.
-    fn bytes(&self) -> usize {
-        self.removed_bytes() + self.added_bytes()
-    }
-    /// Put the text back the way it was before the change.
-    fn undo(&self, text: &mut String, cursor: &mut usize) {
-        let end = self.start + self.added_bytes();
-        text.replace_range(self.start..end, &self.removed.concat());
-        *cursor = self.cursor_before;
-    }
-    /// Put it back the way it was after.
-    fn redo(&self, text: &mut String, cursor: &mut usize) {
-        let end = self.start + self.removed_bytes();
-        text.replace_range(self.start..end, &self.added.concat());
-        *cursor = self.cursor_after;
-    }
-    /// Take `next` in as one step of the same run: typing continues where it
-    /// stopped, erasing joins where the deletions meet. False when apart.
-    fn join(&mut self, next: &Change, run: Run) -> bool {
-        match run {
-            Run::Typing if self.removed.is_empty() && next.removed.is_empty() => {
-                if next.start != self.start + self.added_bytes() {
-                    return false;
-                }
-                self.added.extend(next.added.iter().cloned());
-                fold(&mut self.added);
-            }
-            Run::Erasing if self.added.is_empty() && next.added.is_empty() => {
-                if next.start == self.start {
-                    // Deleting forward: the ranges meet at the right edge.
-                    self.removed.extend(next.removed.iter().cloned());
-                    fold(&mut self.removed);
-                } else if next.start + next.removed_bytes() == self.start {
-                    // Backspacing: they meet at the left edge, so the older
-                    // text goes behind the newer. Nothing sits between them.
-                    let mut parts = next.removed.clone();
-                    parts.append(&mut self.removed);
-                    fold(&mut parts);
-                    self.removed = parts;
-                    self.start = next.start;
-                } else {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        self.cursor_after = next.cursor_after;
-        true
-    }
-}
-/// Join a side's parts into one once they pile up.
-fn fold(parts: &mut Vec<String>) {
-    if parts.len() > PART_LIMIT {
-        *parts = vec![parts.concat()];
+impl AsRef<str> for Snap {
+    fn as_ref(&self) -> &str {
+        &self.text
     }
 }
 
@@ -115,17 +51,14 @@ fn fold(parts: &mut Vec<String>) {
 pub struct Prompt {
     pub text: String,
     pub cursor: usize,
-    /// The changes Ctrl-Z takes back, oldest first, and the text they hold.
-    undo: Vec<Change>,
-    /// The changes taken back, for Ctrl-Shift-Z; an edit forgets them.
-    redo: Vec<Change>,
-    undo_bytes: usize,
+    /// The text before each step, then after each step taken back; an edit
+    /// forgets those.
+    steps: Texts<Snap, UNDO_STEPS, UNDO_BYTES>,
     /// The run the last change belongs to, so the next one can join it.
     run: Option<Run>,
-    history: VecDeque<String>,
-    history_bytes: usize,
-    /// The sent prompt shown, while stepping through them.
-    recall: Option<usize>,
+    /// The prompts sent before, and the one shown while stepping through
+    /// them; the end is the draft.
+    history: Texts<String, { usize::MAX }, HISTORY_LIMIT>,
     /// The text typed before stepping.
     draft: String,
 }
@@ -136,11 +69,11 @@ impl Prompt {
     /// recalled prompt keeps whatever length it was sent with.
     pub fn set(&mut self, text: String) {
         if text == self.text {
-            self.cursor = text.len();
+            self.focus(text.len());
         } else {
             self.apply(0, self.text.len(), &text, None);
         }
-        self.recall = None;
+        self.history.end();
     }
     /// Empty the prompt as one step, so a stray Ctrl-C can be taken back.
     pub fn clear(&mut self) {
@@ -151,11 +84,9 @@ impl Prompt {
     pub fn sent(&mut self) {
         self.text.clear();
         self.cursor = 0;
-        self.undo.clear();
-        self.redo.clear();
-        self.undo_bytes = 0;
+        self.steps = Texts::default();
         self.run = None;
-        self.recall = None;
+        self.history.end();
         self.draft = String::new();
     }
     /// Show `text`. A draft here moves to the sent prompts.
@@ -181,26 +112,26 @@ impl Prompt {
     /// Take back the last change, text and cursor. Nothing to take back is
     /// quiet, like the other editing keys.
     pub fn undo(&mut self) {
-        let Some(change) = self.undo.pop() else {
-            return;
-        };
-        self.undo_bytes -= change.bytes();
-        change.undo(&mut self.text, &mut self.cursor);
-        self.redo.push(change);
-        self.run = None;
-        self.recall = None;
-        self.invariants();
+        self.step(false);
     }
     /// Put back what was taken back, if anything.
     pub fn redo(&mut self) {
-        let Some(change) = self.redo.pop() else {
-            return;
+        self.step(true);
+    }
+    /// Trade the text and cursor for the step before or after them.
+    fn step(&mut self, forward: bool) {
+        let text = std::mem::take(&mut self.text);
+        let mut snap = Snap {
+            text,
+            cursor: self.cursor,
         };
-        change.redo(&mut self.text, &mut self.cursor);
-        self.undo_bytes += change.bytes();
-        self.undo.push(change);
+        match forward {
+            true => self.steps.forward(&mut snap),
+            false => self.steps.back(&mut snap),
+        };
+        (self.text, self.cursor) = (snap.text, snap.cursor);
         self.run = None;
-        self.recall = None;
+        self.history.end();
         self.invariants();
     }
     /// One typed character, joining the run of typing before it.
@@ -235,54 +166,20 @@ impl Prompt {
         self.apply(start, end, text, run);
         Ok(())
     }
-    /// The change itself; the caller holds the prompt's limit.
+    /// The change itself; the caller holds the prompt's limit. A change that
+    /// starts a step remembers the text before it and forgets what was taken
+    /// back; one that continues the run before it is part of that step.
     fn apply(&mut self, start: usize, end: usize, text: &str, run: Option<Run>) {
-        let cursor_after = start + text.len();
-        let added = match text.is_empty() {
-            true => Vec::new(),
-            false => vec![text.to_owned()],
-        };
-        let removed = match start < end {
-            true => vec![self.text[start..end].to_owned()],
-            false => Vec::new(),
-        };
-        let change = Change {
-            start,
-            removed,
-            added,
-            cursor_before: self.cursor,
-            cursor_after,
-        };
-        change.redo(&mut self.text, &mut self.cursor);
-        self.push(change, run);
-    }
-    /// Remember `change`; one that continues the run before it joins that
-    /// step. A new change forgets what was taken back.
-    fn push(&mut self, change: Change, run: Option<Run>) {
-        self.redo.clear();
-        self.undo_bytes += change.bytes();
-        let joined = match run {
-            Some(kind) if self.run == Some(kind) => self
-                .undo
-                .last_mut()
-                .is_some_and(|last| last.join(&change, kind)),
-            _ => false,
-        };
-        if !joined {
-            self.undo.push(change);
+        if run.is_none() || run != self.run {
+            self.steps.push(Snap {
+                text: self.text.clone(),
+                cursor: self.cursor,
+            });
         }
-        self.trim();
+        self.text.replace_range(start..end, text);
+        self.cursor = start + text.len();
         self.run = run;
         self.invariants();
-    }
-    /// Keep the newest changes within the limits: the oldest go first, and
-    /// the newest stays even when alone it is past the byte budget.
-    fn trim(&mut self) {
-        while self.undo.len() > 1 && (self.undo.len() > UNDO_STEPS || self.undo_bytes > UNDO_BYTES)
-        {
-            let oldest = self.undo.remove(0);
-            self.undo_bytes -= oldest.bytes();
-        }
     }
     /// Move the cursor without changing the text. Moving ends a run, so one
     /// undo takes back the typing on one side of it.
@@ -294,18 +191,16 @@ impl Prompt {
     /// What every change keeps true, checked in debug builds.
     fn invariants(&self) {
         debug_assert!(self.text.is_char_boundary(self.cursor));
-        let held = self.undo.iter().map(Change::bytes).sum::<usize>();
-        debug_assert_eq!(self.undo_bytes, held);
-        debug_assert!(self.undo.len() <= UNDO_STEPS);
-        debug_assert!(self.undo_bytes <= UNDO_BYTES || self.undo.len() == 1);
     }
 
-    /// One editing key. Enter here is a newline; sending is the caller's.
+    /// One editing key. Enter here is a newline, as is Ctrl-J; sending is
+    /// the caller's.
     pub fn key(&mut self, key: Key) -> Result<()> {
         let (control, alt) = (key.control, key.alt);
         let at = self.cursor;
         match key.code {
             Code::Enter => return self.type_text("\n"),
+            Code::Char('j') if control => return self.type_text("\n"),
             Code::Tab => return self.type_text("\t"),
             Code::Char('z') if control && key.shift => self.redo(),
             // A terminal may fold the shift into the letter: the shifted
@@ -383,36 +278,33 @@ impl Prompt {
     pub fn remember(&mut self, text: &str) {
         if text.is_empty()
             || text.len() > HISTORY_LIMIT
-            || self.history.back().is_some_and(|last| last == text)
+            || self.history.last().is_some_and(|last| last == text)
         {
             return;
         }
-        self.history.push_back(text.to_owned());
-        self.history_bytes += text.len();
-        while self.history_bytes > HISTORY_LIMIT {
-            let old = self.history.pop_front().unwrap();
-            self.history_bytes -= old.len();
-        }
+        self.history.end();
+        self.history.push(text.to_owned());
     }
+    /// Show the sent prompt before or after the one shown; past the newest
+    /// is the draft.
     fn recall(&mut self, older: bool) {
-        let next = match (self.recall, older) {
-            (None, true) if !self.history.is_empty() => self.history.len() - 1,
-            (Some(index), true) => index.saturating_sub(1),
-            (Some(index), false) if index + 1 < self.history.len() => index + 1,
-            (Some(_), false) => {
-                let draft = std::mem::take(&mut self.draft);
-                self.set(draft);
-                return;
-            }
+        let (at, len) = (self.history.cursor(), self.history.len());
+        let next = match older {
+            true if len > 0 => at.saturating_sub(1),
+            false if at < len => at + 1,
             _ => return,
         };
         // The first step keeps the typed text for Down; the step itself
         // remembers it, so undo returns to it as well.
-        if self.recall.is_none() {
+        if at == len {
             self.draft = self.text.clone();
         }
-        self.set(self.history[next].clone());
-        self.recall = Some(next);
+        let text = match self.history.get(next) {
+            Some(text) => text.clone(),
+            None => std::mem::take(&mut self.draft),
+        };
+        self.set(text);
+        self.history.seek(next);
     }
 }
 
@@ -485,9 +377,8 @@ mod tests {
         for n in 0..5 {
             prompt.remember(&format!("{n}{big}"));
         }
-        assert!(prompt.history_bytes <= HISTORY_LIMIT);
         assert_eq!(prompt.history.len(), 2);
-        assert!(prompt.history[0].starts_with('3'));
+        assert!(prompt.history.get(0).unwrap().starts_with('3'));
         prompt.remember(&"y".repeat(HISTORY_LIMIT + 1));
         assert_eq!(prompt.history.len(), 2);
     }
@@ -653,7 +544,7 @@ mod tests {
         press(&mut prompt, Code::Delete);
         control(&mut prompt, 'u');
         control(&mut prompt, 'w');
-        assert_eq!(prompt.undo.len(), 0);
+        assert_eq!(prompt.steps.len(), 0);
     }
 
     #[test]
@@ -662,7 +553,7 @@ mod tests {
         for _ in 0..UNDO_STEPS + 10 {
             prompt.insert("x").unwrap();
         }
-        assert_eq!(prompt.undo.len(), UNDO_STEPS);
+        assert_eq!(prompt.steps.len(), UNDO_STEPS);
         for _ in 0..UNDO_STEPS {
             prompt.undo();
         }
@@ -670,18 +561,22 @@ mod tests {
         prompt.undo();
         assert_eq!(prompt.text, "x".repeat(10), "the oldest steps are gone");
 
-        // The byte budget forgets the oldest text first.
+        // The byte budget forgets the oldest text first: it holds four
+        // full prompts.
         let mut prompt = Prompt::default();
-        prompt.insert(&"x".repeat(INPUT_LIMIT)).unwrap();
-        prompt.set("y".repeat(INPUT_LIMIT));
-        prompt.set("z".repeat(INPUT_LIMIT));
-        assert_eq!(prompt.undo.len(), 2, "the first change is evicted");
-        prompt.undo();
-        assert_eq!(prompt.text, "y".repeat(INPUT_LIMIT));
-        prompt.undo();
-        assert_eq!(prompt.text, "x".repeat(INPUT_LIMIT));
-        prompt.undo();
-        assert_eq!(prompt.text, "x".repeat(INPUT_LIMIT), "evicted for good");
+        let full = |ch: &str| ch.repeat(INPUT_LIMIT);
+        for ch in ["a", "b", "c", "d", "e", "f"] {
+            prompt.set(full(ch));
+        }
+        assert_eq!(prompt.steps.len(), 4, "the empty text and a are gone");
+        for ch in ["e", "d", "c", "b", "b"] {
+            prompt.undo();
+            assert_eq!(prompt.text, full(ch));
+        }
+        for ch in ["c", "d", "e", "f", "f"] {
+            prompt.redo();
+            assert_eq!(prompt.text, full(ch), "redo is whole");
+        }
     }
 
     #[test]
@@ -785,12 +680,10 @@ mod tests {
         }
         at
     }
+    /// The list checks its own bytes and bounds in debug builds.
     fn check(prompt: &Prompt) {
         assert!(prompt.text.is_char_boundary(prompt.cursor));
-        let held: usize = prompt.undo.iter().map(Change::bytes).sum();
-        assert_eq!(prompt.undo_bytes, held);
-        assert!(prompt.undo.len() <= UNDO_STEPS);
-        assert!(prompt.undo_bytes <= UNDO_BYTES || prompt.undo.len() == 1);
+        assert!(prompt.steps.len() <= UNDO_STEPS);
     }
 
     /// Random keys and edits do what plain editing means, keep the undo
@@ -937,7 +830,7 @@ mod tests {
                         // Taking back some steps and putting them back
                         // leaves the text as it was.
                         let text = prompt.text.clone();
-                        let steps = rng.below(prompt.undo.len() + 1);
+                        let steps = rng.below(prompt.steps.cursor() + 1);
                         (0..steps).for_each(|_| prompt.undo());
                         (0..steps).for_each(|_| prompt.redo());
                         assert_eq!(prompt.text, text);
@@ -956,7 +849,7 @@ mod tests {
             // With nothing trimmed, undo goes back to the empty prompt, and
             // redo all the way forward again.
             let text = prompt.text.clone();
-            let steps = prompt.undo.len();
+            let steps = prompt.steps.cursor();
             (0..steps).for_each(|_| prompt.undo());
             if !large {
                 assert_eq!(prompt.text, "");

@@ -6,10 +6,12 @@ pub mod responses;
 use crate::{
     conversation::Message,
     error::{Error, Result},
+    media::Urls,
     sse::{Event, Events},
     usage::{Speed, Usage},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::io::BufRead;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -30,16 +32,44 @@ impl Wire {
             Self::ChatCompletions => Ok(()),
         }
     }
-    /// Body fields the harness writes itself; `extra_body` may not replace them.
-    pub fn reserved(self, key: &str) -> bool {
-        let fields = match self {
-            Self::ChatCompletions => "messages stream_options max_tokens reasoning_effort",
-            Self::OpenaiResponses => {
-                "instructions input store include parallel_tool_calls max_output_tokens reasoning prompt_cache_key"
+    /// The request body, without `extra_body`. `cache_key` routes every
+    /// turn of a session to the same prompt cache, where the wire has one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request(
+        self,
+        model: &str,
+        tool: Value,
+        messages: &[Message],
+        urls: &mut Urls,
+        max_tokens: Option<u32>,
+        effort: Option<Effort>,
+        cache_key: &str,
+    ) -> Result<Value> {
+        Ok(match self {
+            Self::ChatCompletions => {
+                chat::request(model, tool, messages, urls, max_tokens, effort)?
             }
-        };
-        let mut all = fields.split(' ').chain(["model", "stream", "tools"]);
-        all.any(|field| field == key)
+            Self::OpenaiResponses => {
+                let mut body = responses::request(model, tool, messages, urls, max_tokens, effort)?;
+                body["prompt_cache_key"] = cache_key.into();
+                body
+            }
+        })
+    }
+    /// Body fields the harness writes itself: those of a request with every
+    /// option set. `extra_body` may not replace them.
+    pub fn reserved(self, key: &str) -> bool {
+        let effort = Some(Effort::High);
+        let body = self.request(
+            "",
+            json!({}),
+            &[],
+            &mut Urls::default(),
+            Some(1),
+            effort,
+            "",
+        );
+        body.is_ok_and(|body| body.get(key).is_some())
     }
 }
 
@@ -153,8 +183,26 @@ pub fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()
 mod tests {
     use super::*;
     use crate::test_support::{Pieces, Rng, fuzz};
-    use serde_json::{Value, json};
     use std::io::BufReader;
+
+    #[test]
+    fn the_reserved_fields_are_those_the_harness_writes() {
+        let chat = "messages stream_options max_tokens reasoning_effort";
+        let responses = "instructions input store include parallel_tool_calls max_output_tokens reasoning prompt_cache_key";
+        for (wire, fields) in [
+            (Wire::ChatCompletions, chat),
+            (Wire::OpenaiResponses, responses),
+        ] {
+            for field in fields.split(' ').chain(["model", "stream", "tools"]) {
+                assert!(wire.reserved(field), "{field}");
+            }
+            for field in ["provider", "metadata", "temperature", ""] {
+                assert!(!wire.reserved(field), "{field}");
+            }
+        }
+        assert!(!Wire::ChatCompletions.reserved("input"));
+        assert!(!Wire::OpenaiResponses.reserved("messages"));
+    }
 
     /// What a random reply holds, streamed in pieces.
     struct Reply {

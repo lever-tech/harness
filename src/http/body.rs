@@ -168,8 +168,8 @@ fn controls(bytes: &[u8]) -> bool {
 }
 /// One line without its end, which must come within `left` bytes.
 fn line(reader: &mut impl BufRead, left: &mut u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    *left -= reader.take(*left).read_until(b'\n', &mut bytes)? as u64;
+    let bytes = crate::file::line(reader, *left as usize)?;
+    *left -= bytes.len() as u64;
     let Some(text) = bytes.strip_suffix(b"\n") else {
         return Err(failed().into());
     };

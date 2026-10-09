@@ -42,7 +42,7 @@ pub fn command_key(command: &str, flag: &Flag, clock: &Clock) -> Result<String> 
     cancel::check(flag)?;
     if run.status != Status::Exited || !run.exit.is_some_and(|e| e.success()) {
         return Err(match run.exit.and_then(|exit| exit.code()) {
-            Some(code) => failed().with(Fact::Exit(code)),
+            Some(code) => failed().with(Fact::Detail("exit", code.to_string())),
             None => failed(),
         });
     }

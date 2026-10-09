@@ -2,10 +2,10 @@
 //! scrollback. Nothing here touches the terminal.
 use super::{
     command::{Command, parse, usages},
-    input::{Code, Key},
+    input::{Code, Input, Key},
     line::{Line, Style, clip, dollars, layout, plural, safe, tokens},
     prompt::{INPUT_LIMIT, Prompt, clean},
-    snippet::{self, Completion},
+    snippet,
     width::columns,
 };
 use crate::{
@@ -13,17 +13,19 @@ use crate::{
     conversation::{self, Message, Role},
     error::{Error, Fact, Result},
     executor::ShellCall,
+    policy::Approval,
+    session::{History, Record},
+    text::{self, Choice},
     turn::{Event, Outcome},
     usage::{Cost, Rate, UsageTotal},
     wire::Effort,
 };
 use std::{
     path::PathBuf,
+    sync::mpsc::SyncSender,
     time::{Duration, Instant},
 };
 
-/// Messages shown when a session is opened; older ones stay in the log.
-const REPLAY_LIMIT: usize = 64;
 /// Tool records `:tool` can describe from memory; older ones page output only.
 const RECORD_LIMIT: usize = 1024;
 /// Shown where a compaction prompt went; the summary follows.
@@ -66,13 +68,21 @@ pub struct Meta {
     pub described: bool,
 }
 
+/// An approval key counts only after this long without other input, so
+/// typing that was meant for the prompt cannot answer.
+const GUARD: Duration = Duration::from_millis(400);
+
 /// A command waiting for the user's approval, escaped. `live` while it
 /// is shown above the prompt, until the answer; else it is in the scrollback.
+/// Dropping `reply` refuses the call.
 struct Ask {
     id: String,
     command: String,
     details: String,
     live: bool,
+    reply: SyncSender<Approval>,
+    /// When an approval key starts to count.
+    ready: Instant,
 }
 
 /// A reply's thinking: its last delta arrived `since` the turn began. The
@@ -127,6 +137,8 @@ pub struct State {
     streamed: bool,
     /// Stored messages are being shown again; the whole trace goes out once.
     replaying: bool,
+    /// The prompt just sent, already shown; its record is not shown again.
+    sent: Option<String>,
     calls: Vec<Call>,
     /// The reply's thinking, while it has not yet ended on the screen.
     thought: Option<Thought>,
@@ -219,9 +231,9 @@ impl State {
     }
     /// The session dropped `count` prompts; the first of them returns to the
     /// prompt. A draft there moves to prompt history.
-    pub fn rewound(&mut self, count: usize, prompt: String, usage: UsageTotal) {
+    pub fn rewound(&mut self, count: usize, prompt: String) {
         self.prompt.replace(prompt);
-        self.usage = usage;
+        self.usage.last = None;
         let prompts = plural(count, "prompt");
         self.note(&format!("rewound {prompts}; the model no longer sees them"));
     }
@@ -248,7 +260,7 @@ impl State {
                 };
             }
             Code::Char('d') if control && prompt.text.is_empty() => return Action::Quit,
-            Code::Enter if !shift => return self.submit(),
+            Code::Enter if !shift && !key.alt => return self.submit(),
             Code::Esc => return Action::Edit,
             Code::Tab if prompt.text.starts_with(':') && !prompt.text.contains('\n') => {
                 let line = prompt.text.clone();
@@ -272,12 +284,12 @@ impl State {
                         Ok(None) => {}
                         // A path or a name that could not be read names why.
                         Err(error) => self.fail(&error),
-                        Ok(Some(Completion::Insert(text))) => {
+                        Ok(Some(Choice::One(_, text))) => {
                             if let Err(error) = prompt.splice(start, prompt.cursor, &text) {
                                 self.fail(&error);
                             }
                         }
-                        Ok(Some(Completion::Names { common, names })) => {
+                        Ok(Some(Choice::Many(common, names))) => {
                             let word = format!("${common}");
                             if let Err(error) = prompt.splice(start, prompt.cursor, &word) {
                                 self.fail(&error);
@@ -342,19 +354,18 @@ impl State {
             Some("effort") => self.meta.efforts.iter().map(|e| e.label().into()).collect(),
             Some(_) => Vec::new(),
         };
-        let matches: Vec<&str> = (options.iter().map(String::as_str))
-            .filter(|o| o.starts_with(word.as_str()))
-            .collect();
-        let Some(&first) = matches.first() else {
-            return line.into();
-        };
-        if matches.len() == 1 {
-            let takes = usages().any(|(name, arg)| name == first && arg.is_some());
-            let space = if head.is_empty() && takes { " " } else { "" };
-            return format!(":{head}{first}{space}");
+        match text::choose(&word, options.into_iter().map(|option| (option, ()))) {
+            None => line.into(),
+            Some(Choice::One(first, ())) => {
+                let takes = usages().any(|(name, arg)| name == first && arg.is_some());
+                let space = if head.is_empty() && takes { " " } else { "" };
+                format!(":{head}{first}{space}")
+            }
+            Some(Choice::Many(common, names)) => {
+                self.message = safe(&names.join(" "));
+                format!(":{head}{common}")
+            }
         }
-        self.message = safe(&matches.join(" "));
-        format!(":{head}{}", crate::text::common(matches.iter().copied()))
     }
 
     /// A turn starts: set apart, with its own usage.
@@ -367,6 +378,11 @@ impl State {
     pub fn user(&mut self, text: &str) {
         self.begin();
         self.lines(text);
+    }
+    /// The user sent `text`: shown now, so its record is not shown again.
+    pub fn send(&mut self, text: &str) {
+        self.user(text);
+        self.sent = Some(text.into());
     }
     /// The prompt's own lines: `› ` marks the user's words.
     fn lines(&mut self, text: &str) {
@@ -711,7 +727,7 @@ impl State {
     }
     pub fn update(&mut self, event: Event) {
         match event {
-            Event::Started { .. } => self.activity = Some(self.working()),
+            Event::Record(record) => self.record_event(record),
             Event::Text { content } => {
                 self.close_thought();
                 self.activity = Some(self.working());
@@ -724,26 +740,6 @@ impl State {
             } => {
                 self.think(&content, elapsed_ms);
             }
-            Event::Attempt {
-                failure,
-                retry_ms: Some(_),
-                ..
-            } => {
-                self.activity = Some("retrying");
-                self.message = failure.error.unwrap_or("retry").into();
-            }
-            Event::Attempt {
-                speed: Some(speed), ..
-            } => self.turn.timed(speed),
-            Event::Assistant { message, usage } => {
-                self.usage.add(usage);
-                self.turn.add(usage);
-                self.message(&message);
-            }
-            Event::User { message } => {
-                self.entered(message.content.as_deref().unwrap_or(""));
-            }
-            Event::Tool { message } => self.message(&message),
             Event::Warning { content } => self.message = safe(&content),
             Event::Compacting => {
                 self.flush();
@@ -769,12 +765,69 @@ impl State {
                     }
                 }
             }
-            _ => {}
         }
     }
-    /// Ask about the full, escaped request above the prompt. One taller than
-    /// half the terminal goes to the scrollback, so all of it stays in view.
-    pub fn ask(&mut self, request: &ShellCall) {
+    /// A record, as the turn appends it or as a replay reads it back: both
+    /// fold usage the same way, so a resumed session shows its times, speed,
+    /// and cost.
+    fn record_event(&mut self, record: Record) {
+        let live = !self.replaying;
+        match record {
+            Record::Started { .. } => {
+                self.turn = UsageTotal::default();
+                if live {
+                    self.activity = Some(self.working());
+                }
+            }
+            Record::Attempt(attempt) => {
+                attempt.count(&mut self.usage);
+                attempt.count(&mut self.turn);
+                if live && attempt.retry_ms.is_some() {
+                    self.activity = Some("retrying");
+                    self.message = attempt.error.unwrap_or("retry".into());
+                }
+            }
+            Record::Message { message } => {
+                let prompt = message.role == Role::User && message.prompt.is_some();
+                if live && message.typed() {
+                    let text = message.content.as_deref().unwrap_or("");
+                    match self.sent.take_if(|sent| sent == text) {
+                        Some(_) => {}
+                        None => self.entered(text),
+                    }
+                } else if !(live && prompt) {
+                    // Live, a compaction says so itself; a resume prompt is
+                    // the harness's, not the user's.
+                    self.message(&message);
+                }
+            }
+            Record::Edit { .. } if !live => {
+                self.flush();
+                self.calls.clear();
+                self.usage.last = None;
+                self.note("edited");
+            }
+            Record::Done {
+                outcome,
+                error,
+                detail,
+                ms,
+                ..
+            } => {
+                self.close_thought();
+                self.flush();
+                self.end(outcome, error.as_deref(), ms);
+                if let Some(detail) = detail.filter(|_| !live) {
+                    self.note(&detail);
+                }
+            }
+            Record::Edit { .. } | Record::Policy(_) | Record::Settings(_) => {}
+        }
+    }
+    /// Ask about the full, escaped request above the prompt, at `now`; the
+    /// answer goes to `reply`. One taller than half the terminal goes to the
+    /// scrollback, so all of it stays in view.
+    pub fn ask(&mut self, request: &ShellCall, reply: SyncSender<Approval>, now: Instant) {
         self.flush();
         let timeout = Duration::from_secs(request.timeout_s.into());
         let mut ask = Ask {
@@ -792,6 +845,8 @@ impl State {
                 },
             ),
             live: true,
+            reply,
+            ready: now + GUARD,
         };
         let rows = self.request(&ask);
         // With the answer keys and the status line.
@@ -815,23 +870,47 @@ impl State {
         rows.extend(details.into_iter().map(|text| Line::raw(Style::Gray, text)));
         rows
     }
+    pub fn asking(&self) -> bool {
+        self.asking.is_some()
+    }
+    /// What `input`, read at `now`, does to the call waiting: y or n answer
+    /// it, Esc and Ctrl-C cancel the turn, Ctrl-D quits. Any other input,
+    /// pasted text included, restarts the guard.
+    pub fn answer(&mut self, input: &Input, now: Instant) -> Result<Action> {
+        let Some(ask) = &mut self.asking else {
+            return Ok(Action::None);
+        };
+        let mut choice = None;
+        if let Input::Key(key) = input {
+            let control = key.control;
+            let ready = !control && !key.alt && now >= ask.ready;
+            match key.code {
+                Code::Char('d') if control => return Ok(Action::Quit),
+                Code::Char('c') if control => return Ok(Action::Cancel),
+                Code::Esc => return Ok(Action::Cancel),
+                Code::Char('y') if ready => choice = Some(Approval::AllowOnce),
+                Code::Char('n') if ready => choice = Some(Approval::Deny),
+                _ => {}
+            }
+        }
+        let Some(choice) = choice else {
+            ask.ready = now + GUARD;
+            return Ok(Action::None);
+        };
+        let sent = ask.reply.try_send(choice);
+        self.answered();
+        sent.map_err(|_| Error::new("ApprovalClosed"))?;
+        Ok(Action::None)
+    }
     /// The question is gone once answered; the call's result shows what
-    /// happened.
+    /// happened. Dropping its reply refuses a call not answered.
     pub fn answered(&mut self) {
         self.asking = None;
     }
-    /// End the turn with a line that says how long it took, its tokens, and
-    /// cost.
-    pub fn finished(&mut self, result: &Result<Outcome>, elapsed: Duration) {
-        self.close_thought();
-        self.flush();
-        self.calls.clear();
-        self.streamed = false;
-        self.compacting = false;
-        self.activity = None;
-        self.since = None;
-        self.asking = None;
-        let mut parts = vec![duration(elapsed, true)];
+    /// The line that ends a turn: how long it took, its tokens, speed, and
+    /// cost, and how it failed if it did.
+    fn end(&mut self, outcome: Option<Outcome>, error: Option<&str>, ms: u64) {
+        let mut parts = vec![duration(Duration::from_millis(ms), true)];
         if self.turn.complete && self.turn.last.is_some() {
             // The provider's own counts. Cached input is a breakdown of the
             // prompt, so it shares the part and appears only once a reply
@@ -854,18 +933,28 @@ impl State {
             }
             parts.extend(self.cost(&self.turn));
         }
-        // The UI answers every ask, so a turn that ends well has completed.
-        if let Err(error) = result {
-            self.usage.complete = false;
-            let outcome = match error.name() {
-                "Cancelled" => "cancelled".into(),
-                name => format!("failed: {name}"),
-            };
-            parts.insert(0, outcome);
+        match (outcome, error) {
+            (_, Some("Cancelled")) => parts.insert(0, "cancelled".into()),
+            (_, Some(name)) => parts.insert(0, format!("failed: {name}")),
+            (Some(Outcome::ApprovalRequired), None) => parts.insert(0, "approval required".into()),
+            _ => {}
         }
         // In accent, so the end of a turn is easy to find.
         let line = Line::parts(parts.iter().map(|part| (Style::Accent, safe(part))));
         self.out.push(line.clip(self.limit()));
+    }
+    /// The turn's thread ended; its `done` record already drew the line.
+    /// An error's facts follow it.
+    pub fn finished(&mut self, result: &Result<Outcome>) {
+        self.close_thought();
+        self.flush();
+        self.calls.clear();
+        self.streamed = false;
+        self.compacting = false;
+        self.activity = None;
+        self.since = None;
+        self.asking = None;
+        self.sent = None;
         if let Err(error) = result
             && !error.facts().is_empty()
         {
@@ -886,27 +975,25 @@ impl State {
             (None, None) => None,
         }
     }
-    /// Show the end of a recorded conversation and offer its prompts as history.
-    pub fn replay(&mut self, messages: &[Message], usage: UsageTotal) {
-        for message in messages.iter().filter(|m| m.typed()) {
+    /// Show the newest records of a session as they first showed, and offer
+    /// its prompts as history.
+    pub fn replay(&mut self, history: &History) {
+        for message in history.messages.iter().filter(|m| m.typed()) {
             self.prompt
                 .remember(message.content.as_deref().unwrap_or(""));
         }
-        let shown = messages.iter().filter(|m| m.role != Role::System).count();
-        let skip = shown.saturating_sub(REPLAY_LIMIT);
-        if skip > 0 {
-            self.note(&format!("{} not shown", plural(skip, "earlier message")));
+        if history.skipped > 0 {
+            let earlier = plural(history.skipped, "earlier message");
+            self.note(&format!("{earlier} not shown"));
         }
         self.calls.clear();
         self.last_tool = None;
         self.records.clear();
         self.replaying = true;
-        for message in messages
-            .iter()
-            .filter(|m| m.role != Role::System)
-            .skip(skip)
-        {
-            self.message(message);
+        // A turn cut off at the start has no whole counts.
+        self.turn.complete = false;
+        for record in &history.tail {
+            self.record_event(record.clone());
         }
         self.replaying = false;
         // Calls a stopped process left without a result.
@@ -916,7 +1003,7 @@ impl State {
             self.out
                 .push(self.call(Line::raw(Style::Accent, "$".into()), &call, Some(note)));
         }
-        self.usage = usage;
+        self.usage = history.usage.clone();
     }
 
     /// The status line in `width` columns. Parts in display order, each with
@@ -1061,9 +1148,11 @@ mod tests {
     use super::*;
     use crate::{
         conversation::{Call as ToolCall, ToolResult},
+        session::{Attempt, REPLAY_LIMIT},
         ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
+    use std::sync::mpsc;
 
     fn state() -> State {
         State::new(
@@ -1100,6 +1189,49 @@ mod tests {
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
     }
+    fn say(ui: &mut State, message: Message) {
+        ui.update(Event::Record(Record::Message { message }));
+    }
+    fn begin(ui: &mut State) {
+        let settings = crate::session::Settings {
+            name: None,
+            cwd: "/".into(),
+            profile: "fast".into(),
+            effort: None,
+        };
+        let turn = 1;
+        ui.update(Event::Record(Record::Started {
+            turn,
+            at_ms: 0,
+            settings,
+        }));
+    }
+    fn attempt(ui: &mut State, attempt: Attempt) {
+        let body_sha256 = "0123456789abcdef".into();
+        ui.update(Event::Record(Record::Attempt(Attempt {
+            attempt: 1,
+            http_status: 200,
+            body_sha256,
+            ..attempt
+        })));
+    }
+    /// A turn's end, `ms` after it began, as the turn draws it.
+    fn finish(ui: &mut State, result: Result<Outcome>, ms: u64) {
+        ui.update(Event::Record(Record::done(&result, ms)));
+        ui.finished(&result);
+    }
+    /// A session's newest messages shown as it opens.
+    fn replay(ui: &mut State, messages: &[Message]) {
+        let mut history = History::default();
+        history.messages = messages.to_vec();
+        let shown = messages.iter().filter(|m| m.role != Role::System);
+        let shown: Vec<_> = shown.cloned().collect();
+        history.skipped = shown.len().saturating_sub(REPLAY_LIMIT);
+        history.tail = (shown.into_iter().skip(history.skipped))
+            .map(|message| Record::Message { message })
+            .collect();
+        ui.replay(&history);
+    }
 
     #[test]
     fn keys_edit_send_and_recall() {
@@ -1119,6 +1251,17 @@ mod tests {
             ..Key::new(Code::Enter)
         });
         press(&mut ui, "c");
+        // Outside the kitty protocol, Alt-Enter and Ctrl-J are the newline.
+        ui.key(Key {
+            alt: true,
+            ..Key::new(Code::Enter)
+        });
+        ui.key(Key {
+            control: true,
+            ..Key::new(Code::Char('j'))
+        });
+        assert_eq!(ui.prompt.text, "ab\nc\n\n");
+        press(&mut ui, "\x08\x08");
         ui.key(Key::new(Code::Up));
         assert_eq!((ui.prompt.text.as_str(), ui.prompt.cursor), ("ab\nc", 1));
         ui.key(Key {
@@ -1373,10 +1516,7 @@ mod tests {
             "one".into(),
             r#"{"command":"seq 4","description":"print 1..4"}"#.into(),
         ));
-        ui.update(Event::Assistant {
-            message,
-            usage: None,
-        });
+        say(&mut ui, message);
         assert_eq!(
             texts(&ui.take()),
             ["next is a longer row"],
@@ -1395,9 +1535,7 @@ mod tests {
             ..ToolResult::new(crate::conversation::Status::Exited)
         };
         let text = "exit 0\n\na\nb\nc\nd\n".into();
-        ui.update(Event::Tool {
-            message: Message::tool("one".into(), result, text),
-        });
+        say(&mut ui, Message::tool("one".into(), result, text));
         let lines = ui.take();
         assert_eq!(
             texts(&lines),
@@ -1411,10 +1549,7 @@ mod tests {
             "success is quiet"
         );
         assert_eq!(ui.last_tool, Some(3));
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, String::new()),
-            usage: None,
-        });
+        say(&mut ui, Message::text(Role::Assistant, String::new()));
         let mut call = Message::text(Role::Assistant, String::new());
         call.tool_calls.push(ToolCall::shell(
             "two".into(),
@@ -1423,18 +1558,16 @@ mod tests {
                 "x".repeat(80)
             ),
         ));
-        ui.update(Event::Assistant {
-            message: call,
-            usage: None,
-        });
+        say(&mut ui, call);
         let failed = ToolResult {
             exit_code: Some(1),
             ..ToolResult::new(crate::conversation::Status::Exited)
         };
         ui.width = 30;
-        ui.update(Event::Tool {
-            message: Message::tool("two".into(), failed, "exit 1".into()),
-        });
+        say(
+            &mut ui,
+            Message::tool("two".into(), failed, "exit 1".into()),
+        );
         let lines = ui.take();
         let line = lines.last().unwrap();
         assert!(
@@ -1452,7 +1585,7 @@ mod tests {
         assert_eq!(ui.activity, Some("thinking"));
         assert!(ui.take().is_empty());
         ui.width = 34;
-        ui.finished(&Err(Error::new("Cancelled")), Duration::ZERO);
+        finish(&mut ui, Err(Error::new("Cancelled")), 0);
         let lines = ui.take();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text(), "thoughts · 2m03s");
@@ -1489,22 +1622,16 @@ mod tests {
             ui.take().is_empty(),
             "the deltas themselves are never shown"
         );
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, "the answer".into()),
-            usage: None,
-        });
+        say(&mut ui, Message::text(Role::Assistant, "the answer".into()));
         assert_eq!(
             texts(&ui.take()),
             ["thoughts · 2m34s", "the answer"],
             "one line, timestamped by the last delta"
         );
         // A reply with no thinking shows nothing of it.
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, "plain".into()),
-            usage: None,
-        });
+        say(&mut ui, Message::text(Role::Assistant, "plain".into()));
         assert_eq!(texts(&ui.take()), ["plain"]);
-        ui.finished(&Ok(Outcome::Completed), Duration::ZERO);
+        finish(&mut ui, Ok(Outcome::Completed), 0);
         assert!(ui.take().last().unwrap().text().starts_with("0.0s"));
         // A turn that was cancelled mid-thought still closes the line.
         ui.begin();
@@ -1512,7 +1639,7 @@ mod tests {
             content: "halfway".into(),
             elapsed_ms: 900,
         });
-        ui.finished(&Err(Error::new("Cancelled")), Duration::ZERO);
+        finish(&mut ui, Err(Error::new("Cancelled")), 0);
         let lines = texts(&ui.take());
         assert_eq!(&lines[2], "thoughts · 0.9s");
         assert_eq!(lines.last().unwrap(), "cancelled · 0.0s");
@@ -1539,10 +1666,7 @@ mod tests {
             ],
             "the trace streams gray, live above the prompt"
         );
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, "answer".into()),
-            usage: None,
-        });
+        say(&mut ui, Message::text(Role::Assistant, "answer".into()));
         assert_eq!(
             texts(&ui.take()),
             ["which file?", "answer"],
@@ -1558,23 +1682,20 @@ mod tests {
         });
         let mut message = Message::text(Role::Assistant, "answer".into());
         message.reasoning = Some("the whole look of it".into());
-        ui.update(Event::Assistant {
-            message,
-            usage: None,
-        });
+        say(&mut ui, message);
         assert_eq!(texts(&ui.take()), ["half", "answer"]);
         // A replay shows the trace again on request, whole.
         let mut ui = state();
         ui.reasoning = true;
         let mut message = Message::text(Role::Assistant, "answer".into());
         message.reasoning = Some("the whole look of it".into());
-        ui.replay(&[message], UsageTotal::default());
+        replay(&mut ui, &[message]);
         assert_eq!(texts(&ui.take()), ["the whole look of it", "answer"]);
         // Hidden, a replay marks the work without a time no log keeps.
         let mut ui = state();
         let mut message = Message::text(Role::Assistant, "answer".into());
         message.reasoning = Some("the whole look of it".into());
-        ui.replay(&[message], UsageTotal::default());
+        replay(&mut ui, &[message]);
         assert_eq!(texts(&ui.take()), ["thoughts", "answer"]);
     }
 
@@ -1588,10 +1709,7 @@ mod tests {
             "one".into(),
             r#"{"command":"for w in top\ndo echo w\ndone","description":"hidden"}"#.into(),
         ));
-        ui.update(Event::Assistant {
-            message,
-            usage: None,
-        });
+        say(&mut ui, message);
         let (live, _, _) = ui.live(10);
         assert_eq!(
             texts(&live)[0],
@@ -1603,10 +1721,77 @@ mod tests {
             artifact: Some("tool-1.bin".into()),
             ..ToolResult::new(crate::conversation::Status::Exited)
         };
-        ui.update(Event::Tool {
-            message: Message::tool("one".into(), result, "exit 0\n\nw\n".into()),
-        });
+        say(
+            &mut ui,
+            Message::tool("one".into(), result, "exit 0\n\nw\n".into()),
+        );
         assert_eq!(texts(&ui.take()), [":tool 1 for w in top …"]);
+    }
+
+    #[test]
+    fn an_approval_key_counts_only_after_a_quiet_guard() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let key = |ch| Input::Key(Key::new(Code::Char(ch)));
+        let mut ui = state();
+        let call = ShellCall {
+            tool_call_id: "one".into(),
+            command: "true".into(),
+            description: String::new(),
+            cwd: "/fixture".into(),
+            shell: "/bin/sh".into(),
+            timeout_s: 1,
+            view: false,
+        };
+        let (reply, answers) = mpsc::sync_channel(1);
+        ui.ask(&call, reply, at(0));
+        let answer = |ui: &mut State, input: &Input, ms| {
+            assert!(matches!(ui.answer(input, at(ms)).unwrap(), Action::None));
+            answers.try_recv().ok()
+        };
+        // Too soon: typing meant for the prompt does not answer.
+        assert_eq!(answer(&mut ui, &key('y'), 399), None);
+        // Each input restarts the guard, a paste too; a modifier never
+        // answers, nor do other keys.
+        assert_eq!(answer(&mut ui, &key('n'), 700), None);
+        let paste = Input::Paste(Some("y".into()));
+        assert_eq!(answer(&mut ui, &paste, 1100), None);
+        assert_eq!(answer(&mut ui, &key('x'), 5000), None);
+        let alt = Input::Key(Key {
+            alt: true,
+            ..Key::new(Code::Char('y'))
+        });
+        assert_eq!(answer(&mut ui, &alt, 9000), None);
+        assert_eq!(answer(&mut ui, &key('y'), 9399), None);
+        assert!(ui.asking());
+        assert_eq!(answer(&mut ui, &key('n'), 9799), Some(Approval::Deny));
+        assert!(!ui.asking(), "answered once");
+        let (reply, answers) = mpsc::sync_channel(1);
+        ui.ask(&call, reply, at(0));
+        assert!(matches!(ui.answer(&key('y'), at(400)), Ok(Action::None)));
+        assert_eq!(answers.try_recv().ok(), Some(Approval::AllowOnce));
+        // Cancel and quit need no wait.
+        let control = |ch| {
+            Input::Key(Key {
+                control: true,
+                ..Key::new(Code::Char(ch))
+            })
+        };
+        let (reply, waiting) = mpsc::sync_channel(1);
+        ui.ask(&call, reply, at(0));
+        let esc = Input::Key(Key::new(Code::Esc));
+        assert!(matches!(ui.answer(&esc, at(1)), Ok(Action::Cancel)));
+        assert!(matches!(
+            ui.answer(&control('c'), at(1)),
+            Ok(Action::Cancel)
+        ));
+        assert!(matches!(ui.answer(&control('d'), at(1)), Ok(Action::Quit)));
+        // A reply nobody waits for any more fails the answer.
+        drop(waiting);
+        assert_eq!(
+            ui.answer(&key('y'), at(400)).err().unwrap().name(),
+            "ApprovalClosed"
+        );
     }
 
     #[test]
@@ -1616,15 +1801,19 @@ mod tests {
             content: "a\x1b[2J\u{202e}b\tc\n".into(),
         });
         assert_eq!(texts(&ui.take()), ["a\\u{1b}[2J\\u{202e}b    c"]);
-        ui.ask(&ShellCall {
-            tool_call_id: "one".into(),
-            command: "echo \x1b[2J\u{200b}\n\t".into(),
-            description: String::new(),
-            cwd: "/fixture".into(),
-            shell: "/bin/sh".into(),
-            timeout_s: 1,
-            view: false,
-        });
+        ui.ask(
+            &ShellCall {
+                tool_call_id: "one".into(),
+                command: "echo \x1b[2J\u{200b}\n\t".into(),
+                description: String::new(),
+                cwd: "/fixture".into(),
+                shell: "/bin/sh".into(),
+                timeout_s: 1,
+                view: false,
+            },
+            mpsc::sync_channel(1).0,
+            Instant::now(),
+        );
         assert!(
             ui.take().is_empty(),
             "the question stays out of the scrollback"
@@ -1651,15 +1840,19 @@ mod tests {
         );
         // Too tall for half the terminal: the scrollback keeps all of it.
         ui.height = 6;
-        ui.ask(&ShellCall {
-            tool_call_id: "two".into(),
-            command: "echo two".into(),
-            description: String::new(),
-            cwd: "/fixture".into(),
-            shell: "/bin/sh".into(),
-            timeout_s: 1,
-            view: false,
-        });
+        ui.ask(
+            &ShellCall {
+                tool_call_id: "two".into(),
+                command: "echo two".into(),
+                description: String::new(),
+                cwd: "/fixture".into(),
+                shell: "/bin/sh".into(),
+                timeout_s: 1,
+                view: false,
+            },
+            mpsc::sync_channel(1).0,
+            Instant::now(),
+        );
         assert_eq!(
             texts(&ui.take()),
             ["? echo two", "  cwd /fixture · shell /bin/sh · timeout 1s"]
@@ -1725,55 +1918,57 @@ mod tests {
             ms,
             measured,
         };
-        for speed in [
-            Speed {
-                encode: Some(rate(800, 1000, false)),
-                decode: Some(rate(4, 1000, true)),
+        let usage = |prompt_tokens, completion_tokens| Usage {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+        };
+        begin(&mut ui);
+        // One decode rate measured over the stream, one the server's own.
+        attempt(
+            &mut ui,
+            Attempt {
+                usage: Some(usage(850, 5)),
+                output_ms: Some([0, 1000]),
+                timings: Some(Speed {
+                    encode: Some(rate(800, 1000, false)),
+                    decode: None,
+                }),
+                ..Attempt::default()
             },
-            Speed {
-                encode: None,
-                decode: Some(rate(4, 500, false)),
+        );
+        attempt(
+            &mut ui,
+            Attempt {
+                usage: Some(usage(0, 2495)),
+                timings: Some(Speed {
+                    encode: None,
+                    decode: Some(rate(4, 500, false)),
+                }),
+                ..Attempt::default()
             },
-        ] {
-            ui.update(Event::Attempt {
-                attempt: 1,
-                http_status: 200,
-                failure: Default::default(),
-                bytes: 0,
-                ms: 0,
-                retry_ms: None,
-                speed: Some(speed),
-                body_sha256: "0000000000000000".into(),
-            });
-        }
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, "ok".into()),
-            usage: Some(Usage {
-                prompt_tokens: 850,
-                completion_tokens: 2500,
-                cached_tokens: None,
-                cache_write_tokens: None,
-                reasoning_tokens: None,
-                cost_usd: None,
-            }),
-        });
-        ui.finished(&Ok(Outcome::Completed), Duration::from_millis(3240));
+        );
+        say(&mut ui, Message::text(Role::Assistant, "ok".into()));
+        finish(&mut ui, Ok(Outcome::Completed), 3240);
         // No reply reported a cache read, so the part is left out entirely.
         let end = "3.2s · 850 in, 2.5k out · 800/s enc, ~5.3/s dec · ~$0.00585";
         assert_eq!(texts(&ui.take()), ["› hi", "ok", end]);
         // Only turns are set apart.
         ui.user("again");
-        ui.finished(&Err(Error::new("Timeout")), Duration::from_secs(75));
+        begin(&mut ui);
+        finish(&mut ui, Err(Error::new("Timeout")), 75_000);
         let end = "failed: Timeout · 1m15s";
         assert_eq!(texts(&ui.take()), ["", "", "› again", end]);
         // A reply's outer blank lines go; runs of them inside become one.
         ui.update(Event::Text {
             content: "\n\na\n\n\n\nb\n\n".into(),
         });
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, String::new()),
-            usage: None,
-        });
+        // It reported no usage: context and cost are unknown.
+        attempt(&mut ui, Attempt::default());
+        say(&mut ui, Message::text(Role::Assistant, String::new()));
         assert_eq!(texts(&ui.take()), ["a", "", "b"]);
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
@@ -1798,18 +1993,24 @@ mod tests {
     #[test]
     fn a_reported_cache_read_shows_in_the_end_of_turn_line() {
         let mut ui = state();
-        ui.update(Event::Assistant {
-            message: Message::text(Role::Assistant, "ok".into()),
-            usage: Some(Usage {
-                prompt_tokens: 1000,
-                completion_tokens: 100,
-                cached_tokens: Some(700),
-                cache_write_tokens: None,
-                reasoning_tokens: None,
-                cost_usd: None,
-            }),
-        });
-        ui.finished(&Ok(Outcome::Completed), Duration::from_millis(1200));
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            cached_tokens: Some(700),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+        };
+        let usage = Some(usage);
+        attempt(
+            &mut ui,
+            Attempt {
+                usage,
+                ..Attempt::default()
+            },
+        );
+        say(&mut ui, Message::text(Role::Assistant, "ok".into()));
+        finish(&mut ui, Ok(Outcome::Completed), 1200);
         assert_eq!(
             texts(&ui.take()),
             ["ok", "1.2s · 1k in, 100 out, 700 cached"],
@@ -1898,7 +2099,7 @@ mod tests {
     fn rewind_returns_the_prompt_and_keeps_the_draft() {
         let mut ui = state();
         press(&mut ui, "draft");
-        ui.rewound(2, "earlier".into(), UsageTotal::default());
+        ui.rewound(2, "earlier".into());
         assert_eq!(ui.prompt.text, "earlier");
         assert_eq!(
             texts(&ui.take()),
@@ -1916,7 +2117,7 @@ mod tests {
             messages.push(Message::text(Role::User, format!("q{n}")));
             messages.push(Message::text(Role::Assistant, format!("a{n}")));
         }
-        ui.replay(&messages, UsageTotal::default());
+        replay(&mut ui, &messages);
         let lines = ui.take();
         assert_eq!(lines[0].text(), "16 earlier messages not shown");
         assert_eq!(lines.last().unwrap().text(), "a39");
@@ -1939,7 +2140,7 @@ mod tests {
         let mut result = Message::text(Role::Tool, "exit 0".into());
         result.tool_call_id = Some("a".into());
         let messages = [Message::text(Role::User, "q".into()), reply, result];
-        ui.replay(&messages, UsageTotal::default());
+        replay(&mut ui, &messages);
         let lines = ui.take();
         let pending = |text: &str| {
             let line = lines.iter().find(|line| line.text().starts_with(text));
@@ -1981,7 +2182,7 @@ mod tests {
             result("b", Some("stdout was empty")),
             result("c", None),
         ];
-        ui.replay(&messages, UsageTotal::default());
+        replay(&mut ui, &messages);
         let lines: Vec<String> = ui.take().iter().map(Line::text).collect();
         let line = |command: &str| lines.iter().find(|l| l.starts_with(command)).unwrap();
         assert!(line("$ a").contains("image/png 1x1, 10 bytes"), "{lines:?}");
@@ -1989,11 +2190,11 @@ mod tests {
         assert!(!line("$ c").contains("no file"));
         // A refusal in a conversation that holds files says how to fix it.
         let refused = Error::new("HttpStatus").with(Fact::Status(400));
-        ui.finished(&Err(refused.clone()), Duration::ZERO);
+        finish(&mut ui, Err(refused.clone()), 0);
         let hint = "the conversation holds files: Esc removes them";
         assert!(!ui.take().iter().any(|l| l.text() == hint));
         let files = refused.with(Fact::Files("/s".into()));
-        ui.finished(&Err(files), Duration::ZERO);
+        finish(&mut ui, Err(files), 0);
         assert!(ui.take().iter().any(|l| l.text() == hint));
     }
 }

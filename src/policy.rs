@@ -1,6 +1,6 @@
 //! Ordered, caller-owned command-text rules. This gate is not a sandbox.
 use crate::{
-    conversation::{self, Status},
+    conversation::{self, Skip},
     error::{Error, Result},
     file, json, text,
 };
@@ -25,13 +25,13 @@ pub enum Approval {
 }
 
 /// Shared by execution and transcript validation. Approval cannot override deny.
-pub fn skip_reason(action: Option<Action>, approval: Option<Approval>) -> Result<Option<Status>> {
+pub fn skip_reason(action: Option<Action>, approval: Option<Approval>) -> Result<Option<Skip>> {
     match (action, approval) {
         (Some(Action::Allow), None) | (Some(Action::Ask), Some(Approval::AllowOnce)) => Ok(None),
-        (Some(Action::Deny), None) => Ok(Some(Status::Denied)),
-        (Some(Action::Ask), Some(Approval::Deny)) => Ok(Some(Status::Declined)),
-        (None, None) | (Some(Action::Ask), Some(Approval::Cancelled)) => Ok(Some(Status::NotRun)),
-        (Some(Action::Ask), None) => Ok(Some(Status::ApprovalRequired)),
+        (Some(Action::Deny), None) => Ok(Some(Skip::Denied)),
+        (Some(Action::Ask), Some(Approval::Deny)) => Ok(Some(Skip::Declined)),
+        (None, None) | (Some(Action::Ask), Some(Approval::Cancelled)) => Ok(Some(Skip::NotRun)),
+        (Some(Action::Ask), None) => Ok(Some(Skip::ApprovalRequired)),
         _ => Err(Error::new("InvalidApproval")),
     }
 }
@@ -145,15 +145,15 @@ mod tests {
         );
         assert_eq!(
             skip_reason(Some(Action::Ask), Some(Approval::Deny)).unwrap(),
-            Some(Status::Declined)
+            Some(Skip::Declined)
         );
         assert_eq!(
             skip_reason(Some(Action::Ask), Some(Approval::Cancelled)).unwrap(),
-            Some(Status::NotRun)
+            Some(Skip::NotRun)
         );
         assert_eq!(
             skip_reason(Some(Action::Ask), None).unwrap(),
-            Some(Status::ApprovalRequired)
+            Some(Skip::ApprovalRequired)
         );
         for action in [None, Some(Action::Allow), Some(Action::Deny)] {
             for approval in [Approval::AllowOnce, Approval::Deny, Approval::Cancelled] {
