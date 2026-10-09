@@ -155,7 +155,7 @@ impl History {
                 runnable.find(|c| &c.id == id)
             })
             .ok_or_else(invalid)?;
-        let args = (call.arguments()).map_err(|_| Error::new("InvalidToolArguments"))?;
+        let args = (call.arguments(true)).map_err(|_| Error::new("InvalidToolArguments"))?;
         // The recorded `cwd` is audit detail, not identity: a `:cd` may have
         // moved where the call ran, so only the command must still match.
         if policy.command != args.command {
@@ -241,7 +241,9 @@ fn check(wire: Wire, message: &Message) -> Result<()> {
     wire.check(message)?;
     let valid = match message.role {
         Role::System => false,
-        Role::User => content.is_some_and(|s| !s.is_empty() && s.len() <= PROMPT_LIMIT),
+        Role::User => content.is_some_and(|s| {
+            (!s.is_empty() || !message.files.is_empty()) && s.len() <= PROMPT_LIMIT
+        }),
         Role::Assistant => true,
         Role::Tool => message.result.is_some(),
     };
@@ -273,8 +275,10 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
             quiet && error.is_some_and(|e| text::valid(e, 256))
         }
         (status, Some(Expected::Execution)) => {
+            // A view call that succeeded may say why it gave no file.
+            let fine = status == Status::Exited && code == Some(0);
             status.ran()
-                && error.is_none()
+                && error.is_none_or(|e| fine && text::valid(e, REASON_LIMIT))
                 && result.artifact.is_some()
                 && result.output_bytes <= conversation::OUTPUT_LIMIT
                 && !(code.is_some() && signal.is_some())

@@ -1,9 +1,17 @@
 //! URL-safe base64 without padding (RFC 4648 section 5): random IDs, PKCE, and
-//! login token claims.
+//! login token claims. Standard base64 with padding (section 4) for data URLs.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn encode(bytes: &[u8]) -> String {
+    encode_with(bytes, ALPHABET, false)
+}
+/// Standard base64 with `+`, `/`, and padding.
+pub fn standard(bytes: &[u8]) -> String {
+    encode_with(bytes, STANDARD, true)
+}
+fn encode_with(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let mut group = 0u32;
@@ -12,8 +20,11 @@ pub fn encode(bytes: &[u8]) -> String {
         }
         for i in 0..=chunk.len() {
             out.push(char::from(
-                ALPHABET[((group >> (18 - 6 * i)) & 63) as usize],
+                alphabet[((group >> (18 - 6 * i)) & 63) as usize],
             ));
+        }
+        if pad {
+            out.extend(std::iter::repeat_n('=', 3 - chunk.len()));
         }
     }
     out
@@ -62,6 +73,21 @@ mod tests {
         assert_eq!(decode(&encode(&all)), Some(all));
         for text in ["Zg==", "Z", "Zm9vY", "Zh", "Zm9=", "+/8", "Zm 9v", "Zm9v\n"] {
             assert_eq!(decode(text), None, "{text}");
+        }
+    }
+    #[test]
+    fn standard_matches_rfc_vectors_with_padding() {
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff], "+/8="),
+        ] {
+            assert_eq!(standard(bytes), text);
         }
     }
 }

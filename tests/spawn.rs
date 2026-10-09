@@ -9,9 +9,9 @@ use lh::{
     clock::{self, Clock},
     conversation::Status,
     conversation::ToolResult,
-    executor::{ShellCall, execute},
+    executor::{ShellCall, Streams, execute, supervise},
 };
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, path::Path, process::Command, time::Duration};
 use support::tempdir;
 
 /// Runs `command` and reports it as tool-N.bin, with the output in memory.
@@ -48,6 +48,7 @@ fn run_with(
         cwd: cwd.into(),
         shell: shell.into(),
         timeout_s,
+        view: false,
     };
     let mut output = Vec::new();
     // A test clock the command moves through `LH_CLOCK`.
@@ -60,9 +61,18 @@ fn run_with(
         (OsString::from(clock::VARIABLE), file.clone().into()),
     ];
     let clock = Clock::test(Some(file));
-    let run = execute(&call, &environment, &mut output, bounds, flag, &clock).unwrap();
+    let run = execute(
+        &call,
+        &environment,
+        &mut output,
+        &mut Vec::new(),
+        bounds,
+        flag,
+        &clock,
+    )
+    .unwrap();
     assert_eq!(output.len(), run.total);
-    run.report(&call, "tool-N.bin")
+    run.report(&call, "tool-N.bin", None)
 }
 
 #[test]
@@ -106,6 +116,79 @@ fn output_exit_timeout_and_limit() {
             );
         }
     }
+}
+#[test]
+fn a_view_call_keeps_stdout_raw_and_reads_stderr() {
+    let call = ShellCall {
+        tool_call_id: "call".into(),
+        command: r"printf '\211PNG\r\n\032\n\000'; printf noise >&2".into(),
+        description: String::new(),
+        cwd: std::env::temp_dir(),
+        shell: "/bin/sh".into(),
+        timeout_s: 10,
+        view: true,
+    };
+    let (mut text, mut file) = (Vec::new(), Vec::new());
+    let clock = Clock::test(None);
+    let run = execute(
+        &call,
+        &[],
+        &mut text,
+        &mut file,
+        (1024, 1024),
+        &Flag::new(false),
+        &clock,
+    )
+    .unwrap();
+    assert_eq!(
+        (text, file),
+        (b"noise".to_vec(), b"\x89PNG\r\n\x1a\n\0".to_vec())
+    );
+    let (result, text) = run.report(&call, "tool-N.bin", Some("attached: x"));
+    assert_eq!(
+        (result.status, text.as_str()),
+        (Status::Exited, "exit 0\nattached: x\n\nnoise")
+    );
+}
+#[test]
+fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
+    // 64 MiB of file and 8 MiB of text together, on the system's clock: a
+    // slow capture times out, a stuck one never ends.
+    let mut command = Command::new("/bin/sh");
+    let script = "head -c 8388608 /dev/zero >&2 & head -c 67108864 /dev/zero; wait";
+    command.arg("-c").arg(script);
+    let (mut text, mut file) = (Vec::new(), Vec::new());
+    let started = std::time::Instant::now();
+    let run = supervise(
+        command,
+        Streams::Apart(&mut file, 64 << 20),
+        &mut text,
+        (16 << 20, 1024),
+        Duration::from_secs(20),
+        &Flag::new(false),
+        &Clock::default(),
+    )
+    .unwrap();
+    assert_eq!(run.status, Status::Exited);
+    assert_eq!((file.len(), text.len()), (64 << 20, 8 << 20));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+#[test]
+fn a_file_past_its_limit_stops_the_command() {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg("head -c 5000 /dev/zero; sleep 5");
+    let mut file = Vec::new();
+    let run = supervise(
+        command,
+        Streams::Apart(&mut file, 1000),
+        &mut Vec::new(),
+        (1024, 1024),
+        Duration::from_secs(20),
+        &Flag::new(false),
+        &Clock::default(),
+    )
+    .unwrap();
+    assert_eq!((run.status, file.len()), (Status::FileLimit, 1000));
 }
 #[test]
 fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {

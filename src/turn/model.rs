@@ -5,8 +5,10 @@ use crate::{
     config::Config,
     conversation::{self, Message, Role},
     error::{Error, Fact, Result},
+    file::{self, Directory, Open},
     http::{Request, Response, Url},
     json,
+    media::{self, FILE_LIMIT, Urls},
     usage::{Rate, Speed, Usage},
     wire::{self, Decode, ModelResult, Wire, chat, responses},
 };
@@ -101,7 +103,9 @@ impl Turn<'_, '_> {
     }
     fn attempt<D: Decode + Default>(&mut self, headers: &[(String, String)]) -> Result<Attempt> {
         let cfg = self.cfg;
-        let body = body(cfg, &self.session.history.messages, self.path)?;
+        let messages = &self.session.history.messages;
+        let mut urls = urls(cfg, messages, &self.session.dir)?;
+        let body = body(cfg, messages, &mut urls, self.path)?;
         let request = Request {
             body: &body,
             headers,
@@ -248,17 +252,42 @@ fn show(
     Ok(())
 }
 
+/// The conversation's files as data URLs, each read back and checked: still
+/// there, unchanged, and of a type the profile takes.
+fn urls(cfg: &Config, messages: &[Message], dir: &Directory) -> Result<Urls> {
+    let mut urls = Urls::default();
+    for media in messages.iter().flat_map(|m| &m.files) {
+        let name = media.file();
+        let path = dir.path().join(&name);
+        let fail = |error: &'static str| Error::new(error).path(&path);
+        if !cfg.profile.media.contains(&media.kind) {
+            return Err(fail("UnsupportedMedia"));
+        }
+        if urls.again(&media.sha256) {
+            continue;
+        }
+        let file =
+            file::missing(dir.file(&name, Open::Read))?.ok_or_else(|| fail("MissingMedia"))?;
+        let bytes = file::read_all(file, FILE_LIMIT).map_err(|error| error.path(&path))?;
+        if media::sha256(&bytes) != media.sha256 {
+            return Err(fail("MediaChanged"));
+        }
+        urls.insert(media.sha256.clone(), media.url(&bytes));
+    }
+    Ok(urls)
+}
+
 /// The request body for the profile's wire, with its extra fields.
-fn body(cfg: &Config, messages: &[Message], session: &Path) -> Result<Vec<u8>> {
+fn body(cfg: &Config, messages: &[Message], urls: &mut Urls, session: &Path) -> Result<Vec<u8>> {
     let profile = &cfg.profile;
     let (model, effort) = (&profile.model, profile.reasoning_effort);
     let tokens = profile.max_tokens.map(|n| n.0);
-    let tool =
-        conversation::shell_schema(cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
+    let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
+    let tool = conversation::shell_schema(timeout_s, described, &profile.media);
     let mut body = match profile.wire {
-        Wire::ChatCompletions => chat::request(model, tool, messages, tokens, effort)?,
+        Wire::ChatCompletions => chat::request(model, tool, messages, urls, tokens, effort)?,
         Wire::OpenaiResponses => {
-            let mut body = responses::request(model, tool, messages, tokens, effort)?;
+            let mut body = responses::request(model, tool, messages, urls, tokens, effort)?;
             // Routes every turn of a session to the same prompt cache.
             body["prompt_cache_key"] = session_id(session).into();
             body

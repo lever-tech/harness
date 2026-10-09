@@ -18,7 +18,9 @@ use crate::{
     clock::Clock,
     config::{Config, Paths},
     error::{Error, Result, home},
+    file::{self, Directory},
     last::Last,
+    media::{self, Media},
     queue::Queue,
     session,
     turn::{self, Task},
@@ -167,12 +169,35 @@ pub fn run(
     result?;
     summary
 }
+/// A file the user adds in the editor: `path` from `cwd`, checked as a view
+/// call's stdout is, stored in the session at `session`, and named by its
+/// base name.
+fn attach(
+    path: &str,
+    cwd: &Path,
+    kinds: &[media::Kind],
+    session: &Path,
+) -> std::result::Result<Media, String> {
+    if kinds.is_empty() {
+        return Err("this profile takes no files: its `media` is empty".into());
+    }
+    let full = cwd.join(path);
+    let bytes = file::read_bytes(&full, media::FILE_LIMIT);
+    let bytes = bytes.map_err(|error| format!("{path}: {}", error.name()))?;
+    let name = (full.file_name().and_then(|name| name.to_str())).filter(|name| media::name(name));
+    let name = name.ok_or_else(|| format!("{path}: its name cannot be shown"))?;
+    let mut media = media::detect(&bytes, kinds, path)?;
+    media.name = Some(name.into());
+    let stored = Directory::open(session).and_then(|dir| media.store(&dir, &bytes));
+    stored.map_err(|error| format!("{path}: {} while storing it", error.name()))?;
+    Ok(media)
+}
 /// A session id as notes and lists show it; the full one resumes it.
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 /// Quote a word for a POSIX shell unless it is plainly safe.
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = |ch: char| ch.is_ascii_alphanumeric() || "/._-+=:@,".contains(ch);
     if !word.is_empty() && word.chars().all(plain) {
         word.into()
@@ -701,7 +726,9 @@ impl Ui<'_> {
                 self.state.note("edit discarded");
                 return Ok(());
             };
-            let parsed = edit::parse(&back, messages, header.wire);
+            let (cwd, kinds) = (&self.cfg.cwd, &self.cfg.profile.media);
+            let mut add = |path: &str| attach(path, cwd, kinds, &self.path);
+            let parsed = edit::parse(&back, messages, header.wire, &mut add);
             let applied = parsed.and_then(|edit| match edit.entries.clone() {
                 None => Ok((edit, None)),
                 Some(entries) => {
@@ -755,5 +782,45 @@ mod tests {
         assert_eq!(super::quote("/tmp/s-1_a.b"), "/tmp/s-1_a.b");
         assert_eq!(super::quote("my dir/it's"), r"'my dir/it'\''s'");
         assert_eq!(super::quote(""), "''");
+    }
+    #[test]
+    fn an_added_file_is_read_from_the_working_directory_and_stored() {
+        use crate::media::{KINDS, Kind};
+        use std::fs;
+        let chunk = |kind: &[u8], data: &[u8]| {
+            [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
+        };
+        let png = [
+            &b"\x89PNG\r\n\x1a\n"[..],
+            &chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 8, 2, 0, 0, 0]),
+            &chunk(b"IDAT", b"x"),
+            &chunk(b"IEND", b""),
+        ]
+        .concat();
+        let tmp = crate::test_support::tempdir();
+        let (cwd, session) = (tmp.path().join("work"), tmp.path().join("session"));
+        for dir in [&cwd, &session] {
+            crate::file::create_dir(dir).unwrap();
+        }
+        fs::write(cwd.join("shot.png"), &png).unwrap();
+        let media = super::attach("shot.png", &cwd, &KINDS, &session).unwrap();
+        assert_eq!((media.name.as_deref(), media.width), (Some("shot.png"), 2));
+        assert_eq!(fs::read(session.join(media.file())).unwrap(), png);
+        let cases: [(&str, &[Kind], &str); 3] = [
+            ("gone.png", &KINDS, "gone.png: FileNotFound"),
+            (
+                "shot.png",
+                &[],
+                "this profile takes no files: its `media` is empty",
+            ),
+            (
+                "shot.png",
+                &[Kind::Jpeg],
+                "shot.png is PNG; this model takes JPEG: convert it",
+            ),
+        ];
+        for (path, kinds, why) in cases {
+            assert_eq!(super::attach(path, &cwd, kinds, &session).unwrap_err(), why);
+        }
     }
 }

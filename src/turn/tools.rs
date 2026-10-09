@@ -5,8 +5,9 @@ use crate::{
     cancel,
     conversation::{Call, Message, OUTPUT_LIMIT, RUN_LIMIT, Status, ToolResult},
     error::{Error, Result},
-    executor::{self, ShellCall},
+    executor::{self, Run, ShellCall},
     file::Open,
+    media::{self, Media},
     policy::{self, Action, Approval, Decision},
     session::{self, PolicyRecord, Record},
 };
@@ -35,7 +36,7 @@ impl Turn<'_, '_> {
                 Err(why) => {
                     let result = ToolResult::invalid(why);
                     let text = result.headline();
-                    self.answer(&call.id, result, text)?
+                    self.answer(Message::tool(call.id.clone(), result, text))?
                 }
             };
             halt = halt.or(stop);
@@ -51,7 +52,7 @@ impl Turn<'_, '_> {
         if index >= RUN_LIMIT {
             return Err(format!("more than {RUN_LIMIT} calls in one reply"));
         }
-        let args = call.arguments()?;
+        let args = call.arguments(!self.cfg.profile.media.is_empty())?;
         Ok(ShellCall {
             tool_call_id: call.id.clone(),
             cwd: self.cfg.cwd.clone(),
@@ -59,6 +60,7 @@ impl Turn<'_, '_> {
             description: args.description,
             shell: self.shell.clone(),
             timeout_s: (args.timeout_s).unwrap_or(self.cfg.file.command_timeout_s.0),
+            view: args.view,
         })
     }
     /// Decide, record, and run or skip one call. Returns why the batch stops.
@@ -79,7 +81,8 @@ impl Turn<'_, '_> {
         self.debug(&record);
         // Persist the exact per-call decision before any process can start.
         self.session.append(record)?;
-        let (result, text) = match skip {
+        let id = call.tool_call_id.clone();
+        let message = match skip {
             Some(Status::ApprovalRequired) => {
                 let event = Event::ApprovalRequired {
                     tool_call_id: call.tool_call_id.clone(),
@@ -93,21 +96,21 @@ impl Turn<'_, '_> {
                         .err()
                         .unwrap_or(Error::new("ApprovalRequired")),
                 );
-                skipped(Status::ApprovalRequired)
+                skipped(id, Status::ApprovalRequired)
             }
-            Some(status) => skipped(status),
+            Some(status) => skipped(id, status),
             None => {
-                let (result, text, error) = self.execute(call);
+                let (message, error) = self.execute(call);
                 stop = error;
-                (result, text)
+                message
             }
         };
-        let answer = self.answer(&call.tool_call_id, result, text)?;
+        let answer = self.answer(message)?;
         Ok(stop.or(answer))
     }
     /// Record a call's result. Returns why the batch stops.
-    fn answer(&mut self, id: &str, result: ToolResult, text: String) -> Result<Option<Error>> {
-        match self.record(Message::tool(id.into(), result, text), None) {
+    fn answer(&mut self, message: Message) -> Result<Option<Error>> {
+        match self.record(message, None) {
             Ok(()) => Ok(None),
             // Losing the UI must stop execution, but still reconcile the rest
             // of the immutable batch as not executed in the private log.
@@ -136,27 +139,50 @@ impl Turn<'_, '_> {
     }
     /// Run one call. A harness error becomes a `failed` result, with the
     /// artifact if the file was made. Returns why the batch stops.
-    fn execute(&mut self, call: &ShellCall) -> (ToolResult, String, Option<Error>) {
+    fn execute(&mut self, call: &ShellCall) -> (Message, Option<Error>) {
+        let id = call.tool_call_id.clone();
         let artifact = session::artifact(self.session.history.tool_index);
         let (dir, environment, flag) = (&self.session.dir, &self.environment, self.flag);
         let clock = self.client.clock();
+        let mut stdout = Vec::new();
         let run = cancel::check(flag)
             .and_then(|()| dir.file(&artifact, Open::New))
             .and_then(|mut file| {
                 let keep = self.cfg.profile.command_output_bytes.0 as usize;
                 let bounds = (OUTPUT_LIMIT, keep);
-                executor::execute(call, environment, &mut file, bounds, flag, clock)
+                executor::execute(
+                    call,
+                    environment,
+                    &mut file,
+                    &mut stdout,
+                    bounds,
+                    flag,
+                    clock,
+                )
+            })
+            .and_then(|run| match call.view {
+                true => self.attach(&run, &stdout).map(|file| (run, Some(file))),
+                false => Ok((run, None)),
             });
         match run {
-            Ok(run) => {
-                let (result, text) = run.report(call, &artifact);
+            Ok((run, file)) => {
+                let note = file.as_ref().map(|file| match file {
+                    Ok(media) => format!("attached: {}", media.label()),
+                    Err(why) => format!("no file attached: {why}{}", start(&stdout)),
+                });
+                let (mut result, text) = run.report(call, &artifact, note.as_deref());
+                // A command that succeeded keeps why it gave no file.
+                if result.status == Status::Exited && result.exit_code == Some(0) {
+                    result.error = file.as_ref().and_then(|f| f.as_ref().err()).cloned();
+                }
                 let error = result.status.error();
-                (result, text, error)
+                let mut message = Message::tool(id, result, text);
+                message.files.extend(file.and_then(std::result::Result::ok));
+                (message, error)
             }
             // Cancelled before anything was made: the call never ran.
             Err(error) if error.name() == "Cancelled" && self.claim_artifact().is_none() => {
-                let (result, text) = skipped(Status::NotRun);
-                (result, text, Some(error))
+                (skipped(id, Status::NotRun), Some(error))
             }
             Err(error) => {
                 let result = ToolResult {
@@ -165,9 +191,29 @@ impl Turn<'_, '_> {
                     ..ToolResult::new(Status::Failed)
                 };
                 let text = result.headline();
-                (result, text, Some(error))
+                (Message::tool(id, result, text), Some(error))
             }
         }
+    }
+    /// The file a view call wrote to stdout, stored before its record; or
+    /// why there is none.
+    fn attach(&self, run: &Run, stdout: &[u8]) -> Result<std::result::Result<Media, String>> {
+        let why = match (run.status, run.exit.and_then(|e| e.code())) {
+            (Status::Exited, Some(0)) if stdout.is_empty() => "stdout was empty".into(),
+            (Status::Exited, Some(0)) => {
+                match media::detect(stdout, &self.cfg.profile.media, "stdout") {
+                    Ok(media) => {
+                        media.store(&self.session.dir, stdout)?;
+                        return Ok(Ok(media));
+                    }
+                    Err(why) => why,
+                }
+            }
+            (Status::Exited, _) => "the command failed".into(),
+            (Status::Timeout, _) => "the command timed out".into(),
+            _ => "the command stopped".into(),
+        };
+        Ok(Err(why))
     }
     /// The next artifact's name if its file exists.
     pub(super) fn claim_artifact(&self) -> Option<String> {
@@ -177,8 +223,19 @@ impl Turn<'_, '_> {
     }
 }
 
+/// How a refused file starts, so the model sees what went wrong.
+fn start(stdout: &[u8]) -> String {
+    match stdout.len() {
+        0 => String::new(),
+        _ => format!(
+            "; it starts \"{}\"",
+            stdout[..stdout.len().min(128)].escape_ascii()
+        ),
+    }
+}
+
 /// A call that did not run: what the model reads says why, and what to do.
-fn skipped(status: Status) -> (ToolResult, String) {
+fn skipped(id: String, status: Status) -> Message {
     let result = ToolResult::new(status);
     let mut text = result.headline();
     let next = match status {
@@ -193,7 +250,7 @@ fn skipped(status: Status) -> (ToolResult, String) {
     if !next.is_empty() {
         text = text + "\n" + next;
     }
-    (result, text)
+    Message::tool(id, result, text)
 }
 
 /// Variables a model-run command never sees: shell startup files the harness
@@ -247,6 +304,17 @@ mod tests {
 
     fn has(environment: &[(OsString, OsString)], name: &str) -> bool {
         (environment.iter()).any(|(key, _)| key == name)
+    }
+
+    #[test]
+    fn a_refused_file_shows_how_it_starts() {
+        assert_eq!(start(b""), "");
+        assert_eq!(start(b"usage: x\n"), r#"; it starts "usage: x\n""#);
+        assert_eq!(start(b"\x89PNG\r\n"), r#"; it starts "\x89PNG\r\n""#);
+        assert_eq!(
+            start(&[b'x'; 200]),
+            format!("; it starts \"{}\"", "x".repeat(128))
+        );
     }
 
     #[test]

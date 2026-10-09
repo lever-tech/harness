@@ -12,7 +12,7 @@ use std::{
     ffi::OsString,
     io::{Read, Write},
     os::{
-        fd::OwnedFd,
+        fd::{AsRawFd, OwnedFd},
         unix::{
             net::UnixStream,
             process::{CommandExt, ExitStatusExt},
@@ -34,13 +34,17 @@ pub struct ShellCall {
     pub cwd: PathBuf,
     pub shell: PathBuf,
     pub timeout_s: u32,
+    /// Stdout is a file for the model to look at, and stderr the text.
+    pub view: bool,
 }
 /// Runs `call` with only `environment`; stdout and stderr go to `sink`, and
-/// about `keep` bytes from their start and end stay in memory.
+/// about `keep` bytes from their start and end stay in memory. With
+/// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`.
 pub fn execute(
     call: &ShellCall,
     environment: &[(OsString, OsString)],
     sink: &mut dyn Write,
+    file: &mut Vec<u8>,
     (limit, keep): (usize, usize),
     flag: &Flag,
     clock: &Clock,
@@ -53,16 +57,30 @@ pub fn execute(
         .env_clear()
         .envs(environment.iter().cloned());
     let timeout = Duration::from_secs(call.timeout_s.into());
-    supervise(command, true, sink, (limit, keep), timeout, flag, clock)
+    let streams = match call.view {
+        true => Streams::Apart(file, crate::media::FILE_LIMIT),
+        false => Streams::Merged,
+    };
+    supervise(command, streams, sink, (limit, keep), timeout, flag, clock)
+}
+
+/// Where a supervised command's output goes.
+pub enum Streams<'a> {
+    /// Stdout and stderr together, as the text.
+    Merged,
+    /// Stdout as the text; stderr as the command has it.
+    Stdout,
+    /// Stderr as the text; stdout into the `Vec`, up to the limit.
+    Apart(&'a mut Vec<u8>, usize),
 }
 
 /// Runs `command` in its own process group with empty stdin, and copies at
-/// most `limit` bytes of its stdout (and stderr with `merge`) to `sink`,
-/// keeping the first quarter of `keep` and the last of the rest. The group is
-/// stopped when the leader exits, after `timeout`, or when `flag` is set.
+/// most `limit` bytes of its text (see `Streams`) to `sink`, keeping the
+/// first quarter of `keep` and the last of the rest. The group is stopped
+/// when the leader exits, after `timeout`, or when `flag` is set.
 pub fn supervise(
     mut command: Command,
-    merge: bool,
+    streams: Streams<'_>,
     sink: &mut dyn Write,
     (limit, keep): (usize, usize),
     timeout: Duration,
@@ -72,25 +90,34 @@ pub fn supervise(
     cancel::check(flag)?;
     let (input, output) = UnixStream::pair()?;
     input.set_nonblocking(true)?;
-    if merge {
-        command.stderr(Stdio::from(OwnedFd::from(output.try_clone()?)));
+    let mut capture = Capture {
+        text: Stream::new(input, sink, Output::new(limit, keep), "OutputLimit"),
+        file: None,
+        clock,
+    };
+    match streams {
+        Streams::Merged => {
+            command.stderr(Stdio::from(OwnedFd::from(output.try_clone()?)));
+            command.stdout(Stdio::from(OwnedFd::from(output)));
+        }
+        Streams::Stdout => {
+            command.stdout(Stdio::from(OwnedFd::from(output)));
+        }
+        Streams::Apart(file, most) => {
+            let (input, stdout) = UnixStream::pair()?;
+            input.set_nonblocking(true)?;
+            command.stderr(Stdio::from(OwnedFd::from(output)));
+            command.stdout(Stdio::from(OwnedFd::from(stdout)));
+            let output = Output::new(most, 0);
+            capture.file = Some(Stream::new(input, file, output, "FileLimit"));
+        }
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(output)))
-        .process_group(0);
+    command.stdin(Stdio::null()).process_group(0);
     // Timed from before the spawn: a command can move a test clock at once.
     let started = clock.now();
     let child = command.spawn();
-    // The command keeps its copy of the pipe; EOF needs it closed.
+    // The command keeps its copies of the pipes; EOF needs them closed.
     drop(command);
-    let mut capture = Capture {
-        input,
-        sink,
-        output: Output::new(limit, keep),
-        eof: false,
-        clock,
-    };
     let child = match child {
         Ok(child) => child,
         Err(error) => {
@@ -132,9 +159,14 @@ impl Run {
         let whole = self.head.len() + self.tail.len() == self.total;
         whole.then(|| [self.head, self.tail].concat())
     }
-    /// The result and the text the model reads: what happened, notes, a
-    /// blank line, then the output, cut in the middle if it is long.
-    pub fn report(mut self, call: &ShellCall, artifact: &str) -> (ToolResult, String) {
+    /// The result and the text the model reads: what happened, notes (`note`
+    /// last), a blank line, then the output, cut in the middle if it is long.
+    pub fn report(
+        mut self,
+        call: &ShellCall,
+        artifact: &str,
+        note: Option<&str>,
+    ) -> (ToolResult, String) {
         let full = format!("$LH_SESSION_DIR/{artifact}");
         let mut gap = String::new();
         if self.head.len() + self.tail.len() < self.total {
@@ -213,6 +245,9 @@ impl Run {
         if lossy {
             text += &format!("\nnot UTF-8: shown with U+FFFD; exact bytes in {full}");
         }
+        if let Some(note) = note {
+            text = text + "\n" + note;
+        }
         let output = head + gap.as_str() + tail;
         if !output.is_empty() {
             text += "\n\n";
@@ -282,47 +317,85 @@ impl Output {
     }
 }
 
-struct Capture<'a> {
+/// One pipe from the child, copied to its sink.
+struct Stream<'a> {
     input: UnixStream,
     sink: &'a mut dyn Write,
     output: Output,
     eof: bool,
+    /// The error once the output passes its limit.
+    full: &'static str,
+}
+impl<'a> Stream<'a> {
+    fn new(input: UnixStream, sink: &'a mut dyn Write, output: Output, full: &'static str) -> Self {
+        Self {
+            input,
+            sink,
+            output,
+            eof: false,
+            full,
+        }
+    }
+    /// Reads until the pipe is empty, it ends, or a megabyte has come in, so
+    /// an output flood cannot starve cancellation or deadlines. Returns
+    /// whether anything happened.
+    fn tick(&mut self) -> Result<bool> {
+        let mut bytes = [0u8; 65536];
+        let mut read = 0;
+        while !self.eof && read < 1 << 20 {
+            match self.input.read(&mut bytes) {
+                Ok(0) => self.eof = true,
+                Ok(count) => {
+                    read += count;
+                    let fits = &bytes[..count.min(self.output.room())];
+                    self.sink.write_all(fits)?;
+                    self.output.add(fits);
+                    if fits.len() != count {
+                        return Err(Error::new(self.full));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(read > 0),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The pipes of one child: the text the model reads, and with `view` the file.
+struct Capture<'a> {
+    text: Stream<'a>,
+    file: Option<Stream<'a>>,
     clock: &'a Clock,
 }
-impl Capture<'_> {
-    fn tick(&mut self) -> Result<()> {
-        if self.eof {
-            return Ok(());
+impl<'a> Capture<'a> {
+    fn streams(&mut self) -> impl Iterator<Item = &mut Stream<'a>> {
+        std::iter::once(&mut self.text).chain(&mut self.file)
+    }
+    /// Whether every pipe has ended.
+    fn eof(&self) -> bool {
+        self.text.eof && self.file.as_ref().is_none_or(|s| s.eof)
+    }
+    /// One tick; if nothing happened, waits up to 5 ms for a pipe to be ready.
+    fn poll(&mut self) -> Result<()> {
+        let mut moved = false;
+        for stream in self.streams() {
+            moved |= stream.tick()?;
         }
-        let mut bytes = [0u8; 8192];
-        // One read per tick: an output flood cannot starve cancellation or deadlines.
-        match self.input.read(&mut bytes) {
-            Ok(0) => self.eof = true,
-            Ok(count) => {
-                let fits = &bytes[..count.min(self.output.room())];
-                self.sink.write_all(fits)?;
-                self.output.add(fits);
-                if fits.len() != count {
-                    return Err(Error::new("OutputLimit"));
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(error.into()),
+        if !moved {
+            let mut fds: Vec<_> = (self.streams())
+                .filter(|s| !s.eof)
+                .map(|s| libc::pollfd {
+                    fd: s.input.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: `fds` is a live array of `fds.len()` entries for the call.
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 5) };
         }
         Ok(())
-    }
-    /// One tick, then a short sleep if nothing happened.
-    fn poll(&mut self) -> Result<()> {
-        let before = (self.output.total, self.eof);
-        let result = self.tick();
-        if (self.output.total, self.eof) == before {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        result
     }
     /// Reads output until the leader exits, the capture fails, the flag is
     /// set, or the deadline passes. Returns the status that says which.
@@ -347,7 +420,7 @@ impl Capture<'_> {
     /// Reads what the group left in the pipe, for at most a second.
     fn drain(&mut self, status: &mut Status) {
         let deadline = self.clock.now() + Duration::from_secs(1);
-        while !self.eof && self.clock.now() < deadline {
+        while !self.eof() && self.clock.now() < deadline {
             if let Err(error) = self.poll() {
                 if *status == Status::Exited {
                     *status = failed(&error);
@@ -355,25 +428,26 @@ impl Capture<'_> {
                 return;
             }
         }
-        if !self.eof && *status == Status::Exited {
+        if !self.eof() && *status == Status::Exited {
             *status = Status::CleanupFailed;
         }
     }
-    fn end(self, mut status: Status, exit: Option<ExitStatus>) -> Run {
-        if self.sink.flush().is_err() {
+    fn end(mut self, mut status: Status, exit: Option<ExitStatus>) -> Run {
+        if self.streams().any(|s| s.sink.flush().is_err()) {
             status = Status::CaptureFailed;
         }
         if status == Status::Exited && exit.and_then(|e| e.signal()).is_some() {
             status = Status::Signaled;
         }
+        let output = self.text.output;
         Run {
             status,
             exit,
-            total: self.output.total,
-            lines: self.output.lines,
+            total: output.total,
+            lines: output.lines,
             elapsed_ms: 0,
-            head: self.output.head,
-            tail: self.output.tail.into(),
+            head: output.head,
+            tail: output.tail.into(),
             spawn_error: None,
         }
     }
@@ -395,7 +469,8 @@ impl OwnedChild {
         }
         // Drain during grace so a full output pipe does not prevent graceful exit.
         let grace = capture.clock.now() + Duration::from_millis(200);
-        while capture.clock.now() < grace && !(capture.eof && exited(self.pid()).unwrap_or(false)) {
+        while capture.clock.now() < grace && !(capture.eof() && exited(self.pid()).unwrap_or(false))
+        {
             if let Err(error) = capture.poll()
                 && *status == Status::Exited
             {
@@ -504,6 +579,7 @@ fn zombie(pid: libc::pid_t) -> bool {
 fn failed(error: &Error) -> Status {
     match error.name() {
         "OutputLimit" => Status::OutputLimit,
+        "FileLimit" => Status::FileLimit,
         _ => Status::CaptureFailed,
     }
 }
@@ -571,6 +647,7 @@ mod tests {
             cwd: "/".into(),
             shell: "/bin/sh".into(),
             timeout_s: 1,
+            view: false,
         };
         fuzz(1000, |rng| {
             let damaged = rng.chance(30);
@@ -591,7 +668,7 @@ mod tests {
                 tail: output.tail.into(),
                 spawn_error: None,
             };
-            let (result, text) = run.report(&call, "tool-0.bin");
+            let (result, text) = run.report(&call, "tool-0.bin", None);
             assert_eq!(result.output_bytes, bytes.len());
             let valid = std::str::from_utf8(&bytes).is_ok();
             assert!(!valid || !text.contains("\nnot UTF-8"));

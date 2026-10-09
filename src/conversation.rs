@@ -2,7 +2,9 @@
 //! an order the transcript checks.
 use crate::{
     error::{Error, Result},
-    json, text,
+    json,
+    media::{self, Kind, Media},
+    text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -81,8 +83,9 @@ impl Call {
         }
         Ok(())
     }
-    /// The shell arguments, or why the call cannot run, in words for the model.
-    pub fn arguments(&self) -> std::result::Result<Arguments, String> {
+    /// The shell arguments, or why the call cannot run, in words for the
+    /// model. `view` is an argument only where the model was offered it.
+    pub fn arguments(&self, view: bool) -> std::result::Result<Arguments, String> {
         let name = &self.function.name;
         if name != "shell" {
             return Err(format!("unknown tool {name:?}; the only tool is shell"));
@@ -92,13 +95,11 @@ impl Call {
         let Value::Object(mut fields) = value else {
             return Err("the arguments must be a JSON object".into());
         };
-        if let Some(name) = fields
-            .keys()
-            .find(|name| !ARGUMENTS.contains(&name.as_str()))
-        {
+        let known = &ARGUMENTS[..ARGUMENTS.len() - usize::from(!view)];
+        if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
             let name = text::prefix(name, 64);
             return Err(format!(
-                "unknown argument {name:?}; the arguments are {ARGUMENTS:?}"
+                "unknown argument {name:?}; the arguments are {known:?}"
             ));
         }
         // Null is the same as leaving an argument out.
@@ -150,10 +151,16 @@ impl Call {
                 }
             }
         };
+        let view = match take("view") {
+            None => false,
+            Some(Value::Bool(view)) => view,
+            Some(_) => return Err("view must be true or false".into()),
+        };
         Ok(Arguments {
             command,
             description,
             timeout_s,
+            view,
         })
     }
 }
@@ -227,6 +234,10 @@ pub struct Message {
     /// one the user typed. Never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompt>,
+    /// Tool and user messages only: files the model looks at, stored in the
+    /// session directory. A tool message has at most one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Media>,
 }
 /// A prompt from the config.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -249,6 +260,7 @@ impl Message {
             provider_state: None,
             result: None,
             prompt: None,
+            files: Vec::new(),
         }
     }
     /// A user message the user wrote.
@@ -264,7 +276,7 @@ impl Message {
         }
     }
 }
-/// How a call ended. The first eight come from the executor.
+/// How a call ended. The first nine come from the executor.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -273,6 +285,7 @@ pub enum Status {
     Cancelled,
     Timeout,
     OutputLimit,
+    FileLimit,
     SpawnFailed,
     CaptureFailed,
     CleanupFailed,
@@ -371,6 +384,10 @@ impl ToolResult {
                 "stopped: output passed {} MiB",
                 OUTPUT_LIMIT / (1024 * 1024)
             ),
+            Status::FileLimit => format!(
+                "stopped: the file passed {} MiB",
+                media::FILE_LIMIT / (1024 * 1024)
+            ),
             Status::SpawnFailed => "the shell failed to start".into(),
             Status::CaptureFailed => "reading the output failed".into(),
             Status::CleanupFailed => "stopping the process group failed".into(),
@@ -396,8 +413,11 @@ pub struct Arguments {
     /// model left it out.
     pub description: String,
     pub timeout_s: Option<u32>,
+    /// Stdout is a file to look at.
+    pub view: bool,
 }
-const ARGUMENTS: [&str; 3] = ["command", "description", "timeout_s"];
+/// `view` last: it is offered only to models that take files.
+const ARGUMENTS: [&str; 4] = ["command", "description", "timeout_s", "view"];
 
 pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
@@ -454,9 +474,16 @@ impl Transcript {
         {
             return Err(Error::new("ResponseLimit"));
         }
+        let files = match message.role {
+            Role::User => usize::MAX,
+            Role::Tool => 1,
+            _ => 0,
+        };
         if (message.reasoning.is_some() && message.role != Role::Assistant)
             || (message.prompt.is_some() && message.role != Role::User)
             || (message.result.is_some() != (message.role == Role::Tool))
+            || message.files.len() > files
+            || !message.files.iter().all(Media::valid)
         {
             return Err(Error::new("InvalidTranscript"));
         }
@@ -493,8 +520,9 @@ impl Transcript {
 /// The one tool. `timeout_s` is the default time limit, in seconds.
 /// `described` means the user reads each call's one-sentence description, so
 /// it is required; otherwise the command itself is what the user sees, and
-/// the field is neither offered nor mentioned to the model.
-pub fn shell_schema(timeout_s: u32, described: bool) -> Value {
+/// the field is neither offered nor mentioned to the model. `view` is offered
+/// only with `media`, the types the model takes, and names only those.
+pub fn shell_schema(timeout_s: u32, described: bool, media: &[Kind]) -> Value {
     let seen = if described {
         "The user sees only each call's `description` and how it ended, never \
          the command or its output, so write the description for the user."
@@ -526,6 +554,23 @@ pub fn shell_schema(timeout_s: u32, described: bool) -> Value {
     if described {
         properties["description"] = json!({"type":"string","maxLength":DESCRIPTION_LIMIT,"description":"One short sentence, shown to the user in place of the command: what this one step does and why, as dense and specific as possible."});
     }
+    if let Some(first) = media.first() {
+        let image = media.iter().find(|kind| kind.pixels());
+        let (names, ext) = (media::names(media), image.unwrap_or(first).extension());
+        let mut view = format!(
+            "Set true to look at a file instead of reading text: the command writes \
+             one {names} file to stdout, such as `cat chart.{ext}`. Convert other \
+             formats in the same command, such as `magick photo.heic {ext}:-`."
+        );
+        if image.is_some() {
+            view += " Tokens grow with pixels: scale down unless small detail matters.";
+        }
+        if media.contains(&Kind::Pdf) {
+            view += " A PDF's tokens grow with its pages: send only the pages needed.";
+        }
+        view += " Stderr is read as text. One file per call: send several calls to see several.";
+        properties["view"] = json!({"type":"boolean","description":view});
+    }
     let required = if described {
         json!(["command", "description"])
     } else {
@@ -541,7 +586,7 @@ mod tests {
     use super::*;
     #[test]
     fn the_arguments_are_the_command_and_an_optional_timeout() {
-        let args = |arguments: &str| Call::shell("c".into(), arguments.into()).arguments();
+        let args = |arguments: &str| Call::shell("c".into(), arguments.into()).arguments(false);
         let args = |arguments: &str| args(arguments).map(|a| (a.command, a.timeout_s));
         assert_eq!(
             args(r#"{"command":"ls","timeout_s":null}"#),
@@ -590,8 +635,42 @@ mod tests {
         assert!(args(&long).is_err());
     }
     #[test]
+    fn view_is_an_argument_only_where_it_was_offered() {
+        let args =
+            |arguments: &str, view| Call::shell("c".into(), arguments.into()).arguments(view);
+        let viewed = |arguments: &str| args(arguments, true).map(|a| a.view);
+        assert_eq!(viewed(r#"{"command":"cat a.png","view":true}"#), Ok(true));
+        assert_eq!(viewed(r#"{"command":"ls","view":false}"#), Ok(false));
+        assert_eq!(viewed(r#"{"command":"ls","view":null}"#), Ok(false));
+        assert_eq!(
+            viewed(r#"{"command":"ls","view":"true"}"#),
+            Err("view must be true or false".into())
+        );
+        assert_eq!(
+            viewed(r#"{"command":"ls","cwd":"."}"#).unwrap_err(),
+            r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout_s", "view"]"#
+        );
+        assert_eq!(
+            args(r#"{"command":"cat a.png","view":true}"#, false).unwrap_err(),
+            r#"unknown argument "view"; the arguments are ["command", "description", "timeout_s"]"#
+        );
+        let schema = shell_schema(60, false, &[Kind::Jpeg, Kind::Webp]);
+        let view = schema["parameters"]["properties"]["view"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(view.contains("one JPEG or WebP file to stdout, such as `cat chart.jpg`"));
+        assert!(view.contains("`magick photo.heic jpg:-`"));
+        assert!(view.contains("pixels") && !view.contains("PDF"));
+        let schema = shell_schema(60, false, &[Kind::Pdf, Kind::Png]);
+        let view = schema["parameters"]["properties"]["view"]["description"].to_string();
+        assert!(view.contains("one PDF or PNG file to stdout, such as `cat chart.png`"));
+        assert!(view.contains("its pages") && view.contains("pixels"));
+        let text = shell_schema(60, false, &[]).to_string();
+        assert!(!text.contains("view") && !text.contains("PNG"), "{text}");
+    }
+    #[test]
     fn the_schema_asks_for_descriptions_only_when_they_are_shown() {
-        let described = shell_schema(60, true);
+        let described = shell_schema(60, true, &[]);
         let parameters = &described["parameters"];
         assert_eq!(parameters["required"], json!(["command", "description"]));
         assert_eq!(
@@ -604,7 +683,7 @@ mod tests {
                 .unwrap()
                 .contains("write the description")
         );
-        let literal = shell_schema(60, false);
+        let literal = shell_schema(60, false, &[]);
         let parameters = &literal["parameters"];
         assert_eq!(parameters["required"], json!(["command"]));
         assert!(parameters["properties"].get("description").is_none());
@@ -616,7 +695,7 @@ mod tests {
     #[test]
     fn the_schema_asks_for_separate_calls_rather_than_one_long_command() {
         for described in [true, false] {
-            let text = shell_schema(60, described)["description"]
+            let text = shell_schema(60, described, &[])["description"]
                 .as_str()
                 .unwrap()
                 .to_owned();

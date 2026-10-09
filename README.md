@@ -111,7 +111,9 @@ thing to open; then what happened: the exit code or status, and how long it
 took. A call under a tenth of a second shows no time, and its full time lives
 in the `:tool` record. A command's output itself is never printed to the chat;
 `:tool` opens it. A status other than success, and a nonzero exit, need
-attention. A running call shows its text and time so far.
+attention. A running call shows its text and time so far. A `view` call adds
+its file in gray, `image/png 1600x900, 812 KiB`, or in the accent why none was
+attached; its `:tool` record names the file in `$LH_SESSION_DIR`.
 
 Thinking is hidden by default (`:thinking`): a reply that thought still shows
 one gray line where it happened, `thoughts · 2m34s`, timing its streamed
@@ -239,13 +241,21 @@ notes.txt
 `N` ties a block to the message it came from; blocks you add have none. The
 kinds are `system` (read-only), `user`, `compact` (a compaction prompt),
 `resume` (the prompt that goes on after one), `thinking`, `assistant`,
-`shell`, `result`, and `prompt`. Thinking, text, and shell blocks in that order
+`shell`, `result`, `file`, and `prompt`. Thinking, text, and shell blocks in that order
 form one reply, numbered on its first block; a block with another number starts
 a new one. Each result answers the oldest shell block without one. A shell
 block's arguments are its call's as a JSON object, without the command.
 Change, delete, or add blocks; the prompt block comes back to the prompt.
 Notes after `--` are ignored. If a line of text could pass for a marker, markers
 get more colons.
+
+A file follows its user or result block as `::: file {"sha256":"…"} -- x.png,
+image/png 1600x900, 812 KiB`. Delete the block to remove the file: the result
+stays, and its `attached:` line becomes `removed by the user:`. Under a user
+block, `::: file` with a path as its text adds that file. lh reads it on this
+machine, not through the shell, relative to the directory commands run in, and
+checks it like a `view` file. A user block may hold only files. Files do not
+move between messages, and a message holds a file once.
 
 Unchanged messages are kept exactly, so the provider's cache still matches up
 to the first change; a changed result is marked `edited`. Responses thinking
@@ -346,11 +356,13 @@ the start of what the model sent.
 
 A tool message's `content` is what the model reads; `result` records what
 happened and is never sent: `status` (`exited`, `signaled`, `cancelled`,
-`timeout`, `output_limit`, `spawn_failed`, `capture_failed`, `cleanup_failed`,
+`timeout`, `output_limit`, `file_limit`, `spawn_failed`, `capture_failed`, `cleanup_failed`,
 `failed`, `interrupted`, `denied`, `declined`, `approval_required`, `not_run`,
 `invalid`, `edited`),
 and when known `exit_code`, `signal`, `output_bytes`, `elapsed_ms`,
-`artifact`, `error`.
+`artifact`, `error`. A tool or user message's `files` lists its files, each
+`type`, `bytes`, `width`, `height`, `sha256`, and `name` for one the user
+added.
 
 `--json` prints one JSON object per line, keyed by `type`:
 
@@ -456,6 +468,7 @@ dot.
 | `context_tokens` | Context window for the status line, 1–10⁹ |
 | `compact_threshold` | Compact once the last response's tokens reach this, 1–10⁹; unset never compacts on its own, and with `context_tokens` set it warns |
 | `command_output_bytes` | Bytes of each command's output the model reads, 1024–1048576; default 32768 |
+| `media` | File types the model takes: `image/png`, `image/jpeg`, `image/webp`, `image/gif` (one frame), `application/pdf`; with any, `shell` offers `view` (default none) |
 | `extra_body` | Object (≤ 4 KiB) merged into the request; may not set fields the harness sets |
 
 | Shared field | Default |
@@ -513,7 +526,8 @@ backreferences or lookaround). One invalid pattern rejects the whole policy.
 Headless `ask` stops with exit 4. `deny` goes back to the model. Policy only sees
 the command text. **It is not a sandbox.**
 
-Commands run one at a time in a fresh shell (`-c`, empty stdin, merged output).
+Commands run one at a time in a fresh shell (`-c`, empty stdin, stdout and
+stderr merged unless `view`).
 Variables named `*_API_KEY` or `*_PROXY` (any case), any variable holding the
 turn's key, and the shell startup files, credential-agent sockets and stores a
 command could otherwise join (`BASH_ENV`, `ENV`, `SSH_AUTH_SOCK`,
@@ -537,6 +551,27 @@ once and stored, so later requests repeat it byte for byte. A nonzero exit, a
 timeout, the output limit, and a shell that fails to start are data for the
 model. A cancel, or failing to capture the output or stop the process group,
 stops the run.
+
+With `view: true`, stdout is one file for the model and stderr is the text.
+After an exit 0, lh checks the file's structure (no decoding) and stores it as
+`media-SHA256.EXT` in the session directory; the record keeps only its type,
+size, and hash. The model reads `attached: image/png 1600x900, 812 KiB`, or
+`no file attached:` with why and how stdout starts; the record keeps why. A PDF
+has no pixel size (`application/pdf, 3 KiB`) and is sent with a file name: the
+attached file's own name, else `media-SHA256.pdf`. An animated GIF is refused:
+the model would see only its first frame. A wrapping `shell` must
+keep stdout raw and apart from stderr: a tty (`ssh -t`, `docker exec -t`)
+breaks the file. Policy sees only the command, so a rule that allows `cat` now
+lets the model see photos too.
+
+Each request reads the files back and sends them: in the call's output on
+Responses, and on Chat in one user message after the batch of results. A file
+that is gone or changed (`MissingMedia`, `MediaChanged`), or of a type the
+profile no longer takes (`UnsupportedMedia`), stops the request before it is
+sent. lh keeps no image budget. After one of these, or a 400 or 413 from the
+provider, in a conversation that holds files, the failure says Esc removes
+them; `lh run` says to open the session with `lh --session DIR` and remove them
+with Esc.
 
 ## Compaction
 
@@ -602,7 +637,7 @@ log:
 | `reply` | The turn's assistant replies so far: a reply's line and the lines of the calls it asked for share the number |
 | `event.type` | `started`, `attempt`, `message` (assistant or user, sizes only), `tool`, `policy`, `approval_required`, `compacting`, `compacted`, `done` |
 | `event.tool_calls` | On an assistant `message`: how many calls that reply asked for |
-| `event.*` (tool) | `status`, `exit_code`, `signal`, `output_bytes`, `elapsed_ms`, `artifact`, `error` |
+| `event.*` (tool) | `status`, `exit_code`, `signal`, `output_bytes`, `elapsed_ms`, `artifact`, `error`, `files`, `file_bytes` |
 
 A `started` line names the `profile`, `model`, `effort`, and `wire` of its
 run, and the `done` line closes the turn with `totals` (`replies`, `calls`,
@@ -639,13 +674,13 @@ jq -c '[.turn,.reply,.event.type,.event.error]' DIR/debug.jsonl
 | Limit | Value |
 | --- | --- |
 | Prompt, instructions, compaction and resume prompts | 256 KiB |
-| Request / response | 4 MiB / 16 MiB |
+| Request / response | 512 MiB / 16 MiB |
 | Response head / line in a chunked body | 64 KiB, 64 headers / 4 KiB |
 | Assistant text | 1 MiB |
 | Calls per response, run / kept | 16 / 64 |
 | Call arguments / command | 64 KiB / 60 KiB |
 | Policy / fragments / rules / pattern | 1 MiB / 64 / 256 / 8 KiB |
-| Command output file | 16 MiB (stops the command) |
+| Command output file / `view` file | 16 MiB / 384 MiB (stops the command) |
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
 | Debug log line / file | 64 KiB / 2 MiB, two files |
 | UI prompt / sent prompts kept | 256 KiB / 1 MiB |

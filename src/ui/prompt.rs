@@ -381,7 +381,10 @@ impl Prompt {
 
     /// Keep a sent prompt for Up and Down, within HISTORY_LIMIT bytes.
     pub fn remember(&mut self, text: &str) {
-        if text.len() > HISTORY_LIMIT || self.history.back().is_some_and(|last| last == text) {
+        if text.is_empty()
+            || text.len() > HISTORY_LIMIT
+            || self.history.back().is_some_and(|last| last == text)
+        {
             return;
         }
         self.history.push_back(text.to_owned());

@@ -56,14 +56,17 @@ impl Store {
         replace(&self.dir, name, bytes)
     }
 }
-/// Replace `name` inside `dir` with `bytes` and a newline, atomically: a
-/// temporary file is written and synced, then renamed over the old one.
+/// Replace `name` inside `dir` with `bytes` and a newline, atomically.
 pub fn replace(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
+    replace_with(dir, name, &[bytes, b"\n"])
+}
+/// Replace `name` inside `dir` with `parts`, atomically: a temporary file is
+/// written and synced, then renamed over the old one.
+pub fn replace_with(dir: &Directory, name: &str, parts: &[&[u8]]) -> Result<()> {
     let temporary = format!("{name}-{}.tmp", random()?);
     let mut file = dir.file(&temporary, Open::New)?;
     let result: Result<()> = (|| {
-        file.write_all(bytes)?;
-        file.write_all(b"\n")?;
+        parts.iter().try_for_each(|part| file.write_all(part))?;
         file.sync_all()?;
         dir.rename(&temporary, name)?;
         dir.sync()
@@ -124,6 +127,12 @@ pub fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 /// A regular UTF-8 file of at most `limit` bytes. Unlike `Directory`, it may be
 /// any user's file: config, policy, prompt, CA bundle.
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let bytes = read_bytes(path, limit)?;
+    std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?;
+    Ok(bytes)
+}
+/// A regular file of at most `limit` bytes, such as an image the user adds.
+pub fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let read = || -> Result<Vec<u8>> {
         let file = OpenOptions::new()
             .read(true)
@@ -132,9 +141,7 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
         if !file.metadata()?.is_file() {
             return Err(Error::new("NotRegularFile"));
         }
-        let bytes = read_all(file, limit)?;
-        std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8"))?;
-        Ok(bytes)
+        read_all(file, limit)
     };
     read().map_err(|error| error.path(path))
 }
@@ -207,6 +214,9 @@ impl Directory {
             file,
             path: path.to_owned(),
         })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
     }
     /// `error`, naming `name` inside this directory.
     fn named(&self, name: &str, error: Error) -> Error {
