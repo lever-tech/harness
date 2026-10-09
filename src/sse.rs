@@ -1,6 +1,9 @@
 //! Bounded SSE framing. Lines end with LF or CRLF. EOF publishes nothing.
-use crate::error::{Error, Result};
-use std::io::{BufRead, Read};
+use crate::{
+    error::{Error, Result},
+    file,
+};
+use std::io::BufRead;
 
 #[derive(Debug)]
 pub struct Event {
@@ -24,8 +27,7 @@ impl<R: BufRead> Events<R> {
     /// The next event, or `None` at the end of input.
     pub fn event(&mut self) -> Result<Option<Event>> {
         let (mut name, mut data, mut seen) = (String::new(), Vec::new(), false);
-        let mut line = Vec::new();
-        while self.line(&mut line)? {
+        while let Some(mut line) = self.line()? {
             if std::mem::take(&mut self.first) && line.starts_with(b"\xef\xbb\xbf") {
                 line.drain(..3);
             }
@@ -59,16 +61,15 @@ impl<R: BufRead> Events<R> {
         }
         Ok(None)
     }
-    /// Reads one line into `line` without its end. False at the end of input,
-    /// which drops an unended line.
-    fn line(&mut self, line: &mut Vec<u8>) -> Result<bool> {
-        line.clear();
+    /// One line without its end. `None` at the end of input, which drops an
+    /// unended line.
+    fn line(&mut self) -> Result<Option<Vec<u8>>> {
         let max = self.limit + 2;
-        (&mut self.input).take(max as u64).read_until(b'\n', line)?;
+        let mut line = file::line(&mut self.input, max)?;
         if line.pop() != Some(b'\n') {
             return match line.len() + 1 {
                 n if n >= max => Err(Error::new("SseLimit")),
-                _ => Ok(false),
+                _ => Ok(None),
             };
         }
         if line.last() == Some(&b'\r') {
@@ -77,7 +78,7 @@ impl<R: BufRead> Events<R> {
         if line.len() > self.limit {
             return Err(Error::new("SseLimit"));
         }
-        Ok(true)
+        Ok(Some(line))
     }
     /// After a stream's end marker only whitespace may follow.
     pub fn finish(mut self) -> Result<()> {

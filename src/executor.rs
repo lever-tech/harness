@@ -3,7 +3,7 @@
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
-    conversation::{self, Status, ToolResult},
+    conversation::{self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult},
     error::{Error, Result},
 };
 use std::{
@@ -121,16 +121,16 @@ pub fn supervise(
     let child = match child {
         Ok(child) => child,
         Err(error) => {
-            let mut run = capture.end(Status::SpawnFailed, None);
+            let mut run = capture.end((Status::Failed, Some(SPAWN_FAILED)), None);
             run.spawn_error = Some(error.to_string());
             return Ok(run);
         }
     };
     let mut child = OwnedChild(Some(child));
-    let mut status = capture.watch(child.pid(), started + timeout, flag);
-    let exit = child.stop(&mut capture, &mut status)?;
-    capture.drain(&mut status);
-    let mut run = capture.end(status, Some(exit));
+    let mut end = capture.watch(child.pid(), started + timeout, flag);
+    let exit = child.stop(&mut capture, &mut end)?;
+    capture.drain(&mut end);
+    let mut run = capture.end(end, Some(exit));
     run.elapsed_ms = clock
         .since(started)
         .as_millis()
@@ -142,6 +142,8 @@ pub fn supervise(
 /// What a supervised child did, and the start and end of its output.
 pub struct Run {
     pub status: Status,
+    /// The cause of `limit` or `failed`.
+    pub error: Option<&'static str>,
     pub exit: Option<ExitStatus>,
     pub total: usize,
     /// Newlines in all the output.
@@ -221,21 +223,22 @@ impl Run {
             output_bytes: self.total,
             elapsed_ms: Some(self.elapsed_ms),
             artifact: Some(artifact.into()),
+            error: self.error.map(Into::into),
             ..ToolResult::new(self.status)
         };
         let mut text = result.headline();
-        match self.status {
-            Status::Timeout => {
+        match (self.status, self.error) {
+            (Status::Timeout, _) => {
                 let most = conversation::TIMEOUT_LIMIT;
                 text += &format!(
                     "\ntime limit {}s; timeout_s can be up to {most}",
                     call.timeout_s
                 );
             }
-            Status::SpawnFailed if !call.cwd.is_dir() => {
+            (_, Some(SPAWN_FAILED)) if !call.cwd.is_dir() => {
                 text += &format!("\ncwd {} is not a directory", call.cwd.display());
             }
-            Status::SpawnFailed => {
+            (_, Some(SPAWN_FAILED)) => {
                 if let Some(error) = &self.spawn_error {
                     text += &format!("\n{error}");
                 }
@@ -402,50 +405,51 @@ impl<'a> Capture<'a> {
         Ok(())
     }
     /// Reads output until the leader exits, the capture fails, the flag is
-    /// set, or the deadline passes. Returns the status that says which.
-    fn watch(&mut self, pid: libc::pid_t, deadline: Instant, flag: &Flag) -> Status {
+    /// set, or the deadline passes. Returns the end that says which.
+    fn watch(&mut self, pid: libc::pid_t, deadline: Instant, flag: &Flag) -> End {
         loop {
             if let Err(error) = self.poll() {
                 return failed(&error);
             }
             if cancel::check(flag).is_err() {
-                return Status::Cancelled;
+                return (Status::Cancelled, None);
             }
             match exited(pid) {
-                Ok(true) => return Status::Exited,
+                Ok(true) => return EXITED,
                 Ok(false) => {}
-                Err(_) => return Status::CleanupFailed,
+                Err(_) => return CLEANUP,
             }
             if self.clock.now() >= deadline {
-                return Status::Timeout;
+                return (Status::Timeout, None);
             }
         }
     }
     /// Reads what the group left in the pipe, for at most a second.
-    fn drain(&mut self, status: &mut Status) {
+    fn drain(&mut self, end: &mut End) {
         let deadline = self.clock.now() + Duration::from_secs(1);
         while !self.eof() && self.clock.now() < deadline {
             if let Err(error) = self.poll() {
-                if *status == Status::Exited {
-                    *status = failed(&error);
+                if *end == EXITED {
+                    *end = failed(&error);
                 }
                 return;
             }
         }
-        if !self.eof() && *status == Status::Exited {
-            *status = Status::CleanupFailed;
+        if !self.eof() && *end == EXITED {
+            *end = CLEANUP;
         }
     }
-    fn end(mut self, mut status: Status, exit: Option<ExitStatus>) -> Run {
+    fn end(mut self, mut end: End, exit: Option<ExitStatus>) -> Run {
         if self.streams().any(|s| s.sink.flush().is_err()) {
-            status = Status::CaptureFailed;
+            end = (Status::Failed, Some(CAPTURE_FAILED));
         }
-        if status == Status::Exited && exit.and_then(|e| e.signal()).is_some() {
-            status = Status::Signaled;
+        if end == EXITED && exit.and_then(|e| e.signal()).is_some() {
+            end = (Status::Signaled, None);
         }
         let output = self.text.output;
         Run {
-            status,
+            status: end.0,
+            error: end.1,
             exit,
             total: output.total,
             lines: output.lines,
@@ -464,25 +468,25 @@ impl OwnedChild {
     /// TERM the group, CONT it so a stopped process sees the TERM, keep
     /// reading during a grace period that ends early once the leader exited
     /// and the output closed, KILL the group, then reap the leader.
-    fn stop(&mut self, capture: &mut Capture<'_>, status: &mut Status) -> Result<ExitStatus> {
+    fn stop(&mut self, capture: &mut Capture<'_>, end: &mut End) -> Result<ExitStatus> {
         let pid = self.pid();
         if (signal_group(pid, libc::SIGTERM).and_then(|()| signal_group(pid, libc::SIGCONT)))
             .is_err()
         {
-            *status = Status::CleanupFailed;
+            *end = CLEANUP;
         }
         // Drain during grace so a full output pipe does not prevent graceful exit.
         let grace = capture.clock.now() + Duration::from_millis(200);
         while capture.clock.now() < grace && !(capture.eof() && exited(self.pid()).unwrap_or(false))
         {
             if let Err(error) = capture.poll()
-                && *status == Status::Exited
+                && *end == EXITED
             {
-                *status = failed(&error);
+                *end = failed(&error);
             }
         }
         if signal_group(self.pid(), libc::SIGKILL).is_err() {
-            *status = Status::CleanupFailed;
+            *end = CLEANUP;
             // SAFETY: the exact child has not been reaped, so this PID is still ours.
             unsafe {
                 libc::kill(self.pid(), libc::SIGKILL);
@@ -579,12 +583,15 @@ fn zombie(pid: libc::pid_t) -> bool {
     }
 }
 
-/// The status for a capture that stopped with `error`.
-fn failed(error: &Error) -> Status {
+/// How a run ended: the status, and the cause of `limit` or `failed`.
+type End = (Status, Option<&'static str>);
+const EXITED: End = (Status::Exited, None);
+const CLEANUP: End = (Status::Failed, Some(CLEANUP_FAILED));
+/// The end of a capture that stopped with `error`.
+fn failed(error: &Error) -> End {
     match error.name() {
-        "OutputLimit" => Status::OutputLimit,
-        "FileLimit" => Status::FileLimit,
-        _ => Status::CaptureFailed,
+        name @ ("OutputLimit" | "FileLimit") => (Status::Limit, Some(name)),
+        _ => (Status::Failed, Some(CAPTURE_FAILED)),
     }
 }
 
@@ -664,6 +671,7 @@ mod tests {
             let first = output.head.clone();
             let run = Run {
                 status: Status::Exited,
+                error: None,
                 exit: None,
                 total: output.total,
                 lines: output.lines,

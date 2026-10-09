@@ -81,7 +81,7 @@ fn both_wires_execute_and_continue_with_recorded_output() {
         let original = fs::read(tmp.path().join("session/conversation.jsonl")).unwrap();
         let continued = run(tmp.path(), "second user turn");
         support::succeeded(&continued);
-        assert!(String::from_utf8_lossy(&continued.stdout).contains("\"continued\":true"));
+        assert!(String::from_utf8_lossy(&continued.stdout).contains("\"turn\":2"));
         assert!(
             fs::read(tmp.path().join("session/conversation.jsonl"))
                 .unwrap()
@@ -101,21 +101,22 @@ fn both_wires_execute_and_continue_with_recorded_output() {
         assert!(String::from_utf8_lossy(&requests[1].body).contains("result-token"));
         assert_prefix_stable(wire, &requests);
         let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
-        let input = if wire == "chat_completions" {
-            &body["messages"]
-        } else {
-            &body["input"]
-        };
-        let system = input[0]["content"].as_str().unwrap();
-        let instructions = include_str!("../src/prompts/instructions.md");
         // The system message is the user's instructions alone: nothing about
-        // the session, its working directory, or the system is injected.
-        assert_eq!(system, instructions.trim_end());
-        assert_eq!(input[1]["content"], "fixture");
-        assert_eq!(
-            input.as_array().unwrap().last().unwrap()["content"],
-            "second user turn"
-        );
+        // the session, its working directory, or the system is injected. On
+        // Responses it is the `instructions`.
+        let (system, input) = if wire == "chat_completions" {
+            let messages = body["messages"].as_array().unwrap();
+            (&messages[0]["content"], &messages[1..])
+        } else {
+            (
+                &body["instructions"],
+                &body["input"].as_array().unwrap()[..],
+            )
+        };
+        let instructions = include_str!("../src/prompts/instructions.md");
+        assert_eq!(system.as_str().unwrap(), instructions.trim_end());
+        assert_eq!(input[0]["content"], "fixture");
+        assert_eq!(input.last().unwrap()["content"], "second user turn");
         if wire == "openai_responses" {
             let original: Vec<Value> = original
                 .split(|&b| b == b'\n')
@@ -129,8 +130,6 @@ fn both_wires_execute_and_continue_with_recorded_output() {
                 .cloned()
                 .collect();
             let replay: Vec<_> = input
-                .as_array()
-                .unwrap()
                 .iter()
                 .filter(|v| v.get("id").is_some())
                 .cloned()
@@ -200,7 +199,7 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         // Chat sends the file in a user message after the batch.
         let (input, viewed) = match wire {
             "chat_completions" => (&body["messages"], &body["messages"][5]),
-            _ => (&body["input"], &body["input"][5]["output"]),
+            _ => (&body["input"], &body["input"][4]["output"]),
         };
         assert!(viewed.to_string().contains(url), "{input}");
         assert!(
@@ -309,7 +308,7 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
             peer.finish();
             let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
             if mode == "ask" {
-                assert!(log.contains(r#""status":"approval_required""#));
+                assert!(log.contains(r#""reason":"approval_required""#));
             }
             if mode == "partial" {
                 // Calls from a broken stream are never kept.
@@ -336,7 +335,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         let slow = r#"echo 1000 > "$LH_CLOCK"; exec sleep 600"#;
         calls[4]["function"]["arguments"] =
             json!({"command":slow,"timeout_s":1}).to_string().into();
-        calls.extend((5..18).map(|i| call(i, &format!("extra-{i}"), "true")));
+        calls.extend((5..16).map(|i| call(i, &format!("extra-{i}"), "true")));
         let replies = vec![
             response(&stream(wire, Some(Value::Array(calls)))),
             response(&stream(wire, None)),
@@ -411,19 +410,11 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         );
         assert_eq!(result("slow"), "timed out", "{wire}");
         assert_eq!(result("extra-15"), "exit 0", "{wire}");
-        assert_eq!(
-            result("extra-16"),
-            "not run: more than 16 calls in one reply"
-        );
-        assert_eq!(
-            result("extra-17"),
-            "not run: more than 16 calls in one reply"
-        );
         let log = records(&tmp.path().join("session/conversation.jsonl"));
         let invalid = log
             .iter()
-            .filter(|r| r["message"]["result"]["status"] == "invalid");
-        assert_eq!(invalid.count(), 5, "{wire}");
+            .filter(|r| r["message"]["result"]["reason"] == "invalid");
+        assert_eq!(invalid.count(), 3, "{wire}");
     }
 }
 #[test]
@@ -688,8 +679,8 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     assert!(!tmp.path().join("marker").exists());
     let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
     assert!(log.contains(r#""status":"cancelled""#));
-    assert!(log.contains(r#""status":"not_run""#));
-    assert!(debug(tmp.path()).contains("Cancelled"));
+    assert!(log.contains(r#""reason":"not_run""#));
+    assert!(logged(tmp.path()).contains("Cancelled"));
     let continued = run_in(tmp.path());
     support::succeeded(&continued);
     assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
@@ -772,14 +763,15 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
     drop(child.stdout.take());
     serving.join().unwrap();
     assert_eq!(status.code(), Some(130));
-    assert!(debug(tmp.path()).contains("Cancelled"));
+    assert!(logged(tmp.path()).contains("Cancelled"));
 }
 
 fn run_in(path: &Path) -> std::process::Output {
     run(path, "next message")
 }
-fn debug(path: &Path) -> String {
-    fs::read_to_string(path.join("session/debug.jsonl")).unwrap()
+/// The session's log, as text.
+fn logged(path: &Path) -> String {
+    fs::read_to_string(path.join("session/conversation.jsonl")).unwrap()
 }
 /// The prompts a session's log records.
 fn prompts(session: &Path) -> usize {
@@ -932,13 +924,7 @@ fn a_changed_working_directory_continues_the_session() {
 
 #[test]
 fn damaged_history_is_never_repaired_or_executed() {
-    for damage in [
-        "incomplete_tail",
-        "interior",
-        "wrong_result_id",
-        "policy",
-        "missing_artifact",
-    ] {
+    for damage in ["interior", "wrong_result_id", "policy", "missing_artifact"] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
@@ -971,15 +957,6 @@ fn damaged_history_is_never_repaired_or_executed() {
             _ => {}
         }
         write_records(&log, &values);
-        if damage == "incomplete_tail" {
-            use std::io::Write;
-            fs::OpenOptions::new()
-                .append(true)
-                .open(&log)
-                .unwrap()
-                .write_all(b"{unfinished")
-                .unwrap();
-        }
         if damage == "interior" {
             let text = fs::read_to_string(&log)
                 .unwrap()
@@ -987,17 +964,12 @@ fn damaged_history_is_never_repaired_or_executed() {
             fs::write(&log, text).unwrap();
         }
         let damaged = fs::read(&log).unwrap();
-        if damage == "interior" {
-            let recover = ["recover", "--session", "session"];
-            let output = support::output(lh(tmp.path()).args(recover));
-            assert_eq!(output.status.code(), Some(1));
-            assert_eq!(
-                String::from_utf8(output.stderr).unwrap(),
-                "lh: line 2 does not load (InvalidJson); later lines depend on it\nlh: DamagedSession\n"
-            );
-        }
         let result = run_in(tmp.path());
         assert_eq!(result.status.code(), Some(1), "{damage}");
+        if damage == "interior" {
+            let stderr = String::from_utf8(result.stderr.clone()).unwrap();
+            assert!(stderr.starts_with("lh: InvalidJson"), "{stderr}");
+        }
         assert!(!String::from_utf8_lossy(&result.stderr).contains("Transport"));
         assert_eq!(fs::read(&log).unwrap(), damaged, "{damage}");
         assert_eq!(
@@ -1173,11 +1145,11 @@ fn reasoning_only_truncation_continues() {
     assert_eq!(last["reasoning"], "half a thought");
 }
 
-/// The debug log alone answers the questions an analysis asks of a past
-/// session: who answered, which turn and reply each line belongs to, what each
-/// command did, and what the turn cost.
+/// The log alone answers the questions an analysis asks of a past session:
+/// what answered, which turn each record belongs to, which request each reply
+/// came from, what each command did, and how the turn ended.
 #[test]
-fn the_debug_log_numbers_turns_and_replies_and_carries_the_facts() {
+fn the_log_numbers_turns_and_carries_the_facts() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "call-1", "printf one")])))),
@@ -1190,72 +1162,93 @@ fn the_debug_log_numbers_turns_and_replies_and_carries_the_facts() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":"policy","retry_max":0,"reasoning_effort":"low"}),
+            "policy":"policy","retry_max":0,"reasoning_effort":"high"}),
     );
     policy(tmp.path(), "allow");
-    support::succeeded(&run(tmp.path(), "fixture"));
+    let args = turn("config", "session", "fixture");
+    let output = support::output(lh(tmp.path()).args(args).args(["--effort", "low"]));
+    support::succeeded(&output);
     peer.finish();
-    let log = records(&tmp.path().join("session/debug.jsonl"));
-    let field = |line: &Value, name: &str| line["event"][name].clone();
-    // Identity, so a profile and effort need no guesswork.
-    let started = &log[0];
-    assert_eq!(field(started, "type"), "started");
-    assert_eq!(field(started, "profile"), "fixture");
-    assert_eq!(field(started, "model"), "fixture");
-    assert_eq!(field(started, "effort"), "low");
-    assert_eq!(field(started, "wire"), "chat_completions");
-    // One turn, numbered from one, and every line says which reply it belongs
-    // to: the reply that asked for a call and the call's own lines agree.
-    for line in &log {
-        assert_eq!(line["turn"], 1, "{line}");
-    }
-    let replies: Vec<_> = log
-        .iter()
-        .filter(|line| field(line, "type") == "message" && field(line, "role") == "assistant")
-        .map(|line| (line["reply"].as_u64().unwrap(), field(line, "tool_calls")))
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    // What answered: the header, then the turn's settings.
+    assert_eq!(
+        (log[0]["type"].as_str(), log[0]["model"].as_str()),
+        (Some("session"), Some("fixture"))
+    );
+    assert_eq!(log[0]["wire"], "chat_completions");
+    let started = &log[1];
+    assert_eq!(
+        (started["type"].as_str(), started["turn"].as_u64()),
+        (Some("started"), Some(1))
+    );
+    assert_eq!(started["settings"]["profile"], "fixture");
+    assert_eq!(started["settings"]["effort"], "low", "the explicit effort");
+    assert!(started["at_ms"].is_u64());
+    // Every reply follows the attempt that brought it.
+    let kinds: Vec<&str> = (log[2..].iter())
+        .map(
+            |r| match (r["type"].as_str().unwrap(), &r["message"]["role"]) {
+                ("message", role) => role.as_str().unwrap(),
+                (kind, _) => kind,
+            },
+        )
         .collect();
     assert_eq!(
-        replies,
-        vec![(1, json!(1)), (2, json!(2)), (3, json!(0))],
-        "{log:#?}"
+        kinds,
+        [
+            "user",
+            "attempt",
+            "assistant",
+            "policy",
+            "tool",
+            "attempt",
+            "assistant",
+            "policy",
+            "tool",
+            "policy",
+            "tool",
+            "attempt",
+            "assistant",
+            "done"
+        ]
     );
-    let tools: Vec<_> = log
-        .iter()
-        .filter(|line| field(line, "type") == "tool")
-        .collect();
-    assert_eq!(tools.len(), 3);
-    // The first call answers reply 1, the next two reply 2: the reply line and
-    // the tool lines agree on the round.
-    assert_eq!(
-        tools
-            .iter()
-            .map(|tool| tool["reply"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        vec![1, 2, 2]
-    );
-    for (index, tool) in tools.iter().enumerate() {
-        assert_eq!(field(tool, "status"), "exited");
-        assert_eq!(field(tool, "exit_code"), 0);
-        assert_eq!(field(tool, "artifact"), format!("tool-{index}.bin"));
-        assert!(field(tool, "elapsed_ms").is_u64(), "{tool}");
-        assert!(field(tool, "error").is_null(), "{tool}");
+    for attempt in log.iter().filter(|r| r["type"] == "attempt") {
+        assert_eq!(
+            (attempt["attempt"].as_u64(), attempt["http_status"].as_u64()),
+            (Some(1), Some(200))
+        );
+        assert!(
+            attempt["error"].is_null() && attempt["ms"].is_u64(),
+            "{attempt}"
+        );
+        assert_eq!(attempt["body_sha256"].as_str().unwrap().len(), 16);
     }
-    // The policy lines carry the reply too, so a decision joins its call.
-    let policy: Vec<_> = log
-        .iter()
-        .filter(|line| field(line, "type") == "policy")
-        .map(|line| line["reply"].as_u64().unwrap())
-        .collect();
-    assert_eq!(policy, vec![1, 2, 2]);
-    // Totals close the turn: 3 replies, 3 calls, and the recorded tokens.
+    // What each command did.
+    let tools = log.iter().filter(|r| r["message"]["role"] == "tool");
+    for (index, tool) in tools.enumerate() {
+        let result = &tool["message"]["result"];
+        assert_eq!(
+            (result["status"].as_str(), result["exit_code"].as_u64()),
+            (Some("exited"), Some(0))
+        );
+        assert_eq!(result["artifact"], format!("tool-{index}.bin"));
+        assert!(
+            result["elapsed_ms"].is_u64() && result["error"].is_null(),
+            "{result}"
+        );
+    }
+    // How the turn ended, and when.
     let done = log.last().unwrap();
-    assert_eq!(field(done, "type"), "done");
-    assert_eq!(field(done, "outcome"), "completed");
-    let totals = field(done, "totals");
-    assert_eq!(totals["replies"], 3);
-    assert_eq!(totals["calls"], 3);
-    assert!(totals["ms"].is_u64());
-    assert!(totals["prompt_tokens"].is_u64() && totals["completion_tokens"].is_u64());
+    assert_eq!(done["outcome"], "completed");
+    assert!(done["error"].is_null() && done["ms"].is_u64(), "{done}");
+    // `--json` printed the same records, in the same order.
+    let printed: Vec<Value> = (String::from_utf8_lossy(&output.stdout).lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| {
+            !["text", "reasoning", "warning"].contains(&event["type"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(printed, log[1..]);
 }
 
 #[test]
@@ -1293,9 +1286,37 @@ fn a_failing_provider_gets_exactly_five_attempts() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(kinds(&output, "attempt"), 5);
     assert_eq!(peer.finish().len(), 5);
-    let debug = debug(tmp.path());
+    let debug = logged(tmp.path());
     assert_eq!(debug.matches("\"type\":\"attempt\"").count(), 5);
     assert!(debug.contains("\"http_status\":503"));
+}
+
+#[test]
+fn a_401_runs_the_key_command_once_more() {
+    let unauthorized = || error_reply("401 Unauthorized");
+    let replies = vec![
+        unauthorized(),
+        response(&chat(None)),
+        unauthorized(),
+        unauthorized(),
+    ];
+    let state = support::tempdir();
+    let used = state.path().join("used");
+    let command = format!(
+        "if [ -e '{0}' ]; then echo synthetic-second; else touch '{0}'; echo synthetic-first; fi",
+        used.display()
+    );
+    let (tmp, peer) = fixture(replies, json!({"api_key_command": command}));
+    // A short-lived token: the first key has expired; the new one works.
+    assert_eq!(run_in(tmp.path()).status.code(), Some(0));
+    // A key the provider still refuses is final after one renewal.
+    assert_eq!(run_in(tmp.path()).status.code(), Some(1));
+    let heads: Vec<_> = peer.finish().into_iter().map(|r| r.head).collect();
+    let keys = ["first", "second", "second", "second"];
+    assert_eq!(heads.len(), keys.len());
+    for (head, key) in heads.iter().zip(keys) {
+        assert!(head.contains(&format!("Bearer synthetic-{key}")), "{head}");
+    }
 }
 
 #[test]
@@ -1317,14 +1338,12 @@ fn a_failed_request_shows_the_providers_message_but_never_records_it() {
         ),
         "{stdout}"
     );
-    let log = debug(tmp.path());
+    let log = logged(tmp.path());
     assert!(
         log.contains(r#""type":"attempt""#) && log.contains(r#""http_status":400"#),
         "{log}"
     );
     assert!(!log.contains("trains on"), "a body never reaches the log");
-    let conversation = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
-    assert!(!conversation.contains("trains on"));
 }
 
 #[test]
@@ -1351,10 +1370,7 @@ fn a_streamed_error_shows_the_providers_message_but_never_records_it() {
             stdout.contains(r#""error":"ProviderError""#),
             "{wire}: {stdout}"
         );
-        assert!(!debug(tmp.path()).contains("quota"), "{wire}");
-        let conversation =
-            fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
-        assert!(!conversation.contains("quota"), "{wire}");
+        assert!(!logged(tmp.path()).contains("quota"), "{wire}");
     }
 }
 
@@ -1505,8 +1521,13 @@ fn a_completed_reply_with_nothing_to_send_is_retried() {
 }
 
 #[test]
-fn a_reply_whose_call_id_cannot_be_sent_back_is_retried() {
-    for wire in ["chat_completions", "openai_responses"] {
+fn a_reply_whose_calls_cannot_be_answered_is_retried() {
+    for (wire, many) in [
+        ("chat_completions", false),
+        ("openai_responses", false),
+        ("chat_completions", true),
+        ("openai_responses", true),
+    ] {
         let tmp = support::tempdir();
         let bad_id = if wire == "chat_completions" {
             response(&chat(Some(json!([call(0, "", "pwd")]))))
@@ -1522,7 +1543,13 @@ fn a_reply_whose_call_id_cannot_be_sent_back_is_retried() {
                 ])),
             )
         };
-        let peer = Peer::start(vec![bad_id, response(&stream(wire, None))]);
+        // More calls than one reply may hold.
+        let calls = (0..17).map(|i| call(i, &format!("c{i}"), "true")).collect();
+        let bad = match many {
+            true => response(&stream(wire, Some(Value::Array(calls)))),
+            false => bad_id,
+        };
+        let peer = Peer::start(vec![bad, response(&stream(wire, None))]);
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,
@@ -1536,7 +1563,9 @@ fn a_reply_whose_call_id_cannot_be_sent_back_is_retried() {
             "{wire}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(peer.finish().len(), 2, "{wire}");
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2, "{wire}");
+        assert_eq!(requests[0].body, requests[1].body, "{wire}");
     }
 }
 
@@ -1713,24 +1742,21 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
     let mut damaged = fs::read(&log).unwrap();
     damaged.extend(b"{\"type\":\"pol");
     fs::write(&log, &damaged).unwrap();
-    assert_eq!(run_in(tmp.path()).status.code(), Some(1));
-    let recover = ["recover", "--session", "session"];
-    let output = support::output(lh(tmp.path()).args(recover));
+    // The next run drops the cut line, keeping the log as it was.
+    let output = run_in(tmp.path());
     support::succeeded(&output);
-    let line = values.len() + 1;
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        format!(
-            "Dropped line {line} (IncompleteRecord). The log as it was is damaged-1.jsonl.\n\
-             Calls without a result: 2. They may have run; the next turn records them as interrupted.\n"
-        )
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        shown.contains("the log ended in a line cut short"),
+        "{shown}"
     );
     assert_eq!(
         fs::read(tmp.path().join("session/damaged-1.jsonl")).unwrap(),
         damaged
     );
-    let output = run_in(tmp.path());
-    support::succeeded(&output);
+    let kept = fs::read(&log).unwrap();
+    assert!(kept.starts_with(&damaged[..damaged.len() - 11]));
+    assert!(!String::from_utf8_lossy(&kept).contains("{\"type\":\"pol\n"));
     let requests = peer.finish();
     let body = body(&requests[2]);
     let messages = body["messages"].as_array().unwrap();
@@ -1772,18 +1798,14 @@ fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
             event["type"] == "reasoning" && event["content"] == "weighing options"
         })
     );
-    let assistant = events
-        .iter()
-        .find(|event| event["type"] == "assistant")
+    // `--json` prints the record as the log keeps it.
+    let assistant = (events.iter())
+        .find(|event| event["message"]["role"] == "assistant")
         .unwrap();
     assert_eq!(assistant["message"]["content"], "finished");
     assert_eq!(assistant["message"]["reasoning"], "weighing options");
     let log = records(&tmp.path().join("session/conversation.jsonl"));
-    assert!(log.iter().any(|record| {
-        record["type"] == "message"
-            && record["message"]["role"] == "assistant"
-            && record["message"]["reasoning"] == "weighing options"
-    }));
+    assert!(log.contains(assistant));
     // The next request replays the recorded trace verbatim.
     assert!(run_in(tmp.path()).status.success());
     let requests = peer.finish();
@@ -1983,28 +2005,33 @@ fn reported(wire: &str, stream: &str, prompt: u64) -> Vec<u8> {
     let done = if chat { "data: [DONE]\n\n" } else { "" };
     response(&(events(&values) + done))
 }
-/// The roles and texts a request sends.
+/// The roles and texts a request sends: on Responses, the system message is
+/// the `instructions`.
 fn sent(wire: &str, captured: &support::Captured) -> Vec<(String, String)> {
     let body = body(captured);
-    let key = if wire == "chat_completions" {
-        "messages"
-    } else {
-        "input"
+    let (key, mut sent) = match wire {
+        "chat_completions" => ("messages", Vec::new()),
+        _ => {
+            let instructions = body["instructions"].as_str().unwrap().to_owned();
+            ("input", vec![("system".to_owned(), instructions)])
+        }
     };
-    (body[key].as_array().unwrap().iter())
-        .filter(|item| item["role"].is_string())
-        .map(|item| {
-            let content = &item["content"];
-            let text = match content.as_array() {
-                Some(parts) => parts
-                    .iter()
-                    .map(|p| p["text"].as_str().unwrap_or(""))
-                    .collect(),
-                None => content.as_str().unwrap_or("").to_owned(),
-            };
-            (item["role"].as_str().unwrap().to_owned(), text)
-        })
-        .collect()
+    sent.extend(
+        (body[key].as_array().unwrap().iter())
+            .filter(|item| item["role"].is_string())
+            .map(|item| {
+                let content = &item["content"];
+                let text = match content.as_array() {
+                    Some(parts) => parts
+                        .iter()
+                        .map(|p| p["text"].as_str().unwrap_or(""))
+                        .collect(),
+                    None => content.as_str().unwrap_or("").to_owned(),
+                };
+                (item["role"].as_str().unwrap().to_owned(), text)
+            }),
+    );
+    sent
 }
 
 #[test]
@@ -2109,9 +2136,13 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         "parser",
     ]));
     support::succeeded(&named);
-    let meta: Value =
-        serde_json::from_slice(&fs::read(tmp.path().join("session/meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "parser");
+    // The turn's settings carry it.
+    let name = || {
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        let started = log.iter().rev().find(|r| r["type"] == "started");
+        started.unwrap()["settings"]["name"].clone()
+    };
+    assert_eq!(name(), "parser");
     // A session the run cannot continue keeps its name.
     let mismatched = support::output(lh(tmp.path()).args([
         "run",
@@ -2127,9 +2158,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         "renamed",
     ]));
     assert!(!mismatched.status.success());
-    let meta: Value =
-        serde_json::from_slice(&fs::read(tmp.path().join("session/meta.json")).unwrap()).unwrap();
-    assert_eq!(meta["name"], "parser");
+    assert_eq!(name(), "parser");
     // The name is a label, never sent: the request holds the prompt alone.
     let requests = peer.finish();
     assert_eq!(
@@ -2347,7 +2376,7 @@ fn llama_cpp_timings_give_the_attempt_its_speed() {
         .find(|event| event["type"] == "attempt")
         .unwrap();
     assert_eq!(
-        attempt["speed"],
+        attempt["timings"],
         json!({"encode":{"tokens":100,"ms":125,"measured":false},
             "decode":{"tokens":9,"ms":200,"measured":false}})
     );

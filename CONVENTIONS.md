@@ -9,8 +9,9 @@ must justify its code, context, and maintenance cost.
   file the model names. Everything else (editing, search, MCP, model serving) is a
   separate program, composed through files, streams, and exit codes.
 - One workflow over overlapping options. Configuration is validated data.
-  The one remembered state is the UI's last profile and effort; config
-  `default` always outranks it, and it never reaches a script.
+  The UI remembers the profile and effort from the newest session's log, not
+  from a file of its own; config `default` always outranks it, and it never
+  reaches a script.
 - Minimal, complete API: unify same-meaning operations, separate different
   effects, no implicit state. Redesign when a clearly better design exists.
 - Concrete types, narrow modules, explicit state, owned resources, RAII. No
@@ -33,11 +34,10 @@ must justify its code, context, and maintenance cost.
   parsed, not repeated in tables.
 - Keep token refresh, session append, and `init` writes separate: their
   guarantees differ.
-- The debug log is read by people and agents; the harness takes only the last
-  turn number from it. A line names
-  its turn and reply, and carries the facts a reader would otherwise join from
-  the conversation log. Add fields, never rename one: the event names are also
-  `--json` output, and old lines are read as they were written.
+- One log per session holds the conversation and the facts about it
+  (`started`, `attempt`, `done`, `settings`), read by people and agents with
+  `jq`; `--json` prints the same records. Totals are folds over it, never
+  stored. It never holds a key, a header, or a provider's error body.
 - The UI is inline: the terminal owns scrollback, search, and copy. Keep its
   logic in plain state (`ui/state.rs`: keys in, lines out; `ui/prompt.rs`: one
   text buffer) tested without a terminal; pty tests cover only what needs one.
@@ -45,9 +45,8 @@ must justify its code, context, and maintenance cost.
   have one form: a prompt that starts with `:`. A snippet expands in the
   buffer on Tab, never on send: nothing rewrites a prompt the user sent. The
   UI has four colors, picked by role (`ui/line.rs` `Style`); add a role
-  before a color. A session's own name and directory live beside its log
-  (`meta.json`), never in it: a rename or a `:cd` must change no conversation
-  and no request.
+  before a color. A session's own name and directory are `settings` records:
+  a rename or a `:cd` must change no message and no request.
 - No placeholder, ever. Anything shown is real: the line that opens a session
   carries the program, its version, and that session's id, glyphs and all
   (`lib.rs` `NAME`); the name reads in the accent, the session in gray.

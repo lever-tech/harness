@@ -7,10 +7,10 @@ use crate::{
     error::{Error, Fact, Result},
     file,
     http::Client,
-    last::Last,
     output,
     policy::{Action, Policy},
-    session, text,
+    session::{self, Attempt, PolicyRecord, Record},
+    text,
     turn::{self, Event, Failure, Outcome, Sink, Task},
     ui,
     wire::Effort,
@@ -38,7 +38,6 @@ const SPECS: &[(&str, &str, Handler)] = &[
         "--config FILE (--session DIR | --session-id ID) (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
     ),
-    ("recover", "(--session DIR | --session-id ID)", recover),
     ("policy check", "--policy FILE --command TEXT", check),
     ("auth login", "--auth-dir DIR [--config FILE]", login),
     ("init", "[--config FILE]", init),
@@ -149,7 +148,7 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. recover drops a damaged last line of a session log, keeping a copy.\ninit writes a starter config. Policy matches command text; it is not\na sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. init writes a starter config. Policy matches command text; it is\nnot a sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -189,7 +188,18 @@ fn prompt(invocation: &Invocation<'_>) -> Result<String> {
     }
     String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
 }
-fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<Outcome> {
+/// One turn, and whether its `done` record was printed.
+fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> (Result<Outcome>, bool) {
+    let mut done = false;
+    let result = turn_once(invocation, out, json, &mut done);
+    (result, done)
+}
+fn turn_once(
+    invocation: &Invocation<'_>,
+    out: &mut dyn Write,
+    json: bool,
+    done: &mut bool,
+) -> Result<Outcome> {
     // Stdin remains under ordinary signal behavior until we own actual work.
     let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
@@ -197,18 +207,11 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
     // `--session DIR` or `--session-id ID`: grammatically one is required, so
     // the unwrap is an invariant, not a guess.
     let path = session(invocation)?.expect("required by grammar");
-    // The name is a label shown, never sent; the grammar already refused an
-    // invalid one. It is written beside the log once the session is open or
-    // created, before any request: a session that does not match is not
-    // renamed, and one the turn creates is named even if the turn fails.
-    let name = invocation.get("name");
     // Text mode: the answer on stdout, anything the caller must act on
     // as JSON lines on stderr. A compaction's summary is not the answer.
     let mut compacting = false;
     let mut emit = |event: Event| -> Result<()> {
-        if let (Event::Started { .. }, Some(name)) = (&event, name) {
-            session::Meta::set_name(&path, Some(name))?;
-        }
+        *done |= matches!(event, Event::Record(Record::Done { .. }));
         if json {
             return output::json(out, &event);
         }
@@ -219,17 +222,20 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
         }
         match &event {
             Event::Text { content } if !compacting => output::text(out, content),
-            Event::Started { .. }
-            | Event::ApprovalRequired { .. }
+            Event::Record(Record::Started { .. })
             | Event::Warning { .. }
             | Event::Compacted {
                 failure: Failure { error: Some(_), .. },
                 ..
             }
-            | Event::Attempt {
-                failure: Failure { error: Some(_), .. },
+            | Event::Record(Record::Attempt(Attempt { error: Some(_), .. })) => {
+                output::json(&mut std::io::stderr(), &event)
+            }
+            Event::Record(Record::Policy(PolicyRecord {
+                decision: Some(decision),
+                approval: None,
                 ..
-            } => output::json(&mut std::io::stderr(), &event),
+            })) if decision.action == Action::Ask => output::json(&mut std::io::stderr(), &event),
             _ => Ok(()),
         }
     };
@@ -237,6 +243,7 @@ fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> Result<O
         &cfg,
         &Task::Prompt(prompt),
         &path,
+        invocation.get("name"),
         &mut Sink {
             emit: &mut emit,
             approve: None,
@@ -315,8 +322,12 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let paths = Paths::discover()?;
     let given = invocation.get("config").map(Path::new);
     let path = file::absolute(given.unwrap_or(&paths.config))?;
-    let last = Last::load(&paths.last);
-    let mut cfg = match load_start(&path, invocation, last.profile.as_deref()) {
+    // The newest readable session's last settings: its profile fills in when
+    // the config names no default, and its effort when none is given.
+    let newest = session::inventory(&paths.sessions, 16).ok();
+    let last = newest.and_then(|list| list.entries.into_iter().find_map(|e| e.settings));
+    let remembered = last.as_ref().map(|settings| settings.profile.as_str());
+    let mut cfg = match load_start(&path, invocation, remembered) {
         Err(error) if error.name() == "FileNotFound" && given.is_none() => {
             let hint = format!(
                 "lh: no config at {}; create one with: lh init\n",
@@ -331,17 +342,15 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
     // An explicit effort wins; else the one used last, when the profile
     // offers it. The profile's own setting applies otherwise.
-    let mut effort = invocation.get("effort").and_then(Effort::parse);
-    if effort.is_none()
-        && let Some(remembered) = last.effort
-        && cfg.efforts().contains(&remembered)
+    if let Some(effort) = last.and_then(|settings| settings.effort)
+        && invocation.get("effort").is_none()
+        && cfg.efforts().contains(&effort)
     {
-        cfg.profile.reasoning_effort = Some(remembered);
-        effort = Some(remembered);
+        cfg.set_effort(effort)?;
     }
     let name = invocation.get("name").map(str::to_owned);
     let clock = Clock::from_env();
-    ui::run(cfg, &path, &paths, session.as_deref(), effort, name, clock)?;
+    ui::run(cfg, &path, &paths, session.as_deref(), name, clock)?;
     Ok(0)
 }
 /// The session `--session` or `--session-id` names, if any.
@@ -357,33 +366,6 @@ fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
         }
         _ => Ok(None),
     }
-}
-/// `recover`: what was dropped, and the calls left without a result.
-fn recover(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let path = session(invocation)?.expect("required by grammar");
-    let _signals = Signals::install()?;
-    let recovery = session::recover(&path, &cancel::CANCELLED)?;
-    let (line, error) = (recovery.line, recovery.error.name());
-    let Some(saved) = recovery.saved else {
-        writeln!(
-            std::io::stderr(),
-            "lh: line {line} does not load ({error}); later lines depend on it"
-        )?;
-        return Err(Error::new("DamagedSession"));
-    };
-    writeln!(
-        out,
-        "Dropped line {line} ({error}). The log as it was is {saved}."
-    )?;
-    let pending = recovery.history.transcript.pending().len();
-    if pending > 0 {
-        writeln!(
-            out,
-            "Calls without a result: {pending}. They may have run; the next turn records them as interrupted."
-        )?;
-    }
-    out.flush()?;
-    Ok(0)
 }
 fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
@@ -403,15 +385,10 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 /// `run`: exit 0 when done, 4 when a call awaits approval.
 fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let json = invocation.has("json");
-    let result = run(invocation, out, json);
+    let (result, done) = run(invocation, out, json);
     // Exactly one `done` ends every JSON run, even one that never started.
-    if json {
-        let done = Event::Done {
-            outcome: result.as_ref().ok().copied(),
-            failure: Failure::of(&result),
-            totals: None,
-        };
-        output::json(out, &done)?;
+    if json && !done {
+        output::json(out, &Event::Record(Record::done(&result, 0)))?;
     }
     Ok(match result? {
         Outcome::ApprovalRequired => 4,

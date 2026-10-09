@@ -397,6 +397,23 @@ mod tests {
         );
     }
     #[test]
+    fn a_wait_for_the_store_lock_ends_on_cancel() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("auth");
+        let held = Store::open(&path, true, &Flag::new(false), &Clock::test(None)).unwrap();
+        let flag = std::sync::Arc::new(Flag::new(false));
+        let setter = flag.clone();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            setter.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        // The test clock stands still, so only the cancel ends the wait.
+        let waited = Store::open(&path, false, &flag, &Clock::test(None));
+        assert_eq!(waited.err().unwrap().name(), "Cancelled");
+        cancel.join().unwrap();
+        drop(held);
+    }
+    #[test]
     fn rejects_symlinks_and_shared_modes() {
         use std::{
             fs,

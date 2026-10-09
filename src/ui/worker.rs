@@ -1,5 +1,8 @@
 //! The turn's thread, and the channel its events and questions come back on.
-use super::input::{Code, Input, Keys};
+use super::{
+    input::{Code, Input, Keys},
+    state::State,
+};
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
@@ -15,7 +18,7 @@ use std::{
     sync::{
         Arc,
         atomic::Ordering,
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -31,13 +34,14 @@ pub(super) struct Worker {
     pub(super) receiver: Option<Receiver<Message>>,
     cancel: Arc<Flag>,
     thread: Option<JoinHandle<()>>,
-    /// The call waiting for an answer.
-    pub(super) asking: Option<Asking>,
+    /// A message taken while the terminal was lent, which needs it.
+    held: Option<Message>,
 }
 impl Worker {
     pub(super) fn start(
         cfg: Config,
         path: PathBuf,
+        name: Option<String>,
         task: Task,
         queue: Arc<Queue>,
         clock: Clock,
@@ -51,6 +55,7 @@ impl Worker {
                 &cfg,
                 &task,
                 &path,
+                name.as_deref(),
                 &mut Sink {
                     emit: &mut |event| post(&sender, Message::Event(event)),
                     approve: Some(&mut |request| await_approval(&sender, request, &flag)),
@@ -68,8 +73,38 @@ impl Worker {
             receiver: Some(receiver),
             cancel,
             thread: Some(thread),
-            asking: None,
+            held: None,
         })
+    }
+    /// The next message, if one has come.
+    pub(super) fn next(&mut self) -> std::result::Result<Message, TryRecvError> {
+        match self.held.take() {
+            Some(message) => Ok(message),
+            None => self.receiver.as_ref().unwrap().try_recv(),
+        }
+    }
+    /// While another program has the terminal, the turn goes on: apply its
+    /// events, waiting a frame for one. False once a message needs the
+    /// terminal, which is held for `next`, or the turn is gone.
+    pub(super) fn idle(&mut self, state: &mut State) -> bool {
+        if self.held.is_some() {
+            return false;
+        }
+        match self
+            .receiver
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_millis(16))
+        {
+            Ok(Message::Event(event)) => state.update(event),
+            Ok(message) => {
+                self.held = Some(message);
+                return false;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
+        true
     }
     pub(super) fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -131,99 +166,5 @@ fn await_approval(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err(Error::new("Cancelled")),
         }
-    }
-}
-
-/// An approval key counts only after this long without other input, so
-/// typing that was meant for the prompt cannot answer.
-const GUARD: Duration = Duration::from_millis(400);
-
-/// A call waiting for its answer.
-pub(super) struct Asking {
-    pub(super) reply: SyncSender<Approval>,
-    /// When an approval key starts to count.
-    ready: Instant,
-}
-/// What one input does to a waiting call.
-#[derive(Debug, PartialEq)]
-pub(super) enum Answer {
-    Choose(Approval),
-    /// Refuse the call and cancel the turn.
-    Cancel,
-    Quit,
-    /// Not an answer: wait for the next input.
-    Wait,
-}
-impl Asking {
-    pub(super) fn new(reply: SyncSender<Approval>, now: Instant) -> Self {
-        Self {
-            reply,
-            ready: now + GUARD,
-        }
-    }
-    /// What `input`, read at `now`, means. Any input that is not an answer,
-    /// pasted text included, restarts the guard.
-    pub(super) fn answer(&mut self, input: &Input, now: Instant) -> Answer {
-        if let Input::Key(key) = input {
-            let control = key.control;
-            let ready = !control && !key.alt && now >= self.ready;
-            match key.code {
-                Code::Char('d') if control => return Answer::Quit,
-                Code::Char('c') if control => return Answer::Cancel,
-                Code::Esc => return Answer::Cancel,
-                Code::Char('y') if ready => return Answer::Choose(Approval::AllowOnce),
-                Code::Char('n') if ready => return Answer::Choose(Approval::Deny),
-                _ => {}
-            }
-        }
-        self.ready = now + GUARD;
-        Answer::Wait
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::input::Key;
-
-    #[test]
-    fn an_approval_key_counts_only_after_a_quiet_guard() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let key = |ch| Input::Key(Key::new(Code::Char(ch)));
-        let (reply, _receiver) = mpsc::sync_channel(1);
-        let mut asking = Asking::new(reply, at(0));
-        // Too soon: typing meant for the prompt does not answer.
-        assert_eq!(asking.answer(&key('y'), at(399)), Answer::Wait);
-        // Each input restarts the guard, a paste too.
-        assert_eq!(asking.answer(&key('n'), at(700)), Answer::Wait);
-        let paste = Input::Paste(Some("y".into()));
-        assert_eq!(asking.answer(&paste, at(1100)), Answer::Wait);
-        assert_eq!(asking.answer(&key('y'), at(1499)), Answer::Wait);
-        assert_eq!(
-            asking.answer(&key('n'), at(1899)),
-            Answer::Choose(Approval::Deny)
-        );
-        assert_eq!(
-            asking.answer(&key('y'), at(5000)),
-            Answer::Choose(Approval::AllowOnce)
-        );
-        // Other keys wait; a modifier never answers.
-        assert_eq!(asking.answer(&key('x'), at(9000)), Answer::Wait);
-        let mut alt = Key::new(Code::Char('y'));
-        alt.alt = true;
-        assert_eq!(asking.answer(&Input::Key(alt), at(20_000)), Answer::Wait);
-        // Cancel and quit need no wait.
-        assert_eq!(
-            asking.answer(&Input::Key(Key::new(Code::Esc)), at(20_001)),
-            Answer::Cancel
-        );
-        let mut control = |ch| {
-            let mut key = Key::new(Code::Char(ch));
-            key.control = true;
-            asking.answer(&Input::Key(key), at(20_002))
-        };
-        assert_eq!(control('c'), Answer::Cancel);
-        assert_eq!(control('d'), Answer::Quit);
     }
 }

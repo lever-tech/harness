@@ -14,7 +14,10 @@ use std::{
     fmt::Write as _,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const HIDE: &str = "\x1b[?25l";
@@ -27,6 +30,11 @@ const RESET: &str = "\x1b[0m";
 /// is not Enter.
 const ENTER: &str = "\x1b[?2004h\x1b[>1u";
 const LEAVE: &str = "\x1b[?2004l\x1b[<1u";
+/// Save the window title on the terminal's stack, and take it back.
+const PUSH_TITLE: &str = "\x1b[22;0t";
+const POP_TITLE: &str = "\x1b[23;0t";
+/// Whether the title is saved: popped once, though a panic restores twice.
+static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
 
 /// The terminal settings before raw mode, for every restore.
 static COOKED: OnceLock<libc::termios> = OnceLock::new();
@@ -143,29 +151,36 @@ impl Terminal {
         frame.push_str(SHOW);
         show(&frame)
     }
-    /// Hand the terminal to `program FILE` and take it back. Fails with the
-    /// program's error, `failed`, or the terminal's, which is also kept.
+    /// Hand the terminal to `program FILE` and take it back. While it runs,
+    /// `idle` is called until it returns false; each call waits a little.
+    /// Fails with the program's error, `failed`, or the terminal's, which is
+    /// also kept.
     pub(super) fn lend(
         &mut self,
         state: &mut State,
         program: &str,
         path: &Path,
         failed: &'static str,
+        mut idle: impl FnMut(&mut State) -> bool,
     ) -> Result<()> {
         let lent = self.close(state).and_then(|()| {
             restore();
             let status = cancel::Lent::install().map(|_lent| {
                 // The variable is shell text, as with git: `code --wait` works.
-                std::process::Command::new("/bin/sh")
+                let mut child = std::process::Command::new("/bin/sh")
                     .arg("-c")
                     .arg(format!("{program} \"$1\""))
                     .arg("sh")
                     .arg(path)
-                    .status()
+                    .spawn()?;
+                while child.try_wait()?.is_none() && idle(state) {}
+                child.wait()
             });
             raw()?;
-            // A sequence cut by the hand-over is not a key.
+            // A sequence cut by the hand-over is not a key, and the title is
+            // the program's again.
             self.keys.clear();
+            self.title.clear();
             status
         });
         match lent {
@@ -175,7 +190,7 @@ impl Terminal {
             }
             Ok(Ok(status)) if status.success() => Ok(()),
             Ok(Ok(status)) => Err(match status.code() {
-                Some(code) => Error::new(failed).with(Fact::Exit(code)),
+                Some(code) => Error::new(failed).with(Fact::Detail("exit", code.to_string())),
                 None => Error::new(failed),
             }),
             Ok(Err(error)) => Err(error.into()),
@@ -223,11 +238,14 @@ fn raw() -> Result<()> {
             return Err(Error::new("TerminalFailed"));
         }
     }
-    show(ENTER)
+    let saved = TITLE_SAVED.swap(true, Ordering::Relaxed);
+    show(&format!("{ENTER}{}", if saved { "" } else { PUSH_TITLE }))
 }
 /// Safe to call at any time, also from the panic hook.
 pub(super) fn restore() {
-    let _ = show(&format!("{RESET}{LEAVE}{SHOW}"));
+    let saved = TITLE_SAVED.swap(false, Ordering::Relaxed);
+    let pop = if saved { POP_TITLE } else { "" };
+    let _ = show(&format!("{RESET}{LEAVE}{pop}{SHOW}"));
     if let Some(cooked) = COOKED.get() {
         // SAFETY: the settings came from tcgetattr.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, cooked) };

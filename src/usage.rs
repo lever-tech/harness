@@ -97,7 +97,8 @@ const MEASURED_MIN_MS: u64 = 1000;
 
 /// Tokens over the milliseconds they took: timed by the server, or
 /// `measured` from the stream by the harness.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rate {
     pub tokens: u64,
     pub ms: u64,
@@ -128,7 +129,8 @@ impl Rate {
 }
 /// How fast one response went: encode reads the prompt, decode writes the
 /// reply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Speed {
     pub encode: Option<Rate>,
     pub decode: Option<Rate>,

@@ -15,7 +15,8 @@ enum Fault {
     Answer,
     /// A call to `printf x`.
     Call,
-    /// An HTTP status: 408, 429, 500, and 503 are retried; 400 and 401 are not.
+    /// An HTTP status: 408, 429, 500, and 503 are retried; 400 is not, and
+    /// 401 runs the key command again once per model call.
     Status(u16),
     /// The connection closes before a reply, or after one that is not HTTP.
     Drop,
@@ -92,14 +93,16 @@ impl Fault {
 }
 
 /// How many requests lh sends, and its exit code, by the retry rules: a
-/// retryable fault repeats the request up to `retry_max` times, and a call
-/// starts a new request with its own retries.
+/// retryable fault repeats the request up to `retry_max` times, the first 401
+/// repeats it with a new key, and a call starts a new request with its own
+/// retries.
 fn predict(faults: &[Fault], retry_max: usize) -> (usize, i32) {
-    let mut retries = 0;
+    let (mut retries, mut renewed) = (0, false);
     for (n, fault) in faults.iter().enumerate() {
         match fault {
             Fault::Answer => return (n + 1, 0),
-            Fault::Call => retries = 0,
+            Fault::Call => (retries, renewed) = (0, false),
+            Fault::Status(401) if !renewed => renewed = true,
             Fault::Status(400 | 401) | Fault::Garbage => return (n + 1, 1),
             _ if retries < retry_max => retries += 1,
             _ => return (n + 1, 1),

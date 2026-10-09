@@ -3,7 +3,7 @@
 use super::{Event, Turn};
 use crate::{
     cancel,
-    conversation::{Call, Message, OUTPUT_LIMIT, RUN_LIMIT, Status, ToolResult},
+    conversation::{Call, Message, OUTPUT_LIMIT, Skip, Status, ToolResult},
     error::{Error, Result},
     executor::{self, Run, ShellCall},
     file::Open,
@@ -20,12 +20,12 @@ impl Turn<'_, '_> {
     /// executed.
     pub(super) fn batch(&mut self, calls: &[Call], replaced: &[(String, String)]) -> Result<bool> {
         // Check the entire immutable batch before consulting policy or spawning anything.
-        let checked: Vec<_> = (calls.iter().enumerate())
-            .map(|(index, call)| {
+        let checked: Vec<_> = (calls.iter())
+            .map(|call| {
                 let why = replaced.iter().find(|(id, _)| *id == call.id);
                 match why {
                     Some((_, why)) => Err(why.clone()),
-                    None => self.prepare(index, call),
+                    None => self.prepare(call),
                 }
             })
             .collect();
@@ -48,10 +48,7 @@ impl Turn<'_, '_> {
         }
     }
     /// The call to run, or why it cannot run.
-    fn prepare(&self, index: usize, call: &Call) -> std::result::Result<ShellCall, String> {
-        if index >= RUN_LIMIT {
-            return Err(format!("more than {RUN_LIMIT} calls in one reply"));
-        }
+    fn prepare(&self, call: &Call) -> std::result::Result<ShellCall, String> {
         let args = call.arguments(!self.cfg.profile.media.is_empty())?;
         Ok(ShellCall {
             tool_call_id: call.id.clone(),
@@ -78,30 +75,22 @@ impl Turn<'_, '_> {
             decision: decision.clone(),
             approval,
         });
-        self.debug(&record);
         // Persist the exact per-call decision before any process can start.
-        self.session.append(record)?;
+        self.session.append(record.clone())?;
+        let shown = self.emit(Event::Record(record));
         let id = call.tool_call_id.clone();
         let message = match skip {
-            Some(Status::ApprovalRequired) => {
-                let event = Event::ApprovalRequired {
-                    tool_call_id: call.tool_call_id.clone(),
-                    command: call.command.clone(),
-                    cwd: call.cwd.clone(),
-                    shell: call.shell.clone(),
-                    decision: decision.clone().unwrap(),
-                };
-                stop = Some(
-                    self.emit(event)
-                        .err()
-                        .unwrap_or(Error::new("ApprovalRequired")),
-                );
-                skipped(id, Status::ApprovalRequired)
+            Some(Skip::ApprovalRequired) => {
+                stop = Some(shown.err().unwrap_or(Error::new("ApprovalRequired")));
+                skipped(id, Skip::ApprovalRequired)
             }
-            Some(status) => skipped(id, status),
+            Some(reason) => {
+                stop = stop.or(shown.err());
+                skipped(id, reason)
+            }
             None => {
                 let (message, error) = self.execute(call);
-                stop = error;
+                stop = error.or(stop).or(shown.err());
                 message
             }
         };
@@ -110,7 +99,7 @@ impl Turn<'_, '_> {
     }
     /// Record a call's result. Returns why the batch stops.
     fn answer(&mut self, message: Message) -> Result<Option<Error>> {
-        match self.record(message, None) {
+        match self.record(message) {
             Ok(()) => Ok(None),
             // Losing the UI must stop execution, but still reconcile the rest
             // of the immutable batch as not executed in the private log.
@@ -175,14 +164,14 @@ impl Turn<'_, '_> {
                 if result.status == Status::Exited && result.exit_code == Some(0) {
                     result.error = file.as_ref().and_then(|f| f.as_ref().err()).cloned();
                 }
-                let error = result.status.error();
+                let error = result.stop();
                 let mut message = Message::tool(id, result, text);
                 message.files.extend(file.and_then(std::result::Result::ok));
                 (message, error)
             }
             // Cancelled before anything was made: the call never ran.
             Err(error) if error.name() == "Cancelled" && self.claim_artifact().is_none() => {
-                (skipped(id, Status::NotRun), Some(error))
+                (skipped(id, Skip::NotRun), Some(error))
             }
             Err(error) => {
                 let result = ToolResult {
@@ -235,16 +224,16 @@ fn start(stdout: &[u8]) -> String {
 }
 
 /// A call that did not run: what the model reads says why, and what to do.
-fn skipped(id: String, status: Status) -> Message {
-    let result = ToolResult::new(status);
+fn skipped(id: String, reason: Skip) -> Message {
+    let result = ToolResult::skipped(reason);
     let mut text = result.headline();
-    let next = match status {
-        Status::Denied => {
+    let next = match reason {
+        Skip::Denied => {
             "the user's policy forbids this command: do not work around it; \
                            tell the user if the task needs it"
         }
-        Status::Declined => "do not run it another way without asking the user",
-        Status::NotRun => "the turn stopped before this call ran",
+        Skip::Declined => "do not run it another way without asking the user",
+        Skip::NotRun => "the turn stopped before this call ran",
         _ => "",
     };
     if !next.is_empty() {

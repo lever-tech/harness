@@ -154,7 +154,7 @@ impl Client {
         let proxy = self.proxies.get(&url);
         let peer = proxy.unwrap_or(&url);
         // Host and port only: a URL's path or query can hold a key.
-        let host = |url: &Url| Fact::Host(format!("{}:{}", url.host, url.port));
+        let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host, url.port));
         let mut stream = Stream::connect(peer.name(), peer.port, flag, idle, &self.clock)
             .map_err(|error| error.with(host(peer)))?;
         if url.scheme == "https" {

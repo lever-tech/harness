@@ -4,19 +4,16 @@
 use crate::{
     conversation::PROMPT_LIMIT,
     error::{Error, Result},
-    text,
+    text::{self, Texts},
 };
-use std::{
-    collections::VecDeque,
-    sync::{Mutex, MutexGuard},
-};
+use std::sync::{Mutex, MutexGuard};
 
 /// Prompts kept at once. Together they fit one prompt, so all of them can
 /// return to the prompt when a turn ends without them.
 const COUNT_LIMIT: usize = 64;
 
 #[derive(Default)]
-pub struct Queue(Mutex<VecDeque<String>>);
+pub struct Queue(Mutex<Texts<String, COUNT_LIMIT, PROMPT_LIMIT>>);
 impl Queue {
     /// Keep one prompt for the turn.
     pub fn push(&self, text: &str) -> Result<()> {
@@ -24,27 +21,26 @@ impl Queue {
             return Err(Error::new("InvalidPrompt"));
         }
         let mut queued = self.lock();
-        let bytes = queued.iter().map(String::len).sum::<usize>() + text.len();
-        if queued.len() >= COUNT_LIMIT || bytes > PROMPT_LIMIT {
+        if !queued.fits(text.len()) {
             return Err(Error::new("QueueFull"));
         }
-        queued.push_back(text.into());
+        queued.push(text.into());
         Ok(())
     }
     /// The oldest prompt, still waiting.
     pub fn first(&self) -> Option<String> {
-        self.lock().front().cloned()
+        self.lock().get(0).cloned()
     }
     /// Take the oldest prompt, once it has entered the conversation.
     pub fn pop(&self) {
-        self.lock().pop_front();
+        self.lock().pop();
     }
     /// Everything waiting, in the order it was sent.
     pub fn take(&self) -> Vec<String> {
-        self.lock().drain(..).collect()
+        self.lock().take()
     }
     /// A lock poisoned by a panic still holds whole prompts: take them.
-    fn lock(&self) -> MutexGuard<'_, VecDeque<String>> {
+    fn lock(&self) -> MutexGuard<'_, Texts<String, COUNT_LIMIT, PROMPT_LIMIT>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

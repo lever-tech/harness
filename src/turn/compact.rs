@@ -13,8 +13,10 @@ use crate::{
 impl Turn<'_, '_> {
     /// Compacts once the last response reached `compact_threshold`. `resume`
     /// sends the resume prompt so the turn goes on after the summary; without
-    /// it the summary is the turn's last word. A failure is reported and the
-    /// turn goes on; it is not retried until another response reports usage.
+    /// it the summary is the turn's last word. A failure of the compaction
+    /// itself is reported and the turn goes on; it is not retried until
+    /// another response reports usage. A cancel or a failed log write stops
+    /// the turn.
     ///
     /// Called after a batch, and once at the start of a prompt turn: a reply
     /// that ends a turn leaves no batch behind it, so the check happens one
@@ -25,16 +27,14 @@ impl Turn<'_, '_> {
         if self.compacting || !self.full() || !fresh(&self.session.history.messages) {
             return Ok(());
         }
-        match self.compact(self.compact_prompt.clone()) {
-            Ok(_) if resume => {
-                let mut message = Message::text(Role::User, self.resume_prompt.clone());
-                message.prompt = Some(Prompt::Resume);
-                self.record(message, None)
-            }
-            Ok(_) => Ok(()),
-            Err(error) if error.name() == "Cancelled" => Err(error),
-            Err(_) => Ok(()),
+        // A compaction that failed on its own was reported and changed
+        // nothing: the turn goes on.
+        if self.summarize(self.compact_prompt.clone())?.is_ok() && resume {
+            let mut message = Message::text(Role::User, self.resume_prompt.clone());
+            message.prompt = Some(Prompt::Resume);
+            self.record(message)?;
         }
+        Ok(())
     }
     /// Whether the last response's tokens reached `compact_threshold`.
     fn full(&self) -> bool {
@@ -50,53 +50,66 @@ impl Turn<'_, '_> {
         if !fresh(&self.session.history.messages) {
             return Err(Error::new("NothingToCompact"));
         }
-        self.compacting = true;
-        let result = self.summarize(prompt);
+        self.summarize(prompt)?
+    }
+    /// The inner error is a compaction that failed on its own: by its
+    /// request, with an empty summary, or on a call that needs approval. The
+    /// outer one stops the turn: a cancel, or a log that cannot be written.
+    /// Either way it was reported and changed nothing.
+    fn summarize(&mut self, prompt: String) -> Result<Result<()>> {
+        (self.compacting, self.request_failed) = (true, false);
+        let result = self.summary(prompt);
         self.compacting = false;
         result
     }
-    fn summarize(&mut self, prompt: String) -> Result<()> {
+    fn summary(&mut self, prompt: String) -> Result<Result<()>> {
         let before = self.session.history.messages.len();
         let mut message = Message::text(Role::User, prompt);
         message.prompt = Some(Prompt::Compact);
         self.emit(Event::Compacting)?;
-        let result = self
-            .record(message, None)
-            .and_then(|()| match self.steps()? {
-                Outcome::Completed => Ok(()),
-                // A call that waits for approval leaves no summary behind it.
-                Outcome::ApprovalRequired => Err(Error::new("ApprovalRequired")),
-            });
+        let result = self.record(message).and_then(|()| match self.steps()? {
+            Outcome::Completed => Ok(()),
+            // A call that waits for approval leaves no summary behind it.
+            Outcome::ApprovalRequired => Err(Error::new("ApprovalRequired")),
+        });
         let result = result.and_then(|()| {
             let messages = &self.session.history.messages;
             let start = summary(messages, before + 1).ok_or(Error::new("EmptySummary"))?;
             let mut entries = vec![Entry::Keep(0), Entry::Keep(before)];
             entries.extend((start..messages.len()).map(Entry::Keep));
             let removed = messages.len() - entries.len();
-            self.session.append(Record::Edit { messages: entries })?;
-            Ok(removed)
+            let edit = Record::Edit { messages: entries };
+            self.session.append(edit.clone())?;
+            Ok((removed, edit))
         });
         let error = match result {
-            Ok(removed) => {
+            Ok((removed, edit)) => {
+                self.emit(Event::Record(edit))?;
                 self.emit(Event::Compacted {
                     removed,
                     failure: Failure::default(),
                 })?;
-                return Ok(());
+                return Ok(Ok(()));
             }
             Err(error) => error,
         };
+        let own = !self.session.failed
+            && match error.name() {
+                "Cancelled" => false,
+                "EmptySummary" | "ApprovalRequired" => true,
+                _ => self.request_failed,
+            };
         // Back to the conversation before the prompt.
         let messages = (0..before).map(Entry::Keep).collect();
         if self.session.history.messages.len() > before {
-            self.session.append(Record::Edit { messages })?;
+            self.log(Record::Edit { messages })?;
         }
         let result = Err(error);
         self.emit(Event::Compacted {
             removed: 0,
             failure: Failure::of(&result),
         })?;
-        result
+        if own { Ok(result) } else { result.map(Ok) }
     }
 }
 

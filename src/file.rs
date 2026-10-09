@@ -9,7 +9,7 @@ use crate::{
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{self, BufRead, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -114,6 +114,15 @@ pub fn missing<T>(result: Result<T>) -> Result<Option<T>> {
         Err(error) if error.name() == "FileNotFound" => Ok(None),
         result => result.map(Some),
     }
+}
+/// The bytes up to and including the next line end, reading at most `limit`:
+/// empty at the end of input, and without the end when the input ended
+/// first or the line is longer. The one line reader of HTTP heads, SSE, and
+/// session logs.
+pub fn line(reader: &mut impl BufRead, limit: usize) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    reader.take(limit as u64).read_until(b'\n', &mut line)?;
+    Ok(line)
 }
 /// All of `reader`, failing with `InputLimit` past `limit` bytes.
 pub fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>> {

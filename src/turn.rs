@@ -17,86 +17,36 @@ use crate::{
     executor::ShellCall,
     file,
     http::Client,
-    policy::{Approval, Decision, Policy},
+    policy::{Approval, Policy},
     queue::Queue,
-    session::{Auth, Header, Meta, Record, Session},
-    usage::{Speed, Usage, UsageTotal},
-    wire::Wire,
+    session::{Auth, Header, Record, Session, Settings},
 };
-use serde::Serialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    time::Instant,
 };
 use tools::environment;
 
+pub use crate::session::Failure;
+
 /// Everything a turn reports. `--json` prints these one per line and the UI
-/// draws them. The session's debug log keeps `started`, `attempt`,
-/// `approval_required`, the compaction events, and `done` as they are, and
-/// recorded messages in short form, never their content; streamed text and
-/// warnings stay out.
+/// draws them: each record as the log keeps it, and around them what the log
+/// never keeps, streamed text, warnings, and compaction.
+// A record is the common event and lives only until it is drawn or printed,
+// so boxing it saves nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Started {
-        session: PathBuf,
-        /// The turn's number in this session, from the session's own log.
-        turn: u64,
-        continued: bool,
-        cwd: PathBuf,
-        shell: PathBuf,
-        /// Who is answering: the profile, model, effort, and wire.
-        profile: String,
-        model: String,
-        effort: Option<&'static str>,
-        wire: Wire,
-    },
-    /// Streamed text. It is final once its `assistant` message arrives.
+    /// Streamed text. It is final once its message record arrives.
     Text {
         content: String,
     },
-    /// A prompt the user sent while the turn ran, taken from the queue and
-    /// recorded where it entered the conversation.
-    User {
-        message: Message,
-    },
     Reasoning {
         content: String,
-        /// Since the turn began, when this delta arrived.
+        /// Since the attempt began, when this delta arrived.
         elapsed_ms: u64,
-    },
-    /// One HTTP exchange. `retry_ms` is set when another attempt follows;
-    /// `speed` when it succeeded. `body_sha256` is a short hash of the
-    /// request body, never its text: two requests that share a prefix share
-    /// it, so a cache hit or a prefix break is auditable.
-    Attempt {
-        attempt: u32,
-        http_status: u16,
-        #[serde(flatten)]
-        failure: Failure,
-        bytes: usize,
-        ms: u64,
-        retry_ms: Option<u64>,
-        speed: Option<Speed>,
-        body_sha256: String,
-    },
-    /// A recorded assistant message: a full answer, or the text kept from a
-    /// broken or cancelled stream (never with tool calls).
-    Assistant {
-        message: Message,
-        usage: Option<Usage>,
-    },
-    ApprovalRequired {
-        tool_call_id: String,
-        command: String,
-        cwd: PathBuf,
-        shell: PathBuf,
-        decision: Decision,
-    },
-    Tool {
-        message: Message,
     },
     Warning {
         content: String,
@@ -110,60 +60,11 @@ pub enum Event {
         #[serde(flatten)]
         failure: Failure,
     },
-    /// `totals` only in the debug log.
-    Done {
-        outcome: Option<Outcome>,
-        #[serde(flatten)]
-        failure: Failure,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        totals: Option<Totals>,
-    },
+    #[serde(untagged)]
+    Record(Record),
 }
 
-/// How an event records a failure: `error`, the name scripts match; then,
-/// for a failure, `detail`, its facts in one line, when it has any, and
-/// `at`, where in lh it was made.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct Failure {
-    pub error: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub at: Option<String>,
-}
-impl Failure {
-    pub fn of<T>(result: &Result<T>) -> Self {
-        let Err(error) = result else {
-            return Self::default();
-        };
-        Self {
-            error: Some(error.name()),
-            detail: (!error.facts().is_empty()).then(|| error.to_string()),
-            at: Some(error.location().to_string()),
-        }
-    }
-}
-
-/// One turn's totals: what it did, what it cost, and how long it took. Only
-/// the debug log writes them, on the line that ends the turn. Token counts are
-/// the recorded usage of its replies; a reply that reported none leaves a
-/// count short rather than wrong.
-#[derive(Serialize)]
-pub struct Totals {
-    /// Replies recorded in this turn.
-    replies: u64,
-    /// Calls the model asked for, run or not.
-    calls: u64,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    reasoning_tokens: u64,
-    /// Provider-reported cost, when every response reported one.
-    cost_usd: Option<f64>,
-    /// Milliseconds since the turn began.
-    ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Completed,
@@ -189,82 +90,34 @@ pub enum Task {
     Compact(Option<String>),
 }
 
+/// Run `task` in the session at `path`, named `name` if given. Every run
+/// ends with a `done` record, kept in the log once the turn began.
 pub fn run(
     cfg: &Config,
     task: &Task,
     path: &Path,
+    name: Option<&str>,
     sink: &mut Sink<'_>,
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Outcome> {
-    let policy = cfg.policy()?;
-    let header = header(cfg)?;
-    let path = file::absolute(path)?;
-    if cfg.file.allow_http {
-        (sink.emit)(Event::Warning {
-            content: "Plaintext HTTP explicitly enabled".into(),
-        })?;
-    }
-    let client = Client::new(
-        cfg.file.ca_file.as_deref(),
-        cfg.file.proxy_env,
-        clock.clone(),
-    )?;
-    let key = cfg.profile.api_key_command.as_deref();
-    let key = key
-        .map(|command| auth::command_key(command, flag, clock))
-        .transpose()?;
-    let compact_prompt = prompt(cfg, "compact", &cfg.file.compact, DEFAULT_COMPACT)?;
-    let resume_prompt = prompt(cfg, "resume", &cfg.file.resume, DEFAULT_RESUME)?;
-    if compact_prompt.is_empty() || resume_prompt.is_empty() {
-        return Err(Error::new("InvalidPrompt"));
-    }
-    cancel::check(flag)?;
-    let (mut session, created) = match task {
-        Task::Prompt(_) => Session::open(&path)?,
-        Task::Compact(_) => match Session::existing(&path) {
-            Err(error) if error.name() == "FileNotFound" => {
-                return Err(Error::new("NothingToCompact"));
-            }
-            session => (session?, false),
-        },
+    let started = clock.now();
+    let ms = || clock.since(started).as_millis() as u64;
+    let mut turn = match Turn::open(cfg, task, path, sink, flag, clock) {
+        Ok(turn) => turn,
+        Err(error) => {
+            let result = Err(error);
+            let _ = (sink.emit)(Event::Record(Record::done(&result, ms())));
+            return result;
+        }
     };
-    let shell = header.shell.clone();
-    if created {
-        session.start(header)?;
-        // When it began, and the file a :name goes in. Best effort: a
-        // session without it is simply undated and unnamed.
-        let _ = Meta::begin(&path, clock.wall_ms());
-    } else {
-        session.load(&header, flag)?;
+    let result = turn.start(task, name).map_err(|error| turn.files(error));
+    let done = Record::done(&result, ms());
+    // A turn that began ends in the log; else it is only reported.
+    if turn.session.history.open {
+        let _ = turn.session.append(done.clone());
     }
-    cancel::check(flag)?;
-    let number = session.turns();
-    let mut turn = Turn {
-        cfg,
-        client,
-        policy,
-        session,
-        path: &path,
-        shell,
-        environment: environment(std::env::vars_os(), &path, key.as_deref()),
-        key,
-        compact_prompt,
-        resume_prompt,
-        compacting: false,
-        sink,
-        flag,
-        started: clock.now(),
-        turn: number,
-        replies: 0,
-        calls: 0,
-        usage: UsageTotal::default(),
-    };
-    let result = turn
-        .start(task, !created)
-        .map_err(|error| turn.files(error));
-    // The caller reports the end; the debug log records it too, with totals.
-    turn.end(result.as_ref().ok().copied(), Failure::of(&result));
+    let _ = turn.emit(Event::Record(done));
     result
 }
 
@@ -301,6 +154,7 @@ pub fn header(cfg: &Config) -> Result<Header> {
         cwd: cfg.cwd.clone(),
         shell,
         instructions,
+        created_ms: 0,
     })
 }
 
@@ -329,7 +183,7 @@ struct Turn<'a, 'b> {
     client: Client,
     policy: Policy,
     session: Session,
-    path: &'a Path,
+    path: PathBuf,
     shell: PathBuf,
     environment: Vec<(OsString, OsString)>,
     key: Option<String>,
@@ -337,20 +191,103 @@ struct Turn<'a, 'b> {
     resume_prompt: String,
     /// A compaction is running: its own requests never start another.
     compacting: bool,
+    /// The last model call failed by its request: the network, the provider,
+    /// or what the provider sent; not lh, its log, or a cancel.
+    request_failed: bool,
     sink: &'a mut Sink<'b>,
     flag: &'a Flag,
-    started: Instant,
-    /// The turn's number in the session, stamped on every debug line.
-    turn: u64,
-    /// Assistant replies recorded in this turn.
-    replies: u64,
-    /// Tool calls the model asked for in this turn.
-    calls: u64,
-    /// Usage recorded in this turn, for its totals.
-    usage: UsageTotal,
+}
+impl<'a, 'b> Turn<'a, 'b> {
+    /// Everything a turn needs, checked, and its session open or started.
+    fn open(
+        cfg: &'a Config,
+        task: &Task,
+        path: &Path,
+        sink: &'a mut Sink<'b>,
+        flag: &'a Flag,
+        clock: &Clock,
+    ) -> Result<Self> {
+        let policy = cfg.policy()?;
+        let mut header = header(cfg)?;
+        let path = file::absolute(path)?;
+        if cfg.file.allow_http {
+            (sink.emit)(Event::Warning {
+                content: "Plaintext HTTP explicitly enabled".into(),
+            })?;
+        }
+        let client = Client::new(
+            cfg.file.ca_file.as_deref(),
+            cfg.file.proxy_env,
+            clock.clone(),
+        )?;
+        let key = cfg.profile.api_key_command.as_deref();
+        let key = key
+            .map(|command| auth::command_key(command, flag, clock))
+            .transpose()?;
+        let compact_prompt = prompt(cfg, "compact", &cfg.file.compact, DEFAULT_COMPACT)?;
+        let resume_prompt = prompt(cfg, "resume", &cfg.file.resume, DEFAULT_RESUME)?;
+        if compact_prompt.is_empty() || resume_prompt.is_empty() {
+            return Err(Error::new("InvalidPrompt"));
+        }
+        cancel::check(flag)?;
+        let (mut session, created) = match task {
+            Task::Prompt(_) => Session::open(&path)?,
+            Task::Compact(_) => match Session::existing(&path) {
+                Err(error) if error.name() == "FileNotFound" => {
+                    return Err(Error::new("NothingToCompact"));
+                }
+                session => (session?, false),
+            },
+        };
+        let shell = header.shell.clone();
+        if created {
+            header.created_ms = clock.wall_ms();
+            session.start(header)?;
+        } else {
+            session.load(&header, flag)?;
+        }
+        cancel::check(flag)?;
+        Ok(Turn {
+            cfg,
+            client,
+            policy,
+            session,
+            environment: environment(std::env::vars_os(), &path, key.as_deref()),
+            path,
+            shell,
+            key,
+            compact_prompt,
+            resume_prompt,
+            compacting: false,
+            request_failed: false,
+            sink,
+            flag,
+        })
+    }
 }
 impl Turn<'_, '_> {
-    fn start(&mut self, task: &Task, continued: bool) -> Result<Outcome> {
+    fn start(&mut self, task: &Task, name: Option<&str>) -> Result<Outcome> {
+        if self.session.history.torn {
+            (self.sink.emit)(Event::Warning {
+                content: "the log ended in a line cut short; it is dropped, \
+                          and the log as it was kept as damaged-N.jsonl"
+                    .into(),
+            })?;
+        }
+        let history = &self.session.history;
+        let name = name.map(str::to_owned);
+        let settings = Settings {
+            name: name.or_else(|| history.settings.as_ref()?.name.clone()),
+            cwd: self.cfg.cwd.clone(),
+            profile: self.cfg.name.clone(),
+            effort: self.cfg.effort,
+        };
+        let (turn, at_ms) = (history.turns + 1, self.client.clock().wall_ms());
+        self.log(Record::Started {
+            turn,
+            at_ms,
+            settings,
+        })?;
         // A process that stopped mid-batch left calls without results. Record
         // them truthfully: the first may have run, and may have an artifact.
         let pending: Vec<String> = self
@@ -370,20 +307,8 @@ impl Turn<'_, '_> {
             if let Some(artifact) = &result.artifact {
                 text += &format!("\noutput so far in {artifact}");
             }
-            self.record(Message::tool(id, result, text), None)?;
+            self.record(Message::tool(id, result, text))?;
         }
-        let (cfg, path, shell) = (self.cfg, self.path, self.shell.clone());
-        self.emit(Event::Started {
-            session: path.into(),
-            turn: self.turn,
-            continued,
-            cwd: cfg.cwd.clone(),
-            shell,
-            profile: cfg.name.clone(),
-            model: cfg.profile.model.clone(),
-            effort: cfg.profile.reasoning_effort.map(|effort| effort.label()),
-            wire: cfg.profile.wire,
-        })?;
         match task {
             Task::Prompt(prompt) => {
                 // The last response may have already filled the context, and
@@ -393,7 +318,7 @@ impl Turn<'_, '_> {
                 // tools. The resume prompt would only ask for what the user
                 // is already asking, so the turn goes on without it.
                 self.auto_compact(false)?;
-                self.record(Message::text(Role::User, prompt.clone()), None)?;
+                self.record(Message::text(Role::User, prompt.clone()))?;
                 self.steps()
             }
             Task::Compact(text) => {
@@ -418,8 +343,7 @@ impl Turn<'_, '_> {
             self.deliver()?;
             let response = self.respond()?;
             let calls = response.message.tool_calls.clone();
-            self.calls += calls.len() as u64;
-            self.record(response.message, response.usage)?;
+            self.record(response.message)?;
             if calls.is_empty() {
                 // The turn would end; a queued prompt keeps it going.
                 if self.deliver()? {
@@ -449,45 +373,23 @@ impl Turn<'_, '_> {
         // A prompt leaves the queue once it is recorded, so a failure to
         // record gives it back to the prompt instead of losing it.
         while let Some(text) = queue.first() {
-            self.record(Message::text(Role::User, text), None)?;
+            self.record(Message::text(Role::User, text))?;
             queue.pop();
             delivered = true;
-            let message = self.session.history.messages.last().unwrap().clone();
-            (self.sink.emit)(Event::User { message })?;
         }
         Ok(delivered)
     }
 
-    /// Append the message to the session, then report it.
-    fn record(&mut self, message: Message, usage: Option<Usage>) -> Result<()> {
-        self.session.append(Record::Message { message, usage })?;
-        let message = self.session.history.messages.last().unwrap().clone();
-        if message.role == Role::Assistant {
-            self.replies += 1;
-            self.usage.add(usage);
-        }
-        self.debug(&debug_line(&message, usage));
-        match message.role {
-            Role::Assistant => (self.sink.emit)(Event::Assistant { message, usage }),
-            Role::Tool => (self.sink.emit)(Event::Tool { message }),
-            _ => Ok(()),
-        }
+    fn record(&mut self, message: Message) -> Result<()> {
+        self.log(Record::Message { message })
+    }
+    /// Append the record to the session, then report it.
+    fn log(&mut self, record: Record) -> Result<()> {
+        self.session.append(record.clone())?;
+        self.emit(Event::Record(record))
     }
     fn emit(&mut self, event: Event) -> Result<()> {
-        self.debug(&event);
         (self.sink.emit)(event)
-    }
-    /// Every line says which turn and which of its replies it belongs to, so
-    /// a reader groups rounds without rescanning: `reply` counts the turn's
-    /// replies so far, and the line of a reply and of the calls it asked for
-    /// carry the same number.
-    fn debug(&mut self, value: &impl Serialize) {
-        let clock = self.client.clock();
-        let at = clock.wall_ms();
-        let (turn, reply) = (self.turn, self.replies);
-        let ms = clock.since(self.started).as_millis() as u64;
-        self.session
-            .debug(&json!({"at_ms":at,"turn":turn,"reply":reply,"turn_ms":ms,"event":value}));
     }
     /// `error`, noting the files if the provider refused the request, the
     /// request outgrew lh's limit, or a stored file is gone or changed:
@@ -505,48 +407,5 @@ impl Turn<'_, '_> {
             true => error.with(Fact::Files(self.path.to_owned())),
             false => error,
         }
-    }
-    /// Record the end of the turn: the `done` event, and its totals with it.
-    fn end(&mut self, outcome: Option<Outcome>, failure: Failure) {
-        let totals = Totals {
-            replies: self.replies,
-            calls: self.calls,
-            prompt_tokens: self.usage.prompt,
-            completion_tokens: self.usage.completion,
-            reasoning_tokens: self.usage.reasoning,
-            cost_usd: self.usage.provider_cost(),
-            ms: self.client.clock().since(self.started).as_millis() as u64,
-        };
-        self.debug(&Event::Done {
-            outcome,
-            failure,
-            totals: Some(totals),
-        });
-    }
-}
-
-/// Debug-log form of a recorded message: sizes, statuses, and what a command
-/// did, never content. A tool line carries the whole result, so a reader need
-/// not join the conversation log to see exit codes and timings.
-fn debug_line(message: &Message, usage: Option<Usage>) -> serde_json::Value {
-    let text = message.content.as_ref().map_or(0, String::len);
-    match message.role {
-        Role::Tool => {
-            let result = message.result.as_ref();
-            json!({"type":"tool",
-                "tool_call_id":message.tool_call_id,
-                "status":result.map(|r| r.status),
-                "exit_code":result.and_then(|r| r.exit_code),
-                "signal":result.and_then(|r| r.signal),
-                "output_bytes":result.map_or(0, |r| r.output_bytes),
-                "elapsed_ms":result.and_then(|r| r.elapsed_ms),
-                "artifact":result.and_then(|r| r.artifact.as_deref()),
-                "error":result.and_then(|r| r.error.as_deref()),
-                "files":message.files.len(),
-                "file_bytes":message.files.iter().map(|f| f.bytes).sum::<usize>()})
-        }
-        role => json!({"type":"message","role":role,"bytes":text,
-            "reasoning_bytes":message.reasoning.as_ref().map_or(0, String::len),
-            "tool_calls":message.tool_calls.len(),"usage":usage}),
     }
 }
