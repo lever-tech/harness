@@ -8,7 +8,7 @@ use crate::{
     executor::{self, Run, ShellCall},
     file::Open,
     media::{self, Media},
-    policy::{self, Action, Approval, Decision},
+    policy::{self, Action, Approval},
     session::{self, PolicyRecord, Record},
 };
 use std::{ffi::OsString, path::Path};
@@ -67,12 +67,12 @@ impl Turn<'_, '_> {
         } else {
             (None, None, None)
         };
-        let skip = policy::skip_reason(decision.as_ref().map(|d| d.action), approval)?;
+        let skip = policy::skip_reason(decision, approval)?;
         let record = Record::Policy(PolicyRecord {
             tool_call_id: call.tool_call_id.clone(),
             command: call.command.clone(),
             cwd: call.cwd.clone(),
-            decision: decision.clone(),
+            decision,
             approval,
         });
         // Persist the exact per-call decision before any process can start.
@@ -108,15 +108,16 @@ impl Turn<'_, '_> {
         }
     }
     /// Policy, then the approver for `ask`. Returns why the batch stops.
-    fn decide(&mut self, call: &ShellCall) -> (Option<Decision>, Option<Approval>, Option<Error>) {
+    fn decide(&mut self, call: &ShellCall) -> (Option<Action>, Option<Approval>, Option<Error>) {
         let flag = self.flag;
-        let decision = match cancel::check(flag).and_then(|()| self.policy.evaluate(&call.command))
-        {
-            Ok(decision) => decision,
-            Err(error) => return (None, None, Some(error)),
-        };
+        let (allow, deny) = (&self.cfg.file.allow, &self.cfg.file.deny);
+        let decision =
+            match cancel::check(flag).and_then(|()| policy::evaluate(&call.command, allow, deny)) {
+                Ok(decision) => decision,
+                Err(error) => return (None, None, Some(error)),
+            };
         let approve = self.sink.approve.as_mut();
-        let Some(approve) = approve.filter(|_| decision.action == Action::Ask) else {
+        let Some(approve) = approve.filter(|_| decision == Action::Ask) else {
             return (Some(decision), None, None);
         };
         let (approval, stop) = match approve(call).and_then(|c| cancel::check(flag).map(|()| c)) {
@@ -261,7 +262,7 @@ const STRIPPED: &[&str] = &[
 /// The tools' environment, from `vars`: no `*_API_KEY`, proxy, credential
 /// agent, or shell startup file, and no variable whose value is this turn's
 /// key. Only these names go: a command can still read the user's files.
-pub(super) fn environment(
+pub(crate) fn environment(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     session: &Path,
     key: Option<&str>,

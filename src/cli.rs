@@ -8,7 +8,7 @@ use crate::{
     file,
     http::Client,
     output,
-    policy::{Action, Policy},
+    policy::{self, Action},
     session::{self, Attempt, PolicyRecord, Record},
     text,
     turn::{self, Event, Failure, Outcome, Sink, Task},
@@ -38,8 +38,9 @@ const SPECS: &[(&str, &str, Handler)] = &[
         "--config FILE (--session DIR | --session-id ID) (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
     ),
-    ("policy check", "--policy FILE --command TEXT", check),
+    ("policy check", "--config FILE --command TEXT", check),
     ("auth login", "--auth-dir DIR [--config FILE]", login),
+    ("auth token", "--auth-dir DIR [--config FILE]", token),
     ("init", "[--config FILE]", init),
 ];
 /// The groups of a usage line: whether one option is required, and each
@@ -140,7 +141,7 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
 fn help(out: &mut dyn Write) -> Result<()> {
     writeln!(
         out,
-        "lh — lever harness: streaming inference, policy-checked shell commands, and private logs\n"
+        "lh — lever harness: streaming inference, rule-checked shell commands, and private logs\n"
     )?;
     for (words, usage, _) in SPECS {
         let space = if words.is_empty() { "" } else { " " };
@@ -148,7 +149,7 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. init writes a starter config. Policy matches command text; it is\nnot a sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. init writes a starter config. Command rules match leading words;\nanything lh cannot read asks. They are not a sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -232,10 +233,10 @@ fn turn_once(
                 output::json(&mut std::io::stderr(), &event)
             }
             Event::Record(Record::Policy(PolicyRecord {
-                decision: Some(decision),
+                decision: Some(Action::Ask),
                 approval: None,
                 ..
-            })) if decision.action == Action::Ask => output::json(&mut std::io::stderr(), &event),
+            })) => output::json(&mut std::io::stderr(), &event),
             _ => Ok(()),
         }
     };
@@ -367,15 +368,29 @@ fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
         _ => Ok(None),
     }
 }
+/// A client with the proxy and CA of the configuration `--config` names.
+fn client(invocation: &Invocation<'_>) -> Result<Client> {
+    let file = invocation
+        .get("config")
+        .map(|path| Config::file(Path::new(path)));
+    let (ca, proxy_env) = file
+        .transpose()?
+        .map_or((None, false), |f| (f.ca_file, f.proxy_env));
+    Client::new(ca.as_deref(), proxy_env, Clock::from_env())
+}
+/// `auth token`: a fresh ChatGPT access token, for `api_key_command`.
+fn token(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let _signals = Signals::install()?;
+    let dir = Path::new(invocation.required("auth-dir"));
+    let token = auth::chatgpt::credential(&client(invocation)?, dir, &cancel::CANCELLED)?;
+    writeln!(out, "{token}")?;
+    out.flush()?;
+    Ok(0)
+}
 fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
-    // The configuration's proxy and CA reach login too.
-    let (ca, proxy_env) = match invocation.get("config") {
-        Some(path) => Config::transport(Path::new(path))?,
-        None => (None, false),
-    };
     auth::chatgpt::login(
-        &Client::new(ca.as_deref(), proxy_env, Clock::from_env())?,
+        &client(invocation)?,
         Path::new(invocation.required("auth-dir")),
         out,
         &cancel::CANCELLED,
@@ -397,11 +412,12 @@ fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 /// `policy check`: exit 0 for allow, 3 for deny, 4 for ask.
 fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let path = invocation.required("policy");
-    let decision = Policy::load(Path::new(path))?.evaluate(invocation.required("command"))?;
+    let path = invocation.required("config");
+    let file = Config::file(Path::new(path))?;
+    let decision = policy::evaluate(invocation.required("command"), &file.allow, &file.deny)?;
     let report = json!({"version":1,"type":"policy","source":path,"decision":decision});
     output::json(out, &report)?;
-    Ok(match decision.action {
+    Ok(match decision {
         Action::Allow => 0,
         Action::Deny => 3,
         Action::Ask => 4,
@@ -412,12 +428,11 @@ fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         Some(path) => file::absolute(path)?,
         None => Paths::discover()?.config,
     };
-    let policy = config::init(&path)?;
+    config::init(&path)?;
     writeln!(
         out,
-        "Wrote {} and {}.\nNext: set the model and api_key_command in the config.",
-        path.display(),
-        policy.display()
+        "Wrote {}.\nNext: set the model and api_key_command in the config.",
+        path.display()
     )?;
     out.flush()?;
     Ok(0)
@@ -485,6 +500,8 @@ mod tests {
             "run --config x --session s --prompt a --effort maximum",
             "auth login",
             "auth login --method device",
+            "auth token",
+            "policy check --policy p --command ls",
             "init --profile p",
             "init extra",
             "session inspect",
@@ -503,6 +520,8 @@ mod tests {
             ("--profile p", ""),
             ("auth login --auth-dir x", "auth login"),
             ("auth login --auth-dir x --config c", "auth login"),
+            ("auth token --auth-dir x", "auth token"),
+            ("policy check --config c --command ls", "policy check"),
             ("init", "init"),
             ("init --config x.json", "init"),
             ("--effort high", ""),

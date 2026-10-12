@@ -325,7 +325,6 @@ pub fn config(value: Value) -> Value {
         "model",
         "wire",
         "api_key_command",
-        "auth_dir",
         "max_tokens",
         "reasoning_effort",
         "reasoning_efforts",

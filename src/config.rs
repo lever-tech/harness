@@ -6,6 +6,7 @@ use crate::{
     http::Url,
     json,
     media::Kind,
+    policy::Rule,
     text,
     usage::Cost,
     wire::{Effort, Wire},
@@ -20,9 +21,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 /// Bytes of a configuration file.
 const LIMIT: usize = 1024 * 1024;
+/// Rules in `allow`, and in `deny`.
+const RULES: usize = 256;
 
 /// A whole number in `MIN..=MAX`, `DEF` when absent. Out of range fails the
 /// parse, so the error quotes the line.
@@ -122,7 +124,6 @@ pub struct Profile {
     pub wire: Wire,
     /// A shell command that prints the API key, run once per turn.
     pub api_key_command: Option<String>,
-    pub auth_dir: Option<PathBuf>,
     /// Output cap. The provider is the authority on its own ceiling and names
     /// it in a 400, so only zero and values past `u32` fail here.
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
@@ -154,15 +155,15 @@ pub struct File {
     /// than one profile.
     pub default: Option<String>,
     pub profiles: BTreeMap<String, Profile>,
-    pub instructions: Option<PathBuf>,
-    /// The compaction prompt; unset uses the built-in one.
-    pub compact: Option<PathBuf>,
-    /// The prompt that goes on with a turn a compaction cut; unset uses the
-    /// built-in one.
-    pub resume: Option<PathBuf>,
     /// Dirs and files a `$name` in the prompt reads on Tab; unset lists none.
+    /// Ones called `instructions`, `compact` and `resume` replace those prompts.
     pub snippets: Option<Vec<PathBuf>>,
-    pub policy: Option<PathBuf>,
+    /// Commands that run without asking, as word prefixes like `git status`.
+    #[serde(default)]
+    pub allow: Vec<Rule>,
+    /// Commands that never run; deny wins over allow and over approval.
+    #[serde(default)]
+    pub deny: Vec<Rule>,
     /// Unset means the directory harness starts in.
     pub cwd: Option<PathBuf>,
     pub shell: Option<PathBuf>,
@@ -212,17 +213,6 @@ impl Profile {
     /// One credential source, and no key over plaintext HTTP unless allowed.
     fn validate_auth(&self, file: &File) -> Result<()> {
         let url = endpoint_url(&self.endpoint).map_err(|e| e.field("endpoint"))?;
-        if self.auth_dir.is_some()
-            && (self.wire != Wire::OpenaiResponses
-                || self.endpoint != CODEX_ENDPOINT
-                || self.api_key_command.is_some()
-                || file.allow_http
-                || file.allow_http_credentials
-                || self.max_tokens.is_some()
-                || self.extra_body.is_some())
-        {
-            return Err(Error::new("InvalidOAuthConfig").field("auth_dir"));
-        }
         if url.scheme == "http" {
             if !file.allow_http {
                 return Err(Error::new("InvalidTransport").field("endpoint"));
@@ -265,15 +255,15 @@ impl Config {
         Self::read(path, profile, Fallback::Strict)
     }
 
-    /// The file's `ca_file` and `proxy_env` alone, for a command that needs
-    /// no profile.
-    pub fn transport(path: &Path) -> Result<(Option<PathBuf>, bool)> {
+    /// The file alone, with `ca_file` resolved, for a command that needs no
+    /// profile.
+    pub fn file(path: &Path) -> Result<File> {
         let path = absolute(path)?;
-        let file = open(&path)?;
-        let ca = (file.ca_file.map(|ca| resolve(base(&path)?, &ca)))
-            .transpose()
-            .map_err(|error| error.field("ca_file").path(&path))?;
-        Ok((ca, file.proxy_env))
+        let mut file = open(&path)?;
+        if let Some(ca) = &mut file.ca_file {
+            *ca = resolve(base(&path)?, ca).map_err(|e| e.field("ca_file").path(&path))?;
+        }
+        Ok(file)
     }
 
     /// The UI's start, where a file with no default and several profiles
@@ -284,17 +274,6 @@ impl Config {
         Self::read(path, profile, Fallback::Ui(remembered))
     }
 
-    /// Merge the selected profile with the shared settings. `path` is where
-    /// the file was read; relative paths resolve against its directory.
-    pub fn from_file(file: File, profile: Option<&str>, path: &Path) -> Result<Self> {
-        Self::merge(file, profile, Fallback::Strict, path)
-    }
-
-    /// `error`, naming `field` of this file as where its path came from.
-    pub fn named(&self, field: &'static str, error: Error) -> Error {
-        error.field(field).path(&self.path)
-    }
-
     /// The file at `path`, merged; any error names the file.
     fn read(path: &Path, profile: Option<&str>, fallback: Fallback<'_>) -> Result<Self> {
         let path = absolute(path)?;
@@ -302,6 +281,8 @@ impl Config {
         merged.map_err(|error| error.path(&path))
     }
 
+    /// Merge the selected profile with the shared settings. `path` is where
+    /// the file was read; relative paths resolve against its directory.
     fn merge(
         file: File,
         profile: Option<&str>,
@@ -333,11 +314,6 @@ impl Config {
         config.validate()?;
         let snippets = config.file.snippets.iter_mut().flatten();
         for (field, path) in [
-            ("auth_dir", config.profile.auth_dir.as_mut()),
-            ("instructions", config.file.instructions.as_mut()),
-            ("compact", config.file.compact.as_mut()),
-            ("resume", config.file.resume.as_mut()),
-            ("policy", config.file.policy.as_mut()),
             ("shell", config.file.shell.as_mut()),
             ("ca_file", config.file.ca_file.as_mut()),
         ]
@@ -384,13 +360,6 @@ impl Config {
             return Err(Error::new("InvalidExtraBody"));
         }
         Ok(())
-    }
-
-    pub fn policy(&self) -> Result<crate::policy::Policy> {
-        let Some(path) = &self.file.policy else {
-            return Err(Error::new("MissingPolicy").path(&self.path));
-        };
-        crate::policy::Policy::load(path).map_err(|error| self.named("policy", error))
     }
 
     /// Effort values this profile offers: its allowlist, else the full
@@ -489,42 +458,41 @@ const TEMPLATE: &str = r##"// lh configuration: JSON plus whole-line // comments
     }
     // ChatGPT subscription: lh auth login --auth-dir DIR, then
     // "chatgpt": {"endpoint": "https://chatgpt.com/backend-api/codex/responses",
-    //   "wire": "openai_responses", "auth_dir": "DIR", "model": "MODEL",
+    //   "wire": "openai_responses", "model": "MODEL",
+    //   "api_key_command": "lh auth token --auth-dir DIR",
     //   "media": ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]}
   },
   // With several profiles, "default" names the one used without --profile.
   // UI colors, each "default", a palette number 0-255, or "#rrggbb":
   // "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3},
   // Tab on a $word in the prompt inserts a snippet file from these paths,
-  // in order; relative paths resolve against this file.
+  // in order, or what it prints if executable; relative paths resolve against
+  // this file. Files named instructions, compact and resume replace those prompts.
   // "snippets": ["snippets", "extra.md"],
-  // Shell commands are checked against this policy; it starts ask-only.
-  "policy": "policy.json"
+  // Commands that start with these words run without asking, e.g.
+  // ["git status", "ls"], or never run; everything else asks.
+  "allow": [],
+  "deny": []
 }
 "##;
 
-/// Write a starter configuration and an ask-only policy beside it. Existing
-/// files are never replaced; either one existing writes nothing.
-pub fn init(path: &Path) -> Result<PathBuf> {
+/// Write a starter configuration, never replacing a file.
+pub fn init(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
-    let policy = parent.join("policy.json");
-    for path in [path, &policy] {
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(Error::new("PathAlreadyExists"));
-        }
-    }
     crate::file::create_dir(parent)?;
-    let ask = b"{\"version\": 1, \"fallback\": \"ask\", \"fragments\": []}\n";
-    crate::file::create_file(&policy, ask)?;
-    crate::file::create_file(path, TEMPLATE.as_bytes())?;
-    Ok(policy)
+    crate::file::create_file(path, TEMPLATE.as_bytes())
 }
 
 /// The file at `path`. A mistake quotes its line: configuration holds no
 /// secret.
 fn open(path: &Path) -> Result<File> {
     let bytes = read(path, LIMIT)?;
-    json::document(&uncomment(&bytes)).map_err(|error| error.quote(&bytes).path(path))
+    let file: File =
+        (json::document(&uncomment(&bytes))).map_err(|error| error.quote(&bytes).path(path))?;
+    if file.allow.len() > RULES || file.deny.len() > RULES {
+        return Err(Error::new("RuleLimit").path(path));
+    }
+    Ok(file)
 }
 /// The directory of the file at `path`, which its relative paths resolve
 /// against.
@@ -607,9 +575,10 @@ mod tests {
     use serde_json::json;
 
     fn config(value: Value) -> Result<Config> {
-        Config::from_file(
+        Config::merge(
             serde_json::from_value(value).map_err(|_| Error::new("InvalidJson"))?,
             None,
+            Fallback::Strict,
             Path::new("/tmp/config.json"),
         )
     }
@@ -653,9 +622,10 @@ mod tests {
                 "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
             },
         });
-        let selected = Config::from_file(
+        let selected = Config::merge(
             serde_json::from_value(file.clone()).unwrap(),
             Some("first"),
+            Fallback::Strict,
             Path::new("/tmp/config.json"),
         )
         .unwrap();
@@ -790,10 +760,15 @@ mod tests {
         });
         let choose = |profile: Option<&str>| {
             let file = serde_json::from_value(file.clone()).unwrap();
-            Config::from_file(file, profile, Path::new("/tmp/config.json"))
-                .err()
-                .unwrap()
-                .name()
+            Config::merge(
+                file,
+                profile,
+                Fallback::Strict,
+                Path::new("/tmp/config.json"),
+            )
+            .err()
+            .unwrap()
+            .name()
         };
         assert_eq!(choose(Some("three")), "UnknownProfile");
         assert_eq!(choose(Some("bad name")), "UnknownProfile");
@@ -822,7 +797,8 @@ mod tests {
             let mut profiles = serde_json::Map::new();
             profiles.insert(name.to_owned(), one.clone());
             let file = serde_json::from_value(json!({"profiles": profiles})).unwrap();
-            Config::from_file(file, None, Path::new("/tmp/config.json")).map(|config| config.name)
+            Config::merge(file, None, Fallback::Strict, Path::new("/tmp/config.json"))
+                .map(|config| config.name)
         };
         for name in [
             "GLM 5.3 Flash",
@@ -868,8 +844,6 @@ mod tests {
                 .extend(rates.as_object().unwrap().clone());
             json!({"cost": cost})
         };
-        let oauth = json!({"endpoint": CODEX_ENDPOINT, "wire": "openai_responses",
-            "auth_dir": "/tmp/auth", "extra_body": {"provider": {}}});
         config(profile(extra(json!({})))).unwrap();
         let bytes = |n: u32| json!({"command_output_bytes": n});
         assert_eq!(
@@ -909,7 +883,6 @@ mod tests {
             (extra(json!({"key": "x".repeat(5000)})), "InvalidExtraBody"),
             (responses(json!({"input": []})), "InvalidExtraBody"),
             (responses(json!({"reasoning": {}})), "InvalidExtraBody"),
-            (oauth, "InvalidOAuthConfig"),
             (json!({"reasoning_effort": "extreme"}), "InvalidJson"),
             (
                 json!({"reasoning_efforts": ["low", "low"]}),
@@ -1041,13 +1014,13 @@ mod tests {
             },
             "allow_http": true,
             "allow_http_credentials": true,
-            "policy": "policy.json",
+            "allow": ["git status", "'my tool'"],
         }))
         .unwrap();
         assert_eq!(cfg.name, "https");
         assert!(cfg.file.allow_http);
         assert!(cfg.file.allow_http_credentials);
-        assert_eq!(cfg.file.policy, Some(PathBuf::from("/tmp/policy.json")));
+        assert_eq!(cfg.file.allow.len(), 2);
         let file = json!({
             "profiles": {
                 "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_command": "printenv KEY"},
@@ -1055,7 +1028,13 @@ mod tests {
             },
         });
         let file = serde_json::from_value(file).unwrap();
-        let cfg = Config::from_file(file, Some("a"), Path::new("/tmp/config.json")).unwrap();
+        let cfg = Config::merge(
+            file,
+            Some("a"),
+            Fallback::Strict,
+            Path::new("/tmp/config.json"),
+        )
+        .unwrap();
         assert_eq!(cfg.profile.api_key_command.as_deref(), Some("printenv KEY"));
     }
 
@@ -1089,14 +1068,13 @@ mod tests {
     fn init_template_loads_and_defaults_cwd_to_the_start_directory() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("lh/config.json");
-        let policy = init(&path).unwrap();
+        init(&path).unwrap();
         assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
         let cfg = Config::load(&path, None).unwrap();
         assert_eq!(cfg.name, "main");
         assert!(cfg.profile.api_key_command.is_some());
-        assert_eq!(cfg.file.policy.as_deref(), Some(policy.as_path()));
+        assert!(cfg.file.allow.is_empty() && cfg.file.deny.is_empty());
         assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
-        crate::policy::Policy::new(&read(&policy, 1024).unwrap()).unwrap();
     }
 
     #[test]
@@ -1108,22 +1086,17 @@ mod tests {
             br#"{"ca_file": "ca.pem", "proxy_env": true, "profiles": {}}"#,
         )
         .unwrap();
-        let (ca, proxy_env) = Config::transport(&path).unwrap();
-        assert_eq!(ca, Some(tmp.path().join("ca.pem")));
-        assert!(proxy_env);
+        let file = Config::file(&path).unwrap();
+        assert_eq!(file.ca_file, Some(tmp.path().join("ca.pem")));
+        assert!(file.proxy_env);
     }
 
     #[test]
     fn explicit_cwd_is_relative_to_the_file() {
         let mut file = profile(json!({"context_tokens": 200_000, "compact_threshold": 150_000}));
         file["cwd"] = json!(".");
-        file["compact"] = json!("compact.md");
         let cfg = config(file.clone()).unwrap();
         assert_eq!(cfg.profile.context_tokens, Some(Int(200_000)));
-        assert_eq!(
-            cfg.file.compact.as_deref(),
-            Some(Path::new("/tmp/compact.md"))
-        );
         assert_eq!(cfg.cwd, Path::new("/tmp"));
         file["cwd"] = json!("");
         assert_eq!(error(file), "InvalidConfig");
@@ -1248,18 +1221,19 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_or_directory_names_the_field_that_named_it() {
+    fn a_bad_rule_or_missing_directory_names_where() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.json");
         let shown = crate::error::home(&path);
         let mut file = profile(json!({}));
-        file["policy"] = json!("rules.json");
+        file["deny"] = json!(["git push", "ls > f"]);
         std::fs::write(&path, file.to_string()).unwrap();
-        let error = Config::load(&path, None).unwrap().policy().err().unwrap();
-        assert_eq!(error.name(), "FileNotFound");
-        let policy = crate::error::home(&tmp.path().join("rules.json"));
-        let lines = format!("\n  path: {policy}\n  in: field `policy` of {shown}");
-        assert!(error.report(false).ends_with(&lines), "{error}");
+        let error = Config::load(&path, None).err().unwrap();
+        assert!(error.to_string().contains("InvalidRule"), "{error}");
+        file["deny"] = json!(vec!["ls"; RULES + 1]);
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(Config::load(&path, None).err().unwrap().name(), "RuleLimit");
+        file["deny"] = json!(vec!["ls"; RULES]);
         file["cwd"] = json!("gone");
         std::fs::write(&path, file.to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();

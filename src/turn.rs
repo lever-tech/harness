@@ -17,16 +17,16 @@ use crate::{
     executor::ShellCall,
     file,
     http::Client,
-    policy::{Approval, Policy},
+    policy::Approval,
     queue::Queue,
-    session::{Auth, Header, Record, Session, Settings},
+    session::{Header, Record, Session, Settings},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-use tools::environment;
+pub(crate) use tools::environment;
 
 pub use crate::session::Failure;
 
@@ -123,12 +123,7 @@ pub fn run(
 
 /// The same identity is used for read-only UI history and turn execution.
 pub fn header(cfg: &Config) -> Result<Header> {
-    let instructions = prompt(
-        cfg,
-        "instructions",
-        &cfg.file.instructions,
-        DEFAULT_INSTRUCTIONS,
-    )?;
+    let instructions = prompt(cfg, "instructions", DEFAULT_INSTRUCTIONS)?;
     let shell = cfg.file.shell.clone().unwrap_or_else(|| {
         if Path::new("/bin/bash").is_file() {
             "/bin/bash".into()
@@ -139,7 +134,7 @@ pub fn header(cfg: &Config) -> Result<Header> {
     if !shell.is_file() {
         let error = Error::new("InvalidShell").path(&shell);
         return Err(match cfg.file.shell {
-            Some(_) => cfg.named("shell", error),
+            Some(_) => error.field("shell").path(&cfg.path),
             None => error,
         });
     }
@@ -147,10 +142,6 @@ pub fn header(cfg: &Config) -> Result<Header> {
         endpoint: cfg.profile.endpoint.clone(),
         model: cfg.profile.model.clone(),
         wire: cfg.profile.wire,
-        auth_mode: match cfg.profile.auth_dir {
-            Some(_) => Auth::Chatgpt,
-            None => Auth::External,
-        },
         cwd: cfg.cwd.clone(),
         shell,
         instructions,
@@ -158,30 +149,30 @@ pub fn header(cfg: &Config) -> Result<Header> {
     })
 }
 
-/// The prompts used when the config names no file.
+/// The prompts used when no snippet has their name.
 const DEFAULT_INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
 const DEFAULT_COMPACT: &str = include_str!("prompts/compact.md");
 const DEFAULT_RESUME: &str = include_str!("prompts/resume.md");
-/// The text of the prompt file at `path`, else the default.
-/// The prompt file at `path`, which the configuration's `field` names, else
-/// `default`.
-fn prompt(
-    cfg: &Config,
-    field: &'static str,
-    path: &Option<PathBuf>,
-    default: &str,
-) -> Result<String> {
-    let Some(path) = path else {
+/// The first snippet file called `name`, else `default`. One that is
+/// executable runs only on the user's Tab, so here it fails.
+fn prompt(cfg: &Config, name: &str, default: &str) -> Result<String> {
+    let entries = cfg.file.snippets.iter().flatten();
+    let mut paths = entries.map(|entry| match entry.is_dir() {
+        true => entry.join(name),
+        false => entry.clone(),
+    });
+    let Some(path) = paths.find(|path| path.is_file() && path.ends_with(name)) else {
         return Ok(default.into());
     };
-    let bytes = file::read(path, PROMPT_LIMIT).map_err(|error| cfg.named(field, error))?;
-    String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
+    if file::executable(&path) {
+        return Err(Error::new("ExecutableSnippet").path(&path));
+    }
+    Ok(String::from_utf8(file::read(&path, PROMPT_LIMIT)?).unwrap_or_default())
 }
 
 struct Turn<'a, 'b> {
     cfg: &'a Config,
     client: Client,
-    policy: Policy,
     session: Session,
     path: PathBuf,
     shell: PathBuf,
@@ -207,7 +198,6 @@ impl<'a, 'b> Turn<'a, 'b> {
         flag: &'a Flag,
         clock: &Clock,
     ) -> Result<Self> {
-        let policy = cfg.policy()?;
         let mut header = header(cfg)?;
         let path = file::absolute(path)?;
         if cfg.file.allow_http {
@@ -224,8 +214,8 @@ impl<'a, 'b> Turn<'a, 'b> {
         let key = key
             .map(|command| auth::command_key(command, flag, clock))
             .transpose()?;
-        let compact_prompt = prompt(cfg, "compact", &cfg.file.compact, DEFAULT_COMPACT)?;
-        let resume_prompt = prompt(cfg, "resume", &cfg.file.resume, DEFAULT_RESUME)?;
+        let compact_prompt = prompt(cfg, "compact", DEFAULT_COMPACT)?;
+        let resume_prompt = prompt(cfg, "resume", DEFAULT_RESUME)?;
         if compact_prompt.is_empty() || resume_prompt.is_empty() {
             return Err(Error::new("InvalidPrompt"));
         }
@@ -250,7 +240,6 @@ impl<'a, 'b> Turn<'a, 'b> {
         Ok(Turn {
             cfg,
             client,
-            policy,
             session,
             environment: environment(std::env::vars_os(), &path, key.as_deref()),
             path,

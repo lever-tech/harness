@@ -18,6 +18,7 @@ use crate::{
     clock::Clock,
     config::{self, Config, Paths},
     error::{Error, Result, home},
+    executor,
     file::{self, Directory},
     media::{self, Media},
     queue::Queue,
@@ -26,7 +27,7 @@ use crate::{
     wire::Effort,
 };
 use command::Command;
-use input::Input;
+use input::{Code, Input, Key};
 use line::plural;
 use state::{Action, Meta, State};
 use std::{
@@ -40,6 +41,11 @@ use worker::{Message, Worker};
 
 /// Resumable sessions listed by `:resume`. Older ones are counted, not read.
 const SESSION_LIMIT: usize = 64;
+/// Stops a running snippet.
+const CTRL_C: Key = Key {
+    control: true,
+    ..Key::new(Code::Char('c'))
+};
 
 fn meta(cfg: &Config, name: Option<&str>) -> Meta {
     let mut head = vec![cfg.name.clone()];
@@ -116,21 +122,8 @@ pub fn run(
         Some(path) => crate::file::absolute(path)?,
         None => fresh(&paths.sessions)?,
     };
-    let mut ui = Ui {
-        cfg: cfg.clone(),
-        config_path,
-        sessions: &paths.sessions,
-        name: None,
-        settled: None,
-        path: PathBuf::new(),
-        listing: Vec::new(),
-        state: State::new(Meta::default(), clock.clone()),
-        worker: None,
-        queue: Arc::new(Queue::default()),
-        opened: false,
-        clock,
-    };
-    // Check the session and policy before raw mode, even before the first
+    let mut ui = Ui::new(cfg.clone(), config_path, &paths.sessions, clock);
+    // Check the session and prompts before raw mode, even before the first
     // prompt.
     ui.open(cfg, path, name)?;
     // Restore before the ordinary panic reporter prints. The hook is
@@ -196,7 +189,23 @@ pub(crate) fn quote(word: &str) -> String {
     }
 }
 
-impl Ui<'_> {
+impl<'a> Ui<'a> {
+    fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
+        Ui {
+            cfg,
+            config_path,
+            sessions,
+            name: None,
+            settled: None,
+            path: PathBuf::new(),
+            listing: Vec::new(),
+            state: State::new(Meta::default(), clock.clone()),
+            worker: None,
+            queue: Arc::new(Queue::default()),
+            opened: false,
+            clock,
+        }
+    }
     /// The command that reopens this session with the same profile and model.
     fn resume_command(&self, default_config: &Path) -> String {
         let mut words = vec!["lh".to_owned()];
@@ -221,6 +230,8 @@ impl Ui<'_> {
         let mut term = Terminal::enter(self.cfg.file.colors)?;
         let result = self.interact(&mut term);
         self.worker = None;
+        // A setting changed while a turn ran is kept on quit too.
+        self.settle();
         term.close(&mut self.state)?;
         result
     }
@@ -277,10 +288,42 @@ impl Ui<'_> {
             },
             Action::Run(command) => return Ok(self.run(command, term)),
             Action::Edit => self.edit(term),
+            Action::Snippet(start, path, room) => {
+                let text = snippet::text(&path, room, || self.output(&path, room, term));
+                self.state.insert(start, text);
+            }
             Action::Cancel => self.cancel(),
             Action::Quit => return Ok(true),
         }
         Ok(false)
+    }
+    /// What the executable snippet at `path` prints: run as a shell call is,
+    /// in the working directory with the tools' environment and time limit.
+    /// A turn goes on meanwhile; Ctrl-C stops the snippet.
+    fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
+        let mut command = std::process::Command::new(path);
+        command.current_dir(&self.cfg.cwd).env_clear();
+        command.envs(turn::environment(std::env::vars_os(), &self.path, None));
+        let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
+        let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
+        self.state.message = "running the snippet; Ctrl-C stops it".into();
+        term.draw(&mut self.state)?;
+        std::thread::scope(|scope| {
+            let bounds = (limit, timeout);
+            let run = scope
+                .spawn(move || executor::output(command, bounds, "SnippetFailed", flag, &clock));
+            while !run.is_finished() {
+                self.worker
+                    .as_mut()
+                    .map(|worker| worker.idle(&mut self.state));
+                let key = term.keys.read(Duration::from_millis(16));
+                let stop = key.map_or(true, |key| key == Some(Input::Key(CTRL_C)));
+                if stop || cancel::check(&cancel::CANCELLED).is_err() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            run.join().unwrap_or(Err(Error::new("SnippetFailed")))
+        })
     }
     fn start(&mut self, task: Task) -> Result<()> {
         let worker = Worker::start(
@@ -565,7 +608,6 @@ impl Ui<'_> {
             turn::header(&cfg)?;
             session::History::default()
         };
-        cfg.policy()?;
         Ok(Opened {
             cfg,
             path,
@@ -812,5 +854,364 @@ mod tests {
         for (path, kinds, why) in cases {
             assert_eq!(super::attach(path, &cwd, kinds, &session).unwrap_err(), why);
         }
+    }
+
+    // What commands and turns do to the session, without a terminal: keys go
+    // through `State` and `act` as they do on screen.
+    use super::*;
+    use crate::test_support::{Captured, HANG, Peer, call, events, records, response, tempdir};
+    use serde_json::{Value, json};
+    use std::{fs, sync::mpsc, time::Instant};
+
+    /// A reply with `text`, and a call to `command` if given.
+    fn reply(text: &str, command: Option<&str>, usage: Value) -> Vec<u8> {
+        let mut delta = json!({ "content": text });
+        if let Some(command) = command {
+            delta["tool_calls"] = json!([call(0, "call-0", command)]);
+        }
+        let reason = if command.is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let choice = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+        let usage = json!({"choices":[],"usage":usage});
+        response(&(events(&[choice, usage]) + "data: [DONE]\n\n"))
+    }
+    fn text(text: &str) -> Vec<u8> {
+        let usage = json!({"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100});
+        reply(text, None, usage)
+    }
+    fn calls(command: &str) -> Vec<u8> {
+        reply(
+            "",
+            Some(command),
+            json!({"prompt_tokens":1,"completion_tokens":1}),
+        )
+    }
+    /// A config with profiles `fixture` (the default) and `other`, both at
+    /// `url`, and a `sub` directory. Returns the config and sessions paths.
+    fn setup(root: &Path, url: &str, snippets: &[PathBuf]) -> (PathBuf, PathBuf) {
+        let endpoint = format!("{url}/model");
+        let file = json!({
+            "default": "fixture",
+            "profiles": {
+                "fixture": {"endpoint": endpoint, "model": "fixture", "reasoning_effort": "high",
+                            "reasoning_efforts": ["default", "low", "high"]},
+                "other": {"endpoint": endpoint, "model": "other"}
+            },
+            "allow_http": true, "cwd": root, "allow": ["pwd", "true"], "snippets": snippets
+        });
+        crate::test_support::write(&root.join("config.json"), file);
+        fs::create_dir(root.join("sub")).unwrap();
+        (root.join("config.json"), root.join("sessions"))
+    }
+    fn body(request: &Captured) -> String {
+        String::from_utf8_lossy(&request.body).into_owned()
+    }
+    fn log(session: &Path) -> Vec<Value> {
+        records(&session.join("conversation.jsonl"))
+    }
+    /// The settings a session's log holds last.
+    fn settings(session: &Path) -> Value {
+        let log = log(session).into_iter().rev();
+        (log.filter_map(|r| match r["type"].as_str() {
+            Some("settings") => Some(r),
+            Some("started") => Some(r["settings"].clone()),
+            _ => None,
+        }))
+        .next()
+        .unwrap()
+    }
+    fn count(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+    fn id8(session: &Path) -> String {
+        short(&session.file_name().unwrap().to_string_lossy())
+    }
+    impl<'a> Ui<'a> {
+        fn test(
+            config: &'a Path,
+            sessions: &'a Path,
+            path: Option<&Path>,
+            name: Option<&str>,
+        ) -> Self {
+            let cfg = Config::load(config, None).unwrap();
+            let mut ui = Ui::new(cfg.clone(), config, sessions, Clock::test(None));
+            ui.state.width = 1000;
+            let path = path.map_or_else(|| fresh(sessions).unwrap(), Path::to_owned);
+            ui.open(cfg, path, name.map(str::to_owned)).unwrap();
+            ui
+        }
+        /// Type `line` and press Enter.
+        fn key(&mut self, line: &str) {
+            self.state.prompt.set(line.into());
+            let action = self.state.key(Key::new(Code::Enter));
+            assert!(!self.act(action, &mut terminal::tests::quiet()).unwrap());
+        }
+        /// `key`, then what it showed once the turn it started is over.
+        fn enter(&mut self, line: &str) -> String {
+            self.key(line);
+            self.pump(|ui| ui.worker.is_none().then_some(()));
+            self.shown()
+        }
+        /// The lines printed since last asked, and the status message.
+        fn shown(&mut self) -> String {
+            let lines = self.state.take().into_iter().map(|line| line.text() + "\n");
+            lines.collect::<String>() + &std::mem::take(&mut self.state.message)
+        }
+        /// Take the turn's events until `done` says so.
+        fn pump<T>(&mut self, mut done: impl FnMut(&mut Self) -> Option<T>) -> T {
+            let deadline = Instant::now() + HANG;
+            loop {
+                self.drain(&mut terminal::tests::quiet()).unwrap();
+                if let Some(value) = done(self) {
+                    return value;
+                }
+                assert!(Instant::now() < deadline, "the turn never got there");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_change_in_place_and_a_new_session_records_them_at_its_first_turn() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![calls("pwd"), text("a"), text("b"), text("c")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let sub = tmp.path().join("sub");
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        // Refused changes change nothing, and say why.
+        let before = ui.settings();
+        let gone = format!("path {}", home(&tmp.path().join("gone")));
+        for (line, error) in [
+            (":name .hidden", "InvalidName"),
+            (":cd sub", "InvalidPath"),
+            (":cd ./gone", "InvalidDirectory"),
+            (":effort max", "InvalidEffort"),
+        ] {
+            let shown = ui.enter(line);
+            assert!(shown.ends_with(error), "{line}: {shown}");
+            assert_eq!(line.ends_with("gone"), shown.contains(&gone), "{shown}");
+        }
+        assert_eq!(ui.settings(), before);
+        // Before the first turn they wait, unwritten.
+        assert_eq!(ui.enter(":name parser"), "name parser\n");
+        assert_eq!(ui.enter(":name .hidden"), "InvalidName");
+        assert_eq!(ui.state.meta.name.as_deref(), Some("parser"));
+        assert_eq!(ui.enter(":cd ./sub"), format!("cwd {}\n", home(&sub)));
+        assert_eq!(ui.enter(":thinking"), "thinking shown\n");
+        assert!(!ui.path.exists());
+        ui.enter("run it");
+        let path = ui.path.clone();
+        let log = log(&path);
+        assert!(log[0]["created_ms"].as_u64().unwrap() > 0);
+        let policy = log.iter().find(|r| r["type"] == "policy").unwrap();
+        assert_eq!(policy["cwd"], sub.to_str().unwrap());
+        let expected = json!({"name":"parser","cwd":sub,"profile":"fixture","effort":null});
+        assert_eq!(settings(&path), expected);
+        // Effort: listed, changed in place, and back to the provider's own.
+        assert_eq!(ui.enter(":effort"), "  default\n  low\n* high\n");
+        assert_eq!(ui.enter(":effort low"), "effort low\n");
+        assert_eq!(ui.state.meta.head, "fixture low");
+        assert_eq!(settings(&path)["effort"], "low");
+        ui.enter("two");
+        ui.enter(":effort default");
+        ui.enter("three");
+        assert_eq!(ui.enter(":name"), "name cleared\n");
+        assert_eq!(settings(&path)["name"], Value::Null);
+        assert_eq!(count(&sessions), 1);
+        let requests = peer.finish();
+        let bodies: Vec<Value> = (requests.iter())
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        let efforts: Vec<_> = bodies
+            .iter()
+            .map(|b| b["reasoning_effort"].as_str())
+            .collect();
+        assert_eq!(efforts, [Some("high"), Some("high"), Some("low"), None]);
+        for body in bodies {
+            // The name is a label and the directory a setting: neither is sent.
+            let system = body["messages"][0]["content"].as_str().unwrap();
+            assert!(!system.contains(sub.to_str().unwrap()), "{system}");
+            assert!(!body.to_string().contains("parser"), "{body}");
+        }
+    }
+
+    #[test]
+    fn profiles_new_and_resume_choose_the_session_and_its_settings() {
+        let tmp = tempdir();
+        let cost = json!({"prompt_tokens":1000,"completion_tokens":100,"cost":0.0042});
+        let peer = Peer::start(vec![reply("one", None, cost), text("two"), text("three")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let (root, sub) = (home(tmp.path()), home(&tmp.path().join("sub")));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("one");
+        // A provider's cost wins over local rates.
+        assert!(ui.state.status(200).text().contains("$0.0042"));
+        let first = ui.path.clone();
+        assert_eq!(ui.enter(":profile"), "* fixture\n  other\n");
+        // Another model needs another session; the first stays.
+        let shown = ui.enter(":profile other");
+        assert_eq!(
+            shown,
+            format!("profile other\nnew session {} · {root}\n", ui.id())
+        );
+        ui.enter("two");
+        let second = ui.path.clone();
+        // `:new` starts in this directory, named once its first turn creates it.
+        ui.enter(":cd ./sub");
+        assert!(ui.enter(":new planning").starts_with("new session"));
+        assert!(!ui.path.exists());
+        ui.enter("three");
+        let third = ui.path.clone();
+        assert_eq!(settings(&third)["name"], "planning");
+        assert_eq!(
+            settings(&third)["cwd"],
+            tmp.path().join("sub").to_str().unwrap()
+        );
+        // The list, newest first, reads no history.
+        let date = line::date(crate::clock::TEST_START_MS);
+        let (a, b, c) = (id8(&third), id8(&second), id8(&first));
+        assert_eq!(
+            ui.enter(":resume"),
+            format!(
+                "*  1  planning  {a}  {date}  {sub}  other\n   2  -  {b}  {date}  {sub}  other\n   3  -  {c}  {date}  {root}  fixture\n"
+            )
+        );
+        // A name given to an unsaved session stays with it.
+        ui.enter(":new");
+        ui.enter(&format!(":cd {}", tmp.path().display()));
+        ui.enter(":name stray");
+        // Resuming brings back the recorded directory and name.
+        assert!(
+            ui.enter(":resume 2")
+                .ends_with(&format!("session {b} · {sub}\n"))
+        );
+        assert_eq!(
+            (ui.name.as_deref(), &ui.cfg.cwd),
+            (None, &tmp.path().join("sub"))
+        );
+        assert!(ui.enter(":resume 1").contains("three"));
+        assert_eq!(ui.name.as_deref(), Some("planning"));
+        // The same profile again keeps the session.
+        assert_eq!(ui.enter(":profile other"), "profile other\n");
+        assert_eq!((&ui.path, count(&sessions)), (&third, 3));
+        assert_eq!(settings(&second)["name"], Value::Null);
+        // A name given as a session opens renames it, and the cost reads back.
+        drop(ui);
+        let reopened = Ui::test(&config, &sessions, Some(&first), Some("titled"));
+        assert_eq!(settings(&first)["name"], "titled");
+        assert!(reopened.state.status(200).text().contains("$0.0042"));
+        assert_eq!(count(&sessions), 3);
+        let requests = peer.finish();
+        let models: Vec<_> = (requests.iter())
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["model"].clone())
+            .collect();
+        assert_eq!(models, ["fixture", "other", "other"]);
+    }
+
+    #[test]
+    fn prompts_sent_during_a_turn_join_it_and_a_cancel_returns_the_rest() {
+        let tmp = tempdir();
+        let replies = [calls("true"), text("a"), text("b")];
+        // Each reply waits for a go, so prompts come while it is pending.
+        let (arrived, arrivals) = mpsc::channel();
+        let (go, gate) = mpsc::channel();
+        let peer = Peer::serve(3, move |n, stream| {
+            let _ = arrived.send(n);
+            if gate.recv().is_ok() {
+                let _ = std::io::Write::write_all(stream, &replies[n]);
+            }
+        });
+        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        let at = |ui: &mut Ui<'_>, n: usize| assert_eq!(ui.pump(|_| arrivals.try_recv().ok()), n);
+        ui.key("first");
+        at(&mut ui, 0);
+        // Sent before a call: it goes in after the call, at the next request.
+        ui.key("second");
+        ui.key(":name during");
+        assert!(ui.shown().ends_with("name during\n"));
+        go.send(()).unwrap();
+        at(&mut ui, 1);
+        // Sent before the reply that would end the turn: the turn goes on.
+        ui.key("third");
+        go.send(()).unwrap();
+        at(&mut ui, 2);
+        ui.key("fourth");
+        assert!(
+            !ui.act(Action::Cancel, &mut terminal::tests::quiet())
+                .unwrap()
+        );
+        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        assert!(ui.shown().contains("returned 1 queued prompt"));
+        assert_eq!(ui.state.prompt.text, "fourth");
+        drop(go);
+        let requests = peer.finish();
+        assert!(body(&requests[1]).contains("second") && !body(&requests[1]).contains("third"));
+        assert!(body(&requests[2]).contains("third"));
+        let log = log(&ui.path);
+        let users: Vec<_> = (log.iter())
+            .filter(|r| r["message"]["role"] == "user")
+            .map(|r| r["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "second", "third"]);
+        // The name given during the turn went in as it ended.
+        assert_eq!(settings(&ui.path)["name"], "during");
+    }
+
+    #[test]
+    fn rewind_and_compact_edit_the_conversation() {
+        let tmp = tempdir();
+        let replies = [
+            "alpha",
+            "beta",
+            "gamma",
+            "first summary",
+            "delta",
+            "second summary",
+            "e",
+        ];
+        let peer = Peer::start(replies.map(|r| text(&format!("{r} reply"))).to_vec());
+        let snippets = tmp.path().join("snippets");
+        fs::create_dir(&snippets).unwrap();
+        fs::write(snippets.join("compact"), "Summarize for the fixture.\n").unwrap();
+        let (config, sessions) = setup(tmp.path(), &peer.url, &[snippets]);
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        assert_eq!(ui.enter(":rewind"), "NothingToRewind");
+        assert!(ui.enter(":compact").contains("NothingToCompact"));
+        ui.enter("alpha");
+        ui.enter("beta");
+        // The last prompt and what followed go; the prompt holds it again.
+        assert_eq!(
+            ui.enter(":rewind"),
+            "rewound 1 prompt; the model no longer sees them\n"
+        );
+        assert_eq!(ui.state.prompt.text, "beta");
+        assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
+        ui.enter("gamma");
+        // Without text, `:compact` sends the `compact` snippet.
+        assert!(
+            ui.enter(":compact")
+                .contains("compacted: 4 messages removed")
+        );
+        ui.enter("delta");
+        assert!(ui.enter(":compact keep names").contains("compacted: "));
+        ui.enter("epsilon");
+        let requests: Vec<_> = peer.finish().iter().map(body).collect();
+        assert!(requests[2].contains("alpha reply") && !requests[2].contains("beta"));
+        assert!(requests[3].contains("Summarize for the fixture."));
+        assert!(requests[4].contains("first summary") && !requests[4].contains("alpha"));
+        // A compaction keeps only its prompt and the summary.
+        let last = &requests[6];
+        assert!(
+            last.contains("keep names") && last.contains("second summary"),
+            "{last}"
+        );
+        assert!(
+            !last.contains("delta") && !last.contains("Summarize"),
+            "{last}"
+        );
     }
 }

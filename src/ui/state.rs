@@ -41,6 +41,9 @@ pub enum Action {
     Run(Command),
     /// Edit the prompt in `$VISUAL` or `$EDITOR`.
     Edit,
+    /// Replace the `$` word from this start to the cursor with the snippet
+    /// at this path, in at most this many bytes.
+    Snippet(usize, PathBuf, usize),
     Cancel,
     Quit,
 }
@@ -237,6 +240,15 @@ impl State {
         let prompts = plural(count, "prompt");
         self.note(&format!("rewound {prompts}; the model no longer sees them"));
     }
+    /// `text` in place of the `$` word from `start` to the cursor, or why
+    /// there is none.
+    pub fn insert(&mut self, start: usize, text: Result<String>) {
+        self.message.clear();
+        let cursor = self.prompt.cursor;
+        if let Err(error) = text.and_then(|text| self.prompt.splice(start, cursor, &text)) {
+            self.fail(&error);
+        }
+    }
     /// Text back from an external editor. One trailing newline is dropped.
     pub fn edited(&mut self, text: String) {
         let text = clean(&text);
@@ -273,32 +285,23 @@ impl State {
                         self.fail(&error);
                     }
                 }
-                Some((start, rest)) => {
-                    // Room for the replacement: what the prompt has free,
-                    // plus the word it takes away.
-                    let room =
-                        INPUT_LIMIT.saturating_sub(prompt.text.len()) + (prompt.cursor - start);
-                    let outcome = snippet::complete(rest, room, &self.meta);
-                    match outcome {
-                        // No match: the word stays as typed.
-                        Ok(None) => {}
-                        // A path or a name that could not be read names why.
-                        Err(error) => self.fail(&error),
-                        Ok(Some(Choice::One(_, text))) => {
-                            if let Err(error) = prompt.splice(start, prompt.cursor, &text) {
-                                self.fail(&error);
-                            }
-                        }
-                        Ok(Some(Choice::Many(common, names))) => {
-                            let word = format!("${common}");
-                            if let Err(error) = prompt.splice(start, prompt.cursor, &word) {
-                                self.fail(&error);
-                            } else {
-                                self.message = safe(&names.join(" "));
-                            }
+                Some((start, rest)) => match snippet::complete(rest, &self.meta) {
+                    // No match: the word stays as typed.
+                    Ok(None) => {}
+                    Err(error) => self.fail(&error),
+                    Ok(Some(Choice::One(_, path))) => {
+                        // Room for the replacement: what the prompt has free,
+                        // plus the word it takes away.
+                        let free = INPUT_LIMIT.saturating_sub(prompt.text.len());
+                        return Action::Snippet(start, path, free + (prompt.cursor - start));
+                    }
+                    Ok(Some(Choice::Many(common, names))) => {
+                        self.insert(start, Ok(format!("${common}")));
+                        if self.message.is_empty() {
+                            self.message = safe(&names.join(" "));
                         }
                     }
-                }
+                },
             },
             _ => {
                 if let Err(error) = prompt.key(key) {
@@ -1467,8 +1470,14 @@ mod tests {
         ui.meta.snippets = vec![tmp.path().to_path_buf()];
         ui.meta.cwd = tmp.path().to_path_buf();
         // One match expands, the words around it stay.
-        press(&mut ui, "please $review.m");
-        press(&mut ui, "\t");
+        let tab = |ui: &mut State, keys: &str| {
+            let Action::Snippet(start, path, room) = press(ui, keys) else {
+                panic!("expected one snippet");
+            };
+            let text = snippet::text(&path, room, || panic!("not executable"));
+            ui.insert(start, text);
+        };
+        tab(&mut ui, "please $review.m\t");
         assert_eq!(ui.prompt.text, "please review it");
         assert_eq!(ui.prompt.cursor, "please review it".len());
         // Several list and extend to the common prefix.
@@ -1488,7 +1497,7 @@ mod tests {
         assert_eq!(ui.prompt.text, "plain\t");
         // An unreadable path names its error in the message.
         ui.prompt.clear();
-        press(&mut ui, "$./gone\t");
+        tab(&mut ui, "$./gone\t");
         assert_eq!(ui.prompt.text, "$./gone");
         assert_eq!(ui.message, "FileNotFound");
         ui.prompt.clear();

@@ -1,6 +1,6 @@
 # lh
 
-Lever Harness: a small native agent — streaming inference, policy-checked
+Lever Harness: a small native agent — streaming inference, rule-checked
 shell commands, and private conversation logs. One Unix executable for people
 and scripts. Experimental; Linux and macOS.
 
@@ -46,13 +46,14 @@ macOS build links Nix-store libiconv, so it is not a standalone release.
 ## Setup
 
 ```text
-lh init                            # starter config.json and ask-only policy.json
+lh init                            # starter config.json
 lh auth login --auth-dir DIR       # optional: ChatGPT subscription (experimental)
+lh auth token --auth-dir DIR       # print its access token, refreshed if needed
 ```
 
 - `init` writes `$XDG_CONFIG_HOME/lh/config.json` (or `--config FILE`)
-  with comments and a `policy.json` beside it that asks before every command.
-  It never replaces a file. Edit the model and `api_key_command`.
+  with comments and no command rules, so every command asks. It never
+  replaces a file. Edit the model and `api_key_command`.
 - The XDG directories are named `lh`. A config or session directory still
   under the old `harness` name is read as before, so an upgrade keeps them.
 - `api_key_command` is a shell command that prints the API key, such as
@@ -62,12 +63,14 @@ lh auth login --auth-dir DIR       # optional: ChatGPT subscription (experimenta
   runs in its own process group with no input, and must exit 0 within 60 s;
   its error output is discarded and one trailing newline is dropped.
   The key is never written to config, sessions, or logs.
-- `auth login` prints a code to enter at the ChatGPT device page; the starter
-  config shows the matching profile. With `--config FILE`, its `ca_file` and
-  `proxy_env` apply. Credentials
-  are unencrypted files; keep `DIR` outside projects. Refresh is locked and
-  saves a marker once connected, before the request: if a refresh ends
-  unclear, log in again. No logout.
+- `auth login` prints a code to enter at the ChatGPT device page. The login is
+  then one more key command: `"api_key_command": "lh auth token --auth-dir
+  DIR"`; the starter config shows the matching profile. Requests to
+  `https://chatgpt.com` add the account ID header, read from the token's
+  claims. With `--config FILE`, its `ca_file` and `proxy_env` apply to both
+  commands. Credentials are unencrypted files; keep `DIR` outside projects.
+  Refresh is locked and saves a marker once connected, before the request: if
+  a refresh ends unclear, log in again. No logout.
 
 Providers:
 
@@ -196,6 +199,11 @@ looked up in the config's `snippets` paths, in order. One match inserts the
 file, trailing newlines dropped; several extend the word to their common
 prefix and list themselves. No match leaves the word, so a snippet name you
 never defined stays literal. In prose, `$x` is inert unless you press Tab.
+An executable snippet inserts what it prints instead, such as a script that
+runs `git diff`. It runs only on your Tab, never on send, as a shell call
+does: in the working directory, with the same environment and time limit,
+its error output discarded. It must exit 0 and print what fits in the
+prompt. Ctrl-C stops it; a running turn goes on meanwhile.
 
 While a turn runs, Enter queues the prompt instead of sending it: it waits
 above the prompt as `» text`, and the turn takes it at its next pause — after
@@ -284,7 +292,7 @@ unchanged; the log records the new directory for its next resume. It takes a pat
 must be an existing directory; the current one is a quiet no-op. A `$HOME` or
 system fact the model needs is a snippet or an instruction, never injected.
 
-A policy `ask` shows the exact command, cwd, shell, and timeout above the
+A command that asks shows the exact command, cwd, shell, and timeout above the
 prompt, and removes them once answered; one taller than half the terminal goes
 to the scrollback instead, so all of it stays visible. **y** runs that one
 call; **n** declines it, and the model reads that the user declined; Esc
@@ -296,7 +304,7 @@ asks again, and reopened sessions grant nothing.
 ## Scripted use
 
 ```text
-lh policy check --policy examples/policy.json --command pwd
+lh policy check --config examples/config.json --command pwd
 lh run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
 lh run --config examples/config.json --session-id 3f9c1a20 --prompt "And now?" --json
 ```
@@ -306,10 +314,10 @@ lh run --config examples/config.json --session-id 3f9c1a20 --prompt "And now?" -
   the model stops calling tools, a call needs approval, or it fails. The
   session is named by `--session DIR` or, for a session under the sessions
   root, by `--session-id ID`, exactly one of the two, as in the UI.
-- Continuing requires matching endpoint, model, wire, auth mode, shell, and
+- Continuing requires matching endpoint, model, wire, shell, and
   instructions. The working directory is not part of the session: a changed
-  `cwd` continues the same log. A mismatch fails without writing. Policy and
-  credentials come from the current config. Recorded tools never rerun: a call left without a
+  `cwd` continues the same log. A mismatch fails without writing. Command
+  rules and credentials come from the current config. Recorded tools never rerun: a call left without a
   result by a stopped process is recorded as `interrupted` and the turn goes on.
 - `--profile`, `--model`, and `--effort` override the config for one call.
 - `--name TEXT` names the session, renaming one that already exists. The name
@@ -322,7 +330,7 @@ lh run --config examples/config.json --session-id 3f9c1a20 --prompt "And now?" -
 
 Messages: `role` (`system`, `user`, `assistant`, `tool`), `content`, and
 optional `tool_calls`, `tool_call_id`, `reasoning`, `provider_state`, `result`,
-and `prompt` (`compact` or `resume` on a prompt from the config; never sent).
+and `prompt` (`compact` or `resume` on a prompt lh sent for you; never sent).
 The system message is the user's instructions alone; Responses requests send
 it as `instructions`. The harness injects
 nothing about the session, the working directory, the shell, or the OS: what
@@ -402,10 +410,10 @@ not the answer and is not printed. A configuration warning is one stderr line,
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Done, or policy allows |
+| 0 | Done, or the rules allow |
 | 1 | Failure |
 | 2 | Invalid invocation |
-| 3 | Policy denies |
+| 3 | The rules deny |
 | 4 | Approval required |
 | 130 | Cancelled |
 
@@ -415,8 +423,8 @@ status, or the exit code. A mistake in a file you wrote quotes its line:
 
 ```text
 lh: FileNotFound: No such file or directory (os error 2)
-  path: ~/rules.json
-  in: field `policy` of ~/.config/lh/config.json
+  path: ~/certs/ca.pem
+  in: field `ca_file` of ~/.config/lh/config.json
 lh: InvalidJson: key must be a string
   path: ~/.config/lh/config.json
   line: 3, column 16
@@ -448,7 +456,8 @@ dot.
     "local": {"endpoint": "http://127.0.0.1:8080/v1/chat/completions", "model": "MODEL"}
   },
   "allow_http": true,
-  "policy": "policy.json",
+  "allow": ["git status", "ls"],
+  "deny": ["git push"],
   "cwd": ".."
 }
 ```
@@ -457,7 +466,7 @@ dot.
 | --- | --- |
 | `endpoint`, `model` | Required |
 | `wire` | `chat_completions` (default) or `openai_responses` |
-| `api_key_command` / `auth_dir` | Command that prints the key / ChatGPT login (one or none) |
+| `api_key_command` | Command that prints the key, such as `lh auth token --auth-dir DIR` for a ChatGPT login |
 | `max_tokens` | Output cap, 1 or more; unset sends nothing, and a provider rejects a value above its own ceiling |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `reasoning_efforts` | Allowed efforts, in picker order; `[]` offers none, for a model with no effort setting |
@@ -470,12 +479,9 @@ dot.
 
 | Shared field | Default |
 | --- | --- |
-| `policy` | Required by `run` |
+| `allow`, `deny` | None: every command asks; up to 256 rules each (see below) |
 | `cwd`, `shell` | Where lh starts, `/bin/bash` or `/bin/sh` |
-| `instructions` | The system prompt file, the whole system message; built in: [src/prompts/instructions.md](src/prompts/instructions.md) |
-| `compact` | The compaction prompt file; built in: [src/prompts/compact.md](src/prompts/compact.md) |
-| `resume` | The prompt after a mid-turn compaction; built in: [src/prompts/resume.md](src/prompts/resume.md) |
-| `snippets` | Dirs and files Tab reads a `$name` from, in order; a dir lists its children (files only); relative paths resolve against the config file |
+| `snippets` | Dirs and files Tab reads a `$name` from, in order; a dir lists its children (files only); relative paths resolve against the config file. The first snippet named `instructions` is the whole system message, `compact` the compaction prompt, and `resume` the prompt after a mid-turn compaction; built in: [instructions](src/prompts/instructions.md), [compact](src/prompts/compact.md), [resume](src/prompts/resume.md). These three must not be executable (`ExecutableSnippet`) |
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off; on, `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy` apply |
@@ -513,16 +519,23 @@ reaches the terminal only.
 
 ## Policy and execution
 
-```json
-{"version": 1, "fallback": "ask",
- "fragments": [{"name": "read", "rules": [{"pattern": "\\A(pwd|ls)\\z", "action": "allow"}]}]}
-```
+lh decides only what it can read; anything it cannot read asks you. A rule in
+the config's `allow` or `deny` is a list of words, such as `git status`, and
+matches a command part that starts with those words. lh splits a command at
+`&&`, `||`, `;`, `|` and newlines. It reads words, single quotes, and double
+quotes without `$`, backtick or backslash; it stops reading at anything else
+(`$`, backticks, redirects, `&`, brackets, comments, a `VAR=` prefix).
 
-The first matching rule wins: `allow`, `ask`, or `deny`. Patterns use
-[regex-lite](https://docs.rs/regex-lite/0.1.9/regex_lite/#syntax) (no
-backreferences or lookaround). One invalid pattern rejects the whole policy.
-Headless `ask` stops with exit 4. `deny` goes back to the model. Policy only sees
-the command text. **It is not a sandbox.**
+- `deny` wins: a command is denied when any part lh read starts with a deny
+  rule. Approval cannot override it; the denial goes back to the model.
+- `allow` needs the whole command read and every part allowed.
+- Everything else asks. Headless, a call that asks stops with exit 4.
+- The rule `*` matches every command, read or not: `"allow": ["*"]` runs
+  everything not denied (for a sandbox or an unattended run); `"deny": ["*"]`
+  runs nothing.
+
+Every decision is logged in a `policy` record. Rules only see the command
+text. **It is not a sandbox**: allowing `find` allows `find -exec`.
 
 Commands run one at a time in a fresh shell (`-c`, empty stdin, stdout and
 stderr merged unless `view`).
@@ -559,7 +572,7 @@ has no pixel size (`application/pdf, 3 KiB`) and is sent with a file name: the
 attached file's own name, else `media-SHA256.pdf`. An animated GIF is refused:
 the model would see only its first frame. A wrapping `shell` must
 keep stdout raw and apart from stderr: a tty (`ssh -t`, `docker exec -t`)
-breaks the file. Policy sees only the command, so a rule that allows `cat` now
+breaks the file. Rules see only the command, so a rule that allows `cat` now
 lets the model see photos too.
 
 Each request reads the files back and sends them: in the call's output on
@@ -574,8 +587,8 @@ with Esc.
 
 ## Compaction
 
-A compaction is a turn whose prompt is the `compact` file, else the built-in
-one. The request is the one before plus that prompt, with the same
+A compaction is a turn whose prompt is the `compact` snippet, else the
+built-in one. The request is the one before plus that prompt, with the same
 instructions, tools, and settings, so the provider's cache still matches; the
 model may use the shell. Its last reply, the assistant messages without calls
 that end the turn, is the summary. Then an edit deletes everything but the
@@ -587,7 +600,8 @@ compaction prompt, there is nothing to compact.
 
 One bound starts one, on the last response's tokens. Past `compact_threshold`
 a turn compacts once the response that reached it is on record. After a batch
-of results it compacts and sends the `resume` prompt, then goes on. A reply
+of results it compacts and sends the `resume` snippet, else the built-in
+prompt, then goes on. A reply
 that called no tool ends its turn, so it compacts before the next prompt is
 recorded, and that prompt carries the turn on without a `resume` prompt to
 repeat it: a chat-only session compacts like any other. A prompt already
@@ -606,8 +620,8 @@ crash cut short stays in the conversation as it was; Esc can delete it.
 
 A session is a private directory (`$XDG_STATE_HOME/lh/sessions/` in the UI)
 with one append-only log, `conversation.jsonl`, and output files, locked to one
-writer. The log's first line is `{"type":"session","version":6,...}`: the
-`endpoint`, `model`, `wire`, `auth_mode`, `cwd`, `shell`, `instructions`, and
+writer. The log's first line is `{"type":"session","version":7,...}`: the
+`endpoint`, `model`, `wire`, `cwd`, `shell`, `instructions`, and
 `created_ms`. Every later line is a record:
 
 | Record | Fields |
@@ -666,7 +680,7 @@ jq -c 'select(.error) | [.type,.error,.detail]' DIR/conversation.jsonl
 | Assistant text | 1 MiB |
 | Calls per response | 16 |
 | Call arguments / command | 64 KiB / 60 KiB |
-| Policy / fragments / rules / pattern | 1 MiB / 64 / 256 / 8 KiB |
+| `allow` / `deny` rules | 256 / 256 |
 | Command output file / `view` file | 16 MiB / 384 MiB (stops the command) |
 | Session record / history | 16 MiB / 64 MiB, 16384 records |
 | UI prompt / sent prompts kept | 256 KiB / 1 MiB |

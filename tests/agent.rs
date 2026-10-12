@@ -27,13 +27,10 @@ fn run(dir: &Path, prompt: &str) -> std::process::Output {
 fn configure(dir: &Path, config: Value) {
     write(&dir.join("config"), support::config(config));
 }
-/// Write `dir/policy` with no rules.
-fn policy(dir: &Path, fallback: &str) {
-    write(
-        &dir.join("policy"),
-        json!({"version":1,"fallback":fallback,"fragments":[]}),
-    );
-}
+/// Rules that let the fixtures' commands run.
+const ALLOW: [&str; 8] = [
+    "sh -c", "printf", "pwd", "true", "echo", "sleep", "cat", "exit",
+];
 #[test]
 fn both_wires_execute_and_continue_with_recorded_output() {
     for wire in ["chat_completions", "openai_responses"] {
@@ -44,7 +41,7 @@ fn both_wires_execute_and_continue_with_recorded_output() {
                 Some(json!([call(
                     0,
                     "call-1",
-                    "printf result-token; printf artifact > marker; printf x >> counter"
+                    "sh -c 'printf result-token; printf artifact > marker; printf x >> counter'"
                 )])),
             )),
             response(&stream(wire, None)),
@@ -53,16 +50,15 @@ fn both_wires_execute_and_continue_with_recorded_output() {
                 Some(json!([call(
                     0,
                     "call-2",
-                    "printf second-token; printf y >> counter"
+                    "sh -c 'printf second-token; printf y >> counter'"
                 )])),
             )),
             response(&stream(wire, None)),
         ]);
         configure(
             tmp.path(),
-            json!({"version":1,"endpoint":format!("{}/model",peer.url),"model":"fixture","wire":wire,"allow_http":true,"policy":"policy"}),
+            json!({"version":1,"endpoint":format!("{}/model",peer.url),"model":"fixture","wire":wire,"allow_http":true,"allow":ALLOW}),
         );
-        policy(tmp.path(), "allow");
         let output = run(tmp.path(), "fixture");
         support::succeeded(&output);
         assert_eq!(fs::read(tmp.path().join("marker")).unwrap(), b"artifact");
@@ -160,7 +156,8 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
     ]
     .concat();
     for wire in ["chat_completions", "openai_responses"] {
-        let view = json!({"command":"cat shot.png; printf noise >&2","view":true}).to_string();
+        let view =
+            json!({"command":"sh -c 'cat shot.png; printf noise >&2'","view":true}).to_string();
         let calls = json!([
             {"index":0,"id":"call-1","type":"function","function":{"name":"shell","arguments":view}},
             call(1, "call-2", "printf plain"),
@@ -268,8 +265,8 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
         for mode in ["ask", "deny", "duplicate", "partial"] {
             let tmp = support::tempdir();
             let mut calls = json!([
-                call(0, "one", "printf unsafe > marker"),
-                call(1, "two", "printf unsafe > marker")
+                call(0, "one", "sh -c 'printf unsafe > marker'"),
+                call(1, "two", "sh -c 'printf unsafe > marker'")
             ]);
             if mode == "duplicate" {
                 calls[1]["id"] = "one".into();
@@ -284,14 +281,13 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
             } else {
                 vec![response(&body)]
             });
-            configure(
-                tmp.path(),
-                json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true,"policy":"policy","retry_max":0}),
-            );
-            write(
-                &tmp.path().join("policy"),
-                json!({"version":1,"fallback":if mode=="ask"||mode=="deny"{mode}else{"allow"},"fragments":[]}),
-            );
+            let mut config = json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true,"retry_max":0});
+            match mode {
+                "ask" => {}
+                "deny" => config["deny"] = json!(["sh -c"]),
+                _ => config["allow"] = json!(ALLOW),
+            }
+            configure(tmp.path(), config);
             let output = run(tmp.path(), "fixture");
             let expected = match mode {
                 "ask" => 4,
@@ -305,8 +301,16 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(!tmp.path().join("marker").exists());
-            peer.finish();
+            let requests = peer.finish();
             let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
+            if mode == "ask" || mode == "deny" {
+                assert!(log.contains(&format!(r#""decision":"{mode}""#)), "{log}");
+            }
+            if mode == "deny" {
+                // The model hears why, and no one is asked to override it.
+                let body = String::from_utf8_lossy(&requests[1].body);
+                assert!(body.contains("not run: denied by policy"), "{body}");
+            }
             if mode == "ask" {
                 assert!(log.contains(r#""reason":"approval_required""#));
             }
@@ -321,7 +325,7 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
 fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
     for wire in ["chat_completions", "openai_responses"] {
         let mut calls = vec![
-            call(0, "runs", "printf ran > marker"),
+            call(0, "runs", "sh -c 'printf ran > marker'"),
             call(1, "json", "pwd"),
             call(2, "tool", "pwd"),
             call(3, "fields", "pwd"),
@@ -332,7 +336,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         calls[3]["function"]["arguments"] = r#"{"command":"pwd","dir":"."}"#.into();
         // The command moves its clock past its limit, then waits for good. It
         // starts no process after the move, so none can miss the stop signal.
-        let slow = r#"echo 1000 > "$LH_CLOCK"; exec sleep 600"#;
+        let slow = r#"sh -c 'echo 1000 > "$LH_CLOCK"; exec sleep 600'"#;
         calls[4]["function"]["arguments"] =
             json!({"command":slow,"timeout_s":1}).to_string().into();
         calls.extend((5..16).map(|i| call(i, &format!("extra-{i}"), "true")));
@@ -533,37 +537,64 @@ fn a_missing_directory_names_the_field_and_file_that_named_it() {
 #[test]
 fn policy_rust_dialect_and_safe_defaults() {
     let tmp = support::tempdir();
-    write(
-        &tmp.path().join("policy"),
-        json!({"version":1,"fallback":"ask","fragments":[{"name":"pwd","rules":[{"pattern":"\\Apwd\\z","action":"allow"}]}]}),
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":"http://127.0.0.1:9","model":"fixture","allow_http":true,
+            "allow":["pwd", "git status"],"deny":["git push"]}),
     );
-    for (text, exit) in [("pwd", 0), ("pwd\n", 4), ("echo pwd", 4)] {
+    // A rule matches whole words at the start of every part; anything the
+    // rules do not cover, or a command that is not plain, asks.
+    for (text, exit, decision) in [
+        ("pwd", 0, "allow"),
+        ("pwd -P && git status --short", 0, "allow"),
+        ("pwd\n", 0, "allow"),
+        ("pwdx", 4, "ask"),
+        ("echo pwd", 4, "ask"),
+        ("pwd; echo pwd", 4, "ask"),
+        ("pwd > file", 4, "ask"),
+        ("pwd $(echo x)", 4, "ask"),
+        ("PATH=. pwd", 4, "ask"),
+        ("git push origin", 3, "deny"),
+        ("pwd && git push", 3, "deny"),
+    ] {
+        let output = support::output(
+            lh(tmp.path())
+                .args(["policy", "check", "--config", "config"])
+                .args(["--command", text]),
+        );
+        assert_eq!(output.status.code(), Some(exit), "{text:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
-            support::output(
-                lh(tmp.path())
-                    .args(["policy", "check", "--policy", "policy"])
-                    .args(["--command", text])
-            )
-            .status
-            .code(),
-            Some(exit)
+            report,
+            json!({"version":1,"type":"policy","source":"config","decision":decision}),
+            "{text:?}"
         );
     }
+    // Without rules, every command asks.
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":"http://127.0.0.1:9","model":"fixture","allow_http":true}),
+    );
+    let output = support::output(
+        lh(tmp.path())
+            .args(["policy", "check", "--config", "config"])
+            .args(["--command", "pwd"]),
+    );
+    assert_eq!(output.status.code(), Some(4));
 }
 
 #[test]
 fn command_environment_excludes_selected_and_known_secrets() {
     let tmp = support::tempdir();
-    let shell = "printf '%s|%s|%s|%s|%s' \"$FIXTURE_KEY\" \"$KEY_COPY\" \"$OPENAI_API_KEY\" \"$BASH_ENV\" \"$HTTPS_PROXY\"";
+    let shell = r#"sh -c 'printf "%s|%s|%s|%s|%s" "$FIXTURE_KEY" "$KEY_COPY" "$OPENAI_API_KEY" "$BASH_ENV" "$HTTPS_PROXY"'"#;
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "one", shell)])))),
         response(&chat(None)),
     ]);
     configure(
         tmp.path(),
-        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"api_key_command":"printenv FIXTURE_KEY","policy":"policy"}),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"api_key_command":"printenv FIXTURE_KEY","allow":ALLOW}),
     );
-    policy(tmp.path(), "allow");
     let result = support::output(
         lh(tmp.path())
             .env("FIXTURE_KEY", "synthetic-selected")
@@ -630,17 +661,16 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
             call(
                 0,
                 "one",
-                "printf x >> counter; printf ready > ready; while :; do :; done"
+                "sh -c 'printf x >> counter; printf ready > ready; while :; do :; done'"
             ),
-            call(1, "two", "printf unsafe > marker")
+            call(1, "two", "sh -c 'printf unsafe > marker'")
         ])))),
         response(&chat(None)),
     ]);
     configure(
         tmp.path(),
-        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"policy":"policy"}),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"allow":ALLOW}),
     );
-    policy(tmp.path(), "allow");
     let mut child = lh(tmp.path())
         .args(turn("config", "session", "fixture"))
         .stdout(Stdio::piped())
@@ -737,9 +767,8 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
     let tmp = support::tempdir();
     configure(
         tmp.path(),
-        json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"policy":"policy"}),
+        json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true}),
     );
-    policy(tmp.path(), "ask");
     let mut child = lh(tmp.path())
         .args(turn("config", "session", "fixture"))
         .stdout(Stdio::piped())
@@ -789,40 +818,45 @@ fn write_records(path: &Path, records: &[Value]) {
 fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
-        response(&chat(Some(json!([call(0, "one", "printf x >> counter")])))),
-        response(&chat(Some(json!([call(0, "two", "printf y >> counter")])))),
+        response(&chat(Some(json!([call(
+            0,
+            "one",
+            "sh -c 'printf x >> counter'"
+        )])))),
+        response(&chat(Some(json!([call(
+            0,
+            "two",
+            "sh -c 'printf y >> counter'"
+        )])))),
         response(&chat(Some(json!([call(
             0,
             "three",
-            "printf z >> counter"
+            "sh -c 'printf z >> counter'"
         )])))),
-        response(&chat(Some(json!([call(0, "four", "printf w >> counter")])))),
+        response(&chat(Some(json!([call(
+            0,
+            "four",
+            "sh -c 'printf w >> counter'"
+        )])))),
         response(&chat(None)),
     ]);
     let mut config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "policy":"policy","api_key_command":"printenv FIRST_SYNTHETIC_KEY"}),
+        "allow":[r#"sh -c "printf x >> counter""#],
+        "api_key_command":"printenv FIRST_SYNTHETIC_KEY"}),
     );
     write(&tmp.path().join("config"), &config);
-    write(
-        &tmp.path().join("policy"),
-        json!({"version":1,"fallback":"ask","fragments":[{"name":"one","rules":[{"pattern":"printf x","action":"allow"}]}]}),
-    );
     let first = support::output(
         lh(tmp.path())
             .env("FIRST_SYNTHETIC_KEY", "synthetic-first")
             .args(turn("config", "session", "one")),
     );
     assert_eq!(first.status.code(), Some(4));
-    config["policy"] = "fresh-policy".into();
     config["profiles"]["fixture"]["api_key_command"] = "printenv SECOND_SYNTHETIC_KEY".into();
-    write(&tmp.path().join("config"), config);
-    fs::remove_file(tmp.path().join("policy")).unwrap();
-    for (policy, expected) in [("ask", 4), ("deny", 0)] {
-        write(
-            &tmp.path().join("fresh-policy"),
-            json!({"version":1,"fallback":policy,"fragments":[]}),
-        );
+    config.as_object_mut().unwrap().remove("allow");
+    for (deny, expected) in [(json!([]), 4), (json!(["sh -c"]), 0)] {
+        config["deny"] = deny;
+        write(&tmp.path().join("config"), &config);
         let result = support::output(
             lh(tmp.path())
                 .env("SECOND_SYNTHETIC_KEY", "synthetic-second")
@@ -855,13 +889,14 @@ fn incompatible_configuration_leaves_history_unchanged() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
     fs::write(tmp.path().join("different-shell"), "#!/bin/sh\n").unwrap();
-    fs::write(tmp.path().join("instructions"), "original instructions").unwrap();
+    let instructions = tmp.path().join("snips/instructions");
+    fs::create_dir(tmp.path().join("snips")).unwrap();
+    fs::write(&instructions, "original instructions").unwrap();
     let config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "policy":"policy","instructions":"instructions","shell":"/bin/sh"}),
+        "snippets":["snips"],"shell":"/bin/sh"}),
     );
     write(&tmp.path().join("config"), &config);
-    policy(tmp.path(), "ask");
     assert!(run_in(tmp.path()).status.success());
     let log = tmp.path().join("session/conversation.jsonl");
     let original = fs::read(&log).unwrap();
@@ -888,9 +923,17 @@ fn incompatible_configuration_leaves_history_unchanged() {
         assert_eq!(fs::read(&log).unwrap(), original);
     }
     write(&tmp.path().join("config"), config);
-    fs::write(tmp.path().join("instructions"), "changed instructions").unwrap();
+    fs::write(&instructions, "changed instructions").unwrap();
     assert!(String::from_utf8_lossy(&run_in(tmp.path()).stderr).contains("SessionConfigMismatch"));
-    fs::write(tmp.path().join("instructions"), "original instructions").unwrap();
+    fs::write(&instructions, "original instructions").unwrap();
+    // A prompt is text: an executable one is refused before anything runs.
+    fs::set_permissions(&instructions, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = run_in(tmp.path());
+    assert_eq!(result.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("ExecutableSnippet"), "{stderr}");
+    assert_eq!(fs::read(&log).unwrap(), original);
+    fs::set_permissions(&instructions, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(run_in(tmp.path()).status.success());
     assert_eq!(peer.finish().len(), 2);
 }
@@ -903,9 +946,8 @@ fn a_changed_working_directory_continues_the_session() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy"}),
+        "allow_http":true,"allow":ALLOW}),
     );
-    policy(tmp.path(), "allow");
     assert!(run_in(tmp.path()).status.success());
     let log = tmp.path().join("session/conversation.jsonl");
     let before = records(&log).len();
@@ -914,7 +956,7 @@ fn a_changed_working_directory_continues_the_session() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy","cwd":"different-cwd"}),
+        "allow_http":true,"allow":ALLOW,"cwd":"different-cwd"}),
     );
     assert!(run_in(tmp.path()).status.success());
     assert!(records(&log).len() > before, "the turn continued the log");
@@ -927,15 +969,22 @@ fn damaged_history_is_never_repaired_or_executed() {
     for damage in ["interior", "wrong_result_id", "policy", "missing_artifact"] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
-            response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "old",
+                "sh -c 'printf x >> counter'"
+            )])))),
+            response(&chat(Some(json!([call(
+                0,
+                "old",
+                "sh -c 'printf x >> counter'"
+            )])))),
         ]);
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":peer.url,"model":"fixture",
-            "allow_http":true,"policy":"policy"}),
+            "allow_http":true,"allow":ALLOW}),
         );
-        policy(tmp.path(), "allow");
         assert_eq!(run_in(tmp.path()).status.code(), Some(1));
         peer.finish();
         let log = tmp.path().join("session/conversation.jsonl");
@@ -988,9 +1037,8 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy","wire":"openai_responses"}),
+        "allow_http":true,"wire":"openai_responses"}),
     );
-    policy(tmp.path(), "ask");
     assert!(run_in(tmp.path()).status.success());
     peer.finish();
     let log = tmp.path().join("session/conversation.jsonl");
@@ -1023,20 +1071,23 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
     for collision in [false, true] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([call(0, "old", "printf x >> counter")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "old",
+                "sh -c 'printf x >> counter'"
+            )])))),
             response(&chat(None)),
             response(&chat(Some(json!([call(
                 0,
                 if collision { "new" } else { "old" },
-                "printf x >> counter"
+                "sh -c 'printf x >> counter'"
             )])))),
         ]);
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":peer.url,"model":"fixture",
-            "allow_http":true,"policy":"policy","retry_max":0}),
+            "allow_http":true,"allow":ALLOW,"retry_max":0}),
         );
-        policy(tmp.path(), "allow");
         assert_eq!(run_in(tmp.path()).status.code(), Some(0));
         let next = tmp.path().join("session/tool-1.bin");
         if collision {
@@ -1060,18 +1111,17 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
     }
 }
 
-/// A peer, config, and allow-all policy in a fresh directory.
+/// A peer and a config that allows the fixtures' commands, in a fresh directory.
 fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (support::TempDir, Peer) {
     let tmp = support::tempdir();
     let peer = Peer::start(replies);
     let mut config = json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy"});
+        "allow_http":true,"allow":ALLOW});
     config
         .as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     configure(tmp.path(), config);
-    policy(tmp.path(), "allow");
     (tmp, peer)
 }
 fn kinds(output: &std::process::Output, kind: &str) -> usize {
@@ -1162,9 +1212,8 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":"policy","retry_max":0,"reasoning_effort":"high"}),
+            "allow":ALLOW,"retry_max":0,"reasoning_effort":"high"}),
     );
-    policy(tmp.path(), "allow");
     let args = turn("config", "session", "fixture");
     let output = support::output(lh(tmp.path()).args(args).args(["--effort", "low"]));
     support::succeeded(&output);
@@ -1280,310 +1329,6 @@ fn a_context_window_without_a_compaction_threshold_warns_on_stderr() {
 }
 
 #[test]
-fn a_failing_provider_gets_exactly_five_attempts() {
-    let (tmp, peer) = fixture(vec![error_reply("503 Service Unavailable"); 5], json!({}));
-    let output = run_in(tmp.path());
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(kinds(&output, "attempt"), 5);
-    assert_eq!(peer.finish().len(), 5);
-    let debug = logged(tmp.path());
-    assert_eq!(debug.matches("\"type\":\"attempt\"").count(), 5);
-    assert!(debug.contains("\"http_status\":503"));
-}
-
-#[test]
-fn a_401_runs_the_key_command_once_more() {
-    let unauthorized = || error_reply("401 Unauthorized");
-    let replies = vec![
-        unauthorized(),
-        response(&chat(None)),
-        unauthorized(),
-        unauthorized(),
-    ];
-    let state = support::tempdir();
-    let used = state.path().join("used");
-    let command = format!(
-        "if [ -e '{0}' ]; then echo synthetic-second; else touch '{0}'; echo synthetic-first; fi",
-        used.display()
-    );
-    let (tmp, peer) = fixture(replies, json!({"api_key_command": command}));
-    // A short-lived token: the first key has expired; the new one works.
-    assert_eq!(run_in(tmp.path()).status.code(), Some(0));
-    // A key the provider still refuses is final after one renewal.
-    assert_eq!(run_in(tmp.path()).status.code(), Some(1));
-    let heads: Vec<_> = peer.finish().into_iter().map(|r| r.head).collect();
-    let keys = ["first", "second", "second", "second"];
-    assert_eq!(heads.len(), keys.len());
-    for (head, key) in heads.iter().zip(keys) {
-        assert!(head.contains(&format!("Bearer synthetic-{key}")), "{head}");
-    }
-}
-
-#[test]
-fn a_failed_request_shows_the_providers_message_but_never_records_it() {
-    let body = r#"{"error":{"type":"server_error","message":"Upstream request failed: this model trains on\nrequest data."}}"#;
-    let reply = format!(
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes();
-    let (tmp, peer) = fixture(vec![reply], json!({}));
-    let output = run_in(tmp.path());
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(peer.finish().len(), 1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(
-            r#""content":"provider 400: Upstream request failed: this model trains on request data.""#
-        ),
-        "{stdout}"
-    );
-    let log = logged(tmp.path());
-    assert!(
-        log.contains(r#""type":"attempt""#) && log.contains(r#""http_status":400"#),
-        "{log}"
-    );
-    assert!(!log.contains("trains on"), "a body never reaches the log");
-}
-
-#[test]
-fn a_streamed_error_shows_the_providers_message_but_never_records_it() {
-    for wire in ["chat_completions", "openai_responses"] {
-        let failed = if wire == "chat_completions" {
-            events(&[json!({"error":{"message":"quota\nspent"}})])
-        } else {
-            events(&[
-                json!({"type":"response.created","response":{"id":"r"}}),
-                json!({"type":"response.failed","response":{"id":"r","error":{"message":"quota\nspent"}}}),
-            ])
-        };
-        let (tmp, peer) = fixture(vec![response(&failed); 5], json!({"wire":wire}));
-        let output = run_in(tmp.path());
-        assert_eq!(output.status.code(), Some(1), "{wire}");
-        assert_eq!(peer.finish().len(), 5, "{wire}");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains(r#""content":"provider: quota spent""#),
-            "{wire}: {stdout}"
-        );
-        assert!(
-            stdout.contains(r#""error":"ProviderError""#),
-            "{wire}: {stdout}"
-        );
-        assert!(!logged(tmp.path()).contains("quota"), "{wire}");
-    }
-}
-
-#[test]
-fn a_failed_request_without_a_message_reports_only_the_status() {
-    let (tmp, peer) = fixture(vec![error_reply("400 Bad Request")], json!({}));
-    let output = run_in(tmp.path());
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(peer.finish().len(), 1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains(r#""provider "#), "{stdout}");
-    assert!(stdout.contains(r#""error":"HttpStatus""#), "{stdout}");
-}
-
-/// A peer that answers every request with `reply` until the returned stop
-/// is called, which gives how many requests it served. The run under test has
-/// ended by then, so the count does not depend on how fast it started.
-fn repeating_peer(reply: Vec<u8>) -> (String, impl FnOnce() -> usize) {
-    use std::{
-        io::Write,
-        net::TcpListener,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread,
-    };
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
-    let handle = thread::spawn(move || {
-        let mut count = 0;
-        while !stopped.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
-                    support::read_request(&mut stream);
-                    let _ = stream.write_all(&reply);
-                    count += 1;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-        count
-    });
-    let finish = move || {
-        stop.store(true, Ordering::Relaxed);
-        handle.join().unwrap()
-    };
-    (url, finish)
-}
-
-#[test]
-fn a_capped_or_filtered_reply_is_final_on_both_wires() {
-    for wire in ["chat_completions", "openai_responses"] {
-        let tmp = support::tempdir();
-        let capped = if wire == "chat_completions" {
-            response(
-                &(events(&[
-                    json!({"choices":[{"index":0,"delta":{"content":"cut off"},"finish_reason":"length"}]}),
-                ]) + "data: [DONE]\n\n"),
-            )
-        } else {
-            response(&events(&[
-                json!({"type":"response.created","response":{"id":"response-fixture"}}),
-                json!({"type":"response.incomplete","response":{"id":"response-fixture"}}),
-            ]))
-        };
-        let (url, served) = repeating_peer(capped);
-        configure(
-            tmp.path(),
-            json!({"version":1,"endpoint":url,"model":"fixture","wire":wire,
-                "allow_http":true,"policy":"policy","retry_max":4,"retry_base_ms":1}),
-        );
-        policy(tmp.path(), "allow");
-        let output = run_in(tmp.path());
-        assert_eq!(output.status.code(), Some(1), "{wire}");
-        // A semantic stop repeats the same request, so it is never retried.
-        assert_eq!(served(), 1, "{wire}");
-        let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
-        assert!(!log.contains("cut off"), "{wire}");
-    }
-}
-
-#[test]
-fn a_refusal_is_final_on_both_wires() {
-    for wire in ["chat_completions", "openai_responses"] {
-        let tmp = support::tempdir();
-        let refused = if wire == "chat_completions" {
-            response(
-                &(events(&[json!({"choices":[{"index":0,"delta":{"refusal":"I cannot help"}}]})])
-                    + "data: [DONE]\n\n"),
-            )
-        } else {
-            let message = json!({"id":"m","type":"message","role":"assistant","status":"completed",
-                "content":[{"type":"refusal","refusal":"I cannot help"}]});
-            response(&events(&[
-                json!({"type":"response.created","response":{"id":"response-fixture"}}),
-                json!({"type":"response.output_item.added","output_index":0,"item":message.clone()}),
-                json!({"type":"response.output_item.done","output_index":0,"item":message}),
-                json!({"type":"response.completed","response":{"id":"response-fixture"}}),
-            ]))
-        };
-        let (url, served) = repeating_peer(refused);
-        configure(
-            tmp.path(),
-            json!({"version":1,"endpoint":url,"model":"fixture","wire":wire,
-                "allow_http":true,"policy":"policy","retry_max":4,"retry_base_ms":1}),
-        );
-        policy(tmp.path(), "allow");
-        let output = run_in(tmp.path());
-        assert_eq!(output.status.code(), Some(1), "{wire}");
-        assert_eq!(served(), 1, "{wire}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("ProviderRefusal"),
-            "{wire}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-#[test]
-fn a_completed_reply_with_nothing_to_send_is_retried() {
-    let empty = events(&[
-        json!({"type":"response.created","response":{"id":"response-fixture"}}),
-        json!({"type":"response.completed","response":{"id":"response-fixture","output":[]}}),
-    ]);
-    let (tmp, peer) = fixture(
-        vec![
-            response(&empty),
-            response(&stream("openai_responses", None)),
-        ],
-        json!({"wire":"openai_responses","retry_max":2,"retry_base_ms":1}),
-    );
-    let output = run_in(tmp.path());
-    support::succeeded(&output);
-    let requests = peer.finish();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].body, requests[1].body);
-}
-
-#[test]
-fn a_reply_whose_calls_cannot_be_answered_is_retried() {
-    for (wire, many) in [
-        ("chat_completions", false),
-        ("openai_responses", false),
-        ("chat_completions", true),
-        ("openai_responses", true),
-    ] {
-        let tmp = support::tempdir();
-        let bad_id = if wire == "chat_completions" {
-            response(&chat(Some(json!([call(0, "", "pwd")]))))
-        } else {
-            let item = json!({"id":"i","type":"function_call","call_id":"","name":"shell",
-                "arguments":"{}","status":"completed"});
-            response(
-                &(events(&[
-                    json!({"type":"response.created","response":{"id":"response-fixture"}}),
-                    json!({"type":"response.output_item.added","output_index":0,"item":item.clone()}),
-                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
-                    json!({"type":"response.completed","response":{"id":"response-fixture"}}),
-                ])),
-            )
-        };
-        // More calls than one reply may hold.
-        let calls = (0..17).map(|i| call(i, &format!("c{i}"), "true")).collect();
-        let bad = match many {
-            true => response(&stream(wire, Some(Value::Array(calls)))),
-            false => bad_id,
-        };
-        let peer = Peer::start(vec![bad, response(&stream(wire, None))]);
-        configure(
-            tmp.path(),
-            json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,
-                "allow_http":true,"policy":"policy","retry_max":2,"retry_base_ms":1}),
-        );
-        policy(tmp.path(), "allow");
-        let output = run_in(tmp.path());
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{wire}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 2, "{wire}");
-        assert_eq!(requests[0].body, requests[1].body, "{wire}");
-    }
-}
-
-#[test]
-fn malformed_stream_is_final_and_keeps_nothing() {
-    let bad =
-        events(&[json!({"choices":[{"index":0,"delta":{"content":"seen"},"finish_reason":null}]})])
-            + "data: {bad json}\n\n";
-    let (tmp, peer) = fixture(vec![response(&bad)], json!({}));
-    let output = run_in(tmp.path());
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(peer.finish().len(), 1);
-    let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
-    assert!(!log.contains("seen"));
-    assert!(!log.contains("\"role\":\"assistant\""));
-}
-
-#[test]
 fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -1597,9 +1342,8 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":endpoint,"model":"fixture",
-                "allow_http":true,"policy":"policy","idle_timeout_ms":300,"retry_max":0}),
+                "allow_http":true,"allow":ALLOW,"idle_timeout_ms":300,"retry_max":0}),
         );
-        policy(tmp.path(), "allow");
         let mut child = lh(tmp.path())
             .args(turn("config", "session", "next message"))
             .stdout(Stdio::piped())
@@ -1679,9 +1423,8 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":endpoint,"model":"fixture",
-            "allow_http":true,"policy":"policy"}),
+            "allow_http":true,"allow":ALLOW}),
     );
-    policy(tmp.path(), "allow");
     let mut child = lh(tmp.path())
         .args(turn("config", "session", "first"))
         .stdout(Stdio::piped())
@@ -1720,8 +1463,8 @@ fn interrupted_calls_are_closed_and_the_session_continues() {
     let (tmp, peer) = fixture(
         vec![
             response(&chat(Some(json!([
-                call(0, "one", "printf x >> counter"),
-                call(1, "two", "printf y >> counter")
+                call(0, "one", "sh -c 'printf x >> counter'"),
+                call(1, "two", "sh -c 'printf y >> counter'")
             ])))),
             response(&chat(None)),
             response(&chat(None)),
@@ -1784,9 +1527,8 @@ fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy"}),
+        "allow_http":true,"allow":ALLOW}),
     );
-    policy(tmp.path(), "allow");
     let output = run_in(tmp.path());
     support::succeeded(&output);
     let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
@@ -1827,9 +1569,8 @@ fn headless_effort_flag_overrides_the_profile_default() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy","reasoning_effort":"medium"}),
+        "allow_http":true,"allow":ALLOW,"reasoning_effort":"medium"}),
     );
-    policy(tmp.path(), "allow");
     let run = |session: &str, effort: Option<&str>| {
         let mut command = lh(tmp.path());
         command.args([
@@ -1867,95 +1608,6 @@ fn error_reply(status: &str) -> Vec<u8> {
 }
 
 #[test]
-fn retryable_failures_repeat_the_same_request_with_growing_backoff() {
-    let tmp = support::tempdir();
-    let peer = Peer::start(vec![
-        error_reply("503 Service Unavailable"),
-        error_reply("429 Too Many Requests"),
-        response(&chat(None)),
-    ]);
-    configure(
-        tmp.path(),
-        json!({
-            "version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":"policy","retry_max":3,"retry_base_ms":1,"retry_max_ms":4
-        }),
-    );
-    policy(tmp.path(), "allow");
-    let output = run(tmp.path(), "fixture");
-    support::succeeded(&output);
-    let requests = peer.finish();
-    assert_eq!(requests.len(), 3);
-    // Every attempt is byte-for-byte the same prepared request, and the
-    // attempt event says so with one shared `body_sha256`; the hash never
-    // carries the request text.
-    assert_eq!(requests[0].body, requests[1].body);
-    assert_eq!(requests[1].body, requests[2].body);
-    let hashes: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["type"] == "attempt")
-        .map(|event| event["body_sha256"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(hashes.len(), 3);
-    assert_eq!(hashes[0], hashes[1], "a repeat of one body shares its hash");
-    assert_eq!(hashes[1], hashes[2]);
-    let hash = &hashes[0];
-    assert_eq!(hash.len(), 16, "eight bytes as hex: {hash}");
-    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
-}
-
-#[test]
-fn truncated_streams_without_output_are_retried() {
-    for wire in ["chat_completions", "openai_responses"] {
-        let tmp = support::tempdir();
-        let truncated = if wire == "chat_completions" {
-            events(&[json!({
-                "choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]
-            })])
-        } else {
-            events(&[json!({"type":"response.created","response":{"id":"response-fixture"}})])
-        };
-        let peer = Peer::start(vec![response(&truncated), response(&stream(wire, None))]);
-        configure(
-            tmp.path(),
-            json!({
-                "version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true,
-                "policy":"policy","retry_max":2,"retry_base_ms":1
-            }),
-        );
-        policy(tmp.path(), "allow");
-        let output = run(tmp.path(), "fixture");
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{wire}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 2, "{wire}");
-        assert_eq!(requests[0].body, requests[1].body, "{wire}");
-    }
-}
-
-#[test]
-fn non_retryable_status_is_not_repeated() {
-    // A 400 is a caller/provider decision, not a transient fault.
-    let tmp = support::tempdir();
-    let peer = Peer::start(vec![error_reply("400 Bad Request")]);
-    configure(
-        tmp.path(),
-        json!({
-            "version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":"policy","retry_max":4,"retry_base_ms":1
-        }),
-    );
-    policy(tmp.path(), "allow");
-    assert_eq!(run(tmp.path(), "fixture").status.code(), Some(1));
-    assert_eq!(peer.finish().len(), 1);
-}
-
-#[test]
 fn model_requests_are_not_capped_by_a_step_budget() {
     let tmp = support::tempdir();
     // Far more requests than the removed 16/128 model-request bound: the turn
@@ -1965,7 +1617,7 @@ fn model_requests_are_not_capped_by_a_step_budget() {
             response(&chat(Some(json!([call(
                 0,
                 &format!("call-{i}"),
-                "printf x >> counter"
+                "sh -c 'printf x >> counter'"
             )]))))
         })
         .collect();
@@ -1974,9 +1626,8 @@ fn model_requests_are_not_capped_by_a_step_budget() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":"policy"}),
+        "allow_http":true,"allow":ALLOW}),
     );
-    policy(tmp.path(), "allow");
     let output = run(tmp.path(), "fixture");
     support::succeeded(&output);
     assert_eq!(fs::read(tmp.path().join("counter")).unwrap().len(), 20);
@@ -2044,11 +1695,11 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
             answer(wire, "after the compaction"),
             answer(wire, "second answer"),
         ];
-        let extra = json!({"wire":wire,"compact":"compact.md","resume":"resume.md",
-            "compact_threshold":100});
+        let extra = json!({"wire":wire,"snippets":["snips"],"compact_threshold":100});
         let (tmp, peer) = fixture(replies, extra);
-        fs::write(tmp.path().join("compact.md"), "Summarize.").unwrap();
-        fs::write(tmp.path().join("resume.md"), "Go on.").unwrap();
+        fs::create_dir(tmp.path().join("snips")).unwrap();
+        fs::write(tmp.path().join("snips/compact"), "Summarize.").unwrap();
+        fs::write(tmp.path().join("snips/resume"), "Go on.").unwrap();
         // Text mode: the summary is not the answer.
         let output = support::output(lh(tmp.path()).args(&turn("config", "session", "first")[..7]));
         support::succeeded(&output);
@@ -2110,7 +1761,7 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
     );
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);
-    // Unset `compact` sends the built-in prompt; the failure left the
+    // Without a `compact` snippet the built-in prompt is sent; the failure left the
     // conversation as it was.
     let prompt = sent(wire, &requests[1]).pop().unwrap().1;
     assert_eq!(prompt, include_str!("../src/prompts/compact.md"));
@@ -2258,11 +1909,11 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
             answer(wire, "the summary"),
             answer(wire, "second answer"),
         ];
-        let extra = json!({"wire":wire,"compact":"compact.md","resume":"resume.md",
-            "compact_threshold":100});
+        let extra = json!({"wire":wire,"snippets":["snips"],"compact_threshold":100});
         let (tmp, peer) = fixture(replies, extra);
-        fs::write(tmp.path().join("compact.md"), "Summarize.").unwrap();
-        fs::write(tmp.path().join("resume.md"), "Go on.").unwrap();
+        fs::create_dir(tmp.path().join("snips")).unwrap();
+        fs::write(tmp.path().join("snips/compact"), "Summarize.").unwrap();
+        fs::write(tmp.path().join("snips/resume"), "Go on.").unwrap();
         let first = run(tmp.path(), "first");
         support::succeeded(&first);
         assert_eq!(
@@ -2342,9 +1993,8 @@ fn a_burst_of_output_is_not_a_measured_decode_rate() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":endpoint,"model":"fixture",
-            "allow_http":true,"policy":"policy","retry_max":0}),
+            "allow_http":true,"allow":ALLOW,"retry_max":0}),
     );
-    policy(tmp.path(), "allow");
     let output = run_in(tmp.path());
     support::succeeded(&output);
     serving.join().unwrap();

@@ -1,12 +1,11 @@
-//! Ordered, caller-owned command-text rules. This gate is not a sandbox.
+//! Command rules: word prefixes from the configuration. lh decides only what
+//! it can read; anything else asks. This gate is not a sandbox.
 use crate::{
     conversation::{self, Skip},
     error::{Error, Result},
-    file, json, text,
+    text,
 };
-use regex_lite::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,108 +34,101 @@ pub fn skip_reason(action: Option<Action>, approval: Option<Approval>) -> Result
         _ => Err(Error::new("InvalidApproval")),
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rule {
-    pattern: String,
-    action: Action,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Fragment {
-    name: String,
-    rules: Vec<Rule>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Document {
-    version: u32,
-    fallback: Action,
-    fragments: Vec<Fragment>,
-}
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Decision {
-    pub action: Action,
-    pub fragment: Option<String>,
-    pub rule: Option<usize>,
-    pub pattern: Option<String>,
-}
-/// Bytes of a policy file.
-const LIMIT: usize = 1024 * 1024;
-/// Rules in order, each with the decision it gives when its pattern matches.
-pub struct Policy {
-    fallback: Action,
-    rules: Vec<(Regex, Decision)>,
+
+/// The words a command must start with, such as `git status`: one plain part.
+/// `*` is no words: it matches every command, read or not.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Rule(Vec<String>);
+impl TryFrom<String> for Rule {
+    type Error = Error;
+    fn try_from(text: String) -> Result<Self> {
+        if text.trim() == "*" {
+            return Ok(Self(Vec::new()));
+        }
+        match parts(&text) {
+            (mut parts, true) if parts.len() == 1 => Ok(Self(parts.remove(0))),
+            _ => Err(Error::new("InvalidRule")),
+        }
+    }
 }
 
-impl Policy {
-    /// A mistake quotes its line: a policy holds no secret.
-    pub fn load(path: &Path) -> Result<Self> {
-        let bytes = file::read(path, LIMIT)?;
-        Self::new(&bytes).map_err(|error| error.quote(&bytes).path(path))
+/// Deny when any part lh can read starts with a deny rule; allow when the
+/// whole command is plain and every part starts with an allow rule; else ask.
+/// A `*` rule decides every command.
+pub fn evaluate(command: &str, allow: &[Rule], deny: &[Rule]) -> Result<Action> {
+    if !text::valid(command, conversation::COMMAND_LIMIT) {
+        return Err(Error::new("InvalidCommand"));
     }
-    pub fn new(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > LIMIT {
-            return Err(Error::new("PolicyLimit"));
-        }
-        let document: Document = json::document(bytes)?;
-        if document.version != 1 {
-            return Err(Error::new("UnsupportedVersion"));
-        }
-        let rules: usize = document.fragments.iter().map(|f| f.rules.len()).sum();
-        if document.fragments.len() > 64 || rules > 256 {
-            return Err(Error::new("PolicyLimit"));
-        }
-        let mut names = HashSet::new();
-        let mut rules = Vec::new();
-        for fragment in &document.fragments {
-            if !text::valid(&fragment.name, 128) || !names.insert(&fragment.name) {
-                return Err(Error::new("InvalidFragment"));
-            }
-            for (index, rule) in fragment.rules.iter().enumerate() {
-                if rule.pattern.len() > 8192 {
-                    return Err(Error::new("PatternLimit"));
+    let (parts, plain) = parts(command);
+    let every = |rules: &[Rule]| rules.iter().any(|r| r.0.is_empty());
+    let any = |rules: &[Rule], part: &Vec<String>| rules.iter().any(|r| part.starts_with(&r.0));
+    Ok(if every(deny) || parts.iter().any(|part| any(deny, part)) {
+        Action::Deny
+    } else if every(allow)
+        || (plain && !parts.is_empty() && parts.iter().all(|part| any(allow, part)))
+    {
+        Action::Allow
+    } else {
+        Action::Ask
+    })
+}
+
+/// The command's parts, split at `&&`, `||`, `;`, `|` and newline, each as
+/// its words, and whether it is plain: only words, single quotes, double
+/// quotes holding no `$`, backtick or backslash, and those operators, with no
+/// `VAR=` prefix. Past the first thing that is not plain, nothing is read: the
+/// parts are the whole words before it.
+pub fn parts(command: &str) -> (Vec<Vec<String>>, bool) {
+    let mut parts = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut chars = command.chars().peekable();
+    let end = |parts: &mut Vec<Vec<String>>, word: &mut Option<String>| {
+        parts.last_mut().unwrap().extend(word.take());
+    };
+    let plain = loop {
+        let Some(c) = chars.next() else {
+            end(&mut parts, &mut word);
+            break true;
+        };
+        match c {
+            ' ' | '\t' => end(&mut parts, &mut word),
+            '&' if chars.next_if_eq(&'&').is_none() => break false,
+            '\n' | ';' | '|' | '&' => {
+                if c == '|' {
+                    chars.next_if_eq(&'|');
                 }
-                let regex = RegexBuilder::new(&rule.pattern)
-                    .size_limit(128 * 1024)
-                    .nest_limit(64)
-                    .build()
-                    .map_err(|_| Error::new("InvalidPattern"))?;
-                let decision = Decision {
-                    action: rule.action,
-                    fragment: Some(fragment.name.clone()),
-                    rule: Some(index),
-                    pattern: Some(rule.pattern.clone()),
-                };
-                rules.push((regex, decision));
+                end(&mut parts, &mut word);
+                parts.push(Vec::new());
             }
+            '\'' | '"' => {
+                let quoted = word.get_or_insert_default();
+                let closed = loop {
+                    match chars.next() {
+                        Some(next) if next == c => break true,
+                        Some('$' | '`') if c == '"' => break false,
+                        None | Some('\\') => break false,
+                        Some(next) => quoted.push(next),
+                    }
+                };
+                if !closed {
+                    break false;
+                }
+            }
+            '#' if word.is_none() => break false,
+            '$' | '`' | '\\' | '<' | '>' | '(' | ')' | '{' | '}' => break false,
+            c => word.get_or_insert_default().push(c),
         }
-        Ok(Self {
-            fallback: document.fallback,
-            rules,
-        })
-    }
-    pub fn evaluate(&self, command: &str) -> Result<Decision> {
-        if !text::valid(command, conversation::COMMAND_LIMIT) {
-            return Err(Error::new("InvalidCommand"));
-        }
-        let matched = self.rules.iter().find(|(regex, _)| regex.is_match(command));
-        Ok(matched.map_or_else(
-            || Decision {
-                action: self.fallback,
-                fragment: None,
-                rule: None,
-                pattern: None,
-            },
-            |(_, decision)| decision.clone(),
-        ))
-    }
+    };
+    parts.retain(|part| !part.is_empty());
+    let assigns = parts.iter().any(|part| part[0].contains('='));
+    (parts, plain && !assigns)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Rng, fuzz};
     #[test]
     fn approval_is_per_call_and_only_resolves_ask() {
         assert_eq!(
@@ -164,50 +156,150 @@ mod tests {
             }
         }
     }
+
+    fn rules(texts: &[&str]) -> Vec<Rule> {
+        texts
+            .iter()
+            .map(|t| Rule::try_from(t.to_string()).unwrap())
+            .collect()
+    }
     #[test]
-    fn policy_is_strict_and_ordered() {
-        let policy = Policy::new(br#"{"version":1,"fallback":"ask","fragments":[{"name":"one","rules":[{"pattern":"\\Apwd\\z","action":"allow"},{"pattern":"pwd","action":"deny"}]}]}"#).unwrap();
-        assert_eq!(policy.evaluate("pwd").unwrap().action, Action::Allow);
-        assert_eq!(policy.evaluate("pwd\n").unwrap().action, Action::Deny);
-        assert_eq!(policy.evaluate("ls").unwrap().action, Action::Ask);
-        assert!(policy.evaluate("").is_err());
-        assert!(
-            Policy::new(br#"{"version":1,"version":1,"fallback":"allow","fragments":[]}"#).is_err()
-        );
-        for pattern in [r"(a)\1", "(?=pwd)", "a{100000000}", "("] {
-            let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"fallback":"allow","fragments":[{"name":"x","rules":[{"pattern":pattern,"action":"deny"}]}]})).unwrap();
-            assert!(Policy::new(&bytes).is_err());
+    fn rules_are_one_plain_part() {
+        assert_eq!(rules(&[" 'my tool'  x "])[0].0, ["my tool", "x"]);
+        for bad in ["", " ", "ls; rm", "ls $x", "a=1 ls", "ls &", "'ls"] {
+            assert!(Rule::try_from(bad.to_string()).is_err(), "{bad:?}");
         }
     }
     #[test]
-    fn policy_limits_hold() {
-        let error = |fragments: serde_json::Value| {
-            let document = serde_json::json!({"version":1,"fallback":"ask","fragments":fragments});
-            let bytes = serde_json::to_vec(&document).unwrap();
-            Policy::new(&bytes).err().map(|e| e.name())
-        };
-        let rule = serde_json::json!({"pattern":"a","action":"allow"});
-        let fragment = |name: String, rules: usize| serde_json::json!({"name":name,"rules":vec![rule.clone(); rules]});
-        let fragments = |count: usize, rules: usize| {
-            (0..count)
-                .map(|i| fragment(i.to_string(), rules))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(error(fragments(64, 4).into()), None);
-        assert_eq!(error(fragments(65, 0).into()), Some("PolicyLimit"));
-        assert_eq!(error(fragments(2, 129).into()), Some("PolicyLimit"));
-        let named = |name: &str| fragment(name.into(), 1);
+    fn tricky_commands() {
+        let allow = rules(&["ls", "git status", "cargo test"]);
+        let deny = rules(&["git push", "rm"]);
+        let cases = [
+            ("ls", Action::Allow),
+            ("ls -la 'a b' \"c d\"", Action::Allow),
+            ("'ls' src", Action::Allow),
+            ("git status --short | cargo test\nls;; ls", Action::Allow),
+            ("git statusx", Action::Ask),
+            ("git", Action::Ask),
+            ("  ", Action::Ask),
+            ("ls; rm -rf x", Action::Deny),
+            ("ls && git push origin", Action::Deny),
+            ("ls || rm x", Action::Deny),
+            ("ls $(rm x)", Action::Ask),
+            ("echo $(git push)", Action::Ask),
+            ("ls `rm x`", Action::Ask),
+            ("ls \"$HOME\"", Action::Ask),
+            ("ls > f", Action::Ask),
+            ("ls 2>&1", Action::Ask),
+            ("ls < f", Action::Ask),
+            ("a=1 ls", Action::Ask),
+            ("ls &", Action::Ask),
+            ("ls & rm x", Action::Ask),
+            ("ls |& rm x", Action::Ask),
+            ("ls #x", Action::Ask),
+            ("ls 'x#y' a#b", Action::Allow),
+            ("ls 'open", Action::Ask),
+            ("ls 'a\\' b", Action::Ask),
+            ("ls\\\nrm", Action::Ask),
+            ("(ls)", Action::Ask),
+            ("{ ls; }", Action::Ask),
+            ("cat <<EOF\nrm x\nEOF", Action::Ask),
+            ("rm -rf / > /dev/null", Action::Deny),
+            ("git push $(x)", Action::Deny),
+        ];
+        for (command, action) in cases {
+            assert_eq!(
+                evaluate(command, &allow, &deny).unwrap(),
+                action,
+                "{command:?}"
+            );
+        }
         assert_eq!(
-            error(vec![named("a"), named("a")].into()),
-            Some("InvalidFragment")
+            evaluate("", &allow, &deny).unwrap_err().name(),
+            "InvalidCommand"
         );
-        assert_eq!(error(vec![named("")].into()), Some("InvalidFragment"));
-        let long = serde_json::json!([{"name":"x","rules":[{"pattern":"a".repeat(8193),"action":"deny"}]}]);
-        assert_eq!(error(long), Some("PatternLimit"));
-        let padded = [b" ".repeat(LIMIT), b"{}".to_vec()].concat();
-        assert_eq!(
-            Policy::new(&padded).err().map(|e| e.name()),
-            Some("PolicyLimit")
-        );
+        // `*` decides what lh cannot read; deny still wins.
+        let all = rules(&[" * "]);
+        for (command, action) in [("ls $(x) > f", Action::Allow), ("git push", Action::Deny)] {
+            assert_eq!(
+                evaluate(command, &all, &deny).unwrap(),
+                action,
+                "{command:?}"
+            );
+        }
+        assert_eq!(evaluate("ls", &allow, &all).unwrap(), Action::Deny);
+        assert_eq!(evaluate("$x", &allow, &all).unwrap(), Action::Deny);
+    }
+
+    /// One word as the shell reads it, and how it may be written.
+    fn word(rng: &mut Rng) -> (String, String) {
+        let (mut text, mut value) = (String::new(), String::new());
+        for _ in 0..rng.range(1..=3) {
+            let (quote, chars): (&str, &[char]) = match rng.below(3) {
+                0 => (
+                    "",
+                    &[
+                        'a', 'z', '0', '-', '_', '.', '/', '=', '*', '~', '%', ':', '@', 'é',
+                    ],
+                ),
+                1 => (
+                    "'",
+                    &[
+                        'a', ' ', '$', ';', '|', '&', '#', '"', '\n', '(', '>', '`', '\t',
+                    ],
+                ),
+                _ => (
+                    "\"",
+                    &[
+                        'a', ' ', ';', '|', '&', '#', '\'', '\n', '(', '>', '{', '\t',
+                    ],
+                ),
+            };
+            let count = rng.range(usize::from(quote.is_empty())..=4);
+            let chars: String = (0..count).map(|_| *rng.pick(chars)).collect();
+            text.extend([quote, chars.as_str(), quote]);
+            value.push_str(&chars);
+        }
+        (text, value)
+    }
+    /// Each is not plain at its start, or ends the word it starts.
+    const BAD: [&str; 15] = [
+        "$x", "`x`", "\\x", ">f", "<f", "2>&1", "(", ")", "{", "}", "& x", "#c", "\"$x\"", "'open",
+        "a\\'b",
+    ];
+    #[test]
+    fn the_lexer_reads_what_the_shell_would() {
+        fuzz(2000, |rng| {
+            let mut expected: Vec<Vec<String>> = Vec::new();
+            let (mut text, mut plain) = (String::new(), true);
+            // Where something not plain goes in, as (part, word).
+            let bad = rng.chance(50).then(|| (rng.below(4), rng.below(4)));
+            'parts: for at in 0..rng.range(1..=4) {
+                if at > 0 {
+                    text.push_str(rng.pick(&[";", " && ", "||", " | ", "\n", " ;\t"]));
+                }
+                let mut part = Vec::new();
+                for index in 0..rng.range(1..=4) {
+                    if index > 0 {
+                        text.push_str(rng.pick(&[" ", "\t", "  "]));
+                    }
+                    if bad == Some((at, index)) {
+                        text.push_str(rng.pick(&BAD));
+                        text.push_str(" ls;ls");
+                        plain = false;
+                        expected.extend((!part.is_empty()).then_some(part));
+                        break 'parts;
+                    }
+                    let (written, value) = word(rng);
+                    text.push_str(&written);
+                    if index == 0 && value.contains('=') {
+                        plain = false;
+                    }
+                    part.push(value);
+                }
+                expected.push(part);
+            }
+            assert_eq!(parts(&text), (expected, plain), "{text:?}");
+        });
     }
 }
