@@ -208,25 +208,19 @@ impl<'a> Ui<'a> {
             clock,
         }
     }
-    /// The command that reopens this session with the same profile and model.
+    /// The command that reopens this session; it keeps its own profile and
+    /// model.
     fn resume_command(&self, default_config: &Path) -> String {
         let mut words = vec!["lh".to_owned()];
-        let mut flag = |name: &str, value: &str| words.push(format!("--{name} {}", quote(value)));
         if self.config_path != default_config {
-            flag("config", &self.config_path.to_string_lossy());
-        }
-        if self.cfg.profiles.len() > 1 {
-            flag("profile", &self.cfg.name);
-        }
-        let configured = Config::load(self.config_path, Some(&self.cfg.name));
-        if !configured.is_ok_and(|c| c.profile.model == self.cfg.profile.model) {
-            flag("model", &self.cfg.profile.model);
+            let config = self.config_path.to_string_lossy();
+            words.push(format!("--config {}", quote(&config)));
         }
         let session = match self.path.strip_prefix(self.sessions) {
             Ok(id) if id.components().count() == 1 => id.to_string_lossy(),
             _ => self.path.to_string_lossy(),
         };
-        flag("session", &session);
+        words.push(format!("--session {}", quote(&session)));
         words.join(" ")
     }
     fn terminal(&mut self, prompt: Option<String>) -> Result<()> {
@@ -658,7 +652,16 @@ impl<'a> Ui<'a> {
         {
             return Err(Error::new("InvalidName"));
         }
-        self.open(self.cfg.clone(), fresh(self.sessions)?, name)
+        let mut cfg = self.cfg.clone();
+        if cfg.continues.is_some() {
+            // A continued session's model and wire give way to the profile's.
+            cfg = Config::load(self.config_path, Some(&self.cfg.name))?;
+            cfg.cwd = self.cfg.cwd.clone();
+            if let Some(effort) = self.cfg.effort.filter(|e| cfg.efforts().contains(e)) {
+                cfg.set_effort(effort)?;
+            }
+        }
+        self.open(cfg, fresh(self.sessions)?, name)
     }
     /// Change the working directory in place: later commands run here, and
     /// `$./` paths start here. The session's identity and history are
@@ -717,7 +720,9 @@ impl<'a> Ui<'a> {
             .checked_sub(1)
             .and_then(|index| self.listing.get(index))
             .ok_or(Error::new("UnknownSession"))?;
-        self.open(self.cfg.clone(), listing.path.clone(), None)
+        let path = listing.path.clone();
+        let cfg = turn::resume(self.config_path, &path, None)?;
+        self.open(cfg.ok_or(Error::new("UnknownSession"))?, path, None)
     }
     /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
     /// During a turn, or before the first, only the prompt. Failures show in

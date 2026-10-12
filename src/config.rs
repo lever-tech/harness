@@ -246,6 +246,9 @@ pub struct Config {
     pub profile: Profile,
     /// The effort chosen over the profile's, if any.
     pub effort: Option<Effort>,
+    /// The session this continues, whose model, wire, shell, and
+    /// instructions win over the file's (`turn::resume`).
+    pub continues: Option<crate::session::Header>,
     pub file: File,
     /// The configuration file, which an error names.
     pub path: PathBuf,
@@ -308,6 +311,7 @@ impl Config {
             name,
             cwd,
             effort: None,
+            continues: None,
             file,
             path: path.to_owned(),
         };

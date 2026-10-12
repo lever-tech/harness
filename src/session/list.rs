@@ -12,10 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Read only the first record. Never validates or repairs the rest of the log,
-/// so a damaged tail cannot hide a resumable header from the picker.
-pub fn header(path: &Path) -> Result<Header> {
-    header_of(&shared(path)?.1)
+/// The first record and the newest settings. Never validates or repairs the
+/// rest of the log, so a damaged tail cannot hide a resumable header.
+pub fn recorded(path: &Path) -> Result<(Header, Option<Settings>)> {
+    let log = shared(path)?.1;
+    Ok((header_of(&log)?, settings(&log)))
 }
 fn header_of(log: &File) -> Result<Header> {
     let line = crate::file::line(&mut BufReader::new(log), HEADER_LIMIT + 1)?;

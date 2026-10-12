@@ -209,8 +209,8 @@ fn turn_once(
     // Stdin remains under ordinary signal behavior until we own actual work.
     let prompt = prompt(invocation)?.expect("required by grammar");
     let _signals = Signals::install()?;
-    let cfg = load(&config_path(invocation)?, invocation)?;
     let path = session(invocation)?.expect("required by grammar");
+    let cfg = load(&config_path(invocation)?, &path, invocation)?;
     // Text mode: the final reply on stdout once the turn ends, anything the
     // caller must act on as JSON lines on stderr. A reply that calls tools is
     // progress, and a compaction's summary is not the answer.
@@ -271,10 +271,15 @@ fn turn_once(
     }
     Ok(outcome)
 }
-/// The configuration with the invocation's profile, model, and effort. The
-/// strict selection: scripts need the same profile on every run.
-fn load(path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
-    let cfg = Config::load(path, invocation.get("profile"));
+/// The configuration for a turn in `session`, with the invocation's profile,
+/// model, and effort. A session that exists continues as it began; a new one
+/// takes the strict selection: scripts need the same profile on every run.
+fn load(path: &Path, session: &Path, invocation: &Invocation<'_>) -> Result<Config> {
+    let profile = invocation.get("profile");
+    let cfg = match missing(turn::resume(path, session, profile), path, invocation)? {
+        Some(cfg) => Ok(cfg),
+        None => Config::load(path, profile),
+    };
     apply(missing(cfg, path, invocation), invocation)
 }
 /// The file `--config` names, else the default one the UI uses.
@@ -298,20 +303,31 @@ fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Re
         result => result,
     }
 }
-/// `load` for the UI, where a remembered profile fills in for a missing
-/// default.
-fn load_start(
-    path: &Path,
-    invocation: &Invocation<'_>,
-    remembered: Option<&str>,
-) -> Result<Config> {
+/// The UI's configuration for a new session. The newest readable session's
+/// last settings fill in: its profile when the config names no default, and
+/// its effort when none is given and the profile offers it.
+fn start(path: &Path, paths: &Paths, invocation: &Invocation<'_>) -> Result<Config> {
+    let newest = session::inventory(&paths.sessions, 16).ok();
+    let last = newest.and_then(|list| list.entries.into_iter().find_map(|e| e.settings));
+    let remembered = last.as_ref().map(|settings| settings.profile.as_str());
     let cfg = Config::start(path, invocation.get("profile"), remembered);
-    apply(missing(cfg, path, invocation), invocation)
+    let mut cfg = apply(missing(cfg, path, invocation), invocation)?;
+    if let Some(effort) = last.and_then(|settings| settings.effort)
+        && invocation.get("effort").is_none()
+        && cfg.efforts().contains(&effort)
+    {
+        cfg.set_effort(effort)?;
+    }
+    Ok(cfg)
 }
 /// The invocation's `--model` and `--effort` over the loaded profile.
 fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
     let mut cfg = cfg?;
     if let Some(model) = invocation.get("model") {
+        // A session keeps its model.
+        if cfg.continues.is_some() && model != cfg.profile.model {
+            return Err(Error::new("SessionConfigMismatch").field("model"));
+        }
         cfg.profile.model = model.into();
     }
     if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
@@ -351,23 +367,18 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     ui::require_terminal()?;
     let paths = Paths::discover()?;
     let path = config_path(invocation)?;
-    // The newest readable session's last settings: its profile fills in when
-    // the config names no default, and its effort when none is given.
-    let newest = session::inventory(&paths.sessions, 16).ok();
-    let last = newest.and_then(|list| list.entries.into_iter().find_map(|e| e.settings));
-    let remembered = last.as_ref().map(|settings| settings.profile.as_str());
-    let mut cfg = load_start(&path, invocation, remembered)?;
     let session = session(invocation)?;
+    let profile = invocation.get("profile");
+    let resumed = match &session {
+        Some(session) => missing(turn::resume(&path, session, profile), &path, invocation)?,
+        None => None,
+    };
+    let cfg = match resumed {
+        Some(cfg) => apply(Ok(cfg), invocation)?,
+        None => start(&path, &paths, invocation)?,
+    };
     let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
-    // An explicit effort wins; else the one used last, when the profile
-    // offers it. The profile's own setting applies otherwise.
-    if let Some(effort) = last.and_then(|settings| settings.effort)
-        && invocation.get("effort").is_none()
-        && cfg.efforts().contains(&effort)
-    {
-        cfg.set_effort(effort)?;
-    }
     let name = invocation.get("name").map(str::to_owned);
     let clock = Clock::from_env();
     ui::run(cfg, &path, &paths, session.as_deref(), name, prompt, clock)?;
