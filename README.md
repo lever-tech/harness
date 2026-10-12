@@ -479,11 +479,10 @@ tmux -L lh new-session -d -s NAME lh --config "$LH_CONFIG" --session "$LH_SESSIO
   its approvals; `tmux -L lh kill-session -t NAME` ends it. Without tmux,
   sub-agents run one at a time in the foreground.
 
-A child uses the same config and rules unless told otherwise, and approvals
-are never remembered, so it can do nothing its parent could not do without
-asking. A spawn names `$LH_SESSION_DIR`, so lh cannot read it and it asks.
-Allow sub-agents only by a pinned rule such as `lh run --config
-/abs/worker.json` (a second `--config` is refused):
+A child uses its parent's config and rules, and approvals are never
+remembered, so it can do nothing its parent could not do without asking. Each
+spawn names variables, which lh cannot read, so it asks; only `"allow": ["*"]`
+lets it run. Keep it asking rather than writing a rule for `lh`:
 
 - A broad `lh` rule also allows `lh auth token`, which prints a live key, and
   `lh run --config FILE` with a config the model wrote.
