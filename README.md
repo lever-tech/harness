@@ -287,22 +287,24 @@ instructions come from its first line, never from today's config, so a changed
 config or new built-in instructions still continue it. The config gives the
 key, command rules, and limits, from the profile the session used last, or
 `--profile`; its endpoint must still match (`SessionConfigMismatch`). Switching
-profiles rereads the config. A change of endpoint, model, wire, instructions,
-or shell starts a new session; other changes continue the current one, and
-`:new` takes the profile's own model. The log records the profile and effort of each turn, and `:profile` and
-`:effort` record them at once. The next start remembers them from the newest
-of the 16 most recently written sessions that has any; none means no memory.
-`default` in the config always wins over it. A remembered profile only takes
-effect where a config is ambiguous — no default and several profiles — and
-one the config no longer has is ignored. A new session starts where lh was launched, or in the config's `cwd`.
-Resuming a session continues in the directory it was last in, and shows a call
-a stopped process left without a result as `no result`; the next turn records
-it as `interrupted`. Old sessions stay on disk. The working directory is not
-part of the conversation: `:cd DIR` moves it in place, so later commands and
-`$./` paths follow, and the conversation and the provider's cache go on
-unchanged; the log records the new directory for its next resume. It takes a path -- `/`, `~/`, or `./`, folded like a `$` path -- and
-must be an existing directory; the current one is a quiet no-op. A `$HOME` or
-system fact the model needs is a snippet or an instruction, never injected.
+profiles rereads the config. A change of endpoint, model, or wire starts a new
+session; other changes continue the current one. `:new` keeps the model and
+takes today's instructions and shell. The log records the profile and effort of
+each turn, and `:profile` and `:effort` record them at once. The next start
+remembers them from the newest of the 16 most recently written sessions that
+has any; none means no memory. `default` in the config always wins over it. A
+remembered profile only takes effect where a config is ambiguous — no default
+and several profiles — and one the config no longer has is ignored. A new
+session starts where lh was launched, or in the config's `cwd`. Resuming a
+session continues in the directory it was last in, and shows a call a stopped
+process left without a result as `no result`; the next turn records it as
+`interrupted`. Old sessions stay on disk. The working directory is not part of
+the conversation: `:cd DIR` moves it in place, so later commands and `$./`
+paths follow, and the conversation and the provider's cache go on unchanged;
+the log records the new directory for its next resume. It takes a path -- `/`,
+`~/`, or `./`, folded like a `$` path -- and must be an existing directory; the
+current one is a quiet no-op. A `$HOME` or system fact the model needs is a
+snippet or an instruction, never injected.
 
 A command that asks shows the exact command, cwd, shell, and timeout above the
 prompt, and removes them once answered; one taller than half the terminal goes
