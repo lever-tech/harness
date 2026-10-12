@@ -89,5 +89,6 @@ must justify its code, context, and maintenance cost.
   destructive changes.
 - Formats and CLI may change without compatibility shims; document behavior
   honestly.
-- Build nothing speculative (queues, subagents, multiple clients) without a
-  real workflow that needs it.
+- Build nothing speculative (queues, multiple clients) without a real workflow
+  that needs it. A sub-agent is lh run by the shell tool; lh has no sub-agent
+  machinery.

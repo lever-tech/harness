@@ -2140,3 +2140,80 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     );
     peer.finish();
 }
+
+/// Whether process `pid` is gone, waiting up to the hang bound for it.
+fn gone(pid: libc::pid_t) -> bool {
+    let deadline = std::time::Instant::now() + support::HANG;
+    while std::time::Instant::now() < deadline {
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn lh_runs_lh_as_a_sub_agent_and_a_hangup_stops_the_whole_tree() {
+    use std::process::Stdio;
+    let tmp = support::tempdir();
+    let binary = std::env::var("LH_BIN").unwrap_or(env!("CARGO_BIN_EXE_lh").into());
+    // The parent runs a child in its own session's directory; the child runs
+    // a command that waits. Both use the default config.
+    let spawn = format!(r#"'{binary}' run --session "$LH_SESSION_DIR/child" --prompt go"#);
+    let wait = "sh -c 'printf $$ > grandchild; exec sleep 60'";
+    let peer = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "spawn", &spawn)])))),
+        response(&chat(Some(json!([call(0, "wait", wait)])))),
+    ]);
+    let config =
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"allow":["*"]});
+    fs::create_dir_all(tmp.path().join("config/lh")).unwrap();
+    write(
+        &tmp.path().join("config/lh/config.json"),
+        support::config(config),
+    );
+    let mut parent = lh(tmp.path())
+        .args(["run", "--session", "./parent", "--prompt", "delegate"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + support::HANG;
+    let pid = loop {
+        let text = fs::read_to_string(tmp.path().join("grandchild")).unwrap_or_default();
+        if let Ok(pid) = text.parse::<libc::pid_t>() {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the grandchild never started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // What closing the terminal or killing a tmux pane sends.
+    // SAFETY: the test owns this exact unreaped child PID.
+    let sent = unsafe { libc::kill(parent.id() as libc::pid_t, libc::SIGHUP) };
+    assert_eq!(sent, 0);
+    let deadline = std::time::Instant::now() + support::HANG;
+    while parent.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = parent.kill();
+    assert_eq!(parent.wait().unwrap().code(), Some(130));
+    assert!(gone(pid), "the grandchild's command outlived the tree");
+    // Each log ends its turn: the child's in the parent's session directory.
+    for log in [
+        "parent/conversation.jsonl",
+        "parent/child/conversation.jsonl",
+    ] {
+        let last = records(&tmp.path().join(log)).pop().unwrap();
+        assert_eq!(
+            (last["type"].as_str(), last["error"].as_str()),
+            (Some("done"), Some("Cancelled")),
+            "{log}"
+        );
+    }
+    assert_eq!(peer.finish().len(), 2);
+}
