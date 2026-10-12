@@ -249,6 +249,7 @@ fn skipped(id: String, reason: Skip) -> Message {
 const STRIPPED: &[&str] = &[
     "BASH_ENV",
     "ENV",
+    "LH_CONFIG",
     "LH_SESSION_DIR",
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
@@ -261,10 +262,11 @@ const STRIPPED: &[&str] = &[
 
 /// The tools' environment, from `vars`: no `*_API_KEY`, proxy, credential
 /// agent, or shell startup file, and no variable whose value is this turn's
-/// key. Only these names go: a command can still read the user's files.
+/// key. Only these names go: a command can still read the user's files. It
+/// gains `LH_SESSION_DIR` and `LH_CONFIG`, so a sub-agent can find both.
 pub(crate) fn environment(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
-    session: &Path,
+    (session, config): (&Path, &Path),
     key: Option<&str>,
 ) -> Vec<(OsString, OsString)> {
     let strip = |name: &str| {
@@ -279,6 +281,7 @@ pub(crate) fn environment(
         })
         .collect();
     environment.push(("LH_SESSION_DIR".into(), session.as_os_str().into()));
+    environment.push(("LH_CONFIG".into(), config.as_os_str().into()));
     environment
 }
 
@@ -289,7 +292,8 @@ mod tests {
     /// The environment a command gets when the harness holds `name=value`.
     fn with_var(name: &str, value: &str, key: Option<&str>) -> Vec<(OsString, OsString)> {
         let vars = [("PATH".into(), "/bin".into()), (name.into(), value.into())];
-        environment(vars, Path::new("/tmp/session"), key)
+        let paths = (Path::new("/tmp/session"), Path::new("/tmp/config.json"));
+        environment(vars, paths, key)
     }
 
     fn has(environment: &[(OsString, OsString)], name: &str) -> bool {
@@ -313,23 +317,29 @@ mod tests {
             &with_var("LH_TEST_ORDINARY", "kept", None),
             "LH_TEST_ORDINARY"
         ));
-        // A session's own directory: set by the harness, never inherited.
-        let environment = with_var("LH_SESSION_DIR", "/tmp/hijack", None);
-        assert_eq!(
-            environment.last(),
-            Some(&("LH_SESSION_DIR".into(), "/tmp/session".into()))
-        );
-        assert!(
-            !(environment.iter()).any(|(_, value)| value == "/tmp/hijack"),
-            "the session directory is the harness's, not the caller's"
-        );
+        // A session's own directory and config: set by the harness, never
+        // inherited.
+        for name in ["LH_SESSION_DIR", "LH_CONFIG"] {
+            let environment = with_var(name, "/tmp/hijack", None);
+            assert_eq!(
+                environment[environment.len() - 2..],
+                [
+                    ("LH_SESSION_DIR".into(), "/tmp/session".into()),
+                    ("LH_CONFIG".into(), "/tmp/config.json".into())
+                ]
+            );
+            assert!(
+                !(environment.iter()).any(|(_, value)| value == "/tmp/hijack"),
+                "{name} is the harness's, not the caller's"
+            );
+        }
         // Credential agents and stores, startup files a caller could point
         // at a command of its own, keys, and proxies, in any case.
         let others = ["OPENROUTER_API_KEY", "https_proxy", "HTTPS_PROXY"];
         for name in STRIPPED
             .iter()
             .chain(&others)
-            .filter(|n| **n != "LH_SESSION_DIR")
+            .filter(|n| !n.starts_with("LH_"))
         {
             assert!(
                 !has(&with_var(name, "x", None), name),

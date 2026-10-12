@@ -301,7 +301,8 @@ impl<'a> Ui<'a> {
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
         let mut command = std::process::Command::new(path);
         command.current_dir(&self.cfg.cwd).env_clear();
-        command.envs(turn::environment(std::env::vars_os(), &self.path, None));
+        let paths = (self.path.as_path(), self.config_path);
+        command.envs(turn::environment(std::env::vars_os(), paths, None));
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
         self.state.message = "running the snippet; Ctrl-C stops it".into();

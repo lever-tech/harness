@@ -301,7 +301,7 @@ impl<'a, 'b> Turn<'a, 'b> {
             cfg,
             client,
             session,
-            environment: environment(std::env::vars_os(), &path, key.as_deref()),
+            environment: environment(std::env::vars_os(), (&path, &cfg.path), key.as_deref()),
             path,
             shell,
             key,

@@ -2201,9 +2201,11 @@ fn lh_runs_lh_as_a_sub_agent_and_a_hangup_stops_the_whole_tree() {
     use std::process::Stdio;
     let tmp = support::tempdir();
     let binary = std::env::var("LH_BIN").unwrap_or(env!("CARGO_BIN_EXE_lh").into());
-    // The parent runs a child in its own session's directory; the child runs
-    // a command that waits. Both use the default config.
-    let spawn = format!(r#"'{binary}' run --session "$LH_SESSION_DIR/child" --prompt go"#);
+    // The parent runs a child in its own session's directory, with its own
+    // config; the child runs a command that waits.
+    let spawn = format!(
+        r#"'{binary}' run --config "$LH_CONFIG" --session "$LH_SESSION_DIR/child" --prompt go"#
+    );
     let wait = "sh -c 'printf $$ > grandchild; exec sleep 60'";
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "spawn", &spawn)])))),
@@ -2211,13 +2213,10 @@ fn lh_runs_lh_as_a_sub_agent_and_a_hangup_stops_the_whole_tree() {
     ]);
     let config =
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"allow":["*"]});
-    fs::create_dir_all(tmp.path().join("config/lh")).unwrap();
-    write(
-        &tmp.path().join("config/lh/config.json"),
-        support::config(config),
-    );
+    write(&tmp.path().join("custom.json"), support::config(config));
     let mut parent = lh(tmp.path())
-        .args(["run", "--session", "./parent", "--prompt", "delegate"])
+        .args(["run", "--config", "custom.json", "--session", "./parent"])
+        .args(["--prompt", "delegate"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
