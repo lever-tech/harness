@@ -318,7 +318,9 @@ fn key_command_prints_one_valid_key_or_fails() {
     let dir = tempdir();
     let file = dir.path().join("clock");
     let clock = Clock::test(Some(file.clone()));
-    let key = |command: &str| command_key(command, &Flag::new(false), &clock);
+    let sh = Path::new("/bin/sh");
+    let minute = Duration::from_secs(60);
+    let key = |command: &str| command_key(command, sh, minute, &Flag::new(false), &clock);
     assert_eq!(
         key("printf 'synthetic-key\\n'; echo noise >&2").unwrap(),
         "synthetic-key"
@@ -331,9 +333,9 @@ fn key_command_prints_one_valid_key_or_fails() {
     ] {
         assert!(key(bad).is_err(), "{bad}");
     }
-    // A minute is the limit.
+    // The limit given is the limit.
     let late = format!("echo 60000 > '{}'; exec sleep 600", file.display());
     assert_eq!(key(&late).unwrap_err().name(), "ApiKeyCommandFailed");
-    let cancelled = command_key("sleep 600", &Flag::new(true), &clock);
+    let cancelled = command_key("sleep 600", sh, minute, &Flag::new(true), &clock);
     assert_eq!(cancelled.unwrap_err().name(), "Cancelled");
 }
