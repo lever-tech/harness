@@ -465,8 +465,8 @@ inside the parent's (`$LH_SESSION_DIR/NAME`), so children never clash and stay
 out of `:resume`:
 
 ```text
-lh run --session "$LH_SESSION_DIR/NAME" --prompt-file FILE
-tmux -L lh new-session -d -s NAME lh --session "$LH_SESSION_DIR/NAME" --prompt-file FILE
+lh run --config "$LH_CONFIG" --session "$LH_SESSION_DIR/NAME" --prompt-file FILE
+tmux -L lh new-session -d -s NAME lh --config "$LH_CONFIG" --session "$LH_SESSION_DIR/NAME" --prompt-file FILE
 ```
 
 - **Foreground**, always: the call prints the child's final answer. It stops
@@ -612,7 +612,8 @@ turn's key, and the shell startup files, credential-agent sockets and stores a
 command could otherwise join (`BASH_ENV`, `ENV`, `SSH_AUTH_SOCK`,
 `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `KRB5_CONFIG`, `NETRC`,
 `GNUPGHOME`) are removed from its environment. `LH_SESSION_DIR` names the
-session directory, which holds the output files.
+session directory, which holds the output files, and `LH_CONFIG` the config
+file.
 When a command ends or is stopped, its process group gets TERM, then KILL after
 200 ms, or as soon as the shell has exited and the output has closed.
 
