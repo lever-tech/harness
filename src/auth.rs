@@ -18,18 +18,21 @@ pub fn token(value: &str) -> Result<()> {
         Ok(())
     }
 }
-/// The key an `api_key_command` prints. It runs in `shell`, like a tool
-/// call, in its own process group with no input and its stderr discarded,
-/// for at most `timeout`; one trailing newline is dropped. Cancel kills it.
+/// The key an `api_key_command` prints. It runs in `shell` in `cwd`, like a
+/// tool call, in its own process group with no input and its stderr
+/// discarded, for at most `timeout`; one trailing newline is dropped. Cancel
+/// kills it. Unlike a tool call it sees the keys in the environment, but no
+/// startup file (`BASH_ENV`, `ENV`) that could print into the key.
 pub fn command_key(
     command: &str,
-    shell: &Path,
+    (shell, cwd): (&Path, &Path),
     timeout: Duration,
     flag: &Flag,
     clock: &Clock,
 ) -> Result<String> {
     let mut shell = Command::new(shell);
-    shell.arg("-c").arg(command);
+    shell.arg("-c").arg(command).current_dir(cwd);
+    shell.env_remove("BASH_ENV").env_remove("ENV");
     let failed = "ApiKeyCommandFailed";
     let bytes = executor::output(shell, (8193, timeout), failed, flag, clock)?;
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;

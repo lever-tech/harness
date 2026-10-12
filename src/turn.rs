@@ -207,8 +207,8 @@ fn prompt(cfg: &Config, name: &str, default: &str) -> Result<String> {
     Ok(String::from_utf8(file::read(&path, PROMPT_LIMIT)?).unwrap_or_default())
 }
 
-/// The key `command` prints, run in the session's shell with the configured
-/// command time limit.
+/// The key `command` prints, run in the session's shell and directory with
+/// the configured command time limit.
 fn api_key(
     cfg: &Config,
     command: &str,
@@ -217,7 +217,7 @@ fn api_key(
     clock: &Clock,
 ) -> Result<String> {
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
-    auth::command_key(command, shell, timeout, flag, clock)
+    auth::command_key(command, (shell, &cfg.cwd), timeout, flag, clock)
 }
 
 struct Turn<'a, 'b> {
