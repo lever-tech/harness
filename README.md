@@ -402,10 +402,11 @@ cache hit or a broken prefix is visible in the log without recording a prompt.
 It is the same on every attempt of one prepared request.
 
 Every run ends with one `done`, even one that fails before it starts. Without
-`--json`, the answer goes to stdout and `started`, failed `attempt`s,
-warnings, the `policy` record of a call that needs approval, and failed
-compactions go to stderr as JSON. A summary is
-not the answer and is not printed. A configuration warning is one stderr line,
+`--json`, stdout gets the final reply once the turn ends: the replies after the
+last call. Failed `attempt`s, warnings, the `policy` record of a call that
+needs approval, and failed compactions go to stderr as JSON. Replies that call
+tools, command output, and a summary are progress, not the answer, and are not
+printed; the log has them. A configuration warning is one stderr line,
 `lh: warning: NAME`, before the run: `ContextWindowWithoutCompaction` when
 `context_tokens` is set with no `compact_threshold`.
 
