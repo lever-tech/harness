@@ -293,9 +293,12 @@ fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
     }
 }
 /// A missing default config is a setup step, not a typo: say how to make one.
+/// Another file that is missing keeps its own error.
 fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Result<T> {
     match loaded {
-        Err(error) if error.name() == "FileNotFound" && !invocation.has("config") => {
+        Err(error)
+            if error.name() == "FileNotFound" && !invocation.has("config") && !path.exists() =>
+        {
             let hint = format!(
                 "lh: no config at {}; create one with: lh init\n",
                 path.display()
