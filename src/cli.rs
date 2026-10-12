@@ -4,6 +4,7 @@ use crate::{
     cancel::{self, Signals},
     clock::Clock,
     config::{self, Config, Paths},
+    conversation::Role,
     error::{Error, Fact, Result},
     file,
     http::Client,
@@ -208,9 +209,10 @@ fn turn_once(
     // `--session DIR` or `--session-id ID`: grammatically one is required, so
     // the unwrap is an invariant, not a guess.
     let path = session(invocation)?.expect("required by grammar");
-    // Text mode: the answer on stdout, anything the caller must act on
-    // as JSON lines on stderr. A compaction's summary is not the answer.
-    let mut compacting = false;
+    // Text mode: the final reply on stdout once the turn ends, anything the
+    // caller must act on as JSON lines on stderr. A reply that calls tools is
+    // progress, and a compaction's summary is not the answer.
+    let (mut compacting, mut answer) = (false, String::new());
     let mut emit = |event: Event| -> Result<()> {
         *done |= matches!(event, Event::Record(Record::Done { .. }));
         if json {
@@ -219,12 +221,16 @@ fn turn_once(
         match &event {
             Event::Compacting => compacting = true,
             Event::Compacted { .. } => compacting = false,
+            Event::Record(Record::Message { message }) if !compacting => {
+                match message.role == Role::Assistant && message.tool_calls.is_empty() {
+                    true => answer += message.content.as_deref().unwrap_or_default(),
+                    false => answer.clear(),
+                }
+            }
             _ => {}
         }
         match &event {
-            Event::Text { content } if !compacting => output::text(out, content),
-            Event::Record(Record::Started { .. })
-            | Event::Warning { .. }
+            Event::Warning { .. }
             | Event::Compacted {
                 failure: Failure { error: Some(_), .. },
                 ..
@@ -254,6 +260,7 @@ fn turn_once(
         &Clock::from_env(),
     )?;
     if !json {
+        output::text(out, &answer)?;
         writeln!(out)?;
         out.flush()?;
         if outcome == Outcome::ApprovalRequired {

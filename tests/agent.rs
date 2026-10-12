@@ -2032,3 +2032,44 @@ fn llama_cpp_timings_give_the_attempt_its_speed() {
     );
     peer.finish();
 }
+
+#[test]
+fn a_text_run_prints_only_the_final_reply() {
+    let progress = json!({"content":"looking first","tool_calls":[call(0, "one", "echo seen")]});
+    let (tmp, peer) = fixture(
+        vec![
+            response(
+                &(events(&[
+                    json!({"choices":[{"index":0,"delta":progress,"finish_reason":"tool_calls"}]}),
+                ]) + "data: [DONE]\n\n"),
+            ),
+            response(&chat(None)),
+        ],
+        json!({}),
+    );
+    let args = [
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "./s",
+        "--prompt",
+        "go",
+    ];
+    let output = support::output(lh(tmp.path()).args(args));
+    support::succeeded(&output);
+    // The reply that called a tool and the command's output are progress: the
+    // log has them, stdout has the answer alone, and stderr nothing to act on.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "finished\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("started") && !stderr.contains("seen"),
+        "{stderr}"
+    );
+    assert!(
+        fs::read_to_string(tmp.path().join("s/conversation.jsonl"))
+            .unwrap()
+            .contains("looking first")
+    );
+    assert_eq!(peer.finish().len(), 2);
+}
