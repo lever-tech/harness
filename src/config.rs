@@ -179,7 +179,7 @@ pub struct File {
     pub idle_timeout_ms: Int<1, 600_000, 120_000>,
     /// Default time limit for a shell call, in seconds.
     #[serde(default)]
-    pub command_timeout_s: Int<1, 300, 60>,
+    pub command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }, 60>,
     /// Each call shows the model's one-sentence description. Off shows the
     /// command itself and drops the field from the tool schema.
     #[serde(default = "described")]
