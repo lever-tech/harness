@@ -2073,3 +2073,33 @@ fn a_text_run_prints_only_the_final_reply() {
     );
     assert_eq!(peer.finish().len(), 2);
 }
+
+#[test]
+fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
+    let tmp = support::tempdir();
+    let args = ["run", "--session", "./s", "--prompt", "go"];
+    let output = support::output(lh(tmp.path()).args(args));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("create one with: lh init") && stderr.contains("MissingConfiguration"),
+        "{stderr}"
+    );
+    assert!(!tmp.path().join("s").exists());
+    let peer = Peer::start(vec![response(&chat(None))]);
+    let config = json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true});
+    fs::create_dir_all(tmp.path().join("config/lh")).unwrap();
+    write(
+        &tmp.path().join("config/lh/config.json"),
+        support::config(config),
+    );
+    let output = support::output(lh(tmp.path()).args(args));
+    support::succeeded(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "finished\n");
+    let check = ["policy", "check", "--command", "pwd"];
+    assert_eq!(
+        support::output(lh(tmp.path()).args(check)).status.code(),
+        Some(4)
+    );
+    peer.finish();
+}

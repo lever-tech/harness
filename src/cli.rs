@@ -36,10 +36,10 @@ const SPECS: &[(&str, &str, Handler)] = &[
     ),
     (
         "run",
-        "--config FILE (--session DIR | --session-id ID) (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
+        "[--config FILE] (--session DIR | --session-id ID) (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
     ),
-    ("policy check", "--config FILE --command TEXT", check),
+    ("policy check", "[--config FILE] --command TEXT", check),
     ("auth login", "--auth-dir DIR [--config FILE]", login),
     ("auth token", "--auth-dir DIR [--config FILE]", token),
     ("init", "[--config FILE]", init),
@@ -205,7 +205,7 @@ fn turn_once(
     // Stdin remains under ordinary signal behavior until we own actual work.
     let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
-    let cfg = load(Path::new(invocation.required("config")), invocation)?;
+    let cfg = load(&config_path(invocation)?, invocation)?;
     // `--session DIR` or `--session-id ID`: grammatically one is required, so
     // the unwrap is an invariant, not a guess.
     let path = session(invocation)?.expect("required by grammar");
@@ -272,7 +272,29 @@ fn turn_once(
 /// The configuration with the invocation's profile, model, and effort. The
 /// strict selection: scripts need the same profile on every run.
 fn load(path: &Path, invocation: &Invocation<'_>) -> Result<Config> {
-    apply(Config::load(path, invocation.get("profile")), invocation)
+    let cfg = Config::load(path, invocation.get("profile"));
+    apply(missing(cfg, path, invocation), invocation)
+}
+/// The file `--config` names, else the default one the UI uses.
+fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
+    match invocation.get("config") {
+        Some(path) => file::absolute(Path::new(path)),
+        None => Ok(Paths::discover()?.config),
+    }
+}
+/// A missing default config is a setup step, not a typo: say how to make one.
+fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Result<T> {
+    match loaded {
+        Err(error) if error.name() == "FileNotFound" && !invocation.has("config") => {
+            let hint = format!(
+                "lh: no config at {}; create one with: lh init\n",
+                path.display()
+            );
+            output::text(&mut std::io::stderr(), &hint)?;
+            Err(Error::new("MissingConfiguration"))
+        }
+        result => result,
+    }
 }
 /// `load` for the UI, where a remembered profile fills in for a missing
 /// default.
@@ -281,10 +303,8 @@ fn load_start(
     invocation: &Invocation<'_>,
     remembered: Option<&str>,
 ) -> Result<Config> {
-    apply(
-        Config::start(path, invocation.get("profile"), remembered),
-        invocation,
-    )
+    let cfg = Config::start(path, invocation.get("profile"), remembered);
+    apply(missing(cfg, path, invocation), invocation)
 }
 /// The invocation's `--model` and `--effort` over the loaded profile.
 fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
@@ -328,24 +348,13 @@ fn failure(error: Error) -> u8 {
 fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     ui::require_terminal()?;
     let paths = Paths::discover()?;
-    let given = invocation.get("config").map(Path::new);
-    let path = file::absolute(given.unwrap_or(&paths.config))?;
+    let path = config_path(invocation)?;
     // The newest readable session's last settings: its profile fills in when
     // the config names no default, and its effort when none is given.
     let newest = session::inventory(&paths.sessions, 16).ok();
     let last = newest.and_then(|list| list.entries.into_iter().find_map(|e| e.settings));
     let remembered = last.as_ref().map(|settings| settings.profile.as_str());
-    let mut cfg = match load_start(&path, invocation, remembered) {
-        Err(error) if error.name() == "FileNotFound" && given.is_none() => {
-            let hint = format!(
-                "lh: no config at {}; create one with: lh init\n",
-                path.display()
-            );
-            output::text(&mut std::io::stderr(), &hint)?;
-            return Err(Error::new("MissingConfiguration"));
-        }
-        result => result?,
-    };
+    let mut cfg = load_start(&path, invocation, remembered)?;
     let session = session(invocation)?;
     let _signals = Signals::install()?;
     // An explicit effort wins; else the one used last, when the profile
@@ -419,10 +428,13 @@ fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 /// `policy check`: exit 0 for allow, 3 for deny, 4 for ask.
 fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let path = invocation.required("config");
-    let file = Config::file(Path::new(path))?;
+    let path = config_path(invocation)?;
+    let file = missing(Config::file(&path), &path, invocation)?;
     let decision = policy::evaluate(invocation.required("command"), &file.allow, &file.deny)?;
-    let report = json!({"version":1,"type":"policy","source":path,"decision":decision});
+    let source = invocation
+        .get("config")
+        .map_or(path.to_string_lossy(), Into::into);
+    let report = json!({"version":1,"type":"policy","source":source,"decision":decision});
     output::json(out, &report)?;
     Ok(match decision {
         Action::Allow => 0,
@@ -431,10 +443,7 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     })
 }
 fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    let path = match invocation.get("config").map(Path::new) {
-        Some(path) => file::absolute(path)?,
-        None => Paths::discover()?.config,
-    };
+    let path = config_path(invocation)?;
     config::init(&path)?;
     writeln!(
         out,
@@ -463,7 +472,7 @@ mod tests {
         assert_eq!(
             groups(SPECS[1].1),
             [
-                (true, one("config", true)),
+                (false, one("config", true)),
                 (true, vec![("session", true), ("session-id", true)]),
                 (
                     true,
@@ -496,6 +505,13 @@ mod tests {
         );
         // A value is never empty, so no option can pass one to clear a name.
         assert!(parse(&args("run --config x --session s --prompt a --name")).is_err());
+        // Without `--config`, run and the UI use the same default file.
+        assert!(
+            parse(&args("run --session s --prompt a"))
+                .unwrap()
+                .get("config")
+                .is_none()
+        );
     }
     #[test]
     fn grammar_rejects_ambiguity() {
