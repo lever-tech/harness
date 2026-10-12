@@ -26,7 +26,7 @@ const FILE: &str = "credentials.json";
 const ORIGINATOR: &str = "harness";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Record {
+struct Record {
     version: u32,
     state: State,
     access_token: String,
@@ -47,13 +47,7 @@ impl Record {
         }
         token(&self.access_token)?;
         token(&self.refresh_token)?;
-        if self.account_id.is_empty()
-            || self.account_id.len() > 256
-            || !self
-                .account_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !valid_account(&self.account_id) {
             return Err(Error::new("InvalidCredential"));
         }
         Ok(())
@@ -66,16 +60,21 @@ impl Record {
         }
         Ok(self.expires_at > now.saturating_add(60))
     }
-    pub fn headers(&self) -> [(String, String); 3] {
-        [
-            (
-                "authorization".into(),
-                format!("Bearer {}", self.access_token),
-            ),
-            ("chatgpt-account-id".into(), self.account_id.clone()),
-            ("originator".into(), ORIGINATOR.into()),
-        ]
-    }
+}
+fn valid_account(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+/// What the ChatGPT backend wants beside the key: this client's name and,
+/// when the key's claims hold one, the account.
+pub fn headers(key: Option<&str>) -> Vec<(String, String)> {
+    let claims = key.and_then(|key| jwt(key).ok());
+    let id = (claims.as_ref()).and_then(|claims| account(claims).ok().flatten());
+    let account = id.filter(|id| valid_account(id));
+    let mut headers = vec![("originator".into(), ORIGINATOR.into())];
+    headers.extend(account.map(|id| ("chatgpt-account-id".into(), id.into())));
+    headers
 }
 fn load(store: &Store) -> Result<Record> {
     let bytes = store
@@ -190,8 +189,10 @@ fn connect<'a>(
     };
     client.connect(url, request, flag)
 }
-pub fn credential(client: &Client, path: &Path, flag: &Flag) -> Result<Record> {
-    credential_at(client, path, flag, ISSUER)
+/// A fresh access token, refreshed under the store's lock when it is close
+/// to expiry.
+pub fn credential(client: &Client, path: &Path, flag: &Flag) -> Result<String> {
+    Ok(credential_at(client, path, flag, ISSUER)?.access_token)
 }
 fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Result<Record> {
     let store = Store::open(path, false, flag, client.clock())?;

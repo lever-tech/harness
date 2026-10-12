@@ -10,7 +10,7 @@ use crate::{
     },
     error::{Error, Result},
     file,
-    policy::{self, Approval, Decision},
+    policy::{self, Action, Approval},
     text,
     turn::Outcome,
     usage::{Rate, Speed, Usage, UsageTotal},
@@ -89,7 +89,7 @@ pub struct PolicyRecord {
     pub tool_call_id: String,
     pub command: String,
     pub cwd: PathBuf,
-    pub decision: Option<Decision>,
+    pub decision: Option<Action>,
     pub approval: Option<Approval>,
 }
 /// What a turn runs with and the request never carries: the session's name,
@@ -279,7 +279,6 @@ impl History {
             endpoint,
             model,
             wire,
-            auth_mode,
             // Not part of the session's identity: it is where commands
             // happen to run, and `:cd` may move it mid-session.
             cwd: _,
@@ -290,7 +289,6 @@ impl History {
         if *endpoint != expected.endpoint
             || *model != expected.model
             || *wire != expected.wire
-            || *auth_mode != expected.auth_mode
             || *shell != expected.shell
             || *instructions != expected.instructions
         {
@@ -390,7 +388,7 @@ impl History {
         if policy.command != args.command {
             return Err(invalid());
         }
-        let skip = policy::skip_reason(policy.decision.map(|d| d.action), policy.approval)?;
+        let skip = policy::skip_reason(policy.decision, policy.approval)?;
         self.expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
         Ok(())
     }

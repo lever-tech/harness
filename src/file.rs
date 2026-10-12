@@ -183,6 +183,10 @@ pub fn directory(path: &Path) -> Result<()> {
     };
     Err(Error::new("InvalidDirectory").with(Fact::Os(os)).path(path))
 }
+/// A regular file anyone may execute: a snippet that runs on Tab.
+pub fn executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+}
 /// `path` against the current directory.
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     resolve(&std::env::current_dir()?, path)

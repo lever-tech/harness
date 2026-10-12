@@ -5,17 +5,14 @@ use support::{Peer, lh, output, write};
 
 const KEY: &str = "sk-or-synthetic-secret";
 
-/// `dir/config.json` with the fields of `file`, and a deny-all
-/// `dir/policy.json`.
+/// `dir/config.json` with the fields of `file`; every command asks.
 fn configure(dir: &Path, file: Value) {
-    let mut config = json!({"allow_http":true,"policy":"policy.json","cwd":"."});
+    let mut config = json!({"allow_http":true,"cwd":"."});
     config
         .as_object_mut()
         .unwrap()
         .extend(file.as_object().unwrap().clone());
     write(&dir.join("config.json"), config);
-    let policy = json!({"version":1,"fallback":"deny","fragments":[]});
-    write(&dir.join("policy.json"), policy);
 }
 /// `lh run` in `dir` with its configuration and `dir/session`.
 fn run(dir: &Path) -> Command {
@@ -39,26 +36,32 @@ fn init_writes_an_ask_only_starter_and_never_overwrites() {
     support::succeeded(&first);
     assert!(String::from_utf8_lossy(&first.stdout).contains("api_key_command"));
     let written = fs::read(dir.join("config.json")).unwrap();
-    for name in ["config.json", "policy.json"] {
-        let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{name}");
-    }
+    let mode = fs::metadata(dir.join("config.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // The config is the only file: its rules are empty, so everything asks.
+    let names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["config.json"]);
     let policy = output(lh(tmp.path()).args([
         "policy",
         "check",
-        "--policy",
-        "config/lh/policy.json",
+        "--config",
+        "config/lh/config.json",
         "--command",
         "pwd",
     ]));
     assert_eq!(policy.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&policy.stdout).contains(r#""decision":"ask""#));
 
-    fs::remove_file(dir.join("policy.json")).unwrap();
     let second = init();
     assert_eq!(second.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&second.stderr).contains("PathAlreadyExists"));
     assert_eq!(fs::read(dir.join("config.json")).unwrap(), written);
-    assert!(!dir.join("policy.json").exists());
 }
 
 #[test]

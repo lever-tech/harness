@@ -1,7 +1,7 @@
 //! A failure is a stable name plus the facts that locate its cause: the path,
 //! the configuration field, the line, the system's error. Facts are typed, so
 //! no response body, URL, or credential can ride along; text from outside
-//! appears in two places only. A file the user writes (config, policy) may
+//! appears in two places only. A file the user writes (the config) may
 //! show its parser's reason and the line it failed on (`json::document`), and
 //! a failed request the provider's own `error.message`, bounded to one line
 //! (see `turn::model`).
@@ -341,19 +341,19 @@ mod tests {
     fn a_report_names_the_cause_then_where_it_was_named() {
         let home = std::env::var("HOME").unwrap();
         let error = Error::from(io::Error::from_raw_os_error(libc::ENOENT))
-            .path(Path::new("/etc/lh/policy.json"))
-            .field("policy")
+            .path(Path::new("/etc/lh/ca.pem"))
+            .field("ca_file")
             .path(&Path::new(&home).join("lh/config.json"))
             .during("loading the configuration");
         assert_eq!(
             error.report(false),
             format!(
-                "FileNotFound: {}\n  path: /etc/lh/policy.json\n  in: field `policy` of ~/lh/config.json\n  while: loading the configuration",
+                "FileNotFound: {}\n  path: /etc/lh/ca.pem\n  in: field `ca_file` of ~/lh/config.json\n  while: loading the configuration",
                 io::Error::from_raw_os_error(libc::ENOENT)
             )
         );
         assert!(error.to_string().ends_with(
-            " · path /etc/lh/policy.json · in field `policy` of ~/lh/config.json · while loading the configuration"
+            " · path /etc/lh/ca.pem · in field `ca_file` of ~/lh/config.json · while loading the configuration"
         ));
         assert!(
             error

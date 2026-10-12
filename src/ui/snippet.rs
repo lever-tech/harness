@@ -1,6 +1,7 @@
 //! `$` snippets for the prompt: the word before the cursor, replaced on Tab
-//! by a file's text. A path starts with `/`, `~/`, or `./`; a name reads the
-//! first match under the config's `snippets` entries.
+//! by a file's text, or by what it prints when it is executable. A path
+//! starts with `/`, `~/`, or `./`; a name is the first match under the
+//! config's `snippets` entries.
 use super::state::Meta;
 use crate::{
     error::{Error, Result},
@@ -25,18 +26,13 @@ pub fn word(text: &str, at: usize) -> Option<(usize, &str)> {
     text[start..at].strip_prefix('$').map(|rest| (start, rest))
 }
 
-/// What Tab on the word `rest` does, with `room` left in the prompt: one
-/// file's text to replace the word, or the names that match. `None` when no
-/// snippet matches; a file that cannot be read names its error.
-pub fn complete(rest: &str, room: usize, meta: &Meta) -> Result<Option<Choice<String>>> {
-    if let Some(path) = path(rest, meta)? {
-        return Ok(Some(Choice::One(rest.into(), read(&path, room)?)));
+/// What Tab on the word `rest` does: one file to replace the word, or the
+/// names that match. `None` when no snippet matches.
+pub fn complete(rest: &str, meta: &Meta) -> Result<Option<Choice<PathBuf>>> {
+    match path(rest, meta)? {
+        Some(path) => Ok(Some(Choice::One(rest.into(), path))),
+        None => Ok(text::choose(rest, candidates(rest, &meta.snippets))),
     }
-    Ok(match text::choose(rest, candidates(rest, &meta.snippets)) {
-        Some(Choice::One(name, path)) => Some(Choice::One(name, read(&path, room)?)),
-        Some(Choice::Many(common, names)) => Some(Choice::Many(common, names)),
-        None => None,
-    })
 }
 
 /// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
@@ -98,10 +94,13 @@ fn candidates(prefix: &str, entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
     Vec::new()
 }
 
-/// The file's text, trailing newlines dropped; empty would take the word
-/// with it, so it fails.
-fn read(path: &Path, room: usize) -> Result<String> {
-    let bytes = file::read(path, room)?;
+/// The file's text, or what `run` gets it to print when it is executable,
+/// trailing newlines dropped; empty would take the word with it, so it fails.
+pub fn text(path: &Path, room: usize, run: impl FnOnce() -> Result<Vec<u8>>) -> Result<String> {
+    let bytes = match file::executable(path) {
+        true => run()?,
+        false => file::read(path, room)?,
+    };
     let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))?;
     let text = text.trim_end_matches(['\n', '\r']);
     if text.is_empty() {
@@ -114,6 +113,7 @@ fn read(path: &Path, room: usize) -> Result<String> {
 mod tests {
     use super::*;
     use crate::test_support::tempdir;
+    use std::os::unix::fs::PermissionsExt;
 
     fn meta(dir: &Path) -> Meta {
         Meta {
@@ -123,13 +123,14 @@ mod tests {
             ..Meta::default()
         }
     }
-    fn inserted(result: Result<Option<Choice<String>>>) -> String {
-        match result.unwrap() {
-            Some(Choice::One(_, text)) => text,
+    /// What Tab on `rest` inserts; an executable prints "ran".
+    fn inserted(rest: &str, room: usize, meta: &Meta) -> Result<String> {
+        match complete(rest, meta)? {
+            Some(Choice::One(_, path)) => text(&path, room, || Ok(b"ran\n".to_vec())),
             _ => panic!("expected one file"),
         }
     }
-    fn listed(result: Result<Option<Choice<String>>>) -> (String, Vec<String>) {
+    fn listed(result: Result<Option<Choice<PathBuf>>>) -> (String, Vec<String>) {
         match result.unwrap() {
             Some(Choice::Many(common, names)) => (common, names),
             _ => panic!("expected several names"),
@@ -154,18 +155,23 @@ mod tests {
             ("review.md", "review it\n\n"),
             ("review.txt", "text"),
             (".notes", "hidden"),
+            ("tool", "#!/bin/sh\n"),
         ] {
             std::fs::write(tmp.path().join(name), body).unwrap();
         }
+        let tool = tmp.path().join("tool");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let meta = meta(tmp.path());
-        assert_eq!(inserted(complete("notes", 100, &meta)), "notes");
-        let (common, deep) = listed(complete("review", 100, &meta));
+        assert_eq!(inserted("notes", 100, &meta).unwrap(), "notes");
+        // An executable gives what it prints, not its text.
+        assert_eq!(inserted("to", 100, &meta).unwrap(), "ran");
+        let (common, deep) = listed(complete("review", &meta));
         assert_eq!(common, "review.");
         assert_eq!(deep, ["review.md", "review.txt"]);
         // The empty word lists every name; a dotfile is not one.
-        let (_, deep) = listed(complete("", 100, &meta));
-        assert_eq!(deep, ["notes", "review.md", "review.txt"]);
-        assert!(complete("gone", 100, &meta).unwrap().is_none());
+        let (_, deep) = listed(complete("", &meta));
+        assert_eq!(deep, ["notes", "review.md", "review.txt", "tool"]);
+        assert!(complete("gone", &meta).unwrap().is_none());
     }
 
     #[test]
@@ -173,19 +179,19 @@ mod tests {
         let tmp = tempdir();
         std::fs::write(tmp.path().join("draft.md"), "draft").unwrap();
         let meta = meta(tmp.path());
-        assert_eq!(inserted(complete("./draft.md", 100, &meta)), "draft");
-        assert_eq!(inserted(complete("~/draft.md", 100, &meta)), "draft");
+        assert_eq!(inserted("./draft.md", 100, &meta).unwrap(), "draft");
+        assert_eq!(inserted("~/draft.md", 100, &meta).unwrap(), "draft");
         let absolute = tmp.path().join("draft.md");
         let rest = absolute.to_str().unwrap();
-        assert_eq!(inserted(complete(rest, 100, &meta)), "draft");
+        assert_eq!(inserted(rest, 100, &meta).unwrap(), "draft");
         // A directory, a missing file, and an unset HOME name their error.
-        let error = |rest: &str| complete(rest, 100, &meta).err().unwrap().name();
+        let error = |rest: &str| inserted(rest, 100, &meta).unwrap_err().name();
         assert_eq!(error("~/"), "NotRegularFile");
         assert_eq!(error("./"), "NotRegularFile");
         assert_eq!(error("./gone"), "FileNotFound");
         let home_less = Meta { home: None, ..meta };
         assert_eq!(
-            complete("~/x", 100, &home_less).err().unwrap().name(),
+            complete("~/x", &home_less).unwrap_err().name(),
             "InvalidPath"
         );
     }
@@ -196,23 +202,18 @@ mod tests {
         std::fs::write(tmp.path().join("empty"), "").unwrap();
         std::fs::write(tmp.path().join("big"), "123456").unwrap();
         let meta = meta(tmp.path());
-        assert_eq!(
-            complete("empty", 100, &meta).err().unwrap().name(),
-            "EmptySnippet"
-        );
-        assert_eq!(
-            complete("big", 3, &meta).err().unwrap().name(),
-            "InputLimit"
-        );
+        let error = |rest: &str, room| inserted(rest, room, &meta).unwrap_err().name();
+        assert_eq!(error("empty", 100), "EmptySnippet");
+        assert_eq!(error("big", 3), "InputLimit");
         // A directory full of matches stays within its scan and list bounds.
         for n in 0..300 {
             std::fs::write(tmp.path().join(format!("c{n:03}")), "x").unwrap();
         }
-        let (_, deep) = listed(complete("c", 100, &meta));
+        let (_, deep) = listed(complete("c", &meta));
         assert_eq!(deep.len(), LIST_LIMIT);
         // Names that do not match never use up the scan.
         std::fs::write(tmp.path().join("zz"), "last").unwrap();
-        assert_eq!(inserted(complete("zz", 100, &meta)), "last");
+        assert_eq!(inserted("zz", 100, &meta).unwrap(), "last");
     }
 
     #[test]
@@ -227,11 +228,11 @@ mod tests {
         };
         // `other`, listed first, wins the name; the plain file entry has
         // the same name, so it only answers when no earlier entry matches.
-        assert_eq!(inserted(complete("sta", 100, &meta)), "second");
+        assert_eq!(inserted("sta", 100, &meta).unwrap(), "second");
         let only_file = Meta {
             snippets: vec![tmp.path().join("stand.md")],
             ..meta
         };
-        assert_eq!(inserted(complete("stand.md", 100, &only_file)), "stand");
+        assert_eq!(inserted("stand.md", 100, &only_file).unwrap(), "stand");
     }
 }

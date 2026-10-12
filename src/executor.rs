@@ -4,7 +4,7 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
     conversation::{self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult},
-    error::{Error, Result},
+    error::{Error, Fact, Result},
 };
 use std::{
     borrow::Cow,
@@ -137,6 +137,32 @@ pub fn supervise(
         .try_into()
         .unwrap_or(u64::MAX);
     Ok(run)
+}
+/// The whole stdout of `command`, its stderr discarded: at most `limit`
+/// bytes, and exit 0 within `timeout`; else `failed`, with the exit code.
+pub fn output(
+    mut command: Command,
+    (limit, timeout): (usize, Duration),
+    failed: &'static str,
+    flag: &Flag,
+    clock: &Clock,
+) -> Result<Vec<u8>> {
+    command.stderr(Stdio::null());
+    let (stdout, sink) = (Streams::Stdout, &mut std::io::sink());
+    let run = supervise(command, stdout, sink, (limit, limit), timeout, flag, clock)?;
+    cancel::check(flag)?;
+    match run.exit {
+        Some(exit) if run.status == Status::Exited && exit.success() => {}
+        exit => return Err(exit_error(failed, exit)),
+    }
+    run.whole().ok_or(Error::new(failed))
+}
+/// `failed`, with the exit code when there is one.
+pub fn exit_error(failed: &'static str, exit: Option<ExitStatus>) -> Error {
+    match exit.and_then(|exit| exit.code()) {
+        Some(code) => Error::new(failed).with(Fact::Detail("exit", code.to_string())),
+        None => Error::new(failed),
+    }
 }
 
 /// What a supervised child did, and the start and end of its output.

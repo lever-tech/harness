@@ -25,7 +25,7 @@ use std::{
 };
 
 const LOG: &str = "conversation.jsonl";
-const VERSION: u64 = 6;
+const VERSION: u64 = 7;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
@@ -39,28 +39,16 @@ pub struct Header {
     pub endpoint: String,
     pub model: String,
     pub wire: Wire,
-    pub auth_mode: Auth,
     pub cwd: PathBuf,
     pub shell: PathBuf,
     pub instructions: String,
     /// When the session began, unix milliseconds.
     pub created_ms: u64,
 }
-/// Where the turn's credential comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Auth {
-    /// `api_key_command`, or none.
-    External,
-    /// A ChatGPT login in `auth_dir`.
-    Chatgpt,
-}
 impl Header {
     fn validate(&self) -> Result<()> {
         if config::endpoint_url(&self.endpoint).is_err()
             || !text::valid(&self.model, 256)
-            || (self.auth_mode == Auth::Chatgpt
-                && (self.wire != Wire::OpenaiResponses || self.endpoint != config::CODEX_ENDPOINT))
             || self.instructions.len() > conversation::PROMPT_LIMIT
             || !self.cwd.is_absolute()
             || !self.shell.is_absolute()
@@ -351,7 +339,6 @@ mod tests {
             endpoint: "http://127.0.0.1:1/model".into(),
             model: "fixture".into(),
             wire: Wire::ChatCompletions,
-            auth_mode: Auth::External,
             cwd: "/fixture".into(),
             shell: "/bin/sh".into(),
             instructions: "fixture instructions".into(),
@@ -608,7 +595,7 @@ mod tests {
         text(&mut session, Role::User, "one");
         called(&mut session, "call");
         let policy = json!({"type":"policy","tool_call_id":"call","command":"printf unsafe >> counter",
-            "cwd":"/fixture","decision":{"action":"deny"},"approval":"allow_once"});
+            "cwd":"/fixture","decision":"deny","approval":"allow_once"});
         assert!(!write(&mut session, policy));
         drop(session);
         assert_eq!(load_error(&path).name(), "InvalidApproval");
@@ -1066,7 +1053,7 @@ mod tests {
         // How the last policy record says the call ends, if it came last.
         let policy = serde_json::from_value::<PolicyRecord>(last.clone()).ok();
         let skip = policy.map(|p| {
-            let skip = crate::policy::skip_reason(p.decision.map(|d| d.action), p.approval);
+            let skip = crate::policy::skip_reason(p.decision, p.approval);
             skip.unwrap()
                 .map(|reason| serde_json::to_value(reason).unwrap())
         });
@@ -1137,11 +1124,7 @@ mod tests {
                 message(serde_json::to_value(assistant).unwrap())
             }
             "policy" => {
-                let decision = [
-                    json!(null),
-                    json!({"action": "allow"}),
-                    json!({"action": "deny"}),
-                ];
+                let decision = [json!(null), json!("allow"), json!("deny")];
                 let approval = [json!(null), json!(null), json!("allow_once"), json!("deny")];
                 json!({"type": "policy", "tool_call_id": id, "command": command, "cwd": "/fixture",
                     "decision": rng.pick(&decision), "approval": rng.pick(&approval)})

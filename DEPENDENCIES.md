@@ -7,7 +7,6 @@ downloaded at runtime.
 | Crate | Use |
 | --- | --- |
 | `serde`, `serde_json` | JSON, plus duplicate-key and depth checks |
-| `regex-lite` | Policy patterns; no dependencies |
 | `rustls` (ring), `rustls-native-certs` | TLS, system roots |
 | `ring` | SHA-256 (PKCE, session IDs), random IDs |
 | `libc` | Files, signals, process groups, the terminal |
@@ -37,10 +36,8 @@ Written here instead, each small and tested on its own:
 
 Notes:
 
-- regex-lite beat `regex` (more crates) and `fancy-regex` (backtracking).
-  **To reconsider:** policies may not need regular expressions. Globs or
-  literal prefixes would be smaller to audit and easier to port; this needs a
-  policy format change.
+- Command rules are word prefixes read by a small lexer (`src/policy.rs`),
+  which replaced regex-lite and its policy file (2026-10-09).
 - `subtle` and `getrandom` remain, pulled in by rustls and ring.
 - On Linux, rustls-native-certs also needs `openssl-probe`: certificate paths
   only, no OpenSSL library.

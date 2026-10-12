@@ -24,16 +24,11 @@ use std::{
 impl Turn<'_, '_> {
     fn headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
-        if let Some(path) = &self.cfg.profile.auth_dir {
-            let login = auth::chatgpt::credential(&self.client, path, self.flag)
-                .map_err(|e| e.during("reading the ChatGPT login"))?;
-            headers.extend(login.headers());
-        } else if let Some(key) = &self.key {
+        if let Some(key) = &self.key {
             headers.push(("authorization".into(), format!("Bearer {key}")));
         }
-        if opencode(&self.cfg.profile.endpoint) {
-            headers.push(("x-opencode-session".into(), session_id(&self.path)));
-        }
+        let endpoint = &self.cfg.profile.endpoint;
+        headers.extend(backend(endpoint, self.key.as_deref(), &self.path));
         Ok(headers)
     }
     /// One model call: up to `retry_max + 1` attempts, plus one after a 401
@@ -348,8 +343,16 @@ fn session_id(session: &Path) -> String {
 }
 /// OpenCode routes and caches by a per-conversation ID and asks clients to
 /// send one in a header. No other origin receives that header.
-fn opencode(endpoint: &str) -> bool {
-    Url::parse(endpoint).is_ok_and(|url| url.scheme == "https" && url.host == "opencode.ai")
+/// The headers a known backend wants, by its HTTPS host.
+fn backend(endpoint: &str, key: Option<&str>, path: &Path) -> Vec<(String, String)> {
+    let url = Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.scheme == "https");
+    match url.as_ref().map(|url| url.host.as_str()) {
+        Some("opencode.ai") => vec![("x-opencode-session".into(), session_id(path))],
+        Some("chatgpt.com") => auth::chatgpt::headers(key),
+        _ => Vec::new(),
+    }
 }
 
 /// Faults that left no reply and may leave one on a repeat: drops, timeouts,
@@ -429,8 +432,27 @@ mod tests {
         assert_ne!(session_id(Path::new("/other")), value);
     }
     #[test]
-    fn session_header_goes_only_to_opencode() {
+    fn backend_headers_go_only_to_their_host() {
+        let names = |endpoint: &str, key: Option<&str>| -> Vec<String> {
+            let headers = backend(endpoint, key, Path::new("/s"));
+            headers
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect()
+        };
+        let opencode = |endpoint: &str| names(endpoint, None).len() == 1;
         assert!(opencode("https://opencode.ai/zen/go/v1/chat/completions"));
+        let codex = "https://chatgpt.com/backend-api/codex/responses";
+        assert_eq!(names(codex, Some("opaque")), ["originator=harness"]);
+        let claims = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-1"}}"#;
+        let jwt = format!("e30.{}.sig", base64::encode(claims.as_bytes()));
+        let both = ["originator=harness", "chatgpt-account-id=acct-1"];
+        assert_eq!(names(codex, Some(&jwt)), both);
+        let bad = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"a
+x: y"}}"#;
+        let jwt = format!("e30.{}.sig", base64::encode(bad.as_bytes()));
+        assert_eq!(names(codex, Some(&jwt)), ["originator=harness"]);
+        assert!(names("http://chatgpt.com/backend-api/codex/responses", Some("k")).is_empty());
         for other in [
             "http://opencode.ai/zen/go/v1/chat/completions",
             "https://api.opencode.ai/v1/chat/completions",
@@ -441,47 +463,19 @@ mod tests {
             assert!(!opencode(other), "{other}");
         }
     }
+    /// tests/faults.rs drives the rest of the retry rules through a provider
+    /// that fails at random; these faults it cannot cause.
     #[test]
-    fn backoff_grows_exponentially_and_saturates() {
-        let ms = Duration::from_millis;
-        assert_eq!(backoff(500, 8_000, 0), ms(500));
-        assert_eq!(backoff(500, 8_000, 1), ms(1_000));
-        assert_eq!(backoff(500, 8_000, 3), ms(4_000));
-        assert_eq!(backoff(500, 8_000, 4), ms(8_000));
-        assert_eq!(backoff(500, 8_000, 32), ms(8_000));
-        assert_eq!(backoff(u32::MAX, 600_000, 16), ms(600_000));
-    }
-    #[test]
-    fn only_dropped_replies_are_retried() {
-        for (name, status, expected) in [
-            ("LookupFailed", 0, true),
-            ("ConnectFailed", 0, true),
-            ("TransportFailed", 0, true),
-            ("UntrustedCertificate", 0, false),
-            ("RequestTimeout", 0, true),
-            ("IncompleteStream", 0, true),
-            ("EmptyResponse", 0, true),
-            ("ProviderError", 0, true),
-            ("HttpStatus", 503, true),
-            ("HttpStatus", 429, true),
-            ("HttpStatus", 408, true),
-            ("HttpStatus", 400, false),
-            ("HttpStatus", 401, false),
-            ("HttpStatus", 200, false),
-            ("InvalidStream", 0, false),
-            ("InvalidJson", 0, false),
-            ("Cancelled", 0, false),
-            ("DuplicateToolCall", 0, true),
-            // A reply the provider ended itself: the same request repeats it.
-            ("IncompleteResponse", 0, false),
-            ("ProviderRefusal", 0, false),
-            ("UnsupportedResponse", 0, false),
+    fn faults_a_loopback_peer_cannot_cause_are_classified() {
+        for (name, expected) in [
+            ("LookupFailed", true),
+            ("ConnectFailed", true),
+            ("UntrustedCertificate", false),
+            ("DuplicateToolCall", true),
+            ("UnsupportedResponse", false),
+            ("Cancelled", false),
         ] {
-            assert_eq!(
-                retryable(&Error::new(name), status),
-                expected,
-                "{name}/{status}"
-            );
+            assert_eq!(retryable(&Error::new(name), 0), expected, "{name}");
         }
     }
 }

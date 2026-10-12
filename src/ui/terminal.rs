@@ -8,7 +8,8 @@ use super::{
 use crate::{
     cancel,
     config::{Color, Colors},
-    error::{Error, Fact, Result},
+    error::{Error, Result},
+    executor,
 };
 use std::{
     fmt::Write as _,
@@ -189,10 +190,7 @@ impl Terminal {
                 Err(error)
             }
             Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => Err(match status.code() {
-                Some(code) => Error::new(failed).with(Fact::Detail("exit", code.to_string())),
-                None => Error::new(failed),
-            }),
+            Ok(Ok(status)) => Err(executor::exit_error(failed, Some(status))),
             Ok(Err(error)) => Err(error.into()),
         }
     }
@@ -351,8 +349,22 @@ pub(super) fn program(names: &[&str], default: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A terminal never drawn on, for tests of what commands do. Never
+    /// dropped, so it never restores the test runner's terminal.
+    pub(in crate::ui) fn quiet() -> std::mem::ManuallyDrop<Terminal> {
+        std::mem::ManuallyDrop::new(Terminal {
+            above: Vec::new(),
+            column: 0,
+            lost: None,
+            size: (0, 0),
+            title: String::new(),
+            colors: Colors::default(),
+            keys: Keys::default(),
+        })
+    }
 
     #[test]
     fn rows_above_the_cursor_count_as_rewrapped_at_the_width() {
