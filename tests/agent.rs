@@ -1941,7 +1941,7 @@ fn a_scripted_run_resumes_a_session_by_id() {
         "--json",
     ]));
     support::succeeded(&first);
-    // A script resumes it by id, exactly as the UI and `recover` do.
+    // A script resumes it by id, as the UI's `Resume:` line does.
     let output = support::output(lh(tmp.path()).args([
         "run",
         "--config",

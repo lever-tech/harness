@@ -27,8 +27,8 @@ fn header_of(log: &File) -> Result<Header> {
 }
 
 /// The newest `settings` or `started` record's settings, read backward from
-/// the end, at most a record's size. Unchecked: a hint for the picker and the
-/// next start, never a gate.
+/// the end, at most a record's size; `None` when none is found there.
+/// Unchecked: the picker shows them and a resume takes its profile from them.
 fn settings(log: &File) -> Option<Settings> {
     const CHUNK: usize = 64 * 1024;
     let end = log.metadata().ok()?.len() as usize;
