@@ -320,6 +320,7 @@ lh run --config examples/config.json --session-id 3f9c1a20 --prompt "And now?" -
   `cwd` continues the same log. A mismatch fails without writing. Command
   rules and credentials come from the current config. Recorded tools never rerun: a call left without a
   result by a stopped process is recorded as `interrupted` and the turn goes on.
+- Without `--config`, `run` and `policy check` use the UI's config.
 - `--profile`, `--model`, and `--effort` override the config for one call.
 - `--name TEXT` names the session, renaming one that already exists. The name
   is only ever shown: it is not sent to the provider, and a script sets it the
