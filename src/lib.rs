@@ -67,8 +67,6 @@ pub mod policy;
 // The configuration file and its profiles.
 pub mod config;
 
-// The profile and effort the next start repeats.
-
 // The conversation log on disk.
 pub mod session;
 
