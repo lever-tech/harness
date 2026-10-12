@@ -26,17 +26,17 @@ use std::{
 type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 /// Each command's words, usage, and handler. The usage is also the grammar:
 /// every `--name` is an option and takes the value named after it in
-/// capitals. A bare option is required; `(a | b)` takes exactly one of its
-/// options and `[a | b]` at most one.
+/// capitals, `A|B` for a value of either kind. A bare option is required;
+/// `(a | b)` takes exactly one of its options and `[a | b]` at most one.
 const SPECS: &[(&str, &str, Handler)] = &[
     (
         "",
-        "[--config FILE] [--session DIR | --session-id ID] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]",
+        "[--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]",
         tui,
     ),
     (
         "run",
-        "[--config FILE] (--session DIR | --session-id ID) (--prompt TEXT | --prompt-file FILE | --stdin) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
+        "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
     ),
     ("policy check", "[--config FILE] --command TEXT", check),
@@ -60,7 +60,7 @@ fn groups(usage: &str) -> Vec<(bool, Vec<(&str, bool)>)> {
             let valued = !closed
                 && tokens.peek().is_some_and(|next| {
                     let next = next.trim_end_matches([']', ')']);
-                    !next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase())
+                    !next.is_empty() && next.bytes().all(|b| b.is_ascii_uppercase() || b == b'|')
                 });
             options.push((name, valued));
         }
@@ -89,7 +89,10 @@ impl<'a> Invocation<'a> {
             .all(|(required, options)| matches!((given(options), required), (1, _) | (0, false)))
             && (self.get("model")).is_none_or(|model| text::valid(model, 256))
             && (self.get("effort")).is_none_or(|effort| Effort::parse(effort).is_some())
-            && (self.get("session-id")).is_none_or(session::valid_id)
+            // A session with no `/` is an id under the sessions root.
+            && (self.get("session")).is_none_or(|s| s.contains('/') || session::valid_id(s))
+            // The UI's stdin is its keyboard.
+            && !(self.spec.0.is_empty() && self.get("prompt-file") == Some("-"))
             // A name is a label shown as written, like a profile name; an
             // empty one clears it, which `--name ""` cannot.
             && (self.get("name")).is_none_or(config::valid_name)
@@ -150,7 +153,7 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session DIR or\n--session-id ID resumes one. run sends one message and stops at the first\napproval. init writes a starter config. Command rules match leading words;\nanything lh cannot read asks. They are not a sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path with a /. run sends one message and stops at the\nfirst approval; --prompt-file - reads it from stdin. init writes a\nstarter config. Command rules match leading words; anything lh cannot\nread asks. They are not a sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -175,17 +178,14 @@ pub fn main() -> u8 {
     })()
     .unwrap_or_else(failure)
 }
-/// The prompt from `--prompt`, stdin, or `--prompt-file`, if any.
+/// The prompt from `--prompt` or `--prompt-file`, where `-` is stdin, if any.
 fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
     let limit = crate::conversation::PROMPT_LIMIT;
-    let bytes = if let Some(prompt) = invocation.get("prompt") {
-        prompt.as_bytes().to_vec()
-    } else if invocation.has("stdin") {
-        file::read_all(std::io::stdin().lock(), limit)?
-    } else if let Some(path) = invocation.get("prompt-file") {
-        file::read(Path::new(path), limit)?
-    } else {
-        return Ok(None);
+    let bytes = match (invocation.get("prompt"), invocation.get("prompt-file")) {
+        (Some(prompt), _) => prompt.as_bytes().to_vec(),
+        (_, Some("-")) => file::read_all(std::io::stdin().lock(), limit)?,
+        (_, Some(path)) => file::read(Path::new(path), limit)?,
+        _ => return Ok(None),
     };
     if bytes.is_empty() || bytes.len() > limit {
         return Err(Error::new("InvalidPrompt"));
@@ -210,8 +210,6 @@ fn turn_once(
     let prompt = prompt(invocation)?.expect("required by grammar");
     let _signals = Signals::install()?;
     let cfg = load(&config_path(invocation)?, invocation)?;
-    // `--session DIR` or `--session-id ID`: grammatically one is required, so
-    // the unwrap is an invariant, not a guess.
     let path = session(invocation)?.expect("required by grammar");
     // Text mode: the final reply on stdout once the turn ends, anything the
     // caller must act on as JSON lines on stderr. A reply that calls tools is
@@ -375,18 +373,19 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     ui::run(cfg, &path, &paths, session.as_deref(), name, prompt, clock)?;
     Ok(0)
 }
-/// The session `--session` or `--session-id` names, if any.
+/// The session `--session` names, if any: a directory when it has a `/`,
+/// else the id of one under the sessions root.
 fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
-    match (invocation.get("session"), invocation.get("session-id")) {
-        (Some(dir), _) => Ok(Some(file::absolute(Path::new(dir))?)),
-        (_, Some(id)) => {
+    match invocation.get("session") {
+        Some(dir) if dir.contains('/') => Ok(Some(file::absolute(Path::new(dir))?)),
+        Some(id) => {
             let path = Paths::discover()?.sessions.join(id);
             if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
                 return Err(Error::new("UnknownSession"));
             }
             Ok(Some(path))
         }
-        _ => Ok(None),
+        None => Ok(None),
     }
 }
 /// A client with the proxy and CA of the configuration `--config` names.
@@ -465,10 +464,10 @@ mod tests {
     #[test]
     fn default_invocation_is_tui_without_changing_headless_grammar() {
         assert_eq!(parse(&[]).unwrap().spec.0, "");
-        let args = ["--config", "custom.json", "--session", "existing"].map(String::from);
+        let args = ["--config", "custom.json", "--session", "./existing"].map(String::from);
         let invocation = parse(&args).unwrap();
         assert_eq!(invocation.spec.0, "");
-        assert_eq!(invocation.get("session"), Some("existing"));
+        assert_eq!(invocation.get("session"), Some("./existing"));
         assert!(parse(&["--json".into()]).is_err());
     }
     #[test]
@@ -478,11 +477,8 @@ mod tests {
             groups(SPECS[1].1),
             [
                 (false, one("config", true)),
-                (true, vec![("session", true), ("session-id", true)]),
-                (
-                    true,
-                    vec![("prompt", true), ("prompt-file", true), ("stdin", false)]
-                ),
+                (true, one("session", true)),
+                (true, vec![("prompt", true), ("prompt-file", true)]),
                 (false, one("profile", true)),
                 (false, one("model", true)),
                 (false, one("effort", true)),
@@ -491,36 +487,32 @@ mod tests {
             ]
         );
         let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
-        let line = args("run --config x --session s --stdin --json");
+        let line = args("run --config x --session ./s --prompt-file - --json");
         let run = parse(&line).unwrap();
-        assert!(run.has("stdin") && run.has("json") && run.get("session") == Some("s"));
+        assert!(run.get("prompt-file") == Some("-") && run.has("json"));
         // `run` names its session like the UI does, with the same grammar.
-        let named = args("run --config x --session s --prompt a --name parser");
+        let named = args("run --config x --session ./s --prompt a --name parser");
         let named = parse(&named).unwrap();
         assert_eq!(named.get("name"), Some("parser"));
-        // Either names the session; both at once is refused, as in the UI.
-        let by_id = args("run --config x --session-id abc_DEF-123 --stdin");
+        // A session without a `/` is an id, so it must be one.
+        let by_id = args("run --session abc_DEF-123 --prompt a");
         let by_id = parse(&by_id).unwrap();
-        assert_eq!(by_id.get("session-id"), Some("abc_DEF-123"));
-        assert!(
-            parse(&args(
-                "run --config x --session s --session-id abc_DEF-123 --stdin"
-            ))
-            .is_err()
-        );
+        assert_eq!(by_id.get("session"), Some("abc_DEF-123"));
+        assert!(parse(&args("run --session .. --prompt a")).is_err());
         // A value is never empty, so no option can pass one to clear a name.
-        assert!(parse(&args("run --config x --session s --prompt a --name")).is_err());
+        assert!(parse(&args("run --config x --session ./s --prompt a --name")).is_err());
         // Without `--config`, run and the UI use the same default file; the
-        // UI also takes a first prompt.
+        // UI also takes a first prompt, but never from stdin, its keyboard.
         assert!(
-            parse(&args("run --session s --prompt a"))
+            parse(&args("run --session ./s --prompt a"))
                 .unwrap()
                 .get("config")
                 .is_none()
         );
-        let started = args("--session s --prompt-file task.md");
+        let started = args("--session ./s --prompt-file task.md");
         let started = parse(&started).unwrap();
         assert_eq!(started.get("prompt-file"), Some("task.md"));
+        assert!(parse(&args("--session ./s --prompt-file -")).is_err());
         assert!(parse(&args("--prompt a --prompt-file task.md")).is_err());
     }
     #[test]
@@ -528,9 +520,10 @@ mod tests {
         let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
         for line in [
             "run",
-            "run --config x --session s --prompt a --stdin",
-            "run --config x --session s",
-            "run --config x --session s --prompt a --effort maximum",
+            "run --config x --session ./s --prompt a --prompt-file b",
+            "run --config x --session ./s --prompt a --stdin",
+            "run --config x --session ./s",
+            "run --config x --session ./s --prompt a --effort maximum",
             "auth login",
             "auth login --method device",
             "auth token",
@@ -541,9 +534,9 @@ mod tests {
             "auth status --auth-dir x",
             "models --auth-dir x",
             "--effort extreme",
-            "--session x --session-id y",
-            "--session-id a/b",
-            "--session-id ..",
+            "--session x --session y",
+            "--session-id x",
+            "--session .",
             "--name",
             "--help --json",
         ] {
@@ -558,9 +551,10 @@ mod tests {
             ("init", "init"),
             ("init --config x.json", "init"),
             ("--effort high", ""),
-            ("--session-id abc_DEF-123", ""),
+            ("--session abc_DEF-123", ""),
+            ("--session a/b", ""),
             (
-                "run --config x --session s --prompt a --effort default",
+                "run --config x --session ./s --prompt a --effort default",
                 "run",
             ),
         ] {

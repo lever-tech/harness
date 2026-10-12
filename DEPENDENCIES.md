@@ -80,7 +80,7 @@ is on the screen, not whether a prompt was sent: it shows while the prompt is
 empty and no note, turn, or replayed session has written a line, so typing and
 erasing brings it back. A new session's banner was also read back by hand in a
 pty; a resumed one is covered by the pty suite, which opens a session by
-`--session` and by `--session-id`.
+`--session`, with a path and with an id.
 
 The startup line, the window title, and `--version` gained the name's two
 glyphs (`🭊🭊 lever harness v0.0.0`, `src/lib.rs` `NAME`), and the
