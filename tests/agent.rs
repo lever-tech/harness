@@ -184,7 +184,7 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         // A provider's refusal says how to remove the files.
         let output = run(tmp.path(), "too big");
         let fix = format!(
-            "lh: the conversation holds files: open it with `lh --session {}` and remove them with Esc",
+            "lh: the conversation holds files: open it with `lh --config config --session {}` and remove them with Esc",
             session.display()
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains(&fix));
