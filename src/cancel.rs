@@ -42,10 +42,12 @@ impl Drop for Swap {
     }
 }
 
-/// Ctrl-C and SIGTERM set [`CANCELLED`].
+/// Ctrl-C, SIGTERM, and SIGHUP set [`CANCELLED`]. A closed terminal or a
+/// killed tmux pane hangs up: the turn stops its command and ends its log.
 pub struct Signals {
     _interrupt: Swap,
     _terminate: Swap,
+    _hangup: Swap,
 }
 extern "C" fn on_signal(_: libc::c_int) {
     CANCELLED.store(true, Ordering::Relaxed);
@@ -56,6 +58,7 @@ impl Signals {
         Ok(Self {
             _interrupt: Swap::install(libc::SIGINT, on_signal)?,
             _terminate: Swap::install(libc::SIGTERM, on_signal)?,
+            _hangup: Swap::install(libc::SIGHUP, on_signal)?,
         })
     }
 }

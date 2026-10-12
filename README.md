@@ -409,6 +409,9 @@ not the answer and is not printed. A configuration warning is one stderr line,
 `lh: warning: NAME`, before the run: `ContextWindowWithoutCompaction` when
 `context_tokens` is set with no `compact_threshold`.
 
+Ctrl-C, SIGTERM, and SIGHUP (a closed terminal or a killed tmux pane) cancel
+the turn: its command is stopped and its log gets its `done`.
+
 | Exit | Meaning |
 | --- | --- |
 | 0 | Done, or the rules allow |

@@ -450,7 +450,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
 
 #[test]
 fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
-    for action in ["ctrl-c", "esc", "exit", "signal"] {
+    for action in ["ctrl-c", "esc", "exit", "signal", "hangup"] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![batch(&[
             ("one", "touch never"),
@@ -475,8 +475,14 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
                 tui.quit();
             }
             _ => {
+                // A hangup is a closed terminal or a killed tmux pane.
+                let signal = if action == "hangup" {
+                    libc::SIGHUP
+                } else {
+                    libc::SIGTERM
+                };
                 // SAFETY: the test owns this exact unreaped child PID.
-                let result = unsafe { libc::kill(tui.child.id() as i32, libc::SIGTERM) };
+                let result = unsafe { libc::kill(tui.child.id() as i32, signal) };
                 assert_eq!(result, 0);
                 tui.finish(130);
             }
