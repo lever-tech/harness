@@ -579,7 +579,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let id = session.file_name().unwrap().to_str().unwrap();
     assert!(
         tui.output
-            .contains(&format!("Resume: lh --session-id {id}\r\n"))
+            .contains(&format!("Resume: lh --session {id}\r\n"))
     );
     let captured = peer.finish();
     assert_eq!(captured.len(), 3);
@@ -587,7 +587,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     assert!(String::from_utf8_lossy(&captured[2].body).contains("plain reply"));
     assert!(String::from_utf8_lossy(&captured[2].body).contains("\"from editor\""));
     let before = fs::read(session.join("conversation.jsonl")).unwrap();
-    let mut reopened = Pty::start(tmp.path(), &["--session-id", id]);
+    let mut reopened = Pty::start(tmp.path(), &["--session", id]);
     reopened.until("› hello");
     reopened.until("second reply");
     reopened.until("~$0.0036");
@@ -797,7 +797,7 @@ fn failures_before_the_screen_is_taken_leave_the_terminal_alone() {
     // the sessions, or the terminal.
     for (args, error) in [
         (&[][..], "MissingConfiguration"),
-        (&["--session-id", "missing"][..], "UnknownSession"),
+        (&["--session", "missing"][..], "UnknownSession"),
     ] {
         let mut tui = Pty::start(tmp.path(), args);
         tui.until(error);

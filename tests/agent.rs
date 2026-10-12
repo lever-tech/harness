@@ -21,7 +21,7 @@ fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] 
 }
 /// `lh run` of one prompt with `dir/config` and `dir/session`.
 fn run(dir: &Path, prompt: &str) -> std::process::Output {
-    support::output(lh(dir).args(turn("config", "session", prompt)))
+    support::output(lh(dir).args(turn("config", "./session", prompt)))
 }
 /// Write `dir/config` from a flat single-profile configuration.
 fn configure(dir: &Path, config: Value) {
@@ -516,11 +516,11 @@ fn a_missing_directory_names_the_field_and_file_that_named_it() {
         tmp.path(),
         json!({"version":1,"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true,"cwd":"gone"}),
     );
-    let result = support::output(
-        lh(tmp.path())
-            .env("LH_DEBUG", "1")
-            .args(turn("config", "session", "x")),
-    );
+    let result = support::output(lh(tmp.path()).env("LH_DEBUG", "1").args(turn(
+        "config",
+        "./session",
+        "x",
+    )));
     assert_eq!(result.status.code(), Some(1));
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(stderr.starts_with("lh: InvalidDirectory: "), "{stderr}");
@@ -602,7 +602,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
             .env("OPENAI_API_KEY", "synthetic-known")
             .env("BASH_ENV", "/nonexistent-fixture")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .args(turn("config", "session", "fixture")),
+            .args(turn("config", "./session", "fixture")),
     );
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(
@@ -621,7 +621,7 @@ fn proxy_variables_count_only_with_proxy_env() {
     let direct = support::output(
         lh(tmp.path())
             .env("http_proxy", "http://127.0.0.1:9")
-            .args(turn("config", "session", "fixture")),
+            .args(turn("config", "./session", "fixture")),
     );
     assert_eq!(direct.status.code(), Some(0));
     assert!(peer.finish()[0].head.starts_with("POST / HTTP/1.1\r\n"));
@@ -636,7 +636,7 @@ fn proxy_variables_count_only_with_proxy_env() {
         lh(tmp.path())
             .env("http_proxy", &proxy.url)
             .env("no_proxy", "")
-            .args(turn("config", "session", "fixture")),
+            .args(turn("config", "./session", "fixture")),
     );
     assert_eq!(proxied.status.code(), Some(0));
     let head = &proxy.finish()[0].head;
@@ -672,7 +672,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"allow":ALLOW}),
     );
     let mut child = lh(tmp.path())
-        .args(turn("config", "session", "fixture"))
+        .args(turn("config", "./session", "fixture"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -770,7 +770,7 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
         json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true}),
     );
     let mut child = lh(tmp.path())
-        .args(turn("config", "session", "fixture"))
+        .args(turn("config", "./session", "fixture"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -849,7 +849,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
     let first = support::output(
         lh(tmp.path())
             .env("FIRST_SYNTHETIC_KEY", "synthetic-first")
-            .args(turn("config", "session", "one")),
+            .args(turn("config", "./session", "one")),
     );
     assert_eq!(first.status.code(), Some(4));
     config["profiles"]["fixture"]["api_key_command"] = "printenv SECOND_SYNTHETIC_KEY".into();
@@ -860,7 +860,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
         let result = support::output(
             lh(tmp.path())
                 .env("SECOND_SYNTHETIC_KEY", "synthetic-second")
-                .args(turn("config", "session", "new message")),
+                .args(turn("config", "./session", "new message")),
         );
         assert_eq!(
             result.status.code(),
@@ -936,6 +936,42 @@ fn incompatible_configuration_leaves_history_unchanged() {
     fs::set_permissions(&instructions, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(run_in(tmp.path()).status.success());
     assert_eq!(peer.finish().len(), 2);
+}
+
+#[test]
+fn a_prompt_file_of_dash_is_stdin() {
+    let replies = (0..2).map(|_| response(&chat(None))).collect();
+    let (tmp, peer) = fixture(replies, json!({}));
+    fs::write(tmp.path().join("task.md"), "from a file").unwrap();
+    let file = support::output(lh(tmp.path()).args([
+        "run",
+        "--config",
+        "config",
+        "--session",
+        "./s",
+        "--prompt-file",
+        "task.md",
+    ]));
+    support::succeeded(&file);
+    fs::write(tmp.path().join("piped"), "from stdin").unwrap();
+    let piped = fs::File::open(tmp.path().join("piped")).unwrap();
+    let stdin = support::output(
+        lh(tmp.path())
+            .args([
+                "run",
+                "--config",
+                "config",
+                "--session",
+                "./s",
+                "--prompt-file",
+                "-",
+            ])
+            .stdin(std::process::Stdio::from(piped)),
+    );
+    support::succeeded(&stdin);
+    let requests = peer.finish();
+    let last = |n: usize| String::from_utf8_lossy(&requests[n].body).into_owned();
+    assert!(last(0).contains("from a file") && last(1).contains("from stdin"));
 }
 
 #[test]
@@ -1214,7 +1250,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
             "allow":ALLOW,"retry_max":0,"reasoning_effort":"high"}),
     );
-    let args = turn("config", "session", "fixture");
+    let args = turn("config", "./session", "fixture");
     let output = support::output(lh(tmp.path()).args(args).args(["--effort", "low"]));
     support::succeeded(&output);
     peer.finish();
@@ -1345,7 +1381,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
                 "allow_http":true,"allow":ALLOW,"idle_timeout_ms":300,"retry_max":0}),
         );
         let mut child = lh(tmp.path())
-            .args(turn("config", "session", "next message"))
+            .args(turn("config", "./session", "next message"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1426,7 +1462,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
             "allow_http":true,"allow":ALLOW}),
     );
     let mut child = lh(tmp.path())
-        .args(turn("config", "session", "first"))
+        .args(turn("config", "./session", "first"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1587,8 +1623,8 @@ fn headless_effort_flag_overrides_the_profile_default() {
         }
         support::output(&mut command)
     };
-    assert!(run("session", None).status.success());
-    assert!(run("flagged", Some("default")).status.success());
+    assert!(run("./session", None).status.success());
+    assert!(run("./flagged", Some("default")).status.success());
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
     let default = String::from_utf8_lossy(&requests[0].body);
@@ -1701,7 +1737,8 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
         fs::write(tmp.path().join("snips/compact"), "Summarize.").unwrap();
         fs::write(tmp.path().join("snips/resume"), "Go on.").unwrap();
         // Text mode: the summary is not the answer.
-        let output = support::output(lh(tmp.path()).args(&turn("config", "session", "first")[..7]));
+        let output =
+            support::output(lh(tmp.path()).args(&turn("config", "./session", "first")[..7]));
         support::succeeded(&output);
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
@@ -1779,7 +1816,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         "--config",
         "config",
         "--session",
-        "session",
+        "./session",
         "--prompt",
         "p",
         "--json",
@@ -1800,7 +1837,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         "--config",
         "config",
         "--session",
-        "session",
+        "./session",
         "--prompt",
         "p",
         "--model",
@@ -1824,7 +1861,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         "--config",
         "config",
         "--session",
-        "session",
+        "./session",
         "--prompt",
         "p",
         "--name",
@@ -1867,7 +1904,7 @@ fn a_scripted_run_resumes_a_session_by_id() {
         "run",
         "--config",
         "config",
-        "--session-id",
+        "--session",
         id,
         "--prompt",
         "two",
@@ -1890,7 +1927,7 @@ fn a_scripted_run_resumes_a_session_by_id() {
         "run",
         "--config",
         "config",
-        "--session-id",
+        "--session",
         "nope",
         "--prompt",
         "x",

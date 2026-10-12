@@ -222,10 +222,11 @@ impl<'a> Ui<'a> {
         if !configured.is_ok_and(|c| c.profile.model == self.cfg.profile.model) {
             flag("model", &self.cfg.profile.model);
         }
-        match self.path.strip_prefix(self.sessions) {
-            Ok(id) if id.components().count() == 1 => flag("session-id", &id.to_string_lossy()),
-            _ => flag("session", &self.path.to_string_lossy()),
-        }
+        let session = match self.path.strip_prefix(self.sessions) {
+            Ok(id) if id.components().count() == 1 => id.to_string_lossy(),
+            _ => self.path.to_string_lossy(),
+        };
+        flag("session", &session);
         words.join(" ")
     }
     fn terminal(&mut self, prompt: Option<String>) -> Result<()> {

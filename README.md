@@ -98,11 +98,12 @@ also send `prompt_cache_key`, the same hash of the session path.
 ## Terminal UI
 
 ```text
-lh [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID] [--prompt TEXT | --prompt-file FILE] [--name TEXT]
+lh [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--name TEXT]
 ```
 
-`--prompt` or `--prompt-file` sends a first prompt as the UI starts, as if
-typed.
+`--session` takes a directory when the value has a `/` (write `./s1`, not
+`s1`), else the id of a session under the sessions root. `--prompt` or
+`--prompt-file` sends a first prompt as the UI starts, as if typed.
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
 scrollback and only the prompt and one status line are redrawn. Replies are
@@ -310,14 +311,14 @@ asks again, and reopened sessions grant nothing.
 ```text
 lh policy check --config examples/config.json --command pwd
 lh run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
-lh run --config examples/config.json --session-id 3f9c1a20 --prompt "And now?" --json
+lh run --config examples/config.json --session 3f9c1a20 --prompt "And now?" --json
 ```
 
-- `run` sends one user message (`--prompt`, `--prompt-file`, or `--stdin`). A
-  missing session is created; an existing one is continued. The turn runs until
-  the model stops calling tools, a call needs approval, or it fails. The
-  session is named by `--session DIR` or, for a session under the sessions
-  root, by `--session-id ID`, exactly one of the two, as in the UI.
+- `run` sends one user message: `--prompt TEXT`, or `--prompt-file FILE`, where
+  `-` reads stdin. A missing session is created; an existing one is continued.
+  The turn runs until the model stops calling tools, a call needs approval, or
+  it fails. `--session` names the session as in the UI: a directory when the
+  value has a `/`, else an id under the sessions root, which must exist.
 - Continuing requires matching endpoint, model, wire, shell, and
   instructions. The working directory is not part of the session: a changed
   `cwd` continues the same log. A mismatch fails without writing. Command

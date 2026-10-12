@@ -17,7 +17,7 @@ fn configure(dir: &Path, file: Value) {
 /// `lh run` in `dir` with its configuration and `dir/session`.
 fn run(dir: &Path) -> Command {
     let mut command = lh(dir);
-    command.args(["run", "--config", "config.json", "--session", "session"]);
+    command.args(["run", "--config", "config.json", "--session", "./session"]);
     command
 }
 fn finished() -> Vec<Vec<u8>> {

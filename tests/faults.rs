@@ -333,7 +333,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 "--config",
                 "config",
                 "--session",
-                "session",
+                "./session",
                 "--json",
             ];
             command.args(args).args(["--prompt", prompt]);
