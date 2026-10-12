@@ -1975,7 +1975,11 @@ fn a_scripted_run_resumes_a_session_by_id() {
         "x",
     ]));
     assert_eq!(missing.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("UnknownSession"));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("UnknownSession") && stderr.contains("/nope"),
+        "{stderr}"
+    );
 }
 
 #[test]

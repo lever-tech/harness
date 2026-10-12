@@ -17,7 +17,7 @@ use crate::{
     cancel,
     clock::Clock,
     config::{self, Config, Paths},
-    error::{Error, Result, home},
+    error::{Error, Fact, Result, home},
     executor,
     file::{self, Directory},
     media::{self, Media},
@@ -726,10 +726,14 @@ impl<'a> Ui<'a> {
         let listing = number
             .checked_sub(1)
             .and_then(|index| self.listing.get(index))
-            .ok_or(Error::new("UnknownSession"))?;
+            .ok_or_else(|| {
+                let listed = self.listing.len().to_string();
+                Error::new("UnknownSession").with(Fact::Detail("listed", listed))
+            })?;
         let path = listing.path.clone();
         let cfg = turn::resume(self.config_path, &path, None, false)?;
-        self.open(cfg.ok_or(Error::new("UnknownSession"))?, path, None)
+        let cfg = cfg.ok_or_else(|| Error::new("UnknownSession").path(&path))?;
+        self.open(cfg, path, None)
     }
     /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
     /// During a turn, or before the first, only the prompt. Failures show in
@@ -1094,6 +1098,10 @@ mod tests {
             format!(
                 "*  1  planning  {a}  {date}  {sub}  other\n   2  -  {b}  {date}  {sub}  other\n   3  -  {c}  {date}  {root}  fixture\n"
             )
+        );
+        assert_eq!(
+            ui.enter(":resume 4"),
+            "UnknownSession · listed 3\nUnknownSession"
         );
         // A name given to an unsaved session stays with it.
         ui.enter(":new");
