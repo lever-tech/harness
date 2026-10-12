@@ -545,8 +545,8 @@ impl<'a> Ui<'a> {
         self.lend(term, &pager, &temp.0, "PagerFailed")
     }
     /// Re-read the configuration and adopt another profile. The working
-    /// directory stays with the session; a change of endpoint, model, wire,
-    /// instructions, or shell starts a new one.
+    /// directory stays with the session; a change of endpoint, model, or wire
+    /// starts a new one.
     fn switch(&mut self, name: &str) -> Result<()> {
         let mut next = Config::load(self.config_path, Some(name))?;
         next.cwd = self.cfg.cwd.clone();
@@ -557,7 +557,16 @@ impl<'a> Ui<'a> {
             next.set_effort(effort)?;
         }
         // Everything that can fail comes before anything changes.
-        let opened = if turn::header(&self.cfg)? == turn::header(&next)? {
+        let talks = |cfg: &Config| {
+            (
+                cfg.profile.endpoint.clone(),
+                cfg.profile.model.clone(),
+                cfg.profile.wire,
+            )
+        };
+        let opened = if talks(&self.cfg) == talks(&next) {
+            // The session keeps its own instructions and shell.
+            next.continues = self.cfg.continues.clone();
             None
         } else {
             // A name for the old session goes to the new one.
@@ -586,15 +595,18 @@ impl<'a> Ui<'a> {
         self.settle();
         Ok(())
     }
-    /// The checks and reads of `open`; nothing is written.
+    /// The checks and reads of `open`; nothing is written. The session keeps
+    /// the header it opens with, so a later change to the config's
+    /// instructions or shell does not break it.
     fn prepare(&self, mut cfg: Config, path: PathBuf, name: Option<String>) -> Result<Opened> {
         let existing = match std::fs::symlink_metadata(&path) {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
+        let header = turn::header(&cfg)?;
         let history = if existing {
-            let history = session::history(&path, &turn::header(&cfg)?, &cancel::CANCELLED)?;
+            let history = session::history(&path, &header, &cancel::CANCELLED)?;
             cfg.cwd = history
                 .cwd()
                 .ok_or(Error::new("InvalidSession"))?
@@ -603,9 +615,9 @@ impl<'a> Ui<'a> {
             back.map_err(|error| error.during("returning to the session's directory"))?;
             history
         } else {
-            turn::header(&cfg)?;
             session::History::default()
         };
+        cfg.continues = Some(header);
         Ok(Opened {
             cfg,
             path,
@@ -652,15 +664,9 @@ impl<'a> Ui<'a> {
         {
             return Err(Error::new("InvalidName"));
         }
+        // The same model; today's instructions and shell.
         let mut cfg = self.cfg.clone();
-        if cfg.continues.is_some() {
-            // A continued session's model and wire give way to the profile's.
-            cfg = Config::load(self.config_path, Some(&self.cfg.name))?;
-            cfg.cwd = self.cfg.cwd.clone();
-            if let Some(effort) = self.cfg.effort.filter(|e| cfg.efforts().contains(e)) {
-                cfg.set_effort(effort)?;
-            }
-        }
+        cfg.continues = None;
         self.open(cfg, fresh(self.sessions)?, name)
     }
     /// Change the working directory in place: later commands run here, and
@@ -1118,6 +1124,35 @@ mod tests {
             .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["model"].clone())
             .collect();
         assert_eq!(models, ["fixture", "other", "other"]);
+    }
+
+    #[test]
+    fn a_session_keeps_the_instructions_it_began_with() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("a"), text("b"), text("c")]);
+        let snippets = tmp.path().join("snippets");
+        fs::create_dir(&snippets).unwrap();
+        fs::write(snippets.join("instructions"), "original rules").unwrap();
+        let (config, sessions) = setup(tmp.path(), &peer.url, std::slice::from_ref(&snippets));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("one");
+        let first = ui.path.clone();
+        // A turn, a name, and the same profile again all continue it.
+        fs::write(snippets.join("instructions"), "changed rules").unwrap();
+        ui.enter("two");
+        assert_eq!(ui.enter(":name kept"), "name kept\n");
+        assert_eq!(ui.enter(":profile fixture"), "profile fixture\n");
+        assert_eq!(ui.path, first);
+        // A new session takes today's.
+        ui.enter(":new");
+        ui.enter("three");
+        assert_ne!(ui.path, first);
+        let requests = peer.finish();
+        let rules: Vec<_> = (requests.iter())
+            .map(|r| body(r).contains("original rules"))
+            .collect();
+        assert_eq!(rules, [true, true, false]);
+        assert!(body(&requests[2]).contains("changed rules"));
     }
 
     #[test]
