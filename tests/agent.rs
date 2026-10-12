@@ -955,6 +955,32 @@ fn a_session_continues_as_it_began() {
 }
 
 #[test]
+fn a_run_never_guesses_a_profile_for_a_session() {
+    let (tmp, peer) = fixture(
+        vec![response(&chat(None)), response(&chat(None))],
+        json!({}),
+    );
+    assert!(run(tmp.path(), "first").status.success());
+    // The session's profile is gone: `run` names the problem, not another key.
+    let mut config = support::config(json!({"endpoint":peer.url,"model":"fixture",
+        "allow_http":true}));
+    let profile = config["profiles"]["fixture"].take();
+    config["profiles"] = json!({"renamed": profile, "spare": profile});
+    write(&tmp.path().join("config"), &config);
+    let result = run(tmp.path(), "second");
+    assert_eq!(result.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("UnknownProfile"), "{stderr}");
+    let named = support::output(
+        lh(tmp.path())
+            .args(turn("config", "./session", "second"))
+            .args(["--profile", "renamed"]),
+    );
+    support::succeeded(&named);
+    assert_eq!(peer.finish().len(), 2);
+}
+
+#[test]
 fn a_prompt_file_of_dash_is_stdin() {
     let replies = (0..2).map(|_| response(&chat(None))).collect();
     let (tmp, peer) = fixture(replies, json!({}));
