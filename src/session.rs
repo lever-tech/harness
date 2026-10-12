@@ -5,7 +5,7 @@ mod history;
 mod list;
 
 pub use history::{Attempt, Entry, Failure, History, PolicyRecord, REPLAY_LIMIT, Record, Settings};
-pub use list::{Inventory, Listing, header, inventory, valid_id};
+pub use list::{Inventory, Listing, inventory, recorded, valid_id};
 
 use crate::{
     cancel::{self, Flag},
@@ -979,7 +979,8 @@ mod tests {
             log.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
                 .unwrap();
         }
-        let found = super::header(&tmp.path().join("newer")).unwrap();
+        let (found, settings) = recorded(&tmp.path().join("newer")).unwrap();
+        assert_eq!(settings.unwrap().cwd, PathBuf::from("/elsewhere"));
         assert_eq!(found.cwd, PathBuf::from("/fixture"));
         assert_eq!(found.model, "fixture");
         let listed = inventory(tmp.path(), 1).unwrap();
@@ -1016,7 +1017,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            super::header(&not_a_session).err().unwrap().name(),
+            recorded(&not_a_session).err().unwrap().name(),
             "InvalidSession"
         );
         let listed = inventory(tmp.path(), 8).unwrap();

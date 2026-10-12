@@ -37,7 +37,9 @@ must justify its code, context, and maintenance cost.
 - One log per session holds the conversation and the facts about it
   (`started`, `attempt`, `done`, `settings`), read by people and agents with
   `jq`; `--json` prints the same records. Totals are folds over it, never
-  stored. It never holds a key, a header, or a provider's error body.
+  stored. It never holds a key, a header, or a provider's error body. A
+  session continues as it began: its first line fixes the model, wire, shell,
+  and instructions; the config adds only the key, rules, and limits.
 - The UI is inline: the terminal owns scrollback, search, and copy. Keep its
   logic in plain state (`ui/state.rs`: keys in, lines out; `ui/prompt.rs`: one
   text buffer) tested without a terminal; pty tests cover only what needs one.

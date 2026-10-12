@@ -123,6 +123,14 @@ pub fn run(
 
 /// The same identity is used for read-only UI history and turn execution.
 pub fn header(cfg: &Config) -> Result<Header> {
+    if let Some(header) = &cfg.continues {
+        let (cwd, created_ms) = (cfg.cwd.clone(), 0);
+        return Ok(Header {
+            cwd,
+            created_ms,
+            ..header.clone()
+        });
+    }
     let instructions = prompt(cfg, "instructions", DEFAULT_INSTRUCTIONS)?;
     let shell = cfg.file.shell.clone().unwrap_or_else(|| {
         if Path::new("/bin/bash").is_file() {
@@ -147,6 +155,35 @@ pub fn header(cfg: &Config) -> Result<Header> {
         instructions,
         created_ms: 0,
     })
+}
+
+/// The configuration that continues the session at `session`, or `None` when
+/// there is none yet. It takes the profile the session used last, unless
+/// `profile` names one or the file no longer has it, and that profile's key,
+/// rules, and limits; the session keeps its model, wire, shell, and
+/// instructions, and its effort when the profile still offers it. The key
+/// belongs to its endpoint, so the endpoint must be the session's.
+pub fn resume(config: &Path, session: &Path, profile: Option<&str>) -> Result<Option<Config>> {
+    let (header, settings) = match crate::session::recorded(session) {
+        Err(error) if error.name() == "FileNotFound" => return Ok(None),
+        recorded => recorded?,
+    };
+    let last = settings.as_ref().map(|settings| settings.profile.as_str());
+    let profiles = Config::file(config)?.profiles;
+    let profile = profile.or(last.filter(|name| profiles.contains_key(*name)));
+    let mut cfg = Config::start(config, profile, None)?;
+    if cfg.profile.endpoint != header.endpoint {
+        let error = Error::new("SessionConfigMismatch").field("endpoint");
+        return Err(error.path(config));
+    }
+    if let Some(effort) = settings.and_then(|settings| settings.effort)
+        && cfg.efforts().contains(&effort)
+    {
+        cfg.set_effort(effort)?;
+    }
+    (cfg.profile.model, cfg.profile.wire) = (header.model.clone(), header.wire);
+    cfg.continues = Some(header);
+    Ok(Some(cfg))
 }
 
 /// The prompts used when no snippet has their name.

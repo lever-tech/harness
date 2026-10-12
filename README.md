@@ -227,7 +227,7 @@ holds 64 prompts, 256 KiB in all.
 | `:profile [TEXT]` | Switch profile, or list them |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
 | `:cd DIR` | Move the working directory in place, for later commands and `$./` paths; a path (`/`, `~/`, `./`), folded |
-| `:resume [N]` | Open session N, or list the 64 newest (`N name id date cwd model`) |
+| `:resume [N]` | Open session N, as it began and with the profile it used last, or list the 64 newest (`N name id date cwd model`) |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
 | `:compact [TEXT]` | Compact now, with TEXT as the prompt, else the compaction prompt (see Compaction) |
 | `:tool [N]` | Show tool call N's record (default: the last) in `$PAGER` |
@@ -282,9 +282,14 @@ blocks, or saved again unchanged, is discarded. During a turn, or before the
 first, Esc opens only the prompt; a turn goes on while the editor or pager is
 open, and what it did shows once it closes.
 
-Switching profiles rereads the config. A change of endpoint, model, wire,
-instructions, or shell starts a new session; other changes continue the current
-one. The log records the profile and effort of each turn, and `:profile` and
+A session continues as it began: its endpoint, model, wire, shell, and
+instructions come from its first line, never from today's config, so a changed
+config or new built-in instructions still continue it. The config gives the
+key, command rules, and limits, from the profile the session used last, or
+`--profile`; its endpoint must still match (`SessionConfigMismatch`). Switching
+profiles rereads the config. A change of endpoint, model, wire, instructions,
+or shell starts a new session; other changes continue the current one, and
+`:new` takes the profile's own model. The log records the profile and effort of each turn, and `:profile` and
 `:effort` record them at once. The next start remembers them from the newest
 of the 16 most recently written sessions that has any; none means no memory.
 `default` in the config always wins over it. A remembered profile only takes
@@ -321,11 +326,11 @@ lh run --config examples/config.json --session 3f9c1a20 --prompt "And now?" --js
   The turn runs until the model stops calling tools, a call needs approval, or
   it fails. `--session` names the session as in the UI: a directory when the
   value has a `/`, else an id under the sessions root, which must exist.
-- Continuing requires matching endpoint, model, wire, shell, and
-  instructions. The working directory is not part of the session: a changed
-  `cwd` continues the same log. A mismatch fails without writing. Command
-  rules and credentials come from the current config. Recorded tools never rerun: a call left without a
-  result by a stopped process is recorded as `interrupted` and the turn goes on.
+- A session continues as it began, as in the UI: only a changed endpoint, or a
+  `--model` other than the session's, fails (`SessionConfigMismatch`), without
+  writing. Command rules and credentials come from the current config.
+  Recorded tools never rerun: a call left without a result by a stopped
+  process is recorded as `interrupted` and the turn goes on.
 - Without `--config`, `run` and `policy check` use the UI's config.
 - `--profile`, `--model`, and `--effort` override the config for one call.
 - `--name TEXT` names the session, renaming one that already exists. The name
@@ -417,9 +422,6 @@ printed; the log has them. A configuration warning is one stderr line,
 `lh: warning: NAME`, before the run: `ContextWindowWithoutCompaction` when
 `context_tokens` is set with no `compact_threshold`.
 
-Ctrl-C, SIGTERM, and SIGHUP (a closed terminal or a killed tmux pane) cancel
-the turn: its command is stopped and its log gets its `done`.
-
 | Exit | Meaning |
 | --- | --- |
 | 0 | Done, or the rules allow |
@@ -428,6 +430,9 @@ the turn: its command is stopped and its log gets its `done`.
 | 3 | The rules deny |
 | 4 | Approval required |
 | 130 | Cancelled |
+
+Ctrl-C, SIGTERM, and SIGHUP (a closed terminal or a killed tmux pane) cancel
+the turn: its command is stopped and its log gets its `done`.
 
 A failure prints its name, then what lh knows about the cause: the system's
 reason, the file, the configuration field that named it, the host, the HTTP

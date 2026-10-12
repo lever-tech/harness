@@ -885,9 +885,9 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
 }
 
 #[test]
-fn incompatible_configuration_leaves_history_unchanged() {
+fn a_session_continues_as_it_began() {
     let tmp = support::tempdir();
-    let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+    let peer = Peer::start((0..5).map(|_| response(&chat(None))).collect());
     fs::write(tmp.path().join("different-shell"), "#!/bin/sh\n").unwrap();
     let instructions = tmp.path().join("snips/instructions");
     fs::create_dir(tmp.path().join("snips")).unwrap();
@@ -900,9 +900,18 @@ fn incompatible_configuration_leaves_history_unchanged() {
     assert!(run_in(tmp.path()).status.success());
     let log = tmp.path().join("session/conversation.jsonl");
     let original = fs::read(&log).unwrap();
+    // The endpoint holds the conversation: another one cannot continue it.
+    let mut moved = config.clone();
+    moved["profiles"]["fixture"]["endpoint"] = json!(format!("{}/different", peer.url));
+    write(&tmp.path().join("config"), moved);
+    let result = run_in(tmp.path());
+    assert_eq!(result.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("SessionConfigMismatch"), "{stderr}");
+    assert_eq!(fs::read(&log).unwrap(), original);
+    // The rest is the session's own: a changed config does not reach it.
     for (field, value, in_profile) in [
         ("model", json!("different-model"), true),
-        ("endpoint", json!(format!("{}/different", peer.url)), true),
         ("wire", json!("openai_responses"), true),
         ("shell", json!("different-shell"), false),
     ] {
@@ -914,28 +923,27 @@ fn incompatible_configuration_leaves_history_unchanged() {
         }
         write(&tmp.path().join("config"), changed);
         let result = run_in(tmp.path());
-        assert_eq!(result.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("SessionConfigMismatch"),
-            "{field}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(fs::read(&log).unwrap(), original);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{field}: {stderr}");
     }
-    write(&tmp.path().join("config"), config);
+    write(&tmp.path().join("config"), &config);
     fs::write(&instructions, "changed instructions").unwrap();
-    assert!(String::from_utf8_lossy(&run_in(tmp.path()).stderr).contains("SessionConfigMismatch"));
-    fs::write(&instructions, "original instructions").unwrap();
+    assert!(run_in(tmp.path()).status.success());
     // A prompt is text: an executable one is refused before anything runs.
     fs::set_permissions(&instructions, fs::Permissions::from_mode(0o755)).unwrap();
-    let result = run_in(tmp.path());
+    let result = support::output(lh(tmp.path()).args(turn("config", "./other", "next")));
     assert_eq!(result.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("ExecutableSnippet"), "{stderr}");
-    assert_eq!(fs::read(&log).unwrap(), original);
-    fs::set_permissions(&instructions, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(run_in(tmp.path()).status.success());
-    assert_eq!(peer.finish().len(), 2);
+    assert!(!tmp.path().join("other/conversation.jsonl").exists());
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 5);
+    for request in requests {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "fixture");
+        assert!(body["messages"].is_array(), "the chat wire");
+        assert!(body.to_string().contains("original instructions"));
+    }
 }
 
 #[test]
