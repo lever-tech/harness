@@ -159,7 +159,9 @@ fn help(out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 pub fn main() -> u8 {
-    (|| {
+    // The config named, for a hint that reopens the session.
+    let mut config = None;
+    let result = (|| {
         let args = (std::env::args_os().skip(1))
             .map(|a| a.into_string().map_err(|_| Error::new("InvalidInvocation")))
             .collect::<Result<Vec<_>>>()?;
@@ -172,11 +174,12 @@ pub fn main() -> u8 {
             }
             _ => {
                 let invocation = parse(&args)?;
+                config = invocation.get("config").map(str::to_owned);
                 (invocation.spec.2)(&invocation, &mut out)
             }
         }
-    })()
-    .unwrap_or_else(failure)
+    })();
+    result.unwrap_or_else(|error| failure(error, config.as_deref()))
 }
 /// The prompt from `--prompt` or `--prompt-file`, where `-` is stdin, if any.
 fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
@@ -342,15 +345,18 @@ fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
 }
 /// The error's name and the facts that locate it; with `LH_DEBUG` set, also
 /// where in lh it was made.
-fn failure(error: Error) -> u8 {
+fn failure(error: Error, config: Option<&str>) -> u8 {
     let debug = std::env::var_os("LH_DEBUG").is_some();
     let _ = writeln!(std::io::stderr(), "lh: {}", error.report(debug));
     for fact in error.facts() {
         if let Fact::Files(dir) = fact {
-            let dir = crate::ui::quote(&dir.to_string_lossy());
+            let quote = crate::ui::quote;
+            let config = config.map(|c| format!("--config {} ", quote(c)));
+            let dir = quote(&dir.to_string_lossy());
             let _ = writeln!(
                 std::io::stderr(),
-                "lh: the conversation holds files: open it with `lh --session {dir}` and remove them with Esc"
+                "lh: the conversation holds files: open it with `lh {}--session {dir}` and remove them with Esc",
+                config.unwrap_or_default()
             );
         }
     }
