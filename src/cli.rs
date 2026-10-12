@@ -405,7 +405,7 @@ fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
         Some(id) => {
             let path = Paths::discover()?.sessions.join(id);
             if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                return Err(Error::new("UnknownSession"));
+                return Err(Error::new("UnknownSession").path(&path));
             }
             Ok(Some(path))
         }
