@@ -170,6 +170,19 @@ fn prompt(cfg: &Config, name: &str, default: &str) -> Result<String> {
     Ok(String::from_utf8(file::read(&path, PROMPT_LIMIT)?).unwrap_or_default())
 }
 
+/// The key `command` prints, run in the session's shell with the configured
+/// command time limit.
+fn api_key(
+    cfg: &Config,
+    command: &str,
+    shell: &Path,
+    flag: &Flag,
+    clock: &Clock,
+) -> Result<String> {
+    let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
+    auth::command_key(command, shell, timeout, flag, clock)
+}
+
 struct Turn<'a, 'b> {
     cfg: &'a Config,
     client: Client,
@@ -212,7 +225,7 @@ impl<'a, 'b> Turn<'a, 'b> {
         )?;
         let key = cfg.profile.api_key_command.as_deref();
         let key = key
-            .map(|command| auth::command_key(command, flag, clock))
+            .map(|command| api_key(cfg, command, &header.shell, flag, clock))
             .transpose()?;
         let compact_prompt = prompt(cfg, "compact", DEFAULT_COMPACT)?;
         let resume_prompt = prompt(cfg, "resume", DEFAULT_RESUME)?;

@@ -60,8 +60,9 @@ lh auth token --auth-dir DIR       # print its access token, refreshed if needed
   `printenv OPENROUTER_API_KEY`, `pass show openrouter`, or
   `security find-generic-password -s openrouter -w`. It runs once per turn,
   and once more when the provider answers 401, so short-lived tokens work. It
-  runs in its own process group with no input, and must exit 0 within 60 s;
-  its error output is discarded and one trailing newline is dropped.
+  runs in `shell` in its own process group with no input, and must exit 0
+  within `command_timeout_s`; its error output is discarded and one trailing
+  newline is dropped.
   The key is never written to config, sessions, or logs.
 - `auth login` prints a code to enter at the ChatGPT device page. The login is
   then one more key command: `"api_key_command": "lh auth token --auth-dir
@@ -486,7 +487,7 @@ dot.
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off; on, `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy` apply |
 | `idle_timeout_ms` | 120000 (max 600000): longest silence within a response |
-| `command_timeout_s` | 60 (max 1800): default time limit for a shell call |
+| `command_timeout_s` | 60 (max 1800): default time limit for a shell call and for `api_key_command` |
 | `command_descriptions` | On: the model must describe each call in one short sentence, shown in place of the command; off: the command's first line is shown and the field is dropped from the tool schema |
 | `retry_max`, `retry_base_ms`, `retry_max_ms` | 4 (max 16), 500, 8000 |
 | `colors` | `{"background": "default", "foreground": "default", "gray": 8, "accent": 3}`: `"default"` is the terminal's own, a number 0–255 is a palette entry (it follows the terminal's theme), or `"#rrggbb"` |

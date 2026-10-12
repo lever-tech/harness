@@ -8,7 +8,7 @@ use crate::{
     error::{Error, Result},
     executor,
 };
-use std::{process::Command, time::Duration};
+use std::{path::Path, process::Command, time::Duration};
 
 /// A bearer token: printable ASCII without spaces, at most 8 KiB.
 pub fn token(value: &str) -> Result<()> {
@@ -18,14 +18,20 @@ pub fn token(value: &str) -> Result<()> {
         Ok(())
     }
 }
-/// The key an `api_key_command` prints. It runs under `/bin/sh` in its own
-/// process group with no input and its stderr discarded, for at most a minute;
-/// one trailing newline is dropped. Cancel kills it.
-pub fn command_key(command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
-    let mut shell = Command::new("/bin/sh");
+/// The key an `api_key_command` prints. It runs in `shell`, like a tool
+/// call, in its own process group with no input and its stderr discarded,
+/// for at most `timeout`; one trailing newline is dropped. Cancel kills it.
+pub fn command_key(
+    command: &str,
+    shell: &Path,
+    timeout: Duration,
+    flag: &Flag,
+    clock: &Clock,
+) -> Result<String> {
+    let mut shell = Command::new(shell);
     shell.arg("-c").arg(command);
     let failed = "ApiKeyCommandFailed";
-    let bytes = executor::output(shell, (8193, Duration::from_secs(60)), failed, flag, clock)?;
+    let bytes = executor::output(shell, (8193, timeout), failed, flag, clock)?;
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
     let key = key.strip_suffix('\n').unwrap_or(&key);
     token(key)?;

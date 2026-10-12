@@ -122,7 +122,13 @@ impl Turn<'_, '_> {
             .api_key_command
             .as_deref()
             .unwrap_or_default();
-        let key = auth::command_key(command, self.flag, self.client.clock())?;
+        let key = super::api_key(
+            self.cfg,
+            command,
+            &self.shell,
+            self.flag,
+            self.client.clock(),
+        )?;
         self.environment.retain(|(_, value)| *value != *key);
         self.key = Some(key);
         Ok(())
