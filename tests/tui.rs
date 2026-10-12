@@ -501,6 +501,25 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
 }
 
 #[test]
+fn a_prompt_given_at_start_is_sent_as_if_typed() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "answered at once")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    fs::write(tmp.path().join("task.md"), "the task\nin two lines").unwrap();
+    let mut tui = Pty::start(tmp.path(), &["--prompt-file", "task.md"]);
+    tui.until("answered at once");
+    tui.idle();
+    tui.quit();
+    let records = log(&session_path(tmp.path()));
+    let prompt = records
+        .iter()
+        .find(|r| r["message"]["role"] == "user")
+        .unwrap();
+    assert_eq!(prompt["message"]["content"], "the task\nin two lines");
+    assert_eq!(peer.finish().len(), 1);
+}
+
+#[test]
 fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let tmp = support::tempdir();
     let command = "sh -c 'for w in top b c d; do echo $w-row; done'";

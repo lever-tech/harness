@@ -109,13 +109,15 @@ struct Ui<'a> {
 
 /// `cfg.effort`, if any, is kept across profile switches; `name` is the one
 /// given on the command line, recorded as the session opens (or as it is
-/// created, if it does not exist yet).
+/// created, if it does not exist yet); `prompt` is sent as the UI starts, as
+/// if typed.
 pub fn run(
     cfg: Config,
     config_path: &Path,
     paths: &Paths,
     selected: Option<&Path>,
     name: Option<String>,
+    prompt: Option<String>,
     clock: Clock,
 ) -> Result<()> {
     let path = match selected {
@@ -140,7 +142,7 @@ pub fn run(
     let mut out = io::stdout();
     out.write_all(banner.as_bytes())?;
     out.flush()?;
-    let result = ui.terminal();
+    let result = ui.terminal(prompt);
     std::panic::set_hook(previous_hook);
     // Nothing sent means nothing saved: name only a session that exists.
     let summary = if ui.path.exists() {
@@ -226,9 +228,10 @@ impl<'a> Ui<'a> {
         }
         words.join(" ")
     }
-    fn terminal(&mut self) -> Result<()> {
+    fn terminal(&mut self, prompt: Option<String>) -> Result<()> {
         let mut term = Terminal::enter(self.cfg.file.colors)?;
-        let result = self.interact(&mut term);
+        let sent = prompt.map_or(Ok(false), |text| self.act(Action::Send(text), &mut term));
+        let result = sent.and_then(|_| self.interact(&mut term));
         self.worker = None;
         // A setting changed while a turn ran is kept on quit too.
         self.settle();

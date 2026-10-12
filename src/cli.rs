@@ -31,7 +31,7 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[(&str, &str, Handler)] = &[
     (
         "",
-        "[--config FILE] [--session DIR | --session-id ID] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]",
+        "[--config FILE] [--session DIR | --session-id ID] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]",
         tui,
     ),
     (
@@ -175,20 +175,24 @@ pub fn main() -> u8 {
     })()
     .unwrap_or_else(failure)
 }
-/// The prompt from `--prompt`, stdin, or `--prompt-file`.
-fn prompt(invocation: &Invocation<'_>) -> Result<String> {
+/// The prompt from `--prompt`, stdin, or `--prompt-file`, if any.
+fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
     let limit = crate::conversation::PROMPT_LIMIT;
     let bytes = if let Some(prompt) = invocation.get("prompt") {
         prompt.as_bytes().to_vec()
     } else if invocation.has("stdin") {
         file::read_all(std::io::stdin().lock(), limit)?
+    } else if let Some(path) = invocation.get("prompt-file") {
+        file::read(Path::new(path), limit)?
     } else {
-        file::read(Path::new(invocation.required("prompt-file")), limit)?
+        return Ok(None);
     };
     if bytes.is_empty() || bytes.len() > limit {
         return Err(Error::new("InvalidPrompt"));
     }
-    String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Error::new("InvalidUtf8"))
 }
 /// One turn, and whether its `done` record was printed.
 fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> (Result<Outcome>, bool) {
@@ -203,7 +207,7 @@ fn turn_once(
     done: &mut bool,
 ) -> Result<Outcome> {
     // Stdin remains under ordinary signal behavior until we own actual work.
-    let prompt = prompt(invocation)?;
+    let prompt = prompt(invocation)?.expect("required by grammar");
     let _signals = Signals::install()?;
     let cfg = load(&config_path(invocation)?, invocation)?;
     // `--session DIR` or `--session-id ID`: grammatically one is required, so
@@ -356,6 +360,7 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let remembered = last.as_ref().map(|settings| settings.profile.as_str());
     let mut cfg = load_start(&path, invocation, remembered)?;
     let session = session(invocation)?;
+    let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
     // An explicit effort wins; else the one used last, when the profile
     // offers it. The profile's own setting applies otherwise.
@@ -367,7 +372,7 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     }
     let name = invocation.get("name").map(str::to_owned);
     let clock = Clock::from_env();
-    ui::run(cfg, &path, &paths, session.as_deref(), name, clock)?;
+    ui::run(cfg, &path, &paths, session.as_deref(), name, prompt, clock)?;
     Ok(0)
 }
 /// The session `--session` or `--session-id` names, if any.
@@ -505,13 +510,18 @@ mod tests {
         );
         // A value is never empty, so no option can pass one to clear a name.
         assert!(parse(&args("run --config x --session s --prompt a --name")).is_err());
-        // Without `--config`, run and the UI use the same default file.
+        // Without `--config`, run and the UI use the same default file; the
+        // UI also takes a first prompt.
         assert!(
             parse(&args("run --session s --prompt a"))
                 .unwrap()
                 .get("config")
                 .is_none()
         );
+        let started = args("--session s --prompt-file task.md");
+        let started = parse(&started).unwrap();
+        assert_eq!(started.get("prompt-file"), Some("task.md"));
+        assert!(parse(&args("--prompt a --prompt-file task.md")).is_err());
     }
     #[test]
     fn grammar_rejects_ambiguity() {

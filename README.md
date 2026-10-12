@@ -98,8 +98,11 @@ also send `prompt_cache_key`, the same hash of the session path.
 ## Terminal UI
 
 ```text
-lh [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID] [--name TEXT]
+lh [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session DIR | --session-id ID] [--prompt TEXT | --prompt-file FILE] [--name TEXT]
 ```
+
+`--prompt` or `--prompt-file` sends a first prompt as the UI starts, as if
+typed.
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
 scrollback and only the prompt and one status line are redrawn. Replies are
