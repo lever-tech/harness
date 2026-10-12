@@ -63,7 +63,9 @@ lh auth token --auth-dir DIR       # print its access token, refreshed if needed
   runs in `shell` in its own process group with no input, and must exit 0
   within `command_timeout_s`; its error output is discarded and one trailing
   newline is dropped.
-  The key is never written to config, sessions, or logs.
+  The key is never written to config, sessions, or logs. Commands never see
+  `*_API_KEY` variables, so a sub-agent (lh run by a command) needs a key
+  command that does not read one: `pass`, `security`, or `lh auth token`.
 - `auth login` prints a code to enter at the ChatGPT device page. The login is
   then one more key command: `"api_key_command": "lh auth token --auth-dir
   DIR"`; the starter config shows the matching profile. Requests to
@@ -446,6 +448,52 @@ With `LH_DEBUG=1` it also prints `at:`, the line of lh's source that failed.
 Only paths, field names, numbers, hosts, the parser's reason, and the
 provider's own message are shown: never a key or a reply body.
 
+## Sub-agents
+
+lh has no sub-agent feature: a sub-agent is lh run by the shell tool. The
+default instructions teach the model two forms, each with the child's session
+inside the parent's (`$LH_SESSION_DIR/NAME`), so children never clash and stay
+out of `:resume`:
+
+```text
+lh run --session "$LH_SESSION_DIR/NAME" --prompt-file FILE
+tmux -L lh new-session -d -s NAME lh --session "$LH_SESSION_DIR/NAME" --prompt-file FILE
+```
+
+- **Foreground**, always: the call prints the child's final answer. It stops
+  with exit 4 where it would ask; open it with `lh --session PATH` to approve.
+  Ctrl-C reaches the child and its command too, but a command that ignores
+  TERM can outlive a cancelled child.
+- **Background**, only when tmux is installed: the UI in a pane of a private
+  tmux server (`-L lh`), for parallel work. It is done when its log's last
+  line is a `done` record. `tmux -L lh attach -t NAME` watches it and answers
+  its approvals; `tmux -L lh kill-session -t NAME` ends it. Without tmux,
+  sub-agents run one at a time in the foreground.
+
+A child uses the same config and rules unless told otherwise, and approvals
+are never remembered, so it can do nothing its parent could not do without
+asking. A spawn names `$LH_SESSION_DIR`, so lh cannot read it and it asks.
+Allow sub-agents only by a pinned rule such as `lh run --config
+/abs/worker.json` (a second `--config` is refused):
+
+- A broad `lh` rule also allows `lh auth token`, which prints a live key, and
+  `lh run --config FILE` with a config the model wrote.
+- `tmux`, like `sh`, runs anything; and a parent could answer its child's
+  approval with `send-keys`. Keep it asking.
+- The user's own tmux server gives panes the user's full environment. The
+  private `-L lh` server, started by a command, inherits the scrubbed one.
+- Rules do not limit cost or machine load: each child pays for its own
+  requests, outside the parent's totals.
+- A child's answer can carry instructions from what it read. Treat it as
+  data.
+
+For unattended sub-agents, put the box around lh, not inside it: a sandbox
+for the whole tree (macOS `sandbox-exec`, Linux `bwrap`) with
+`"allow": ["*"]` inside, a clone of the repository, and the key kept out by a
+loopback proxy that adds it and limits spend (`allow_http`, no
+`api_key_command`). macOS sandboxes do not nest, so a boxed lh cannot box its
+commands again.
+
 ## Configuration
 
 Strict JSON plus whole-line `//` comments. An unknown field, a repeated key, or
@@ -505,8 +553,9 @@ An endpoint is an ASCII URL without a user name or fragment, sent as written.
 With `proxy_env`, each variable is read in lowercase, then uppercase. A proxy
 is plain `http://host:port` without credentials (else `InvalidProxy`); HTTPS
 goes through a `CONNECT` tunnel, so the proxy sees the host but not the
-request, and a refused tunnel is `ProxyRefused`. `no_proxy` lists hosts,
-their subdomains, or `*`; a port on an entry is ignored. A host name that does
+request, and a refused tunnel is `ProxyRefused`. Commands never see `*_PROXY`
+variables, so a sub-agent with `proxy_env` connects directly. `no_proxy` lists
+hosts, their subdomains, or `*`; a port on an entry is ignored. A host name that does
 not resolve is `LookupFailed`, a host that does not answer `ConnectFailed`, and
 a certificate the roots (or `ca_file`) do not trust for the host
 `UntrustedCertificate`, which is not retried.
