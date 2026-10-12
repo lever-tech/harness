@@ -593,14 +593,20 @@ fn command_environment_excludes_selected_and_known_secrets() {
     ]);
     configure(
         tmp.path(),
-        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,"api_key_command":"printenv FIXTURE_KEY","allow":ALLOW}),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "api_key_command":"pwd > key-cwd; printenv FIXTURE_KEY","allow":ALLOW,
+            "cwd":tmp.path().join("sub")}),
     );
+    // A startup file that prints would corrupt the key, so no shell reads one.
+    fs::create_dir(tmp.path().join("sub")).unwrap();
+    fs::write(tmp.path().join("noise"), "echo noise").unwrap();
     let result = support::output(
         lh(tmp.path())
             .env("FIXTURE_KEY", "synthetic-selected")
             .env("KEY_COPY", "synthetic-selected")
             .env("OPENAI_API_KEY", "synthetic-known")
-            .env("BASH_ENV", "/nonexistent-fixture")
+            .env("BASH_ENV", tmp.path().join("noise"))
+            .env("ENV", tmp.path().join("noise"))
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .args(turn("config", "./session", "fixture")),
     );
@@ -609,6 +615,8 @@ fn command_environment_excludes_selected_and_known_secrets() {
         fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
         b"||||"
     );
+    // The key command runs where tool calls do.
+    assert!(tmp.path().join("sub/key-cwd").is_file());
     let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
     assert!(!log.contains("synthetic-selected") && !log.contains("synthetic-known"));
     assert!(peer.finish()[0].head.contains("Bearer synthetic-selected"));

@@ -57,15 +57,15 @@ lh auth token --auth-dir DIR       # print its access token, refreshed if needed
 - The XDG directories are named `lh`. A config or session directory still
   under the old `harness` name is read as before, so an upgrade keeps them.
 - `api_key_command` is a shell command that prints the API key, such as
-  `printenv OPENROUTER_API_KEY`, `pass show openrouter`, or
-  `security find-generic-password -s openrouter -w`. It runs once per turn,
-  and once more when the provider answers 401, so short-lived tokens work. It
-  runs in `shell` in its own process group with no input, and must exit 0
-  within `command_timeout_s`; its error output is discarded and one trailing
-  newline is dropped.
-  The key is never written to config, sessions, or logs. Commands never see
-  `*_API_KEY` variables, so a sub-agent (lh run by a command) needs a key
-  command that does not read one: `pass`, `security`, or `lh auth token`.
+  `printenv OPENROUTER_API_KEY`, `pass show openrouter`, or `security
+  find-generic-password -s openrouter -w`. It runs once per turn, and once more
+  when the provider answers 401, so short-lived tokens work. It runs in `shell`
+  and the session's directory, in its own process group with no input and
+  without `BASH_ENV` or `ENV`, and must exit 0 within `command_timeout_s`; its
+  error output is discarded and one trailing newline is dropped. The key is
+  never written to config, sessions, or logs. Commands never see `*_API_KEY`
+  variables, so a sub-agent (lh run by a command) needs a key command that does
+  not read one: `pass`, `security`, or `lh auth token`.
 - `auth login` prints a code to enter at the ChatGPT device page. The login is
   then one more key command: `"api_key_command": "lh auth token --auth-dir
   DIR"`; the starter config shows the matching profile. Requests to

@@ -318,7 +318,7 @@ fn key_command_prints_one_valid_key_or_fails() {
     let dir = tempdir();
     let file = dir.path().join("clock");
     let clock = Clock::test(Some(file.clone()));
-    let sh = Path::new("/bin/sh");
+    let sh = (Path::new("/bin/sh"), dir.path());
     let minute = Duration::from_secs(60);
     let key = |command: &str| command_key(command, sh, minute, &Flag::new(false), &clock);
     assert_eq!(
