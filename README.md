@@ -100,12 +100,15 @@ also send `prompt_cache_key`, the same hash of the session path.
 ## Terminal UI
 
 ```text
-lh [--config FILE] [--profile NAME] [--model ID] [--effort VALUE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--name TEXT]
+lh [--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]
 ```
 
 `--session` takes a directory when the value has a `/` (write `./s1`, not
-`s1`), else the id of a session under the sessions root. `--prompt` or
-`--prompt-file` sends a first prompt as the UI starts, as if typed.
+`s1`), else the id of a session under the sessions root: the whole id, as the
+`Resume:` line on exit prints it, not the short one on the startup line.
+`--prompt` or `--prompt-file` sends a first prompt as the UI starts, as if
+typed. `--profile` and `--effort` apply to the session opened; `--model` only
+to a new one, as a session keeps its model.
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
 scrollback and only the prompt and one status line are redrawn. Replies are
@@ -320,7 +323,7 @@ asks again, and reopened sessions grant nothing.
 ```text
 lh policy check --config examples/config.json --command pwd
 lh run --config examples/config.json --session ./s1 --prompt "Show the working directory." --json
-lh run --config examples/config.json --session 3f9c1a20 --prompt "And now?" --json
+lh run --config examples/config.json --session ./s1 --prompt "And now?" --json
 ```
 
 - `run` sends one user message: `--prompt TEXT`, or `--prompt-file FILE`, where
@@ -336,7 +339,8 @@ lh run --config examples/config.json --session 3f9c1a20 --prompt "And now?" --js
   rerun: a call left without a result by a stopped process is recorded as
   `interrupted` and the turn goes on.
 - Without `--config`, `run` and `policy check` use the UI's config.
-- `--profile`, `--model`, and `--effort` override the config for one call.
+- `--profile` and `--effort` override the config for one call, and `--model`
+  for a new session; a continued one keeps its model.
 - `--name TEXT` names the session, renaming one that already exists. The name
   is only ever shown: it is not sent to the provider, and a script sets it the
   same way the UI's `:name` does.
