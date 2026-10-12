@@ -330,9 +330,11 @@ lh run --config examples/config.json --session 3f9c1a20 --prompt "And now?" --js
   value has a `/`, else an id under the sessions root, which must exist.
 - A session continues as it began, as in the UI: only a changed endpoint, or a
   `--model` other than the session's, fails (`SessionConfigMismatch`), without
-  writing. Command rules and credentials come from the current config.
-  Recorded tools never rerun: a call left without a result by a stopped
-  process is recorded as `interrupted` and the turn goes on.
+  writing. Command rules and credentials come from the current config, under
+  the profile the session used last; if the config no longer has it, `run`
+  fails (`UnknownProfile`) until `--profile` names one. Recorded tools never
+  rerun: a call left without a result by a stopped process is recorded as
+  `interrupted` and the turn goes on.
 - Without `--config`, `run` and `policy check` use the UI's config.
 - `--profile`, `--model`, and `--effort` override the config for one call.
 - `--name TEXT` names the session, renaming one that already exists. The name

@@ -727,7 +727,7 @@ impl<'a> Ui<'a> {
             .and_then(|index| self.listing.get(index))
             .ok_or(Error::new("UnknownSession"))?;
         let path = listing.path.clone();
-        let cfg = turn::resume(self.config_path, &path, None)?;
+        let cfg = turn::resume(self.config_path, &path, None, false)?;
         self.open(cfg.ok_or(Error::new("UnknownSession"))?, path, None)
     }
     /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.

@@ -276,7 +276,7 @@ fn turn_once(
 /// takes the strict selection: scripts need the same profile on every run.
 fn load(path: &Path, session: &Path, invocation: &Invocation<'_>) -> Result<Config> {
     let profile = invocation.get("profile");
-    let cfg = match missing(turn::resume(path, session, profile), path, invocation)? {
+    let cfg = match missing(turn::resume(path, session, profile, true), path, invocation)? {
         Some(cfg) => Ok(cfg),
         None => Config::load(path, profile),
     };
@@ -370,7 +370,11 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let session = session(invocation)?;
     let profile = invocation.get("profile");
     let resumed = match &session {
-        Some(session) => missing(turn::resume(&path, session, profile), &path, invocation)?,
+        Some(session) => missing(
+            turn::resume(&path, session, profile, false),
+            &path,
+            invocation,
+        )?,
         None => None,
     };
     let cfg = match resumed {

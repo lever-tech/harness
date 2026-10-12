@@ -158,20 +158,30 @@ pub fn header(cfg: &Config) -> Result<Header> {
 }
 
 /// The configuration that continues the session at `session`, or `None` when
-/// there is none yet. It takes the profile the session used last, unless
-/// `profile` names one or the file no longer has it, and that profile's key,
-/// rules, and limits; the session keeps its model, wire, shell, and
-/// instructions, and its effort when the profile still offers it. The key
-/// belongs to its endpoint, so the endpoint must be the session's.
-pub fn resume(config: &Path, session: &Path, profile: Option<&str>) -> Result<Option<Config>> {
+/// there is none yet. It takes `profile`, else the profile the session used
+/// last, and that profile's key, rules, and limits; the session keeps its
+/// model, wire, shell, and instructions, and its effort when the profile still
+/// offers it. The key belongs to its endpoint, so the endpoint must be the
+/// session's. When the file no longer has the last profile, `strict` fails
+/// (`UnknownProfile`), as a script needs; else the UI's fallback picks one.
+pub fn resume(
+    config: &Path,
+    session: &Path,
+    profile: Option<&str>,
+    strict: bool,
+) -> Result<Option<Config>> {
     let (header, settings) = match crate::session::recorded(session) {
         Err(error) if error.name() == "FileNotFound" => return Ok(None),
         recorded => recorded?,
     };
     let last = settings.as_ref().map(|settings| settings.profile.as_str());
-    let profiles = Config::file(config)?.profiles;
-    let profile = profile.or(last.filter(|name| profiles.contains_key(*name)));
-    let mut cfg = Config::start(config, profile, None)?;
+    let mut cfg = if strict {
+        Config::load(config, profile.or(last))?
+    } else {
+        let profiles = Config::file(config)?.profiles;
+        let profile = profile.or(last.filter(|name| profiles.contains_key(*name)));
+        Config::start(config, profile, None)?
+    };
     if cfg.profile.endpoint != header.endpoint {
         let error = Error::new("SessionConfigMismatch").field("endpoint");
         return Err(error.path(config));
