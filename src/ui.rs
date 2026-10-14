@@ -1136,18 +1136,20 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keeps_the_instructions_it_began_with() {
+    fn a_session_keeps_the_system_file_it_began_with() {
         let tmp = tempdir();
         let peer = Peer::start(vec![text("a"), text("b"), text("c")]);
-        let snippets = tmp.path().join("snippets");
-        fs::create_dir(&snippets).unwrap();
-        fs::write(snippets.join("instructions"), "original rules").unwrap();
-        let (config, sessions) = setup(tmp.path(), &peer.url, std::slice::from_ref(&snippets));
+        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let rules = tmp.path().join("rules.md");
+        fs::write(&rules, "original rules").unwrap();
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["system"] = json!(rules);
+        crate::test_support::write(&config, file);
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
         let first = ui.path.clone();
         // A turn, a name, and the same profile again all continue it.
-        fs::write(snippets.join("instructions"), "changed rules").unwrap();
+        fs::write(&rules, "changed rules").unwrap();
         ui.enter("two");
         assert_eq!(ui.enter(":name kept"), "name kept\n");
         assert_eq!(ui.enter(":profile fixture"), "profile fixture\n");
@@ -1227,10 +1229,12 @@ mod tests {
             "e",
         ];
         let peer = Peer::start(replies.map(|r| text(&format!("{r} reply"))).to_vec());
-        let snippets = tmp.path().join("snippets");
-        fs::create_dir(&snippets).unwrap();
-        fs::write(snippets.join("compact"), "Summarize for the fixture.\n").unwrap();
-        let (config, sessions) = setup(tmp.path(), &peer.url, &[snippets]);
+        let compact = tmp.path().join("compact.md");
+        fs::write(&compact, "Summarize for the fixture.\n").unwrap();
+        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["compact"] = json!(compact);
+        crate::test_support::write(&config, file);
         let mut ui = Ui::test(&config, &sessions, None, None);
         assert_eq!(ui.enter(":rewind"), "NothingToRewind");
         assert!(ui.enter(":compact").contains("NothingToCompact"));
@@ -1244,7 +1248,7 @@ mod tests {
         assert_eq!(ui.state.prompt.text, "beta");
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
         ui.enter("gamma");
-        // Without text, `:compact` sends the `compact` snippet.
+        // Without text, `:compact` sends the config's `compact` file.
         assert!(
             ui.enter(":compact")
                 .contains("compacted: 4 messages removed")

@@ -131,7 +131,7 @@ pub fn header(cfg: &Config) -> Result<Header> {
             ..header.clone()
         });
     }
-    let instructions = prompt(cfg, "instructions", DEFAULT_INSTRUCTIONS)?;
+    let instructions = prompt(cfg.file.system.as_deref(), DEFAULT_INSTRUCTIONS)?;
     let shell = cfg.file.shell.clone().unwrap_or_else(|| {
         if Path::new("/bin/bash").is_file() {
             "/bin/bash".into()
@@ -196,25 +196,23 @@ pub fn resume(
     Ok(Some(cfg))
 }
 
-/// The prompts used when no snippet has their name.
+/// The prompts used when the config names no file.
 const DEFAULT_INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
 const DEFAULT_COMPACT: &str = include_str!("prompts/compact.md");
 const DEFAULT_RESUME: &str = include_str!("prompts/resume.md");
-/// The first snippet file called `name`, else `default`. One that is
-/// executable runs only on the user's Tab, so here it fails.
-fn prompt(cfg: &Config, name: &str, default: &str) -> Result<String> {
-    let entries = cfg.file.snippets.iter().flatten();
-    let mut paths = entries.map(|entry| match entry.is_dir() {
-        true => entry.join(name),
-        false => entry.clone(),
-    });
-    let Some(path) = paths.find(|path| path.is_file() && path.ends_with(name)) else {
+/// The prompt in the file at `path`, else `default`. The file's text is the
+/// prompt, whatever its name and format; its paths resolve against the config.
+fn prompt(path: Option<&Path>, default: &str) -> Result<String> {
+    let Some(path) = path else {
         return Ok(default.into());
     };
-    if file::executable(&path) {
-        return Err(Error::new("ExecutableSnippet").path(&path));
+    let bytes = file::read(path, PROMPT_LIMIT)?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?;
+    // An empty file is a mistake: the built-in prompt it replaces is not.
+    if text.trim_end().is_empty() {
+        return Err(Error::new("InvalidPrompt").path(path));
     }
-    Ok(String::from_utf8(file::read(&path, PROMPT_LIMIT)?).unwrap_or_default())
+    Ok(text)
 }
 
 /// The key `command` prints, run in the session's shell and directory with
@@ -274,11 +272,8 @@ impl<'a, 'b> Turn<'a, 'b> {
         let key = key
             .map(|command| api_key(cfg, command, &header.shell, flag, clock))
             .transpose()?;
-        let compact_prompt = prompt(cfg, "compact", DEFAULT_COMPACT)?;
-        let resume_prompt = prompt(cfg, "resume", DEFAULT_RESUME)?;
-        if compact_prompt.is_empty() || resume_prompt.is_empty() {
-            return Err(Error::new("InvalidPrompt"));
-        }
+        let compact_prompt = prompt(cfg.file.compact.as_deref(), DEFAULT_COMPACT)?;
+        let resume_prompt = prompt(cfg.file.resume.as_deref(), DEFAULT_RESUME)?;
         cancel::check(flag)?;
         let (mut session, created) = match task {
             Task::Prompt(_) => Session::open(&path)?,

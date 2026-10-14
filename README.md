@@ -307,7 +307,7 @@ paths follow, and the conversation and the provider's cache go on unchanged;
 the log records the new directory for its next resume. It takes a path -- `/`,
 `~/`, or `./`, folded like a `$` path -- and must be an existing directory; the
 current one is a quiet no-op. A `$HOME` or system fact the model needs is a
-snippet or an instruction, never injected.
+snippet or the `system` file in the config, never injected.
 
 A command that asks shows the exact command, cwd, shell, and timeout above the
 prompt, and removes them once answered; one taller than half the terminal goes
@@ -355,7 +355,7 @@ and `prompt` (`compact` or `resume` on a prompt lh sent for you; never sent).
 The system message is the user's instructions alone; Responses requests send
 it as `instructions`. The harness injects
 nothing about the session, the working directory, the shell, or the OS: what
-the model needs is a snippet or an instruction the user writes. It is built
+the model needs is a snippet, or the file the config's `system` names. It is built
 from the session header when the session loads, so it is not stored and
 continuing still matches.
 
@@ -551,7 +551,8 @@ dot.
 | --- | --- |
 | `allow`, `deny` | None: every command asks; up to 256 rules each (see below) |
 | `cwd`, `shell` | Where lh starts, `/bin/bash` or `/bin/sh` |
-| `snippets` | Dirs and files Tab reads a `$name` from, in order; a dir lists its children (files only); relative paths resolve against the config file. The first snippet named `instructions` is the whole system message, `compact` the compaction prompt, and `resume` the prompt after a mid-turn compaction; built in: [instructions](src/prompts/instructions.md), [compact](src/prompts/compact.md), [resume](src/prompts/resume.md). These three must not be executable (`ExecutableSnippet`) |
+| `snippets` | Dirs and files Tab reads a `$name` from, in order; a dir lists its children (files only); relative paths resolve against the config file |
+| `system`, `compact`, `resume` | Files, relative to the config file, that replace the built-in prompts: `system` is the session's first message, the user's own text, whatever it says; `compact` the compaction prompt; `resume` the prompt after a mid-turn compaction. Built in: [instructions](src/prompts/instructions.md), [compact](src/prompts/compact.md), [resume](src/prompts/resume.md). The file's text is the prompt, whatever its name or format; unset uses the built-in one. Empty is `InvalidPrompt`, missing `FileNotFound`, both naming the path |
 | `ca_file` | System roots |
 | `allow_http`, `allow_http_credentials` | Off; the second is needed to send a key over non-loopback HTTP |
 | `proxy_env` | Off; on, `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy` apply |
@@ -659,7 +660,7 @@ with Esc.
 
 ## Compaction
 
-A compaction is a turn whose prompt is the `compact` snippet, else the
+A compaction is a turn whose prompt is the config's `compact` file, else the
 built-in one. The request is the one before plus that prompt, with the same
 instructions, tools, and settings, so the provider's cache still matches; the
 model may use the shell. Its last reply, the assistant messages without calls
@@ -672,7 +673,7 @@ compaction prompt, there is nothing to compact.
 
 One bound starts one, on the last response's tokens. Past `compact_threshold`
 a turn compacts once the response that reached it is on record. After a batch
-of results it compacts and sends the `resume` snippet, else the built-in
+of results it compacts and sends the config's `resume` file, else the built-in
 prompt, then goes on. A reply
 that called no tool ends its turn, so it compacts before the next prompt is
 recorded, and that prompt carries the turn on without a `resume` prompt to
@@ -746,7 +747,7 @@ jq -c 'select(.error) | [.type,.error,.detail]' DIR/conversation.jsonl
 
 | Limit | Value |
 | --- | --- |
-| Prompt, instructions, compaction and resume prompts | 256 KiB |
+| Prompt and the `system`, `compact`, `resume` files | 256 KiB |
 | Request / response | 512 MiB / 16 MiB |
 | Response head / line in a chunked body | 64 KiB, 64 headers / 4 KiB |
 | Assistant text | 1 MiB |

@@ -897,12 +897,11 @@ fn a_session_continues_as_it_began() {
     let tmp = support::tempdir();
     let peer = Peer::start((0..5).map(|_| response(&chat(None))).collect());
     fs::write(tmp.path().join("different-shell"), "#!/bin/sh\n").unwrap();
-    let instructions = tmp.path().join("snips/instructions");
-    fs::create_dir(tmp.path().join("snips")).unwrap();
+    let instructions = tmp.path().join("rules.md");
     fs::write(&instructions, "original instructions").unwrap();
     let config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "snippets":["snips"],"shell":"/bin/sh"}),
+        "system":"rules.md","shell":"/bin/sh"}),
     );
     write(&tmp.path().join("config"), &config);
     assert!(run_in(tmp.path()).status.success());
@@ -937,13 +936,6 @@ fn a_session_continues_as_it_began() {
     write(&tmp.path().join("config"), &config);
     fs::write(&instructions, "changed instructions").unwrap();
     assert!(run_in(tmp.path()).status.success());
-    // A prompt is text: an executable one is refused before anything runs.
-    fs::set_permissions(&instructions, fs::Permissions::from_mode(0o755)).unwrap();
-    let result = support::output(lh(tmp.path()).args(turn("config", "./other", "next")));
-    assert_eq!(result.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("ExecutableSnippet"), "{stderr}");
-    assert!(!tmp.path().join("other/conversation.jsonl").exists());
     let requests = peer.finish();
     assert_eq!(requests.len(), 5);
     for request in requests {
@@ -951,6 +943,54 @@ fn a_session_continues_as_it_began() {
         assert_eq!(body["model"], "fixture");
         assert!(body["messages"].is_array(), "the chat wire");
         assert!(body.to_string().contains("original instructions"));
+    }
+}
+
+#[test]
+fn a_system_file_is_the_first_message_whatever_its_mode() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![response(&chat(None))]);
+    let rules = tmp.path().join("rules.md");
+    fs::write(&rules, "rule one").unwrap();
+    // A prompt is text: an executable file is read, not run.
+    fs::set_permissions(&rules, fs::Permissions::from_mode(0o755)).unwrap();
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
+        "system":"rules.md"}),
+    );
+    assert!(run(tmp.path(), "hello").status.success());
+    let body = String::from_utf8_lossy(&peer.finish()[0].body).into_owned();
+    assert!(body.contains("rule one"), "{body}");
+    assert!(!body.contains("SYSTEM INSTRUCTIONS"), "{body}");
+}
+
+#[test]
+fn a_missing_or_empty_system_file_stops_the_run_and_names_the_path() {
+    let cases = [
+        (None, "FileNotFound"),
+        (Some(""), "InvalidPrompt"),
+        (Some("\n\n"), "InvalidPrompt"),
+    ];
+    for (content, expected) in cases {
+        let tmp = support::tempdir();
+        let peer = Peer::start(vec![]);
+        if let Some(content) = content {
+            fs::write(tmp.path().join("rules.md"), content).unwrap();
+        }
+        configure(
+            tmp.path(),
+            json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "system":"rules.md"}),
+        );
+        let result = run(tmp.path(), "hello");
+        assert_eq!(result.status.code(), Some(1), "{expected}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+        assert!(stderr.contains("rules.md"), "{expected}: {stderr}");
+        // Nothing was sent, and a failed turn changes nothing.
+        assert!(peer.finish().is_empty());
+        assert!(!tmp.path().join("session/conversation.jsonl").exists());
     }
 }
 
@@ -1773,7 +1813,8 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
             answer(wire, "after the compaction"),
             answer(wire, "second answer"),
         ];
-        let extra = json!({"wire":wire,"snippets":["snips"],"compact_threshold":100});
+        let extra = json!({"wire":wire,"compact_threshold":100,
+            "compact":"snips/compact","resume":"snips/resume"});
         let (tmp, peer) = fixture(replies, extra);
         fs::create_dir(tmp.path().join("snips")).unwrap();
         fs::write(tmp.path().join("snips/compact"), "Summarize.").unwrap();
@@ -1992,7 +2033,8 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
             answer(wire, "the summary"),
             answer(wire, "second answer"),
         ];
-        let extra = json!({"wire":wire,"snippets":["snips"],"compact_threshold":100});
+        let extra = json!({"wire":wire,"compact_threshold":100,
+            "compact":"snips/compact","resume":"snips/resume"});
         let (tmp, peer) = fixture(replies, extra);
         fs::create_dir(tmp.path().join("snips")).unwrap();
         fs::write(tmp.path().join("snips/compact"), "Summarize.").unwrap();

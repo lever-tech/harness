@@ -156,8 +156,14 @@ pub struct File {
     pub default: Option<String>,
     pub profiles: BTreeMap<String, Profile>,
     /// Dirs and files a `$name` in the prompt reads on Tab; unset lists none.
-    /// Ones called `instructions`, `compact` and `resume` replace those prompts.
     pub snippets: Option<Vec<PathBuf>>,
+    /// File injected as the session's first message, the user's own text, in
+    /// place of the built-in one.
+    pub system: Option<PathBuf>,
+    /// File replacing the built-in compaction prompt.
+    pub compact: Option<PathBuf>,
+    /// File replacing the built-in prompt after a mid-turn compaction.
+    pub resume: Option<PathBuf>,
     /// Commands that run without asking, as word prefixes like `git status`.
     #[serde(default)]
     pub allow: Vec<Rule>,
@@ -263,8 +269,15 @@ impl Config {
     pub fn file(path: &Path) -> Result<File> {
         let path = absolute(path)?;
         let mut file = open(&path)?;
-        if let Some(ca) = &mut file.ca_file {
-            *ca = resolve(base(&path)?, ca).map_err(|e| e.field("ca_file").path(&path))?;
+        for (field, value) in [
+            ("ca_file", &mut file.ca_file),
+            ("system", &mut file.system),
+            ("compact", &mut file.compact),
+            ("resume", &mut file.resume),
+        ] {
+            if let Some(value) = value {
+                *value = resolve(base(&path)?, value).map_err(|e| e.field(field).path(&path))?;
+            }
         }
         Ok(file)
     }
@@ -320,6 +333,9 @@ impl Config {
         for (field, path) in [
             ("shell", config.file.shell.as_mut()),
             ("ca_file", config.file.ca_file.as_mut()),
+            ("system", config.file.system.as_mut()),
+            ("compact", config.file.compact.as_mut()),
+            ("resume", config.file.resume.as_mut()),
         ]
         .into_iter()
         .chain(snippets.map(|path| ("snippets", Some(path))))
@@ -471,8 +487,11 @@ const TEMPLATE: &str = r##"// lh configuration: JSON plus whole-line // comments
   // "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3},
   // Tab on a $word in the prompt inserts a snippet file from these paths,
   // in order, or what it prints if executable; relative paths resolve against
-  // this file. Files named instructions, compact and resume replace those prompts.
+  // this file.
   // "snippets": ["snippets", "extra.md"],
+  // Files replacing the built-in prompts, relative to this file: the session's
+  // first message, the compaction prompt, and the prompt after a compaction.
+  // "system": "system.md", "compact": "compact.md", "resume": "resume.md",
   // Commands that start with these words run without asking, e.g.
   // ["git status", "ls"], or never run; everything else asks.
   "allow": [],
@@ -1166,6 +1185,26 @@ mod tests {
             ])
         );
         assert_eq!(config(profile(json!({}))).unwrap().file.snippets, None);
+    }
+
+    #[test]
+    fn prompt_files_resolve_against_the_config_file() {
+        let mut file = profile(json!({}));
+        file["system"] = json!("system.md");
+        file["compact"] = json!("prompts/compact.txt");
+        file["resume"] = json!("/abs/resume.md");
+        let cfg = config(file).unwrap().file;
+        assert_eq!(cfg.system, Some(PathBuf::from("/tmp/system.md")));
+        assert_eq!(cfg.compact, Some(PathBuf::from("/tmp/prompts/compact.txt")));
+        assert_eq!(cfg.resume, Some(PathBuf::from("/abs/resume.md")));
+        // Unset leaves the built-in prompt.
+        let built_in = config(profile(json!({}))).unwrap().file;
+        assert!(built_in.system.is_none());
+        assert!(built_in.compact.is_none() && built_in.resume.is_none());
+        // An empty name is not a path.
+        let mut empty = profile(json!({}));
+        empty["system"] = json!("");
+        assert_eq!(error(empty), "InvalidPath");
     }
 
     #[test]
