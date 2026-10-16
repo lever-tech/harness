@@ -99,6 +99,19 @@ fn each_wire_executes_and_continues_with_recorded_output() {
             b"second-token"
         );
         assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"xy");
+        // Each reply's state records where it came from. Chat's streams here
+        // carry no reasoning, so its replies have no state.
+        let states: Vec<_> = records(&tmp.path().join("session/conversation.jsonl"))
+            .iter()
+            .map(|r| r["message"]["provider_state"].clone())
+            .filter(|state| !state.is_null())
+            .collect();
+        assert_eq!(states.len(), if wire == "chat_completions" { 0 } else { 4 });
+        for state in states {
+            assert_eq!(state["endpoint"], format!("{}/model", peer.url));
+            assert_eq!(state["wire"], wire);
+            assert_eq!(state["model"], "fixture");
+        }
         let requests = peer.finish();
         assert_eq!(requests.len(), 4);
         assert!(String::from_utf8_lossy(&requests[1].body).contains("result-token"));
@@ -1217,7 +1230,8 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
 #[test]
 fn a_session_keeps_its_frame_until_the_config_is_applied() {
     let tmp = support::tempdir();
-    let peer = Peer::start((0..3).map(|_| response(&chat(None))).collect());
+    let replies = [chat(None), chat(None), stream("openai_responses", None)];
+    let peer = Peer::start(replies.iter().map(|reply| response(reply)).collect());
     fs::write(tmp.path().join("rules.md"), "original instructions\n").unwrap();
     let config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
@@ -1228,32 +1242,33 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
     support::succeeded(&first);
     let log = tmp.path().join("session/conversation.jsonl");
     let original = fs::read(&log).unwrap();
-    // The endpoint and wire hold the conversation: others cannot continue it.
-    for (field, value) in [
-        ("endpoint", json!(format!("{}/different", peer.url))),
-        ("wire", json!("openai_responses")),
-    ] {
-        let mut moved = config.clone();
-        moved["profiles"]["fixture"][field] = value;
-        write(&tmp.path().join("config"), moved);
-        let result = run_in(tmp.path());
-        assert_eq!(result.status.code(), Some(1), "{field}");
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains("SessionConfigMismatch"), "{stderr}");
-        assert_eq!(fs::read(&log).unwrap(), original);
-    }
-    // A changed model or instructions reach the session only when applied;
-    // until then each turn says what applying would cost.
+    // The profile's key belongs to its endpoint, and requests go to the
+    // frame's: a changed endpoint sends nothing until applied.
+    let different = format!("{}/different", peer.url);
+    let mut moved = config.clone();
+    moved["profiles"]["fixture"]["endpoint"] = json!(different);
+    write(&tmp.path().join("config"), moved);
+    let result = run_in(tmp.path());
+    assert_eq!(result.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("EndpointChanged"), "{stderr}");
+    assert_eq!(fs::read(&log).unwrap(), original);
+    // A changed wire, model or instructions reach the session only when
+    // applied; until then each turn says what applying would cost.
     let mut changed = config.clone();
     changed["profiles"]["fixture"]["model"] = json!("different-model");
+    changed["profiles"]["fixture"]["wire"] = json!("openai_responses");
     write(&tmp.path().join("config"), &changed);
     fs::write(tmp.path().join("rules.md"), "changed instructions\n").unwrap();
     let unapplied = run_in(tmp.path());
     support::succeeded(&unapplied);
     let stdout = String::from_utf8_lossy(&unapplied.stdout);
     let warning = "config changed: `--profile fixture` applies it \
-                   (changes model, instructions; re-reads the conversation";
+                   (changes wire, model, instructions; re-reads the conversation";
     assert!(stdout.contains(warning), "{stdout}");
+    // Applied, another endpoint and wire continue the session.
+    changed["profiles"]["fixture"]["endpoint"] = json!(different);
+    write(&tmp.path().join("config"), &changed);
     let applied = support::output(
         lh(tmp.path())
             .args(turn("config", "./session", "applied"))
@@ -1261,17 +1276,23 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
     );
     support::succeeded(&applied);
     let stderr = String::from_utf8_lossy(&applied.stderr);
-    let note = "lh: profile fixture: changes model, instructions; re-reads the conversation";
+    let note = "lh: profile fixture: changes endpoint, wire, model, instructions; \
+                re-reads the conversation";
     assert!(stderr.contains(note), "{stderr}");
     let frames: Vec<_> = (records(&log).into_iter())
         .filter(|r| r["type"] == "frame")
-        .map(|r| (r["model"].clone(), r["instructions"].clone()))
+        .map(|r| (r["endpoint"].clone(), r["wire"].clone(), r["model"].clone()))
+        .map(|(endpoint, wire, model)| [endpoint, wire, model])
         .collect();
     assert_eq!(
         frames,
         [
-            (json!("fixture"), json!("original instructions\n")),
-            (json!("different-model"), json!("changed instructions\n"))
+            [json!(peer.url), json!("chat_completions"), json!("fixture")],
+            [
+                json!(different),
+                json!("openai_responses"),
+                json!("different-model")
+            ]
         ]
     );
     // A snippet named like a prompt the file does not set once replaced it:
@@ -1296,8 +1317,61 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
     assert_eq!(before.to_string(), after.to_string());
     assert_eq!(old.as_array().unwrap()[..], new.as_array().unwrap()[..2]);
     assert!(old.to_string().contains("original instructions"));
+    // Applied, the whole conversation goes to the new endpoint, as its wire
+    // sends it.
+    assert!(
+        requests[2].head.starts_with("POST /different "),
+        "{}",
+        requests[2].head
+    );
     assert_eq!(bodies[2]["model"], "different-model");
+    assert!(bodies[2].get("messages").is_none() && bodies[2]["input"].is_array());
+    let input = bodies[2]["input"].to_string();
+    assert!(
+        input.contains("next message") && input.contains("applied"),
+        "{input}"
+    );
     assert!(bodies[2].to_string().contains("changed instructions"));
+}
+
+#[test]
+fn another_model_drops_reasoning_only_where_the_wire_checks_the_model() {
+    for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
+        let tmp = support::tempdir();
+        let peer = Peer::start((0..2).map(|_| response(&stream(wire, None))).collect());
+        let config = support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
+            "allow_http":true,"wire":wire,"max_tokens":64}));
+        write(&tmp.path().join("config"), &config);
+        support::succeeded(&run_in(tmp.path()));
+        let mut changed = config.clone();
+        changed["profiles"]["fixture"]["model"] = json!("different-model");
+        write(&tmp.path().join("config"), &changed);
+        let applied = support::output(
+            lh(tmp.path())
+                .args(turn("config", "./session", "applied"))
+                .args(["--profile", "fixture"]),
+        );
+        support::succeeded(&applied);
+        // Responses' reasoning goes back only to the model that wrote it;
+        // Claude's API keeps what another model can read.
+        let drops = wire == "openai_responses";
+        let stderr = String::from_utf8_lossy(&applied.stderr);
+        assert_eq!(
+            stderr.contains("; drops reasoning"),
+            drops,
+            "{wire}: {stderr}"
+        );
+        let requests = peer.finish();
+        let sent = body(&requests[1]).to_string();
+        let sealed =
+            sent.contains("opaque-synthetic-reasoning") || sent.contains("synthetic-signature");
+        assert_eq!(sealed, wire != "chat_completions" && !drops, "{wire}");
+        let unsent: Vec<_> = (records(&tmp.path().join("session/conversation.jsonl")).iter())
+            .filter(|r| r["type"] == "attempt")
+            .map(|r| r["unsent_thinking"].as_u64().unwrap_or(0))
+            .collect();
+        assert_eq!(unsent, [0, drops as u64], "{wire}");
+    }
 }
 
 #[test]
@@ -1476,7 +1550,7 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
     peer.finish();
     let log = tmp.path().join("session/conversation.jsonl");
     let original = records(&log);
-    for damage in ["text", "extra", "calls", "instructions"] {
+    for damage in ["text", "extra", "wire", "calls", "instructions"] {
         let mut damaged = original.clone();
         let message = &mut damaged
             .iter_mut()
@@ -1484,7 +1558,8 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
             .unwrap()["message"];
         match damage {
             "text" => message["content"] = "forged text".into(),
-            "extra" => message["provider_state"]["wire"] = "chat_completions".into(),
+            "extra" => message["provider_state"]["extra"] = true.into(),
+            "wire" => message["provider_state"]["wire"] = "chat_completions".into(),
             "calls" => {
                 message["tool_calls"] = json!([{ "id":"injected", "type":"function", "function":{"name":"shell","arguments":"{\"command\":\"printf unsafe > counter\",\"cwd\":\".\"}"}}])
             }
@@ -1697,17 +1772,21 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     let args = turn("config", "./session", "fixture");
     let output = support::output(lh(tmp.path()).args(args).args(["--effort", "low"]));
     support::succeeded(&output);
+    let url = peer.url.clone();
     peer.finish();
     let log = records(&tmp.path().join("session/conversation.jsonl"));
     // What answered: the header, what requests carry, then the settings.
     assert_eq!(
         (log[0]["type"].as_str(), log[0]["version"].as_u64()),
-        (Some("session"), Some(8))
+        (Some("session"), Some(9))
     );
-    assert_eq!(log[0]["wire"], "chat_completions");
     assert_eq!(
         (log[1]["type"].as_str(), log[1]["model"].as_str()),
         (Some("frame"), Some("fixture"))
+    );
+    assert_eq!(
+        (&log[1]["endpoint"], &log[1]["wire"]),
+        (&json!(url), &json!("chat_completions"))
     );
     assert_eq!(log[1]["effort"], "low", "the explicit effort");
     assert_eq!(log[2]["type"], "settings");
@@ -2472,7 +2551,7 @@ fn a_scripted_run_names_its_session_like_the_ui_does() {
         settings.unwrap()["name"].clone()
     };
     assert_eq!(name(), "parser");
-    // A session the run cannot continue, at another endpoint, keeps its name.
+    // A run that fails, at a changed endpoint not yet applied, keeps the name.
     let endpoint = format!("{}/elsewhere", peer.url);
     configure(
         tmp.path(),
@@ -2986,6 +3065,40 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
     let child = records(&tmp.path().join("session/agents/w/conversation.jsonl"));
     let settings = child.iter().find(|record| record["type"] == "settings");
     assert_eq!(settings.unwrap()["profile"], "worker");
+}
+
+#[test]
+fn a_child_whose_endpoint_changed_does_not_start_until_applied() {
+    let tmp = support::tempdir();
+    let start = json!({"name":"w","profile":"worker","prompt":"look"});
+    let again = json!({"name":"w","profile":"worker","prompt":"again"});
+    let lead = Peer::start(vec![
+        response(&chat(Some(json!([
+            agent(0, "send", start),
+            agent(1, "wait", json!({"wait":["w"]})),
+        ])))),
+        response(&chat(None)),
+        response(&chat(Some(json!([agent(0, "again", again)])))),
+        response(&chat(None)),
+    ]);
+    let worker = Peer::start(vec![response(&chat(None))]);
+    team(tmp.path(), (&lead, &worker), (json!({}), json!({})));
+    support::succeeded(&run(tmp.path(), "delegate"));
+    // The worker's profile moves to another endpoint: its child keeps the
+    // endpoint of its frame, so the message says it could not start.
+    let moved = format!("{}/moved", worker.url);
+    team(
+        tmp.path(),
+        (&lead, &worker),
+        (json!({}), json!({"endpoint": moved})),
+    );
+    support::succeeded(&run(tmp.path(), "again"));
+    let lead = lead.finish();
+    let sent = tool_result(&lead[3], "again");
+    assert!(
+        sent.contains("w could not start: EndpointChanged"),
+        "{sent}"
+    );
 }
 
 #[test]

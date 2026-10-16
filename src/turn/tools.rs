@@ -701,8 +701,7 @@ mod tests {
             let task = Task::Prompt("go".into());
             let outcome = turn::run(&cfg, &task, &session, None, sink, &flag, &clock);
             assert_eq!(outcome.err().map(|error| error.name()), Some("Cancelled"));
-            let header = turn::header(&cfg);
-            session::history(&session, &header, &Flag::new(false)).unwrap();
+            session::history(&session, &Flag::new(false)).unwrap();
             let log = records(&session.join("conversation.jsonl"));
             let result = log.iter().find_map(|r| r["message"]["result"].as_object());
             let result = result.unwrap();

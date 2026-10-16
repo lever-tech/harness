@@ -362,7 +362,7 @@ impl Turn<'_, '_> {
         // A child goes on as its session began; a new one starts where its
         // parent's commands run.
         let cfg = match super::resume(config, &path, Some(profile), true) {
-            Ok(Some(cfg)) => Ok(cfg),
+            Ok(Some(cfg)) => same_endpoint(&path, cfg),
             Ok(None) => crate::config::Config::load(config, Some(profile)).map(|mut cfg| {
                 cfg.cwd.clone_from(&self.cwd);
                 cfg
@@ -460,7 +460,7 @@ impl Turn<'_, '_> {
         let head = format!("{name} ({})", child.profile);
         let here = self.agents.running.contains_key(name);
         // A child that just started may not have written its log yet.
-        let history = match session::read(&path, &Flag::new(false)) {
+        let history = match session::history(&path, &Flag::new(false)) {
             Ok(history) => history,
             Err(_) if here => return Ok(format!("{head}: running")),
             Err(error) if error.name() == "FileNotFound" => {
@@ -520,6 +520,20 @@ impl Turn<'_, '_> {
             false => (format!("{name} is idle: nothing to stop\n"), false),
         }
     }
+}
+
+/// `cfg`, if the child at `path` still has its newest frame's endpoint. A
+/// turn refuses another (`EndpointChanged`) until the change is applied, so a
+/// child is not started for one either.
+fn same_endpoint(path: &Path, cfg: crate::config::Config) -> Result<crate::config::Config> {
+    let history = session::history(path, &Flag::new(false))?;
+    let frame = history.frame.as_ref();
+    if frame.is_some_and(|frame| frame.endpoint != cfg.profile.endpoint) {
+        return Err(Error::new("EndpointChanged")
+            .field("endpoint")
+            .path(&cfg.path));
+    }
+    Ok(cfg)
 }
 
 /// The call a child runs now: the first without a result.

@@ -5,6 +5,7 @@ use crate::{
     json,
     media::{self, Kind, Media},
     text,
+    wire::Wire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -468,18 +469,33 @@ fn object(arguments: &str, long: bool) -> std::result::Result<(), String> {
         Err(error) => Err(format!("are not valid JSON ({error})")),
     }
 }
+/// A reply as the provider sent it. Only the endpoint and wire that wrote it
+/// may read it back.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Replay {
     pub output: Vec<Value>,
+    /// Where it came from. The decoder sets the wire; the endpoint and model
+    /// are set as the reply is recorded.
+    pub endpoint: String,
+    pub wire: Wire,
+    pub model: String,
     /// The hash of all the request sent before this reply, where the wire
     /// checks signed thinking against it (`wire::Prefix`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    /// The model that wrote it, where only that model may read it back
-    /// (Responses reasoning).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+}
+impl Replay {
+    /// `output` as `wire` decoded it, before it is recorded.
+    pub fn new(wire: Wire, output: Vec<Value>) -> Self {
+        Self {
+            output,
+            endpoint: String::new(),
+            wire,
+            model: String::new(),
+            prefix: None,
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -491,13 +507,15 @@ pub struct Message {
     pub tool_calls: Vec<Call>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// Chat wire only: the reasoning trace exactly as streamed and displayed.
-    /// Stored with the assistant message and replayed on later requests. The
-    /// Responses wire keeps reasoning inside the opaque replay item instead.
+    /// Assistant messages only: the readable reasoning, on every wire. Chat's
+    /// trace as streamed, Claude's thinking, or Responses' summary; `None`
+    /// when there is none or the provider hid it. The user may edit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
-    /// Assistant messages only: what the provider needs back as it came.
-    /// Responses' output items, or chat's `reasoning_details`.
+    /// Assistant messages only: the seal, what the provider needs back as it
+    /// came. Responses' output items, Claude's content blocks, or chat's
+    /// `reasoning_details`. It goes back only while it still says what the
+    /// message does (see `Wire::request`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_state: Option<Replay>,
     /// Tool messages only: what happened to the call. Never sent; the model

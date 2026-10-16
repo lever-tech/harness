@@ -11,7 +11,7 @@ use crate::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
     media::Media,
     session::{Entry, artifact_index},
-    wire::{self, Wire},
+    wire,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
@@ -136,19 +136,14 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
         }
         Role::Assistant => {
             let mut blocks = Vec::new();
+            // Reasoning the provider hid is an empty block, to keep or delete.
+            let hidden = message.provider_state.as_ref().and_then(wire::summary);
             if let Some(reasoning) = &message.reasoning {
                 blocks.push(Block::new(Kind::Reasoning, n, reasoning));
-            }
-            let summary = message.provider_state.as_ref().and_then(wire::summary);
-            if let Some(summary) = summary {
-                let info = if summary.is_empty() {
-                    "hidden by the provider; keep or delete"
-                } else {
-                    "read-only; keep or delete"
-                };
+            } else if hidden.is_some() {
                 blocks.push(Block {
-                    info: info.into(),
-                    ..Block::new(Kind::Reasoning, n, &summary)
+                    info: "hidden by the provider".into(),
+                    ..Block::new(Kind::Reasoning, n, "")
                 });
             }
             if !content.is_empty() {
@@ -291,7 +286,6 @@ pub struct Edit {
 pub fn parse(
     text: &str,
     messages: &[Message],
-    wire: Wire,
     attach: &mut dyn FnMut(&str) -> Result<Media, String>,
 ) -> Result<Edit, String> {
     let mut blocks = split(text)?;
@@ -323,7 +317,6 @@ pub fn parse(
     }
     let mut builder = Builder {
         messages,
-        wire,
         attach,
         ids: (messages.iter().flat_map(|m| &m.tool_calls))
             .map(|c| c.id.clone())
@@ -475,7 +468,6 @@ fn joins(head: &Block, last: &Block, next: &Block) -> bool {
 
 struct Builder<'a> {
     messages: &'a [Message],
-    wire: Wire,
     /// Reads and stores a file the user adds, by its path.
     attach: &'a mut dyn FnMut(&str) -> Result<Media, String>,
     /// Call IDs in use, so new ones are unique.
@@ -665,18 +657,18 @@ impl Builder<'_> {
         let mut calls = Vec::new();
         for block in blocks {
             match block.kind {
-                Kind::Reasoning if self.wire != Wire::ChatCompletions => {
+                Kind::Reasoning => {
+                    // Thinking kept as it was stays byte for byte, so its
+                    // seal still goes back; changed, the seal no longer
+                    // says it, and goes back only if the change is undone.
+                    let reasoning = original.and_then(|m| m.reasoning.as_deref());
+                    message.reasoning = match norm(reasoning.unwrap_or("")) == norm(&block.text) {
+                        true => reasoning.map(Into::into),
+                        false => Some(block.text.clone()).filter(|text| !text.trim().is_empty()),
+                    };
                     let state = original.and_then(|m| m.provider_state.as_ref());
-                    let kept = state.and_then(wire::summary);
-                    if kept.is_none_or(|summary| norm(&summary) != norm(&block.text)) {
-                        return Err(format!(
-                            "line {}: this provider's thinking cannot be written or changed; keep or delete it",
-                            block.line
-                        ));
-                    }
-                    message.provider_state = state.and_then(|state| self.wire.edited(state));
+                    message.provider_state = state.and_then(|state| state.wire.edited(state));
                 }
-                Kind::Reasoning => message.reasoning = Some(block.text.clone()),
                 Kind::Assistant => message.content = Some(block.text.clone()),
                 _ => calls.push(self.call(block)?),
             }
@@ -739,6 +731,7 @@ mod tests {
     use crate::{
         conversation::Replay,
         test_support::{Rng, fuzz},
+        wire::Wire,
     };
     use serde_json::json;
 
@@ -764,9 +757,7 @@ mod tests {
         ]
     }
     fn chat(text: &str, messages: &[Message]) -> Result<Edit, String> {
-        parse(text, messages, Wire::ChatCompletions, &mut |_| {
-            Err("no".into())
-        })
+        parse(text, messages, &mut |_| Err("no".into()))
     }
     fn entries(edit: &Edit) -> Vec<String> {
         let entries = edit.entries.as_ref().unwrap();
@@ -939,12 +930,7 @@ mod tests {
             added.push(path.to_owned());
             Ok(file('c', Some(path)))
         };
-        assert_eq!(
-            parse(&text, &messages, Wire::ChatCompletions, &mut attach)
-                .unwrap()
-                .entries,
-            None
-        );
+        assert_eq!(parse(&text, &messages, &mut attach).unwrap().entries, None);
 
         // Removed from a result: the result stays, and says so.
         let edit = chat(&text.replace(&result, ""), &messages).unwrap();
@@ -957,12 +943,7 @@ mod tests {
 
         // Added under a user block, beside the one it had.
         let more = user.clone() + ":::: file\nshot.png\n";
-        let edit = parse(
-            &text.replace(&user, &more),
-            &messages,
-            Wire::ChatCompletions,
-            &mut attach,
-        );
+        let edit = parse(&text.replace(&user, &more), &messages, &mut attach);
         let Entry::New(prompt) = &edit.unwrap().entries.unwrap()[1] else {
             panic!()
         };
@@ -1102,23 +1083,12 @@ mod tests {
         assert_eq!(body("no blocks"), None);
     }
     #[test]
-    fn an_edited_reply_needs_text_or_a_call_on_every_wire() {
+    fn an_edited_reply_needs_text_or_a_call() {
         let messages = conversation();
         let text = render(&messages, "");
         for emptied in ["", "  "] {
-            let text = text.replace("done", emptied);
-            for wire in [
-                Wire::ChatCompletions,
-                Wire::OpenaiResponses,
-                Wire::AnthropicMessages,
-            ] {
-                let problem = parse(&text, &messages, wire, &mut |_| Err("no".into()));
-                let problem = problem.unwrap_err();
-                assert_eq!(
-                    problem, "line 22: an assistant reply needs text or a call",
-                    "{wire:?}"
-                );
-            }
+            let problem = chat(&text.replace("done", emptied), &messages).unwrap_err();
+            assert_eq!(problem, "line 22: an assistant reply needs text or a call");
         }
     }
     #[test]
@@ -1146,53 +1116,115 @@ mod tests {
         assert_eq!(edit.prompt, tricky);
     }
     #[test]
-    fn provider_reasoning_is_kept_or_deleted_never_changed() {
+    fn provider_reasoning_is_edited_and_its_seal_kept_aside() {
         let mut reply = Message::text(Role::Assistant, "answer".into());
+        reply.reasoning = Some("plan\n".into());
         reply.provider_state = Some(Replay {
-            output: vec![
-                json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"x"}),
-                json!({"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
+            endpoint: "https://a".into(),
+            model: "m".into(),
+            ..Replay::new(
+                Wire::OpenaiResponses,
+                vec![
+                    json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"plan\n"}],"encrypted_content":"x"}),
+                    json!({"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
+                ],
+            )
+        });
+        let mut hidden = Message::text(Role::Assistant, "more".into());
+        hidden.provider_state = Some(Replay::new(
+            Wire::AnthropicMessages,
+            vec![
+                json!({"type":"redacted_thinking","data":"ZGF0YQ=="}),
+                json!({"type":"text","text":"more"}),
             ],
-            prefix: None,
-            model: None,
+        ));
+        let messages = vec![
+            Message::text(Role::System, "s".into()),
+            Message::text(Role::User, "hi".into()),
+            reply,
+            Message::text(Role::User, "and".into()),
+            hidden,
+        ];
+        let reply = |text: &str, n: usize| {
+            let edit = chat(text, &messages).unwrap();
+            let Entry::New(changed) = &edit.entries.unwrap()[n] else {
+                panic!()
+            };
+            changed.clone()
+        };
+        let text = render(&messages, "");
+        assert!(text.contains("::: thinking 2\nplan\n"));
+        assert!(text.contains("::: thinking 4 -- hidden by the provider\n"));
+        // New text keeps the thinking as it was, and the seal's reasoning.
+        let changed = reply(&text.replace("\nanswer\n", "\nbetter\n"), 2);
+        assert_eq!(changed.reasoning.as_deref(), Some("plan\n"));
+        let kept = changed.provider_state.as_ref().unwrap();
+        assert_eq!(
+            kept.output,
+            messages[2].provider_state.as_ref().unwrap().output[..1]
+        );
+        assert_eq!(
+            (kept.endpoint.as_str(), kept.wire, kept.model.as_str()),
+            ("https://a", Wire::OpenaiResponses, "m")
+        );
+        assert_eq!(wire::summary(kept).as_deref(), changed.reasoning.as_deref());
+        // Changed thinking keeps the seal, which no longer says it.
+        let changed = reply(&text.replace("\nplan\n", "\nother\n"), 2);
+        assert_eq!(changed.reasoning.as_deref(), Some("other"));
+        assert_eq!(changed.provider_state.as_ref().unwrap().output.len(), 1);
+        // Thinking written into the hidden block is the reply's own.
+        let written = "::: thinking 4 -- hidden by the provider\nmine\n";
+        let changed = reply(
+            &text.replace("::: thinking 4 -- hidden by the provider\n", written),
+            4,
+        );
+        assert_eq!(changed.reasoning.as_deref(), Some("mine"));
+        assert!(changed.provider_state.is_some());
+        // Deleted, the thinking and its seal go.
+        let changed = reply(&text.replace("::: thinking 2\nplan\n", ""), 2);
+        assert_eq!((changed.reasoning, changed.provider_state), (None, None));
+        assert_eq!(changed.content.as_deref(), Some("answer"));
+        // Blank, it is none.
+        let changed = reply(&text.replace("\nplan\n", "\n \n"), 2);
+        assert_eq!(changed.reasoning, None);
+        // Thinking may be written into any reply.
+        let added = text.replace(
+            "::: prompt",
+            "::: thinking\nnew\n::: assistant\nx\n::: prompt",
+        );
+        let edit = chat(&added, &messages).unwrap();
+        let Some(Entry::New(new)) = edit.entries.unwrap().last().cloned() else {
+            panic!()
+        };
+        assert_eq!(new.reasoning.as_deref(), Some("new"));
+    }
+    #[test]
+    fn an_edited_chat_thinking_keeps_no_details() {
+        // Chat's details do not say their text, so an edit clears them.
+        let mut reply = Message::text(Role::Assistant, "answer".into());
+        reply.reasoning = Some("plan\n".into());
+        reply.provider_state = Some(Replay {
+            endpoint: "https://a".into(),
+            model: "m".into(),
+            ..Replay::new(
+                Wire::ChatCompletions,
+                vec![json!({"type":"reasoning.text","text":"plan\n","signature":"s"})],
+            )
         });
         let messages = vec![
             Message::text(Role::System, "s".into()),
             Message::text(Role::User, "hi".into()),
             reply,
         ];
-        let responses = |text: &str| {
-            parse(text, &messages, Wire::OpenaiResponses, &mut |_| {
-                Err("no".into())
-            })
-        };
         let text = render(&messages, "");
-        assert!(text.contains("::: thinking 2 -- read-only; keep or delete\nplan\n"));
-        let edit = responses(&text.replace("\nanswer\n", "\nbetter\n")).unwrap();
+        assert!(text.contains("::: thinking 2\nplan\n"));
+        assert_eq!(chat(&text, &messages).unwrap().entries, None);
+        let edit = chat(&text.replace("\nplan\n", "\nother\n"), &messages).unwrap();
         let Entry::New(changed) = &edit.entries.unwrap()[2] else {
             panic!()
         };
-        let kept = changed.provider_state.as_ref().unwrap();
-        assert_eq!(
-            kept.output,
-            messages[2].provider_state.as_ref().unwrap().output[..1]
-        );
-        let edit =
-            responses(&text.replace("::: thinking 2 -- read-only; keep or delete\nplan\n", ""))
-                .unwrap();
-        let Entry::New(changed) = &edit.entries.unwrap()[2] else {
-            panic!()
-        };
+        assert_eq!(changed.reasoning.as_deref(), Some("other"));
         assert_eq!(changed.provider_state, None);
-        assert_eq!(changed.content.as_deref(), Some("answer"));
-        let problem = responses(&text.replace("\nplan\n", "\nother\n")).unwrap_err();
-        assert!(problem.ends_with("cannot be written or changed; keep or delete it"));
-        let problem = responses(&text.replace(
-            "::: prompt",
-            "::: thinking\nnew\n::: assistant\nx\n::: prompt",
-        ))
-        .unwrap_err();
-        assert!(problem.ends_with("cannot be written or changed; keep or delete it"));
     }
 
     /// Lines a block could be mistaken for, and blank ones.

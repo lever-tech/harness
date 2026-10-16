@@ -2,7 +2,7 @@
 //! back verbatim, thinking only while the history before it is unchanged.
 use super::{
     CacheTtl, Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request,
-    bounded,
+    Wire, bounded,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -307,11 +307,16 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
     {
         return Err(Error::new("EmptyResponse"));
     }
-    message.provider_state = Some(Replay {
-        output: blocks.to_vec(),
-        prefix: None,
-        model: None,
-    });
+    let replay = Replay::new(Wire::AnthropicMessages, blocks.to_vec());
+    message.reasoning = summary(&replay).filter(|text| !text.is_empty());
+    if message
+        .reasoning
+        .as_ref()
+        .is_some_and(|text| text.len() > conversation::TEXT_LIMIT)
+    {
+        return Err(Error::new("ResponseLimit"));
+    }
+    message.provider_state = Some(replay);
     Ok(message)
 }
 
@@ -364,7 +369,7 @@ pub fn request(
             }
             Role::Assistant => Some(assistant(message, &prefix, &mut unsent)?),
             Role::Tool => {
-                let id = message.tool_call_id.as_deref().unwrap_or_default();
+                let id = tool_id(message.tool_call_id.as_deref().unwrap_or_default());
                 let mut result = json!({"type":"tool_result","tool_use_id":id});
                 if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
                     result["content"] = content.into();
@@ -428,6 +433,13 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<V
         })
         .cloned()
         .collect();
+    // Stored call IDs go through tool_id, as the results' IDs do.
+    for block in &mut blocks {
+        if block["type"] == "tool_use" {
+            let id = tool_id(block["id"].as_str().unwrap_or_default());
+            block["id"] = id.into();
+        }
+    }
     if only_thinking(output) {
         if let Some(text) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
             blocks.push(json!({"type":"text","text":text}));
@@ -435,9 +447,8 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<V
         for call in &message.tool_calls {
             let input = json::strict(call.function.arguments.as_bytes())
                 .map_err(|_| Error::new("InvalidToolCall"))?;
-            blocks.push(
-                json!({"type":"tool_use","id":call.id,"name":call.function.name,"input":input}),
-            );
+            let id = tool_id(&call.id);
+            blocks.push(json!({"type":"tool_use","id":id,"name":call.function.name,"input":input}));
         }
     }
     // An edit can leave a reply with nothing to send; the API refuses it.
@@ -445,6 +456,19 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<V
         return Err(Error::new("InvalidTranscript"));
     }
     Ok(json!({"role":"assistant","content":blocks}))
+}
+/// A call ID as Claude takes it (`^[a-zA-Z0-9_-]{1,64}$`). One that fits
+/// goes unchanged, unless it starts with `lh_`, the prefix of hashed IDs, so
+/// no two IDs go out as one. Any other goes as `lh_` and 16 hex digits of its
+/// SHA-256, the same in every request.
+fn tool_id(id: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
+    if (1..=64).contains(&id.len()) && id.chars().all(plain) && !id.starts_with("lh_") {
+        return id.into();
+    }
+    let digest = crate::file::sha256(id.as_bytes());
+    let hex: String = (digest[..8].iter()).map(|b| format!("{b:02x}")).collect();
+    format!("lh_{hex}")
 }
 /// Content blocks: `text`, then each file's label after its prefix, and the
 /// file.
@@ -474,12 +498,8 @@ fn blocks<'a>(
 }
 
 /// A reply's state is its content blocks, which must say exactly what the
-/// message says, or after an edit only its thinking.
+/// message's text and calls say, or after an edit only its thinking.
 pub fn validate_replay(message: &Message) -> Result<()> {
-    // Claude's thinking lives in the blocks, never in chat's field.
-    if message.reasoning.is_some() {
-        return Err(Error::new("IncompatibleContinuation"));
-    }
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
@@ -515,9 +535,8 @@ pub fn summary(replay: &Replay) -> Option<String> {
     }
     found.then(|| parts.join("\n\n"))
 }
-/// The state of a reply whose text or calls were edited: its leading
-/// thinking, which cannot be changed and still came after the same prefix,
-/// or none.
+/// The state of an edited reply: its leading thinking, which still came
+/// after the same prefix, or none.
 pub fn edited(replay: &Replay) -> Option<Replay> {
     let output: Vec<Value> = (replay.output.iter())
         .take_while(|block| thinking(block))
@@ -525,15 +544,17 @@ pub fn edited(replay: &Replay) -> Option<Replay> {
         .collect();
     (!output.is_empty()).then(|| Replay {
         output,
+        endpoint: replay.endpoint.clone(),
+        wire: replay.wire,
+        model: replay.model.clone(),
         prefix: replay.prefix.clone(),
-        model: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::feed;
+    use crate::{test_support::fuzz, wire::feed};
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
             include_str!("../prompts/shell.md"),
@@ -859,11 +880,10 @@ mod tests {
         assert_eq!(content[2], json!({"type":"text","text":"Edited."}));
         assert_eq!(content.as_array().unwrap().len(), 3);
         // Without thinking, nothing is kept.
-        let text = Replay {
-            output: vec![json!({"type":"text","text":"x"})],
-            prefix: None,
-            model: None,
-        };
+        let text = Replay::new(
+            Wire::AnthropicMessages,
+            vec![json!({"type":"text","text":"x"})],
+        );
         assert!(edited(&text).is_none());
     }
     #[test]
@@ -901,17 +921,14 @@ mod tests {
         let reply = decoded(&calling()).unwrap().message;
         let mut changed = reply.clone();
         changed.content = Some("other".into());
-        let mut reasoning = reply.clone();
-        reasoning.reasoning = Some("thought".into());
         let mut unsigned = reply.clone();
-        unsigned.provider_state = Some(Replay {
-            output: vec![json!({"type":"thinking","thinking":"x"})],
-            prefix: None,
-            model: None,
-        });
+        unsigned.provider_state = Some(Replay::new(
+            Wire::AnthropicMessages,
+            vec![json!({"type":"thinking","thinking":"x"})],
+        ));
         let mut user = Message::text(Role::User, "hi".into());
         user.provider_state = reply.provider_state.clone();
-        for message in [changed, reasoning, unsigned, user] {
+        for message in [changed, unsigned, user] {
             assert_eq!(
                 validate_replay(&message).unwrap_err().name(),
                 "IncompatibleContinuation"
@@ -975,5 +992,140 @@ mod tests {
             ]})
         );
         assert!(body.get("output_config").is_none());
+    }
+    /// A reply that calls `ids`, after a user message, and their results.
+    fn called(ids: &[String]) -> Vec<Message> {
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls = (ids.iter())
+            .map(|id| Call::shell(id.clone(), "{}".into()))
+            .collect();
+        let result = conversation::ToolResult::new(conversation::Status::Exited);
+        let results = (ids.iter()).map(|id| Message::tool(id.clone(), result.clone(), "ok".into()));
+        [Message::text(Role::User, "go".into()), reply]
+            .into_iter()
+            .chain(results)
+            .collect()
+    }
+    /// The call IDs a request sends, in its `tool_use` and its `tool_result`
+    /// blocks.
+    fn sent_ids(body: &Value) -> (Vec<String>, Vec<String>) {
+        let ids = |message: &Value, key: &str| -> Vec<String> {
+            let blocks = message["content"].as_array().unwrap().iter();
+            blocks
+                .filter_map(|block| block[key].as_str().map(String::from))
+                .collect()
+        };
+        let messages = &body["messages"];
+        (ids(&messages[1], "id"), ids(&messages[2], "tool_use_id"))
+    }
+    #[test]
+    fn call_ids_go_as_claude_takes_them_in_use_and_result() {
+        let claude = |id: &str| {
+            (1..=64).contains(&id.len())
+                && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let plain = ["a", "Z", "0", "_", "-"];
+        let other = [
+            ".",
+            ":",
+            "functions.shell:0",
+            "call_",
+            "lh_",
+            "é",
+            "🙂",
+            " ",
+            "/",
+            "\t",
+        ];
+        let seen = std::cell::RefCell::new(std::collections::HashMap::new());
+        fuzz(300, |rng| {
+            let mut ids: Vec<String> = Vec::new();
+            for _ in 0..rng.range(1..=4) {
+                // Plain IDs on both sides of 64 bytes, or any the log takes.
+                let mut id: String = match rng.chance(40) {
+                    true => (0..rng.range(1..=80)).map(|_| *rng.pick(&plain)).collect(),
+                    false => (0..rng.range(1..=40))
+                        .map(|_| *rng.pick(&[&plain[..], &other[..]].concat()))
+                        .collect(),
+                };
+                while id.len() > 256 {
+                    id.pop();
+                }
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            let messages = called(&ids);
+            let body = send(&messages, CacheTtl::OneHour).unwrap().body;
+            assert_eq!(send(&messages, CacheTtl::OneHour).unwrap().body, body);
+            let (uses, results) = sent_ids(&body);
+            assert_eq!(uses, results);
+            assert_eq!(uses.len(), ids.len());
+            for (id, sent) in ids.iter().zip(&uses) {
+                assert!(claude(sent), "{id:?} went as {sent:?}");
+                // Unchanged exactly when Claude takes it and it is not a hash.
+                let kept = claude(id) && !id.starts_with("lh_");
+                assert_eq!(sent == id, kept, "{id:?} went as {sent:?}");
+                let mut seen = seen.borrow_mut();
+                let first = seen.entry(sent.clone()).or_insert_with(|| id.clone());
+                assert_eq!(first, id, "two IDs went as {sent:?}");
+            }
+        });
+    }
+    #[test]
+    fn a_chat_call_id_goes_to_claude_hashed() {
+        let mut messages = called(&["functions.shell:0".into()]);
+        let file = Media {
+            kind: crate::media::Kind::Png,
+            bytes: 10,
+            width: 1,
+            height: 1,
+            sha256: "b".repeat(64),
+            name: None,
+        };
+        messages[2].files = vec![file.clone()];
+        let mut urls = Urls::default();
+        urls.insert(file.sha256, "data:image/png;base64,AAAA".into());
+        let sent = request(
+            "m",
+            tool(),
+            &messages,
+            &mut urls,
+            Some(8),
+            None,
+            CacheTtl::OneHour,
+        )
+        .unwrap();
+        let (uses, results) = sent_ids(&sent.body);
+        assert_eq!(uses, ["lh_0e09fe379e5a69a5"]);
+        assert_eq!(results, uses);
+        let label = &sent.body["messages"][2]["content"][1]["text"];
+        assert_eq!(label, "call lh_0e09fe379e5a69a5: image/png 1x1, 10 bytes");
+    }
+    #[test]
+    fn a_call_id_that_looks_like_a_hash_is_hashed_again() {
+        let messages = called(&["functions.shell:0".into(), "lh_0e09fe379e5a69a5".into()]);
+        let body = send(&messages, CacheTtl::OneHour).unwrap().body;
+        let (uses, results) = sent_ids(&body);
+        assert_eq!(uses, ["lh_0e09fe379e5a69a5", "lh_c5136db9eb11ec73"]);
+        assert_eq!(results, uses);
+    }
+    #[test]
+    fn a_sealed_reply_sends_its_call_ids_as_its_results_do() {
+        let mut reply = decoded(&calling()).unwrap().message;
+        reply.tool_calls[0].id = "a.b".into();
+        if let Some(state) = &mut reply.provider_state {
+            state.output[3]["id"] = "a.b".into();
+        }
+        let result = conversation::ToolResult::new(conversation::Status::Exited);
+        let history = [
+            Message::text(Role::User, "list".into()),
+            reply,
+            Message::tool("a.b".into(), result, "a b".into()),
+        ];
+        let body = send(&history, CacheTtl::OneHour).unwrap().body;
+        let (uses, results) = sent_ids(&body);
+        assert_eq!(uses, ["lh_2e7336dc8eba87ef"]);
+        assert_eq!(results, uses);
     }
 }

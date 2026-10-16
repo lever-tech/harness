@@ -1,4 +1,6 @@
-use super::{Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Request, bounded};
+use super::{
+    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Request, Wire, bounded,
+};
 use crate::{
     conversation::{self, Call, Function, Message, Replay, Role},
     error::{Error, Result},
@@ -56,11 +58,8 @@ impl Decode for Decoder {
         }
         let mut message = Message::text(Role::Assistant, self.content.clone());
         message.reasoning = (!self.reasoning.is_empty()).then(|| self.reasoning.clone());
-        message.provider_state = (!self.details.is_empty()).then(|| Replay {
-            output: self.details.clone(),
-            prefix: None,
-            model: None,
-        });
+        message.provider_state = (!self.details.is_empty())
+            .then(|| Replay::new(Wire::ChatCompletions, self.details.clone()));
         validate_replay(&message).map_err(|_| Error::new("InvalidResponse"))?;
         let mut replaced = Vec::new();
         for call in &self.calls {
@@ -349,13 +348,16 @@ pub fn request(
     for (index, message) in messages.iter().enumerate() {
         let mut value = wire(message, urls);
         // A reply's details, signatures and all, go back only after the
-        // prefix they came after; once it changed, nothing does.
-        if let Some(replay) = &message.provider_state {
-            if prefix.holds(replay) {
-                value["reasoning_details"] = replay.output.clone().into();
-            } else if replay.prefix.is_some() {
-                unsent += 1;
-            }
+        // prefix they came after; else its text, which is all some
+        // providers stream.
+        let state = message.provider_state.as_ref();
+        match (
+            state.filter(|replay| prefix.holds(replay)),
+            &message.reasoning,
+        ) {
+            (Some(replay), _) => value["reasoning_details"] = replay.output.clone().into(),
+            (None, Some(reasoning)) => value["reasoning"] = reasoning.as_str().into(),
+            (None, None) => unsent += state.is_some_and(|r| r.prefix.is_some()) as usize,
         }
         prefix.add(&value);
         wired.push(value);
@@ -392,8 +394,8 @@ pub fn request(
     })
 }
 
-/// A message as the wire takes it: without the tool result's record. A user
-/// message's files follow its text.
+/// A message as the wire takes it: without the tool result's record or its
+/// reasoning (see `request`). A user message's files follow its text.
 fn wire(message: &Message, urls: &mut Urls) -> Value {
     let mut value = json!({"role":message.role});
     if let Some(content) = &message.content {
@@ -409,13 +411,6 @@ fn wire(message: &Message, urls: &mut Urls) -> Value {
     }
     if let Some(id) = &message.tool_call_id {
         value["tool_call_id"] = id.as_str().into();
-    }
-    // A reply with details sends them, or nothing (see `request`); else its
-    // text, which is all some providers stream.
-    if message.provider_state.is_none()
-        && let Some(reasoning) = &message.reasoning
-    {
-        value["reasoning"] = reasoning.as_str().into();
     }
     value
 }
@@ -827,7 +822,7 @@ mod tests {
         ]);
         assert_eq!(body["messages"][0]["reasoning_details"], details);
         assert!(body["messages"][0].get("reasoning").is_none());
-        // Details that came after another prefix go back as neither.
+        // Details that came after another prefix do not go; the text does.
         let body = request(
             "m",
             tool(),
@@ -837,7 +832,8 @@ mod tests {
             None,
         );
         let sent = &body.unwrap().body["messages"][0];
-        assert!(sent.get("reasoning_details").is_none() && sent.get("reasoning").is_none());
+        assert!(sent.get("reasoning_details").is_none());
+        assert_eq!(sent["reasoning"], "thinking more");
         let mut text = result.message;
         text.provider_state = None;
         let body = request("m", tool(), &[text], &mut Urls::default(), None, None)
@@ -884,11 +880,7 @@ mod tests {
             ];
             assert_eq!(
                 message.provider_state,
-                Some(Replay {
-                    output: details.clone(),
-                    prefix: None,
-                    model: None,
-                })
+                Some(Replay::new(Wire::ChatCompletions, details.clone()))
             );
             let message = after(&[], message);
             // The reply goes back as it came, and later requests extend it.
@@ -1000,11 +992,7 @@ mod tests {
             let mut reply = Message::text(Role::Assistant, format!("reply {n}"));
             reply.reasoning = Some("t".into());
             let detail = json!({"type":"reasoning.text","text":"t","signature":format!("s{n}")});
-            reply.provider_state = Some(Replay {
-                output: vec![detail],
-                prefix: None,
-                model: None,
-            });
+            reply.provider_state = Some(Replay::new(Wire::ChatCompletions, vec![detail]));
             if call {
                 reply.tool_calls = vec![Call::shell(format!("c{n}"), "{}".into())];
             }
@@ -1022,14 +1010,18 @@ mod tests {
         messages.push(after(&messages, reply(1, true)));
         messages.push(result("exit 0"));
         messages.push(after(&messages, reply(2, false)));
-        // Which replies a request sends with their details; never the text.
+        // Which replies a request sends with their details; the others go
+        // with their text instead.
         let sent = |messages: &[Message], tools: Vec<Value>| -> Vec<bool> {
             let body = request("m", tools, messages, &mut Urls::default(), None, None);
             let body = body.unwrap().body;
             let replies = body["messages"].as_array().unwrap().iter();
             (replies.filter(|m| m["role"] == "assistant"))
-                .inspect(|m| assert!(m.get("reasoning").is_none(), "{m}"))
-                .map(|m| m.get("reasoning_details").is_some())
+                .map(|m| {
+                    let details = m.get("reasoning_details").is_some();
+                    assert_eq!(m.get("reasoning").is_some(), !details, "{m}");
+                    details
+                })
                 .collect()
         };
         assert_eq!(sent(&messages, tool()), [true, true]);
@@ -1055,13 +1047,15 @@ mod tests {
         assert_eq!(sent(&edited, tool()), [false, false]);
         // An edit between them stops only the later one.
         assert_eq!(sent(&changed(3, result("edited")), tool()), [true, false]);
-        // The request counts the replies it sends without their details.
+        // The request counts the replies it sends with neither.
         let unsent = |messages: &[Message]| {
             let body = request("m", tool(), messages, &mut Urls::default(), None, None);
             body.unwrap().unsent
         };
-        let between = changed(3, result("edited"));
-        assert_eq!([&messages, &rules, &between].map(|m| unsent(m)), [0, 2, 1]);
+        let mut between = changed(3, result("edited"));
+        assert_eq!([&messages, &rules, &between].map(|m| unsent(m)), [0, 0, 0]);
+        between[4].reasoning = None;
+        assert_eq!(unsent(&between), 1);
         // A compaction keeps the summary after its prompt alone: it no
         // longer has the prefix it came after.
         let prompt = Message::text(Role::User, "Summarize.".into());
@@ -1081,11 +1075,7 @@ mod tests {
     fn a_recorded_reply_state_must_be_reasoning_details() {
         let reply = |output: Vec<Value>| {
             let mut message = Message::text(Role::Assistant, "hi".into());
-            message.provider_state = Some(Replay {
-                output,
-                prefix: None,
-                model: None,
-            });
+            message.provider_state = Some(Replay::new(Wire::ChatCompletions, output));
             message
         };
         let detail = json!({"type":"reasoning.text","text":"t","signature":"s"});

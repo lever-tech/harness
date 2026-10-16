@@ -24,7 +24,7 @@ use crate::{
     queue::Queue,
     session::{Frame, Header, History, Record, Session, Settings},
     usage::Cost,
-    wire::{Effort, Wire},
+    wire::Effort,
 };
 pub use model::unsent;
 use serde::{Deserialize, Serialize};
@@ -222,20 +222,9 @@ pub fn run(
     result
 }
 
-/// What a session `cfg` starts never changes: where it sends, how, and
-/// where its commands run. Reading a session checks the first two.
-pub fn header(cfg: &Config) -> Header {
-    Header {
-        endpoint: cfg.profile.endpoint.clone(),
-        wire: cfg.profile.wire,
-        cwd: cfg.cwd.clone(),
-        created_ms: 0,
-    }
-}
-
-/// What requests carry besides `messages`, as `cfg` makes it. `mcp` and
-/// `agent` stay declared for a conversation that called them, as providers
-/// may refuse calls to a tool they were not offered.
+/// Where requests go, how, and what they carry besides `messages`, as `cfg`
+/// makes it. `mcp` and `agent` stay declared for a conversation that called
+/// them, as providers may refuse calls to a tool they were not offered.
 pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
     let (profile, prompts) = (&cfg.profile, &cfg.prompts);
     let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
@@ -263,6 +252,8 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
         ));
     }
     Frame {
+        endpoint: profile.endpoint.clone(),
+        wire: profile.wire,
         model: profile.model.clone(),
         effort: profile.reasoning_effort,
         max_tokens: profile.max_tokens.map(|n| n.0),
@@ -279,6 +270,8 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 pub fn note(cfg: &Config, history: &History) -> Option<String> {
     let (old, new) = (history.frame.as_ref()?, frame(cfg, &history.messages));
     let fields = [
+        ("endpoint", old.endpoint != new.endpoint),
+        ("wire", old.wire != new.wire),
         ("model", old.model != new.model),
         ("effort", old.effort != new.effort),
         ("max_tokens", old.max_tokens != new.max_tokens),
@@ -302,8 +295,12 @@ pub fn note(cfg: &Config, history: &History) -> Option<String> {
 pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<String> {
     let old = history.frame.as_ref().filter(|old| *old != new)?;
     // The model reads the prefix anew, or the provider may: effort and
-    // extra fields can be part of the cache key.
-    let reread = old.model != new.model || old.instructions != new.instructions;
+    // extra fields can be part of the cache key. Another endpoint or wire
+    // has no cache of this conversation.
+    let reread = old.endpoint != new.endpoint
+        || old.wire != new.wire
+        || old.model != new.model
+        || old.instructions != new.instructions;
     let verb = match reread || old.tools != new.tools {
         true => "re-reads",
         false => "may re-read",
@@ -321,11 +318,11 @@ pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<Stri
             format!("{verb} ~{n} tokens, ~{price}")
         }
     };
-    let wire = history.header().map(|header| header.wire);
-    if wire == Some(Wire::OpenaiResponses)
-        && crate::wire::responses::unsent(&new.model, &history.messages) > 0
-    {
-        note += "; reasoning from another model is not sent";
+    // Reasoning that goes back now but not with the new frame.
+    let unsent =
+        |frame: &Frame| (frame.wire).unsent(&frame.endpoint, &frame.model, &history.messages);
+    if unsent(new) > unsent(old) {
+        note += "; drops reasoning";
     }
     Some(note)
 }
@@ -340,7 +337,7 @@ pub fn rates(cfg: &Config, model: &str) -> Option<Cost> {
 /// that exists. What it changes, in words, or `None`.
 pub fn apply(cfg: &Config, path: &Path, flag: &Flag) -> Result<Option<String>> {
     let mut session = Session::existing(path)?;
-    session.load(&header(cfg), flag)?;
+    session.load(flag)?;
     let note = note(cfg, &session.history);
     settle(&mut session, cfg, None)?;
     session.frame(frame(cfg, &session.history.messages))?;
@@ -372,7 +369,7 @@ pub fn resume(
     profile: Option<&str>,
     strict: bool,
 ) -> Result<Option<Config>> {
-    let (header, settings) = match crate::session::recorded(session) {
+    let (Header { cwd, .. }, settings) = match crate::session::recorded(session) {
         Err(error) if error.name() == "FileNotFound" => return Ok(None),
         recorded => recorded?,
     };
@@ -385,27 +382,17 @@ pub fn resume(
         Config::start(config, profile, None)?
     };
     let effort = settings.and_then(|settings| settings.effort);
-    continued(cfg, &header, effort).map(Some)
+    continued(cfg, &cwd, effort).map(Some)
 }
-/// `cfg` continuing the session `header` began, at `effort` when its profile
-/// offers it, in the session's directory. The wire decodes every message
-/// and the key belongs to its endpoint, so both must be the session's.
-pub fn continued(mut cfg: Config, header: &Header, effort: Option<Effort>) -> Result<Config> {
-    for (field, same) in [
-        ("endpoint", cfg.profile.endpoint == header.endpoint),
-        ("wire", cfg.profile.wire == header.wire),
-    ] {
-        if !same {
-            let error = Error::new("SessionConfigMismatch").field(field);
-            return Err(error.path(&cfg.path));
-        }
-    }
+/// `cfg` continuing a session in its directory `cwd`, at `effort` when its
+/// profile offers it.
+pub fn continued(mut cfg: Config, cwd: &Path, effort: Option<Effort>) -> Result<Config> {
     if let Some(effort) = effort
         && cfg.efforts().contains(&effort)
     {
         cfg.set_effort(effort)?;
     }
-    cfg.cwd.clone_from(&header.cwd);
+    cwd.clone_into(&mut cfg.cwd);
     Ok(cfg)
 }
 
@@ -444,7 +431,6 @@ impl<'a, 'b> Turn<'a, 'b> {
         flag: &'a Flag,
         clock: &Clock,
     ) -> Result<Self> {
-        let mut header = header(cfg);
         let path = file::absolute(path)?;
         if cfg.file.allow_http {
             (sink.emit)(Event::Warning {
@@ -476,14 +462,17 @@ impl<'a, 'b> Turn<'a, 'b> {
             },
         };
         if !created {
-            session.load(&header, flag)?;
+            session.load(flag)?;
         }
         if seen.is_some_and(|seen| seen != session.bytes()) {
             return Err(Error::new("SessionChanged"));
         }
         // A session is never left without its header, even by a cancel.
         if created {
-            header.created_ms = clock.wall_ms();
+            let header = Header {
+                cwd: cfg.cwd.clone(),
+                created_ms: clock.wall_ms(),
+            };
             session.start(header, frame(cfg, &[]))?;
         } else if session.history.frame.is_none() {
             // Cut short before its frame: nothing else can follow the header.
@@ -526,6 +515,13 @@ impl Turn<'_, '_> {
                 self.cfg.name
             );
             (self.sink.emit)(Event::Warning { content })?;
+        }
+        // Requests go to the frame's endpoint with the profile's key, which
+        // belongs to the profile's endpoint: until the user applies a changed
+        // one, nothing is sent or written.
+        if self.frame().endpoint != self.cfg.profile.endpoint {
+            let error = Error::new("EndpointChanged").field("endpoint");
+            return Err(error.path(&self.cfg.path));
         }
         let start = self.session.bytes();
         settle(&mut self.session, self.cfg, name)?;
