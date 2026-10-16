@@ -609,8 +609,6 @@ pub struct Config {
     /// The profiles lh offers, by name: all but the hidden ones, and the
     /// current one.
     pub profiles: Vec<String>,
-    /// How many hidden profiles `profiles` leaves out.
-    pub hidden: usize,
     pub cwd: PathBuf,
     pub profile: Profile,
     /// The effort chosen over the profile's, if any.
@@ -643,9 +641,9 @@ impl Config {
         Ok(profiles(path)?.into_keys().collect())
     }
 
-    /// The names of the profiles in the file at `path` that lh offers, and
-    /// how many it hides. `current` is always offered.
-    pub fn shown(path: &Path, current: &str) -> Result<(Vec<String>, usize)> {
+    /// The names of the profiles in the file at `path` that lh offers.
+    /// `current` is always offered.
+    pub fn shown(path: &Path, current: &str) -> Result<Vec<String>> {
         Ok(shown(&profiles(path)?, current))
     }
 
@@ -676,7 +674,7 @@ impl Config {
         let base = base(path)?;
         let mut profiles = file.profiles.take().unwrap_or_default();
         let name = select(&profiles, file.default.as_deref(), profile, fallback)?;
-        let (names, hidden) = shown(&profiles, &name);
+        let names = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
         let mut selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
         if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
@@ -706,7 +704,6 @@ impl Config {
         let config = Self {
             profile,
             profiles: names,
-            hidden,
             prompts: Prompts::read(&file)?,
             name,
             cwd,
@@ -911,14 +908,12 @@ fn profiles(path: &Path) -> Result<BTreeMap<String, Layer>> {
     let profiles = open(&path).map(|layer| layer.profiles.unwrap_or_default());
     profiles.map_err(|error| error.path(&path))
 }
-/// The names of `profiles` lh offers, `current` always, and how many it hides.
-fn shown(profiles: &BTreeMap<String, Layer>, current: &str) -> (Vec<String>, usize) {
-    let visible: Vec<String> = (profiles.iter())
+/// The names of `profiles` lh offers, `current` always.
+fn shown(profiles: &BTreeMap<String, Layer>, current: &str) -> Vec<String> {
+    (profiles.iter())
         .filter(|(name, profile)| name.as_str() == current || profile.hidden != Some(true))
         .map(|(name, _)| name.clone())
-        .collect();
-    let hidden = profiles.len() - visible.len();
-    (visible, hidden)
+        .collect()
 }
 /// The default's layer, without its example profiles.
 fn builtin() -> Layer {
@@ -1211,7 +1206,7 @@ fn select(
     Ok(first.expect("checked non-empty").to_owned())
 }
 
-/// URL shape shared by configuration endpoints and session headers.
+/// URL shape shared by configuration endpoints and session frames.
 pub fn endpoint_url(endpoint: &str) -> Result<Url> {
     let url = Url::parse(endpoint)?;
     if url.query.is_some() {
@@ -1665,9 +1660,8 @@ mod tests {
         assert_eq!(load(&["a"], None, None).name, "b");
         assert_eq!(load(&["a", "c"], None, Some("c")).name, "b");
         assert_eq!(load(&["a"], None, Some("c")).name, "c");
-        // Only the others are offered; the hidden are counted.
-        let cfg = load(&["a", "c"], None, None);
-        assert_eq!((cfg.profiles, cfg.hidden), (vec!["b".to_owned()], 2));
+        // Only the others are offered.
+        assert_eq!(load(&["a", "c"], None, None).profiles, ["b"]);
         // All hidden, the first by name.
         assert_eq!(load(&["a", "b", "c"], None, Some("c")).name, "a");
         // Naming one always works: `--profile`, and a default for a script.
@@ -1697,10 +1691,7 @@ mod tests {
         }
         // Null is no value: the profile is offered.
         std::fs::write(&path, profile(json!({"hidden": null})).to_string()).unwrap();
-        assert_eq!(
-            Config::shown(&path, "b").unwrap(),
-            (vec!["a".to_owned()], 0)
-        );
+        assert_eq!(Config::shown(&path, "b").unwrap(), ["a"]);
     }
 
     #[test]

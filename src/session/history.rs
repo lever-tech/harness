@@ -3,7 +3,7 @@
 //! whole or not at all.
 use super::{Header, artifact, artifact_index};
 use crate::{
-    config::valid_name,
+    config::{endpoint_url, valid_name},
     conversation::{
         self, AgentAction, CAPTURE_FAILED, CLEANUP_FAILED, Call, McpArguments, Message,
         PROMPT_LIMIT, REASON_LIMIT, Role, SERVER_FAILED, SPAWN_FAILED, Skip, Status, Tool,
@@ -14,7 +14,7 @@ use crate::{
     text,
     turn::Outcome,
     usage::{Rate, Speed, Usage, UsageTotal},
-    wire::{CacheTtl, Effort, Wire},
+    wire::{self, CacheTtl, Effort, Wire},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -132,13 +132,16 @@ impl Settings {
         self.name.as_deref().is_none_or(valid_name) && valid_name(&self.profile)
     }
 }
-/// Everything a request carries besides the messages, as the profile gave
-/// it when the frame was written: requests use the newest frame, never the
-/// configuration as it is now, so an edit to the file cannot break the
-/// cached prefix. Tools are as lh builds them, before any wire's form.
+/// Where requests go, how, and everything they carry besides the messages,
+/// as the profile gave it when the frame was written: requests use the
+/// newest frame, never the configuration as it is now, so an edit to the
+/// file cannot break the cached prefix. Tools are as lh builds them, before
+/// any wire's form.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Frame {
+    pub endpoint: String,
+    pub wire: Wire,
     pub model: String,
     pub effort: Option<Effort>,
     pub max_tokens: Option<u32>,
@@ -151,7 +154,8 @@ pub struct Frame {
 impl Frame {
     fn valid(&self) -> bool {
         let named = |tool: &Value| tool.get("name").is_some_and(Value::is_string);
-        text::valid(&self.model, 256)
+        endpoint_url(&self.endpoint).is_ok()
+            && text::valid(&self.model, 256)
             && self.instructions.len() <= PROMPT_LIMIT
             && self.max_tokens != Some(0)
             && self.tools.iter().all(named)
@@ -190,8 +194,8 @@ pub struct Attempt {
     /// The server's own timing, from llama.cpp.
     pub timings: Option<Speed>,
     pub body_sha256: String,
-    /// Replies whose thinking the body left out, as history before them
-    /// changed or another model wrote them.
+    /// Replies whose thinking the body left out: their provider state did
+    /// not go, or history before them changed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unsent_thinking: usize,
     /// The cost at the rates of the profile in use, when the provider
@@ -370,39 +374,15 @@ impl History {
         };
         self.output(name).map(artifact).or_else(attached)
     }
-    /// The session record: where it sends and where its commands run.
+    /// The session record: where its commands run.
     pub fn header(&self) -> Option<&Header> {
         self.header.as_ref()
     }
-    /// A profile of another endpoint or wire cannot continue this session:
-    /// the wire decodes every message. The rest may change with a frame.
-    pub(super) fn check(&self, expected: &Header) -> Result<()> {
-        // Named field by field, so a new one cannot be missed.
-        let Header {
-            endpoint,
-            wire,
-            // Fixed when the session began; the configuration's applies only
-            // to a new one.
-            cwd: _,
-            created_ms: _,
-        } = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
-        if *endpoint != expected.endpoint || *wire != expected.wire {
-            let error = Error::new("SessionConfigMismatch");
-            return Err(error.field(if *wire != expected.wire {
-                "wire"
-            } else {
-                "endpoint"
-            }));
-        }
-        Ok(())
-    }
     /// Applies one record, or fails and changes nothing.
     pub(super) fn apply(&mut self, record: Record) -> Result<()> {
-        let wire = self
-            .header
-            .as_ref()
-            .ok_or(Error::new("InvalidSession"))?
-            .wire;
+        if self.header.is_none() {
+            return Err(Error::new("InvalidSession"));
+        }
         let kept = self.keep.then(|| record.clone());
         let valid = match &record {
             Record::Frame(frame) => frame.valid(),
@@ -432,9 +412,9 @@ impl History {
             return Err(Error::new("InvalidRecord"));
         }
         match record {
-            Record::Message { message } => self.message(wire, message)?,
+            Record::Message { message } => self.message(message)?,
             Record::Policy(policy) => self.policy(policy)?,
-            Record::Edit { messages } => self.edit(wire, messages)?,
+            Record::Edit { messages } => self.edit(messages)?,
             Record::Frame(frame) => {
                 match self.messages.first_mut() {
                     Some(system) => *system = frame.system(),
@@ -470,8 +450,8 @@ impl History {
         }
         Ok(())
     }
-    fn message(&mut self, wire: Wire, message: Message) -> Result<()> {
-        check(wire, &message)?;
+    fn message(&mut self, message: Message) -> Result<()> {
+        check(&message)?;
         let artifact = message.result.as_ref().map(|result| {
             validate_result(result, self.expected)?;
             match result.artifact.as_deref().map(artifact_index) {
@@ -572,7 +552,7 @@ impl History {
     /// Replace the conversation. Kept messages stay in order; new ones are
     /// checked where they stand, and every call needs its result. Artifact
     /// numbers and spent usage stay.
-    fn edit(&mut self, wire: Wire, entries: Vec<Entry>) -> Result<()> {
+    fn edit(&mut self, entries: Vec<Entry>) -> Result<()> {
         let invalid = || Error::new("InvalidRecord");
         let (mut messages, mut last) = (Vec::with_capacity(entries.len()), None);
         for entry in &entries {
@@ -583,7 +563,7 @@ impl History {
                 }
                 Entry::Keep(_) => return Err(invalid()),
                 Entry::New(message) => {
-                    check(wire, message)?;
+                    check(message)?;
                     let result = message.result.as_ref();
                     if result.is_some_and(|r| !self.answered(r) && !self.edited(r)) {
                         return Err(Error::new("InvalidToolResult"));
@@ -638,12 +618,12 @@ impl History {
 }
 
 /// Checks a message on its own; the transcript checks its place.
-fn check(wire: Wire, message: &Message) -> Result<()> {
+fn check(message: &Message) -> Result<()> {
     let content = message.content.as_deref();
     if content.is_some_and(|s| s.len() > conversation::TEXT_LIMIT) {
         return Err(Error::new("InvalidRecord"));
     }
-    wire.check(message)?;
+    wire::check(message)?;
     let valid = match message.role {
         Role::System => false,
         Role::User => content.is_some_and(|s| {
@@ -652,7 +632,11 @@ fn check(wire: Wire, message: &Message) -> Result<()> {
         Role::Assistant => true,
         Role::Tool => message.result.is_some(),
     };
-    if valid {
+    // A state says where it came from, as a frame does.
+    let origin = (message.provider_state.as_ref()).is_none_or(|state| {
+        endpoint_url(&state.endpoint).is_ok() && text::valid(&state.model, 256)
+    });
+    if valid && origin {
         Ok(())
     } else {
         Err(Error::new("InvalidRecord"))

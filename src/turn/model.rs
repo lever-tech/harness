@@ -24,7 +24,7 @@ use std::{
 impl Turn<'_, '_> {
     fn headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
-        let claude = self.cfg.profile.wire == Wire::AnthropicMessages;
+        let claude = self.frame().wire == Wire::AnthropicMessages;
         if claude {
             headers.push(("anthropic-version".into(), "2023-06-01".into()));
         }
@@ -34,7 +34,7 @@ impl Turn<'_, '_> {
                 false => ("authorization".into(), format!("Bearer {key}")),
             });
         }
-        let endpoint = &self.cfg.profile.endpoint;
+        let endpoint = &self.frame().endpoint;
         headers.extend(backend(endpoint, self.key.as_deref(), &self.path));
         Ok(headers)
     }
@@ -62,7 +62,7 @@ impl Turn<'_, '_> {
                 bytes,
                 output_ms,
                 answer_ms,
-            } = match self.cfg.profile.wire {
+            } = match self.frame().wire {
                 Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers, &body),
                 Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers, &body),
                 Wire::AnthropicMessages => self.attempt::<anthropic::Decoder>(&headers, &body),
@@ -110,14 +110,12 @@ impl Turn<'_, '_> {
             }))?;
             let error = match result {
                 Ok(mut result) => {
-                    // What came before the reply, so its thinking goes back
-                    // only while that holds.
+                    // Where the reply came from and what came before it, so
+                    // its state goes back only while that holds.
                     if let Some(state) = &mut result.message.provider_state {
+                        state.endpoint.clone_from(&self.frame().endpoint);
+                        state.model.clone_from(&self.frame().model);
                         state.prefix.clone_from(&body.prefix);
-                        // Only the model that wrote reasoning reads it back.
-                        if self.cfg.profile.wire == Wire::OpenaiResponses {
-                            state.model = Some(self.frame().model.clone());
-                        }
                     }
                     return Ok(result);
                 }
@@ -128,9 +126,8 @@ impl Turn<'_, '_> {
             // keeps nothing: it carries no reply.
             // The next attempt then sends the conversation with that text.
             let cancelled = error.name() == "Cancelled";
-            let dropped = self.cfg.profile.wire == Wire::AnthropicMessages
-                && !cancelled
-                && !content.is_empty();
+            let dropped =
+                self.frame().wire == Wire::AnthropicMessages && !cancelled && !content.is_empty();
             if (retryable || cancelled) && self.keep_shown(content, reasoning, cancelled)? {
                 body = self.body().inspect_err(|_| self.request_failed = true)?;
             }
@@ -171,10 +168,11 @@ impl Turn<'_, '_> {
     /// its own reply, so there the text is kept only when cancelled: the
     /// user's next prompt follows it. A retry drops it, and says so.
     fn keep_shown(&mut self, content: String, reasoning: String, cancelled: bool) -> Result<bool> {
-        if self.cfg.profile.wire == Wire::AnthropicMessages && !cancelled {
+        let wire = self.frame().wire;
+        if wire == Wire::AnthropicMessages && !cancelled {
             return Ok(false);
         }
-        let chat = self.cfg.profile.wire == Wire::ChatCompletions;
+        let chat = wire == Wire::ChatCompletions;
         let reasoning = (chat && !reasoning.is_empty()).then_some(reasoning);
         if content.trim().is_empty() && reasoning.is_none() {
             return Ok(false);
@@ -184,8 +182,9 @@ impl Turn<'_, '_> {
         self.record(message)?;
         Ok(true)
     }
-    /// The newest frame, which a started session always has.
-    fn frame(&self) -> &Frame {
+    /// The newest frame, which a started session always has: where requests
+    /// go, how, and what they carry.
+    pub(super) fn frame(&self) -> &Frame {
         self.session
             .history
             .frame
@@ -196,8 +195,7 @@ impl Turn<'_, '_> {
     fn body(&self) -> Result<Body> {
         let (cfg, messages) = (self.cfg, &self.session.history.messages);
         let mut urls = urls(cfg, messages, &self.session.dir)?;
-        let wire = cfg.profile.wire;
-        body(self.frame(), wire, messages, &mut urls, &self.path)
+        body(self.frame(), messages, &mut urls, &self.path)
     }
     fn attempt<D: Decode + Default>(
         &mut self,
@@ -212,6 +210,7 @@ impl Turn<'_, '_> {
             ..Request::default()
         };
         let mut decoder = D::default();
+        let endpoint = self.frame().endpoint.clone();
         let (flag, emit) = (self.flag, &mut self.sink.emit);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
         let mut retry_after = None;
@@ -219,7 +218,7 @@ impl Turn<'_, '_> {
         let mut timed = Timed::default();
         let clock = self.client.clock();
         let started = clock.now();
-        let result = (self.client.post(&cfg.profile.endpoint, request, flag))
+        let result = (self.client.post(&endpoint, request, flag))
             .and_then(|mut response| {
                 status = response.status;
                 request_id = response.request_id.take();
@@ -386,18 +385,13 @@ fn urls(cfg: &Config, messages: &[Message], dir: &Directory) -> Result<Urls> {
     Ok(urls)
 }
 
-/// The request body `frame` makes on `wire`, with its extra fields.
-fn body(
-    frame: &Frame,
-    wire: Wire,
-    messages: &[Message],
-    urls: &mut Urls,
-    session: &Path,
-) -> Result<Body> {
+/// The request body `frame` makes, with its extra fields.
+fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, session: &Path) -> Result<Body> {
     let cache_key = session_id(session);
     let ttl = frame.cache_ttl.unwrap_or_default();
     let tools = frame.tools.clone();
-    let mut request = wire.request(
+    let mut request = frame.wire.request(
+        &frame.endpoint,
         &frame.model,
         tools,
         messages,
@@ -426,7 +420,7 @@ pub fn unsent(cfg: &Config, history: &History, dir: &Directory, path: &Path) -> 
     };
     let messages = &history.messages;
     let mut urls = urls(cfg, messages, dir)?;
-    Ok(body(frame, cfg.profile.wire, messages, &mut urls, path)?.unsent)
+    Ok(body(frame, messages, &mut urls, path)?.unsent)
 }
 
 /// The first 8 bytes of a request body's SHA-256, as 16 lowercase hex

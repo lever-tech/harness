@@ -65,9 +65,10 @@ lh auth token [--auth-dir DIR]     # print its access token, refreshed if needed
   `profile`, `file`, or `default`. It picks the profile as `run` does:
   `--profile`, else `default`, else the only one. A field set to `null` counts
   as unset.
-- Upgrading to session version 8: older sessions no longer open
+- Upgrading to session version 9: older sessions no longer open
   (`UnsupportedVersion` names the version found and the one expected). Their
-  logs stay readable with `jq`; start new sessions. `:cd` is gone. A snippet
+  logs stay readable with `jq`; start new sessions. A profile at another
+  endpoint or wire now continues a session. `:cd` is gone. A snippet
   named `instructions`, `compact`, or `resume` no longer replaces that prompt:
   until the config names its files in the field of that name, lh fails with
   `PromptSnippet`.
@@ -114,7 +115,7 @@ Providers:
   match. Cache reads and writes are logged from `prompt_tokens_details`.
   Claude's thinking comes back signed in `reasoning_details` and is sent back
   as it came, until an edit, a compaction, or new tools or instructions
-  change what came before it.
+  change what came before it; from then on its text goes as `reasoning`.
 - **Anthropic**: `https://api.anthropic.com/v1/messages` with `"wire":
   "anthropic_messages"`, tested offline only: not yet qualified with live
   requests. The key goes in `x-api-key`, beside
@@ -144,7 +145,12 @@ Providers:
   thinking included, until an edit, a compaction, or new tools or
   instructions change what came before it; from then on its thinking is left
   out, and the UI and the `attempt` record (`unsent_thinking`) say for how
-  many replies. A blank text block is not sent, since the API refuses it.
+  many replies. An edited reply keeps its leading thinking only while that
+  thinking is unchanged and no thinking came after its text. A blank text
+  block is not sent, since the API refuses it. Claude takes call IDs of up
+  to 64 letters, digits, `_` or `-` (not yet checked live). Any other ID, or
+  one starting with `lh_`, goes as `lh_` and the first 16 hex digits of its
+  SHA-256. The session keeps the original.
 - **OpenCode Go**: `https://opencode.ai/zen/go/v1/chat/completions`. Requests
   to `opencode.ai` add `x-opencode-session`, a hash of the session path, which
   the endpoint requires: without it, it answers 400 `MissingSessionID`. Go
@@ -183,8 +189,8 @@ Elsewhere `agents` is an ordinary directory name.
 Each part of an id is a directory name, not `.` or `..`, with no `\` or
 control character.
 `--prompt` or `--prompt-file` sends a first prompt as the UI starts, as if
-typed. `--profile` and `--effort` apply to the session opened; `--model` only
-to a new one, as a session keeps its model.
+typed. `--profile`, `--model` and `--effort` apply to the session opened, as a
+switch does.
 
 The UI runs inline, like a shell: finished output goes to the terminal's own
 scrollback and only the prompt and one status line are redrawn. Replies are
@@ -310,7 +316,7 @@ holds 64 prompts, 256 KiB in all.
 | --- | --- |
 | `:new [TEXT]` | Start a new session in this session's directory, with the config read anew, optionally named TEXT |
 | `:name [TEXT]` | Name this session (the whole rest of the line), or clear the name |
-| `:profile [TEXT]` | Switch profile, the current one too, applying the config as it is now; or list them with what each does to the cache; hidden ones are only counted (`+N hidden`), except the current one |
+| `:profile [TEXT]` | Switch profile, the current one too, applying the config as it is now; or list them with what each does to the cache; hidden ones are left out, except the current one |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
 | `:resume [N\|ID]` | Open session N of the list, or the one with this id, as it began and with the profile it used last; or list the 64 newest (`N name id date cwd profile`) |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
@@ -362,53 +368,57 @@ and checks it like a `view` file. A user block may hold only files. Files do
 not move between messages, and a message holds a file once.
 
 Unchanged messages are kept exactly, so the provider's cache still matches up
-to the first change; replies after it no longer send their chat
-`reasoning_details` (see Sessions). A changed result is marked `edited`.
-Responses and Claude thinking is shown as its summary, or empty when hidden:
-keep or delete it, but it cannot be changed. Once saved, a note says from how
-many replies thinking is no longer sent. A mistake reopens the text with the problem on top; text without
-blocks, or saved again unchanged, is discarded. During a turn, or before the
-first, Esc opens only the prompt; a turn goes on while the editor or pager is
-open, and what it did shows once it closes.
+to the first change; replies after it no longer send the provider's signed
+copy of their thinking (see Sessions). A changed result is marked `edited`.
+Thinking can be changed on every wire; thinking the provider hid shows as an
+empty block, `hidden by the provider`. Changed thinking goes as text on the
+chat wire; Responses and Claude take thinking only as the provider's own
+copy, so they leave it out until the change is undone. Once saved, a note
+says from how many replies thinking is no longer sent. A mistake reopens the
+text with the problem on top; text without blocks, or saved again unchanged,
+is discarded. During a turn, or before the first, Esc opens only the prompt; a
+turn goes on while the editor or pager is open, and what it did shows once it
+closes.
 
-A session keeps its frame: what every request carries besides the messages
--- the model, effort, `max_tokens`, instructions, tool descriptions,
-`extra_body`, and `cache_ttl`. It is recorded as the session starts, and again
-only when you change it: `:profile` (the current one too) applies the config
-whole, while `:effort` and the system block edited with Esc change only their
-own field, over the newest frame in the log, so a config edit still waits and
-what another view recorded stays. Until applied, a changed config changes no
-request, and each turn warns `config changed: :profile P applies it (changes
-model, instructions; re-reads ~N tokens, ~$X)`, naming the frame's fields it
-changes. Applying it replaces instructions edited with Esc, and says so. The
-rest of the config applies at each turn (see the table under
-[Configuration](#configuration)). The endpoint and wire hold the
-conversation: a profile with others starts a new session, and a session whose
-config no longer matches them fails (`SessionConfigMismatch`). `:profile`
-lists each profile that is not hidden, and the current one, with what switching
-does: `keeps cache`; `changes FIELDS; re-reads ~N tokens, ~$X` when the model,
-instructions, or tools change; `may re-read` when only effort or other fields
-do, as some providers key the cache on them; or `new session`. N is the last
-request's prompt tokens and $X their price at the profile's cache-write rate,
-else its input rate; rates price only the profile's own model. On the
-Responses wire, reasoning from another model is not sent back, and the note
-says so. The log records the profile and effort, and `:profile` and `:effort`
-record them at once. A session whose profile the config no longer has opens
-unchanged, under the config's pick, with a note: it keeps its frame until
-`:profile` applies one.
-The next start
-remembers them from the newest of the 16 most recently written sessions that
-has any; none means no memory. `default` in the config always wins over it. A
+A session keeps its frame: where every request goes and what it carries besides
+the messages -- the endpoint, wire, model, effort, `max_tokens`, instructions,
+tool descriptions, `extra_body`, and `cache_ttl`. It is recorded as the session
+starts, and again only when you change it: `:profile` (the current one too)
+applies the config whole, while `:effort` and the system block edited with Esc
+change only their own field, over the newest frame in the log, so a config edit
+still waits and what another view recorded stays. Until applied, a changed
+config changes no request, and each turn warns `config changed: :profile P
+applies it (changes model, instructions; re-reads ~N tokens, ~$X)`, naming the
+frame's fields it changes. Applying it replaces instructions edited with Esc,
+and says so. The rest of the config applies at each turn (see the table under
+[Configuration](#configuration)). A profile at another endpoint or wire
+continues the session: the next request sends the whole conversation, reasoning
+and tool output included, to the new provider. `:compact` first sends less. The
+key is the profile's, so a turn fails (`EndpointChanged`) while the config's
+endpoint differs from the frame's, until applied. Once the session has a turn,
+`:profile` lists each profile that is not hidden, and the current one, with what
+switching does: `keeps cache`; `changes FIELDS; re-reads ~N tokens, ~$X` when
+the endpoint, wire, model, instructions, or tools change; `may re-read` when
+only effort or other fields do, as some providers key the cache on them. N is
+the last request's prompt tokens and $X their price at the profile's cache-write
+rate, else its input rate; rates price only the profile's own model. A change
+that leaves more reasoning unsent adds `drops reasoning` to the note: Responses
+and Claude take reasoning only in their own copy, from the same endpoint and
+wire and, except on Claude, the same model. The log records the profile and
+effort, and `:profile` and `:effort` record them at once. A session whose
+profile the config no longer has opens unchanged, under the config's pick, with
+a note: it keeps its frame until `:profile` applies one. The next start
+remembers them from the newest of the 16 most recently written sessions that has
+any; none means no memory. `default` in the config always wins over it. A
 remembered profile only takes effect where a config is ambiguous — no default
 and several profiles — and one the config no longer has, or one hidden, is
 ignored. A new session starts where lh was launched, or in the config's `cwd`,
 and keeps that directory, even when the config's `cwd` changes later. To work
 elsewhere, `cd` in a command, which lasts only that command, or start a new
-session. Resuming
-shows a call a stopped process left without a result as `no result`; the next
-turn records it as `interrupted`.
-Old sessions stay on disk. A `$HOME` or system fact the model needs is a
-snippet or an instruction, never injected.
+session. Resuming shows a call a stopped process left without a result as
+`no result`; the next turn records it as `interrupted`. Old sessions stay on
+disk. A `$HOME` or system fact the model needs is a snippet or an instruction,
+never injected.
 
 A command that asks shows the exact command, `environment`, timeout, the
 name and size of its `input`, and the rule that asked above the prompt, and
@@ -447,8 +457,9 @@ lh run --config examples/config.json --session ./s1 --prompt "And now?" --json
   request, and each turn warns `config changed: --profile P applies it (...)`.
   `--profile`, `--model`, or `--effort` on an existing session applies the
   config: the session records it, and stderr says what that changes and
-  costs, as `lh: profile P: changes model; re-reads ~N tokens, ~$X`. Only a changed endpoint or wire fails
-  (`SessionConfigMismatch`), without writing. The rest of the config is read
+  costs, as `lh: profile P: changes model; re-reads ~N tokens, ~$X`. Another
+  endpoint or wire applies the same way; until then a changed endpoint fails
+  (`EndpointChanged`), without writing. The rest of the config is read
   at each run, under the profile the session used last; if the config no
   longer has it, `run` fails (`UnknownProfile`) until `--profile` names one.
   Recorded tools never rerun: a call left without a result by a stopped
@@ -642,6 +653,8 @@ keep them out of the `:profile` list, Tab completion, and the UI's own pick.
   picker lists children under their parent; open one to watch, approve,
   send, or stop it. While you drive it, the parent's messages to it are
   refused, and its status says how many you sent.
+- A child whose profile now has another endpoint does not start (`could not
+  start: EndpointChanged`) until `:profile` or `--profile` applies it.
 - A child's approvals reach you in the parent's window, one at a time in
   the order they came, labeled `child NAME`. Without the UI a child stops
   where it would ask, and `lh run` exits 4. A run that stops at its own
@@ -860,14 +873,15 @@ applies at each turn, so a tightened rule or a new key takes effect at once:
 
 | From the frame, until applied | From the config, at each turn |
 | --- | --- |
-| `model`, `reasoning_effort`, `max_tokens`, `instructions`, `extra_body`, `cache_ttl`, and the tools as described: `tool_descriptions`, with the facts lh adds from `media`, `mcp`, `agents`, `command_timeout_s`, and `command_descriptions` | `policy`, `environment`, `api_key_command`, the variables commands get, the limits and timeouts, `max_running_agents`, `retry_*`, `context_tokens`, `compact_threshold`, `command_output_bytes`, the network fields, `mcp_servers` and the servers a call may reach, `colors`, `notify`, the checks on a `view` file, `compact`, `resume`, `snippets` |
+| `endpoint`, `wire`, `model`, `reasoning_effort`, `max_tokens`, `instructions`, `extra_body`, `cache_ttl`, and the tools as described: `tool_descriptions`, with the facts lh adds from `media`, `mcp`, `agents`, `command_timeout_s`, and `command_descriptions` | `policy`, `environment`, `api_key_command`, the variables commands get, the limits and timeouts, `max_running_agents`, `retry_*`, `context_tokens`, `compact_threshold`, `command_output_bytes`, the network fields, `mcp_servers` and the servers a call may reach, `colors`, `notify`, the checks on a `view` file, `compact`, `resume`, `snippets` |
 
 The tool text keeps the default time limit and the server names from when the
 frame was made, until applied. The limit a call gets, and the servers it may
 reach, follow the config at each turn.
 
-`endpoint` and `wire` belong to the session and must not change. The UI reads
-the config before each turn; `lh run` on each run.
+A changed `endpoint` fails each turn (`EndpointChanged`) until applied: the
+key goes only to its profile's endpoint. The UI reads the config before each
+turn; `lh run` on each run.
 
 An endpoint is an ASCII URL without a user name or fragment, sent as written.
 With `proxy_env`, each variable is read in lowercase, then uppercase. A proxy
@@ -1099,32 +1113,31 @@ crash cut short stays in the conversation as it was; Esc can delete it.
 
 ## Sessions
 
-A session is a private directory (`$XDG_STATE_HOME/lh/sessions/` in the UI)
-with one append-only log, `conversation.jsonl`, and output files. A session
-runs one turn at a time, in whichever lh starts it; another writer, such as
-`lh run --session` during that turn, fails with `SessionBusy` at once, without
-waiting. Readers take no lock and read only whole lines, so `:resume` lists
-and opens a session even during a turn. Every UI that shows a session follows
-its log: what another lh appends shows up within about 100 ms while idle, and
-its frame, `name`, `profile`, and `effort` are taken too, with a note; a
-profile this config lacks, or one with another endpoint, is noted and the
-current one kept. A UI records only the settings changed in it, over the
-newest in the log, so it never undoes another's. A log that cannot be read,
-or has vanished, is noted once; a prompt is still checked against the length
-last read. A prompt, or `:rewind`, sent before the UI showed what changed
-fails with `SessionChanged`, so a turn never answers what you did not see; a
-prompt sent during another lh's turn fails with `SessionBusy`. A refused
-prompt goes back to the prompt, unshown. Approvals and Ctrl-C belong to the lh
-running the turn. The log's first line is `{"type":"session","version":8,...}`:
-the `endpoint`, `wire`, `cwd`, and `created_ms`. Every later line is a record,
-and a `frame` comes before any other:
+A session is a private directory (`$XDG_STATE_HOME/lh/sessions/` in the UI) with
+one append-only log, `conversation.jsonl`, and output files. A session runs one
+turn at a time, in whichever lh starts it; another writer, such as `lh run
+--session` during that turn, fails with `SessionBusy` at once, without waiting.
+Readers take no lock and read only whole lines, so `:resume` lists and opens a
+session even during a turn. Every UI that shows a session follows its log: what
+another lh appends shows up within about 100 ms while idle, and its frame,
+`name`, `profile`, and `effort` are taken too, with a note; a profile this
+config lacks is noted and the current one kept. A UI records only the settings
+changed in it, over the newest in the log, so it never undoes another's. A log
+that cannot be read, or has vanished, is noted once; a prompt is still checked
+against the length last read. A prompt, or `:rewind`, sent before the UI showed
+what changed fails with `SessionChanged`, so a turn never answers what you did
+not see; a prompt sent during another lh's turn fails with `SessionBusy`. A
+refused prompt goes back to the prompt, unshown. Approvals and Ctrl-C belong to
+the lh running the turn. The log's first line is
+`{"type":"session","version":9,...}`: the `cwd` and `created_ms`. Every later
+line is a record, and a `frame` comes before any other:
 
 | Record | Fields |
 | --- | --- |
 | `message` | `message`, as above |
 | `policy` | `tool_call_id`, `command` (or `mcp`: `server`, `tool`, `arguments`; or `agent`: the child's profile), `decision`, `rule` (its number, when one decided), `approval`: written before the call runs or is skipped |
 | `edit` | `messages`: the conversation as the user rewrote it |
-| `frame` | `model`, `effort`, `max_tokens`, `instructions`, `tools`, `extra_body`, `cache_ttl`: what every request after it carries besides the messages |
+| `frame` | `endpoint`, `wire`, `model`, `effort`, `max_tokens`, `instructions`, `tools`, `extra_body`, `cache_ttl`: where every request after it goes and what it carries besides the messages |
 | `settings` | `name`, `profile`, `effort`: what `:name`, `:profile`, or `:effort` changed |
 | `started` | `at_ms` (Unix milliseconds): a turn begins; turns are counted from 1 across runs |
 | `attempt` | `attempt`, `http_status`, `error`, `bytes`, `ms`, `retry_ms`, `output_ms`, `answer_ms`, `usage`, `timings`, `body_sha256`, `unsent_thinking` (replies whose thinking the request left out, when any), `cost_usd_estimate` (the cost at the profile's rates, when the provider gave none and the profile's model is the frame's) |
@@ -1142,18 +1155,33 @@ that fails changes nothing. An `attempt` or `done` must fall inside a turn. Othe
 migrated. A failed write blocks further writes. Logs are not fsynced, so an
 `interrupted` result does not prove a command did not run. A record never holds
 a key, a provider's error body, or a header other than the `request-id` of a
-failure. Chat reasoning is stored as text; a provider's `reasoning_details` of
-a `reasoning.` type are stored whole, their streamed pieces joined by index and
+failure. A reply's `reasoning` is its readable thinking on every wire: chat's
+trace, Claude's thinking, or Responses' summary (its reasoning text when there
+is no summary), none when hidden. Its `provider_state` is the provider's own
+copy, `output`. It also records where it came from: `endpoint`, `wire`,
+`model`, and `prefix` (the hash below). It is sent back only to the same
+endpoint and wire and, except on Claude, the same model, and only while
+`reasoning`, the text, and the calls still say what it does; else the reply
+goes as its text, reasoning, and calls, and Responses and Claude, which take
+reasoning only in their own copy, leave it out. Reasoning that a Responses or
+Claude request cannot send (thinking you typed in, a reply from another wire, a
+copy that no longer matches) counts in `unsent_thinking` on every request, and
+the UI notes the count when it rises. A provider's `reasoning_details` of a
+`reasoning.` type are stored whole, their streamed pieces joined by index and
 type, with a hash of all the request sent before them. They are sent back in
-place of the text while that hash still matches, as signed thinking requires.
-Once an edit, a compaction, or new tools or instructions change what came
-before a reply, its reasoning is not sent at all. Details of any other type
-(not `reasoning.`) are skipped: not kept, not sent back. An edited chat reply
-keeps only the text. Responses items, hidden reasoning included, are stored and
-sent back unchanged; an edited reply keeps only its reasoning items. Claude's
-content blocks are stored whole with the same hash, and its thinking follows the
-same rule as `reasoning_details`; an edited reply keeps only its leading
-thinking. Its `usage` adds `cache_write_1h_tokens`, the writes kept for an hour.
+place of the text while that hash still matches, as signed thinking requires;
+once an edit, a compaction, or new tools or instructions change what came
+before a reply, its text goes instead. Details of any other type (not
+`reasoning.`) are skipped: not kept, not sent back. An edited chat reply keeps
+its text and reasoning, without details. Responses items, hidden reasoning
+included, are stored and sent back unchanged; an edited reply keeps only its
+reasoning items. Claude's content blocks are stored whole with the same hash.
+Its thinking goes back while that hash still matches; after a change to what
+came before, it is left out, not sent as text, since the API would refuse it.
+An edited reply keeps only its leading thinking blocks, so after an edit the
+provider's copy of thinking that came after its text is gone; its `reasoning`
+text stays. Its `usage` adds
+`cache_write_1h_tokens`, the writes kept for an hour.
 Sessions are never deleted automatically. The `:resume` list reads only the
 first line and the end of each log.
 

@@ -560,15 +560,7 @@ impl State {
             Role::Assistant => {
                 let replayed = !self.streamed;
                 let closed = self.close_thought();
-                let summary = message
-                    .provider_state
-                    .as_ref()
-                    .and_then(crate::wire::summary);
-                let trace = message
-                    .reasoning
-                    .as_deref()
-                    .or(summary.as_deref())
-                    .filter(|r| !r.is_empty());
+                let trace = message.reasoning.as_deref().filter(|r| !r.is_empty());
                 if self.replaying {
                     // The whole trace replaces what a partial stream left,
                     // on request; else the line that marks the work, which
@@ -1165,8 +1157,7 @@ impl State {
             self.note("the conversation holds files: Esc removes them");
         }
     }
-    /// Says when more replies' thinking is left out of requests than before:
-    /// history before them changed, so the provider would refuse it.
+    /// Says when more replies' reasoning is left out of requests than before.
     pub fn unsent(&mut self, count: usize) {
         if count > self.unsent {
             self.close_thought();
@@ -1175,9 +1166,7 @@ impl State {
                 1 => "1 reply".into(),
                 _ => format!("{count} replies"),
             };
-            self.note(&format!(
-                "thinking from {replies} is no longer sent: earlier history changed"
-            ));
+            self.note(&format!("thinking from {replies} is no longer sent"));
         }
         self.unsent = count;
     }
@@ -2432,8 +2421,8 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "thinking from 1 reply is no longer sent: earlier history changed",
-                "thinking from 3 replies is no longer sent: earlier history changed",
+                "thinking from 1 reply is no longer sent",
+                "thinking from 3 replies is no longer sent",
             ]
         );
     }

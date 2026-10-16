@@ -53,10 +53,10 @@ must justify its code, context, and maintenance cost.
   (`frame`, `started`, `attempt`, `done`, `settings`), read by people and
   agents with `jq`; `--json` prints the same records. Totals are folds over
   it, never stored. It never holds a key, a provider's error body, or a header
-  but a failure's request ID. What the model sees is fixed by the log: the header
-  fixes the endpoint and wire, and every request carries the newest `frame`
-  (model, effort, `max_tokens`, instructions, tools, `extra_body`,
-  `cache_ttl`), written when a session starts and only on an explicit change:
+  but a failure's request ID. What the model sees is fixed by the log: every
+  request goes as the newest `frame` says (endpoint, wire, model, effort,
+  `max_tokens`, instructions, tools, `extra_body`, `cache_ttl`), written
+  when a session starts and only on an explicit change:
   a profile switch, `:effort`, an edit of the instructions, or applying a
   changed config. How commands run follows the config each turn: rules,
   environment, key, limits, timeouts, retries, and compaction. Never let a

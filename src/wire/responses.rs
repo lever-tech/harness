@@ -1,5 +1,5 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
-use super::{Decode, Effort, ITEM_LIMIT, ModelResult, REPLAY_LIMIT, Replaced, bounded};
+use super::{Decode, Effort, ITEM_LIMIT, ModelResult, REPLAY_LIMIT, Replaced, Wire, bounded};
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     error::{Error, Result},
@@ -289,11 +289,16 @@ fn assemble(items: &[Value]) -> Result<Message> {
     if message.content.as_deref() == Some("") && message.tool_calls.is_empty() {
         return Err(Error::new("EmptyResponse"));
     }
-    message.provider_state = Some(Replay {
-        output: items.to_vec(),
-        prefix: None,
-        model: None,
-    });
+    let replay = Replay::new(Wire::OpenaiResponses, items.to_vec());
+    message.reasoning = summary(&replay).filter(|text| !text.is_empty());
+    if message
+        .reasoning
+        .as_ref()
+        .is_some_and(|text| text.len() > conversation::TEXT_LIMIT)
+    {
+        return Err(Error::new("ResponseLimit"));
+    }
+    message.provider_state = Some(replay);
     Ok(message)
 }
 /// The request body without `extra_body`, which the caller merges.
@@ -314,16 +319,13 @@ pub fn request(
     for message in messages {
         validate_replay(message)?;
         let state = message.provider_state.as_ref();
-        let output: Vec<Value> = (state.iter().flat_map(|r| &r.output))
-            .filter(|item| !foreign(message, model) || item["type"] != "reasoning")
-            .cloned()
-            .collect();
+        let output = state.map_or(&[][..], |replay| replay.output.as_slice());
         match message.role {
             // The provider's own items, exactly as they came.
-            _ if !only_reasoning(&output) => input.extend(output),
+            _ if !only_reasoning(output) => input.extend(output.iter().cloned()),
             Role::Assistant => {
                 // Kept reasoning of an edited reply, then the reply itself.
-                input.extend(output);
+                input.extend(output.iter().cloned());
                 if message.content.as_deref().is_some_and(|c| !c.is_empty()) {
                     input.push(
                         json!({"type":"message","role":"assistant","content":message.content}),
@@ -383,13 +385,8 @@ fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) ->
 }
 
 /// A reply's state is the provider's items, which must say exactly what the
-/// message says, or after an edit only its reasoning items.
+/// message's text and calls say, or after an edit only its reasoning items.
 pub fn validate_replay(message: &Message) -> Result<()> {
-    // Chat-format reasoning never belongs to a Responses conversation; the
-    // Responses wire keeps it inside the opaque replay item.
-    if message.reasoning.is_some() {
-        return Err(Error::new("IncompatibleContinuation"));
-    }
     let Some(replay) = &message.provider_state else {
         return Ok(());
     };
@@ -408,27 +405,12 @@ pub fn validate_replay(message: &Message) -> Result<()> {
     }
     Ok(())
 }
-/// Whether `message` holds reasoning another model than `model` wrote,
-/// which is never sent.
-fn foreign(message: &Message, model: &str) -> bool {
-    let state = message.provider_state.as_ref();
-    let writer = state.and_then(|r| r.model.as_deref());
-    writer.is_some_and(|writer| writer != model)
-}
-/// The replies whose reasoning `request` leaves out, as `model` did not
-/// write it.
-pub fn unsent(model: &str, messages: &[Message]) -> usize {
-    let reasoned = |m: &&Message| summary(m.provider_state.as_ref().unwrap()).is_some();
-    (messages.iter())
-        .filter(|m| foreign(m, model))
-        .filter(reasoned)
-        .count()
-}
 fn only_reasoning(items: &[Value]) -> bool {
     items.iter().all(|item| item["type"] == "reasoning")
 }
-/// The readable summary of a reply's reasoning: `None` without reasoning
-/// items, empty when the provider hid all of it.
+/// The readable reasoning of a reply: `None` without reasoning items, empty
+/// when the provider hid all of it. An item's summary says it; without one,
+/// the item's `reasoning_text` content does.
 pub fn summary(replay: &Replay) -> Option<String> {
     let items = replay.output.iter().filter(|i| i["type"] == "reasoning");
     let mut found = false;
@@ -436,12 +418,21 @@ pub fn summary(replay: &Replay) -> Option<String> {
     for item in items {
         found = true;
         let summary = item["summary"].as_array().map_or(&[][..], Vec::as_slice);
-        parts.extend(summary.iter().filter_map(|part| part["text"].as_str()));
+        match summary.is_empty() {
+            false => parts.extend(summary.iter().filter_map(|part| part["text"].as_str())),
+            true => {
+                let content = item["content"].as_array().map_or(&[][..], Vec::as_slice);
+                parts.extend(
+                    (content.iter())
+                        .filter(|part| part["type"] == "reasoning_text")
+                        .filter_map(|part| part["text"].as_str()),
+                );
+            }
+        }
     }
     found.then(|| parts.join("\n\n"))
 }
-/// The state of a reply whose text or calls were edited: only its reasoning
-/// items, which cannot be changed, or none.
+/// The state of an edited reply: only its reasoning items, or none.
 pub fn edited(replay: &Replay) -> Option<Replay> {
     let output: Vec<Value> = (replay.output.iter())
         .filter(|item| item["type"] == "reasoning")
@@ -449,8 +440,10 @@ pub fn edited(replay: &Replay) -> Option<Replay> {
         .collect();
     (!output.is_empty()).then(|| Replay {
         output,
-        prefix: None,
+        endpoint: replay.endpoint.clone(),
+        wire: replay.wire,
         model: replay.model.clone(),
+        prefix: None,
     })
 }
 
@@ -622,10 +615,13 @@ mod tests {
         let stream: String = values.iter().map(|v| format!("data: {v}\n\n")).collect();
         let mut d = Decoder::default();
         feed(&mut d, stream.as_bytes(), 64).unwrap();
-        let result = d.result().unwrap();
+        let mut result = d.result().unwrap();
         assert_eq!(d.shown().1, "why not");
         assert_eq!(result.message.content.as_deref(), Some("hello"));
-        let state = result.message.provider_state.clone().unwrap();
+        // Recorded as the model that wrote it, which alone reads it back.
+        let state = result.message.provider_state.as_mut().unwrap();
+        state.model = "test".into();
+        let state = state.clone();
         assert_eq!(summary(&state).as_deref(), Some("why not"));
         let body = request(
             "test",
@@ -671,11 +667,7 @@ mod tests {
         );
         // Hidden reasoning is still reasoning; a reply without any has none.
         let hidden = json!({"id":"r","type":"reasoning","summary":[],"encrypted_content":"x"});
-        let replay = |output| Replay {
-            output,
-            prefix: None,
-            model: None,
-        };
+        let replay = |output| Replay::new(Wire::OpenaiResponses, output);
         assert_eq!(summary(&replay(vec![hidden])).as_deref(), Some(""));
         assert_eq!(summary(&replay(vec![message.clone()])), None);
         assert!(edited(&replay(vec![message])).is_none());
@@ -709,11 +701,7 @@ mod tests {
         let stream: String = values.iter().map(|v| format!("data: {v}\n\n")).collect();
         let mut d = Decoder::default();
         feed(&mut d, stream.as_bytes(), 64).unwrap();
-        let replay = Replay {
-            output: vec![reasoning],
-            prefix: None,
-            model: None,
-        };
+        let replay = Replay::new(Wire::OpenaiResponses, vec![reasoning]);
         assert_eq!(d.shown().1, summary(&replay).unwrap());
     }
     #[test]

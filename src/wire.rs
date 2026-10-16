@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::BufRead;
+use std::{borrow::Cow, io::BufRead};
 
 /// Bytes of one reply's provider state.
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
@@ -76,25 +76,33 @@ pub struct Request {
     /// The `Prefix` hash of all it sends, where the wire checks thinking
     /// against one.
     pub prefix: Option<String>,
-    /// Replies whose thinking it leaves out, as history before them changed.
+    /// Replies whose reasoning this request leaves out: a seal that does not
+    /// go, or, on Claude, thinking after a changed prefix. Chat counts a reply
+    /// after a changed prefix only when it has no reasoning text, since the
+    /// text goes instead.
     pub unsent: usize,
 }
-impl Wire {
-    /// Checks a recorded message's provider state: Responses' output items,
-    /// chat's `reasoning_details`, or Claude's content blocks.
-    pub fn check(self, message: &Message) -> Result<()> {
-        match self {
-            Self::OpenaiResponses => responses::validate_replay(message),
-            Self::ChatCompletions => chat::validate_replay(message),
-            Self::AnthropicMessages => anthropic::validate_replay(message),
-        }
+/// Checks a recorded message's provider state, if it has one: Responses'
+/// output items, chat's `reasoning_details`, or Claude's content blocks, by
+/// the wire that wrote it.
+pub fn check(message: &Message) -> Result<()> {
+    let Some(replay) = &message.provider_state else {
+        return Ok(());
+    };
+    match replay.wire {
+        Wire::OpenaiResponses => responses::validate_replay(message),
+        Wire::ChatCompletions => chat::validate_replay(message),
+        Wire::AnthropicMessages => anthropic::validate_replay(message),
     }
-    /// The request body. `cache_key` routes every turn of a session to the
-    /// same prompt cache, where the wire has one; `cache_ttl` is how long
-    /// Claude keeps it.
+}
+impl Wire {
+    /// The request body to `endpoint`. `cache_key` routes every turn of a
+    /// session to the same prompt cache, where the wire has one; `cache_ttl`
+    /// is how long Claude keeps it.
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         self,
+        endpoint: &str,
         model: &str,
         tools: Vec<Value>,
         messages: &[Message],
@@ -104,24 +112,78 @@ impl Wire {
         cache_key: &str,
         cache_ttl: CacheTtl,
     ) -> Result<Request> {
-        Ok(match self {
+        // A seal that does not go is left out: the reply goes as its text,
+        // reasoning, and calls.
+        let sealed = |m: &Message| m.provider_state.is_some() && !self.seals(endpoint, model, m);
+        let unsent = self.unsent(endpoint, model, messages);
+        let messages: Cow<[Message]> = match messages.iter().any(sealed) {
+            false => Cow::Borrowed(messages),
+            true => (messages.iter().cloned())
+                .map(|mut m| {
+                    if sealed(&m) {
+                        m.provider_state = None;
+                    }
+                    m
+                })
+                .collect(),
+        };
+        let mut request = match self {
             Self::ChatCompletions => {
-                chat::request(model, tools, messages, urls, max_tokens, effort)?
+                chat::request(model, tools, &messages, urls, max_tokens, effort)?
             }
             Self::OpenaiResponses => {
                 let mut body =
-                    responses::request(model, tools, messages, urls, max_tokens, effort)?;
+                    responses::request(model, tools, &messages, urls, max_tokens, effort)?;
                 body["prompt_cache_key"] = cache_key.into();
                 Request {
                     body,
                     prefix: None,
-                    unsent: responses::unsent(model, messages),
+                    unsent: 0,
                 }
             }
             Self::AnthropicMessages => {
-                anthropic::request(model, tools, messages, urls, max_tokens, effort, cache_ttl)?
+                anthropic::request(model, tools, &messages, urls, max_tokens, effort, cache_ttl)?
             }
-        })
+        };
+        request.unsent += unsent;
+        Ok(request)
+    }
+    /// Whether `message`'s seal, the provider's own copy, goes in a request
+    /// to `endpoint` and `model`: only to the endpoint and wire that wrote it,
+    /// except on Claude only to the same model, only while the reasoning still
+    /// says what the seal does, and only while the seal still matches the
+    /// reply's text and calls (`check`). Claude's API keeps what another model
+    /// can read. Whether the prefix holds is checked as each wire builds the
+    /// request.
+    fn seals(self, endpoint: &str, model: &str, message: &Message) -> bool {
+        let Some(replay) = &message.provider_state else {
+            return false;
+        };
+        // Chat's details do not say their text; an edit clears them (`edited` gives none).
+        let said = (replay.wire == Self::ChatCompletions)
+            || summary(replay).unwrap_or_default() == message.reasoning.as_deref().unwrap_or("");
+        replay.endpoint == endpoint
+            && replay.wire == self
+            && (self == Self::AnthropicMessages || replay.model == model)
+            && said
+            && check(message).is_ok()
+    }
+    /// How many replies' reasoning a request to `endpoint` and `model` leaves
+    /// out. Responses and Claude send reasoning only in their own seal, so
+    /// every other reply with reasoning counts. Chat sends reasoning as text,
+    /// so only a sealed reply with no reasoning text counts.
+    pub fn unsent(self, endpoint: &str, model: &str, messages: &[Message]) -> usize {
+        let drops = |m: &Message| {
+            let sealed = (m.provider_state.as_ref())
+                .is_some_and(|r| r.wire == Self::ChatCompletions || summary(r).is_some());
+            match self {
+                Self::ChatCompletions => sealed && m.reasoning.is_none(),
+                _ => sealed || m.reasoning.is_some(),
+            }
+        };
+        (messages.iter())
+            .filter(|m| !self.seals(endpoint, model, m) && drops(m))
+            .count()
     }
     /// Body fields the harness writes itself: those of a request with every
     /// option set. `extra_body` may not replace them.
@@ -129,6 +191,7 @@ impl Wire {
         let effort = Some(Effort::High);
         let system = Message::text(Role::System, "-".into());
         let body = self.request(
+            "",
             "",
             vec![json!({})],
             &[system],
@@ -140,8 +203,8 @@ impl Wire {
         );
         body.is_ok_and(|request| request.body.get(key).is_some())
     }
-    /// The state an edited reply keeps: its reasoning, which cannot be
-    /// changed, where the wire keeps reasoning in its state.
+    /// The seal an edited reply keeps: its reasoning items, which go back
+    /// while the reasoning still says what they do. Chat keeps none.
     pub fn edited(self, replay: &Replay) -> Option<Replay> {
         match self {
             Self::ChatCompletions => None,
@@ -291,7 +354,7 @@ pub fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Call, CallKind, Function};
+    use crate::conversation::{Call, CallKind, Function, Status, ToolResult};
     use crate::error::Error;
     use crate::test_support::{Pieces, Rng, fuzz};
     use std::io::BufReader;
@@ -347,6 +410,7 @@ mod tests {
         ];
         let body = |wire: Wire| {
             let request = wire.request(
+                "http://127.0.0.1:1",
                 "m",
                 Vec::new(),
                 &messages,
@@ -383,10 +447,315 @@ mod tests {
         assert_eq!(claude[3]["content"][0]["tool_use_id"], "lh-wait-1");
     }
 
+    #[test]
+    fn provider_state_goes_back_only_to_where_it_came_from() {
+        let mut reply = Message::text(Role::Assistant, "answer".into());
+        reply.provider_state = Some(Replay {
+            endpoint: "https://a".into(),
+            model: "m".into(),
+            ..Replay::new(
+                Wire::OpenaiResponses,
+                vec![
+                    json!({"type":"reasoning","id":"r","summary":[],"encrypted_content":"x"}),
+                    json!({"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
+                ],
+            )
+        });
+        let messages = [Message::text(Role::User, "hi".into()), reply];
+        let request = |wire: Wire, endpoint: &str| {
+            let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
+            (wire.request(
+                endpoint,
+                "m",
+                Vec::new(),
+                &messages,
+                urls,
+                None,
+                None,
+                "",
+                ttl,
+            ))
+            .unwrap()
+        };
+        let sent = request(Wire::OpenaiResponses, "https://a");
+        assert_eq!(sent.body["input"][1]["type"], "reasoning");
+        assert_eq!(sent.unsent, 0);
+        // Elsewhere the reply goes as its text, without its reasoning.
+        let sent = request(Wire::OpenaiResponses, "https://b");
+        assert_eq!(sent.body["input"][1]["content"], "answer");
+        assert_eq!(sent.body["input"].as_array().unwrap().len(), 2);
+        assert_eq!(sent.unsent, 1);
+        let sent = request(Wire::ChatCompletions, "https://a");
+        assert_eq!(sent.body["messages"][1]["content"], "answer");
+        assert_eq!(sent.unsent, 1);
+    }
+
+    #[test]
+    fn a_recorded_state_is_checked_by_the_wire_that_wrote_it() {
+        let reply = |wire: Wire, output: Value| {
+            let mut message = Message::text(Role::Assistant, "answer".into());
+            message.provider_state = Some(Replay::new(wire, vec![output]));
+            message
+        };
+        let chat = reply(
+            Wire::ChatCompletions,
+            json!({"type":"reasoning.text","text":"t","signature":"s"}),
+        );
+        let responses = reply(
+            Wire::OpenaiResponses,
+            json!({"type":"reasoning","id":"r","summary":[],"encrypted_content":"x"}),
+        );
+        // Each state is checked as its own wire's.
+        assert!(super::check(&chat).is_ok());
+        assert!(super::check(&responses).is_ok());
+        // A state marked as Claude's is checked as Claude's, so a chat-shaped
+        // one fails.
+        let claude = reply(
+            Wire::AnthropicMessages,
+            json!({"type":"reasoning.text","text":"t","signature":"s"}),
+        );
+        assert!(super::check(&claude).is_err());
+        // Reasoning without a state is text, which any wire may send.
+        let mut thought = Message::text(Role::Assistant, "answer".into());
+        thought.reasoning = Some("t".into());
+        assert!(super::check(&thought).is_ok());
+    }
+
+    #[test]
+    fn a_seal_stays_with_its_wire_and_model() {
+        // A reply sealed by `wire` for model "m" on endpoint "https://a",
+        // after the prefix a turn of `wire` would send.
+        let sealed = |wire: Wire, output: Vec<Value>, reasoning: &str| {
+            let user = Message::text(Role::User, "hi".into());
+            let first = send_a(wire, std::slice::from_ref(&user));
+            let mut reply = Message::text(Role::Assistant, "answer".into());
+            reply.reasoning = Some(reasoning.into());
+            reply.provider_state = Some(Replay::new(wire, output));
+            record(&mut reply, &first);
+            vec![user, reply]
+        };
+        let send = |wire: Wire, model: &str, messages: &[Message]| {
+            let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
+            let request = wire.request(
+                "https://a",
+                model,
+                Vec::new(),
+                messages,
+                urls,
+                Some(64),
+                None,
+                "",
+                ttl,
+            );
+            request.unwrap().body
+        };
+        // Chat's details go back only to the model that wrote them. Another
+        // model on the same endpoint gets the reasoning text.
+        let details = json!({"type":"reasoning.text","text":"t","signature":"s"});
+        let chat = sealed(Wire::ChatCompletions, vec![details.clone()], "t");
+        let body = send(Wire::ChatCompletions, "m", &chat);
+        assert_eq!(body["messages"][1]["reasoning_details"], json!([details]));
+        let body = send(Wire::ChatCompletions, "n", &chat);
+        assert_eq!(body["messages"][1]["reasoning"], "t");
+        assert_eq!(body["messages"][1].get("reasoning_details"), None);
+        assert_eq!(Wire::ChatCompletions.unsent("https://a", "n", &chat), 0);
+        // Details with no reasoning text do not go to another model, so the
+        // reply counts as unsent there.
+        let mut textless = chat.clone();
+        textless[1].reasoning = None;
+        assert_eq!(Wire::ChatCompletions.unsent("https://a", "n", &textless), 1);
+        // Responses' seal goes to Responses only: Chat gets the reasoning
+        // text, and Claude gets neither the seal nor the text.
+        let responses = sealed(
+            Wire::OpenaiResponses,
+            vec![
+                json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"thinking"}],"encrypted_content":"opaque-synthetic-reasoning"}),
+                json!({"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
+            ],
+            "thinking",
+        );
+        let body = send(Wire::ChatCompletions, "m", &responses);
+        assert_eq!(body["messages"][1]["reasoning"], "thinking");
+        assert!(!body.to_string().contains("opaque-synthetic-reasoning"));
+        let body = send(Wire::AnthropicMessages, "m", &responses);
+        assert!(!body.to_string().contains("opaque-synthetic-reasoning"));
+        let body = send(Wire::OpenaiResponses, "m", &responses);
+        assert!(body.to_string().contains("opaque-synthetic-reasoning"));
+        // Claude's seal goes to Claude only: Responses gets neither the
+        // signature nor the thinking block.
+        let claude = sealed(
+            Wire::AnthropicMessages,
+            vec![
+                json!({"type":"thinking","thinking":"thought-synthetic","signature":"sig-synthetic"}),
+                json!({"type":"text","text":"answer"}),
+            ],
+            "thought-synthetic",
+        );
+        let body = send(Wire::OpenaiResponses, "m", &claude);
+        assert!(!body.to_string().contains("sig-synthetic"));
+        assert!(!body.to_string().contains("thought-synthetic"));
+        assert_eq!(Wire::OpenaiResponses.unsent("https://a", "m", &claude), 1);
+        let body = send(Wire::AnthropicMessages, "m", &claude);
+        assert!(body.to_string().contains("sig-synthetic"));
+    }
+
+    /// Sends `messages` to endpoint `https://a` and model `m`, as a turn does.
+    fn send_a(wire: Wire, messages: &[Message]) -> Request {
+        let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
+        wire.request(
+            "https://a",
+            "m",
+            Vec::new(),
+            messages,
+            urls,
+            Some(64),
+            None,
+            "key",
+            ttl,
+        )
+        .unwrap()
+    }
+    /// Records `message`'s state as sent to `https://a` and model `m`, with the
+    /// prefix `first` was sent after.
+    fn record(message: &mut Message, first: &Request) {
+        let state = message.provider_state.as_mut().unwrap();
+        (state.endpoint, state.model) = ("https://a".into(), "m".into());
+        state.prefix.clone_from(&first.prefix);
+    }
+    /// A Claude reply whose thinking comes before its text and after it.
+    fn interleaved() -> Message {
+        let thought = |text: &str, signature: &str| json!({"type":"thinking","thinking":text,"signature":signature});
+        let mut reply = Message::text(Role::Assistant, "answer".into());
+        reply.reasoning = Some("A\n\nB".into());
+        reply.provider_state = Some(Replay::new(
+            Wire::AnthropicMessages,
+            vec![
+                thought("A", "sa"),
+                json!({"type":"text","text":"answer"}),
+                thought("B", "sb"),
+            ],
+        ));
+        reply
+    }
+    #[test]
+    fn interleaved_claude_thinking_goes_back_only_while_unedited() {
+        let mut history = vec![
+            Message::text(Role::System, "rules".into()),
+            Message::text(Role::User, "go".into()),
+        ];
+        let first = send_a(Wire::AnthropicMessages, &history);
+        let mut reply = interleaved();
+        record(&mut reply, &first);
+        let output = reply.provider_state.as_ref().unwrap().output.clone();
+        let at = history.len();
+        history.push(reply);
+        history.push(Message::text(Role::User, "more".into()));
+        // Unedited, the whole reply goes back, thinking on both sides of its text.
+        let sent = send_a(Wire::AnthropicMessages, &history);
+        assert_eq!(sent.body["messages"][1]["content"], json!(output));
+        assert_eq!(sent.unsent, 0);
+        // Edited, only its leading thinking is kept. Its reasoning still says
+        // both, so that seal does not go: the text goes with no thinking.
+        let edited = (history[at].provider_state.as_ref())
+            .and_then(|state| Wire::AnthropicMessages.edited(state));
+        history[at].content = Some("better".into());
+        history[at].provider_state = edited;
+        let sent = send_a(Wire::AnthropicMessages, &history);
+        assert_eq!(
+            sent.body["messages"][1]["content"],
+            json!([{"type":"text","text":"better"}])
+        );
+        assert_eq!(sent.unsent, 1);
+    }
+    #[test]
+    fn a_seal_that_no_longer_matches_its_reply_is_left_out() {
+        let mut history = vec![
+            Message::text(Role::System, "rules".into()),
+            Message::text(Role::User, "go".into()),
+        ];
+        let first = send_a(Wire::AnthropicMessages, &history);
+        let mut reply = Message {
+            content: None,
+            tool_calls: vec![Call::shell("c1".into(), r#"{"command":"ls"}"#.into())],
+            reasoning: Some("A".into()),
+            ..Message::text(Role::Assistant, String::new())
+        };
+        reply.provider_state = Some(Replay::new(
+            Wire::AnthropicMessages,
+            vec![
+                json!({"type":"thinking","thinking":"A","signature":"sa"}),
+                json!({"type":"tool_use","id":"c1","name":"shell","input":{"command":"ls"}}),
+            ],
+        ));
+        record(&mut reply, &first);
+        history.push(reply);
+        history.push(Message::tool(
+            "c1".into(),
+            ToolResult::new(Status::Exited),
+            "out".into(),
+        ));
+        // The text changed without an edit, so the seal no longer matches the
+        // reply. The reply goes as its text and calls, with no thinking: no error.
+        history[2].content = Some("changed".into());
+        let sent = send_a(Wire::AnthropicMessages, &history);
+        let content = &sent.body["messages"][1]["content"];
+        assert_eq!(content[0], json!({"type":"text","text":"changed"}));
+        assert_eq!(content[1]["type"], "tool_use");
+        assert_eq!(content.as_array().unwrap().len(), 2);
+        assert_eq!(sent.unsent, 1);
+    }
+    #[test]
+    fn responses_reasoning_text_stands_for_reasoning_without_a_summary() {
+        let reasoning = json!({"id":"rs","type":"reasoning","summary":[],
+            "content":[{"type":"reasoning_text","text":"why not"}]});
+        let answer = json!({"id":"msg","type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"answer"}],"status":"completed"});
+        let events = [
+            json!({"type":"response.created","response":{"id":"resp"}}),
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"id":"rs","type":"reasoning","summary":[],"content":[]}}),
+            json!({"type":"response.reasoning_text.delta","item_id":"rs",
+                "output_index":0,"content_index":0,"delta":"why not"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+            json!({"type":"response.output_item.added","output_index":1,
+                "item":{"id":"msg","type":"message","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","item_id":"msg",
+                "output_index":1,"content_index":0,"delta":"answer"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":answer}),
+            json!({"type":"response.completed",
+                "response":{"id":"resp","status":"completed","output":[reasoning,answer]}}),
+        ];
+        let stream: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        let mut message = decoded(Wire::OpenaiResponses, stream.as_bytes());
+        assert_eq!(message.reasoning.as_deref(), Some("why not"));
+        let mut history = vec![
+            Message::text(Role::System, "rules".into()),
+            Message::text(Role::User, "go".into()),
+        ];
+        let first = send_a(Wire::OpenaiResponses, &history);
+        record(&mut message, &first);
+        history.push(message);
+        history.push(Message::text(Role::User, "more".into()));
+        // Unchanged, the reasoning item goes back as it came.
+        let sent = send_a(Wire::OpenaiResponses, &history);
+        assert_eq!(sent.body["input"][1], reasoning);
+        assert_eq!(sent.unsent, 0);
+        // Chat takes no seal, so the reasoning goes as its text.
+        let sent = send_a(Wire::ChatCompletions, &history);
+        assert_eq!(sent.body["messages"][2]["reasoning"], "why not");
+        assert_eq!(sent.body["messages"][2]["content"], "answer");
+        assert_eq!(sent.unsent, 0);
+    }
+
     /// What a random reply holds, streamed in pieces.
     struct Reply {
         text: Vec<String>,
         reasoning: Vec<String>,
+        /// Reasoning the provider hid: no text, only its own copy of it.
+        hidden: bool,
         /// Call ID and the pieces of its arguments.
         calls: Vec<(String, Vec<String>)>,
     }
@@ -410,12 +779,14 @@ mod tests {
         let mut reply = Reply {
             text: Vec::new(),
             reasoning: Vec::new(),
+            hidden: false,
             calls: Vec::new(),
         };
         if rng.chance(50) {
             let reasoning = text(rng);
             reply.reasoning = pieces(rng, &reasoning);
         }
+        reply.hidden = reply.reasoning.is_empty() && rng.chance(50);
         for index in 0..rng.below(3) {
             let arguments = json!({"command": text(rng)}).to_string();
             reply
@@ -457,6 +828,10 @@ mod tests {
         let mut values: Vec<_> = (reply.reasoning.iter())
             .map(|piece| delta(json!({"reasoning_content": piece})))
             .collect();
+        if reply.hidden {
+            let details = json!([{"type":"reasoning.encrypted","data":"opaque"}]);
+            values.push(delta(json!({"reasoning_details": details})));
+        }
         values.extend(
             reply
                 .text
@@ -502,16 +877,19 @@ mod tests {
                 .push(json!({"type":"response.output_item.done","output_index":index,"item":done}));
             items.push(done);
         };
-        if !reply.reasoning.is_empty() {
+        if !reply.reasoning.is_empty() || reply.hidden {
             let deltas = (reply.reasoning.iter())
                 .map(|piece| json!({"type":"response.reasoning_summary_text.delta","item_id":"rs","summary_index":0,"delta":piece}))
                 .collect();
-            let summary = [json!({"type":"summary_text","text":reply.reasoning.concat()})];
+            let summary: Vec<_> = (!reply.reasoning.is_empty())
+                .then(|| json!({"type":"summary_text","text":reply.reasoning.concat()}))
+                .into_iter()
+                .collect();
             item(
                 &mut values,
                 json!({"id":"rs","type":"reasoning","summary":[]}),
                 deltas,
-                json!({"id":"rs","type":"reasoning","summary":summary}),
+                json!({"id":"rs","type":"reasoning","summary":summary,"encrypted_content":"opaque"}),
             );
         }
         if !reply.text.is_empty() {
@@ -571,6 +949,10 @@ mod tests {
             deltas.push(json!({"type":"signature_delta","signature":"c2ln"}));
             let start = json!({"type":"thinking","thinking":"","signature":""});
             block(&mut values, start, deltas);
+        }
+        if reply.hidden {
+            let start = json!({"type":"redacted_thinking","data":"opaque"});
+            block(&mut values, start, Vec::new());
         }
         if !reply.text.is_empty() {
             let deltas = (reply.text.iter())
@@ -647,6 +1029,117 @@ mod tests {
         }
     }
 
+    /// `stream`'s reply, as the decoder of `wire` reads it.
+    fn decoded(wire: Wire, stream: &[u8]) -> Message {
+        fn read<D: Decode + Default>(stream: &[u8]) -> Message {
+            let mut decoder = D::default();
+            feed(&mut decoder, stream, 64).unwrap();
+            decoder.result().unwrap().message
+        }
+        match wire {
+            Wire::ChatCompletions => read::<chat::Decoder>(stream),
+            Wire::OpenaiResponses => read::<responses::Decoder>(stream),
+            Wire::AnthropicMessages => read::<anthropic::Decoder>(stream),
+        }
+    }
+    #[test]
+    fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
+        fuzz(300, |rng| {
+            let reply = reply(rng);
+            let reasoning = reply.reasoning.concat();
+            for wire in [
+                Wire::ChatCompletions,
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages,
+            ] {
+                let stream = match wire {
+                    Wire::ChatCompletions => chat(rng, &reply),
+                    Wire::OpenaiResponses => responses(rng, &reply),
+                    Wire::AnthropicMessages => anthropic(rng, &reply),
+                };
+                let send = |model: &str, messages: &[Message]| {
+                    let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
+                    let request = wire.request(
+                        "https://a",
+                        model,
+                        Vec::new(),
+                        messages,
+                        urls,
+                        Some(64),
+                        None,
+                        "key",
+                        ttl,
+                    );
+                    request.unwrap()
+                };
+                let mut history = vec![
+                    Message::text(Role::System, "rules".into()),
+                    Message::text(Role::User, "go".into()),
+                ];
+                let first = send("m", &history);
+                // Every wire stores the reasoning as text.
+                let mut message = decoded(wire, &stream);
+                let shown = (!reasoning.is_empty()).then_some(reasoning.as_str());
+                assert_eq!(message.reasoning.as_deref(), shown, "{wire:?}");
+                if let Some(state) = &mut message.provider_state {
+                    (state.endpoint, state.model) = ("https://a".into(), "m".into());
+                    state.prefix.clone_from(&first.prefix);
+                }
+                let at = history.len();
+                history.push(message);
+                for (id, _) in &reply.calls {
+                    let result = ToolResult::new(Status::Exited);
+                    history.push(Message::tool(id.clone(), result, "out".into()));
+                }
+                history.push(Message::text(Role::User, "more".into()));
+                // The next request extends the last byte for byte, and
+                // sends the reasoning back.
+                let next = send("m", &history);
+                let key = match wire {
+                    Wire::OpenaiResponses => "input",
+                    _ => "messages",
+                };
+                let (was, now) = (first.body[key].to_string(), next.body[key].to_string());
+                assert!(now.starts_with(&was[..was.len() - 1]), "{wire:?}");
+                let quoted = json!(reasoning).to_string();
+                assert!(now.contains(&quoted[1..quoted.len() - 1]), "{wire:?}");
+                assert_eq!(next.unsent, 0);
+                // Hidden reasoning goes back as the provider's own copy.
+                if reply.hidden {
+                    let marker = match wire {
+                        Wire::ChatCompletions => "reasoning.encrypted",
+                        Wire::OpenaiResponses => "encrypted_content",
+                        Wire::AnthropicMessages => "redacted_thinking",
+                    };
+                    assert!(now.contains(marker), "{wire:?}");
+                }
+                // Changed reasoning goes as chat's text, unless chat sends the
+                // reply's details, which hold while their prefix does. Responses
+                // and Claude take it only in their seal, which no longer says it.
+                history[at].reasoning = Some("changed".into());
+                let changed = send("m", &history);
+                let sent = changed.body.to_string().contains("changed");
+                let chat_text = wire == Wire::ChatCompletions && !reply.hidden;
+                let unsent = (wire != Wire::ChatCompletions) as usize;
+                assert_eq!((sent, changed.unsent), (chat_text, unsent), "{wire:?}");
+                // Changed back, the seal goes again.
+                history[at].reasoning = shown.map(Into::into);
+                assert_eq!(send("m", &history).body, next.body);
+                // Responses and chat's details go back only to the model that
+                // wrote them. Chat sends its text otherwise, so only a reply
+                // with details and no text is left out.
+                let other = send("other", &history);
+                let sealed = match wire {
+                    Wire::OpenaiResponses => !reasoning.is_empty() || reply.hidden,
+                    Wire::ChatCompletions => {
+                        history[at].provider_state.is_some() && reasoning.is_empty()
+                    }
+                    Wire::AnthropicMessages => false,
+                };
+                assert_eq!(other.unsent, sealed as usize, "{wire:?}");
+            }
+        });
+    }
     #[test]
     fn random_chat_replies_decode_whole_from_any_pieces() {
         fuzz(500, |rng| {
