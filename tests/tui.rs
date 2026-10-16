@@ -80,7 +80,6 @@ impl Pty {
             .args(args)
             .envs(env.iter().copied())
             .env("TERM", "xterm-256color")
-            .env("PAGER", "cat")
             // The editor is shell text that receives the file as `$1`.
             .env("VISUAL", "sh \"$HOME/editor.sh\"")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -152,16 +151,11 @@ impl Pty {
         loop {
             self.read();
             let frame = self.output.rsplit("\x1b[?25l").next().unwrap_or("");
+            // A running turn says so in its activity row.
             if frame.contains("\x1b[?25h")
-                && ![
-                    " · working",
-                    " · thinking",
-                    " · retrying",
-                    " · compacting",
-                    " · cancelling",
-                ]
-                .iter()
-                .any(|activity| find(frame, activity).is_some())
+                && !["ctrl-c cancels", "cancelling"]
+                    .iter()
+                    .any(|activity| find(frame, activity).is_some())
             {
                 self.mark = self.output.len();
                 return;
@@ -391,7 +385,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     tui.send(b"y");
     // Redraws repeat the first question until the call is done: match the
     // second one only after the line of the finished call.
-    tui.until(":tool 0 mkdir once");
+    tui.until("$ mkdir once");
     tui.until("? mkdir once");
     assert!(tmp.path().join("once").is_dir());
     assert!(path.join("tool-0.bin").is_file());
@@ -546,21 +540,15 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.send(b"\r");
     tui.until("› hello");
     tui.until("Checking.");
-    // The finished record leads with :tool, then its metadata, never output.
-    tui.until(":tool 0 sh -c 'for w in top");
+    // The finished call leads with `$`, then its metadata, never output.
+    tui.until("$ sh -c 'for w in top");
     tui.until("**plain reply**");
     // Each turn ends with its time, tokens, and cost.
     tui.until("s · 2k in, 200 out · ~$0.0024");
     tui.until("1.1k/10k ctx · ~$0.0024");
     tui.idle();
-    // Output is never printed to the chat; `:tool` pages the whole record.
+    // Output is never printed to the chat; it stays in the session's file.
     assert!(!tui.output.contains("top-row"));
-    tui.send(b":tool\r");
-    tui.until("command: sh -c 'for w in top");
-    tui.until("top-row");
-    // Bracketed paste comes back on with raw mode, once the pager is done.
-    tui.until("\x1b[?2004h");
-    tui.idle();
     // Esc edits the conversation and the prompt in $VISUAL; Enter sends.
     tui.send(b"\x1b");
     tui.until("from editor");

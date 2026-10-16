@@ -5,6 +5,7 @@ mod edit;
 mod input;
 mod line;
 mod palette;
+mod pick;
 mod prompt;
 mod snippet;
 mod state;
@@ -18,7 +19,7 @@ use crate::{
     cancel,
     clock::Clock,
     config::{self, Colors, Config, Paths},
-    error::{Error, Fact, Result, home},
+    error::{Error, Result, home},
     executor,
     file::{self, Directory},
     mcp::Servers,
@@ -31,6 +32,7 @@ use crate::{
 use command::Command;
 use input::{Code, Input, Key};
 use line::plural;
+use pick::{Item, Kind, Pick};
 use state::{Action, Meta, State};
 use std::{
     io::{self, Write},
@@ -41,7 +43,7 @@ use std::{
 use terminal::{Temp, Terminal, program, restore};
 use worker::{Message, Worker};
 
-/// Resumable sessions listed by `:resume`. Older ones are counted, not read.
+/// Sessions `:session` lists. Older ones are counted, not read.
 const SESSION_LIMIT: usize = 64;
 /// Stops a running snippet.
 const CTRL_C: Key = Key {
@@ -59,8 +61,6 @@ fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta 
         head.push(effort.label().into());
     }
     Meta {
-        profiles: cfg.profiles.clone(),
-        efforts: cfg.efforts().to_vec(),
         name: name.map(str::to_owned),
         // One status part: spaces, not the ` · ` between parts.
         head: head.join(" "),
@@ -155,7 +155,6 @@ struct Ui<'a> {
     follow: Option<session::Follow>,
     /// The log could not be read whole. Noted once; reads go on each tick.
     lost: bool,
-    listing: Vec<session::Listing>,
     state: State,
     worker: Option<Worker>,
     /// The MCP servers this session's turns started; they run until another
@@ -276,7 +275,6 @@ impl<'a> Ui<'a> {
             path: PathBuf::new(),
             follow: None,
             lost: false,
-            listing: Vec::new(),
             state: State::new(Meta::default(), clock.clone()),
             worker: None,
             servers: Arc::new(Servers::new(clock.clone())),
@@ -366,7 +364,13 @@ impl<'a> Ui<'a> {
                     }
                 },
             },
-            Action::Run(command) => return Ok(self.run(command, term)),
+            Action::Run(command) => return Ok(self.run(command, false, term)),
+            Action::Confirmed(command) => return Ok(self.run(command, true, term)),
+            Action::Pick(name, text) => {
+                if let Err(error) = self.choose(name, &text, false, false) {
+                    self.state.fail(&error);
+                }
+            }
             Action::Edit => self.edit(term),
             Action::Snippet(start, path, room) => {
                 let text = snippet::text(&path, room, || self.output(&path, room, term));
@@ -506,43 +510,29 @@ impl<'a> Ui<'a> {
         }
         Ok(changed)
     }
-    /// Run a `:` command. True to exit. Failures show in the status line.
-    fn run(&mut self, command: Command, term: &mut Terminal) -> bool {
+    /// Run a `:` command, `confirmed` once its cost was asked about. True to
+    /// exit. Failures show in the status line.
+    fn run(&mut self, command: Command, confirmed: bool, term: &mut Terminal) -> bool {
         if command.name == "q" {
             return true;
         }
-        if let Err(error) = self.command(command, term) {
+        if let Err(error) = self.command(command, confirmed) {
             self.state.fail(&error);
         }
         self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
         term.colors = self.colors();
         false
     }
-    fn command(&mut self, command: Command, term: &mut Terminal) -> Result<()> {
-        let number = command.number();
+    fn command(&mut self, command: Command, confirmed: bool) -> Result<()> {
         match (command.name, command.arg) {
             ("help", _) => self.state.note(command::HELP),
-            ("thinking", _) => {
-                self.state.reasoning ^= true;
-                let shown = if self.state.reasoning {
-                    "shown"
-                } else {
-                    "hidden"
-                };
-                self.state.note(&format!("thinking {shown}"));
+            (name @ ("profile" | "effort" | "session" | "rewind"), arg) => {
+                self.choose(name, arg.as_deref().unwrap_or(""), true, confirmed)?;
             }
-            ("profile", None) => self.profiles(),
-            ("effort", None) => self.efforts(),
-            ("effort", Some(value)) => self.set_effort(&value)?,
-            ("resume", None) => self.sessions()?,
-            ("tool", _) => self.page(number, term)?,
             ("name", arg) => self.set_name(arg.as_deref())?,
             // The rest change the session, which a turn holds.
             _ if self.worker.is_some() => return Err(Error::new("Busy")),
             ("new", name) => self.new_session(name)?,
-            ("profile", Some(name)) => self.switch(&name)?,
-            ("resume", Some(arg)) => self.resume(&arg)?,
-            ("rewind", _) => self.rewind(number.unwrap_or(1))?,
             ("compact", text) => {
                 // Like every command, not echoed: the turn shows its note.
                 self.state.begin();
@@ -552,10 +542,69 @@ impl<'a> Ui<'a> {
         }
         Ok(())
     }
-    /// The profiles, each marked with what switching to it does to this
-    /// session: keeps the provider's cache, or re-reads the conversation.
-    /// Hidden ones are left out, the current one aside.
-    fn profiles(&mut self) {
+    /// What `:name text` picks: the choice whose value it is, else the one
+    /// choice it matches. `run` acts on it; else it goes into the prompt.
+    /// Several, or none to fill in, open the list. Typed text that matches
+    /// none is acted on as it is: a hidden profile, an id in any case.
+    fn choose(&mut self, name: &'static str, text: &str, run: bool, confirmed: bool) -> Result<()> {
+        // A typed count is the count, never a match in a prompt's text.
+        if name == "rewind" && run && !text.is_empty() {
+            return self.apply(name, text, confirmed);
+        }
+        let items = self.choices(name)?;
+        let matches = Pick::new(Kind::Argument, "", items.clone(), text).matches();
+        let chosen = match items.iter().find(|item| item.value == text) {
+            Some(item) => Some(item.value.clone()),
+            None if text.is_empty() => None,
+            None => match matches[..] {
+                [one] => Some(items[one].value.clone()),
+                [] if run => Some(text.to_owned()),
+                _ => None,
+            },
+        };
+        match chosen {
+            Some(value) if run => self.apply(name, &value, confirmed),
+            Some(value) => {
+                self.state.prompt.set(format!(":{name} {value}"));
+                Ok(())
+            }
+            None => {
+                self.state.offer(name, text, items);
+                Ok(())
+            }
+        }
+    }
+    /// Act on `:name value`, `confirmed` once its cost was asked about.
+    fn apply(&mut self, name: &'static str, value: &str, confirmed: bool) -> Result<()> {
+        if name == "effort" {
+            return self.set_effort(value);
+        }
+        // The rest change the session, which a turn holds.
+        if self.worker.is_some() {
+            return Err(Error::new("Busy"));
+        }
+        match name {
+            "profile" => self.switch(value, confirmed),
+            "session" => self.resume(value),
+            _ => {
+                let count = value.parse().map_err(|_| Error::new("InvalidArgument"))?;
+                self.rewind(count)
+            }
+        }
+    }
+    /// The choices for `:name`'s argument, the current one marked.
+    fn choices(&mut self, name: &str) -> Result<Vec<Item>> {
+        match name {
+            "profile" => Ok(self.profiles()),
+            "effort" => Ok(self.efforts()),
+            "session" => self.sessions(),
+            _ => self.prompts(),
+        }
+    }
+    /// The profiles, each with its model and what switching to it does to
+    /// this session: keeps the provider's cache, or re-reads the
+    /// conversation. Hidden ones are left out, the current one aside.
+    fn profiles(&mut self) -> Vec<Item> {
         // Hand-added profiles appear without a restart.
         if let Ok(names) = Config::shown(self.config_path, &self.cfg.name) {
             self.cfg.profiles = names;
@@ -563,26 +612,37 @@ impl<'a> Ui<'a> {
         let history = session::history(&self.path, &cancel::CANCELLED);
         // Before the first turn there is nothing to keep.
         let history = history.ok().filter(|history| history.turns > 0);
-        for name in self.cfg.profiles.clone() {
-            let mark = match (self.next(&name), &history) {
-                (Err(error), _) => error.name().to_owned(),
-                (Ok((next, _)), Some(history)) => {
-                    turn::note(&next, history).unwrap_or("keeps cache".into())
+        let profiles = self.cfg.profiles.clone();
+        (profiles.into_iter())
+            .map(|name| {
+                let detail = match (self.next(&name), &history) {
+                    (Err(error), _) => error.name().to_owned(),
+                    (Ok((next, _)), Some(history)) => {
+                        let note = turn::note(&next, history);
+                        let note = note.unwrap_or("keeps cache".into());
+                        format!("{} · {note}", next.profile.model)
+                    }
+                    (Ok((next, _)), None) => next.profile.model,
+                };
+                Item {
+                    current: name == self.cfg.name,
+                    label: name.clone(),
+                    value: name,
+                    detail,
                 }
-                (Ok(_), None) => String::new(),
-            };
-            let text = match mark.is_empty() {
-                true => name.clone(),
-                false => format!("{name} · {mark}"),
-            };
-            self.state.item(name == self.cfg.name, &text);
-        }
+            })
+            .collect()
     }
-    fn efforts(&mut self) {
+    fn efforts(&self) -> Vec<Item> {
         let current = self.cfg.profile.reasoning_effort.unwrap_or(Effort::Default);
-        for effort in self.cfg.efforts() {
-            self.state.item(*effort == current, effort.label());
-        }
+        (self.cfg.efforts().iter())
+            .map(|effort| Item {
+                value: effort.label().into(),
+                label: effort.label().into(),
+                detail: String::new(),
+                current: *effort == current,
+            })
+            .collect()
     }
     /// The wire the next request goes to: the newest frame's, unless a whole
     /// frame of the config is still to be recorded, or there is none yet.
@@ -832,21 +892,36 @@ impl<'a> Ui<'a> {
         self.state.rewound(count, prompt);
         Ok(())
     }
-    /// Show a tool call's full record -- input, metadata, and output -- in the
-    /// pager. The output itself is never printed to the chat.
-    fn page(&mut self, number: Option<usize>, term: &mut Terminal) -> Result<()> {
-        let number = number
-            .or(self.state.last_tool)
-            .ok_or(Error::new("NoOutput"))?;
-        let output = self.path.join(session::artifact(number));
-        if !output.is_file() {
-            return Err(Error::new("NoOutput"));
+    /// The prompts `:rewind` can drop, newest first: N drops the last N.
+    fn prompts(&self) -> Result<Vec<Item>> {
+        let history = match session::history(&self.path, &cancel::CANCELLED) {
+            Err(error) if error.name() == "FileNotFound" => None,
+            read => Some(read?),
+        };
+        let typed = history
+            .iter()
+            .flat_map(|h| h.messages.iter())
+            .filter(|m| m.typed());
+        let mut items: Vec<Item> = typed
+            .map(|message| {
+                let text = message.content.as_deref().unwrap_or("");
+                let first = text.lines().next().unwrap_or("");
+                let more = if text.contains('\n') { " …" } else { "" };
+                Item {
+                    label: format!("{first}{more}"),
+                    ..Item::default()
+                }
+            })
+            .collect();
+        items.reverse();
+        for (index, item) in items.iter_mut().enumerate() {
+            item.value = (index + 1).to_string();
+            item.detail = format!("drops {}", plural(index + 1, "prompt"));
         }
-        let header = self.state.record(number).unwrap_or("").to_owned();
-        let bytes = crate::file::read(&output, crate::conversation::OUTPUT_LIMIT)?;
-        let temp = Temp::from_parts(&[header.as_bytes(), b"\n", &bytes])?;
-        let pager = program(&["PAGER"], "less");
-        self.lend(term, &pager, &temp.0, "PagerFailed")
+        if items.is_empty() {
+            return Err(Error::new("NothingToRewind"));
+        }
+        Ok(items)
     }
     /// The configuration `:profile name` makes: the profile read anew, in
     /// this directory, at this effort where it offers it; and the effort it
@@ -864,11 +939,21 @@ impl<'a> Ui<'a> {
     /// Re-read the configuration and adopt a profile, the current one too:
     /// its whole frame is recorded, so where requests go and what the model
     /// sees follow it. The working directory stays with the session.
-    fn switch(&mut self, name: &str) -> Result<()> {
+    /// A switch that costs something asks first, unless `confirmed`.
+    fn switch(&mut self, name: &str, confirmed: bool) -> Result<()> {
         let (next, dropped) = self.next(name)?;
         // Everything that can fail comes before anything changes.
         crate::file::directory(&next.cwd)?;
         let cache = self.cache(&next);
+        if let Some(cost) = cache.as_ref().filter(|_| !confirmed) {
+            let question = format!("profile {}: {cost}", next.name);
+            let command = Command {
+                name: "profile",
+                arg: Some(name.into()),
+            };
+            self.state.confirm(question, command);
+            return Ok(());
+        }
         if let Some(effort) = dropped {
             let label = effort.label();
             self.state
@@ -985,62 +1070,41 @@ impl<'a> Ui<'a> {
         let (cfg, _) = self.next(&self.cfg.name)?;
         self.open(cfg, fresh(self.sessions)?, name)
     }
-    fn sessions(&mut self) -> Result<()> {
+    /// The newest sessions: each its name, else its id, then its id, the day
+    /// it began, where, and its profile.
+    fn sessions(&self) -> Result<Vec<Item>> {
         let inventory = crate::file::missing(session::inventory(self.sessions, SESSION_LIMIT))?
             .ok_or(Error::new("NoSessions"))?;
         if inventory.entries.is_empty() {
             return Err(Error::new("NoSessions"));
         }
-        for (index, entry) in inventory.entries.iter().enumerate() {
-            // The name it was given, its id, the day it began, where, and
-            // its profile. A session never named shows `-`.
-            let settings = entry.settings.as_ref();
-            let name = settings.and_then(|s| s.name.as_deref());
-            let profile = settings.map_or("-", |s| s.profile.as_str());
-            let (name, date) = (name.unwrap_or("-"), line::date(entry.created_ms));
-            let text = format!(
-                "{:>2}  {name}  {}  {date}  {}  {profile}",
-                index + 1,
-                entry.id,
-                home(&entry.cwd),
-            );
-            self.state.item(entry.path == self.path, &text);
-        }
-        let mut more = Vec::new();
-        if inventory.hidden > 0 {
-            let sessions = plural(inventory.hidden, "older session");
-            more.push(format!("{sessions} not shown"));
-        }
-        if inventory.unavailable > 0 {
-            more.push(format!("{} unreadable", inventory.unavailable));
-        }
-        if !more.is_empty() {
-            self.state.note(&more.join(" · "));
-        }
-        self.listing = inventory.entries;
-        Ok(())
-    }
-    /// Open session N of the list, else the session with id `arg`. A row is
-    /// digits with no leading zero, so `01` is an id.
-    fn resume(&mut self, arg: &str) -> Result<()> {
-        let row = (arg.bytes().all(|b| b.is_ascii_digit()) && !arg.starts_with('0'))
-            .then(|| arg.parse::<usize>().ok())
-            .flatten();
-        let listed = row
-            .and_then(|row| row.checked_sub(1))
-            .and_then(|index| self.listing.get(index));
-        let path = match listed {
-            Some(listing) => listing.path.clone(),
-            None if !session::valid_id(arg) => return Err(Error::new("InvalidArgument")),
-            None => match session::find(self.sessions, arg) {
-                Some(path) => path,
-                None if row.is_some() => {
-                    let listed = self.listing.len().to_string();
-                    return Err(Error::new("UnknownSession").with(Fact::Detail("listed", listed)));
+        let items = (inventory.entries.iter())
+            .map(|entry| {
+                let settings = entry.settings.as_ref();
+                let name = settings.and_then(|s| s.name.clone());
+                let profile = settings.map_or("-", |s| s.profile.as_str());
+                let date = line::date(entry.created_ms);
+                let mut detail = vec![date, home(&entry.cwd), profile.to_owned()];
+                if name.is_some() {
+                    detail.insert(0, entry.id.clone());
                 }
-                None => return Err(Error::new("UnknownSession").path(&self.sessions.join(arg))),
-            },
-        };
+                Item {
+                    value: entry.id.clone(),
+                    label: name.unwrap_or_else(|| entry.id.clone()),
+                    detail: detail.join(" · "),
+                    current: entry.path == self.path,
+                }
+            })
+            .collect();
+        Ok(items)
+    }
+    /// Open the session with id `arg`, as typed in any case.
+    fn resume(&mut self, arg: &str) -> Result<()> {
+        if !session::valid_id(arg) {
+            return Err(Error::new("InvalidArgument"));
+        }
+        let path = session::find(self.sessions, arg)
+            .ok_or_else(|| Error::new("UnknownSession").path(&self.sessions.join(arg)))?;
         let cfg = turn::resume(self.config_path, &path, None, false)?;
         let cfg = cfg.ok_or_else(|| Error::new("UnknownSession").path(&path))?;
         self.open(cfg, path, None)
@@ -1303,6 +1367,33 @@ mod tests {
             let action = self.state.key(Key::new(Code::Enter));
             assert!(!self.act(action, &mut terminal::tests::quiet()).unwrap());
         }
+        /// Press one key and act on it.
+        fn press(&mut self, code: Code) {
+            let action = self.state.key(Key::new(code));
+            assert!(!self.act(action, &mut terminal::tests::quiet()).unwrap());
+        }
+        /// Say yes to the question waiting, and what that showed.
+        fn yes(&mut self) -> String {
+            assert!(self.state.question().is_some(), "no question waits");
+            self.press(Code::Char('y'));
+            self.shown()
+        }
+        /// `line`, which asks first, then what saying yes showed.
+        fn confirmed(&mut self, line: &str) -> String {
+            assert_eq!(
+                self.enter(line),
+                "",
+                "{line} asks before it changes anything"
+            );
+            self.yes()
+        }
+        /// `:command`'s list, closed again.
+        fn list(&mut self, line: &str) -> Vec<String> {
+            self.key(line);
+            let rows = self.state.listed().expect("a list");
+            self.press(Code::Esc);
+            rows
+        }
         /// `key`, then what it showed once the turn it started is over.
         fn enter(&mut self, line: &str) -> String {
             self.key(line);
@@ -1349,7 +1440,6 @@ mod tests {
         assert_eq!(ui.enter(":name parser"), "name parser\n");
         assert_eq!(ui.enter(":name .hidden"), "InvalidName");
         assert_eq!(ui.state.meta.name.as_deref(), Some("parser"));
-        assert_eq!(ui.enter(":thinking"), "thinking shown\n");
         assert!(!ui.path.exists());
         ui.enter("run it");
         let path = ui.path.clone();
@@ -1366,7 +1456,10 @@ mod tests {
         assert_eq!(settings(&path), expected);
         // Effort: listed, changed in place with what it costs the cache, and
         // back to the provider's own; each change records a frame.
-        assert_eq!(ui.enter(":effort"), "  default\n  low\n* high\n");
+        assert_eq!(
+            ui.list(":effort"),
+            ["3/3", "    default", "    low", "› * high"]
+        );
         assert_eq!(
             ui.enter(":effort low"),
             "effort low; may re-read ~1000 tokens\n"
@@ -1407,13 +1500,23 @@ mod tests {
         file["profiles"]["other"]["hidden"] = json!(true);
         crate::test_support::write(&config, file);
         let mut ui = Ui::test(&config, &sessions, None, None);
-        assert_eq!(ui.state.meta.profiles, ["far", "fixture"]);
         // Before the first turn a switch keeps or re-reads nothing.
-        assert_eq!(ui.enter(":profile"), "  far\n* fixture\n");
+        assert_eq!(
+            ui.list(":profile"),
+            ["2/2", "    far  far", "› * fixture  fixture"]
+        );
         assert!(ui.enter(":profile other").starts_with("profile other"));
         assert_eq!(ui.cfg.name, "other");
         // The current one is listed even while hidden.
-        assert_eq!(ui.enter(":profile"), "  far\n  fixture\n* other\n");
+        assert_eq!(
+            ui.list(":profile"),
+            [
+                "3/3",
+                "    far  far",
+                "    fixture  fixture",
+                "› * other  other"
+            ]
+        );
     }
 
     #[test]
@@ -1426,7 +1529,11 @@ mod tests {
             "wire": "anthropic_messages", "model": "claude", "max_tokens": 64});
         crate::test_support::write(&config, file.clone());
         let mut a = Ui::test(&config, &sessions, None, None);
-        a.enter(":profile claude");
+        assert_eq!(
+            a.enter(":profile claude"),
+            "profile claude\n",
+            "free before a turn"
+        );
         a.enter("one");
         let path = a.path.clone();
         // The config now runs chat, which takes `none`; the session still
@@ -1466,13 +1573,11 @@ mod tests {
         // Claude takes reasoning only with its own seal: the chat one is left out.
         let note = "changes endpoint, wire, model, effort, max_tokens, cache_ttl; \
                     re-reads ~1000 tokens; drops reasoning";
-        let listed = a.enter(":profile");
-        assert!(
-            listed.starts_with(&format!("  claude · {note}\n")),
-            "{listed}"
-        );
+        let listed = a.list(":profile");
+        assert_eq!(listed[1], format!("    claude  claude · {note}"));
+        assert_eq!(a.state.question(), None);
         assert_eq!(
-            a.enter(":profile claude"),
+            a.confirmed(":profile claude"),
             format!("profile claude; {note}\n")
         );
         a.enter("two");
@@ -1532,13 +1637,25 @@ mod tests {
         let first = ui.path.clone();
         // Each profile says what switching does to the provider's cache.
         assert_eq!(
-            ui.enter(":profile"),
-            "  far · changes endpoint, model, effort; re-reads ~1000 tokens\n\
-             * fixture · keeps cache\n  \
-             other · changes model, effort; re-reads ~1000 tokens, ~$0.002\n"
+            ui.list(":profile"),
+            [
+                "3/3",
+                "    far  far · changes endpoint, model, effort; re-reads ~1000 tokens",
+                "› * fixture  fixture · keeps cache",
+                "    other  other · changes model, effort; re-reads ~1000 tokens, ~$0.002",
+            ]
+        );
+        // A switch that costs asks first, with the cost; no keeps everything.
+        assert_eq!(ui.enter(":profile oth"), "", "a unique match is enough");
+        let question = "profile other: changes model, effort; re-reads ~1000 tokens, ~$0.002";
+        assert_eq!(ui.state.question(), Some(question));
+        ui.press(Code::Char('n'));
+        assert_eq!(
+            (ui.state.question(), ui.cfg.name.as_str()),
+            (None, "fixture")
         );
         // Another model at the same endpoint continues the session.
-        let shown = ui.enter(":profile other");
+        let shown = ui.confirmed(":profile other");
         let note = "profile other; changes model, effort; re-reads ~1000 tokens, ~$0.002\n";
         assert_eq!(shown, note);
         assert_eq!(ui.path, first);
@@ -1550,7 +1667,7 @@ mod tests {
             .collect();
         assert_eq!(estimates, [Value::Null, json!(0.003)]);
         // Another endpoint continues the session too.
-        let shown = ui.enter(":profile far");
+        let shown = ui.confirmed(":profile far");
         let note = "profile far; changes endpoint, model; re-reads ~1000 tokens\n";
         assert_eq!(shown, note);
         ui.enter("three");
@@ -1572,50 +1689,59 @@ mod tests {
         let date = line::date(crate::clock::TEST_START_MS);
         let (a, c) = (session_id(&sessions, &third), session_id(&sessions, &first));
         assert_eq!(
-            ui.enter(":resume"),
-            format!(
-                "*  1  planning  {a}  {date}  {root}  far\n   2  -  {c}  {date}  {root}  far\n"
-            )
+            ui.list(":session"),
+            [
+                "2/2".to_owned(),
+                format!("› * planning  {a} · {date} · {root} · far"),
+                format!("    {c}  {date} · {root} · far"),
+            ]
         );
-        assert_eq!(
-            ui.enter(":resume 3"),
-            "UnknownSession · listed 2\nUnknownSession"
-        );
+        // Several matches open the list, filtered.
+        ui.key(":session far");
+        assert_eq!(ui.state.prompt.text, ":session far");
+        assert_eq!(ui.state.listed().unwrap()[0], "2/2");
+        ui.press(Code::Esc);
         // A name given to an unsaved session stays with it.
         ui.enter(":new");
         ui.enter(":name stray");
         // Resuming brings back the recorded profile and name.
         ui.enter(":profile other");
         assert!(
-            ui.enter(":resume 2")
+            ui.enter(&format!(":session {c}"))
                 .ends_with(&format!("session {c} · {root}\n"))
         );
         assert_eq!((ui.name.as_deref(), ui.cfg.name.as_str()), (None, "far"));
-        // An id opens one too, as typed in any case.
-        ui.enter(":resume 1");
+        // A unique match opens, and an id as typed in any case.
+        ui.enter(":session plan");
+        assert_eq!(ui.path, third);
         assert!(
-            ui.enter(&format!(":resume {}", c.to_uppercase()))
+            ui.enter(&format!(":session {}", c.to_uppercase()))
                 .ends_with(&format!("session {c} · {root}\n"))
         );
         assert_eq!(ui.path, first);
-        let unknown = ui.enter(":resume zzzzzzzz");
+        let unknown = ui.enter(":session zzzzzzzz");
         assert!(
             unknown.starts_with("UnknownSession") && unknown.contains("zzzzzzzz"),
             "{unknown}"
         );
-        assert!(ui.enter(":resume 1").contains("four"));
+        // Enter on the list opens the choice.
+        ui.key(":session");
+        ui.press(Code::Up);
+        ui.press(Code::Enter);
+        assert!(ui.shown().contains("four"));
         assert_eq!(ui.name.as_deref(), Some("planning"));
         // The same profile again keeps the session, and its MCP servers;
         // every other session gets its own.
         let servers = Arc::downgrade(&ui.servers);
         assert_eq!(ui.enter(":profile far"), "profile far\n");
         assert!(servers.upgrade().is_some());
-        for (command, opened) in [(":new", "new session"), (":resume 2", "session")] {
+        let back = format!(":session {c}");
+        for (command, opened) in [(":new", "new session"), (back.as_str(), "session")] {
             let servers = Arc::downgrade(&ui.servers);
             assert!(ui.enter(command).contains(opened));
             assert!(servers.upgrade().is_none(), "{command} stops them");
         }
-        ui.enter(":resume 1");
+        ui.enter(":session planning");
         assert_eq!((&ui.path, count(&sessions)), (&third, 2));
         assert_eq!(settings(&first)["name"], Value::Null);
         // A name given as a session opens renames it, and the cost reads back.
@@ -1642,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_takes_a_row_number_or_an_id_and_never_a_padded_number() {
+    fn session_takes_an_id_whatever_it_looks_like() {
         let tmp = tempdir();
         let peer = Peer::start(vec![text("one"), text("two")]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
@@ -1652,27 +1778,25 @@ mod tests {
         Ui::test(&config, &sessions, Some(&padded), None).enter("one");
         let mut ui = Ui::test(&config, &sessions, Some(&three), None);
         ui.enter("two");
-        // Newest first: row 1 is `3`, row 2 is `01`.
-        let listed = ui.enter(":resume");
-        assert!(listed.starts_with("*  1  -  3  "), "{listed}");
-        // `01` is no row, so it is the id, not row 1.
-        let opened = ui.enter(":resume 01");
+        // Newest first, the current one marked and chosen.
+        let listed = ui.list(":session");
+        assert!(listed[1].starts_with("› * 3  "), "{listed:?}");
+        assert!(listed[2].starts_with("    01  "), "{listed:?}");
+        // An id is the session of that name, digits or not.
+        let opened = ui.enter(":session 01");
         assert!(
             opened.ends_with(&format!("session 01 · {root}\n")),
             "{opened}"
         );
         assert_eq!(ui.path, padded);
-        // A number with no row falls back to the directory of that name.
         assert!(
-            ui.enter(":resume 3")
+            ui.enter(":session 3")
                 .ends_with(&format!("session 3 · {root}\n"))
         );
         assert_eq!(ui.path, three);
-        assert!(ui.enter(":resume 2").contains("one"));
-        assert_eq!(ui.path, padded);
         // Anything that is not an id is refused as an argument.
-        assert!(ui.enter(":resume ..").starts_with("InvalidArgument"));
-        assert_eq!(ui.path, padded);
+        assert!(ui.enter(":session ..").starts_with("InvalidArgument"));
+        assert_eq!(ui.path, three);
     }
 
     #[test]
@@ -1713,7 +1837,7 @@ mod tests {
         assert_eq!(ui.enter(":name kept"), "name kept\n");
         // The same profile again applies it, in the same session.
         assert_eq!(
-            ui.enter(":profile fixture"),
+            ui.confirmed(":profile fixture"),
             "profile fixture; changes instructions; re-reads ~1000 tokens\n"
         );
         ui.enter("three");
@@ -1789,7 +1913,7 @@ mod tests {
         assert!(!shown.contains("config changed"), "{shown}");
         // Applying the config says what it changes, and that the edited
         // instructions give way.
-        let shown = a.enter(":profile fixture");
+        let shown = a.confirmed(":profile fixture");
         assert!(shown.contains("changes instructions;"), "{shown}");
         assert!(shown.contains("edited with Esc give way"), "{shown}");
         assert_eq!(newest(), (json!("default"), json!("changed rules\n")));
@@ -1880,7 +2004,7 @@ mod tests {
         // The last prompt, 1000 tokens, is past the tier: both the re-read
         // and the next attempt use its rates.
         assert_eq!(
-            ui.enter(":profile other"),
+            ui.confirmed(":profile other"),
             "profile other; changes model, effort; re-reads ~1000 tokens, ~$0.004\n"
         );
         ui.enter("two");
@@ -1911,7 +2035,7 @@ mod tests {
         file["profiles"]["other"]["model"] = json!("renamed");
         crate::test_support::write(&config, file);
         ui.enter("two");
-        ui.enter(":profile other");
+        ui.confirmed(":profile other");
         ui.enter("three");
         let estimates: Vec<_> = (log(&ui.path).iter())
             .filter(|r| r["type"] == "attempt")
@@ -1997,11 +2121,24 @@ mod tests {
         let mut ui = Ui::test(&config, &sessions, None, None);
         assert_eq!(ui.enter(":rewind"), "NothingToRewind");
         assert!(ui.enter(":compact").contains("NothingToCompact"));
-        ui.enter("alpha");
+        ui.enter("alpha 3");
         ui.enter("beta");
         // The last prompt and what followed go; the prompt holds it again.
         assert_eq!(
-            ui.enter(":rewind"),
+            ui.list(":rewind"),
+            [
+                "2/2",
+                "›   beta  drops 1 prompt",
+                "    alpha 3  drops 2 prompts"
+            ],
+            "newest first, each with what it drops"
+        );
+        // A count is never matched against the prompts' text.
+        assert_eq!(ui.enter(":rewind 3"), "NothingToRewind");
+        ui.key(":rewind");
+        ui.press(Code::Enter);
+        assert_eq!(
+            ui.shown(),
             "rewound 1 prompt; the model no longer sees them\n"
         );
         assert_eq!(ui.state.prompt.text, "beta");
@@ -2079,13 +2216,13 @@ mod tests {
         // During another's turn the picker lists the session and opens it,
         // and a prompt here is refused.
         let turn = session::Session::existing(&path).unwrap();
-        assert!(a.enter(":resume").starts_with("*  1  shared"));
-        assert!(a.enter(":resume 1").contains("four"));
+        assert!(a.list(":session")[1].starts_with("› * shared"));
+        assert!(a.enter(":session shared").contains("four"));
         assert!(a.enter("five").contains("failed: SessionBusy"));
         assert_eq!(a.state.prompt.text, "five");
         drop(turn);
         // An edit of its own is not shown again; another view says so.
-        a.enter(":rewind");
+        a.enter(":rewind 1");
         assert!(!a.follow());
         assert!(b.follow());
         assert!(b.shown().contains("edited"));
@@ -2174,7 +2311,7 @@ mod tests {
         // A change made here before this view read another's goes over it,
         // and a rewind of what it did not show is refused.
         b.enter(":effort low");
-        assert!(a.enter(":rewind").contains("SessionChanged"));
+        assert!(a.enter(":rewind 1").contains("SessionChanged"));
         a.enter(":name shared");
         let logged = settings(&path);
         assert_eq!(
