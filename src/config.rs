@@ -191,6 +191,9 @@ layer! {
     agents: Vec<String>,
     /// Children of this profile that may run at once.
     max_running_agents: Int<1, 64>,
+    /// Left out of what lh lists and picks on its own; naming it still
+    /// works. A profile's own.
+    hidden: bool,
     extra_body: Map<String, Value>,
     /// The system message: these files, joined byte for byte.
     instructions: Vec<PathBuf>,
@@ -603,7 +606,11 @@ fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
 #[derive(Clone)]
 pub struct Config {
     pub name: String,
+    /// The profiles lh offers, by name: all but the hidden ones, and the
+    /// current one.
     pub profiles: Vec<String>,
+    /// How many hidden profiles `profiles` leaves out.
+    pub hidden: usize,
     pub cwd: PathBuf,
     pub profile: Profile,
     /// The effort chosen over the profile's, if any.
@@ -633,18 +640,20 @@ impl Config {
 
     /// The names of the profiles in the file at `path`.
     pub fn names(path: &Path) -> Result<Vec<String>> {
-        let path = absolute(path)?;
-        let profiles = open(&path).map(|layer| layer.profiles.unwrap_or_default());
-        Ok(profiles
-            .map_err(|error| error.path(&path))?
-            .into_keys()
-            .collect())
+        Ok(profiles(path)?.into_keys().collect())
+    }
+
+    /// The names of the profiles in the file at `path` that lh offers, and
+    /// how many it hides. `current` is always offered.
+    pub fn shown(path: &Path, current: &str) -> Result<(Vec<String>, usize)> {
+        Ok(shown(&profiles(path)?, current))
     }
 
     /// The UI's start, where a file with no default and several profiles
-    /// still works: the profile used last applies, else the first by name.
-    /// Scripts keep the strict `load`, so a remembered name never changes
-    /// which model `run` uses.
+    /// still works: the profile used last applies, else the first by name
+    /// that is not hidden, or the first when all are. Scripts keep the
+    /// strict `load`, so a remembered name never changes which model `run`
+    /// uses.
     pub fn start(path: &Path, profile: Option<&str>, remembered: Option<&str>) -> Result<Self> {
         Self::read(path, profile, Fallback::Ui(remembered))
     }
@@ -667,7 +676,7 @@ impl Config {
         let base = base(path)?;
         let mut profiles = file.profiles.take().unwrap_or_default();
         let name = select(&profiles, file.default.as_deref(), profile, fallback)?;
-        let names = profiles.keys().cloned().collect();
+        let (names, hidden) = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
         let mut selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
         if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
@@ -697,6 +706,7 @@ impl Config {
         let config = Self {
             profile,
             profiles: names,
+            hidden,
             prompts: Prompts::read(&file)?,
             name,
             cwd,
@@ -895,6 +905,21 @@ fn acyclic(profiles: &BTreeMap<String, Layer>, file: &Layer) -> Result<()> {
     }
     Ok(())
 }
+/// The profiles in the file at `path`.
+fn profiles(path: &Path) -> Result<BTreeMap<String, Layer>> {
+    let path = absolute(path)?;
+    let profiles = open(&path).map(|layer| layer.profiles.unwrap_or_default());
+    profiles.map_err(|error| error.path(&path))
+}
+/// The names of `profiles` lh offers, `current` always, and how many it hides.
+fn shown(profiles: &BTreeMap<String, Layer>, current: &str) -> (Vec<String>, usize) {
+    let visible: Vec<String> = (profiles.iter())
+        .filter(|(name, profile)| name.as_str() == current || profile.hidden != Some(true))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let hidden = profiles.len() - visible.len();
+    (visible, hidden)
+}
 /// The default's layer, without its example profiles.
 fn builtin() -> Layer {
     let layer = json::document::<Layer>(&uncomment(DEFAULT.as_bytes()));
@@ -1075,7 +1100,12 @@ fn open(path: &Path) -> Result<Layer> {
     let bytes = read(path, LIMIT)?;
     let text = uncomment(&bytes);
     removed(&text).map_err(|error| error.path(path))?;
-    (json::document(&text)).map_err(|error| error.quote(&bytes).path(path))
+    let layer: Layer = (json::document(&text)).map_err(|error| error.quote(&bytes).path(path))?;
+    // Only a profile may set `hidden`.
+    if layer.hidden.is_some() {
+        return Err(Error::new("InvalidConfig").field("hidden").path(path));
+    }
+    Ok(layer)
 }
 /// A field lh no longer reads, in the file or a profile, fails by name with
 /// the field that replaced it. A file that does not parse is left to the
@@ -1142,6 +1172,7 @@ pub enum Fallback<'a> {
 }
 /// The profile named by `--profile`, else the file default, else the
 /// fallback: the only profile, or the UI's, or the file's first by name.
+/// The UI's own pick skips a hidden profile, unless all are.
 fn select(
     profiles: &BTreeMap<String, Layer>,
     default: Option<&str>,
@@ -1166,17 +1197,18 @@ fn select(
         return Ok(profiles.keys().next().unwrap().clone());
     }
     // No default, several profiles. The UI repeats the profile used last,
-    // when this file still offers it, else takes the first by name.
-    if let Fallback::Ui(remembered) = fallback
-        && let Some(name) =
-            remembered.filter(|name| valid_name(name) && profiles.contains_key(*name))
-    {
+    // when this file still offers it and it is not hidden, else takes the
+    // first by name that is not hidden (the first when all are).
+    let Fallback::Ui(remembered) = fallback else {
+        return Err(Error::new("MissingProfile"));
+    };
+    let offered = |name: &&str| profiles.get(*name).is_some_and(|p| p.hidden != Some(true));
+    if let Some(name) = remembered.filter(offered) {
         return Ok(name.to_owned());
     }
-    if matches!(fallback, Fallback::Ui(_)) {
-        return Ok(profiles.keys().next().expect("checked non-empty").clone());
-    }
-    Err(Error::new("MissingProfile"))
+    let mut names = profiles.keys().map(String::as_str);
+    let first = names.clone().find(offered).or(names.next());
+    Ok(first.expect("checked non-empty").to_owned())
 }
 
 /// URL shape shared by configuration endpoints and session headers.
@@ -1615,6 +1647,63 @@ mod tests {
     }
 
     #[test]
+    fn the_own_pick_skips_hidden_profiles_and_naming_one_works() {
+        let file = |hidden: &[&str]| {
+            let mut file = json!({"profiles": {}});
+            for name in ["a", "b", "c"] {
+                file["profiles"][name] = json!({"endpoint": "https://x.invalid/v1/chat/completions",
+                    "model": name, "hidden": hidden.contains(&name)});
+            }
+            file
+        };
+        let load = |hidden: &[&str], profile: Option<&str>, remembered: Option<&str>| {
+            let file = serde_json::from_value(file(hidden)).unwrap();
+            let path = Path::new("/tmp/config.json");
+            Config::merge(file, profile, Fallback::Ui(remembered), path).unwrap()
+        };
+        // Hidden, neither the first by name nor the one used last is picked.
+        assert_eq!(load(&["a"], None, None).name, "b");
+        assert_eq!(load(&["a", "c"], None, Some("c")).name, "b");
+        assert_eq!(load(&["a"], None, Some("c")).name, "c");
+        // Only the others are offered; the hidden are counted.
+        let cfg = load(&["a", "c"], None, None);
+        assert_eq!((cfg.profiles, cfg.hidden), (vec!["b".to_owned()], 2));
+        // All hidden, the first by name.
+        assert_eq!(load(&["a", "b", "c"], None, Some("c")).name, "a");
+        // Naming one always works: `--profile`, and a default for a script.
+        assert_eq!(load(&["a", "b", "c"], Some("c"), Some("b")).name, "c");
+        let mut named = file(&["a", "b", "c"]);
+        named["default"] = json!("b");
+        assert_eq!(config(named).unwrap().name, "b");
+    }
+
+    #[test]
+    fn only_a_profile_is_hidden() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        let mut file = profile(json!({"hidden": true}));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let show = Config::show(&path, Some("a")).unwrap();
+        assert!(show.contains("  \"hidden\": true, // profile\n"), "{show}");
+        file["hidden"] = json!(false);
+        std::fs::write(&path, file.to_string()).unwrap();
+        for error in [
+            Config::load(&path, None).err().unwrap(),
+            Config::names(&path).err().unwrap(),
+            Config::file(&path).err().unwrap(),
+        ] {
+            assert_eq!(error.name(), "InvalidConfig");
+            assert!(error.report(false).contains("hidden"), "{error}");
+        }
+        // Null is no value: the profile is offered.
+        std::fs::write(&path, profile(json!({"hidden": null})).to_string()).unwrap();
+        assert_eq!(
+            Config::shown(&path, "b").unwrap(),
+            (vec!["a".to_owned()], 0)
+        );
+    }
+
+    #[test]
     fn a_script_keeps_the_strict_selection() {
         // The UI falls back; `run` must not, or a remembered name would
         // change which model a script uses.
@@ -1755,6 +1844,15 @@ mod tests {
                 .extend(rates.as_object().unwrap().clone());
             json!({"cost": cost})
         };
+        let above = |fields: Value| {
+            let mut above = json!({"tokens": 10, "input_usd_per_million": 2.0,
+                "output_usd_per_million": 2.0});
+            above
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            json!({"above": above})
+        };
         config(profile(extra(json!({})))).unwrap();
         let bytes = |n: u32| json!({"command_output_bytes": n});
         assert_eq!(
@@ -1812,6 +1910,19 @@ mod tests {
                 "InvalidConfig",
             ),
             (cost(json!({"unknown": 1})), "InvalidJson"),
+            (cost(above(json!({"tokens": 0}))), "InvalidJson"),
+            (cost(above(json!({"tokens": 1_000_000_001}))), "InvalidJson"),
+            (cost(above(json!({"tokens": -1}))), "InvalidJson"),
+            (cost(above(json!({"tokens": 1.5}))), "InvalidJson"),
+            (
+                cost(above(json!({"input_usd_per_million": -1.0}))),
+                "InvalidConfig",
+            ),
+            (cost(above(json!({"above": {"tokens": 1}}))), "InvalidJson"),
+            (
+                cost(json!({"above": {"tokens": 1, "input_usd_per_million": 1.0}})),
+                "InvalidJson",
+            ),
             (
                 json!({"cost": {"input_usd_per_million": 1.0}}),
                 "InvalidJson",
@@ -1930,6 +2041,18 @@ mod tests {
         assert_eq!(full.unwrap().cache_read_usd_per_million, Some(0.1));
         let minimal = cost(json!({"input_usd_per_million": 0.0, "output_usd_per_million": 0.0}));
         assert_eq!(minimal.unwrap().cache_write_usd_per_million, None);
+        let tiered = cost(json!({
+            "input_usd_per_million": 0.1,
+            "output_usd_per_million": 0.5,
+            "above": {"tokens": 100_000, "input_usd_per_million": 0.5,
+                "output_usd_per_million": 2.5, "cache_read_usd_per_million": 0.05},
+        }));
+        let above = tiered.unwrap().above.unwrap();
+        assert_eq!(
+            (above.tokens.0, above.cache_read_usd_per_million),
+            (100_000, Some(0.05))
+        );
+        assert_eq!(above.cache_write_usd_per_million, None);
     }
 
     #[test]

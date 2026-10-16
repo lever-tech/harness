@@ -7,6 +7,7 @@
   "default": "claude",
   // A profile is a provider and model. It may also set any field below but
   // "default" and "mcp_servers"; a field it sets replaces the file's.
+  // "hidden": true keeps a child-only profile out of the :profile list.
   "profiles": {
     // Claude, with the prompt cached; check current prices.
     "claude": {
