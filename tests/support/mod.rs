@@ -39,6 +39,9 @@ pub fn tempdir() -> TempDir {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             result => {
                 result.unwrap();
+                // macOS resolves /tmp to /private/tmp, and the binary reports
+                // resolved paths, so the test's own paths are resolved too.
+                let path = fs::canonicalize(&path).unwrap();
                 return TempDir(path);
             }
         }
