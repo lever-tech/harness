@@ -10,9 +10,11 @@ downloaded at runtime.
 | `rustls` (ring), `rustls-native-certs` | TLS, system roots |
 | `ring` | SHA-256 (PKCE, session IDs), random IDs |
 | `libc` | Files, signals, process groups, the terminal |
+| `regex-lite` | Policy rules: linear-time regexes, no dependencies |
 
-29 crates and about 400k lines of Rust on macOS, unchanged by the openssl
-removal: the lock holds 48 entries, down from 174 before the dependency cut.
+30 crates and about 410k lines of Rust on macOS: the lock holds 48 entries,
+down from 174 before the dependency cut. regex-lite (about 10k lines, no
+dependencies of its own) came back for policy rules (2026-10-16).
 Most of the rest is `libc` (bindings for every platform), `syn` (serde's
 derive), and `rustls`. Tests compile nothing the release build does not
 already build.
@@ -36,8 +38,11 @@ Written here instead, each small and tested on its own:
 
 Notes:
 
-- Command rules are word prefixes read by a small lexer (`src/policy.rs`),
-  which replaced regex-lite and its policy file (2026-10-09).
+- Policy rules are regex-lite regexes matched against a call's whole text
+  (`src/policy.rs`). They replaced the word prefixes read by a small lexer
+  (2026-10-16), which had replaced regex-lite and its policy file
+  (2026-10-09). regex-lite matches in linear time, and each rule's size and
+  nesting are capped, so a rule cannot stall a turn.
 - `subtle` and `getrandom` remain, pulled in by rustls and ring.
 - On Linux, rustls-native-certs also needs `openssl-probe`: certificate paths
   only, no OpenSSL library.

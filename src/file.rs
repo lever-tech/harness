@@ -22,7 +22,7 @@ use std::{
 /// Each write replaces its file atomically; one cooperating writer at a time.
 pub struct Store {
     dir: Directory,
-    _lock: File,
+    lock: File,
 }
 impl Store {
     /// Waits for the lock while `flag` allows, up to a minute: longer than a
@@ -35,7 +35,7 @@ impl Store {
         let dir = Directory::open(path)?;
         let held = dir.file("lock", if create { Open::Either } else { Open::Write })?;
         let deadline = clock.now() + Duration::from_secs(60);
-        while !lock(&held, true)? {
+        while !lock(&held)? {
             if clock.now() >= deadline {
                 return Err(Error::new("StoreBusy").path(path));
             }
@@ -43,7 +43,7 @@ impl Store {
             std::thread::sleep(Duration::from_millis(5));
         }
         cancel::check(flag)?;
-        Ok(Self { dir, _lock: held })
+        Ok(Self { dir, lock: held })
     }
     /// The file's bytes, or `None` if it does not exist.
     pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
@@ -54,6 +54,11 @@ impl Store {
     }
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         replace(&self.dir, name, bytes)
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        unlock(&self.lock);
     }
 }
 /// Replace `name` inside `dir` with `bytes` and a newline, atomically.
@@ -95,11 +100,16 @@ pub fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
     };
     create().map_err(|error| error.path(path))
 }
+/// 32 random bytes as URL-safe base64: a name no one can guess.
 pub fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
-    use ring::rand::SecureRandom;
-    (ring::rand::SystemRandom::new().fill(&mut bytes)).map_err(|_| Error::new("RandomFailed"))?;
+    fill(&mut bytes)?;
     Ok(base64::encode(&bytes))
+}
+/// `bytes` from the system's secure random source.
+pub fn fill(bytes: &mut [u8]) -> Result<()> {
+    use ring::rand::SecureRandom;
+    (ring::rand::SystemRandom::new().fill(bytes)).map_err(|_| Error::new("RandomFailed"))
 }
 
 /// The SHA-256 digest of `bytes`.
@@ -324,19 +334,16 @@ pub fn check(file: &File, directory: bool) -> Result<()> {
     }
     Ok(())
 }
-pub fn lock(file: &File, exclusive: bool) -> Result<bool> {
+/// Lets go of `file`'s lock. A process forked meanwhile holds a copy of the
+/// descriptor until it execs, and with it the lock, unless it is let go here.
+pub fn unlock(file: &File) {
     // SAFETY: flock operates on the borrowed valid descriptor only.
-    if unsafe {
-        libc::flock(
-            file.as_raw_fd(),
-            if exclusive {
-                libc::LOCK_EX | libc::LOCK_NB
-            } else {
-                libc::LOCK_SH | libc::LOCK_NB
-            },
-        )
-    } == 0
-    {
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+/// Takes `file`'s exclusive lock, or false if another holds it.
+pub fn lock(file: &File) -> Result<bool> {
+    // SAFETY: flock operates on the borrowed valid descriptor only.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
     let error = std::io::Error::last_os_error();

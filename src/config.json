@@ -1,0 +1,81 @@
+// lh configuration: JSON plus whole-line // comments. Every field is described
+// in the README under "Configuration". A field this file leaves out takes the
+// value lh has built in, which is this file as `lh init` wrote it; `lh config
+// show` prints what applies and where each value comes from.
+{
+  // With several profiles, "default" names the one used without --profile.
+  "default": "claude",
+  // A profile is a provider and model. It may also set any field below but
+  // "default" and "mcp_servers"; a field it sets replaces the file's.
+  "profiles": {
+    // Claude, with the prompt cached; check current prices.
+    "claude": {
+      "endpoint": "https://api.anthropic.com/v1/messages",
+      "wire": "anthropic_messages",
+      "model": "claude-opus-5-5",
+      "api_key_command": "printenv ANTHROPIC_API_KEY",
+      "max_tokens": 32000,
+      "extra_body": {"thinking": {"type": "adaptive", "display": "summarized"}},
+      "cost": {"input_usd_per_million": 4.0, "output_usd_per_million": 20.0,
+        "cache_read_usd_per_million": 0.2, "cache_write_usd_per_million": 8.0}
+    },
+    // Claude through OpenRouter, which caches only when asked. Any
+    // OpenAI-compatible chat completions URL works the same way.
+    "openrouter": {
+      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+      "model": "anthropic/claude-opus-5.5",
+      // Prints the key; e.g. "pass show openrouter" or, on macOS,
+      // "security find-generic-password -s openrouter -w".
+      "api_key_command": "printenv OPENROUTER_API_KEY",
+      "extra_body": {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
+      "cost": {"input_usd_per_million": 4.0, "output_usd_per_million": 20.0,
+        "cache_read_usd_per_million": 0.2, "cache_write_usd_per_million": 8.0}
+    },
+    // ChatGPT subscription: run lh auth login, then set the model.
+    "chatgpt": {
+      "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+      "wire": "openai_responses",
+      "model": "MODEL",
+      "api_key_command": "lh auth token",
+      "media": ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]
+    }
+  },
+  // The system message: these files, joined byte for byte. Relative paths
+  // resolve against this file; lh init writes these beside it.
+  "instructions": ["prompts/instructions.md"],
+  // The compaction prompt, and the prompt after a mid-turn compaction.
+  "compact": ["prompts/compact.md"],
+  "resume": ["prompts/resume.md"],
+  // Each tool's description; lh adds the facts it knows, such as limits.
+  "tool_descriptions": {"shell": "prompts/shell.md", "mcp": "prompts/mcp.md",
+    "agent": "prompts/agent.md"},
+  // Tab on a $word in the prompt inserts a snippet file from these paths,
+  // in order, or what it prints if executable, e.g. ["snippets", "extra.md"].
+  "snippets": [],
+  // What commands run through: the command is one more argument, the last.
+  // E.g. ["ssh", "-T", "host"]; a system without bash sets ["/bin/sh", "-c"].
+  "environment": ["/bin/bash", "-c"],
+  // A profile may list the profiles its model may start as children with
+  // the agent tool, e.g. "agents": ["claude"]; at most this many run at once.
+  "max_running_agents": 4,
+  // Per tool, "shell", "mcp" or "agent" (a child's profile name): regexes
+  // that match a call's whole text, each with "allow", "ask", "deny", or a
+  // program that decides. The last match wins; a call none matches asks.
+  // See README.md, Policy and execution.
+  "policy": {},
+  // The longest silence within a response, and a command's time limit.
+  "idle_timeout_ms": 120000,
+  "command_timeout_s": 60,
+  // Bytes of each command's output the model reads.
+  "command_output_bytes": 32768,
+  // The model describes each call in one sentence, shown in place of it.
+  "command_descriptions": true,
+  // An approval that waits rings the bell and posts a notification.
+  "notify": true,
+  // Further attempts per model call, the first wait, and the longest one.
+  "retry_max": 4,
+  "retry_base_ms": 500,
+  "retry_max_ms": 8000,
+  // UI colors, each "default", a palette number 0-255, or "#rrggbb".
+  "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3}
+}

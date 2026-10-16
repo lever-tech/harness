@@ -29,8 +29,8 @@ impl Turn<'_, '_> {
         }
         // A compaction that failed on its own was reported and changed
         // nothing: the turn goes on.
-        if self.summarize(self.compact_prompt.clone())?.is_ok() && resume {
-            let mut message = Message::text(Role::User, self.resume_prompt.clone());
+        if self.summarize(self.cfg.prompts.compact.clone())?.is_ok() && resume {
+            let mut message = Message::text(Role::User, self.cfg.prompts.resume.clone());
             message.prompt = Some(Prompt::Resume);
             self.record(message)?;
         }

@@ -1,31 +1,42 @@
-//! One locked append log, and the record that names it. Loading history never
-//! executes or repairs anything. A last line cut short by a crash is ignored,
-//! and the next write drops it after saving the log as it was.
+//! One append log, locked by its one writer, and the record that names it.
+//! Readers take no lock: they read the whole lines the log holds. Loading
+//! history never executes or repairs anything. A last line cut short by a
+//! crash is ignored, and the next write drops it after saving the log as it
+//! was.
+mod follow;
 mod history;
+mod id;
 mod list;
 
-pub use history::{Attempt, Entry, Failure, History, PolicyRecord, REPLAY_LIMIT, Record, Settings};
-pub use list::{Inventory, Listing, inventory, recorded, valid_id};
+pub use follow::Follow;
+
+pub use history::{
+    Attempt, Child, Entry, Failure, Frame, History, McpRecord, PolicyRecord, REPLAY_LIMIT, Record,
+    Settings,
+};
+pub use id::{argument, find, id, new_id, valid_id};
+pub use list::{Inventory, Listing, inventory, recorded};
 
 use crate::{
     cancel::{self, Flag},
     config,
-    conversation::{self, Message},
-    error::{Error, Result},
+    conversation::Message,
+    error::{Error, Fact, Result},
     file::{self, Directory, Open},
-    json, text,
+    json,
     wire::Wire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::File,
-    io::{BufReader, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 const LOG: &str = "conversation.jsonl";
-const VERSION: u64 = 7;
+const VERSION: u64 = 8;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
@@ -33,32 +44,25 @@ const RECORD_COUNT_LIMIT: usize = 16_384;
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
 
-#[derive(Clone, PartialEq, Deserialize, Serialize)]
+/// What a session never changes: where it sends, how, and where its
+/// commands run. What the model sees is in its frames.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub endpoint: String,
-    pub model: String,
     pub wire: Wire,
     pub cwd: PathBuf,
-    pub shell: PathBuf,
-    pub instructions: String,
     /// When the session began, unix milliseconds.
     pub created_ms: u64,
 }
 impl Header {
     fn validate(&self) -> Result<()> {
+        let cwd = &self.cwd;
         if config::endpoint_url(&self.endpoint).is_err()
-            || !text::valid(&self.model, 256)
-            || self.instructions.len() > conversation::PROMPT_LIMIT
-            || !self.cwd.is_absolute()
-            || !self.shell.is_absolute()
+            || !cwd.is_absolute()
+            || file::resolve(Path::new("/"), cwd)? != *cwd
         {
             return Err(Error::new("InvalidSession"));
-        }
-        for path in [&self.cwd, &self.shell] {
-            if file::resolve(Path::new("/"), path)? != *path {
-                return Err(Error::new("InvalidSession"));
-            }
         }
         Ok(())
     }
@@ -93,8 +97,15 @@ impl Session {
     /// is only created along with the directory.
     fn lock(dir: Directory, created: bool) -> Result<Self> {
         let log = dir.file(LOG, if created { Open::New } else { Open::Write })?;
-        if !file::lock(&log, true)? {
-            return Err(Error::new("SessionBusy"));
+        // `busy` holds the lock for an instant to look: retry briefly so a
+        // look from another process does not fail a turn.
+        let mut tries = 0;
+        while !file::lock(&log)? {
+            tries += 1;
+            if tries == 5 {
+                return Err(Error::new("SessionBusy"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         Ok(Self {
             dir,
@@ -113,7 +124,12 @@ impl Session {
         self.log.seek(SeekFrom::Start(self.bytes as u64))?;
         Ok(())
     }
-    pub fn start(&mut self, header: Header) -> Result<()> {
+    /// The length of the log as loaded and written so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes as u64
+    }
+    /// Writes the session record, then the first frame.
+    pub fn start(&mut self, header: Header, frame: Frame) -> Result<()> {
         header.validate()?;
         let mut record = serde_json::to_value(&header)?;
         record["version"] = VERSION.into();
@@ -124,7 +140,16 @@ impl Session {
             return Err(Error::new("JsonLimit"));
         }
         self.history = History::new(header);
-        self.write(line)
+        self.write(line)?;
+        self.append(Record::Frame(frame))
+    }
+    /// Writes `frame` when it differs from the newest, and whether it did.
+    pub fn frame(&mut self, frame: Frame) -> Result<bool> {
+        let differs = self.history.frame.as_ref() != Some(&frame);
+        if differs {
+            self.append(Record::Frame(frame))?;
+        }
+        Ok(differs)
     }
     /// Applies `record` to the history, then writes it.
     pub fn append(&mut self, record: Record) -> Result<()> {
@@ -168,6 +193,12 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        file::unlock(&self.log);
+    }
+}
+
 /// What of a log loads: the history of its records and their size.
 struct Scan {
     history: History,
@@ -197,13 +228,15 @@ impl Scan {
         Ok(())
     }
 }
-/// The whole log, which must load but for a last line a crash cut short,
-/// and every output file it names. `keep` keeps the tail of records.
+/// The whole log, which must load but for a last line a crash cut short or a
+/// writer is still writing, and every output file it names. `keep` keeps the
+/// tail of records. What a writer appends after the read began is left out.
 fn replay(dir: &Directory, log: &mut File, keep: bool, flag: &Flag) -> Result<Scan> {
-    if log.metadata()?.len() > HISTORY_LIMIT as u64 {
+    let len = log.metadata()?.len();
+    if len > HISTORY_LIMIT as u64 {
         return Err(Error::new("HistoryLimit"));
     }
-    let mut reader = BufReader::new(log);
+    let mut reader = BufReader::new((&*log).take(len));
     let mut scan = Scan {
         history: History::default(),
         bytes: 0,
@@ -240,30 +273,82 @@ fn parse_header(line: &[u8]) -> Result<Header> {
     if object.remove("type").as_ref().and_then(Value::as_str) != Some("session") {
         return Err(Error::new("InvalidSession"));
     }
-    if object.remove("version").and_then(|v| v.as_u64()) != Some(VERSION) {
-        return Err(Error::new("UnsupportedVersion"));
+    let version = object.remove("version").and_then(|v| v.as_u64());
+    if version != Some(VERSION) {
+        let mut error = Error::new("UnsupportedVersion");
+        if let Some(found) = version {
+            error = error.with(Fact::Detail("found", found.to_string()));
+        }
+        return Err(error.with(Fact::Detail("expected", VERSION.to_string())));
     }
     let header: Header = serde_json::from_value(value)?;
     header.validate()?;
     Ok(header)
 }
 
-/// Open the log under a shared lock: readers never see a turn mid-write.
-fn shared(path: &Path) -> Result<(Directory, File)> {
+/// Open the log to read it, without a lock: a turn may be writing it.
+fn reader(path: &Path) -> Result<(Directory, File)> {
     let dir = Directory::open(path)?;
     let log = dir.file(LOG, Open::Read)?;
-    if !file::lock(&log, false)? {
-        return Err(Error::new("SessionBusy"));
-    }
     Ok((dir, log))
 }
 /// Validated, read-only snapshot, with the tail of records to show. Never
 /// creates or repairs a session.
 pub fn history(path: &Path, expected: &Header, flag: &Flag) -> Result<History> {
-    let (dir, mut log) = shared(path)?;
-    let history = replay(&dir, &mut log, true, flag)?.history;
-    history.check(expected)?;
-    Ok(history)
+    Ok(follow(path, expected, flag)?.0)
+}
+/// `history`, and where to follow the log from: the end of what it read.
+pub fn follow(path: &Path, expected: &Header, flag: &Flag) -> Result<(History, Follow)> {
+    let (dir, mut log) = reader(path)?;
+    let scan = replay(&dir, &mut log, true, flag)?;
+    scan.history.check(expected)?;
+    Ok((scan.history, Follow::new(path, scan.bytes as u64)))
+}
+
+/// The session at `path` as a reader sees it, without its lock: what the
+/// log holds so far, checked against its own header.
+pub fn read(path: &Path, flag: &Flag) -> Result<History> {
+    let (header, _) = recorded(path)?;
+    history(path, &header, flag)
+}
+/// Whether a turn holds the session at `path`, in this process or another.
+pub fn busy(path: &Path) -> bool {
+    let Ok((_, log)) = reader(path) else {
+        return false;
+    };
+    match file::lock(&log) {
+        Ok(true) => {
+            file::unlock(&log);
+            false
+        }
+        _ => true,
+    }
+}
+/// The children of the session at `path`, by name: the sessions in its
+/// `agents` directory.
+pub fn children(path: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(path.join("agents")) else {
+        return Vec::new();
+    };
+    let mut children: Vec<_> = (entries.flatten())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect();
+    children.sort();
+    children
+}
+/// What the children of the session at `path` spent, and theirs, priced as
+/// they were; one that cannot be read has no price.
+pub fn spent(path: &Path, flag: &Flag) -> crate::usage::UsageTotal {
+    let mut total = crate::usage::UsageTotal::default();
+    for (_, child) in children(path) {
+        match read(&child, flag) {
+            Ok(history) => total.spent(&history.usage),
+            Err(_) => total.unpriced = true,
+        }
+        total.spent(&spent(&child, flag));
+    }
+    total
 }
 
 /// Lock an existing session to change it, and load it.
@@ -274,29 +359,67 @@ fn change(path: &Path, expected: &Header, flag: &Flag) -> Result<Session> {
 }
 
 /// Replace the conversation with `entries`, whose numbers index `seen`. Fails
-/// if the session changed since `seen` was read.
+/// if the session changed since `seen` was read. The history after, and the
+/// part of the log written.
 pub fn edit(
     path: &Path,
     expected: &Header,
     seen: &[Message],
     entries: Vec<Entry>,
     flag: &Flag,
-) -> Result<History> {
+) -> Result<(History, Range<u64>)> {
     let mut session = change(path, expected, flag)?;
     if session.history.messages != seen {
         return Err(Error::new("SessionChanged"));
     }
+    let start = session.bytes();
     session.append(Record::Edit { messages: entries })?;
-    Ok(session.history)
+    let written = start..session.bytes();
+    Ok((std::mem::take(&mut session.history), written))
 }
 
-/// Record `settings` unless they are the session's already.
-pub fn settle(path: &Path, expected: &Header, settings: Settings, flag: &Flag) -> Result<()> {
+/// Builds the frame to record from the session as it is under the lock: its
+/// newest frame and its conversation.
+pub type Framer<'a> = &'a dyn Fn(&History) -> Frame;
+
+/// Record the settings in `now` that differ from `base`, the ones the view
+/// had, over the session's newest: what another view changed meanwhile
+/// stays. Without both, `now` whole. Then the frame `frame` builds for the
+/// conversation, when given and it differs. The part of the log written,
+/// empty if none.
+pub fn settle(
+    path: &Path,
+    expected: &Header,
+    base: Option<&Settings>,
+    now: &Settings,
+    frame: Option<Framer<'_>>,
+    flag: &Flag,
+) -> Result<Range<u64>> {
     let mut session = change(path, expected, flag)?;
-    if session.history.settings.as_ref() != Some(&settings) {
+    let start = session.bytes();
+    let logged = session.history.settings.clone();
+    let settings = match (base, logged.clone()) {
+        (Some(base), Some(mut next)) => {
+            if now.name != base.name {
+                next.name.clone_from(&now.name);
+            }
+            if now.profile != base.profile {
+                next.profile.clone_from(&now.profile);
+            }
+            if now.effort != base.effort {
+                next.effort = now.effort;
+            }
+            next
+        }
+        _ => now.clone(),
+    };
+    if logged.as_ref() != Some(&settings) {
         session.append(Record::Settings(settings))?;
     }
-    Ok(())
+    if let Some(frame) = frame {
+        session.frame(frame(&session.history))?;
+    }
+    Ok(start..session.bytes())
 }
 
 /// Copy the log to the first free `damaged-N.jsonl`, durably.
@@ -337,12 +460,20 @@ mod tests {
     fn header() -> Header {
         Header {
             endpoint: "http://127.0.0.1:1/model".into(),
-            model: "fixture".into(),
             wire: Wire::ChatCompletions,
             cwd: "/fixture".into(),
-            shell: "/bin/sh".into(),
-            instructions: "fixture instructions".into(),
             created_ms: 0,
+        }
+    }
+    fn frame() -> Frame {
+        Frame {
+            model: "fixture".into(),
+            effort: None,
+            max_tokens: None,
+            instructions: "fixture instructions\n".into(),
+            tools: vec![json!({"name": "shell"})],
+            extra_body: None,
+            cache_ttl: None,
         }
     }
     fn flag() -> Flag {
@@ -351,17 +482,16 @@ mod tests {
     fn start(path: &Path) -> Session {
         let (mut session, created) = Session::open(path).unwrap();
         assert!(created);
-        session.start(header()).unwrap();
+        session.start(header(), frame()).unwrap();
         session
     }
     fn message(session: &mut Session, message: Message) {
         session.append(Record::Message { message }).unwrap();
     }
-    fn settings(cwd: &str) -> Record {
+    fn settings(profile: &str) -> Record {
         Record::Settings(Settings {
             name: Some("parser".into()),
-            cwd: cwd.into(),
-            profile: "fixture".into(),
+            profile: profile.into(),
             effort: None,
         })
     }
@@ -423,26 +553,98 @@ mod tests {
         let path = tmp.path().join("session");
         let mut session = start(&path);
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
-        assert_eq!(read(&path).err().unwrap().name(), "SessionBusy");
+        // Readers take no lock: they read the whole lines a writer wrote.
         turn(&mut session, "one");
+        session.log.write_all(b"{\"type\":\"mess").unwrap();
+        assert_eq!(prompts(&read(&path).unwrap()), 1);
+        assert_eq!(recorded(&path).unwrap().0.cwd, PathBuf::from("/fixture"));
         drop(session);
-        let dir = Directory::open(&path).unwrap();
-        let reader = dir.file(LOG, Open::Read).unwrap();
-        assert!(file::lock(&reader, false).unwrap());
-        assert!(read(&path).unwrap().transcript.pending().is_empty());
-        assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
-        drop(reader);
         let empty = tmp.path().join("empty");
         Directory::create(&empty).unwrap();
         assert_eq!(Session::open(&empty).err().unwrap().name(), "FileNotFound");
         assert!(!empty.join(LOG).exists());
         // A header the picker could not read is never written.
         let escaped = Header {
-            instructions: "\u{1}".repeat(100_000),
+            cwd: format!("/{}", "\u{1}".repeat(100_000)).into(),
             ..header()
         };
         let (mut session, _) = Session::open(&tmp.path().join("escaped")).unwrap();
-        assert_eq!(session.start(escaped).unwrap_err().name(), "JsonLimit");
+        let refused = session.start(escaped, frame());
+        assert_eq!(refused.unwrap_err().name(), "JsonLimit");
+    }
+
+    #[test]
+    fn followers_read_whole_lines_as_they_come() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut follow = Follow::new(&path, 0);
+        assert!(follow.read().unwrap().unwrap().is_empty());
+        // A session that began elsewhere is read whole, header and all.
+        let mut session = start(&path);
+        assert!(follow.read().unwrap().is_none());
+        let (_, mut follow) = super::follow(&path, &header(), &flag()).unwrap();
+        assert_eq!(follow.bytes, session.bytes());
+        turn(&mut session, "one");
+        session.log.write_all(b"{\"type\":\"mess").unwrap();
+        let records = follow.read().unwrap().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(follow.read().unwrap().unwrap().is_empty());
+        // The cut line is dropped by the next write, as after a crash.
+        drop(session);
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.load(&header(), &flag()).unwrap();
+        assert_eq!(follow.bytes, session.bytes());
+        turn(&mut session, "two");
+        assert_eq!(follow.read().unwrap().unwrap().len(), 2);
+        // A view's own write is not read again, unless others wrote first.
+        let start = session.bytes();
+        session.append(settings("one")).unwrap();
+        follow.wrote(start..session.bytes());
+        assert!(follow.read().unwrap().unwrap().is_empty());
+        let start = session.bytes();
+        turn(&mut session, "three");
+        let own = session.bytes();
+        session.append(settings("other")).unwrap();
+        follow.wrote(own..session.bytes());
+        assert_eq!(follow.read().unwrap().unwrap().len(), 3);
+        assert_eq!(follow.bytes, session.bytes());
+        // A log that no longer goes on from what was read is read whole.
+        session.log.set_len(start).unwrap();
+        assert!(follow.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_follower_reads_a_vanished_log_whole_and_refuses_a_damaged_line() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        turn(&mut session, "one");
+        drop(session);
+        let (_, mut follow) = super::follow(&path, &header(), &flag()).unwrap();
+        // Gone after bytes were read: the log changed, so it is read whole.
+        fs::remove_dir_all(&path).unwrap();
+        assert!(follow.read().unwrap().is_none());
+        // A short tail still being written waits; one past the record limit
+        // can never end, so it is an error.
+        let mut session = start(&path);
+        let (_, mut follow) = super::follow(&path, &header(), &flag()).unwrap();
+        session.log.write_all(b"{\"type\":\"mess").unwrap();
+        assert!(follow.read().unwrap().unwrap().is_empty());
+        session.log.write_all(&vec![b'a'; RECORD_LIMIT]).unwrap();
+        assert_eq!(follow.read().err().unwrap().name(), "RecordLimit");
+    }
+
+    #[test]
+    fn a_forked_copy_of_the_log_does_not_keep_the_lock() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let session = start(&path);
+        // A child forked before the session drops holds a copy of the
+        // descriptor until it execs, and the lock is the descriptor's.
+        let copy = session.log.try_clone().unwrap();
+        drop(session);
+        assert!(Session::open(&path).is_ok());
+        drop(copy);
     }
 
     #[test]
@@ -511,7 +713,7 @@ mod tests {
         session.load(&header(), &flag()).unwrap();
         assert_eq!(fs::read(path.join(LOG)).unwrap(), damaged);
         // The next write keeps the log as it was, then drops the cut line.
-        session.append(settings("/fixture")).unwrap();
+        session.append(settings("fixture")).unwrap();
         drop(session);
         assert_eq!(fs::read(path.join("damaged-1.jsonl")).unwrap(), damaged);
         let kept = fs::read(path.join(LOG)).unwrap();
@@ -595,12 +797,75 @@ mod tests {
         text(&mut session, Role::User, "one");
         called(&mut session, "call");
         let policy = json!({"type":"policy","tool_call_id":"call","command":"printf unsafe >> counter",
-            "cwd":"/fixture","decision":"deny","approval":"allow_once"});
+            "decision":"deny","approval":"allow_once"});
         assert!(!write(&mut session, policy));
         drop(session);
         assert_eq!(load_error(&path).name(), "InvalidApproval");
     }
 
+    #[test]
+    fn an_mcp_policy_names_the_server_tool_and_arguments() {
+        let mcp = json!({"server":"fake","tool":"echo","arguments":{"text":"hi"}});
+        let command = json!("printf unsafe >> counter");
+        let other = json!({"server":"fake","tool":"echo","arguments":{"text":"bye"}});
+        for (key, value, valid) in [
+            ("mcp", mcp.clone(), true),
+            ("mcp", other, false),
+            ("command", command, false),
+        ] {
+            let tmp = crate::test_support::tempdir();
+            let path = tmp.path().join("session");
+            let mut session = start(&path);
+            text(&mut session, Role::User, "one");
+            let mut assistant = Message::text(Role::Assistant, String::new());
+            let mut call = Call::shell("call".into(), mcp.to_string());
+            call.function.name = "mcp".into();
+            assistant.tool_calls.push(call);
+            message(&mut session, assistant);
+            let mut policy = json!({"type":"policy","tool_call_id":"call",
+                "decision":"ask","approval":"allow_once"});
+            policy[key] = value;
+            assert_eq!(write(&mut session, policy), valid);
+            drop(session);
+            let (mut session, _) = Session::open(&path).unwrap();
+            let loaded = session.load(&header(), &flag());
+            assert_eq!(
+                loaded.err().map(|e| e.name()),
+                (!valid).then_some("InvalidRecord")
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_the_newest_output_of_a_call_that_gave_it() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        text(&mut session, Role::User, "one");
+        let mut assistant = Message::text(Role::Assistant, String::new());
+        for (id, output) in [("c1", "a"), ("c2", "b"), ("c3", "a"), ("c4", "b")] {
+            let arguments = json!({"command": "true", "output": output});
+            (assistant.tool_calls).push(Call::shell(id.into(), arguments.to_string()));
+        }
+        message(&mut session, assistant);
+        let made = |session: &mut Session, id, artifact: &str| {
+            session.dir.file(artifact, Open::New).unwrap();
+            let interrupted = json!({"status": "interrupted", "artifact": artifact});
+            assert!(result(session, id, interrupted));
+        };
+        made(&mut session, "c1", "tool-0.bin");
+        made(&mut session, "c2", "tool-1.bin");
+        made(&mut session, "c3", "tool-2.bin");
+        // A call that made no output takes the name away.
+        assert!(result(&mut session, "c4", json!({"status": "interrupted"})));
+        let names = |history: &History| {
+            ["a", "b", "0", "2", "3", "02", "c"].map(|name| history.output(name))
+        };
+        let expected = [Some(2), None, Some(0), Some(2), None, None, None];
+        assert_eq!(names(&session.history), expected);
+        drop(session);
+        assert_eq!(names(&read(&path).unwrap()), expected);
+    }
     #[test]
     fn an_edit_that_drops_later_prompts_keeps_artifact_numbers() {
         let tmp = crate::test_support::tempdir();
@@ -617,7 +882,7 @@ mod tests {
         let keep = |path: &Path, count: usize| {
             let seen = read(path).unwrap().messages;
             let entries = (0..count).map(Entry::Keep).collect();
-            edit(path, &header(), &seen, entries, &flag()).unwrap()
+            edit(path, &header(), &seen, entries, &flag()).unwrap().0
         };
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -701,7 +966,8 @@ mod tests {
             call(edited("edited", "tool-0.bin")),
             &flag(),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(history.messages[5].content.as_deref(), Some("y"));
         // The record replays; later turns and rewinds count the new prompts.
         let seen = history.messages;
@@ -749,15 +1015,17 @@ mod tests {
             json!({"version":2,"type":"message","message":{"role":"user","content":"x"}}),
             json!({"type":"message","message":{"role":"tool","content":"x","tool_call_id":"x","result":{"status":"interrupted"}}}),
             json!({"type":"message","message":{"role":"user","content":"x","result":{"status":"skipped","reason":"not_run"}}}),
-            json!({"type":"policy","tool_call_id":"x","command":"c","cwd":"/","decision":null,"approval":null}),
-            json!({"type":"policy","tool_call_id":"x","command":"c","cwd":"/","decision":null,"approval":null,"not_executed":"not_run"}),
+            json!({"type":"policy","tool_call_id":"x","command":"c","decision":null,"approval":null}),
+            json!({"type":"policy","tool_call_id":"x","command":"c","decision":null,"approval":null,"not_executed":"not_run"}),
             json!({"type":"edit","messages":[]}),
             json!({"type":"edit","messages":[1]}),
             json!({"type":"rewind","turns":0}),
             json!({"type":"final","outcome":"completed"}),
-            json!({"type":"settings","cwd":"relative","profile":"fixture","effort":null}),
-            json!({"type":"settings","name":"","cwd":"/","profile":"fixture","effort":null}),
-            json!({"type":"started","turn":2,"at_ms":0,"settings":{"cwd":"/","profile":"p","effort":null}}),
+            json!({"type":"settings","name":null,"cwd":"/","profile":"fixture","effort":null}),
+            json!({"type":"settings","name":"","profile":"fixture","effort":null}),
+            json!({"type":"started","turn":2,"at_ms":0}),
+            json!({"type":"frame","model":"","effort":null,"max_tokens":null,"instructions":"x",
+                "tools":[],"extra_body":null,"cache_ttl":null}),
             json!({"type":"attempt","attempt":1,"http_status":200,"error":null,"bytes":0,"ms":0,
                 "retry_ms":null,"output_ms":null,"answer_ms":null,"usage":null,"timings":null,
                 "body_sha256":"0000000000000000"}),
@@ -794,9 +1062,45 @@ mod tests {
         drop(start(&path));
         let mut old = serde_json::to_value(header()).unwrap();
         old["type"] = "session".into();
-        old["version"] = 1.into();
-        fs::write(path.join(LOG), format!("{old}\n")).unwrap();
-        assert_eq!(load_error(&path).name(), "UnsupportedVersion");
+        for version in [1, 7] {
+            old["version"] = version.into();
+            fs::write(path.join(LOG), format!("{old}\n")).unwrap();
+            let error = load_error(&path);
+            assert_eq!(error.name(), "UnsupportedVersion");
+            let found = Fact::Detail("found", version.to_string());
+            let expected = Fact::Detail("expected", VERSION.to_string());
+            assert_eq!(error.facts(), [found, expected]);
+        }
+    }
+
+    #[test]
+    fn a_frame_comes_first_and_the_newest_one_makes_the_system_message() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        let lines: Vec<Vec<u8>> = (fs::read(path.join(LOG)).unwrap())
+            .split_inclusive(|&b| b == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        // The same frame is not written again; another replaces message 0.
+        assert!(!session.frame(frame()).unwrap());
+        turn(&mut session, "one");
+        let changed = Frame {
+            model: "other".into(),
+            instructions: "new\n".into(),
+            ..frame()
+        };
+        assert!(session.frame(changed.clone()).unwrap());
+        drop(session);
+        let history = read(&path).unwrap();
+        assert_eq!(history.frame, Some(changed));
+        assert_eq!(history.messages[0].content.as_deref(), Some("new"));
+        assert_eq!(prompts(&history), 1);
+        // Any record before the first frame is refused.
+        let settings = serde_json::to_vec(&settings("fixture")).unwrap();
+        fs::write(path.join(LOG), [&lines[0][..], &settings, b"\n"].concat()).unwrap();
+        assert_eq!(load_error(&path).name(), "InvalidRecord");
     }
 
     #[test]
@@ -836,18 +1140,15 @@ mod tests {
     }
 
     #[test]
-    fn turns_are_numbered_and_their_attempts_and_end_belong_to_one() {
+    fn turns_are_counted_and_their_attempts_and_end_belong_to_one() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        let Record::Settings(fixture) = settings("/fixture") else {
+        let Record::Settings(fixture) = settings("fixture") else {
             unreachable!()
         };
-        let started = |turn| Record::Started {
-            turn,
-            at_ms: 1,
-            settings: fixture.clone(),
-        };
+        session.append(Record::Settings(fixture.clone())).unwrap();
+        let started = || Record::Started { at_ms: 1 };
         let attempt = |error: Option<&str>, usage| {
             Record::Attempt(Attempt {
                 attempt: 1,
@@ -864,6 +1165,7 @@ mod tests {
             completion_tokens: 21,
             cached_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
             reasoning_tokens: None,
             cost_usd: Some(0.5),
         };
@@ -872,8 +1174,7 @@ mod tests {
         // Only a turn takes attempts and an end.
         assert!(session.append(attempt(None, Some(usage))).is_err());
         assert!(session.append(completed()).is_err());
-        assert!(session.append(started(2)).is_err());
-        session.append(started(1)).unwrap();
+        session.append(started()).unwrap();
         // A failed attempt counts no tokens.
         assert!(
             session
@@ -884,7 +1185,7 @@ mod tests {
         session.append(completed()).unwrap();
         assert!(session.append(completed()).is_err());
         // A crash may leave a turn without an end; the next goes on.
-        session.append(started(2)).unwrap();
+        session.append(started()).unwrap();
         session.append(attempt(Some("Broken"), None)).unwrap();
         drop(session);
         let (mut session, _) = Session::open(&path).unwrap();
@@ -900,9 +1201,32 @@ mod tests {
             "a failure after output leaves counts unknown"
         );
         assert_eq!(usage.decode.tokens, 20);
-        session.append(started(3)).unwrap();
+        session.append(started()).unwrap();
         session.append(done(Err(Error::new("Cancelled")))).unwrap();
         assert!(!session.history.open);
+    }
+
+    #[test]
+    fn a_child_keeps_the_profile_it_began_with() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        let child = |name: &str, profile: &str| Record::Child {
+            name: name.into(),
+            profile: profile.into(),
+        };
+        session.append(child("w", "worker")).unwrap();
+        session.append(child("w", "worker")).unwrap();
+        assert!(session.append(child("w", "other")).is_err());
+        assert!(session.append(child("../w", "worker")).is_err());
+        drop(session);
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.load(&header(), &flag()).unwrap();
+        let expected = history::Child {
+            profile: "worker".into(),
+            sent: 2,
+        };
+        assert_eq!(session.history.children["w"], expected);
     }
 
     #[test]
@@ -967,7 +1291,7 @@ mod tests {
             let mut session = start(&path);
             turn(&mut session, prompt);
             if name == "newer" {
-                session.append(settings("/elsewhere")).unwrap();
+                session.append(settings("elsewhere")).unwrap();
                 // Settings further back than one read of the tail.
                 turn(&mut session, &"x".repeat(100 * 1024));
             }
@@ -980,13 +1304,12 @@ mod tests {
                 .unwrap();
         }
         let (found, settings) = recorded(&tmp.path().join("newer")).unwrap();
-        assert_eq!(settings.unwrap().cwd, PathBuf::from("/elsewhere"));
+        assert_eq!(settings.unwrap().profile, "elsewhere");
         assert_eq!(found.cwd, PathBuf::from("/fixture"));
-        assert_eq!(found.model, "fixture");
         let listed = inventory(tmp.path(), 1).unwrap();
         assert_eq!(listed.entries.len(), 1);
         assert_eq!(listed.entries[0].id, "newer");
-        assert_eq!(listed.entries[0].cwd, PathBuf::from("/elsewhere"));
+        assert_eq!(listed.entries[0].cwd, PathBuf::from("/fixture"));
         let named = listed.entries[0].settings.as_ref().unwrap();
         assert_eq!(named.name.as_deref(), Some("parser"));
         assert_eq!(listed.hidden, 1);
@@ -1024,12 +1347,12 @@ mod tests {
         assert_eq!(listed.unavailable, 2);
     }
 
-    /// What a log loads to: its messages, pending calls, output count, turns,
-    /// settings, and token counts.
+    /// What a log loads to: its messages, pending calls, output count and
+    /// names, turns, settings, and token counts.
     type Snapshot = (
         Vec<Message>,
         Vec<String>,
-        usize,
+        (usize, Vec<(String, usize)>),
         (u64, bool),
         Option<Settings>,
         (u64, u64, bool),
@@ -1037,10 +1360,14 @@ mod tests {
     fn snapshot(history: &History) -> Snapshot {
         let pending = history.transcript.pending().iter().cloned().collect();
         let usage = &history.usage;
+        let mut outputs: Vec<_> = (history.outputs.iter())
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        outputs.sort();
         (
             history.messages.clone(),
             pending,
-            history.tool_index,
+            (history.tool_index, outputs),
             (history.turns, history.open),
             history.settings.clone(),
             (usage.prompt, usage.completion, usage.complete),
@@ -1073,7 +1400,7 @@ mod tests {
         let message = |message: Value| json!({"type": "message", "message": message});
         // A pending call is mostly answered; otherwise the turn goes on.
         // Turn records come anywhere, mostly where they fit.
-        let turn = ["started", "attempt", "attempt", "done", "settings"];
+        let turn = ["started", "attempt", "attempt", "done", "settings", "frame"];
         let kind = match (pending, &skip) {
             _ if rng.chance(25) => *rng.pick(&turn),
             (Some(_), Some(_)) => *rng.pick(&["result", "result", "result", "policy", "user"]),
@@ -1081,9 +1408,8 @@ mod tests {
             (None, _) => *rng.pick(&["user", "answer", "calls", "calls", "edit", "result"]),
         };
         let settings = |rng: &mut Rng| {
-            let cwd = *rng.pick(&["/fixture", "/fixture/../x", "relative"]);
             let name = rng.pick(&[json!(null), json!("parser"), json!("")]).clone();
-            json!({"name": name, "cwd": cwd, "profile": "fixture", "effort": null})
+            json!({"name": name, "profile": "fixture", "effort": null})
         };
         match kind {
             "user" => message(json!({"role": "user", "content": rng.pick(&["ask", "é", ""])})),
@@ -1093,9 +1419,12 @@ mod tests {
                 record["type"] = json!("settings");
                 record
             }
-            "started" => {
-                let turn = history.turns + 1 + rng.chance(10) as u64;
-                json!({"type": "started", "turn": turn, "at_ms": 1, "settings": settings(rng)})
+            "started" => json!({"type": "started", "at_ms": 1}),
+            "frame" => {
+                let model = rng.pick(&["fixture", "other", ""]);
+                json!({"type": "frame", "model": model, "effort": null, "max_tokens": null,
+                    "instructions": rng.pick(&["new\n", "fixture instructions\n"]),
+                    "tools": [{"name": "shell"}], "extra_body": null, "cache_ttl": null})
             }
             "attempt" => {
                 let failed = rng.chance(30);
@@ -1119,7 +1448,11 @@ mod tests {
                 let mut assistant = Message::text(Role::Assistant, String::new());
                 for n in 0..rng.range(1..=3) {
                     let id = format!("c{}", history.messages.len() * 4 + n);
-                    let arguments = json!({"command": rng.pick(&["printf a", "true"])});
+                    let mut arguments = json!({"command": rng.pick(&["printf a", "true"])});
+                    // Sometimes the output gets a name, or one that is not.
+                    if rng.chance(50) {
+                        arguments["output"] = json!(rng.pick(&["a", "b", "7", "a b"]));
+                    }
                     (assistant.tool_calls).push(Call::shell(id, arguments.to_string()));
                 }
                 message(serde_json::to_value(assistant).unwrap())
@@ -1127,7 +1460,7 @@ mod tests {
             "policy" => {
                 let decision = [json!(null), json!("allow"), json!("deny")];
                 let approval = [json!(null), json!(null), json!("allow_once"), json!("deny")];
-                json!({"type": "policy", "tool_call_id": id, "command": command, "cwd": "/fixture",
+                json!({"type": "policy", "tool_call_id": id, "command": command,
                     "decision": rng.pick(&decision), "approval": rng.pick(&approval)})
             }
             "result" => {
@@ -1228,7 +1561,7 @@ mod tests {
     fn write_once(path: &Path) -> Result<()> {
         let (mut session, _) = Session::open(path)?;
         session.load(&header(), &flag())?;
-        session.append(settings("/fixture"))
+        session.append(settings("fixture"))
     }
 
     #[test]
@@ -1239,8 +1572,9 @@ mod tests {
             let snapshots = conversation(rng, &path);
             let log = fs::read(path.join(LOG)).unwrap();
             let ends: Vec<usize> = (1..=log.len()).filter(|&n| log[n - 1] == b'\n').collect();
-            assert_eq!(ends.len(), snapshots.len());
-            for (&end, expected) in ends.iter().zip(&snapshots) {
+            // A session starts with its header and its frame.
+            assert_eq!(ends.len(), snapshots.len() + 1);
+            for (&end, expected) in ends[1..].iter().zip(&snapshots) {
                 fs::write(path.join(LOG), &log[..end]).unwrap();
                 assert!(read(&path).ok().map(|h| snapshot(&h)).as_ref() == Some(expected));
             }
@@ -1256,7 +1590,12 @@ mod tests {
                 return;
             }
             let loaded = loaded.unwrap();
-            assert!(snapshot(&loaded) == snapshots[whole - 1]);
+            // Cut before its frame, a session has none yet.
+            if whole == 1 {
+                assert!(loaded.frame.is_none());
+                return;
+            }
+            assert!(snapshot(&loaded) == snapshots[whole - 2]);
             if ends.contains(&cut) {
                 assert!(!loaded.torn);
                 return;
@@ -1266,7 +1605,7 @@ mod tests {
             write_once(&path).unwrap();
             assert_eq!(fs::read(path.join("damaged-1.jsonl")).unwrap(), &log[..cut]);
             let kept = fs::read(path.join(LOG)).unwrap();
-            let line = serde_json::to_vec(&settings("/fixture")).unwrap();
+            let line = serde_json::to_vec(&settings("fixture")).unwrap();
             assert_eq!(kept, [&log[..ends[whole - 1]], &line, b"\n"].concat());
             assert!(!read(&path).unwrap().torn);
         });
@@ -1294,7 +1633,7 @@ mod tests {
                     assert_eq!(saved.is_some(), history.torn);
                     assert!(saved.is_none_or(|saved| saved == damaged));
                     // What is left is whole lines of the damaged log, and loads.
-                    let line = serde_json::to_vec(&settings("/fixture")).unwrap();
+                    let line = serde_json::to_vec(&settings("fixture")).unwrap();
                     let kept = log();
                     let whole = &kept[..kept.len() - line.len() - 1];
                     assert!(damaged.starts_with(whole) && kept.ends_with(b"\n"));

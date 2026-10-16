@@ -64,6 +64,10 @@ pub struct Unsent<'a> {
 }
 pub struct Response<'a> {
     pub status: u16,
+    /// Seconds the server asks a client to wait before it tries again.
+    pub retry_after: Option<u64>,
+    /// The provider's ID for this request, for its support.
+    pub request_id: Option<String>,
     /// Body bytes read so far.
     pub bytes: usize,
     body: Body<BufReader<Stream<'a>>>,
@@ -190,6 +194,8 @@ impl<'a> Unsent<'a> {
         let head = Head::read(&mut reader)?;
         Ok(Response {
             status: head.status,
+            retry_after: head.retry_after(),
+            request_id: head.request_id(),
             bytes: 0,
             body: Body {
                 framing: head.framing()?,

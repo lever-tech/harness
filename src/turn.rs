@@ -2,7 +2,9 @@
 //! the model stops calling tools. Prompts the user sends while it runs wait in
 //! a queue and go in at the next pause: after a reply and its batch, before
 //! the next request. A broken stream retries or continues from the text so
-//! far; every attempt and decision is reported as an `Event`.
+//! far; every attempt and decision is reported as an `Event`. A turn ends
+//! only once the children it started are idle.
+mod agents;
 mod compact;
 mod model;
 mod tools;
@@ -12,21 +14,26 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
     config::Config,
-    conversation::{Message, PROMPT_LIMIT, Role, Status, ToolResult},
+    conversation::{self, AgentAction, Message, Role, Status, ToolResult},
     error::{Error, Fact, Result},
     executor::ShellCall,
     file,
     http::Client,
+    mcp::Servers,
     policy::Approval,
     queue::Queue,
-    session::{Header, Record, Session, Settings},
+    session::{Frame, Header, History, Record, Session, Settings},
+    usage::Cost,
+    wire::{Effort, Wire},
 };
+pub use model::unsent;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-pub(crate) use tools::environment;
+pub(crate) use tools::scrub;
 
 pub use crate::session::Failure;
 
@@ -51,6 +58,8 @@ pub enum Event {
     Warning {
         content: String,
     },
+    /// The text streamed so far is not kept: the retry starts the reply over.
+    Dropped,
     /// A compaction prompt was sent; the reply that follows is its summary.
     Compacting,
     /// The end of a compaction: the messages it removed, or why it failed and
@@ -71,15 +80,91 @@ pub enum Outcome {
     ApprovalRequired,
 }
 
-/// Asks about one `ask` call.
-pub type Approve<'a> = dyn FnMut(&ShellCall) -> Result<Approval> + 'a;
+/// A call the user may be asked about.
+#[derive(Clone)]
+pub enum Request {
+    Shell(ShellCall),
+    Mcp(McpCall),
+    Agent(AgentCall),
+}
+impl Request {
+    pub fn tool_call_id(&self) -> &str {
+        match self {
+            Self::Shell(call) => &call.tool_call_id,
+            Self::Mcp(call) => &call.tool_call_id,
+            Self::Agent(call) => &call.tool_call_id,
+        }
+    }
+    /// Shown to the user in place of the call, where descriptions are on.
+    pub fn description(&self) -> &str {
+        match self {
+            Self::Shell(call) => &call.description,
+            Self::Mcp(call) => &call.description,
+            Self::Agent(call) => &call.description,
+        }
+    }
+}
+/// An `agent` call, checked: a message's `profile` is its child's, and its
+/// prompt holds its input.
+#[derive(Clone, Debug)]
+pub struct AgentCall {
+    pub tool_call_id: String,
+    pub action: AgentAction,
+    pub description: String,
+    pub output: Option<String>,
+}
+impl AgentCall {
+    /// The profile of the child a message goes to: what its rules match.
+    pub fn profile(&self) -> Option<&str> {
+        match &self.action {
+            AgentAction::Send { profile, .. } => profile.as_deref(),
+            AgentAction::Wait { .. } | AgentAction::Stop { .. } => None,
+        }
+    }
+}
+/// An `mcp` call, checked: list the server's tools without `tool`, describe
+/// one without `arguments`, else call it.
+#[derive(Clone, Debug)]
+pub struct McpCall {
+    pub tool_call_id: String,
+    pub server: String,
+    /// The server's program and arguments, as configured.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Variables the server gets even where commands do not, by name.
+    pub env: Vec<String>,
+    pub tool: Option<String>,
+    pub arguments: Option<Map<String, Value>>,
+    pub description: String,
+    pub timeout_s: u32,
+    pub output: Option<String>,
+}
+
+/// Asks about one `ask` call, given the policy rule that asks.
+pub type Approve<'a> = dyn FnMut(&Request, &str) -> Result<Approval> + 'a;
+/// Asks about a call of the child labeled first, such as `NAME` or
+/// `NAME/SUB`, while its own flag says whether it still runs.
+pub type Ask = dyn Fn(&str, &Request, &str, &Flag) -> Result<Approval> + Send + Sync;
 pub struct Sink<'a> {
     pub emit: &'a mut dyn FnMut(Event) -> Result<()>,
     /// Without an approver, `ask` ends the turn with `approval_required`.
     pub approve: Option<&'a mut Approve<'a>>,
+    /// The MCP servers this lh process started; they outlive the turn.
+    pub servers: &'a Servers,
+    /// The sessions root, if known: a child's id names its parent only
+    /// under it.
+    pub sessions: Option<&'a Path>,
+    /// Asks the user about children's calls, in the order they come;
+    /// without it, a child's `ask` ends its turn with `approval_required`.
+    pub ask: Option<Arc<Ask>>,
     /// Prompts the user sent while the turn runs; `None` in scripted runs,
     /// which cannot type.
     pub queued: Option<&'a Queue>,
+    /// The log length the user last saw, so a turn never answers what they
+    /// did not see: a log of another length, or one gone, fails with
+    /// `SessionChanged` before anything is written. Set to the length the
+    /// turn leaves. `None` in scripted runs.
+    pub seen: Option<&'a mut u64>,
 }
 
 /// What a run does.
@@ -112,58 +197,174 @@ pub fn run(
         }
     };
     let result = turn.start(task, name).map_err(|error| turn.files(error));
+    // A turn that stops for an approval no one can give lets its children
+    // finish, so their logs end as they would have, not cancelled.
+    if let Ok(Outcome::ApprovalRequired) = result {
+        turn.agents.finish(flag);
+    }
+    // Children stop with the turn that started them: one cancel stops all.
+    turn.agents.stop();
+    // A child that needed an approval no one could give leaves its parent
+    // needing it too, up to the top.
+    let result = match result {
+        Ok(Outcome::Completed) if turn.agents.stuck => Ok(Outcome::ApprovalRequired),
+        result => result,
+    };
     let done = Record::done(&result, ms());
     // A turn that began ends in the log; else it is only reported.
     if turn.session.history.open {
         let _ = turn.session.append(done.clone());
     }
+    if let Some(seen) = turn.sink.seen.as_deref_mut() {
+        *seen = turn.session.bytes();
+    }
     let _ = turn.emit(Event::Record(done));
     result
 }
 
-/// The same identity is used for read-only UI history and turn execution.
-pub fn header(cfg: &Config) -> Result<Header> {
-    if let Some(header) = &cfg.continues {
-        let (cwd, created_ms) = (cfg.cwd.clone(), 0);
-        return Ok(Header {
-            cwd,
-            created_ms,
-            ..header.clone()
-        });
-    }
-    let instructions = prompt(cfg.file.system.as_deref(), DEFAULT_INSTRUCTIONS)?;
-    let shell = cfg.file.shell.clone().unwrap_or_else(|| {
-        if Path::new("/bin/bash").is_file() {
-            "/bin/bash".into()
-        } else {
-            "/bin/sh".into()
-        }
-    });
-    if !shell.is_file() {
-        let error = Error::new("InvalidShell").path(&shell);
-        return Err(match cfg.file.shell {
-            Some(_) => error.field("shell").path(&cfg.path),
-            None => error,
-        });
-    }
-    Ok(Header {
+/// What a session `cfg` starts never changes: where it sends, how, and
+/// where its commands run. Reading a session checks the first two.
+pub fn header(cfg: &Config) -> Header {
+    Header {
         endpoint: cfg.profile.endpoint.clone(),
-        model: cfg.profile.model.clone(),
         wire: cfg.profile.wire,
         cwd: cfg.cwd.clone(),
-        shell,
-        instructions,
         created_ms: 0,
-    })
+    }
+}
+
+/// What requests carry besides `messages`, as `cfg` makes it. `mcp` and
+/// `agent` stay declared for a conversation that called them, as providers
+/// may refuse calls to a tool they were not offered.
+pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
+    let (profile, prompts) = (&cfg.profile, &cfg.prompts);
+    let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
+    let mut tools = vec![conversation::shell_schema(
+        &prompts.shell,
+        timeout_s,
+        described,
+        &profile.media,
+    )];
+    if !profile.mcp.is_empty() || conversation::used(messages, "mcp") {
+        let servers = profile.servers();
+        tools.push(conversation::mcp_schema(
+            &prompts.mcp,
+            &servers,
+            timeout_s,
+            described,
+        ));
+    }
+    if !profile.agents.is_empty() || conversation::used(messages, "agent") {
+        tools.push(conversation::agent_schema(
+            &prompts.agent,
+            &profile.agents,
+            profile.max_running_agents.0,
+            described,
+        ));
+    }
+    Frame {
+        model: profile.model.clone(),
+        effort: profile.reasoning_effort,
+        max_tokens: profile.max_tokens.map(|n| n.0),
+        instructions: prompts.instructions.clone(),
+        tools,
+        extra_body: profile.extra_body.clone(),
+        cache_ttl: profile.effective_cache_ttl(),
+    }
+}
+
+/// What applying `cfg` to the session `history` holds changes, in words,
+/// such as "changes model, tools; re-reads ~N tokens, ~$X": the frame's
+/// fields, then what `change` says.
+pub fn note(cfg: &Config, history: &History) -> Option<String> {
+    let (old, new) = (history.frame.as_ref()?, frame(cfg, &history.messages));
+    let fields = [
+        ("model", old.model != new.model),
+        ("effort", old.effort != new.effort),
+        ("max_tokens", old.max_tokens != new.max_tokens),
+        ("instructions", old.instructions != new.instructions),
+        ("tools", old.tools != new.tools),
+        ("extra_body", old.extra_body != new.extra_body),
+        ("cache_ttl", old.cache_ttl != new.cache_ttl),
+    ];
+    let changed: Vec<&str> = (fields.iter())
+        .filter(|(_, changed)| *changed)
+        .map(|(name, _)| *name)
+        .collect();
+    let cache = change(history, &new, rates(cfg, &new.model))?;
+    Some(format!("changes {}; {cache}", changed.join(", ")))
+}
+/// What recording `new` over the newest frame in `history` does to the
+/// provider's cache, in words, such as "re-reads ~N tokens, ~$X": `None`
+/// when it changes nothing. N is the last request's prompt, unknown after an
+/// edit; $X its price as a cache write, else as input, at `cost`.
+pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<String> {
+    let old = history.frame.as_ref().filter(|old| *old != new)?;
+    // The model reads the prefix anew, or the provider may: effort and
+    // extra fields can be part of the cache key.
+    let reread = old.model != new.model || old.instructions != new.instructions;
+    let verb = match reread || old.tools != new.tools {
+        true => "re-reads",
+        false => "may re-read",
+    };
+    let size = history.usage.last.map(|usage| usage.prompt_tokens);
+    let rate = cost.map(|c| {
+        c.cache_write_usd_per_million
+            .unwrap_or(c.input_usd_per_million)
+    });
+    let mut note = match (size, rate) {
+        (None, _) => format!("{verb} the conversation, size unknown"),
+        (Some(n), None) => format!("{verb} ~{n} tokens"),
+        (Some(n), Some(rate)) => {
+            let cost = crate::usage::dollars(n as f64 * rate / 1e6);
+            format!("{verb} ~{n} tokens, ~{cost}")
+        }
+    };
+    let wire = history.header().map(|header| header.wire);
+    if wire == Some(Wire::OpenaiResponses)
+        && crate::wire::responses::unsent(&new.model, &history.messages) > 0
+    {
+        note += "; reasoning from another model is not sent";
+    }
+    Some(note)
+}
+/// The rates of `cfg`'s profile, when they price `model`: a price belongs to
+/// the model the request goes to, not to a profile edited or picked since.
+pub fn rates(cfg: &Config, model: &str) -> Option<Cost> {
+    cfg.profile.cost.filter(|_| cfg.profile.model == model)
+}
+
+/// Writes the settings and frame `cfg` makes to the session at `path`,
+/// where they differ from the newest: what `--profile` does to a session
+/// that exists. What it changes, in words, or `None`.
+pub fn apply(cfg: &Config, path: &Path, flag: &Flag) -> Result<Option<String>> {
+    let mut session = Session::existing(path)?;
+    session.load(&header(cfg), flag)?;
+    let note = note(cfg, &session.history);
+    settle(&mut session, cfg, None)?;
+    session.frame(frame(cfg, &session.history.messages))?;
+    Ok(note)
+}
+/// Records the settings `cfg` and `name` make, where they differ from the
+/// newest; a session keeps its name unless given one.
+fn settle(session: &mut Session, cfg: &Config, name: Option<&str>) -> Result<()> {
+    let logged = session.history.settings.as_ref();
+    let settings = Settings {
+        name: name.map(str::to_owned).or_else(|| logged?.name.clone()),
+        profile: cfg.name.clone(),
+        effort: cfg.effort,
+    };
+    if logged != Some(&settings) {
+        session.append(Record::Settings(settings))?;
+    }
+    Ok(())
 }
 
 /// The configuration that continues the session at `session`, or `None` when
 /// there is none yet. It takes `profile`, else the profile the session used
-/// last, and that profile's key, rules, and limits; the session keeps its
-/// model, wire, shell, and instructions, and its effort when the profile still
-/// offers it. The key belongs to its endpoint, so the endpoint must be the
-/// session's. When the file no longer has the last profile, `strict` fails
-/// (`UnknownProfile`), as a script needs; else the UI's fallback picks one.
+/// last, and the effort used last when that profile offers it. When the file
+/// no longer has the last profile, `strict` fails (`UnknownProfile`), as a
+/// script needs; else the UI's fallback picks one.
 pub fn resume(
     config: &Path,
     session: &Path,
@@ -175,57 +376,44 @@ pub fn resume(
         recorded => recorded?,
     };
     let last = settings.as_ref().map(|settings| settings.profile.as_str());
-    let mut cfg = if strict {
+    let cfg = if strict {
         Config::load(config, profile.or(last))?
     } else {
-        let profiles = Config::file(config)?.profiles;
-        let profile = profile.or(last.filter(|name| profiles.contains_key(*name)));
+        let profiles = Config::names(config)?;
+        let profile = profile.or(last.filter(|name| profiles.iter().any(|p| p == name)));
         Config::start(config, profile, None)?
     };
-    if cfg.profile.endpoint != header.endpoint {
-        let error = Error::new("SessionConfigMismatch").field("endpoint");
-        return Err(error.path(config));
+    let effort = settings.and_then(|settings| settings.effort);
+    continued(cfg, &header, effort).map(Some)
+}
+/// `cfg` continuing the session `header` began, at `effort` when its profile
+/// offers it, in the session's directory. The wire decodes every message
+/// and the key belongs to its endpoint, so both must be the session's.
+pub fn continued(mut cfg: Config, header: &Header, effort: Option<Effort>) -> Result<Config> {
+    for (field, same) in [
+        ("endpoint", cfg.profile.endpoint == header.endpoint),
+        ("wire", cfg.profile.wire == header.wire),
+    ] {
+        if !same {
+            let error = Error::new("SessionConfigMismatch").field(field);
+            return Err(error.path(&cfg.path));
+        }
     }
-    if let Some(effort) = settings.and_then(|settings| settings.effort)
+    if let Some(effort) = effort
         && cfg.efforts().contains(&effort)
     {
         cfg.set_effort(effort)?;
     }
-    (cfg.profile.model, cfg.profile.wire) = (header.model.clone(), header.wire);
-    cfg.continues = Some(header);
-    Ok(Some(cfg))
+    cfg.cwd.clone_from(&header.cwd);
+    Ok(cfg)
 }
 
-/// The prompts used when the config names no file.
-const DEFAULT_INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
-const DEFAULT_COMPACT: &str = include_str!("prompts/compact.md");
-const DEFAULT_RESUME: &str = include_str!("prompts/resume.md");
-/// The prompt in the file at `path`, else `default`. The file's text is the
-/// prompt, whatever its name and format; its paths resolve against the config.
-fn prompt(path: Option<&Path>, default: &str) -> Result<String> {
-    let Some(path) = path else {
-        return Ok(default.into());
-    };
-    let bytes = file::read(path, PROMPT_LIMIT)?;
-    let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?;
-    // An empty file is a mistake: the built-in prompt it replaces is not.
-    if text.trim_end().is_empty() {
-        return Err(Error::new("InvalidPrompt").path(path));
-    }
-    Ok(text)
-}
-
-/// The key `command` prints, run in the session's shell and directory with
-/// the configured command time limit.
-fn api_key(
-    cfg: &Config,
-    command: &str,
-    shell: &Path,
-    flag: &Flag,
-    clock: &Clock,
-) -> Result<String> {
+/// The key `command` prints, run on this machine in the session's directory
+/// with the configured command time limit: never through the environment,
+/// so the key stays here.
+pub(crate) fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
-    auth::command_key(command, (shell, &cfg.cwd), timeout, flag, clock)
+    auth::command_key(command, &cfg.cwd, timeout, flag, clock)
 }
 
 struct Turn<'a, 'b> {
@@ -233,11 +421,10 @@ struct Turn<'a, 'b> {
     client: Client,
     session: Session,
     path: PathBuf,
-    shell: PathBuf,
-    environment: Vec<(OsString, OsString)>,
+    /// Where commands run: the session's directory.
+    cwd: PathBuf,
     key: Option<String>,
-    compact_prompt: String,
-    resume_prompt: String,
+    agents: agents::Agents,
     /// A compaction is running: its own requests never start another.
     compacting: bool,
     /// The last model call failed by its request: the network, the provider,
@@ -256,7 +443,7 @@ impl<'a, 'b> Turn<'a, 'b> {
         flag: &'a Flag,
         clock: &Clock,
     ) -> Result<Self> {
-        let mut header = header(cfg)?;
+        let mut header = header(cfg);
         let path = file::absolute(path)?;
         if cfg.file.allow_http {
             (sink.emit)(Event::Warning {
@@ -270,38 +457,47 @@ impl<'a, 'b> Turn<'a, 'b> {
         )?;
         let key = cfg.profile.api_key_command.as_deref();
         let key = key
-            .map(|command| api_key(cfg, command, &header.shell, flag, clock))
+            .map(|command| api_key(cfg, command, flag, clock))
             .transpose()?;
-        let compact_prompt = prompt(cfg.file.compact.as_deref(), DEFAULT_COMPACT)?;
-        let resume_prompt = prompt(cfg.file.resume.as_deref(), DEFAULT_RESUME)?;
         cancel::check(flag)?;
+        let seen = sink.seen.as_deref().copied();
         let (mut session, created) = match task {
-            Task::Prompt(_) => Session::open(&path)?,
-            Task::Compact(_) => match Session::existing(&path) {
+            // A view that read a log never starts one where it was.
+            Task::Prompt(_) if seen.unwrap_or(0) == 0 => Session::open(&path)?,
+            _ => match Session::existing(&path) {
                 Err(error) if error.name() == "FileNotFound" => {
-                    return Err(Error::new("NothingToCompact"));
+                    return Err(Error::new(match task {
+                        Task::Prompt(_) => "SessionChanged",
+                        Task::Compact(_) => "NothingToCompact",
+                    }));
                 }
                 session => (session?, false),
             },
         };
-        let shell = header.shell.clone();
-        if created {
-            header.created_ms = clock.wall_ms();
-            session.start(header)?;
-        } else {
+        if !created {
             session.load(&header, flag)?;
         }
+        if seen.is_some_and(|seen| seen != session.bytes()) {
+            return Err(Error::new("SessionChanged"));
+        }
+        // A session is never left without its header, even by a cancel.
+        if created {
+            header.created_ms = clock.wall_ms();
+            session.start(header, frame(cfg, &[]))?;
+        } else if session.history.frame.is_none() {
+            // Cut short before its frame: nothing else can follow the header.
+            session.frame(frame(cfg, &[]))?;
+        }
+        let cwd = (session.history.header()).map_or(cfg.cwd.clone(), |h| h.cwd.clone());
         cancel::check(flag)?;
         Ok(Turn {
             cfg,
             client,
             session,
-            environment: environment(std::env::vars_os(), (&path, &cfg.path), key.as_deref()),
             path,
-            shell,
+            cwd,
             key,
-            compact_prompt,
-            resume_prompt,
+            agents: agents::Agents::default(),
             compacting: false,
             request_failed: false,
             sink,
@@ -318,20 +514,26 @@ impl Turn<'_, '_> {
                     .into(),
             })?;
         }
-        let history = &self.session.history;
-        let name = name.map(str::to_owned);
-        let settings = Settings {
-            name: name.or_else(|| history.settings.as_ref()?.name.clone()),
-            cwd: self.cfg.cwd.clone(),
-            profile: self.cfg.name.clone(),
-            effort: self.cfg.effort,
-        };
-        let (turn, at_ms) = (history.turns + 1, self.client.clock().wall_ms());
-        self.log(Record::Started {
-            turn,
-            at_ms,
-            settings,
-        })?;
+        // The frame changes only when the user applies it.
+        if let Some(note) = note(self.cfg, &self.session.history) {
+            let apply = match self.sink.queued {
+                Some(_) => ":profile",
+                None => "--profile",
+            };
+            let content = format!(
+                "config changed: `{apply} {}` applies it ({note})",
+                self.cfg.name
+            );
+            (self.sink.emit)(Event::Warning { content })?;
+        }
+        let start = self.session.bytes();
+        settle(&mut self.session, self.cfg, name)?;
+        if self.session.bytes() > start {
+            let settings = self.session.history.settings.clone().unwrap();
+            self.emit(Event::Record(Record::Settings(settings)))?;
+        }
+        let at_ms = self.client.clock().wall_ms();
+        self.log(Record::Started { at_ms })?;
         // A process that stopped mid-batch left calls without results. Record
         // them truthfully: the first may have run, and may have an artifact.
         let pending: Vec<String> = self
@@ -348,8 +550,9 @@ impl Turn<'_, '_> {
             if index == 0 {
                 result.artifact = self.claim_artifact();
             }
-            if let Some(artifact) = &result.artifact {
-                text += &format!("\noutput so far in {artifact}");
+            if result.artifact.is_some() {
+                let number = self.session.history.tool_index;
+                text += &format!("\nthe output so far is input \"{number}\"");
             }
             self.record(Message::tool(id, result, text))?;
         }
@@ -366,7 +569,7 @@ impl Turn<'_, '_> {
                 self.steps()
             }
             Task::Compact(text) => {
-                let prompt = text.clone().unwrap_or_else(|| self.compact_prompt.clone());
+                let prompt = (text.clone()).unwrap_or_else(|| self.cfg.prompts.compact.clone());
                 self.compact(prompt)?;
                 // A prompt queued during the compaction goes on in this turn.
                 if self.deliver()? {
@@ -388,14 +591,18 @@ impl Turn<'_, '_> {
             let response = self.respond()?;
             let calls = response.message.tool_calls.clone();
             self.record(response.message)?;
-            if calls.is_empty() {
-                // The turn would end; a queued prompt keeps it going.
-                if self.deliver()? {
-                    continue;
-                }
-                return Ok(Outcome::Completed);
-            }
-            if self.batch(&calls, &response.replaced)? {
+            let (calls, replaced) = match calls.is_empty() {
+                // The turn would end; a queued prompt keeps it going, and
+                // children that run hold it: lh waits for them, as if the
+                // model had called `wait`, and the model reads their answers.
+                true if self.deliver()? => continue,
+                true => match self.waiting()? {
+                    Some(wait) => (vec![wait], Vec::new()),
+                    None => return Ok(Outcome::Completed),
+                },
+                false => (calls, response.replaced),
+            };
+            if self.batch(&calls, &replaced)? {
                 return Ok(Outcome::ApprovalRequired);
             }
             // The batch answered every call, so the results end a completed

@@ -1,17 +1,39 @@
 //! The tool calls of one reply: decode the batch, then decide, record, and run
 //! or skip each call in order.
-use super::{Event, Turn};
+use super::{AgentCall, Event, McpCall, Request, Turn};
 use crate::{
-    cancel,
-    conversation::{Call, Message, OUTPUT_LIMIT, Skip, Status, ToolResult},
+    cancel::{self, Flag},
+    conversation::{
+        AgentAction, AgentArguments, CAPTURE_FAILED, Call, Message, OUTPUT_LIMIT, SERVER_FAILED,
+        Skip, Status, Tool, ToolResult,
+    },
     error::{Error, Result},
-    executor::{self, Run, ShellCall},
+    executor::{self, Input, Run, ShellCall},
     file::Open,
+    mcp::{self, Failure, Launch},
     media::{self, Media},
-    policy::{self, Action, Approval},
-    session::{self, PolicyRecord, Record},
+    policy::{self, Action, Approval, Rules, Verdict},
+    session::{self, McpRecord, PolicyRecord, Record},
 };
-use std::{ffi::OsString, path::Path};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    io::Write,
+    os::unix::process::ExitStatusExt,
+    process::ExitStatus,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// A call checked against the tools offered.
+enum Checked {
+    /// A shell call and the saved output it reads, if any.
+    Shell(ShellCall, Option<String>),
+    Mcp(McpCall),
+    /// An `agent` call's ID and arguments: what it does depends on the
+    /// children, which earlier calls of the batch may start.
+    Agent(String, AgentArguments),
+}
 
 impl Turn<'_, '_> {
     /// Returns true when an `ask` call without an approver ended the turn.
@@ -32,12 +54,8 @@ impl Turn<'_, '_> {
         let mut halt = None;
         for (call, checked) in calls.iter().zip(&checked) {
             let stop = match checked {
-                Ok(shell) => self.call(shell, halt.is_none())?,
-                Err(why) => {
-                    let result = ToolResult::invalid(why);
-                    let text = result.headline();
-                    self.answer(Message::tool(call.id.clone(), result, text))?
-                }
+                Ok(checked) => self.call(checked, halt.is_none())?,
+                Err(why) => self.invalid(call.id.clone(), why)?,
             };
             halt = halt.or(stop);
         }
@@ -48,48 +66,163 @@ impl Turn<'_, '_> {
         }
     }
     /// The call to run, or why it cannot run.
-    fn prepare(&self, call: &Call) -> std::result::Result<ShellCall, String> {
-        let args = call.arguments(!self.cfg.profile.media.is_empty())?;
-        Ok(ShellCall {
-            tool_call_id: call.id.clone(),
-            cwd: self.cfg.cwd.clone(),
-            command: args.command,
-            description: args.description,
-            shell: self.shell.clone(),
-            timeout_s: (args.timeout_s).unwrap_or(self.cfg.file.command_timeout_s.0),
-            view: args.view,
-        })
+    fn prepare(&self, call: &Call) -> std::result::Result<Checked, String> {
+        let cfg = self.cfg;
+        // What the model was offered is in the frame.
+        let frame = self.session.history.frame.as_ref();
+        let offered = |name| frame.and_then(|frame| frame.tool(name));
+        let view = offered("shell")
+            .is_some_and(|shell| shell["parameters"]["properties"].get("view").is_some());
+        let timeout_s = |timeout_s: Option<u32>| timeout_s.unwrap_or(cfg.file.command_timeout_s.0);
+        let (mcp, agent) = (offered("mcp").is_some(), offered("agent").is_some());
+        match call.tool(view, mcp, agent)? {
+            Tool::Shell(args) => {
+                let environment = &cfg.file.environment;
+                // A leading dash would be an option of the environment's own,
+                // unless its argv ends in `--`.
+                if args.command.starts_with('-') && !environment.takes_dash() {
+                    return Err("a command must not start with \"-\": the program \
+                                that runs it would read it as an option"
+                        .into());
+                }
+                let shell = ShellCall {
+                    tool_call_id: call.id.clone(),
+                    cwd: self.cwd.clone(),
+                    command: args.command,
+                    description: args.description,
+                    environment: environment.clone(),
+                    timeout_s: timeout_s(args.timeout_s),
+                    input: None,
+                    output: args.output,
+                    view: args.view,
+                };
+                Ok(Checked::Shell(shell, args.input))
+            }
+            Tool::Mcp(args) => {
+                let servers = cfg.profile.servers();
+                let offered = servers.contains(&args.server.as_str());
+                let server = (cfg.file.mcp_servers.get(args.server.as_str())).filter(|_| offered);
+                let Some(server) = server else {
+                    let names = match servers.as_slice() {
+                        [] => "none is available now".into(),
+                        names => format!("the servers are {}", names.join(", ")),
+                    };
+                    return Err(format!("unknown server {:?}; {names}", args.server));
+                };
+                // A tool the profile hides is one the server does not have,
+                // and the server need not start to say so.
+                if let Some(tool) =
+                    (args.tool.as_deref()).filter(|t| !cfg.profile.shows(&args.server, t))
+                {
+                    return Err(no_tool(&args.server, tool));
+                }
+                Ok(Checked::Mcp(McpCall {
+                    tool_call_id: call.id.clone(),
+                    server: args.server,
+                    program: server.command.program.clone(),
+                    args: server.command.args.clone(),
+                    env: server.env.iter().map(|name| name.to_string()).collect(),
+                    tool: args.tool,
+                    arguments: args.arguments,
+                    description: args.description,
+                    timeout_s: timeout_s(args.timeout_s),
+                    output: args.output,
+                }))
+            }
+            Tool::Agent(args) => Ok(Checked::Agent(call.id.clone(), args)),
+        }
     }
-    /// Decide, record, and run or skip one call. Returns why the batch stops.
-    fn call(&mut self, call: &ShellCall, live: bool) -> Result<Option<Error>> {
-        let (decision, approval, mut stop) = if live {
-            self.decide(call)
-        } else {
-            (None, None, None)
+    /// Answer a call that cannot run with why.
+    fn invalid(&mut self, id: String, why: &str) -> Result<Option<Error>> {
+        let result = ToolResult::invalid(why);
+        let text = result.headline();
+        self.answer(Message::tool(id, result, text))
+    }
+    /// Decide, record, and run or skip one call. Returns why the batch
+    /// stops.
+    fn call(&mut self, checked: &Checked, live: bool) -> Result<Option<Error>> {
+        // Checking an MCP tool takes from the call's time limit.
+        let mut checking = Duration::ZERO;
+        let request = match checked {
+            Checked::Shell(call, input) => {
+                let mut call = call.clone();
+                // Earlier calls of the batch may have saved the output it reads.
+                if let Some(name) = input.as_deref().filter(|_| live) {
+                    match self.input(name) {
+                        Ok(input) => call.input = Some(input),
+                        Err(why) => return self.invalid(call.tool_call_id, &why),
+                    }
+                }
+                Request::Shell(call)
+            }
+            Checked::Mcp(call) => {
+                let clock = self.client.clock().clone();
+                let started = clock.now();
+                // Asking about a tool the server does not have helps no one.
+                if let Some(why) = self.unknown(call).filter(|_| live) {
+                    return self.invalid(call.tool_call_id.clone(), &why);
+                }
+                checking = clock.since(started);
+                Request::Mcp(call.clone())
+            }
+            Checked::Agent(id, args) => match self.agent_call(id, args, live) {
+                Ok(call) => Request::Agent(call),
+                Err(why) => return self.invalid(id.clone(), &why),
+            },
+        };
+        let request = &request;
+        let Decided {
+            decision,
+            rule,
+            approval,
+            why,
+            mut stop,
+        } = match live {
+            true => self.decide(request),
+            false => Decided::default(),
         };
         let skip = policy::skip_reason(decision, approval)?;
+        let (command, mcp, agent) = match request {
+            Request::Shell(call) => (Some(call.command.clone()), None, None),
+            Request::Mcp(call) => {
+                let mcp = McpRecord {
+                    server: call.server.clone(),
+                    tool: call.tool.clone(),
+                    arguments: call.arguments.clone(),
+                };
+                (None, Some(mcp), None)
+            }
+            Request::Agent(call) => (None, None, call.profile().map(str::to_owned)),
+        };
         let record = Record::Policy(PolicyRecord {
-            tool_call_id: call.tool_call_id.clone(),
-            command: call.command.clone(),
-            cwd: call.cwd.clone(),
+            tool_call_id: request.tool_call_id().into(),
+            command,
+            mcp,
+            agent,
             decision,
+            rule,
             approval,
         });
         // Persist the exact per-call decision before any process can start.
         self.session.append(record.clone())?;
         let shown = self.emit(Event::Record(record));
-        let id = call.tool_call_id.clone();
+        let id = request.tool_call_id().to_owned();
         let message = match skip {
             Some(Skip::ApprovalRequired) => {
                 stop = Some(shown.err().unwrap_or(Error::new("ApprovalRequired")));
-                skipped(id, Skip::ApprovalRequired)
+                skipped(id, Skip::ApprovalRequired, None)
             }
             Some(reason) => {
                 stop = stop.or(shown.err());
-                skipped(id, reason)
+                // A program's reason for a deny goes to the user and the model.
+                skipped(id, reason, why)
             }
             None => {
-                let (message, error) = self.execute(call);
+                let (message, error) = match request {
+                    Request::Shell(call) => self.execute(call),
+                    Request::Mcp(call) => self.serve(call, checking),
+                    Request::Agent(call) => self.agent(call),
+                };
                 stop = error.or(stop).or(shown.err());
                 message
             }
@@ -107,32 +240,240 @@ impl Turn<'_, '_> {
             Err(error) => Err(error),
         }
     }
-    /// Policy, then the approver for `ask`. Returns why the batch stops.
-    fn decide(&mut self, call: &ShellCall) -> (Option<Action>, Option<Approval>, Option<Error>) {
+    /// The saved output or attached file `name` refers to, opened; or why
+    /// there is none.
+    pub(super) fn input(&self, name: &str) -> std::result::Result<Input, String> {
+        let history = &self.session.history;
+        let file = (history.input(name)).ok_or_else(|| format!("no output is named \"{name}\""))?;
+        let unreadable =
+            |error: Error| format!("input \"{name}\" cannot be read: {}", error.name());
+        let file = (self.session.dir)
+            .file(&file, Open::Read)
+            .map_err(unreadable)?;
+        let bytes = (file.metadata())
+            .map_err(|error| unreadable(Error::from(error)))?
+            .len();
+        Ok(Input {
+            name: name.into(),
+            bytes,
+            file: Arc::new(file),
+        })
+    }
+    /// Policy, then the approver for `ask`. Listing and describing MCP
+    /// tools are never gated; a call is checked as `SERVER TOOL`. A message
+    /// to a child is checked as its profile's name; waiting and stopping
+    /// are never gated.
+    fn decide(&mut self, request: &Request) -> Decided {
         let flag = self.flag;
-        let (allow, deny) = (&self.cfg.file.allow, &self.cfg.file.deny);
-        let decision =
-            match cancel::check(flag).and_then(|()| policy::evaluate(&call.command, allow, deny)) {
-                Ok(decision) => decision,
-                Err(error) => return (None, None, Some(error)),
-            };
+        let stopped = |error| Decided {
+            stop: Some(error),
+            ..Decided::default()
+        };
+        if let Err(error) = cancel::check(flag) {
+            return stopped(error);
+        }
+        let policy = &self.cfg.file.policy;
+        let (tool, text, rules) = match request {
+            Request::Shell(call) => ("shell", call.command.clone(), &policy.shell),
+            Request::Mcp(McpCall {
+                server,
+                tool: Some(tool),
+                arguments: Some(_),
+                ..
+            }) => ("mcp", format!("{server} {tool}"), &policy.mcp),
+            Request::Agent(AgentCall {
+                action: AgentAction::Send { profile, .. },
+                ..
+            }) => ("agent", profile.clone().unwrap_or_default(), &policy.agent),
+            Request::Mcp(_) | Request::Agent(_) => {
+                return Decided {
+                    decision: Some(Action::Allow),
+                    ..Decided::default()
+                };
+            }
+        };
+        let decided = rules.decide(&text);
+        let rule = decided.map(|(number, _)| number as u32);
+        let mut why = policy::describe(tool, decided);
+        let (decision, reason) = match Rules::verdict(decided) {
+            Verdict::Action(action) => (*action, None),
+            Verdict::Program(program) => {
+                let mut input = json!({"tool": tool, "text": text, "profile": self.cfg.name});
+                if let Request::Mcp(call) = request {
+                    input["arguments"] = Value::Object(call.arguments.clone().unwrap_or_default());
+                }
+                let variables = self.variables();
+                let place = (&self.session.dir, variables.as_slice());
+                match policy::consult(program, &input, place, flag, self.client.clock()) {
+                    Ok(ruling) => (ruling.action, ruling.why),
+                    Err(error) => return stopped(error),
+                }
+            }
+        };
+        // What the program said goes with the rule; its reason for a deny
+        // is the result's.
+        if let (Action::Ask, Some(reason)) = (decision, &reason) {
+            why = format!("{why}; {reason}");
+        }
+        let decided = Decided {
+            decision: Some(decision),
+            rule,
+            approval: None,
+            why: reason.filter(|_| decision == Action::Deny),
+            stop: None,
+        };
         let approve = self.sink.approve.as_mut();
         let Some(approve) = approve.filter(|_| decision == Action::Ask) else {
-            return (Some(decision), None, None);
+            return decided;
         };
-        let (approval, stop) = match approve(call).and_then(|c| cancel::check(flag).map(|()| c)) {
-            Ok(Approval::Cancelled) => (Approval::Cancelled, Some(Error::new("Cancelled"))),
-            Ok(choice) => (choice, None),
-            Err(error) => (Approval::Cancelled, Some(error)),
+        let (approval, stop) =
+            match approve(request, &why).and_then(|c| cancel::check(flag).map(|()| c)) {
+                Ok(Approval::Cancelled) => (Approval::Cancelled, Some(Error::new("Cancelled"))),
+                Ok(choice) => (choice, None),
+                Err(error) => (Approval::Cancelled, Some(error)),
+            };
+        Decided {
+            approval: Some(approval),
+            stop,
+            ..decided
+        }
+    }
+    /// How server `call.server` starts: in the commands' directory, with
+    /// their environment, less lh's own variables, plus the ones it names.
+    fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
+        let vars = std::env::vars_os();
+        Launch {
+            program: &call.program,
+            args: &call.args,
+            cwd: &self.cwd,
+            environment: scrub(vars, &call.env, self.key.as_deref()),
+            logs: Some(&self.session.dir),
+        }
+    }
+    /// The tools of `call`'s server that the profile shows: as listed
+    /// before, unless `fresh`.
+    fn tools(
+        &self,
+        call: &McpCall,
+        fresh: bool,
+        until: (Instant, &Flag),
+    ) -> std::result::Result<Vec<mcp::Tool>, Failure> {
+        let (server, launch) = (&call.server, self.launch(call));
+        let mut tools = self.sink.servers.tools(server, &launch, fresh, until)?;
+        tools.retain(|tool| self.cfg.profile.shows(server, &tool.name));
+        Ok(tools)
+    }
+    /// Why `call` names a tool its server does not list, if it does; a
+    /// server that cannot list its tools says why. Cancelled, it says
+    /// nothing: the policy step stops the batch.
+    fn unknown(&self, call: &McpCall) -> Option<String> {
+        let tool = call.tool.as_deref()?;
+        let clock = self.client.clock();
+        let deadline = clock.now() + Duration::from_secs(call.timeout_s.into());
+        let server = &call.server;
+        match self.tools(call, false, (deadline, self.flag)) {
+            Ok(tools) if tools.iter().any(|t| t.name == tool) => None,
+            Ok(_) => Some(no_tool(server, tool)),
+            Err(Failure::Cancelled) => None,
+            Err(Failure::Timeout) => Some(format!(
+                "server {server:?} did not list its tools within {}s",
+                call.timeout_s
+            )),
+            Err(Failure::Failed(why)) => {
+                Some(format!("server {server:?} could not list its tools: {why}"))
+            }
+        }
+    }
+    /// Run one `mcp` call: list, describe, or call, in what is left of its
+    /// time limit after `checking` its tool. What it gives is saved and read
+    /// like a command's output; a tool's error reads like exit 1. Returns
+    /// why the batch stops.
+    fn serve(&mut self, call: &McpCall, checking: Duration) -> (Message, Option<Error>) {
+        let id = call.tool_call_id.clone();
+        let number = self.session.history.tool_index;
+        let artifact = session::artifact(number);
+        let clock = self.client.clock().clone();
+        let started = clock.now();
+        let limit = Duration::from_secs(call.timeout_s.into());
+        let deadline = started + limit.saturating_sub(checking);
+        let until = (deadline, self.flag);
+        let file =
+            cancel::check(self.flag).and_then(|()| self.session.dir.file(&artifact, Open::New));
+        // Its policy record expects it to run: a cancel from here on fails it.
+        let mut file = match file {
+            Ok(file) => file,
+            Err(error) => return self.failed(id, error),
         };
-        (Some(decision), Some(approval), stop)
+        let server = &call.server;
+        let given = match (&call.tool, &call.arguments) {
+            (None, _) => (self.tools(call, true, until)).map(|tools| (mcp::listing(&tools), false)),
+            (Some(tool), None) => self.tools(call, false, until).map(|tools| {
+                match tools.iter().find(|t| t.name == *tool) {
+                    Some(tool) => (mcp::describe(tool), false),
+                    None => (
+                        format!("server {server:?} no longer lists tool {tool:?}\n"),
+                        true,
+                    ),
+                }
+            }),
+            (Some(tool), Some(arguments)) => {
+                let launch = self.launch(call);
+                (self
+                    .sink
+                    .servers
+                    .call(server, &launch, (tool, arguments), until))
+                .map(|result| mcp::content(&result))
+            }
+        };
+        let bytes = match &given {
+            Ok((text, _)) => text.as_bytes(),
+            Err(_) => b"",
+        };
+        let kept = &bytes[..bytes.len().min(OUTPUT_LIMIT)];
+        // Lost output stops the batch, as it does for a command.
+        if file.write_all(kept).is_err() {
+            return self.failed(id, Error::new(CAPTURE_FAILED));
+        }
+        let exit = |code: i32| Some(ExitStatus::from_raw(code << 8));
+        let (ended, note) = match &given {
+            Ok((_, false)) => ((Status::Exited, None, exit(0)), None),
+            Ok((_, true)) => ((Status::Exited, None, exit(1)), None),
+            Err(Failure::Timeout) => ((Status::Timeout, None, None), None),
+            Err(Failure::Cancelled) => ((Status::Cancelled, None, None), None),
+            Err(Failure::Failed(why)) => (
+                (Status::Failed, Some(SERVER_FAILED), None),
+                Some(format!("server {server:?}: {why}")),
+            ),
+        };
+        let keep = self.cfg.profile.command_output_bytes.0 as usize;
+        let mut run = Run::of(ended, bytes, (OUTPUT_LIMIT, keep));
+        run.elapsed_ms = (clock.since(started) + checking).as_millis() as u64;
+        let (result, text) = run.report(
+            (call.output.as_deref(), call.timeout_s),
+            number,
+            note.as_deref(),
+        );
+        let stop = result.stop();
+        (Message::tool(id, result, text), stop)
+    }
+    /// A harness error as a `failed` result, with the artifact if the file
+    /// was made.
+    pub(super) fn failed(&self, id: String, error: Error) -> (Message, Option<Error>) {
+        let result = ToolResult {
+            artifact: self.claim_artifact(),
+            error: Some(error.name().into()),
+            ..ToolResult::new(Status::Failed)
+        };
+        let text = result.headline();
+        (Message::tool(id, result, text), Some(error))
     }
     /// Run one call. A harness error becomes a `failed` result, with the
     /// artifact if the file was made. Returns why the batch stops.
     fn execute(&mut self, call: &ShellCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let artifact = session::artifact(self.session.history.tool_index);
-        let (dir, environment, flag) = (&self.session.dir, &self.environment, self.flag);
+        let variables = &self.variables();
+        let (dir, flag) = (&self.session.dir, self.flag);
         let clock = self.client.clock();
         let mut stdout = Vec::new();
         let run = cancel::check(flag)
@@ -140,15 +481,7 @@ impl Turn<'_, '_> {
             .and_then(|mut file| {
                 let keep = self.cfg.profile.command_output_bytes.0 as usize;
                 let bounds = (OUTPUT_LIMIT, keep);
-                executor::execute(
-                    call,
-                    environment,
-                    &mut file,
-                    &mut stdout,
-                    bounds,
-                    flag,
-                    clock,
-                )
+                executor::execute(call, variables, &mut file, &mut stdout, bounds, flag, clock)
             })
             .and_then(|run| match call.view {
                 true => self.attach(&run, &stdout).map(|file| (run, Some(file))),
@@ -160,7 +493,12 @@ impl Turn<'_, '_> {
                     Ok(media) => format!("attached: {}", media.label()),
                     Err(why) => format!("no file attached: {why}{}", start(&stdout)),
                 });
-                let (mut result, text) = run.report(call, &artifact, note.as_deref());
+                let number = self.session.history.tool_index;
+                let (mut result, text) = run.report(
+                    (call.output.as_deref(), call.timeout_s),
+                    number,
+                    note.as_deref(),
+                );
                 // A command that succeeded keeps why it gave no file.
                 if result.status == Status::Exited && result.exit_code == Some(0) {
                     result.error = file.as_ref().and_then(|f| f.as_ref().err()).cloned();
@@ -170,19 +508,9 @@ impl Turn<'_, '_> {
                 message.files.extend(file.and_then(std::result::Result::ok));
                 (message, error)
             }
-            // Cancelled before anything was made: the call never ran.
-            Err(error) if error.name() == "Cancelled" && self.claim_artifact().is_none() => {
-                (skipped(id, Skip::NotRun), Some(error))
-            }
-            Err(error) => {
-                let result = ToolResult {
-                    artifact: self.claim_artifact(),
-                    error: Some(error.name().into()),
-                    ..ToolResult::new(Status::Failed)
-                };
-                let text = result.headline();
-                (Message::tool(id, result, text), Some(error))
-            }
+            // Its policy record expects it to run: a cancel before the spawn
+            // fails it.
+            Err(error) => self.failed(id, error),
         }
     }
     /// The file a view call wrote to stdout, stored before its record; or
@@ -205,6 +533,11 @@ impl Turn<'_, '_> {
         };
         Ok(Err(why))
     }
+    /// What commands run with: lh's environment, scrubbed now, so a key
+    /// a child fetched since is gone too.
+    fn variables(&self) -> Vec<(OsString, OsString)> {
+        scrub(std::env::vars_os(), &[], self.key.as_deref())
+    }
     /// The next artifact's name if its file exists.
     pub(super) fn claim_artifact(&self) -> Option<String> {
         let artifact = session::artifact(self.session.history.tool_index);
@@ -224,9 +557,30 @@ fn start(stdout: &[u8]) -> String {
     }
 }
 
-/// A call that did not run: what the model reads says why, and what to do.
-fn skipped(id: String, reason: Skip) -> Message {
-    let result = ToolResult::skipped(reason);
+/// Why a call names a tool that `server` does not have, or that the profile
+/// hides: the same words, so a hidden tool's name is never confirmed.
+fn no_tool(server: &str, tool: &str) -> String {
+    format!("server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}")
+}
+
+/// What policy and the user decided about one call: the action, the rule's
+/// number, the approval, a program's reason for a deny, and why the batch
+/// stops.
+#[derive(Default)]
+struct Decided {
+    decision: Option<Action>,
+    rule: Option<u32>,
+    approval: Option<Approval>,
+    why: Option<String>,
+    stop: Option<Error>,
+}
+/// A call that did not run, for `reason`: what the model reads says why, and
+/// what to do. A deny may say why.
+fn skipped(id: String, reason: Skip, why: Option<String>) -> Message {
+    let result = ToolResult {
+        error: why,
+        ..ToolResult::skipped(reason)
+    };
     let mut text = result.headline();
     let next = match reason {
         Skip::Denied => {
@@ -260,44 +614,103 @@ const STRIPPED: &[&str] = &[
     "GNUPGHOME",
 ];
 
-/// The tools' environment, from `vars`: no `*_API_KEY`, proxy, credential
-/// agent, or shell startup file, and no variable whose value is this turn's
-/// key. Only these names go: a command can still read the user's files. It
-/// gains `LH_SESSION_DIR` and `LH_CONFIG`, so a sub-agent can find both.
-pub(crate) fn environment(
+/// `vars` without the variables a tool never sees, except those named in
+/// `pass`, and without any whose value is `key` or a key this process
+/// fetched, named or not. A command's environment is this with nothing
+/// passed: no `*_API_KEY`, proxy, credential agent, or shell startup file.
+/// Only these names go: a command can still read the user's files. An MCP
+/// server's environment is this, with its own `env` as `pass`.
+pub(crate) fn scrub(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
-    (session, config): (&Path, &Path),
+    pass: &[String],
     key: Option<&str>,
 ) -> Vec<(OsString, OsString)> {
     let strip = |name: &str| {
         let upper = name.to_ascii_uppercase();
-        upper.ends_with("_API_KEY")
+        let stripped = upper.ends_with("_API_KEY")
             || upper.ends_with("_PROXY")
-            || (STRIPPED.iter()).any(|stripped| upper == *stripped)
+            || (STRIPPED.iter()).any(|stripped| upper == *stripped);
+        stripped && !pass.iter().any(|passed| passed == name)
     };
-    let mut environment: Vec<_> = (vars.into_iter())
+    (vars.into_iter())
         .filter(|(name, value)| {
-            !name.to_str().is_some_and(strip) && key.is_none_or(|key| value != key)
+            !name.to_str().is_some_and(strip)
+                && key.is_none_or(|key| value != key)
+                && !crate::auth::fetched(value)
         })
-        .collect();
-    environment.push(("LH_SESSION_DIR".into(), session.as_os_str().into()));
-    environment.push(("LH_CONFIG".into(), config.as_os_str().into()));
-    environment
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The environment a command gets when the harness holds `name=value`.
+    /// The variables a command gets when the harness holds `name=value`.
     fn with_var(name: &str, value: &str, key: Option<&str>) -> Vec<(OsString, OsString)> {
         let vars = [("PATH".into(), "/bin".into()), (name.into(), value.into())];
-        let paths = (Path::new("/tmp/session"), Path::new("/tmp/config.json"));
-        environment(vars, paths, key)
+        scrub(vars, &[], key)
     }
 
-    fn has(environment: &[(OsString, OsString)], name: &str) -> bool {
-        (environment.iter()).any(|(key, _)| key == name)
+    fn has(variables: &[(OsString, OsString)], name: &str) -> bool {
+        (variables.iter()).any(|(key, _)| key == name)
+    }
+
+    #[test]
+    fn a_cancel_after_the_policy_record_fails_the_call_and_the_log_loads() {
+        use crate::{
+            clock::Clock,
+            config::Config,
+            mcp::Servers,
+            test_support::{Peer, call, chat, config, records, response, tempdir, write},
+            turn::{self, Sink, Task},
+        };
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+        let mcp = json!({"index": 0, "id": "mcp", "type": "function",
+            "function": {"name": "mcp", "arguments": r#"{"server":"fake"}"#}});
+        for calls in [json!([call(0, "shell", "true")]), json!([mcp])] {
+            let tmp = tempdir();
+            let peer = Peer::start(vec![response(&chat(Some(calls)))]);
+            let path = tmp.path().join("config.json");
+            let endpoint = format!("{}/model", peer.url);
+            let file = json!({"endpoint": endpoint, "model": "fixture", "allow_http": true,
+                "cwd": tmp.path(), "policy": {"shell": {"true": "allow"}}, "mcp": ["fake"],
+                "mcp_servers": {"fake": {"command": ["/nonexistent/server"]}}});
+            write(&path, config(file));
+            let cfg = Config::load(&path, None).unwrap();
+            // The user cancels as the call's policy record is shown, before
+            // it runs.
+            let flag = Flag::new(false);
+            let mut emit = |event| {
+                if let Event::Record(Record::Policy(_)) = event {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            };
+            let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
+            let sink = &mut Sink {
+                emit: &mut emit,
+                approve: None,
+                ask: None,
+                queued: None,
+                servers: &servers,
+                sessions: Some(tmp.path()),
+                seen: None,
+            };
+            let session = tmp.path().join("session");
+            let task = Task::Prompt("go".into());
+            let outcome = turn::run(&cfg, &task, &session, None, sink, &flag, &clock);
+            assert_eq!(outcome.err().map(|error| error.name()), Some("Cancelled"));
+            let header = turn::header(&cfg);
+            session::history(&session, &header, &Flag::new(false)).unwrap();
+            let log = records(&session.join("conversation.jsonl"));
+            let result = log.iter().find_map(|r| r["message"]["result"].as_object());
+            let result = result.unwrap();
+            assert_eq!(
+                (&result["status"], &result["error"]),
+                (&json!("failed"), &json!("Cancelled"))
+            );
+        }
     }
 
     #[test]
@@ -317,20 +730,12 @@ mod tests {
             &with_var("LH_TEST_ORDINARY", "kept", None),
             "LH_TEST_ORDINARY"
         ));
-        // A session's own directory and config: set by the harness, never
-        // inherited.
+        // Neither the config nor the session's directory is set.
         for name in ["LH_SESSION_DIR", "LH_CONFIG"] {
-            let environment = with_var(name, "/tmp/hijack", None);
-            assert_eq!(
-                environment[environment.len() - 2..],
-                [
-                    ("LH_SESSION_DIR".into(), "/tmp/session".into()),
-                    ("LH_CONFIG".into(), "/tmp/config.json".into())
-                ]
-            );
+            let variables = with_var(name, "/tmp/hijack", None);
             assert!(
-                !(environment.iter()).any(|(_, value)| value == "/tmp/hijack"),
-                "{name} is the harness's, not the caller's"
+                !(variables.iter()).any(|(_, value)| value == "/tmp/hijack"),
+                "{name} is not passed on"
             );
         }
         // Credential agents and stores, startup files a caller could point
@@ -346,6 +751,34 @@ mod tests {
                 "{name} must be stripped"
             );
         }
+    }
+
+    #[test]
+    fn a_server_gets_the_scrub_without_lh_variables_plus_the_names_it_passes() {
+        let vars = [
+            ("PATH", "/bin"),
+            ("OPENAI_API_KEY", "sk-synthetic"),
+            ("LINEAR_API_KEY", "lin-synthetic"),
+            ("SSH_AUTH_SOCK", "/tmp/agent"),
+            ("KEY_HOLDER", "turn-key"),
+            ("LH_SESSION_DIR", "/tmp/hijack"),
+        ];
+        let vars = vars.map(|(name, value)| (name.into(), value.into()));
+        let pass = [
+            "LINEAR_API_KEY",
+            "SSH_AUTH_SOCK",
+            "KEY_HOLDER",
+            "linear_api_key",
+        ];
+        let pass = pass.map(String::from);
+        let environment = scrub(vars, &pass, Some("turn-key"));
+        let names: Vec<_> = (environment.iter())
+            .map(|(name, _)| name.to_str().unwrap())
+            .collect();
+        // A named variable passes, in its own case only; the turn's key never.
+        assert_eq!(names, ["PATH", "LINEAR_API_KEY", "SSH_AUTH_SOCK"]);
+        let vars = [("linear_api_key".into(), "x".into())];
+        assert!(scrub(vars, &["LINEAR_API_KEY".into()], None).is_empty());
     }
 
     #[test]

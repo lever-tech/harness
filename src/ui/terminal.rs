@@ -121,7 +121,9 @@ impl Terminal {
         state.width = usize::from(width.clamp(1, 1000));
         let height = usize::from(height.clamp(2, 500));
         state.height = height;
-        let mut frame = self.finished(state, usize::from(width));
+        // The bell first, as the question it is for appears.
+        let mut frame = state.take_notification();
+        frame += &self.finished(state, usize::from(width));
         let (live, row, column) = state.live(height - 1);
         for (index, line) in live.iter().enumerate() {
             if index > 0 {

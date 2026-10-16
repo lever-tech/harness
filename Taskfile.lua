@@ -23,7 +23,7 @@ task("build", cargo("build", "--offline", "--locked", "--release"))
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))
 
--- The binary tests against another build of lh, the port workflow the README
+-- The binary tests against another build of lh, as the README
 -- documents: `mk test-bin` checks target/debug/lh, and `LH_BIN=PATH mk test-bin`
 -- checks a build of your own.
 -- The path must be absolute: a binary test runs from a temporary directory.

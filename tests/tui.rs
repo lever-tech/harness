@@ -248,7 +248,8 @@ fn configure(root: &Path, endpoint: &str) {
     write(
         &dir.join("config.json"),
         support::config(
-            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,"allow":ALLOW,
+            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,
+                   "policy":{"shell":{(ALLOW):"allow"}},
                    // A window for the status line, with a threshold that no
                    // test reaches, so the fixture is coherent and silent; the
                    // compaction tests set their own.
@@ -258,16 +259,14 @@ fn configure(root: &Path, endpoint: &str) {
         ),
     );
 }
-/// The first words of every command the model sends in these tests.
-const ALLOW: [&str; 8] = [
-    "mkdir", "touch", "printf", "cat", "sleep", "pwd", "true", "sh -c",
-];
-/// Replaces the `allow` and `deny` rules of the config `configure` wrote.
-fn rules(root: &Path, allow: Value, deny: Value) {
+/// A rule for the commands these tests send: a plain command with plain
+/// arguments, or one `sh -c` script in quotes.
+const ALLOW: &str = r"(mkdir|touch|printf|cat|sleep|pwd|true)( [^;&|<>$`()\n]*)?|sh -c '[^']*'";
+/// Replaces the policy of the config `configure` wrote.
+fn rules(root: &Path, policy: Value) {
     let path = root.join("config/lh/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config["allow"] = allow;
-    config["deny"] = deny;
+    config["policy"] = policy;
     write(&path, config);
 }
 fn chat(command: Option<&str>, text: &str) -> Vec<u8> {
@@ -326,11 +325,8 @@ fn settings(path: &Path) -> Value {
     let last = log
         .iter()
         .rev()
-        .find_map(|record| match record["type"].as_str() {
-            Some("settings") => Some(record.clone()),
-            Some("started") => Some(record["settings"].clone()),
-            _ => None,
-        });
+        .find(|record| record["type"] == "settings")
+        .cloned();
     last.unwrap()
 }
 
@@ -377,7 +373,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
         chat(None, "approval completed"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
-    rules(tmp.path(), json!([]), json!([]));
+    rules(tmp.path(), json!({}));
     let config = tmp.path().join("config/lh/config.json");
     let original_config = fs::read(&config).unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -457,7 +453,7 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
             ("two", "touch later"),
         ])]);
         configure(tmp.path(), &format!("{}/model", peer.url));
-        rules(tmp.path(), json!([]), json!([]));
+        rules(tmp.path(), json!({}));
         let mut tui = Pty::start(tmp.path(), &[]);
         tui.until(&ready());
         tui.send(b"request\r");
@@ -648,18 +644,20 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
     fs::create_dir_all(&snips).unwrap();
     script(
         &snips.join("where"),
-        "printf 'at=%s key=%s session=%s\\n\\n' \"$(pwd -P)\" \"${FIXTURE_API_KEY:-unset}\" \"${LH_SESSION_DIR:+set}\"\n",
+        "printf 'at=%s key=%s session=%s\\n\\n' \"$(pwd -P)\" \"${FIXTURE_API_KEY:-unset}\" \"${LH_SESSION_DIR:-unset}\"\n",
     );
     script(&snips.join("slow"), "sleep 600\n");
     let path = tmp.path().join("config/lh/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["snippets"] = json!([snips]);
     write(&path, config);
-    let mut tui = Pty::with_env(tmp.path(), &[], &[("FIXTURE_API_KEY", KEY)]);
+    let hijack = ("LH_SESSION_DIR", "/tmp/hijack");
+    let mut tui = Pty::with_env(tmp.path(), &[], &[("FIXTURE_API_KEY", KEY), hijack]);
     tui.until(&ready());
-    // It runs in the working directory, without the key, in the session.
+    // It runs in the working directory, without the key or a session
+    // directory.
     let root = tmp.path().canonicalize().unwrap();
-    let inserted = format!("at={} key=unset session=set", root.display());
+    let inserted = format!("at={} key=unset session=unset", root.display());
     tui.send(b"see $where\t");
     tui.until(&format!("see {inserted}"));
     tui.idle();
@@ -709,12 +707,14 @@ fn escape_edits_the_whole_conversation() {
     assert!(!log(&session).iter().any(|r| r["type"] == "edit"));
     fs::write(
         &editor,
-        "sed -e 's/^alpha$/ALPHA/' -e 's/^beta reply$/BETA/' \"$1\" > \"$1.new\"\n\
+        "sed -e 's/^alpha$/ALPHA/' -e 's/^beta reply$/BETA/' \\
+         -e 's/^# SYSTEM INSTRUCTIONS$/# EDITED INSTRUCTIONS/' \"$1\" > \"$1.new\"\n\
          mv \"$1.new\" \"$1\"\nprintf 'gamma\\n' >> \"$1\"\n",
     )
     .unwrap();
     tui.send(b"\x1b");
-    tui.until("edited: 2 changed");
+    // The instructions are the session's frame: an edit records a new one.
+    tui.until("edited: 3 changed; re-reads");
     tui.idle();
     tui.send(b"\r");
     tui.until("gamma reply");
@@ -727,6 +727,14 @@ fn escape_edits_the_whole_conversation() {
         .map(|m| m["content"].as_str().unwrap())
         .collect();
     assert_eq!(contents, ["ALPHA", "alpha reply", "beta", "BETA", "gamma"]);
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.starts_with("# EDITED INSTRUCTIONS\n"), "{system}");
+    let frames: Vec<_> = (log(&session).into_iter())
+        .filter(|r| r["type"] == "frame")
+        .map(|r| r["instructions"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert!(frames[1].starts_with("# EDITED INSTRUCTIONS\n"));
     let edit = log(&session)
         .into_iter()
         .find(|r| r["type"] == "edit")
@@ -860,11 +868,7 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
         session
     };
     run("second", "high");
-    let mut tui = head(&[], "second high");
-    // A new session starts where lh was launched, not where the last one ran.
-    tui.send(b":cd ./sub\r");
-    tui.until("cwd ~/sub");
-    tui.quit();
+    head(&[], "second high").quit();
     head(&["--profile", "first"], "first high").quit();
     head(&["--effort", "low"], "second low").quit();
     write_config(Some("first"));

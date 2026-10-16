@@ -1,11 +1,12 @@
 //! The provider protocols. A profile speaks one wire: it turns the
 //! conversation into a request body, and the reply stream back into a message.
+pub mod anthropic;
 pub mod chat;
 pub mod responses;
 
 use crate::{
-    conversation::Message,
-    error::{Error, Result},
+    conversation::{Message, Replay, Role},
+    error::Result,
     media::Urls,
     sse::{Event, Events},
     usage::{Speed, Usage},
@@ -14,45 +15,111 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::BufRead;
 
+/// Bytes of one reply's provider state.
+const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
+/// Items of one reply's provider state.
+const ITEM_LIMIT: usize = 64;
+/// Whether a reply's provider state is within both limits.
+fn bounded(items: &[Value]) -> bool {
+    items.len() <= ITEM_LIMIT && crate::json::encode(&items, REPLAY_LIMIT).is_ok()
+}
+
+/// What a request sends before a message, hashed as the request is built:
+/// the tools, then each message as encoded. Signed thinking is valid only
+/// after the very prefix it came after, so a reply records the hash of its
+/// whole request (`Replay::prefix`), and a later request sends its thinking
+/// back only while the hash before it still matches. An edit, a compaction,
+/// or new tools or instructions change the hash for every reply after them.
+#[derive(Clone)]
+pub struct Prefix(ring::digest::Context);
+impl Prefix {
+    pub fn new(tools: &Value) -> Self {
+        let mut prefix = Self(ring::digest::Context::new(&ring::digest::SHA256));
+        prefix.add(tools);
+        prefix
+    }
+    pub fn add(&mut self, value: &Value) {
+        serde_json::to_writer(&mut *self, value).expect("a JSON value encodes");
+    }
+    /// Lowercase hex.
+    pub fn hash(&self) -> String {
+        let digest = self.0.clone().finish();
+        digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+    /// Whether `replay` came right after this prefix.
+    pub fn holds(&self, replay: &Replay) -> bool {
+        replay.prefix.as_deref() == Some(self.hash().as_str())
+    }
+}
+impl std::io::Write for Prefix {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Wire {
     #[default]
     ChatCompletions,
     OpenaiResponses,
+    AnthropicMessages,
+}
+/// A request body, without `extra_body`, and what its reply records of it.
+#[derive(Debug)]
+pub struct Request {
+    pub body: Value,
+    /// The `Prefix` hash of all it sends, where the wire checks thinking
+    /// against one.
+    pub prefix: Option<String>,
+    /// Replies whose thinking it leaves out, as history before them changed.
+    pub unsent: usize,
 }
 impl Wire {
-    /// Checks a recorded message's provider state. Only Responses keeps one.
+    /// Checks a recorded message's provider state: Responses' output items,
+    /// chat's `reasoning_details`, or Claude's content blocks.
     pub fn check(self, message: &Message) -> Result<()> {
         match self {
             Self::OpenaiResponses => responses::validate_replay(message),
-            Self::ChatCompletions if message.provider_state.is_some() => {
-                Err(Error::new("IncompatibleContinuation"))
-            }
-            Self::ChatCompletions => Ok(()),
+            Self::ChatCompletions => chat::validate_replay(message),
+            Self::AnthropicMessages => anthropic::validate_replay(message),
         }
     }
-    /// The request body, without `extra_body`. `cache_key` routes every
-    /// turn of a session to the same prompt cache, where the wire has one.
+    /// The request body. `cache_key` routes every turn of a session to the
+    /// same prompt cache, where the wire has one; `cache_ttl` is how long
+    /// Claude keeps it.
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         self,
         model: &str,
-        tool: Value,
+        tools: Vec<Value>,
         messages: &[Message],
         urls: &mut Urls,
         max_tokens: Option<u32>,
         effort: Option<Effort>,
         cache_key: &str,
-    ) -> Result<Value> {
+        cache_ttl: CacheTtl,
+    ) -> Result<Request> {
         Ok(match self {
             Self::ChatCompletions => {
-                chat::request(model, tool, messages, urls, max_tokens, effort)?
+                chat::request(model, tools, messages, urls, max_tokens, effort)?
             }
             Self::OpenaiResponses => {
-                let mut body = responses::request(model, tool, messages, urls, max_tokens, effort)?;
+                let mut body =
+                    responses::request(model, tools, messages, urls, max_tokens, effort)?;
                 body["prompt_cache_key"] = cache_key.into();
-                body
+                Request {
+                    body,
+                    prefix: None,
+                    unsent: responses::unsent(model, messages),
+                }
+            }
+            Self::AnthropicMessages => {
+                anthropic::request(model, tools, messages, urls, max_tokens, effort, cache_ttl)?
             }
         })
     }
@@ -60,17 +127,50 @@ impl Wire {
     /// option set. `extra_body` may not replace them.
     pub fn reserved(self, key: &str) -> bool {
         let effort = Some(Effort::High);
+        let system = Message::text(Role::System, "-".into());
         let body = self.request(
             "",
-            json!({}),
-            &[],
+            vec![json!({})],
+            &[system],
             &mut Urls::default(),
             Some(1),
             effort,
             "",
+            CacheTtl::default(),
         );
-        body.is_ok_and(|body| body.get(key).is_some())
+        body.is_ok_and(|request| request.body.get(key).is_some())
     }
+    /// The state an edited reply keeps: its reasoning, which cannot be
+    /// changed, where the wire keeps reasoning in its state.
+    pub fn edited(self, replay: &Replay) -> Option<Replay> {
+        match self {
+            Self::ChatCompletions => None,
+            Self::OpenaiResponses => responses::edited(replay),
+            Self::AnthropicMessages => anthropic::edited(replay),
+        }
+    }
+    /// Efforts the wire takes: Claude has no `none` or `minimal`.
+    pub fn efforts(self) -> &'static [Effort] {
+        match self {
+            Self::AnthropicMessages => &Effort::ANTHROPIC,
+            _ => &Effort::ALL,
+        }
+    }
+}
+/// The readable reasoning a reply's state holds: `None` without any, empty
+/// when the provider hid all of it.
+pub fn summary(replay: &Replay) -> Option<String> {
+    responses::summary(replay).or_else(|| anthropic::summary(replay))
+}
+
+/// How long Claude keeps a cached prefix.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[default]
+    #[serde(rename = "1h")]
+    OneHour,
 }
 
 /// Reasoning effort sent to the provider. `Default` is explicit: the parameter
@@ -97,6 +197,15 @@ impl Effort {
         Self::Default,
         Self::Disabled,
         Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+    /// Claude's vocabulary, in picker order.
+    pub const ANTHROPIC: [Self; 6] = [
+        Self::Default,
         Self::Low,
         Self::Medium,
         Self::High,
@@ -182,6 +291,8 @@ pub fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::{Call, CallKind, Function};
+    use crate::error::Error;
     use crate::test_support::{Pieces, Rng, fuzz};
     use std::io::BufReader;
 
@@ -189,9 +300,11 @@ mod tests {
     fn the_reserved_fields_are_those_the_harness_writes() {
         let chat = "messages stream_options max_tokens reasoning_effort";
         let responses = "instructions input store include parallel_tool_calls max_output_tokens reasoning prompt_cache_key";
+        let anthropic = "system messages max_tokens output_config cache_control";
         for (wire, fields) in [
             (Wire::ChatCompletions, chat),
             (Wire::OpenaiResponses, responses),
+            (Wire::AnthropicMessages, anthropic),
         ] {
             for field in fields.split(' ').chain(["model", "stream", "tools"]) {
                 assert!(wire.reserved(field), "{field}");
@@ -202,6 +315,72 @@ mod tests {
         }
         assert!(!Wire::ChatCompletions.reserved("input"));
         assert!(!Wire::OpenaiResponses.reserved("messages"));
+        // A Claude profile turns thinking on itself.
+        assert!(!Wire::AnthropicMessages.reserved("thinking"));
+    }
+
+    #[test]
+    fn an_lh_written_wait_after_a_final_answer_goes_on_each_wire() {
+        // A final answer while children run, then the wait lh writes: an
+        // assistant message with a call and no content, and its result.
+        let wait = Call {
+            id: "lh-wait-1".into(),
+            kind: CallKind::Function,
+            function: Function {
+                name: "agent".into(),
+                arguments: r#"{"wait":["w"]}"#.into(),
+            },
+        };
+        let messages = [
+            Message::text(Role::System, "system".into()),
+            Message::text(Role::User, "delegate".into()),
+            Message::text(Role::Assistant, "final".into()),
+            Message {
+                content: None,
+                tool_calls: vec![wait],
+                ..Message::text(Role::Assistant, String::new())
+            },
+            Message {
+                tool_call_id: Some("lh-wait-1".into()),
+                ..Message::text(Role::Tool, "w (worker): done".into())
+            },
+        ];
+        let body = |wire: Wire| {
+            let request = wire.request(
+                "m",
+                Vec::new(),
+                &messages,
+                &mut Urls::default(),
+                Some(64),
+                None,
+                "key",
+                CacheTtl::OneHour,
+            );
+            request.unwrap().body
+        };
+        // Chat: the call alone, without content.
+        let chat = &body(Wire::ChatCompletions)["messages"];
+        assert_eq!(chat[2], json!({"role":"assistant","content":"final"}));
+        assert_eq!(chat[3].get("content"), None);
+        assert_eq!(chat[3]["tool_calls"][0]["id"], "lh-wait-1");
+        assert_eq!(chat[4]["tool_call_id"], "lh-wait-1");
+        // Responses: the call as its own item after the answer.
+        let input = &body(Wire::OpenaiResponses)["input"];
+        assert_eq!(input[1]["content"], "final");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "lh-wait-1");
+        assert_eq!(input[3]["type"], "function_call_output");
+        // Claude: two assistant turns in a row, which it reads as one; the
+        // call's turn is never empty.
+        let claude = &body(Wire::AnthropicMessages)["messages"];
+        assert_eq!(
+            claude[1]["content"],
+            json!([{"type":"text","text":"final"}])
+        );
+        assert_eq!(claude[2]["role"], "assistant");
+        assert_eq!(claude[2]["content"][0]["type"], "tool_use");
+        assert_eq!(claude[2]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(claude[3]["content"][0]["tool_use_id"], "lh-wait-1");
     }
 
     /// What a random reply holds, streamed in pieces.
@@ -244,7 +423,11 @@ mod tests {
                 .push((format!("call_{index}"), pieces(rng, &arguments)));
         }
         if reply.calls.is_empty() || rng.chance(50) {
-            let text = text(rng);
+            let mut text = text(rng);
+            // Blank text alone is an empty reply.
+            if reply.calls.is_empty() && text.trim().is_empty() {
+                text.push('a');
+            }
             reply.text = pieces(rng, &text);
         }
         reply
@@ -256,6 +439,10 @@ mod tests {
             let end = *rng.pick(&["\n", "\r\n"]);
             if rng.chance(10) {
                 stream.extend(format!(": keep-alive{end}").as_bytes());
+            }
+            // Claude names each event after its type.
+            if let Some(name) = value["type"].as_str().filter(|_| rng.chance(80)) {
+                stream.extend(format!("event: {name}{end}").as_bytes());
             }
             let value = match value {
                 Value::String(marker) => marker.clone(),
@@ -359,6 +546,56 @@ mod tests {
         values.push(json!({"type":"response.completed","response":response}));
         sse(rng, &values)
     }
+    fn anthropic(rng: &mut Rng, reply: &Reply) -> Vec<u8> {
+        let usage = json!({"input_tokens":3,"output_tokens":1});
+        let mut values = vec![
+            json!({"type":"message_start","message":{"id":"msg","type":"message",
+            "role":"assistant","content":[],"stop_reason":null,"usage":usage}}),
+        ];
+        let mut index = 0;
+        let mut block = |values: &mut Vec<Value>, start: Value, deltas: Vec<Value>| {
+            values.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+            for delta in deltas {
+                if rng.chance(10) {
+                    values.push(json!({"type":"ping"}));
+                }
+                values.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
+            }
+            values.push(json!({"type":"content_block_stop","index":index}));
+            index += 1;
+        };
+        if !reply.reasoning.is_empty() {
+            let mut deltas: Vec<_> = (reply.reasoning.iter())
+                .map(|piece| json!({"type":"thinking_delta","thinking":piece}))
+                .collect();
+            deltas.push(json!({"type":"signature_delta","signature":"c2ln"}));
+            let start = json!({"type":"thinking","thinking":"","signature":""});
+            block(&mut values, start, deltas);
+        }
+        if !reply.text.is_empty() {
+            let deltas = (reply.text.iter())
+                .map(|piece| json!({"type":"text_delta","text":piece}))
+                .collect();
+            block(&mut values, json!({"type":"text","text":""}), deltas);
+        }
+        for (id, arguments) in &reply.calls {
+            let deltas = (arguments.iter())
+                .map(|piece| json!({"type":"input_json_delta","partial_json":piece}))
+                .collect();
+            let start = json!({"type":"tool_use","id":id,"name":"shell","input":{}});
+            block(&mut values, start, deltas);
+        }
+        let reason = match reply.calls.is_empty() {
+            true => "end_turn",
+            false => "tool_use",
+        };
+        values.push(
+            json!({"type":"message_delta","delta":{"stop_reason":reason},
+            "usage":{"output_tokens":2}}),
+        );
+        values.push(json!({"type":"message_stop"}));
+        sse(rng, &values)
+    }
 
     /// Decodes `stream` in random pieces, checking after every event that
     /// the text shown only grows: the screen prints it as it comes.
@@ -424,6 +661,14 @@ mod tests {
             let reply = reply(rng);
             let stream = responses(rng, &reply);
             check::<responses::Decoder>(rng, &reply, &stream);
+        });
+    }
+    #[test]
+    fn random_anthropic_replies_decode_whole_from_any_pieces() {
+        fuzz(500, |rng| {
+            let reply = reply(rng);
+            let stream = anthropic(rng, &reply);
+            check::<anthropic::Decoder>(rng, &reply, &stream);
         });
     }
 }

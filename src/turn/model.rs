@@ -1,10 +1,10 @@
 //! The model call: the request, its attempts, and what a broken stream keeps.
 use super::{Event, Failure, Turn};
-use crate::session::{Attempt, Record};
+use crate::session::{Attempt, Frame, History, Record};
 use crate::{
     auth, base64, cancel,
     config::Config,
-    conversation::{self, Message, Role},
+    conversation::{Message, Role},
     error::{Error, Fact, Result},
     file::{self, Directory, Open},
     http::{Request, Response, Url},
@@ -12,7 +12,7 @@ use crate::{
     media::{self, FILE_LIMIT, Urls},
     text,
     usage::Speed,
-    wire::{self, Decode, ModelResult, Wire, chat, responses},
+    wire::{self, Decode, ModelResult, Wire, anthropic, chat, responses},
 };
 use std::{
     io::{BufReader, Read},
@@ -24,8 +24,15 @@ use std::{
 impl Turn<'_, '_> {
     fn headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
+        let claude = self.cfg.profile.wire == Wire::AnthropicMessages;
+        if claude {
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        }
         if let Some(key) = &self.key {
-            headers.push(("authorization".into(), format!("Bearer {key}")));
+            headers.push(match claude {
+                true => ("x-api-key".into(), key.to_string()),
+                false => ("authorization".into(), format!("Bearer {key}")),
+            });
         }
         let endpoint = &self.cfg.profile.endpoint;
         headers.extend(backend(endpoint, self.key.as_deref(), &self.path));
@@ -35,6 +42,7 @@ impl Turn<'_, '_> {
     /// with the key command run again. After a broken stream the text so far
     /// is recorded as an assistant message, so the next attempt continues from
     /// exactly what the user saw; otherwise every attempt sends the same body.
+    /// Claude takes no reply to continue, so there a retry drops that text.
     /// A failure of the request itself sets `request_failed`.
     pub(super) fn respond(&mut self) -> Result<ModelResult> {
         let request = self
@@ -50,27 +58,39 @@ impl Turn<'_, '_> {
                 content,
                 reasoning,
                 status,
+                retry_after,
                 bytes,
                 output_ms,
                 answer_ms,
             } = match self.cfg.profile.wire {
                 Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers, &body),
                 Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers, &body),
+                Wire::AnthropicMessages => self.attempt::<anthropic::Decoder>(&headers, &body),
             };
             // A short-lived key may have expired since the turn began.
             let renew = status == 401 && !renewed && self.cfg.profile.api_key_command.is_some();
-            let retryable = (result.as_ref()).is_err_and(|e| retryable(e, status));
+            let (base, ceiling) = (self.cfg.file.retry_base_ms.0, self.cfg.file.retry_max_ms.0);
+            // The provider's wait counts, unless it is longer than the
+            // longest the config allows: then the request fails now, with
+            // the wait in its error.
+            let wait = retry_after.unwrap_or_default();
+            let retryable = (result.as_ref()).is_err_and(|e| retryable(e, status))
+                && wait <= Duration::from_millis(ceiling.into());
             let delay = match renew {
                 true => Some(Duration::ZERO),
-                false => (retryable && retries < self.cfg.file.retry_max.0).then(|| {
-                    let (base, ceiling) =
-                        (self.cfg.file.retry_base_ms.0, self.cfg.file.retry_max_ms.0);
-                    backoff(base, ceiling, retries)
-                }),
+                false => (retryable && retries < self.cfg.file.retry_max.0)
+                    .then(|| backoff(base, ceiling, retries).max(wait)),
             };
             let Failure { error, detail, at } = Failure::of(&result);
             let reply = result.as_ref().ok();
             let timings = reply.map(|r| r.speed).filter(|s| *s != Speed::default());
+            let usage = reply.and_then(|r| r.usage);
+            // The profile's price for the model the request went to, when
+            // the provider sends none.
+            let frame = self.frame();
+            let estimate = (usage.filter(|u| u.cost_usd.is_none()))
+                .zip(super::rates(self.cfg, &frame.model))
+                .and_then(|(usage, cost)| usage.estimate(&cost, frame.cache_ttl));
             self.log(Record::Attempt(Attempt {
                 attempt: attempt + 1,
                 http_status: status,
@@ -82,25 +102,45 @@ impl Turn<'_, '_> {
                 retry_ms: delay.map(|d| d.as_millis() as u64),
                 output_ms,
                 answer_ms,
-                usage: reply.and_then(|r| r.usage),
+                usage,
+                cost_usd_estimate: estimate,
                 timings,
                 body_sha256: body.sha256.clone(),
+                unsent_thinking: body.unsent,
             }))?;
             let error = match result {
-                Ok(result) => return Ok(result),
+                Ok(mut result) => {
+                    // What came before the reply, so its thinking goes back
+                    // only while that holds.
+                    if let Some(state) = &mut result.message.provider_state {
+                        state.prefix.clone_from(&body.prefix);
+                        // Only the model that wrote reasoning reads it back.
+                        if self.cfg.profile.wire == Wire::OpenaiResponses {
+                            state.model = Some(self.frame().model.clone());
+                        }
+                    }
+                    return Ok(result);
+                }
                 Err(error) => error,
             };
             // Text still trusted: a fault that left a stream which framed
             // correctly, or a cancellation mid-stream. A semantic finish
             // keeps nothing: it carries no reply.
             // The next attempt then sends the conversation with that text.
-            if (retryable || error.name() == "Cancelled") && self.keep_shown(content, reasoning)? {
+            let cancelled = error.name() == "Cancelled";
+            let dropped = self.cfg.profile.wire == Wire::AnthropicMessages
+                && !cancelled
+                && !content.is_empty();
+            if (retryable || cancelled) && self.keep_shown(content, reasoning, cancelled)? {
                 body = self.body().inspect_err(|_| self.request_failed = true)?;
             }
             let Some(delay) = delay else {
                 self.request_failed = error.name() != "Cancelled";
                 return Err(error);
             };
+            if dropped {
+                self.emit(Event::Dropped)?;
+            }
             self.client.clock().sleep(self.flag, delay)?;
             if renew {
                 self.renew_key()
@@ -114,7 +154,7 @@ impl Turn<'_, '_> {
         }
     }
     /// Runs the key command again, for a key that expired during the turn.
-    /// Commands lose any variable that holds either key.
+    /// Commands lose any variable that holds either key: both were fetched.
     fn renew_key(&mut self) -> Result<()> {
         let command = self
             .cfg
@@ -122,23 +162,21 @@ impl Turn<'_, '_> {
             .api_key_command
             .as_deref()
             .unwrap_or_default();
-        let key = super::api_key(
-            self.cfg,
-            command,
-            &self.shell,
-            self.flag,
-            self.client.clock(),
-        )?;
-        self.environment.retain(|(_, value)| *value != *key);
+        let key = super::api_key(self.cfg, command, self.flag, self.client.clock())?;
         self.key = Some(key);
         Ok(())
     }
     /// Record the text a broken stream showed, if any. Its tool calls are
-    /// never kept, run, or sent back.
-    fn keep_shown(&mut self, content: String, reasoning: String) -> Result<bool> {
+    /// never kept, run, or sent back. Claude refuses a request that ends in
+    /// its own reply, so there the text is kept only when cancelled: the
+    /// user's next prompt follows it. A retry drops it, and says so.
+    fn keep_shown(&mut self, content: String, reasoning: String, cancelled: bool) -> Result<bool> {
+        if self.cfg.profile.wire == Wire::AnthropicMessages && !cancelled {
+            return Ok(false);
+        }
         let chat = self.cfg.profile.wire == Wire::ChatCompletions;
         let reasoning = (chat && !reasoning.is_empty()).then_some(reasoning);
-        if content.is_empty() && reasoning.is_none() {
+        if content.trim().is_empty() && reasoning.is_none() {
             return Ok(false);
         }
         let mut message = Message::text(Role::Assistant, content);
@@ -146,13 +184,20 @@ impl Turn<'_, '_> {
         self.record(message)?;
         Ok(true)
     }
+    /// The newest frame, which a started session always has.
+    fn frame(&self) -> &Frame {
+        self.session
+            .history
+            .frame
+            .as_ref()
+            .expect("a session starts with a frame")
+    }
     /// The request body for the conversation so far, its files read back.
     fn body(&self) -> Result<Body> {
         let (cfg, messages) = (self.cfg, &self.session.history.messages);
         let mut urls = urls(cfg, messages, &self.session.dir)?;
-        let bytes = body(cfg, messages, &mut urls, &self.path)?;
-        let sha256 = fingerprint(&bytes);
-        Ok(Body { bytes, sha256 })
+        let wire = cfg.profile.wire;
+        body(self.frame(), wire, messages, &mut urls, &self.path)
     }
     fn attempt<D: Decode + Default>(
         &mut self,
@@ -169,12 +214,19 @@ impl Turn<'_, '_> {
         let mut decoder = D::default();
         let (flag, emit) = (self.flag, &mut self.sink.emit);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
+        let mut retry_after = None;
+        let mut request_id = None;
         let mut timed = Timed::default();
         let clock = self.client.clock();
         let started = clock.now();
         let result = (self.client.post(&cfg.profile.endpoint, request, flag))
             .and_then(|mut response| {
                 status = response.status;
+                request_id = response.request_id.take();
+                // Only a wait for a fault that may pass counts.
+                retry_after = (response.retry_after)
+                    .filter(|_| matches!(status, 429 | 500..=599))
+                    .map(Duration::from_secs);
                 let result = match status {
                     200 => {
                         let result =
@@ -198,7 +250,12 @@ impl Turn<'_, '_> {
                                 content: format!("provider {status}: {line}"),
                             })?;
                         }
-                        Err(Error::new("HttpStatus").with(Fact::Status(status)))
+                        let error = Error::new("HttpStatus").with(Fact::Status(status));
+                        Err(match retry_after {
+                            Some(wait) => error
+                                .with(Fact::Detail("retry after", format!("{}s", wait.as_secs()))),
+                            None => error,
+                        })
                     }
                 };
                 bytes = response.bytes;
@@ -209,6 +266,12 @@ impl Turn<'_, '_> {
         let transcript = &self.session.history.transcript;
         let result = result.and_then(|r| transcript.check(&r.message).map(|()| r));
         let result = cancel::check(flag).and(result);
+        // The provider's name for the request, for its support: every
+        // failure after its reply began names it.
+        let result = match &request_id {
+            Some(id) => result.map_err(|e| e.with(Fact::Detail("request id", id.clone()))),
+            None => result,
+        };
         let (text, thought) = decoder.shown();
         let ms = |span: Option<(Instant, Instant)>| {
             span.map(|(first, last)| [first, last].map(|at| (at - started).as_millis() as u64))
@@ -218,6 +281,7 @@ impl Turn<'_, '_> {
             content: text[..shown.0].into(),
             reasoning: thought[..shown.1].into(),
             status,
+            retry_after,
             bytes,
             output_ms: ms(timed.any),
             answer_ms: ms(timed.answer),
@@ -232,15 +296,21 @@ struct Body {
     /// fingerprint that shows cache hits and prefix breaks without ever
     /// carrying request text into a log.
     sha256: String,
+    /// The hash of all it sends, for the reply's `Replay::prefix`.
+    prefix: Option<String>,
+    /// Replies whose thinking it leaves out.
+    unsent: usize,
 }
 /// One model request: its result, the text and reasoning shown before it,
-/// its HTTP status and body size, and when its output and its answer alone
-/// first and last grew, in ms since it began.
+/// its HTTP status, the wait it asked for, its body size, and when its output
+/// and its answer alone first and last grew, in ms since it began.
 struct Exchange {
     result: Result<ModelResult>,
     content: String,
     reasoning: String,
     status: u16,
+    /// How long the provider asked to wait, after a 429 or 5xx.
+    retry_after: Option<Duration>,
     bytes: usize,
     output_ms: Option<[u64; 2]>,
     answer_ms: Option<[u64; 2]>,
@@ -316,20 +386,47 @@ fn urls(cfg: &Config, messages: &[Message], dir: &Directory) -> Result<Urls> {
     Ok(urls)
 }
 
-/// The request body for the profile's wire, with its extra fields.
-fn body(cfg: &Config, messages: &[Message], urls: &mut Urls, session: &Path) -> Result<Vec<u8>> {
-    let profile = &cfg.profile;
-    let (model, effort) = (&profile.model, profile.reasoning_effort);
-    let tokens = profile.max_tokens.map(|n| n.0);
-    let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
-    let tool = conversation::shell_schema(timeout_s, described, &profile.media);
+/// The request body `frame` makes on `wire`, with its extra fields.
+fn body(
+    frame: &Frame,
+    wire: Wire,
+    messages: &[Message],
+    urls: &mut Urls,
+    session: &Path,
+) -> Result<Body> {
     let cache_key = session_id(session);
-    let wire = profile.wire;
-    let mut body = wire.request(model, tool, messages, urls, tokens, effort, &cache_key)?;
-    if let (Some(extra), Some(body)) = (&profile.extra_body, body.as_object_mut()) {
+    let ttl = frame.cache_ttl.unwrap_or_default();
+    let tools = frame.tools.clone();
+    let mut request = wire.request(
+        &frame.model,
+        tools,
+        messages,
+        urls,
+        frame.max_tokens,
+        frame.effort,
+        &cache_key,
+        ttl,
+    )?;
+    if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
         body.extend(extra.clone());
     }
-    json::encode(&body, crate::http::BODY_LIMIT)
+    let bytes = json::encode(&request.body, crate::http::BODY_LIMIT)?;
+    Ok(Body {
+        sha256: fingerprint(&bytes),
+        bytes,
+        prefix: request.prefix,
+        unsent: request.unsent,
+    })
+}
+/// Replies whose thinking the next request of the session at `path` would
+/// leave out, as history before them changed or another model wrote it.
+pub fn unsent(cfg: &Config, history: &History, dir: &Directory, path: &Path) -> Result<usize> {
+    let Some(frame) = &history.frame else {
+        return Ok(0);
+    };
+    let messages = &history.messages;
+    let mut urls = urls(cfg, messages, dir)?;
+    Ok(body(frame, cfg.profile.wire, messages, &mut urls, path)?.unsent)
 }
 
 /// The first 8 bytes of a request body's SHA-256, as 16 lowercase hex

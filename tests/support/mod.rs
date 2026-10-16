@@ -194,7 +194,7 @@ pub fn response(body: &str) -> Vec<u8> {
 }
 /// The `lh` binary run in `dir`, with `HOME` and the XDG directories in it,
 /// on the test clock that [`advance`] moves. `LH_BIN` names another build to
-/// test, such as a port.
+/// test, such as the release one.
 // Unit tests share this module but have no binary.
 #[allow(clippy::option_env_unwrap)]
 pub fn lh(dir: &Path) -> Command {
@@ -208,6 +208,7 @@ pub fn lh(dir: &Path) -> Command {
     command
         .current_dir(dir)
         .env_remove("LH_BIN")
+        .env_remove("TMUX")
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"))
@@ -280,12 +281,60 @@ pub fn responses(calls: Option<Value>) -> String {
     );
     events(&values)
 }
+/// Events named after their type, as Claude sends them.
+pub fn named(values: &[Value]) -> String {
+    (values.iter())
+        .map(|value| match value["type"].as_str() {
+            Some(name) => format!("event: {name}\ndata: {value}\n\n"),
+            None => format!("data: {value}\n\n"),
+        })
+        .collect()
+}
+/// A Claude stream that thinks, then says "finished" or makes chat's
+/// `calls`.
+pub fn anthropic(calls: Option<Value>) -> String {
+    let mut values = vec![
+        json!({"type":"message_start","message":{"id":"msg-fixture","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}),
+    ];
+    let mut blocks = vec![(
+        json!({"type":"thinking","thinking":"","signature":""}),
+        json!({"type":"signature_delta","signature":"synthetic-signature"}),
+    )];
+    let reason = match calls {
+        Some(calls) => {
+            for call in calls.as_array().unwrap() {
+                let start = json!({"type":"tool_use","id":call["id"],"name":call["function"]["name"],"input":{}});
+                let input = call["function"]["arguments"].clone();
+                blocks.push((
+                    start,
+                    json!({"type":"input_json_delta","partial_json":input}),
+                ));
+            }
+            "tool_use"
+        }
+        None => {
+            let delta = json!({"type":"text_delta","text":"finished"});
+            blocks.push((json!({"type":"text","text":""}), delta));
+            "end_turn"
+        }
+    };
+    for (index, (start, delta)) in blocks.into_iter().enumerate() {
+        values.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+        values.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
+        values.push(json!({"type":"content_block_stop","index":index}));
+    }
+    values.push(
+        json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":2}}),
+    );
+    values.push(json!({"type":"message_stop"}));
+    named(&values)
+}
 /// The stream of `wire`: the text "finished", or `calls`.
 pub fn stream(wire: &str, calls: Option<Value>) -> String {
-    if wire == "chat_completions" {
-        chat(calls)
-    } else {
-        responses(calls)
+    match wire {
+        "chat_completions" => chat(calls),
+        "anthropic_messages" => anthropic(calls),
+        _ => responses(calls),
     }
 }
 /// The JSON body of a request.
@@ -294,10 +343,9 @@ pub fn body(captured: &Captured) -> Value {
 }
 /// Each request extends the one before: the same fields, and more messages.
 pub fn assert_prefix_stable(wire: &str, requests: &[Captured]) {
-    let key = if wire == "chat_completions" {
-        "messages"
-    } else {
-        "input"
+    let key = match wire {
+        "openai_responses" => "input",
+        _ => "messages",
     };
     for pair in requests.windows(2) {
         let (mut before, mut after) = (body(&pair[0]), body(&pair[1]));
@@ -308,6 +356,10 @@ pub fn assert_prefix_stable(wire: &str, requests: &[Captured]) {
     }
     if wire == "openai_responses" {
         assert!(body(&requests[0])["prompt_cache_key"].is_string());
+    }
+    // Both cache markers stay as they were, as checked above.
+    if wire == "anthropic_messages" {
+        assert!(body(&requests[0])["cache_control"].is_object());
     }
 }
 /// Convert a flat, single-model test configuration into the profile schema:
@@ -326,6 +378,7 @@ pub fn config(value: Value) -> Value {
         "wire",
         "api_key_command",
         "max_tokens",
+        "cache_ttl",
         "reasoning_effort",
         "reasoning_efforts",
         "cost",
@@ -333,6 +386,7 @@ pub fn config(value: Value) -> Value {
         "compact_threshold",
         "extra_body",
         "media",
+        "mcp",
     ] {
         if let Some(field) = map.remove(key) {
             profile.insert(key.into(), field);
@@ -512,4 +566,208 @@ pub fn output(command: &mut Command) -> Output {
     };
     assert!(status.is_some(), "child timeout: {output:?}");
     output
+}
+
+/// The command of a fake MCP server: this test binary again, running only
+/// the test `test`, which calls [`mcp_server`]. It logs each line it reads
+/// to `log`, moves the test clock in `clock`, and answers `initialize` with
+/// `version`.
+pub fn mcp_command(test: &str, log: &Path, clock: &Path, version: &str) -> Vec<String> {
+    let script = r#"LH_TEST_MCP="$1" LH_CLOCK="$2" LH_TEST_MCP_VERSION="$3" exec "$0" --exact "$4" -q --test-threads=1 3>&1 >/dev/null"#;
+    let exe = std::env::current_exe().unwrap();
+    let path = |path: &Path| path.to_str().unwrap().to_owned();
+    let args = [
+        path(&exe),
+        path(log),
+        path(clock),
+        version.into(),
+        test.into(),
+    ];
+    ["/bin/sh".into(), "-c".into(), script.into()]
+        .into_iter()
+        .chain(args)
+        .collect()
+}
+/// A fake MCP server over stdio, when `LH_TEST_MCP` names its log; else it
+/// returns at once. Messages go out on descriptor 3, as the test harness
+/// owns stdout. Its tools, over two pages: `echo` gives its arguments back,
+/// `fail` is an error, `structured` has only structured content, `parts`
+/// has parts other than text, `crash` exits, `slow` moves the clock an hour
+/// and never answers, `ping` asks lh `ping` and `roots/list` and gives
+/// back the answers, and `env` gives its environment as a JSON object.
+/// Not listed: `flood` asks lh `ping` 10000 times between notifications
+/// without reading, then answers; `burst` answers, sends 128 notifications,
+/// and exits; `batch` sends a batch of notifications and one of requests,
+/// gives back the line lh answers with, and answers in a batch with a
+/// `ping`; `stubborn` makes it ignore TERM and its stdin closing. With
+/// `LH_TEST_MCP_LIST` set to `PAGES,TOOLS`, the list is that many pages of
+/// that many tools; with `LH_TEST_MCP_LIST_MS`, listing moves the clock that
+/// many milliseconds.
+pub fn mcp_server() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::fd::FromRawFd,
+    };
+    let Some(log) = std::env::var_os("LH_TEST_MCP") else {
+        return;
+    };
+    // SAFETY: the command opens descriptor 3 for this process to write.
+    let mut out = unsafe { fs::File::from_raw_fd(3) };
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    let version = std::env::var("LH_TEST_MCP_VERSION").unwrap();
+    let mut lines = BufReader::new(std::io::stdin()).lines();
+    let mut send = |value: Value| {
+        writeln!(out, "{value}").unwrap();
+        out.flush().unwrap();
+    };
+    let tool = |name: &str, description: &str| json!({"name": name, "description": description, "inputSchema": {"type": "object"}});
+    let list = std::env::var("LH_TEST_MCP_LIST").ok().map(|list| {
+        let (pages, tools) = list.split_once(',').unwrap();
+        (pages.parse::<u64>().unwrap(), tools.parse::<u64>().unwrap())
+    });
+    let move_clock = |by: u64| {
+        let clock = PathBuf::from(std::env::var_os("LH_CLOCK").unwrap());
+        let moved: u64 = fs::read_to_string(&clock).map_or(0, |text| text.trim().parse().unwrap());
+        let next = clock.with_extension("next");
+        fs::write(&next, (moved + by).to_string()).unwrap();
+        fs::rename(next, clock).unwrap();
+    };
+    let mut stubborn = false;
+    while let Some(Ok(line)) = lines.next() {
+        writeln!(log, "{line}").unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        let id = message["id"].clone();
+        let params = &message["params"];
+        let method = message["method"].as_str().unwrap_or_default();
+        if let Some(by) = std::env::var("LH_TEST_MCP_LIST_MS").ok()
+            && method == "tools/list"
+        {
+            move_clock(by.parse().unwrap());
+        }
+        let result = match method {
+            "initialize" => json!({"protocolVersion": version, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake", "version": "1"}}),
+            "tools/list" if list.is_some() => {
+                let (pages, tools) = list.unwrap();
+                let page: u64 = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
+                let tools: Vec<_> = (0..tools)
+                    .map(|n| tool(&format!("t{page}_{n}"), ""))
+                    .collect();
+                let mut result = json!({"tools": tools});
+                if page + 1 < pages {
+                    result["nextCursor"] = (page + 1).to_string().into();
+                }
+                result
+            }
+            "tools/list" if params["cursor"] == "2" => json!({"tools": [
+                tool("parts", "Parts other than text."),
+                tool("crash", "Exits."),
+                tool("slow", "Never answers."),
+                tool("ping", "Asks lh."),
+                tool("env", "Gives its environment."),
+            ]}),
+            "tools/list" => json!({"tools": [
+                tool("echo", "Gives its arguments back.\nSecond line."),
+                tool("fail", "Fails."),
+                {"name": "structured", "inputSchema": {"type": "object"},
+                    "outputSchema": {"type": "object"}},
+                tool("bad name!", "Not a name lh passes on."),
+            ], "nextCursor": "2"}),
+            "tools/call" => {
+                let text = |text: String| json!({"content": [{"type": "text", "text": text}]});
+                match params["name"].as_str().unwrap() {
+                    "echo" => text(params["arguments"].to_string()),
+                    "env" => {
+                        let vars = std::env::vars_os().map(|(name, value)| {
+                            let name = name.to_string_lossy().into_owned();
+                            (name, Value::from(value.to_string_lossy()))
+                        });
+                        text(Value::Object(vars.collect()).to_string())
+                    }
+                    "fail" => {
+                        json!({"content": [{"type": "text", "text": "it failed"}], "isError": true})
+                    }
+                    "structured" => json!({"content": [], "structuredContent": {"n": 1}}),
+                    "parts" => json!({"content": [
+                        {"type": "text", "text": "see"},
+                        {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                        {"type": "resource_link", "uri": "file:///x", "name": "x"},
+                    ]}),
+                    "crash" => {
+                        // Not `eprintln!`, which the test harness captures.
+                        std::io::stderr()
+                            .write_all(b"crashing on purpose\n")
+                            .unwrap();
+                        process::exit(3);
+                    }
+                    "slow" => {
+                        move_clock(3_600_000);
+                        continue;
+                    }
+                    "burst" => {
+                        send(json!({"jsonrpc": "2.0", "id": id, "result": text("burst".into())}));
+                        for _ in 0..128 {
+                            send(json!({"jsonrpc": "2.0", "method": "notifications/progress"}));
+                        }
+                        process::exit(0);
+                    }
+                    "batch" => {
+                        let note = json!({"jsonrpc": "2.0", "method": "notifications/progress"});
+                        send(json!([note]));
+                        send(json!([
+                            {"jsonrpc": "2.0", "id": "b1", "method": "ping"},
+                            note,
+                            {"jsonrpc": "2.0", "id": "b2", "method": "roots/list"},
+                        ]));
+                        let line = lines.next().unwrap().unwrap();
+                        writeln!(log, "{line}").unwrap();
+                        let result = json!({"jsonrpc": "2.0", "id": id, "result": text(line)});
+                        send(json!([result, {"jsonrpc": "2.0", "id": "b3", "method": "ping"}]));
+                        continue;
+                    }
+                    "stubborn" => {
+                        // SAFETY: ignoring a signal changes no memory.
+                        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+                        stubborn = true;
+                        text("stubborn".into())
+                    }
+                    "flood" => {
+                        for n in 0..10_000 {
+                            send(
+                                json!({"jsonrpc": "2.0", "id": format!("f{n}"), "method": "ping"}),
+                            );
+                            send(json!({"jsonrpc": "2.0", "method": "notifications/progress"}));
+                        }
+                        text("flooded".into())
+                    }
+                    "ping" => {
+                        send(json!({"jsonrpc": "2.0", "id": "s1", "method": "ping"}));
+                        send(json!({"jsonrpc": "2.0", "id": "s2", "method": "roots/list"}));
+                        let mut answers = Vec::new();
+                        for _ in 0..2 {
+                            let line = lines.next().unwrap().unwrap();
+                            writeln!(log, "{line}").unwrap();
+                            answers.push(line);
+                        }
+                        text(answers.join("\n"))
+                    }
+                    other => panic!("no tool {other}"),
+                }
+            }
+            // Notifications need no answer.
+            _ => continue,
+        };
+        send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+    // A stubborn one outlives its stdin, its output open, until killed.
+    if stubborn {
+        loop {
+            thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    process::exit(0);
 }

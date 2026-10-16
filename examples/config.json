@@ -7,7 +7,8 @@
     }
   },
   "allow_http": true,
-  "allow": ["pwd", "git status"],
-  "deny": ["git push"],
+  "policy": {
+    "shell": {"(pwd|git status)( [^;&|<>$`()\\n]*)?": "allow", "git push.*": "deny"}
+  },
   "cwd": ".."
 }

@@ -8,10 +8,12 @@ use crate::{
     clock::Clock,
     config::Config,
     error::{Error, Result},
-    executor::ShellCall,
+    mcp::Servers,
     policy::Approval,
     queue::Queue,
-    turn::{self, Event as TurnEvent, Outcome, Sink, Task},
+    session,
+    turn::{self, Ask, Event as TurnEvent, Outcome, Request, Sink, Task},
+    usage::UsageTotal,
 };
 use std::{
     path::PathBuf,
@@ -26,8 +28,12 @@ use std::{
 
 pub(super) enum Message {
     Event(TurnEvent),
-    Approval(ShellCall, SyncSender<Approval>),
-    Finished(Result<Outcome>),
+    /// A call to ask about, the child that makes it if not the session
+    /// itself, the rule that asks, and where the answer goes.
+    Approval(Request, Option<String>, String, SyncSender<Approval>),
+    /// How the turn ended, the log length it left, and what the session's
+    /// children spent, read here so the screen does not wait on their logs.
+    Finished(Result<Outcome>, Option<u64>, UsageTotal),
 }
 pub(super) struct Worker {
     pub(super) started: Instant,
@@ -38,18 +44,30 @@ pub(super) struct Worker {
     held: Option<Message>,
 }
 impl Worker {
+    /// Run `task` in the session at `path`, whose log the user saw `seen`
+    /// bytes of, if known.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         cfg: Config,
         path: PathBuf,
+        sessions: PathBuf,
+        mut seen: Option<u64>,
         name: Option<String>,
         task: Task,
         queue: Arc<Queue>,
-        clock: Clock,
+        (servers, clock): (Arc<Servers>, Clock),
     ) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(8);
         let flag = Arc::new(Flag::new(false));
         let cancel = flag.clone();
         let started = clock.now();
+        // Children ask on the same channel, in the order they come.
+        let asks = sender.clone();
+        let ask: Arc<Ask> = Arc::new(
+            move |label: &str, request: &Request, why: &str, flag: &Flag| {
+                await_approval(&asks, request, Some(label), why, flag)
+            },
+        );
         let thread = thread::Builder::new().name("turn".into()).spawn(move || {
             let result = turn::run(
                 &cfg,
@@ -58,15 +76,22 @@ impl Worker {
                 name.as_deref(),
                 &mut Sink {
                     emit: &mut |event| post(&sender, Message::Event(event)),
-                    approve: Some(&mut |request| await_approval(&sender, request, &flag)),
+                    approve: Some(&mut |request, why| {
+                        await_approval(&sender, request, None, why, &flag)
+                    }),
+                    ask: Some(ask),
                     queued: Some(&queue),
+                    servers: &servers,
+                    sessions: Some(&sessions),
+                    seen: seen.as_mut(),
                 },
                 &flag,
                 &clock,
             );
+            let children = session::spent(&path, &cancel::CANCELLED);
             // Completion does not depend on the flag. Dropping the receiver
             // releases a blocked sender before the worker is joined.
-            let _ = sender.send(Message::Finished(result));
+            let _ = sender.send(Message::Finished(result, seen, children));
         })?;
         Ok(Self {
             started,
@@ -148,14 +173,19 @@ fn post(sender: &SyncSender<Message>, message: Message) -> Result<()> {
 }
 fn await_approval(
     sender: &SyncSender<Message>,
-    request: &ShellCall,
+    request: &Request,
+    label: Option<&str>,
+    why: &str,
     flag: &Flag,
 ) -> Result<Approval> {
     cancel::check(flag)?;
     // A fresh, single-use reply channel binds this answer to this request.
     // Closing it, closing the UI, or cancellation never implies permission.
     let (reply, receiver) = mpsc::sync_channel(1);
-    post(sender, Message::Approval(request.clone(), reply))?;
+    post(
+        sender,
+        Message::Approval(request.clone(), label.map(str::to_owned), why.into(), reply),
+    )?;
     loop {
         cancel::check(flag)?;
         match receiver.recv_timeout(Duration::from_millis(33)) {

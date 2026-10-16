@@ -3,26 +3,27 @@
 use super::{
     command::{Command, parse, usages},
     input::{Code, Input, Key},
-    line::{Line, Style, clip, dollars, layout, plural, safe, tokens},
+    line::{Line, Style, clip, layout, plural, safe, tokens},
     prompt::{INPUT_LIMIT, Prompt, clean},
     snippet,
     width::columns,
 };
 use crate::{
     clock::Clock,
-    conversation::{self, Message, Role},
+    conversation::{self, Message, Role, Tool},
     error::{Error, Fact, Result},
-    executor::ShellCall,
     policy::Approval,
     session::{History, Record},
     text::{self, Choice},
-    turn::{Event, Outcome},
-    usage::{Cost, Rate, UsageTotal},
+    turn::{Event, Outcome, Request},
+    usage::{Rate, UsageTotal},
     wire::Effort,
 };
+use serde_json::Value;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
-    sync::mpsc::SyncSender,
+    sync::mpsc::{SyncSender, TrySendError},
     time::{Duration, Instant},
 };
 
@@ -58,7 +59,6 @@ pub struct Meta {
     /// Profile, model, and effort.
     pub head: String,
     pub context_tokens: Option<u64>,
-    pub cost: Option<Cost>,
     pub http: bool,
     /// `$name` snippet dirs and files, in order; empty lists no names.
     pub snippets: Vec<PathBuf>,
@@ -69,6 +69,13 @@ pub struct Meta {
     /// Whether each call's line shows the model's description instead of
     /// the command.
     pub described: bool,
+    /// An approval rings the bell and posts a notification.
+    pub notify: bool,
+    /// The session's id as the startup line shows it, for a notification
+    /// when it has no name.
+    pub id: String,
+    /// The UI runs inside tmux, so a notification goes through it.
+    pub tmux: bool,
 }
 
 /// An approval key counts only after this long without other input, so
@@ -80,6 +87,8 @@ const GUARD: Duration = Duration::from_millis(400);
 /// Dropping `reply` refuses the call.
 struct Ask {
     id: String,
+    /// The child that asks, if not the session itself.
+    child: Option<String>,
     command: String,
     details: String,
     live: bool,
@@ -102,8 +111,14 @@ struct Call {
     /// descriptions are on; empty when the model gave none.
     description: String,
     command: String,
+    /// The saved output it reads as stdin, and the name its own gets.
+    input: Option<String>,
+    output: Option<String>,
     /// Stdout is a file for the model.
     view: bool,
+    /// The tool: `shell`; `mcp`, whose `command` is its server, tool, and
+    /// arguments; or `agent`, whose `command` is the call in a line.
+    tool: &'static str,
     since: Instant,
 }
 
@@ -116,9 +131,13 @@ pub struct State {
     /// Set while a turn runs, since `since`.
     pub activity: Option<&'static str>,
     pub since: Option<Instant>,
-    asking: Option<Ask>,
+    /// The calls waiting for an answer, the session's own and its
+    /// children's, in the order they came; the first is shown.
+    asking: VecDeque<Ask>,
     pub reasoning: bool,
     pub usage: UsageTotal,
+    /// What the session's children spent, and theirs, as last read.
+    pub children: UsageTotal,
     /// What the running or last turn used.
     turn: UsageTotal,
     pub meta: Meta,
@@ -140,15 +159,19 @@ pub struct State {
     streamed: bool,
     /// Stored messages are being shown again; the whole trace goes out once.
     replaying: bool,
-    /// The prompt just sent, already shown; its record is not shown again.
+    /// The prompt just sent, until a turn takes it: its record shows it.
     sent: Option<String>,
     calls: Vec<Call>,
     /// The reply's thinking, while it has not yet ended on the screen.
     thought: Option<Thought>,
     /// A compaction runs inside the turn.
     compacting: bool,
+    /// Replies whose thinking the last request left out.
+    unsent: usize,
     /// Times the turn and its calls.
     clock: Clock,
+    /// Bytes for the terminal itself, written before the next frame.
+    notification: String,
 }
 
 /// `45/s`, tokens per second, when known; `~` when measured.
@@ -181,6 +204,10 @@ impl State {
             clock,
             ..Self::default()
         }
+    }
+    /// The bell and notification to write before the next frame, once.
+    pub fn take_notification(&mut self) -> String {
+        std::mem::take(&mut self.notification)
     }
     /// Lines to print above the live area, once.
     pub fn take(&mut self) -> Vec<Line> {
@@ -382,9 +409,9 @@ impl State {
         self.begin();
         self.lines(text);
     }
-    /// The user sent `text`: shown now, so its record is not shown again.
+    /// The user sent `text`. It is shown once a turn takes it, from its
+    /// record, so a prompt refused before that is not shown at all.
     pub fn send(&mut self, text: &str) {
-        self.user(text);
         self.sent = Some(text.into());
     }
     /// The prompt's own lines: `› ` marks the user's words.
@@ -536,7 +563,7 @@ impl State {
                 let summary = message
                     .provider_state
                     .as_ref()
-                    .and_then(crate::wire::responses::summary);
+                    .and_then(crate::wire::summary);
                 let trace = message
                     .reasoning
                     .as_deref()
@@ -562,17 +589,34 @@ impl State {
                 self.flush();
                 self.streamed = false;
                 for call in &message.tool_calls {
-                    let (command, description, view) = call.arguments(true).map_or_else(
-                        |_| ("?".into(), String::new(), false),
-                        |a| (a.command, a.description, a.view),
-                    );
-                    self.calls.push(Call {
+                    let mut shown = Call {
                         id: call.id.clone(),
-                        description,
-                        command,
-                        view,
+                        description: String::new(),
+                        command: "?".into(),
+                        input: None,
+                        output: None,
+                        view: false,
+                        tool: "shell",
                         since: self.clock.now(),
-                    });
+                    };
+                    match call.tool(true, true, true) {
+                        Ok(Tool::Shell(a)) => {
+                            (shown.command, shown.description) = (a.command, a.description);
+                            (shown.input, shown.output, shown.view) = (a.input, a.output, a.view);
+                        }
+                        Ok(Tool::Mcp(a)) => {
+                            shown.command = conversation::mcp_text(&a);
+                            (shown.description, shown.output) = (a.description, a.output);
+                            shown.tool = "mcp";
+                        }
+                        Ok(Tool::Agent(a)) => {
+                            shown.command = conversation::agent_text(&a.action);
+                            (shown.description, shown.output) = (a.description, a.output);
+                            shown.tool = "agent";
+                        }
+                        Err(_) => {}
+                    }
+                    self.calls.push(shown);
                 }
             }
             Role::Tool => {
@@ -584,7 +628,10 @@ impl State {
                     id: String::new(),
                     description: String::new(),
                     command: "?".into(),
+                    input: None,
+                    output: None,
                     view: false,
+                    tool: "shell",
                     since: self.clock.now(),
                 });
                 self.result(&call, message);
@@ -661,7 +708,14 @@ impl State {
         }
         let command = call.command.trim_end_matches('\n');
         let view = if call.view { " (view)" } else { "" };
-        head.push(format!("command{view}: {command}"));
+        let kind = match call.tool {
+            "shell" => "command",
+            tool => tool,
+        };
+        head.push(format!("{kind}{view}: {command}"));
+        if let Some(input) = &call.input {
+            head.push(format!("input: {input}"));
+        }
         if let Some(result) = &message.result {
             head.push(format!("status: {}", result.headline()));
             if let Some(ms) = result.elapsed_ms {
@@ -672,10 +726,13 @@ impl State {
             }
             let output = if call.view { "stderr" } else { "output" };
             head.push(format!("{output}: {} bytes", result.output_bytes));
+            if let Some(name) = call.output.as_ref().filter(|_| result.artifact.is_some()) {
+                head.push(format!("saved as: {name}"));
+            }
         }
         for file in &message.files {
             let (label, name) = (file.label(), file.file());
-            head.push(format!("file: {label}, $LH_SESSION_DIR/{name}"));
+            head.push(format!("file: {label}, {name}"));
         }
         head.join("\n")
     }
@@ -696,6 +753,9 @@ impl State {
             // A literal command, or a call recorded before descriptions
             // existed: its first line only.
             let mut first = call.command.lines().next().unwrap_or("").to_owned();
+            if call.tool != "shell" {
+                first.insert_str(0, &format!("{} ", call.tool));
+            }
             if call.command.contains('\n') {
                 first.push_str(" …");
             }
@@ -744,6 +804,12 @@ impl State {
                 self.think(&content, elapsed_ms);
             }
             Event::Warning { content } => self.message = safe(&content),
+            Event::Dropped => {
+                self.close_thought();
+                self.flush();
+                self.streamed = false;
+                self.note("dropped: the retry starts over");
+            }
             Event::Compacting => {
                 self.flush();
                 self.compacting = true;
@@ -785,6 +851,10 @@ impl State {
             Record::Attempt(attempt) => {
                 attempt.count(&mut self.usage);
                 attempt.count(&mut self.turn);
+                match live {
+                    true => self.unsent(attempt.unsent_thinking),
+                    false => self.unsent = attempt.unsent_thinking,
+                }
                 if live && attempt.retry_ms.is_some() {
                     self.activity = Some("retrying");
                     self.message = attempt.error.unwrap_or("retry".into());
@@ -794,10 +864,8 @@ impl State {
                 let prompt = message.role == Role::User && message.prompt.is_some();
                 if live && message.typed() {
                     let text = message.content.as_deref().unwrap_or("");
-                    match self.sent.take_if(|sent| sent == text) {
-                        Some(_) => {}
-                        None => self.entered(text),
-                    }
+                    self.sent.take_if(|sent| sent == text);
+                    self.entered(text);
                 } else if !(live && prompt) {
                     // Live, a compaction says so itself; a resume prompt is
                     // the harness's, not the user's.
@@ -824,46 +892,155 @@ impl State {
                     self.note(&detail);
                 }
             }
-            Record::Edit { .. } | Record::Policy(_) | Record::Settings(_) => {}
+            Record::Edit { .. }
+            | Record::Policy(_)
+            | Record::Settings(_)
+            | Record::Frame(_)
+            | Record::Child { .. } => {}
         }
     }
-    /// Ask about the full, escaped request above the prompt, at `now`; the
-    /// answer goes to `reply`. One taller than half the terminal goes to the
-    /// scrollback, so all of it stays in view.
-    pub fn ask(&mut self, request: &ShellCall, reply: SyncSender<Approval>, now: Instant) {
-        self.flush();
-        let timeout = Duration::from_secs(request.timeout_s.into());
-        let mut ask = Ask {
-            id: request.tool_call_id.clone(),
-            command: request.command.as_bytes().escape_ascii().to_string(),
-            details: format!(
-                "cwd {} · shell {} · timeout {}{}",
-                request.cwd.as_os_str().as_encoded_bytes().escape_ascii(),
-                request.shell.as_os_str().as_encoded_bytes().escape_ascii(),
-                duration(timeout, false),
-                if request.view {
-                    " · view: stdout goes to the model as a file"
-                } else {
-                    ""
-                },
-            ),
+    /// Ask about the full, escaped request above the prompt, at `now`, with
+    /// `why`, the policy rule that asks; the answer goes to `reply`. A
+    /// `child`'s request is labeled with its name. While another waits, it
+    /// waits its turn.
+    pub fn ask(
+        &mut self,
+        request: &Request,
+        child: Option<&str>,
+        why: &str,
+        reply: SyncSender<Approval>,
+        now: Instant,
+    ) {
+        let escaped = |bytes: &[u8]| bytes.escape_ascii().to_string();
+        let (id, command, details) = match request {
+            Request::Shell(request) => {
+                let timeout = Duration::from_secs(request.timeout_s.into());
+                let environment = &request.environment;
+                let argv: Vec<_> = (std::iter::once(environment.program.to_string_lossy()))
+                    .chain(environment.args.iter().map(Into::into))
+                    .map(|word| crate::ui::quote(&escaped(word.as_bytes())))
+                    .collect();
+                let details = format!(
+                    "environment {} · timeout {}{}{}",
+                    argv.join(" "),
+                    duration(timeout, false),
+                    (request.input.as_ref())
+                        .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
+                        .unwrap_or_default(),
+                    if request.view {
+                        " · view: stdout goes to the model as a file"
+                    } else {
+                        ""
+                    },
+                );
+                (
+                    &request.tool_call_id,
+                    escaped(request.command.as_bytes()),
+                    details,
+                )
+            }
+            Request::Mcp(request) => {
+                // The server and tool, then the arguments, one JSON line
+                // per row: escaped as a command is, but not joined.
+                let tool = request.tool.as_deref().unwrap_or_default();
+                let mut command = format!("{} {tool}", request.server);
+                let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
+                let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
+                for line in pretty.lines() {
+                    command = command + "\n" + &escaped(line.as_bytes());
+                }
+                let timeout = Duration::from_secs(request.timeout_s.into());
+                let program = std::iter::once(request.program.as_os_str().as_encoded_bytes())
+                    .chain(request.args.iter().map(|arg| arg.as_bytes()))
+                    .map(escaped)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let details = format!(
+                    "MCP server {}: {program} · timeout {}",
+                    request.server,
+                    duration(timeout, false)
+                );
+                (&request.tool_call_id, command, details)
+            }
+            Request::Agent(request) => {
+                // The child and its profile, then the prompt it gets.
+                let mut command = conversation::agent_text(&request.action);
+                if let conversation::AgentAction::Send {
+                    name,
+                    profile,
+                    prompt,
+                    ..
+                } = &request.action
+                {
+                    let profile = profile.as_deref().unwrap_or_default();
+                    command = format!("agent {name} ({profile})");
+                    for line in prompt.lines() {
+                        command = command + "\n" + &escaped(line.as_bytes());
+                    }
+                }
+                let details = "a child: it runs its own turns with its profile's policy".into();
+                (&request.tool_call_id, command, details)
+            }
+        };
+        let label = child.map_or(String::new(), |child| format!("child {} · ", safe(child)));
+        let ask = Ask {
+            id: id.clone(),
+            child: child.map(str::to_owned),
+            command,
+            details: format!("{label}{details}\n{}", crate::text::escape(why, &[])),
             live: true,
             reply,
             ready: now + GUARD,
         };
-        let rows = self.request(&ask);
-        // With the answer keys and the status line.
-        if rows.len() + 2 > self.height / 2 {
-            self.out.extend(rows);
-            ask.live = false;
+        self.asking.push_back(ask);
+        if self.asking.len() == 1 {
+            self.show(now);
         }
-        self.asking = Some(ask);
+        if self.meta.notify {
+            self.notify();
+        }
+    }
+    /// Show the first call that waits, from `now`.
+    fn show(&mut self, now: Instant) {
+        self.flush();
+        let Some(ask) = self.asking.front() else {
+            return;
+        };
+        let rows = self.request(ask);
+        // With the answer keys and the status line. One taller than half the
+        // terminal goes to the scrollback, so all of it stays in view.
+        let tall = rows.len() + 2 > self.height / 2;
+        if tall {
+            self.out.extend(rows);
+        }
+        let ask = self.asking.front_mut().unwrap();
+        (ask.live, ask.ready) = (!tall, now + GUARD);
+    }
+    /// The bell, then a desktop notification (OSC 777) that names the
+    /// session, never the command: notification centers keep what they
+    /// show, and a command can hold a secret. tmux passes the notification
+    /// on only wrapped, with `allow-passthrough on`; the bell goes as it is.
+    fn notify(&mut self) {
+        let session = self.meta.name.as_deref().unwrap_or(&self.meta.id);
+        // A `;` would end the body's field early.
+        let osc = format!(
+            "\x1b]777;notify;lh;approval waiting ({})\x07",
+            safe(session).replace(';', ",")
+        );
+        self.notification.push('\x07');
+        match self.meta.tmux {
+            true => {
+                let doubled = osc.replace('\x1b', "\x1b\x1b");
+                self.notification += &format!("\x1bPtmux;{doubled}\x1b\\");
+            }
+            false => self.notification += &osc,
+        }
     }
     /// `? command` and its details, wrapped to the width.
     fn request(&self, ask: &Ask) -> Vec<Line> {
         let width = self.limit();
         let (command, _, _) = layout(&ask.command, "? ", width, 0);
-        let (details, _, _) = layout(&ask.details, "  ", width, 0);
+        let details = (ask.details.lines()).flat_map(|line| layout(line, "  ", width, 0).0);
         let mut rows: Vec<Line> = (command.into_iter().enumerate())
             .map(|(index, text)| match index {
                 0 => Line::raw(Style::Accent, "? ".into()).and(Style::Plain, text[2..].into()),
@@ -874,13 +1051,13 @@ impl State {
         rows
     }
     pub fn asking(&self) -> bool {
-        self.asking.is_some()
+        !self.asking.is_empty()
     }
     /// What `input`, read at `now`, does to the call waiting: y or n answer
     /// it, Esc and Ctrl-C cancel the turn, Ctrl-D quits. Any other input,
     /// pasted text included, restarts the guard.
     pub fn answer(&mut self, input: &Input, now: Instant) -> Result<Action> {
-        let Some(ask) = &mut self.asking else {
+        let Some(ask) = self.asking.front_mut() else {
             return Ok(Action::None);
         };
         let mut choice = None;
@@ -901,14 +1078,19 @@ impl State {
             return Ok(Action::None);
         };
         let sent = ask.reply.try_send(choice);
-        self.answered();
-        sent.map_err(|_| Error::new("ApprovalClosed"))?;
-        Ok(Action::None)
+        let child = self.asking.pop_front().and_then(|ask| ask.child);
+        self.show(now);
+        match sent {
+            // A child stopped since it asked: nothing waits for the answer.
+            Err(TrySendError::Disconnected(_)) if child.is_some() => Ok(Action::None),
+            Err(_) => Err(Error::new("ApprovalClosed")),
+            Ok(()) => Ok(Action::None),
+        }
     }
-    /// The question is gone once answered; the call's result shows what
-    /// happened. Dropping its reply refuses a call not answered.
+    /// The questions are gone once the turn stops; the calls' results show
+    /// what happened. Dropping their replies refuses calls not answered.
     pub fn answered(&mut self) {
-        self.asking = None;
+        self.asking.clear();
     }
     /// The line that ends a turn: how long it took, its tokens, speed, and
     /// cost, and how it failed if it did.
@@ -934,7 +1116,7 @@ impl State {
             if !speeds.is_empty() {
                 parts.push(speeds.join(", "));
             }
-            parts.extend(self.cost(&self.turn));
+            parts.extend(self.turn.cost());
         }
         match (outcome, error) {
             (_, Some("Cancelled")) => parts.insert(0, "cancelled".into()),
@@ -956,8 +1138,13 @@ impl State {
         self.compacting = false;
         self.activity = None;
         self.since = None;
-        self.asking = None;
-        self.sent = None;
+        self.asking.clear();
+        // A prompt the turn did not take, as when another lh changed the
+        // session or runs a turn in it, goes back to the prompt.
+        if let Some(text) = self.sent.take() {
+            self.prompt.replace(text);
+            self.note("the prompt is back");
+        }
         if let Err(error) = result
             && !error.facts().is_empty()
         {
@@ -970,13 +1157,21 @@ impl State {
             self.note("the conversation holds files: Esc removes them");
         }
     }
-    /// Provider-reported cost, else an estimate from profile rates.
-    fn cost(&self, usage: &UsageTotal) -> Option<String> {
-        match (usage.provider_cost(), self.meta.cost) {
-            (Some(cost), _) => Some(dollars(cost)),
-            (None, Some(rates)) => usage.estimate(&rates).map(|e| format!("~{}", dollars(e))),
-            (None, None) => None,
+    /// Says when more replies' thinking is left out of requests than before:
+    /// history before them changed, so the provider would refuse it.
+    pub fn unsent(&mut self, count: usize) {
+        if count > self.unsent {
+            self.close_thought();
+            self.flush();
+            let replies = match count {
+                1 => "1 reply".into(),
+                _ => format!("{count} replies"),
+            };
+            self.note(&format!(
+                "thinking from {replies} is no longer sent: earlier history changed"
+            ));
         }
+        self.unsent = count;
     }
     /// Show the newest records of a session as they first showed, and offer
     /// its prompts as history.
@@ -999,14 +1194,37 @@ impl State {
             self.record_event(record.clone());
         }
         self.replaying = false;
-        // Calls a stopped process left without a result.
+        self.unanswered();
+        self.usage = history.usage.clone();
+    }
+    /// Show records another view of the session appended, as a replay
+    /// shows them, and offer their prompts as history.
+    pub fn followed(&mut self, records: Vec<Record>) {
+        self.replaying = true;
+        for record in records {
+            let done = matches!(record, Record::Done { .. });
+            if let Record::Message { message } = &record
+                && message.typed()
+            {
+                self.prompt
+                    .remember(message.content.as_deref().unwrap_or(""));
+            }
+            self.record_event(record);
+            if done {
+                self.unanswered();
+            }
+        }
+        self.replaying = false;
+    }
+    /// Calls a turn left without a result: it stopped, or another view's
+    /// turn ended without running them.
+    fn unanswered(&mut self) {
         for call in std::mem::take(&mut self.calls) {
             let note = "  no result: it may have run";
             let note = Line::raw(Style::Accent, note.into());
             self.out
                 .push(self.call(Line::raw(Style::Accent, "$".into()), &call, Some(note)));
         }
-        self.usage = history.usage.clone();
     }
 
     /// The status line in `width` columns. Parts in display order, each with
@@ -1038,7 +1256,9 @@ impl State {
         parts.extend(context.map(|context| (2, Style::Gray, context)));
         // No cost before the first response: zero would be noise.
         if filled.is_some() {
-            parts.extend(self.cost(&self.usage).map(|cost| (3, Style::Gray, cost)));
+            let mut total = self.usage.clone();
+            total.spent(&self.children);
+            parts.extend(total.cost().map(|cost| (3, Style::Gray, cost)));
         }
         if let Some(activity) = self.activity {
             let text = match self.since {
@@ -1079,7 +1299,7 @@ impl State {
                     .map(|row| Line::raw(self.stream_style, row)),
             );
         }
-        let asked = self.asking.as_ref().map(|ask| ask.id.as_str());
+        let asked = self.asking.front().map(|ask| ask.id.as_str());
         for call in self
             .calls
             .iter()
@@ -1095,7 +1315,7 @@ impl State {
         if self.printed || !self.out.is_empty() || !top.is_empty() {
             top.extend([Line(Vec::new()), Line(Vec::new())]);
         }
-        let (mut rows, mut row, column) = if let Some(ask) = &self.asking {
+        let (mut rows, mut row, column) = if let Some(ask) = self.asking.front() {
             let mut rows = Vec::new();
             if ask.live {
                 rows.extend(self.request(ask));
@@ -1151,11 +1371,14 @@ mod tests {
     use super::*;
     use crate::{
         conversation::{Call as ToolCall, ToolResult},
+        executor::ShellCall,
         session::{Attempt, REPLAY_LIMIT},
         ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
     use std::sync::mpsc;
+    /// The rule an approval in these tests names.
+    const WHY: &str = "no shell rule matches: ask";
 
     fn state() -> State {
         State::new(
@@ -1192,22 +1415,15 @@ mod tests {
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
     }
+    fn environment(argv: &[&str]) -> crate::executor::Argv {
+        let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
+        argv.try_into().unwrap()
+    }
     fn say(ui: &mut State, message: Message) {
         ui.update(Event::Record(Record::Message { message }));
     }
     fn begin(ui: &mut State) {
-        let settings = crate::session::Settings {
-            name: None,
-            cwd: "/".into(),
-            profile: "fast".into(),
-            effort: None,
-        };
-        let turn = 1;
-        ui.update(Event::Record(Record::Started {
-            turn,
-            at_ms: 0,
-            settings,
-        }));
+        ui.update(Event::Record(Record::Started { at_ms: 0 }));
     }
     fn attempt(ui: &mut State, attempt: Attempt) {
         let body_sha256 = "0123456789abcdef".into();
@@ -1743,17 +1959,19 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let key = |ch| Input::Key(Key::new(Code::Char(ch)));
         let mut ui = state();
-        let call = ShellCall {
+        let call = Request::Shell(ShellCall {
             tool_call_id: "one".into(),
             command: "true".into(),
             description: String::new(),
             cwd: "/fixture".into(),
-            shell: "/bin/sh".into(),
+            environment: environment(&["/bin/sh", "-c"]),
             timeout_s: 1,
+            input: None,
+            output: None,
             view: false,
-        };
+        });
         let (reply, answers) = mpsc::sync_channel(1);
-        ui.ask(&call, reply, at(0));
+        ui.ask(&call, None, WHY, reply, at(0));
         let answer = |ui: &mut State, input: &Input, ms| {
             assert!(matches!(ui.answer(input, at(ms)).unwrap(), Action::None));
             answers.try_recv().ok()
@@ -1776,7 +1994,7 @@ mod tests {
         assert_eq!(answer(&mut ui, &key('n'), 9799), Some(Approval::Deny));
         assert!(!ui.asking(), "answered once");
         let (reply, answers) = mpsc::sync_channel(1);
-        ui.ask(&call, reply, at(0));
+        ui.ask(&call, None, WHY, reply, at(0));
         assert!(matches!(ui.answer(&key('y'), at(400)), Ok(Action::None)));
         assert_eq!(answers.try_recv().ok(), Some(Approval::AllowOnce));
         // Cancel and quit need no wait.
@@ -1787,7 +2005,7 @@ mod tests {
             })
         };
         let (reply, waiting) = mpsc::sync_channel(1);
-        ui.ask(&call, reply, at(0));
+        ui.ask(&call, None, WHY, reply, at(0));
         let esc = Input::Key(Key::new(Code::Esc));
         assert!(matches!(ui.answer(&esc, at(1)), Ok(Action::Cancel)));
         assert!(matches!(
@@ -1804,6 +2022,113 @@ mod tests {
     }
 
     #[test]
+    fn each_approval_notifies_once_and_never_names_the_command() {
+        let call = Request::Shell(ShellCall {
+            tool_call_id: "one".into(),
+            command: "curl -H 'token: synthetic-secret'".into(),
+            description: String::new(),
+            cwd: "/fixture".into(),
+            environment: environment(&["/bin/sh", "-c"]),
+            timeout_s: 1,
+            input: None,
+            output: None,
+            view: false,
+        });
+        let asked = |meta: Meta, times: usize| {
+            let mut ui = State::new(meta, Clock::test(None));
+            let mut written = Vec::new();
+            for _ in 0..times {
+                ui.ask(&call, None, WHY, mpsc::sync_channel(1).0, Instant::now());
+                written.push(ui.take_notification());
+                ui.answered();
+            }
+            assert_eq!(ui.take_notification(), "", "written once");
+            written
+        };
+        let meta = |name: Option<&str>, tmux| Meta {
+            notify: true,
+            id: "abcd1234".into(),
+            name: name.map(Into::into),
+            tmux,
+            ..Meta::default()
+        };
+        let osc = "\x1b]777;notify;lh;approval waiting (abcd1234)\x07";
+        assert_eq!(asked(meta(None, false), 2), vec![format!("\x07{osc}"); 2]);
+        // A named session is named; tmux passes the notification on only
+        // wrapped, with each escape doubled.
+        assert_eq!(
+            asked(meta(Some("parser"), false), 1),
+            ["\x07\x1b]777;notify;lh;approval waiting (parser)\x07"]
+        );
+        // A name cannot end the body early: no extra `;`, and ESC and BEL
+        // come out as escapes, so the sequence has one BEL, its own.
+        assert_eq!(
+            asked(meta(Some("a;b\x1b\x07c"), false), 1),
+            ["\x07\x1b]777;notify;lh;approval waiting (a,b\\u{1b}\\u{7}c)\x07"]
+        );
+        assert_eq!(
+            asked(meta(None, true), 1),
+            ["\x07\x1bPtmux;\x1b\x1b]777;notify;lh;approval waiting (abcd1234)\x07\x1b\\"]
+        );
+        let all = asked(meta(None, true), 1).concat() + &asked(meta(None, false), 1).concat();
+        assert!(!all.contains("curl") && !all.contains("secret"));
+        // Off: nothing at all, not even the bell.
+        let off = Meta {
+            notify: false,
+            ..meta(None, true)
+        };
+        assert_eq!(asked(off, 2), ["", ""]);
+    }
+
+    #[test]
+    fn approvals_queue_in_order_and_name_the_child_that_asks() {
+        let start = Instant::now();
+        let mut ui = state();
+        let call = |command: &str| {
+            Request::Shell(ShellCall {
+                tool_call_id: "one".into(),
+                command: command.into(),
+                description: String::new(),
+                cwd: "/fixture".into(),
+                environment: environment(&["/bin/sh", "-c"]),
+                timeout_s: 1,
+                input: None,
+                output: None,
+                view: false,
+            })
+        };
+        let (first, firsts) = mpsc::sync_channel(1);
+        let (second, seconds) = mpsc::sync_channel(1);
+        ui.ask(&call("first"), None, WHY, first, start);
+        ui.ask(&call("second"), Some("w"), WHY, second, start);
+        // The question and its details.
+        let shown = |ui: &State| {
+            let rows = texts(&ui.live(10).0);
+            let at = rows.iter().position(|row| row.starts_with("? ")).unwrap();
+            rows[at..at + 2].to_vec()
+        };
+        assert_eq!(shown(&ui)[0], "? first");
+        let yes = Input::Key(Key::new(Code::Char('y')));
+        let later = start + Duration::from_secs(1);
+        assert!(matches!(ui.answer(&yes, later), Ok(Action::None)));
+        assert_eq!(firsts.try_recv().ok(), Some(Approval::AllowOnce));
+        // The next waits its own guard, and says which child asks.
+        assert_eq!(
+            shown(&ui),
+            [
+                "? second",
+                "  child w · environment /bin/sh -c · timeout 1s"
+            ]
+        );
+        assert!(matches!(ui.answer(&yes, later), Ok(Action::None)));
+        assert!(seconds.try_recv().is_err());
+        let after = later + Duration::from_secs(1);
+        assert!(matches!(ui.answer(&yes, after), Ok(Action::None)));
+        assert_eq!(seconds.try_recv().ok(), Some(Approval::AllowOnce));
+        assert!(!ui.asking());
+    }
+
+    #[test]
     fn output_is_escaped_and_approval_shows_exact_bytes() {
         let mut ui = state();
         ui.update(Event::Text {
@@ -1811,15 +2136,19 @@ mod tests {
         });
         assert_eq!(texts(&ui.take()), ["a\\u{1b}[2J\\u{202e}b    c"]);
         ui.ask(
-            &ShellCall {
+            &Request::Shell(ShellCall {
                 tool_call_id: "one".into(),
                 command: "echo \x1b[2J\u{200b}\n\t".into(),
                 description: String::new(),
                 cwd: "/fixture".into(),
-                shell: "/bin/sh".into(),
+                environment: environment(&["/bin/sh", "-c"]),
                 timeout_s: 1,
+                input: None,
+                output: None,
                 view: false,
-            },
+            }),
+            None,
+            WHY,
             mpsc::sync_channel(1).0,
             Instant::now(),
         );
@@ -1829,16 +2158,17 @@ mod tests {
         );
         let (live, row, _) = ui.live(10);
         assert_eq!(
-            texts(&live[..5]),
+            texts(&live[..6]),
             [
                 "",
                 "",
                 "? echo \\x1b[2J\\xe2\\x80\\x8b\\n\\t",
-                "  cwd /fixture · shell /bin/sh · timeout 1s",
+                "  environment /bin/sh -c · timeout 1s",
+                "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
         );
-        assert_eq!(row, 4);
+        assert_eq!(row, 5);
         ui.answered();
         assert!(ui.take().is_empty());
         let (live, _, _) = ui.live(10);
@@ -1848,23 +2178,36 @@ mod tests {
             "no hint while the turn runs"
         );
         // Too tall for half the terminal: the scrollback keeps all of it.
+        ui.answered();
         ui.height = 6;
         ui.ask(
-            &ShellCall {
+            &Request::Shell(ShellCall {
                 tool_call_id: "two".into(),
-                command: "echo two".into(),
+                command: "cat".into(),
                 description: String::new(),
                 cwd: "/fixture".into(),
-                shell: "/bin/sh".into(),
+                environment: environment(&["ssh", "-T", "box 1"]),
                 timeout_s: 1,
+                input: Some(crate::executor::Input {
+                    name: "list".into(),
+                    bytes: 4,
+                    file: std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap()),
+                }),
+                output: None,
                 view: false,
-            },
+            }),
+            None,
+            WHY,
             mpsc::sync_channel(1).0,
             Instant::now(),
         );
         assert_eq!(
             texts(&ui.take()),
-            ["? echo two", "  cwd /fixture · shell /bin/sh · timeout 1s"]
+            [
+                "? cat",
+                "  environment ssh -T 'box 1' · timeout 1s · input list: 4 bytes",
+                "  no shell rule matches: ask",
+            ]
         );
         let (live, row, _) = ui.live(6);
         assert_eq!(
@@ -1883,20 +2226,18 @@ mod tests {
         assert_eq!((row, column), (6, 0), "cursor row stays above the status");
         assert!(live.iter().all(|line| columns(&line.text()) < 20));
         ui.meta.context_tokens = Some(10_000);
-        ui.meta.cost = Some(Cost {
-            input_usd_per_million: 1.0,
-            output_usd_per_million: 2.0,
-            cache_read_usd_per_million: None,
-            cache_write_usd_per_million: None,
-        });
-        ui.usage.add(Some(Usage {
-            prompt_tokens: 1000,
-            completion_tokens: 100,
-            cached_tokens: None,
-            cache_write_tokens: None,
-            reasoning_tokens: None,
-            cost_usd: None,
-        }));
+        ui.usage.add(
+            Some(Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 100,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+            }),
+            Some(0.0012),
+        );
         assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · ~$0.0012");
         // The name leads, padded, and survives when nothing else does.
         ui.meta.name = Some("parser".into());
@@ -1932,6 +2273,7 @@ mod tests {
             completion_tokens,
             cached_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
             reasoning_tokens: None,
             cost_usd: None,
         };
@@ -1941,6 +2283,7 @@ mod tests {
             &mut ui,
             Attempt {
                 usage: Some(usage(850, 5)),
+                cost_usd_estimate: Some(0.00085),
                 output_ms: Some([0, 1000]),
                 timings: Some(Speed {
                     encode: Some(rate(800, 1000, false)),
@@ -1953,6 +2296,7 @@ mod tests {
             &mut ui,
             Attempt {
                 usage: Some(usage(0, 2495)),
+                cost_usd_estimate: Some(0.005),
                 timings: Some(Speed {
                     encode: None,
                     decode: Some(rate(4, 500, false)),
@@ -2007,6 +2351,7 @@ mod tests {
             completion_tokens: 100,
             cached_tokens: Some(700),
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
             reasoning_tokens: None,
             cost_usd: None,
         };
@@ -2036,6 +2381,54 @@ mod tests {
         assert_eq!(duration(at(3_725_000), false), "1h02m");
     }
 
+    #[test]
+    fn a_dropped_reply_says_so_and_its_retry_shows_whole() {
+        let mut ui = state();
+        ui.width = 40;
+        ui.update(Event::Text {
+            content: "half\n".into(),
+        });
+        ui.update(Event::Dropped);
+        ui.update(Event::Text {
+            content: "whole\n".into(),
+        });
+        say(&mut ui, Message::text(Role::Assistant, "whole".into()));
+        assert_eq!(
+            texts(&ui.take()),
+            ["half", "dropped: the retry starts over", "whole"]
+        );
+    }
+    #[test]
+    fn thinking_left_out_is_noted_once_per_change() {
+        let mut ui = state();
+        for (unsent, live) in [(0, true), (1, true), (1, true), (2, false), (3, true)] {
+            let attempt = Attempt {
+                unsent_thinking: unsent,
+                ..Attempt::default()
+            };
+            let body_sha256 = "0123456789abcdef".into();
+            let record = Record::Attempt(Attempt {
+                attempt: 1,
+                http_status: 200,
+                body_sha256,
+                ..attempt
+            });
+            // A replayed record sets the count without a note.
+            ui.replaying = !live;
+            ui.update(Event::Record(record));
+            ui.replaying = false;
+        }
+        let notes: Vec<_> = (texts(&ui.take()).into_iter())
+            .filter(|line| line.starts_with("thinking"))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "thinking from 1 reply is no longer sent: earlier history changed",
+                "thinking from 3 replies is no longer sent: earlier history changed",
+            ]
+        );
+    }
     #[test]
     fn a_compaction_is_a_turn_with_its_own_activity() {
         let mut ui = state();
