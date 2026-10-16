@@ -762,16 +762,36 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     peer.finish();
 }
 
+/// NO_COLOR turns every color the terminal's own: the startup line sets none.
+#[test]
+fn no_color_leaves_the_startup_line_in_the_terminal_colors() {
+    let tmp = support::tempdir();
+    configure(tmp.path(), "http://127.0.0.1:1/model");
+    let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[("NO_COLOR", "1")]);
+    tui.until(&ready());
+    let banner = tui.output.split("\r\n").next().unwrap();
+    assert!(banner.contains("\x1b[39m"), "{banner:?}");
+    assert!(
+        !banner.contains("\x1b[38;5;") && !banner.contains("\x1b[48;"),
+        "{banner:?}"
+    );
+    tui.quit();
+}
+
 /// The line that opens a session, the window title, and the name's badge.
 #[test]
 fn the_startup_line_the_title_and_the_badge_show_the_session() {
     let tmp = support::tempdir();
     // Nothing is sent, so no request reaches this endpoint.
     configure(tmp.path(), "http://127.0.0.1:1/model");
-    let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
+    let mut tui = Pty::with_env(
+        tmp.path(),
+        &["--name", "parser"],
+        &[("COLORTERM", "truecolor")],
+    );
     tui.until(&ready());
     // The startup line comes first, on stdout, and ends with the session's
-    // id in gray; the unit tests check the rest of its colors.
+    // id in secondary; the unit tests check the rest of its colors.
     let banner = tui.output.split("\r\n").next().unwrap();
     let id = banner.rsplit_once(" \u{b7} ").unwrap().1;
     let id = id

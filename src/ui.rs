@@ -4,6 +4,7 @@ mod command;
 mod edit;
 mod input;
 mod line;
+mod palette;
 mod prompt;
 mod snippet;
 mod state;
@@ -16,7 +17,7 @@ pub use terminal::require_terminal;
 use crate::{
     cancel,
     clock::Clock,
-    config::{self, Config, Paths},
+    config::{self, Colors, Config, Paths},
     error::{Error, Fact, Result, home},
     executor,
     file::{self, Directory},
@@ -166,6 +167,8 @@ struct Ui<'a> {
     /// The first `open` is the startup line on stdout; later ones are notes.
     opened: bool,
     clock: Clock,
+    /// What NO_COLOR and COLORTERM ask, read once as the UI starts.
+    env: palette::Env,
 }
 
 /// `cfg.effort`, if any, is kept across profile switches; `name` is the one
@@ -199,7 +202,7 @@ pub fn run(
     // The line that opens a session, on stdout before the UI takes the
     // screen, so the terminal's own scrollback keeps it: the program, its
     // version, and this session, in the UI's own colors.
-    let banner = terminal::banner(&ui.cfg.file.colors, &ui.id());
+    let banner = terminal::banner(&ui.colors(), &ui.id());
     let mut out = io::stdout();
     out.write_all(banner.as_bytes())?;
     out.flush()?;
@@ -262,6 +265,7 @@ pub(crate) fn quote(word: &str) -> String {
 impl<'a> Ui<'a> {
     fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
         Ui {
+            env: palette::Env::from_env(),
             cfg,
             config_path,
             sessions,
@@ -293,8 +297,12 @@ impl<'a> Ui<'a> {
         words.push(format!("--session {}", quote(&session)));
         words.join(" ")
     }
+    /// The config's colors as this terminal draws them.
+    fn colors(&self) -> Colors {
+        self.env.colors(self.cfg.file.colors)
+    }
     fn terminal(&mut self, prompt: Option<String>) -> Result<()> {
-        let mut term = Terminal::enter(self.cfg.file.colors)?;
+        let mut term = Terminal::enter(self.colors())?;
         let sent = prompt.map_or(Ok(false), |text| self.act(Action::Send(text), &mut term));
         let result = sent.and_then(|_| self.interact(&mut term));
         self.worker = None;
@@ -508,7 +516,7 @@ impl<'a> Ui<'a> {
             self.state.fail(&error);
         }
         self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
-        term.colors = self.cfg.file.colors;
+        term.colors = self.colors();
         false
     }
     fn command(&mut self, command: Command, term: &mut Terminal) -> Result<()> {

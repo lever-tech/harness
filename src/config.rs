@@ -100,7 +100,7 @@ impl Visitor<'_> for Color {
 }
 
 /// The UI's only colors. By default it uses the terminal's own background and
-/// text colors, palette gray (8), and palette yellow (3).
+/// text colors, palette 8 for secondary, and palette yellow (3) for accent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Colors {
@@ -108,7 +108,7 @@ pub struct Colors {
     /// Replies, prompts, and commands.
     pub foreground: Color,
     /// Everything around them: output, notes, status.
-    pub gray: Color,
+    pub secondary: Color,
     /// Markers, and whatever needs attention.
     pub accent: Color,
 }
@@ -117,7 +117,7 @@ impl Default for Colors {
         Self {
             background: Color::Default,
             foreground: Color::Default,
-            gray: Color::Index(8),
+            secondary: Color::Index(8),
             accent: Color::Index(3),
         }
     }
@@ -1260,7 +1260,7 @@ mod tests {
             "colors": {"accent": 1},
             "profiles": {
                 "a": {},
-                "b": {"model": "b", "policy": {"mcp": "allow"}, "colors": {"gray": 2}},
+                "b": {"model": "b", "policy": {"mcp": "allow"}, "colors": {"secondary": 2}},
             },
         });
         // Read from text: a `json!` object sorts its keys, which would hide
@@ -1290,7 +1290,7 @@ mod tests {
         assert!(!b.file.notify);
         // So does an object: the colors the profile leaves out are the
         // built-in ones, not the file's.
-        assert_eq!(b.file.colors.gray, Color::Index(2));
+        assert_eq!(b.file.colors.secondary, Color::Index(2));
         assert_eq!(b.file.colors.accent, Color::Index(3));
         assert_eq!(a.file.colors.accent, Color::Index(1));
         // The default fills the rest.
@@ -2161,11 +2161,11 @@ mod tests {
     #[test]
     fn colors_are_palette_indexes_hex_or_the_terminal_default() {
         let mut file = profile(json!({}));
-        file["colors"] = json!({"background": "#0a0B0c", "gray": 244, "accent": "default"});
+        file["colors"] = json!({"background": "#0a0B0c", "secondary": 244, "accent": "default"});
         let colors = config(file).unwrap().file.colors;
         assert_eq!(colors.background, Color::Rgb(10, 11, 12));
         assert_eq!(colors.foreground, Color::Default);
-        assert_eq!(colors.gray, Color::Index(244));
+        assert_eq!(colors.secondary, Color::Index(244));
         assert_eq!(colors.accent, Color::Default);
         assert_eq!(
             config(profile(json!({}))).unwrap().file.colors,
@@ -2199,6 +2199,11 @@ mod tests {
                 "integer `17`, expected a whole number in 0..=16",
             ),
             ("\"profiles\": {}, \"profiles\": {}", "duplicate key"),
+            // The old name of `secondary` is no alias.
+            (
+                "\"profiles\": {\"a\": {\"colors\": {\"gray\": 8}}}",
+                "unknown field `gray`",
+            ),
         ] {
             std::fs::write(&path, format!("// old format\n{{\n  {body}\n}}\n")).unwrap();
             let error = Config::load(&path, None).err().unwrap();

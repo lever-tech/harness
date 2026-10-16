@@ -270,7 +270,7 @@ fn print(frame: &mut String, line: &Line, colors: &Colors) {
     for (style, text) in &line.0 {
         let foreground = match style {
             Style::Plain | Style::Bold | Style::Name => colors.foreground,
-            Style::Gray => colors.gray,
+            Style::Secondary => colors.secondary,
             Style::Accent => colors.accent,
         };
         color(frame, 38, foreground);
@@ -301,20 +301,15 @@ fn color(frame: &mut String, layer: u8, color: Color) {
     };
 }
 /// The line that opens a session, for stdout before the UI takes the screen:
-/// the name, glyphs and version included, in the accent, then the session in
-/// gray, over the configured background, as the finished lines are.
+/// the name, glyphs and version included, in the foreground, then the session
+/// in secondary, over the configured background, as the finished lines are.
 pub(super) fn banner(colors: &Colors, id: &str) -> String {
-    let mut colors = *colors;
-    // A `default` accent has no color of its own to name, and the name has no
-    // badge to read plain in: it takes the accent the harness itself
-    // defaults to (palette 3, yellow), the one a config without `colors`
-    // already shows.
-    if colors.accent == Color::Default {
-        colors.accent = Colors::default().accent;
-    }
-    let line = Line::parts([(Style::Accent, safe(crate::NAME)), (Style::Gray, safe(id))]);
+    let line = Line::parts([
+        (Style::Plain, safe(crate::NAME)),
+        (Style::Secondary, safe(id)),
+    ]);
     let mut frame = String::new();
-    print(&mut frame, &line, &colors);
+    print(&mut frame, &line, colors);
     frame.push('\n');
     frame
 }
@@ -379,31 +374,19 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_banner_reads_the_name_in_the_accent_and_the_session_in_gray() {
+    fn the_banner_reads_the_name_in_the_foreground_and_the_session_in_secondary() {
         assert_eq!(
             banner(&Colors::default(), "abc"),
             format!(
-                "\x1b[38;5;3m{}\x1b[38;5;8m \u{b7} \x1b[38;5;8mabc\x1b[0m\n",
+                "\x1b[39m{}\x1b[38;5;8m \u{b7} \x1b[38;5;8mabc\x1b[0m\n",
                 crate::NAME
             )
         );
-        // A `default` accent has no color of its own: the name takes the
-        // harness's own accent, and a configured one is left alone.
-        let plain = Colors {
-            accent: Color::Default,
-            ..Colors::default()
-        };
-        assert_eq!(banner(&plain, "abc"), banner(&Colors::default(), "abc"));
+        // The accent does not color the name, whatever it is set to.
         let red = Colors {
             accent: Color::Index(1),
             ..Colors::default()
         };
-        assert_eq!(
-            banner(&red, "abc"),
-            format!(
-                "\x1b[38;5;1m{}\x1b[38;5;8m \u{b7} \x1b[38;5;8mabc\x1b[0m\n",
-                crate::NAME
-            )
-        );
+        assert_eq!(banner(&red, "abc"), banner(&Colors::default(), "abc"));
     }
 }

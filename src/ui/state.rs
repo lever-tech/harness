@@ -223,7 +223,7 @@ impl State {
     }
     pub fn note(&mut self, text: &str) {
         for line in text.split('\n') {
-            self.out.push(Line::new(Style::Gray, line));
+            self.out.push(Line::new(Style::Secondary, line));
         }
     }
     /// A failure: its name on the status line and, when facts locate its
@@ -238,7 +238,7 @@ impl State {
     pub fn item(&mut self, current: bool, text: &str) {
         let line = match current {
             true => Line::new(Style::Plain, &format!("* {text}")),
-            false => Line::new(Style::Gray, &format!("  {text}")),
+            false => Line::new(Style::Secondary, &format!("  {text}")),
         };
         self.out.push(line);
     }
@@ -506,7 +506,7 @@ impl State {
             // The answer already streams on the screen; more thinking here
             // is an extension of it.
             if self.reasoning {
-                self.stream(Style::Gray, content);
+                self.stream(Style::Secondary, content);
             }
             return;
         }
@@ -518,7 +518,7 @@ impl State {
             },
         };
         if self.reasoning {
-            self.stream(Style::Gray, content);
+            self.stream(Style::Secondary, content);
             thought.trace = true;
         }
         thought.since = since;
@@ -537,7 +537,7 @@ impl State {
         let elapsed = Duration::from_millis(thought.since);
         self.out.push(
             Line::new(
-                Style::Gray,
+                Style::Secondary,
                 &format!("thoughts · {}", duration(elapsed, true)),
             )
             .clip(self.limit()),
@@ -578,9 +578,9 @@ impl State {
                     {
                         (self.begun, self.blank) = (false, false);
                         self.stream.clear();
-                        self.stream(Style::Gray, trace);
+                        self.stream(Style::Secondary, trace);
                     } else if trace.is_some() && !closed {
-                        self.out.push(Line::new(Style::Gray, "thoughts"));
+                        self.out.push(Line::new(Style::Secondary, "thoughts"));
                     }
                 }
                 if let Some(text) = message.content.as_deref().filter(|_| replayed) {
@@ -650,7 +650,11 @@ impl State {
         });
         // Success is quiet: only another exit code is shown.
         let exited = result.is_some_and(|r| r.status == conversation::Status::Exited);
-        let style = if fine { Style::Gray } else { Style::Accent };
+        let style = if fine {
+            Style::Secondary
+        } else {
+            Style::Accent
+        };
         // The text is a headline and notes, a blank line, then the output.
         let mut note: Vec<(Style, String)> = Vec::new();
         note.extend(
@@ -663,7 +667,7 @@ impl State {
             message
                 .files
                 .iter()
-                .map(|file| (Style::Gray, safe(&file.label()))),
+                .map(|file| (Style::Secondary, safe(&file.label()))),
         );
         if let Some(why) = result
             .and_then(|r| r.error.as_deref())
@@ -673,7 +677,7 @@ impl State {
         }
         // A call under a tenth of a second shows no time; the record keeps it.
         if let Some(ms) = result.and_then(|r| r.elapsed_ms).filter(|ms| *ms >= 100) {
-            note.push((Style::Gray, duration(Duration::from_millis(ms), true)));
+            note.push((Style::Secondary, duration(Duration::from_millis(ms), true)));
         }
         let number = result
             .and_then(|r| r.artifact.as_deref())
@@ -693,7 +697,7 @@ impl State {
             None => Line::raw(Style::Accent, "$".into()),
         };
         let note = (!note.is_empty()).then(|| {
-            let mut line = Line::raw(Style::Gray, "  ".into());
+            let mut line = Line::raw(Style::Secondary, "  ".into());
             line.0.extend(Line::parts(note).0);
             line
         });
@@ -770,14 +774,14 @@ impl State {
         line.0.extend(note.into_iter().flat_map(|note| note.0));
         line.clip(width)
     }
-    /// A prompt waiting for the turn's next pause: its first line, gray.
+    /// A prompt waiting for the turn's next pause: its first line in secondary.
     fn waiting(&self, text: &str) -> Line {
         let mut first = text.lines().next().unwrap_or("").to_owned();
         if text.contains('\n') {
             first.push_str(" …");
         }
-        Line::raw(Style::Gray, "» ".into())
-            .and(Style::Gray, safe(&first))
+        Line::raw(Style::Secondary, "» ".into())
+            .and(Style::Secondary, safe(&first))
             .clip(self.limit())
     }
     /// The activity while a turn makes progress.
@@ -1047,7 +1051,11 @@ impl State {
                 _ => Line::raw(Style::Plain, text),
             })
             .collect();
-        rows.extend(details.into_iter().map(|text| Line::raw(Style::Gray, text)));
+        rows.extend(
+            details
+                .into_iter()
+                .map(|text| Line::raw(Style::Secondary, text)),
+        );
         rows
     }
     pub fn asking(&self) -> bool {
@@ -1243,7 +1251,7 @@ impl State {
                 .as_deref()
                 .map(|name| (0, Style::Name, format!(" {} ", safe(name)))),
         );
-        parts.push((4, Style::Gray, safe(&self.meta.head)));
+        parts.push((4, Style::Secondary, safe(&self.meta.head)));
         let filled = self
             .usage
             .last
@@ -1253,12 +1261,12 @@ impl State {
             (Some(filled), None) => Some(format!("{} ctx", tokens(filled))),
             _ => None,
         };
-        parts.extend(context.map(|context| (2, Style::Gray, context)));
+        parts.extend(context.map(|context| (2, Style::Secondary, context)));
         // No cost before the first response: zero would be noise.
         if filled.is_some() {
             let mut total = self.usage.clone();
             total.spent(&self.children);
-            parts.extend(total.cost().map(|cost| (3, Style::Gray, cost)));
+            parts.extend(total.cost().map(|cost| (3, Style::Secondary, cost)));
         }
         if let Some(activity) = self.activity {
             let text = match self.since {
@@ -1267,7 +1275,7 @@ impl State {
             };
             parts.push((0, Style::Accent, text));
             if activity != "cancelling" {
-                parts.push((5, Style::Gray, "ctrl-c cancels".into()));
+                parts.push((5, Style::Secondary, "ctrl-c cancels".into()));
             }
         }
         if self.meta.http {
@@ -1306,7 +1314,7 @@ impl State {
             .filter(|call| Some(call.id.as_str()) != asked)
         {
             let note = Line::raw(
-                Style::Gray,
+                Style::Secondary,
                 format!("  {}", duration(self.clock.since(call.since), false)),
             );
             top.push(self.call(Line::raw(Style::Accent, "$".into()), call, Some(note)));
@@ -1333,9 +1341,9 @@ impl State {
             let waiting = rows.len();
             let prompt = &self.prompt;
             let (prompt, row, column) = layout(&prompt.text, "› ", width, prompt.cursor);
-            // Gray while a turn runs: a prompt sent now is queued.
+            // Secondary while a turn runs: a prompt sent now is queued.
             let marker = match self.activity {
-                Some(_) => Style::Gray,
+                Some(_) => Style::Secondary,
                 None => Style::Accent,
             };
             rows.extend(
@@ -1821,7 +1829,7 @@ mod tests {
                 .iter()
                 .map(|(style, _)| *style)
                 .collect::<Vec<_>>(),
-            [Style::Accent, Style::Gray, Style::Accent],
+            [Style::Accent, Style::Secondary, Style::Accent],
             "accent but for the separators"
         );
         assert_eq!(ui.activity, None);
@@ -1889,7 +1897,7 @@ mod tests {
                 "› ",
                 "fast · thinking · ctrl-c cancels"
             ],
-            "the trace streams gray, live above the prompt"
+            "the trace streams in secondary, live above the prompt"
         );
         say(&mut ui, Message::text(Role::Assistant, "answer".into()));
         assert_eq!(
@@ -2258,7 +2266,7 @@ mod tests {
         let status = ui.status(24);
         assert_eq!(status.text(), "working · HTTP allowed");
         assert_eq!(status.0[0], (Style::Accent, "working".into()));
-        assert_eq!(status.0[1], (Style::Gray, " · ".into()));
+        assert_eq!(status.0[1], (Style::Secondary, " · ".into()));
         assert_eq!(ui.status(4).text(), "work");
 
         ui.width = 80;
@@ -2338,7 +2346,7 @@ mod tests {
         let (live, _, _) = ui.live(10);
         assert_eq!(
             live[live.len() - 2].0[0],
-            (Style::Gray, "› ".into()),
+            (Style::Secondary, "› ".into()),
             "busy prompt"
         );
     }

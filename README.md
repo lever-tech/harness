@@ -201,14 +201,14 @@ took. A call under a tenth of a second shows no time, and its full time lives
 in the `:tool` record. A command's output itself is never printed to the chat;
 `:tool` opens it. A status other than success, and a nonzero exit, need
 attention. A running call shows its text and time so far. A `view` call adds
-its file in gray, `image/png 1600x900, 812 KiB`, or in the accent why none was
-attached; its `:tool` record names the file in the session directory.
+its file in secondary, `image/png 1600x900, 812 KiB`, or in the accent why
+none was attached; its `:tool` record names the file in the session directory.
 
 Thinking is hidden by default (`:thinking`): a reply that thought still shows
-one gray line where it happened, `thoughts · 2m34s`, timing its streamed
-deltas from first to last; a reply replayed from the log shows `thoughts`
-alone, with no time a log keeps. Shown thinking streams the trace in gray, as
-it arrives, and then no extra line goes out.
+one line in secondary where it happened, `thoughts · 2m34s`, timing its
+streamed deltas from first to last; a reply replayed from the log shows
+`thoughts` alone, with no time a log keeps. Shown thinking streams the trace in
+secondary, as it arrives, and then no extra line goes out.
 
 It ends with a line in
 accent that gives how it ended if not well (`cancelled`, `failed: NAME`), time
@@ -222,8 +222,8 @@ from one cent (`$0.12`), else to three digits.
 
 A session opens with a line on stdout, so the terminal's own scrollback keeps
 it: `🭊🭊 lever harness v0.0.0 · 3f9c1a20`, the program, its version, and this
-session's id, the name in the accent and the session in gray. Every value is
-real; nothing is a placeholder.
+session's id, the name in the foreground and the session in secondary. Every
+value is real; nothing is a placeholder.
 
 The status line shows messages, then the session's own name when it has one
 (` parser ` in the foreground color on the accent background, before the
@@ -237,18 +237,24 @@ measured from the stream. The name is also the window title, `🭊🭊 lever
 harness v0.0.0 · name`, which names a pane even where the status line is
 scrolled away. On exit the title before it comes back, on terminals that
 keep a stack of titles.
-The `›` is gray while a turn runs. On exit the UI prints the command that
-resumes the session.
+The `›` is in secondary while a turn runs. On exit the UI prints the command
+that resumes the session.
 
 The UI uses four colors (`colors` in the config): the background; foreground
 for replies, prompts, each call's description or command, and the name badge's
-text; gray for output, thinking, notes, the status line, and the startup
+text; secondary for output, thinking, notes, the status line, and the startup
 line's session; and accent for the `›`, `$`, and `:tool` markers, the line
-that ends a turn, the name badge's background, the name on the startup line,
-and whatever needs attention: a failed command or turn, an approval question,
-errors, activity. A `default` accent has no color to fill with, so the badge
-reads as foreground text instead; the startup line's name takes the accent
-the harness itself defaults to (palette 3, yellow), so it still stands out.
+that ends a turn, the name badge's background, and whatever needs attention: a
+failed command or turn, an approval question, errors, activity. A `default`
+accent has no color to fill with, so the badge reads as foreground text instead.
+Choose `secondary` and `accent` so they read on `background`.
+
+Two environment variables decide how colors are drawn, read once at start.
+`NO_COLOR`, when set and not empty, makes all four colors the terminal's own,
+whatever the config says; bold stays. A `#rrggbb` color is drawn as itself only
+when `COLORTERM` is `truecolor` or `24bit`. Otherwise it becomes the nearest
+of the 256-color palette's entries 16–255, by RGB distance; entries 0–15
+follow the terminal's theme, so lh never picks them.
 
 | Key | Action |
 | --- | --- |
@@ -829,7 +835,7 @@ dot.
 | `command_descriptions` | On: the model must describe each call in one short sentence, shown in place of the command; off: the command's first line is shown and the field is dropped from the tool schema |
 | `retry_max`, `retry_base_ms`, `retry_max_ms` | 4 (max 16), 500, 8000 |
 | `mcp_servers` | None: MCP servers by name, each `command` and optional `env` names (see [MCP](#mcp)) |
-| `colors` | `{"background": "default", "foreground": "default", "gray": 8, "accent": 3}`: `"default"` is the terminal's own, a number 0–255 is a palette entry (it follows the terminal's theme), or `"#rrggbb"` |
+| `colors` | `{"background": "default", "foreground": "default", "secondary": 8, "accent": 3}`: `"default"` is the terminal's own, a number 0–255 is a palette entry (it follows the terminal's theme), or `"#rrggbb"` (drawn as a palette entry unless `COLORTERM` is `truecolor` or `24bit`; see [Terminal UI](#terminal-ui)) |
 
 A session's frame holds what requests carry besides the messages (see
 [Sessions](#sessions)); it changes only when you apply the config. The rest
