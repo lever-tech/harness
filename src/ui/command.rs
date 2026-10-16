@@ -9,16 +9,15 @@ enter sends, or queues while a turn runs · shift-enter adds a line · esc edits
 ctrl-w ctrl-u delete a word, to the line start · ctrl-a ctrl-e jump to the line's start or end
 ctrl-z ctrl-shift-z take back a change, or put it back
 left, right, home, end, backspace and delete move and edit
-up and down move between lines, then step through sent prompts at the edges · tab completes
+up and down move between lines, then step through sent prompts at the edges
+tab completes a : command or $ snippet, or lists them · in a list, typing filters, up and down move, enter picks, tab fills in, esc closes
 :new [TEXT]         start a new session, named TEXT
 :name [TEXT]        name this session, or clear the name
-:profile [TEXT]     switch profile, or list
-:effort [VALUE]     set reasoning effort, or list
-:resume [N|ID]      open session N or ID, or list
-:rewind [N]         drop the last N prompts (default 1) and edit the first
+:profile [TEXT]     switch profile, or pick one
+:effort [VALUE]     set reasoning effort, or pick one
+:session [TEXT]     open a session by id, name, directory, or profile, or pick one
+:rewind [N]         drop the last N prompts and edit the first, or pick how many
 :compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
-:tool [N]           open tool call N's record (default the last) in $PAGER
-:thinking           show or hide thinking
 :help               show this
 :q                  quit";
 
@@ -35,16 +34,20 @@ pub fn usages() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
     })
 }
 
+/// Each command's name, usage, and what it does, from HELP.
+pub fn entries() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    HELP.lines().filter_map(|line| {
+        let (usage, what) = line.strip_prefix(':')?.split_once("  ")?;
+        let name = usage.split_whitespace().next()?;
+        Some((name, usage, what.trim()))
+    })
+}
+
 /// A `:` line that fits its usage.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command {
     pub name: &'static str,
     pub arg: Option<String>,
-}
-impl Command {
-    pub fn number(&self) -> Option<usize> {
-        self.arg.as_ref()?.parse().ok()
-    }
 }
 pub fn parse(text: &str) -> Result<Command> {
     let mut words = text.split_whitespace();
@@ -94,24 +97,34 @@ mod tests {
             parse("profile  GLM 5.3 Flash "),
             command("profile", Some("GLM 5.3 Flash"))
         );
-        assert_eq!(parse("resume 2").unwrap().number(), Some(2));
+        assert_eq!(parse("rewind 2"), command("rewind", Some("2")));
         assert_eq!(
-            parse("resume k7m2x9qd"),
-            command("resume", Some("k7m2x9qd"))
+            parse("session k7m2x9qd"),
+            command("session", Some("k7m2x9qd"))
         );
-        assert_eq!(parse("tool"), command("tool", None));
-        assert_eq!(parse("thinking"), command("thinking", None));
+        assert_eq!(
+            parse("session my plan"),
+            command("session", Some("my plan"))
+        );
         assert_eq!(parse("compact "), command("compact", None));
         let text = Some("keep the plan\n and the tests");
         assert_eq!(
             parse("compact  keep the plan\n and the tests\n"),
             command("compact", text)
         );
-        for bad in ["resume x y", "tool y", "rewind x", "q q"] {
+        for bad in ["rewind x y", "help y", "rewind x", "q q"] {
             assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgument", "{bad}");
         }
-        for unknown in ["nope", "set", "cd", ""] {
+        for unknown in ["nope", "resume", "tool", "thinking", ""] {
             assert_eq!(parse(unknown).unwrap_err().name(), "UnknownCommand");
         }
+    }
+
+    #[test]
+    fn every_command_has_a_usage_and_a_description() {
+        let entries: Vec<_> = entries().collect();
+        assert_eq!(entries.len(), usages().count());
+        assert!(entries.contains(&("profile", "profile [TEXT]", "switch profile, or pick one")));
+        assert!(entries.contains(&("q", "q", "quit")));
     }
 }

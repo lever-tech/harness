@@ -55,6 +55,20 @@ pub(super) fn path(rest: &str, meta: &Meta) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Every name Tab can expand, each from the first entry that has it, in
+/// order: what a list of snippets offers.
+pub fn names(meta: &Meta) -> Vec<(String, PathBuf)> {
+    let mut names: Vec<(String, PathBuf)> = Vec::new();
+    for entry in &meta.snippets {
+        for (name, path) in candidates("", std::slice::from_ref(entry)) {
+            if !names.iter().any(|(seen, _)| *seen == name) {
+                names.push((name, path));
+            }
+        }
+    }
+    names
+}
+
 /// Files whose name starts with `prefix`, from the first entry with a match:
 /// a directory lists its children, files only, dotfiles skipped; a file
 /// entry matches by its own name.

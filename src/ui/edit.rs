@@ -10,7 +10,7 @@
 use crate::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
     media::Media,
-    session::{Entry, artifact_index},
+    session::Entry,
     wire,
 };
 use serde_json::{Map, Value};
@@ -126,11 +126,9 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
         }
         Role::Tool => {
             let artifact = message.result.as_ref().and_then(|r| r.artifact.as_deref());
-            let info = artifact
-                .and_then(artifact_index)
-                .map(|n| format!(":tool {n}"));
+            // The file that holds the whole output.
             vec![Block {
-                info: info.unwrap_or_default(),
+                info: artifact.unwrap_or_default().into(),
                 ..Block::new(Kind::Result, n, content)
             }]
         }
@@ -828,7 +826,7 @@ mod tests {
         let text = render(&messages, "next\nline");
         assert!(text.starts_with(":::: system 0\nbe brief\n\n:::: user 1\nhi\n"));
         assert!(text.contains(":::: shell {\"timeout_s\":30}\nls\n::: user\n"));
-        assert!(text.contains(":::: result 3 -- :tool 0\nexit 0\n\na\n\n"));
+        assert!(text.contains(":::: result 3 -- tool-0.bin\nexit 0\n\na\n\n"));
         assert!(text.ends_with(":::: prompt\nnext\nline\n\n"));
         let edit = chat(&text, &messages).unwrap();
         assert_eq!((edit.entries, edit.instructions), (None, None));
@@ -1037,7 +1035,7 @@ mod tests {
             ),
             (
                 text.replace("\na\n", "\n")
-                    .replace(":::: result 3 -- :tool 0\nexit 0\n", ""),
+                    .replace(":::: result 3 -- tool-0.bin\nexit 0\n", ""),
                 "line 19: a shell block before this has no result",
             ),
             (

@@ -57,8 +57,12 @@ only: the Anthropic wire, and Claude through OpenRouter.
 lh [--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]
 ```
 
-Output goes to the terminal's own scrollback. Each call shows as one line,
-such as `:tool 3 rename the plan file · 1.2s · exit 1`; `:tool 3` opens it.
+Output goes to the terminal's own scrollback. Each call shows as one dimmed
+line: `$ git status · 1.2s` for the shell, `$ mcp SERVER TOOL …` and
+`$ agent NAME …` for the others; only a failure such as `exit 1` stands out.
+Its output stays in `tool-N.bin` in the session directory. While the model
+works, the last line says so (`thinking 4s`) until its reply or calls replace
+it. Thinking itself is never shown; Esc shows it in the editor.
 
 | Key | Action |
 | --- | --- |
@@ -66,7 +70,7 @@ such as `:tool 3 rename the plan file · 1.2s · exit 1`; `:tool 3` opens it.
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
 | Esc | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
-| Tab | Complete a `:` command, or insert the `$name` snippet |
+| Tab | Complete a `:` command or `$name` snippet; several open a list |
 | Ctrl-Z, Ctrl-Shift-Z | Undo, redo a change to the prompt |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-C | Cancel the turn; else clear the prompt; else exit |
@@ -76,14 +80,17 @@ such as `:tool 3 rename the plan file · 1.2s · exit 1`; `:tool 3` opens it.
 | --- | --- |
 | `:new [TEXT]` | Start a new session, named TEXT |
 | `:name [TEXT]` | Name this session, or clear the name |
-| `:profile [TEXT]` | Switch profile and apply the config, or list profiles |
-| `:effort [VALUE]` | Set reasoning effort, or list |
-| `:resume [N\|ID]` | Open a session, or list the newest |
-| `:rewind [N]` | Drop the last N prompts and their replies |
+| `:profile [TEXT]` | Switch profile and apply the config, or pick one |
+| `:effort [VALUE]` | Set reasoning effort, or pick one |
+| `:session [TEXT]` | Open a session by id, name, directory, or profile, or pick one |
+| `:rewind [N]` | Drop the last N prompts and their replies, or pick N |
 | `:compact [TEXT]` | Summarize and drop the work so far |
-| `:tool [N]` | Open a call's record in `$PAGER` |
-| `:thinking` | Show or hide thinking |
 | `:help`, `:q` | Help, quit |
+
+In a list, typing filters it, Up and Down move, Enter picks, Tab fills the
+choice into the prompt, and Esc closes it. Text that matches one choice acts
+at once. A profile switch that re-reads the conversation shows its cost and
+waits for **y**.
 
 In the editor each message is a `::: kind` block; change, delete, or add
 blocks.
@@ -216,7 +223,7 @@ record, so `jq` reads it:
 jq -c 'select(.type=="attempt") | [.http_status, .usage.completion_tokens, .error]' DIR/conversation.jsonl
 ```
 
-On exit the UI prints the command that resumes the session; `:resume` and
+On exit the UI prints the command that resumes the session; `:session` and
 `lh --session ID` open one. Nothing is deleted automatically.
 
 ## Compaction
