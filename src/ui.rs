@@ -555,11 +555,11 @@ impl<'a> Ui<'a> {
     }
     /// The profiles, each marked with what switching to it does to this
     /// session: keeps the provider's cache, re-reads the conversation, or
-    /// starts a new session.
+    /// starts a new session. Hidden ones are only counted, the current one aside.
     fn profiles(&mut self) {
         // Hand-added profiles appear without a restart.
-        if let Ok(names) = Config::names(self.config_path) {
-            self.cfg.profiles = names;
+        if let Ok((names, hidden)) = Config::shown(self.config_path, &self.cfg.name) {
+            (self.cfg.profiles, self.cfg.hidden) = (names, hidden);
         }
         let history = session::history(&self.path, &turn::header(&self.cfg), &cancel::CANCELLED);
         for name in self.cfg.profiles.clone() {
@@ -577,6 +577,9 @@ impl<'a> Ui<'a> {
                 false => format!("{name} · {mark}"),
             };
             self.state.item(name == self.cfg.name, &text);
+        }
+        if self.cfg.hidden > 0 {
+            self.state.note(&format!("+{} hidden", self.cfg.hidden));
         }
     }
     fn efforts(&mut self) {
@@ -1417,6 +1420,28 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_profile_is_counted_not_listed_and_works_by_name() {
+        let tmp = tempdir();
+        let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:9", json!({}));
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["profiles"]["other"]["hidden"] = json!(true);
+        crate::test_support::write(&config, file);
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        assert_eq!(ui.state.meta.profiles, ["far", "fixture"]);
+        assert_eq!(
+            ui.enter(":profile"),
+            "  far · new session\n* fixture\n+1 hidden\n"
+        );
+        assert!(ui.enter(":profile other").starts_with("profile other"));
+        assert_eq!(ui.cfg.name, "other");
+        // The current one is listed even while hidden; nothing else is hidden.
+        assert_eq!(
+            ui.enter(":profile"),
+            "  far · new session\n  fixture\n* other\n"
+        );
+    }
+
+    #[test]
     fn profiles_new_and_resume_choose_the_session_and_its_settings() {
         let tmp = tempdir();
         let cost = json!({"prompt_tokens":1000,"completion_tokens":100,"cost":0.0042});
@@ -1733,6 +1758,58 @@ mod tests {
             .map(|r| r["model"].clone())
             .collect();
         assert_eq!(frames, ["other"]);
+        peer.finish();
+    }
+
+    #[test]
+    fn resume_keeps_a_hidden_profile_and_the_own_pick_skips_hidden_ones() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("a")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter(":profile other");
+        a.enter("one");
+        let path = a.path.clone();
+        drop(a);
+        // The session's last profile is hidden: it still continues there.
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["profiles"]["other"]["hidden"] = json!(true);
+        crate::test_support::write(&config, file.clone());
+        let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
+        assert_eq!(cfg.name, "other");
+        // Gone, with no default: the own pick is the first by name not hidden.
+        file["profiles"].as_object_mut().unwrap().remove("other");
+        file.as_object_mut().unwrap().remove("default");
+        file["profiles"]["far"]["hidden"] = json!(true);
+        crate::test_support::write(&config, file);
+        let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
+        assert_eq!(cfg.name, "fixture");
+        peer.finish();
+    }
+
+    #[test]
+    fn a_prompt_past_the_tier_is_priced_at_its_rates() {
+        let tmp = tempdir();
+        let peer = Peer::start([text("one"), text("two")].to_vec());
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["profiles"]["other"]["cost"]["above"] =
+            json!({"tokens": 999, "input_usd_per_million": 4.0, "output_usd_per_million": 20.0});
+        crate::test_support::write(&config, file);
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("one");
+        // The last prompt, 1000 tokens, is past the tier: both the re-read
+        // and the next attempt use its rates.
+        assert_eq!(
+            ui.enter(":profile other"),
+            "profile other; changes model, effort; re-reads ~1000 tokens, ~$0.004\n"
+        );
+        ui.enter("two");
+        let estimates: Vec<_> = (log(&ui.path).iter())
+            .filter(|r| r["type"] == "attempt")
+            .map(|r| r["cost_usd_estimate"].clone())
+            .collect();
+        assert_eq!(estimates, [Value::Null, json!(0.006)]);
         peer.finish();
     }
 

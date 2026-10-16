@@ -2960,7 +2960,8 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
         response(&chat(Some(json!([call(0, "pwd", "pwd")])))),
         response(&chat(None)),
     ]);
-    let deny = json!({"policy":{"shell":"deny"}});
+    // A hidden profile still starts as a child.
+    let deny = json!({"policy":{"shell":"deny"},"hidden":true});
     team(tmp.path(), (&lead, &worker), (json!({}), deny));
     let output = run(tmp.path(), "delegate");
     support::succeeded(&output);

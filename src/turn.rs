@@ -297,7 +297,8 @@ pub fn note(cfg: &Config, history: &History) -> Option<String> {
 /// What recording `new` over the newest frame in `history` does to the
 /// provider's cache, in words, such as "re-reads ~N tokens, ~$X": `None`
 /// when it changes nothing. N is the last request's prompt, unknown after an
-/// edit; $X its price as a cache write, else as input, at `cost`.
+/// edit; $X its price as a cache write, else as input, at `cost`'s rates
+/// for a prompt of N.
 pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<String> {
     let old = history.frame.as_ref().filter(|old| *old != new)?;
     // The model reads the prefix anew, or the provider may: effort and
@@ -308,16 +309,16 @@ pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<Stri
         false => "may re-read",
     };
     let size = history.usage.last.map(|usage| usage.prompt_tokens);
-    let rate = cost.map(|c| {
-        c.cache_write_usd_per_million
-            .unwrap_or(c.input_usd_per_million)
-    });
-    let mut note = match (size, rate) {
+    let mut note = match (size, cost) {
         (None, _) => format!("{verb} the conversation, size unknown"),
         (Some(n), None) => format!("{verb} ~{n} tokens"),
-        (Some(n), Some(rate)) => {
-            let cost = crate::usage::dollars(n as f64 * rate / 1e6);
-            format!("{verb} ~{n} tokens, ~{cost}")
+        (Some(n), Some(cost)) => {
+            let rates = cost.rates(n);
+            let rate = rates
+                .cache_write_usd_per_million
+                .unwrap_or(rates.input_usd_per_million);
+            let price = crate::usage::dollars(n as f64 * rate / 1e6);
+            format!("{verb} ~{n} tokens, ~{price}")
         }
     };
     let wire = history.header().map(|header| header.wire);

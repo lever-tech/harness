@@ -310,7 +310,7 @@ holds 64 prompts, 256 KiB in all.
 | --- | --- |
 | `:new [TEXT]` | Start a new session in this session's directory, with the config read anew, optionally named TEXT |
 | `:name [TEXT]` | Name this session (the whole rest of the line), or clear the name |
-| `:profile [TEXT]` | Switch profile, the current one too, applying the config as it is now; or list them with what each does to the cache |
+| `:profile [TEXT]` | Switch profile, the current one too, applying the config as it is now; or list them with what each does to the cache; hidden ones are only counted (`+N hidden`), except the current one |
 | `:effort [VALUE]` | Set reasoning effort, or list the allowed ones |
 | `:resume [N\|ID]` | Open session N of the list, or the one with this id, as it began and with the profile it used last; or list the 64 newest (`N name id date cwd profile`) |
 | `:rewind [N]` | Drop the last N prompts (default 1) and their replies; the first returns to the prompt for editing |
@@ -385,24 +385,26 @@ rest of the config applies at each turn (see the table under
 [Configuration](#configuration)). The endpoint and wire hold the
 conversation: a profile with others starts a new session, and a session whose
 config no longer matches them fails (`SessionConfigMismatch`). `:profile`
-lists each profile with what switching does: `keeps cache`; `changes FIELDS;
-re-reads ~N tokens, ~$X` when the model, instructions, or tools change; `may
-re-read` when only effort or other fields do, as some providers key the
-cache on them; or `new session`. N is the last request's prompt tokens and $X
-their price at the profile's cache-write rate, else its input rate; rates
-price only the profile's own model. On the Responses wire, reasoning from
-another model is not sent back, and the note says so. The log records the
-profile and effort, and `:profile` and `:effort` record them at once. A
-session whose profile the config no longer has opens unchanged, under the
-config's pick, with a note: it keeps its frame until `:profile` applies one.
+lists each profile that is not hidden, and the current one, with what switching
+does: `keeps cache`; `changes FIELDS; re-reads ~N tokens, ~$X` when the model,
+instructions, or tools change; `may re-read` when only effort or other fields
+do, as some providers key the cache on them; or `new session`. N is the last
+request's prompt tokens and $X their price at the profile's cache-write rate,
+else its input rate; rates price only the profile's own model. On the
+Responses wire, reasoning from another model is not sent back, and the note
+says so. The log records the profile and effort, and `:profile` and `:effort`
+record them at once. A session whose profile the config no longer has opens
+unchanged, under the config's pick, with a note: it keeps its frame until
+`:profile` applies one.
 The next start
 remembers them from the newest of the 16 most recently written sessions that
 has any; none means no memory. `default` in the config always wins over it. A
 remembered profile only takes effect where a config is ambiguous — no default
-and several profiles — and one the config no longer has is ignored. A new
-session starts where lh was launched, or in the config's `cwd`, and keeps that
-directory, even when the config's `cwd` changes later. To work elsewhere, `cd`
-in a command, which lasts only that command, or start a new session. Resuming
+and several profiles — and one the config no longer has, or one hidden, is
+ignored. A new session starts where lh was launched, or in the config's `cwd`,
+and keeps that directory, even when the config's `cwd` changes later. To work
+elsewhere, `cd` in a command, which lasts only that command, or start a new
+session. Resuming
 shows a call a stopped process left without a result as `no result`; the next
 turn records it as `interrupted`.
 Old sessions stay on disk. A `$HOME` or system fact the model needs is a
@@ -618,7 +620,8 @@ directory. Its key stays in lh, and commands never see another profile's.
 
 A profile cannot start itself, however deep: a cycle in `agents` fails as
 the config loads (`AgentCycle`). For a second opinion from the same setup,
-copy the profile under another name.
+copy the profile under another name. Mark child-only profiles `hidden` to
+keep them out of the `:profile` list, Tab completion, and the UI's own pick.
 
 | Call | Does |
 | --- | --- |
@@ -725,10 +728,11 @@ the server, the tool, the arguments, and the rule, and the `policy` record
 the decision.
 
 `lh mcp tools [--config FILE] [SERVER]` starts each server some profile
-offers, or only `SERVER`, as a turn would, and prints each of its tools with
-what every profile does with a call to it: `hidden`, `allow`, `ask`, `deny`, or
-`program`. It runs the profiles' `api_key_command`s, so that no key reaches a
-server. Run it after a server update to see the tools it added.
+offers, hidden profiles too, or only `SERVER`, as a turn would, and prints
+each of its tools with what every profile does with a call to it: `hidden`,
+`allow`, `ask`, `deny`, or `program`. It runs the profiles' `api_key_command`s,
+so that no key reaches a server. Run it after a server update to see the tools
+it added.
 
 Caveats:
 
@@ -776,15 +780,16 @@ a number out of range fails, quoting its line. Paths are relative to the file
 that names them. Each field comes from the profile, else the file, else the
 [configuration built in](src/config.json), which `lh init` writes; a field set
 wins whole, so lists and objects are not merged. A profile may set every field
-but `default`, `profiles`, and `mcp_servers`; the built-in profiles are only
-examples. `lh config show` prints the result. `--profile` picks a profile, else `default`, else the only one. The UI, with
-no default and several profiles, takes the profile used last
-(from the newest sessions, as above), else the first by name; its effort is
-`--effort`, else the effort used last when the profile offers it, else the
-profile's own. Scripts (`run`) use `load` and keep to `--profile` and
-`default`. A profile name is a label shown as written: at most 64 characters,
-no control characters, no leading or trailing space, and never starting with a
-dot.
+but `default`, `profiles`, and `mcp_servers`; `hidden` is a profile's alone.
+The built-in profiles are only examples. `lh config show` prints the result.
+`--profile` picks a profile, else `default`, else the only one. The UI, with no
+default and several profiles, takes the profile used last (from the newest
+sessions, as above) unless it is hidden, else the first by name that is not
+hidden (the first of all if every one is); its effort is `--effort`, else the
+effort used last when the profile offers it, else the profile's own. Scripts
+(`run`) use `load` and keep to `--profile` and `default`. A profile name is a
+label shown as written: at most 64 characters, no control characters, no
+leading or trailing space, and never starting with a dot.
 
 ```json
 {
@@ -807,7 +812,7 @@ dot.
 | `cache_ttl` | `anthropic_messages` only: how long the prompt stays cached, `1h` (default) or `5m` |
 | `reasoning_effort` | `default` (sends nothing), `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; `anthropic_messages` takes neither `none` nor `minimal` |
 | `reasoning_efforts` | Allowed efforts, in picker order; `[]` offers none, for a model with no effort setting |
-| `cost` | USD per million: `input_usd_per_million`, `output_usd_per_million`, optional `cache_read_usd_per_million`, `cache_write_usd_per_million` (on `anthropic_messages`, the rate of its `cache_ttl`: a write at the other TTL leaves the cost unknown) |
+| `cost` | USD per million: `input_usd_per_million`, `output_usd_per_million`, optional `cache_read_usd_per_million`, `cache_write_usd_per_million` (on `anthropic_messages`, the rate of its `cache_ttl`: a write at the other TTL leaves the cost unknown), and optional `above`: `tokens` (1–10⁹) and a second set of these rates, none taken from the base, for the whole request when its prompt (cache reads and writes count) has more than `tokens` |
 | `context_tokens` | Context window for the status line, 1–10⁹ |
 | `compact_threshold` | Compact once the last response's tokens reach this, 1–10⁹; unset, four fifths of what `context_tokens` leaves beside `max_tokens`, and without `context_tokens` never on its own |
 | `command_output_bytes` | Bytes of each command's output the model reads, 1024–1048576; default 32768 |
@@ -815,11 +820,23 @@ dot.
 | `media` | File types the model takes: `image/png`, `image/jpeg`, `image/webp`, `image/gif` (one frame), `application/pdf`; with any, `shell` offers `view` (default none) |
 | `extra_body` | Object (≤ 4 KiB) merged into the request; may not set fields the harness sets |
 
+Haiku 5.5 costs $0.10 input and $0.50 output per million tokens up to a
+100k-token prompt, and $0.50 and $2.50 above:
+
+```json
+"cost": {"input_usd_per_million": 0.10, "output_usd_per_million": 0.50,
+  "cache_read_usd_per_million": 0.01, "cache_write_usd_per_million": 0.20,
+  "above": {"tokens": 100000, "input_usd_per_million": 0.50,
+    "output_usd_per_million": 2.50, "cache_read_usd_per_million": 0.05,
+    "cache_write_usd_per_million": 1.00}}
+```
+
 | Other field | Default |
 | --- | --- |
 | `policy` | None: every call asks; rules for `shell`, `mcp`, and `agent` (see [Policy and execution](#policy-and-execution)) |
 | `agents` | None: the profiles this one may start with the `agent` tool (see [Sub-agents](#sub-agents)) |
 | `max_running_agents` | 4 (max 64): the children a profile may have running at once |
+| `hidden` | Off; on, the profile is left out of the `:profile` list, its Tab completion, and the UI's own pick, unless it is the current one; naming it still works |
 | `cwd` | Where a new session's commands run: where lh starts |
 | `environment` | `["/bin/bash", "-c"]`: what commands run through (see [Environment](#environment)) |
 | `instructions` | The system message: these files, joined byte for byte; built in: [instructions](src/prompts/instructions.md) |

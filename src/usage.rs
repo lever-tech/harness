@@ -1,5 +1,6 @@
 //! Token counts as providers report them, their totals, and a local cost
 //! estimate. Never a bill.
+use crate::config::Int;
 use crate::error::{Error, Result};
 use crate::wire::CacheTtl;
 use serde::{Deserialize, Serialize};
@@ -77,12 +78,14 @@ impl Usage {
         };
         Ok(usage.sanitize())
     }
-    /// This response's cost at local rates. `None` when a reported cache
-    /// component has no rate, so a missing price is never counted as zero.
+    /// This response's cost at local rates, those of its prompt's size.
+    /// `None` when a reported cache component has no rate, so a missing price
+    /// is never counted as zero.
     /// With a `ttl`, the write rate is that TTL's, so writes of another TTL,
     /// or of one not reported, are unknown too.
     pub fn estimate(&self, cost: &Cost, ttl: Option<CacheTtl>) -> Option<f64> {
         let (prompt, write) = (self.prompt_tokens, self.cache_write_tokens.unwrap_or(0));
+        let cost = cost.rates(prompt);
         let hour = match ttl {
             Some(CacheTtl::OneHour) => write,
             _ => 0,
@@ -358,8 +361,39 @@ pub struct Cost {
     pub cache_read_usd_per_million: Option<f64>,
     #[serde(default)]
     pub cache_write_usd_per_million: Option<f64>,
+    #[serde(default)]
+    pub above: Option<Above>,
+}
+/// The rates of a request whose prompt has more than `tokens` tokens: they
+/// price the whole request, and none is taken from the base rates.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Above {
+    pub tokens: Int<1, 1_000_000_000>,
+    pub input_usd_per_million: f64,
+    pub output_usd_per_million: f64,
+    #[serde(default)]
+    pub cache_read_usd_per_million: Option<f64>,
+    #[serde(default)]
+    pub cache_write_usd_per_million: Option<f64>,
 }
 impl Cost {
+    /// The rates that price a request of `prompt_tokens`, with no tier.
+    pub fn rates(&self, prompt_tokens: u64) -> Self {
+        match self.above {
+            Some(above) if prompt_tokens > u64::from(above.tokens.0) => Self {
+                input_usd_per_million: above.input_usd_per_million,
+                output_usd_per_million: above.output_usd_per_million,
+                cache_read_usd_per_million: above.cache_read_usd_per_million,
+                cache_write_usd_per_million: above.cache_write_usd_per_million,
+                above: None,
+            },
+            _ => Self {
+                above: None,
+                ..*self
+            },
+        }
+    }
     pub fn valid(&self) -> bool {
         let valid = |rate: f64| rate.is_finite() && (0.0..=MAX_RATE).contains(&rate);
         let rates = [
@@ -368,7 +402,9 @@ impl Cost {
             self.cache_read_usd_per_million,
             self.cache_write_usd_per_million,
         ];
-        rates.into_iter().flatten().all(valid)
+        // The largest prompt is priced at `above`'s rates.
+        let above = self.above.is_none_or(|_| self.rates(u64::MAX).valid());
+        rates.into_iter().flatten().all(valid) && above
     }
 }
 const MAX_RATE: f64 = 1_000_000.0;
@@ -402,6 +438,7 @@ mod tests {
             output_usd_per_million: 2.0,
             cache_read_usd_per_million: Some(0.1),
             cache_write_usd_per_million: Some(1.25),
+            above: None,
         };
         let usage = |prompt, completion, cached, write| Usage {
             prompt_tokens: prompt,
@@ -431,6 +468,59 @@ mod tests {
         let inconsistent = usage(10, 1, Some(6), Some(6)).sanitize();
         assert_eq!(inconsistent.cached_tokens, None);
         assert_eq!(inconsistent.cache_write_tokens, None);
+    }
+
+    #[test]
+    fn a_prompt_past_the_tier_prices_the_whole_request_at_its_rates() {
+        let above = Above {
+            tokens: Int(100),
+            input_usd_per_million: 5.0,
+            output_usd_per_million: 25.0,
+            cache_read_usd_per_million: Some(0.5),
+            cache_write_usd_per_million: None,
+        };
+        let cost = Cost {
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 5.0,
+            cache_read_usd_per_million: Some(0.1),
+            cache_write_usd_per_million: Some(2.0),
+            above: Some(above),
+        };
+        let usage = |prompt, cached, write| Usage {
+            prompt_tokens: prompt,
+            completion_tokens: 10,
+            cached_tokens: cached,
+            cache_write_tokens: write,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+        };
+        // Below and at the threshold, the base rates; past it, `above`'s.
+        let base = |prompt: u64| (prompt as f64 + 50.0) / 1_000_000.0;
+        assert_eq!(usage(99, None, None).estimate(&cost, None), Some(base(99)));
+        assert_eq!(
+            usage(100, None, None).estimate(&cost, None),
+            Some(base(100))
+        );
+        // 61 uncached * 5 + 40 read * 0.5 + 10 out * 25: cache reads count
+        // toward the prompt's size.
+        let past = (305.0 + 20.0 + 250.0) / 1_000_000.0;
+        assert_eq!(usage(101, Some(40), None).estimate(&cost, None), Some(past));
+        // `above` has no write rate, and none comes from the base.
+        assert_eq!(
+            usage(100, None, Some(1)).estimate(&cost, None),
+            Some(151.0 / 1_000_000.0)
+        );
+        assert_eq!(usage(101, None, Some(1)).estimate(&cost, None), None);
+        // `above` has no read rate either, and none comes from the base.
+        let no_read = Cost {
+            above: Some(Above {
+                cache_read_usd_per_million: None,
+                ..above
+            }),
+            ..cost
+        };
+        assert_eq!(usage(101, Some(40), None).estimate(&no_read, None), None);
     }
 
     #[test]
@@ -540,6 +630,7 @@ mod tests {
             output_usd_per_million: 2.0,
             cache_read_usd_per_million: Some(0.1),
             cache_write_usd_per_million: Some(2.0),
+            above: None,
         };
         // 10 uncached * 1 + 900 read * 0.1 + 90 write * 2 + 5 out * 2.
         let expected = (10.0 + 90.0 + 180.0 + 10.0) / 1_000_000.0;
