@@ -99,17 +99,6 @@ pub fn tokens(tokens: u64) -> String {
         format!("{value:.0}k")
     }
 }
-/// Dollars: in cents from a cent (`$0.12`, `$3.40`), else to three
-/// significant digits (`$0.00583`, `$0.0004`), so a small cost keeps its size.
-pub fn dollars(cost: f64) -> String {
-    // From here, three digits round to a cent.
-    if cost >= 0.009995 || cost <= 0.0 {
-        return format!("${cost:.2}");
-    }
-    let decimals = (2 - cost.log10().floor() as i32) as usize;
-    let text = format!("{cost:.decimals$}");
-    format!("${}", text.trim_end_matches('0'))
-}
 /// The day a session began, `2026-10-04`, in the local time zone, the one
 /// the user reads dates in; `?` for a session from before its record existed,
 /// or a time too far out to hold a date.
@@ -233,24 +222,5 @@ mod tests {
         }
         assert_eq!(plural(1, "line"), "1 line");
         assert_eq!(plural(0, "line"), "0 lines");
-    }
-
-    #[test]
-    fn costs_show_cents_from_a_cent_and_three_digits_below() {
-        let costs = [
-            (0.0, "$0.00"),
-            (0.0000123, "$0.0000123"),
-            (0.0004, "$0.0004"),
-            (0.0024, "$0.0024"),
-            (0.005832, "$0.00583"),
-            (0.009994, "$0.00999"),
-            (0.009996, "$0.01"),
-            (0.1234, "$0.12"),
-            (0.1, "$0.10"),
-            (12.346, "$12.35"),
-        ];
-        for (cost, text) in costs {
-            assert_eq!(dollars(cost), text, "{cost}");
-        }
     }
 }

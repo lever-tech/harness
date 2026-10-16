@@ -45,6 +45,24 @@ impl Head {
             .filter(move |(n, _)| n == name)
             .map(|(_, v)| v.as_slice())
     }
+    /// `retry-after` in seconds; the date form is ignored. A number too large
+    /// for a u64 saturates: it is still a very long wait.
+    pub fn retry_after(&self) -> Option<u64> {
+        let digits = self.values("retry-after").next()?;
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let text = std::str::from_utf8(digits).ok()?;
+        Some(text.parse().unwrap_or(u64::MAX))
+    }
+    /// `request-id`, the provider's name for the request, if it is a plain
+    /// token of at most 128 bytes.
+    pub fn request_id(&self) -> Option<String> {
+        let value = self.values("request-id").next()?;
+        let plain = |b: &u8| b.is_ascii_alphanumeric() || b"-_.:".contains(b);
+        let valid = !value.is_empty() && value.len() <= 128 && value.iter().all(plain);
+        valid.then(|| String::from_utf8_lossy(value).into_owned())
+    }
     /// How the body ends. Conflicting or unknown framing is a failure.
     pub fn framing(&self) -> Result<Framing> {
         let lengths: Vec<_> = self.values("content-length").collect();
@@ -287,6 +305,31 @@ mod tests {
         let many = |count| format!("HTTP/1.1 200 OK\r\n{}\r\n", "x: y\r\n".repeat(count));
         assert_eq!(parse(&many(64)).unwrap().headers.len(), 64);
         assert_eq!(parse(&many(65)).err(), Some(failed()));
+    }
+
+    #[test]
+    fn a_wait_in_seconds_and_a_plain_request_id_are_read() {
+        let head = |line: &str| parse(&format!("HTTP/1.1 429 Slow\r\n{line}\r\n\r\n")).unwrap();
+        assert_eq!(head("Retry-After: 30").retry_after(), Some(30));
+        assert_eq!(head("retry-after: 0").retry_after(), Some(0));
+        let huge = "Retry-After: 99999999999999999999999";
+        assert_eq!(head(huge).retry_after(), Some(u64::MAX));
+        for value in ["-1", "1.5", "0x1", "", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            let line = format!("retry-after: {value}");
+            assert_eq!(head(&line).retry_after(), None, "{value}");
+        }
+        let id = head("Request-Id: req_011CX-a.b:c").request_id();
+        assert_eq!(id.as_deref(), Some("req_011CX-a.b:c"));
+        let long = format!("request-id: {}", "a".repeat(129));
+        for line in [
+            "request-id: a b",
+            "request-id: a/b",
+            "x-request-id: a",
+            &long,
+        ] {
+            assert_eq!(head(line).request_id(), None, "{line}");
+        }
+        assert_eq!(head("x: y").request_id(), None);
     }
 
     #[test]

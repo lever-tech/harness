@@ -28,40 +28,140 @@ fn sent(peer: Peer) -> Value {
 }
 
 #[test]
-fn init_writes_an_ask_only_starter_and_never_overwrites() {
+fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
     let tmp = support::tempdir();
     let dir = tmp.path().join("config/lh");
-    let init = || output(lh(tmp.path()).arg("init"));
-    let first = init();
+    let config = dir.join("config.json");
+    let init = |force: bool| {
+        let mut command = lh(tmp.path());
+        command.arg("init");
+        if force {
+            command.arg("--force");
+        }
+        output(&mut command)
+    };
+    let first = init(false);
     support::succeeded(&first);
-    assert!(String::from_utf8_lossy(&first.stdout).contains("api_key_command"));
-    let written = fs::read(dir.join("config.json")).unwrap();
-    let mode = fs::metadata(dir.join("config.json"))
-        .unwrap()
-        .permissions()
-        .mode();
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(stdout.contains("api_key_command"), "{stdout}");
+    let written = fs::read(&config).unwrap();
+    let mode = fs::metadata(&config).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    // The config is the only file: its rules are empty, so everything asks.
-    let names: Vec<_> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(names, ["config.json"]);
+    // The config and the prompts it names; its rules are empty, so
+    // everything asks.
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = (fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&dir), ["config.json", "prompts"]);
+    assert_eq!(
+        names(&dir.join("prompts")),
+        [
+            "agent.md",
+            "compact.md",
+            "instructions.md",
+            "mcp.md",
+            "resume.md",
+            "shell.md"
+        ]
+    );
+    assert_eq!(stdout.matches("Wrote ").count(), 7, "{stdout}");
     let policy = output(lh(tmp.path()).args([
         "policy",
         "check",
         "--config",
         "config/lh/config.json",
-        "--command",
+        "shell",
         "pwd",
     ]));
     assert_eq!(policy.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&policy.stdout).contains(r#""decision":"ask""#));
+    // Each field, and where it comes from.
+    let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
+    support::succeeded(&show);
+    let shown = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        shown.starts_with("// profile \"openrouter\" of "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(r#"  "model": "anthropic/claude-opus-5.5", // profile"#),
+        "{shown}"
+    );
+    assert!(shown.contains(r#"  "policy": {}, // file"#), "{shown}");
 
-    let second = init();
+    // Again, nothing changes; a changed file stays unless forced.
+    let again = init(false);
+    support::succeeded(&again);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("is the default already"));
+    fs::write(&config, "{}").unwrap();
+    let second = init(false);
     assert_eq!(second.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&second.stderr).contains("PathAlreadyExists"));
-    assert_eq!(fs::read(dir.join("config.json")).unwrap(), written);
+    assert_eq!(fs::read(&config).unwrap(), b"{}");
+    // Forced, the old file is kept beside it, once.
+    support::succeeded(&init(true));
+    assert_eq!(fs::read(&config).unwrap(), written);
+    assert_eq!(fs::read(dir.join("config.json.old")).unwrap(), b"{}");
+    fs::write(&config, "{ }").unwrap();
+    let kept = init(true);
+    assert_eq!(kept.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&kept.stderr).contains("PathAlreadyExists"));
+    assert_eq!(fs::read(dir.join("config.json.old")).unwrap(), b"{}");
+}
+
+#[test]
+fn auth_finds_its_login_and_config_without_paths() {
+    let tmp = support::tempdir();
+    // A saved login where `auth login` puts it without `--auth-dir`.
+    let dir = tmp.path().join("state/lh/chatgpt");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    // Never expires, so `auth token` never refreshes: a refresh is a network call.
+    let login = json!({"version":1,"state":"ready","access_token":"synthetic-access",
+        "refresh_token":"synthetic-refresh","account_id":"fixture","expires_at":u64::MAX});
+    for (name, bytes) in [
+        ("lock", Vec::new()),
+        ("credentials.json", login.to_string().into()),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // No config yet: a token still needs no CA or proxy. With no HOME or XDG
+    // variables at all, `--auth-dir` alone is enough.
+    let token = output(lh(tmp.path()).args(["auth", "token"]));
+    support::succeeded(&token);
+    assert_eq!(token.stdout, b"synthetic-access\n");
+    let token = output(
+        lh(tmp.path())
+            .env_clear()
+            .args(["auth", "token", "--auth-dir"])
+            .arg(&dir),
+    );
+    support::succeeded(&token);
+    assert_eq!(token.stdout, b"synthetic-access\n");
+    // The default config's CA applies without `--config`: one that is not a
+    // certificate stops the login before any request. The login directory is
+    // a regular file, so a client that did start would stop at creating it,
+    // before the device request.
+    let config = tmp.path().join("config/lh");
+    fs::create_dir_all(&config).unwrap();
+    write(
+        &config.join("config.json"),
+        json!({"ca_file":"ca.pem","profiles":{}}),
+    );
+    fs::write(config.join("ca.pem"), "not a certificate").unwrap();
+    let ca = config.join("ca.pem");
+    let login = output(
+        lh(tmp.path())
+            .args(["auth", "login", "--auth-dir"])
+            .arg(&ca),
+    );
+    assert_eq!(login.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&login.stderr).contains("InvalidCertificate"));
 }
 
 #[test]

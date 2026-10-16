@@ -1,10 +1,10 @@
 //! A failure is a stable name plus the facts that locate its cause: the path,
 //! the configuration field, the line, the system's error. Facts are typed, so
 //! no response body, URL, or credential can ride along; text from outside
-//! appears in two places only. A file the user writes (the config) may
+//! appears in three places only. A file the user writes (the config) may
 //! show its parser's reason and the line it failed on (`json::document`), and
-//! a failed request the provider's own `error.message`, bounded to one line
-//! (see `turn::model`).
+//! a failed request the provider's own `error.message`, bounded to one line,
+//! and its request ID, a plain token (see `turn::model`).
 use std::{
     fmt::{self, Write},
     io,
@@ -40,8 +40,9 @@ pub enum Fact {
     /// An HTTP status.
     Status(u16),
     /// Any other detail, labelled: a child's `exit` code; the `host` as
-    /// `host:port`, never a URL, since a path or query can hold a key; or
-    /// the step that failed, `while` loading the configuration.
+    /// `host:port`, never a URL, since a path or query can hold a key; the
+    /// step that failed, `while` loading the configuration; or the
+    /// provider's `request id`, a plain token of outside text.
     Detail(&'static str, String),
     /// The session, at this directory, holds files the user may remove.
     Files(PathBuf),

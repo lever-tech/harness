@@ -20,9 +20,10 @@ use crate::{
     error::{Error, Fact, Result, home},
     executor,
     file::{self, Directory},
+    mcp::Servers,
     media::{self, Media},
     queue::Queue,
-    session::{self, Entry, Record, Settings},
+    session::{self, Entry, Frame, History, Record, Settings},
     turn::{self, Task},
     wire::Effort,
 };
@@ -47,7 +48,7 @@ const CTRL_C: Key = Key {
     ..Key::new(Code::Char('c'))
 };
 
-fn meta(cfg: &Config, name: Option<&str>) -> Meta {
+fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta {
     let mut head = vec![cfg.name.clone()];
     if let Some(effort) = cfg
         .profile
@@ -63,19 +64,62 @@ fn meta(cfg: &Config, name: Option<&str>) -> Meta {
         // One status part: spaces, not the ` · ` between parts.
         head: head.join(" "),
         context_tokens: cfg.profile.context_tokens.map(|n| n.0.into()),
-        cost: cfg.profile.cost,
         http: cfg.file.allow_http,
-        snippets: cfg.file.snippets.clone().unwrap_or_default(),
+        snippets: cfg.file.snippets.clone(),
         cwd: cfg.cwd.clone(),
         home: std::env::var_os("HOME").map(PathBuf::from),
         described: cfg.file.command_descriptions,
+        notify: cfg.file.notify,
+        id: session_id(sessions, path),
+        // Set by tmux itself in every pane it runs.
+        tmux: std::env::var_os("TMUX").is_some(),
     }
 }
 
+/// A path for a new session under `sessions`, with an id no session there
+/// has. The first turn creates it; if another lh writes its log first, that
+/// turn fails with SessionChanged and writes nothing.
 fn fresh(sessions: &Path) -> Result<PathBuf> {
     crate::file::create_dir(sessions)?;
     crate::file::Directory::open(sessions)?;
-    Ok(sessions.join(crate::file::random()?))
+    // Unbounded: a draw collides with chance n/2^40 for n sessions.
+    loop {
+        let path = sessions.join(session::new_id()?);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(Error::from(error).path(&path)),
+            Ok(_) => {}
+        }
+    }
+}
+
+/// What the user changed here in what the model sees, still to be recorded:
+/// the whole frame the config makes, or only its effort or instructions over
+/// the newest frame in the log, so what another view recorded stays.
+#[derive(Default)]
+struct Reframe {
+    whole: bool,
+    effort: Option<Effort>,
+    instructions: Option<String>,
+}
+impl Reframe {
+    fn pending(&self) -> bool {
+        self.whole || self.effort.is_some() || self.instructions.is_some()
+    }
+    /// The frame to record over `history`, with `cfg` for a whole one.
+    fn frame(&self, cfg: &Config, history: &History) -> Frame {
+        let mut frame = match (&history.frame, self.whole) {
+            (Some(frame), false) => frame.clone(),
+            _ => turn::frame(cfg, &history.messages),
+        };
+        if let Some(effort) = self.effort {
+            frame.effort = Some(effort);
+        }
+        if let Some(instructions) = &self.instructions {
+            frame.instructions.clone_from(instructions);
+        }
+        frame
+    }
 }
 
 /// A session checked and read, ready to become the current one.
@@ -84,6 +128,7 @@ struct Opened {
     path: PathBuf,
     existing: bool,
     history: session::History,
+    follow: session::Follow,
     name: Option<String>,
 }
 
@@ -91,15 +136,31 @@ struct Ui<'a> {
     cfg: Config,
     config_path: &'a Path,
     sessions: &'a Path,
-    /// The session's name. Like the directory, profile, and effort, it is
-    /// a setting: recorded in the log, never sent.
+    /// The session's name. Like the profile and effort, it is a setting:
+    /// recorded in the log, never sent.
     name: Option<String>,
-    /// The settings the log holds last, so an unchanged one is not written.
+    /// The settings as last recorded or taken from the log: what differs
+    /// now is the user's change here, still to be recorded.
     settled: Option<Settings>,
+    /// What the user changed here in the frame, still to be recorded.
+    reframe: Reframe,
+    /// Instructions edited with Esc, here or in another view: this
+    /// session's own until it applies the config or another opens.
+    instructions: Option<String>,
     path: PathBuf,
+    /// How far this view has read the log, to show what other views of the
+    /// session add to it. Kept when a read fails, so a prompt is still
+    /// checked against what was seen.
+    follow: Option<session::Follow>,
+    /// The log could not be read whole. Noted once; reads go on each tick.
+    lost: bool,
     listing: Vec<session::Listing>,
     state: State,
     worker: Option<Worker>,
+    /// The MCP servers this session's turns started; they run until another
+    /// session opens or lh exits. After `worker`, so its thread lets go of
+    /// them first.
+    servers: Arc<Servers>,
     /// Prompts sent while a turn runs, shared with its thread.
     queue: Arc<Queue>,
     /// The first `open` is the startup line on stdout; later ones are notes.
@@ -177,9 +238,16 @@ fn attach(
     stored.map_err(|error| format!("{path}: {} while storing it", error.name()))?;
     Ok(media)
 }
-/// A session id as notes and lists show it; the full one resumes it.
-fn short(id: &str) -> String {
-    id.chars().take(8).collect()
+/// `note`, then what it does to the provider's cache, if anything.
+fn noted(note: String, cache: Option<String>) -> String {
+    match cache {
+        Some(cache) => format!("{note}; {cache}"),
+        None => note,
+    }
+}
+/// The id of the session at `path`, as the startup line and the notes show it.
+fn session_id(sessions: &Path, path: &Path) -> String {
+    session::id(sessions, path)
 }
 /// Quote a word for a POSIX shell unless it is plainly safe.
 pub(crate) fn quote(word: &str) -> String {
@@ -199,10 +267,15 @@ impl<'a> Ui<'a> {
             sessions,
             name: None,
             settled: None,
+            reframe: Reframe::default(),
+            instructions: None,
             path: PathBuf::new(),
+            follow: None,
+            lost: false,
             listing: Vec::new(),
             state: State::new(Meta::default(), clock.clone()),
             worker: None,
+            servers: Arc::new(Servers::new(clock.clone())),
             queue: Arc::new(Queue::default()),
             opened: false,
             clock,
@@ -216,10 +289,7 @@ impl<'a> Ui<'a> {
             let config = self.config_path.to_string_lossy();
             words.push(format!("--config {}", quote(&config)));
         }
-        let session = match self.path.strip_prefix(self.sessions) {
-            Ok(id) if id.components().count() == 1 => id.to_string_lossy(),
-            _ => self.path.to_string_lossy(),
-        };
+        let session = session::argument(Some(self.sessions), &self.path);
         words.push(format!("--session {}", quote(&session)));
         words.join(" ")
     }
@@ -240,6 +310,7 @@ impl<'a> Ui<'a> {
         loop {
             cancel::check(&cancel::CANCELLED)?;
             dirty |= self.drain(term)?;
+            dirty |= self.follow();
             dirty |= term.resized()?;
             let now = (self.state.since).map(|since| self.clock.since(since).as_secs());
             dirty |= std::mem::replace(&mut tick, now) != now;
@@ -279,10 +350,13 @@ impl<'a> Ui<'a> {
                         self.state.prompt.set(text);
                     }
                 },
-                None => {
-                    self.state.send(&text);
-                    self.start(Task::Prompt(text))?;
-                }
+                None => match self.start(Task::Prompt(text.clone())) {
+                    Ok(()) => self.state.send(&text),
+                    Err(error) => {
+                        self.state.fail(&error);
+                        self.state.prompt.set(text);
+                    }
+                },
             },
             Action::Run(command) => return Ok(self.run(command, term)),
             Action::Edit => self.edit(term),
@@ -295,14 +369,14 @@ impl<'a> Ui<'a> {
         }
         Ok(false)
     }
-    /// What the executable snippet at `path` prints: run as a shell call is,
-    /// in the working directory with the tools' environment and time limit.
+    /// What the executable snippet at `path` prints: run locally, never
+    /// through the environment, in the working directory with the commands'
+    /// variables and time limit.
     /// A turn goes on meanwhile; Ctrl-C stops the snippet.
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
         let mut command = std::process::Command::new(path);
         command.current_dir(&self.cfg.cwd).env_clear();
-        let paths = (self.path.as_path(), self.config_path);
-        command.envs(turn::environment(std::env::vars_os(), paths, None));
+        command.envs(turn::scrub(std::env::vars_os(), &[], None));
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
         self.state.message = "running the snippet; Ctrl-C stops it".into();
@@ -325,18 +399,43 @@ impl<'a> Ui<'a> {
         })
     }
     fn start(&mut self, task: Task) -> Result<()> {
+        self.refresh();
+        let seen = self.follow.as_ref().map(|follow| follow.bytes);
         let worker = Worker::start(
             self.cfg.clone(),
             self.path.clone(),
+            self.sessions.to_owned(),
+            seen,
             self.name.clone(),
             task,
             Arc::clone(&self.queue),
-            self.clock.clone(),
+            (Arc::clone(&self.servers), self.clock.clone()),
         )?;
         self.state.activity = Some("working");
         self.state.since = Some(worker.started);
         self.worker = Some(worker);
         Ok(())
+    }
+    /// Read the config again before a turn: what it says applies at once,
+    /// but for the frame, which stays the session's until applied. One that
+    /// cannot be read, or no longer fits the session, leaves the last.
+    fn refresh(&mut self) {
+        let header = turn::header(&self.cfg);
+        let fresh = Config::load(self.config_path, Some(&self.cfg.name))
+            .and_then(|cfg| turn::continued(cfg, &header, self.cfg.effort));
+        match fresh {
+            Ok(mut fresh) => {
+                if let Some(instructions) = &self.instructions {
+                    fresh.prompts.instructions.clone_from(instructions);
+                }
+                self.cfg = fresh;
+            }
+            Err(error) => {
+                let name = error.name();
+                self.state
+                    .note(&format!("config not read, the last stays: {name}"));
+            }
+        }
     }
     fn cancel(&mut self) {
         if let Some(worker) = &mut self.worker {
@@ -355,30 +454,34 @@ impl<'a> Ui<'a> {
         for _ in 0..64 {
             match active.next() {
                 Ok(Message::Event(event)) => {
-                    if let turn::Event::Record(Record::Started { settings, .. }) = &event {
+                    if let turn::Event::Record(Record::Settings(settings)) = &event {
                         self.settled = Some(settings.clone());
                     }
                     self.state.update(event)
                 }
-                Ok(Message::Approval(request, reply)) => {
+                Ok(Message::Approval(request, child, why, reply)) => {
                     if active.stopped() {
                         continue;
                     }
-                    if self.state.asking() {
-                        return Err(Error::new("InvalidApproval"));
-                    }
-                    if active.discard_input(&mut term.keys)? {
+                    // Input before the first question is not an answer to it.
+                    if !self.state.asking() && active.discard_input(&mut term.keys)? {
                         self.state.message = "input flood before approval".into();
                     }
                     if active.stopped() {
                         self.state.activity = Some("cancelling");
                         continue;
                     }
-                    self.state.ask(&request, reply, self.clock.now());
+                    let child = child.as_deref();
+                    self.state
+                        .ask(&request, child, &why, reply, self.clock.now());
                 }
-                Ok(Message::Finished(result)) => {
+                Ok(Message::Finished(result, seen, children)) => {
                     self.worker = None;
+                    if let (Some(follow), Some(seen)) = (&mut self.follow, seen) {
+                        follow.bytes = seen;
+                    }
                     self.state.finished(&result);
+                    self.state.children = children;
                     // A turn that ended before taking them gives the prompts
                     // back, so nothing typed is lost.
                     self.state.returned(self.queue.take());
@@ -404,7 +507,7 @@ impl<'a> Ui<'a> {
         if let Err(error) = self.command(command, term) {
             self.state.fail(&error);
         }
-        self.state.meta = meta(&self.cfg, self.name.as_deref());
+        self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
         term.colors = self.cfg.file.colors;
         false
     }
@@ -430,9 +533,8 @@ impl<'a> Ui<'a> {
             // The rest change the session, which a turn holds.
             _ if self.worker.is_some() => return Err(Error::new("Busy")),
             ("new", name) => self.new_session(name)?,
-            ("cd", Some(dir)) => self.change_dir(&dir)?,
             ("profile", Some(name)) => self.switch(&name)?,
-            ("resume", Some(_)) => self.resume(number.unwrap_or(0))?,
+            ("resume", Some(arg)) => self.resume(&arg)?,
             ("rewind", _) => self.rewind(number.unwrap_or(1))?,
             ("compact", text) => {
                 // Like every command, not echoed: the turn shows its note.
@@ -443,13 +545,30 @@ impl<'a> Ui<'a> {
         }
         Ok(())
     }
+    /// The profiles, each marked with what switching to it does to this
+    /// session: keeps the provider's cache, re-reads the conversation, or
+    /// starts a new session.
     fn profiles(&mut self) {
         // Hand-added profiles appear without a restart.
-        if let Ok(fresh) = Config::load(self.config_path, Some(&self.cfg.name)) {
-            self.cfg.profiles = fresh.profiles;
+        if let Ok(names) = Config::names(self.config_path) {
+            self.cfg.profiles = names;
         }
-        for name in &self.cfg.profiles {
-            self.state.item(*name == self.cfg.name, name);
+        let history = session::history(&self.path, &turn::header(&self.cfg), &cancel::CANCELLED);
+        for name in self.cfg.profiles.clone() {
+            let mark = match (self.next(&name), &history) {
+                (Err(error), _) => error.name().to_owned(),
+                (Ok((next, _)), _) if !self.continues(&next) => "new session".into(),
+                (Ok((next, _)), Ok(history)) => {
+                    turn::note(&next, history).unwrap_or("keeps cache".into())
+                }
+                // No session yet: nothing to keep.
+                (Ok(_), Err(_)) => String::new(),
+            };
+            let text = match mark.is_empty() {
+                true => name.clone(),
+                false => format!("{name} · {mark}"),
+            };
+            self.state.item(name == self.cfg.name, &text);
         }
     }
     fn efforts(&mut self) {
@@ -460,9 +579,18 @@ impl<'a> Ui<'a> {
     }
     fn set_effort(&mut self, value: &str) -> Result<()> {
         let effort = Effort::parse(value).ok_or(Error::new("InvalidEffort"))?;
-        self.cfg.set_effort(effort)?;
+        let mut next = self.cfg.clone();
+        next.set_effort(effort)?;
+        let change = Reframe {
+            effort: Some(effort),
+            ..Reframe::default()
+        };
+        let cache = self.change(&change);
+        self.cfg = next;
+        self.reframe.effort = Some(effort);
         self.settle();
-        self.state.note(&format!("effort {}", effort.label()));
+        self.state
+            .note(&noted(format!("effort {}", effort.label()), cache));
         Ok(())
     }
     /// Name the session. It is a setting, so a rename changes no
@@ -487,37 +615,195 @@ impl<'a> Ui<'a> {
     fn settings(&self) -> Settings {
         Settings {
             name: self.name.clone(),
-            cwd: self.cfg.cwd.clone(),
             profile: self.cfg.name.clone(),
             effort: self.cfg.effort,
         }
     }
-    /// Record the settings in the log, if they changed. A running turn
-    /// records them as it ends, and a session not created yet with its first
-    /// turn. A log that cannot take them does not stop the command; the
-    /// status line says why.
+    /// Record the settings the user changed here, if any, and the frame
+    /// when the user changed what the model sees; another view's changes in
+    /// the log stay. A running turn records them as it ends, and a session
+    /// not created yet with its first turn. A log that cannot take them does
+    /// not stop the command; the status line says why.
     fn settle(&mut self) {
         let settings = self.settings();
-        if self.worker.is_some() || !self.path.exists() || self.settled.as_ref() == Some(&settings)
+        if self.worker.is_some()
+            || !self.path.exists()
+            || (self.settled.as_ref() == Some(&settings) && !self.reframe.pending())
         {
             return;
         }
         let header = turn::header(&self.cfg);
-        let flag = &cancel::CANCELLED;
-        match header.and_then(|h| session::settle(&self.path, &h, settings.clone(), flag)) {
-            Ok(()) => self.settled = Some(settings),
+        let (cfg, reframe) = (&self.cfg, &self.reframe);
+        let build = |history: &History| reframe.frame(cfg, history);
+        let frame: Option<session::Framer<'_>> = reframe.pending().then_some(&build);
+        let (base, flag) = (self.settled.as_ref(), &cancel::CANCELLED);
+        match session::settle(&self.path, &header, base, &settings, frame, flag) {
+            Ok(written) => {
+                (self.settled, self.reframe) = (Some(settings), Reframe::default());
+                self.wrote(written);
+            }
             Err(error) => self.state.fail(&error),
         }
+    }
+    /// What applying `cfg` to this session does, in words; `None` when it
+    /// changes nothing, or there is no session yet.
+    fn cache(&self, cfg: &Config) -> Option<String> {
+        let header = turn::header(cfg);
+        let history = session::history(&self.path, &header, &cancel::CANCELLED).ok()?;
+        turn::note(cfg, &history)
+    }
+    /// What recording `reframe` does to this session, in words, priced at
+    /// this profile's rates; `None` when it changes nothing.
+    fn change(&self, reframe: &Reframe) -> Option<String> {
+        let header = turn::header(&self.cfg);
+        let history = session::history(&self.path, &header, &cancel::CANCELLED).ok()?;
+        let frame = reframe.frame(&self.cfg, &history);
+        turn::change(&history, &frame, turn::rates(&self.cfg, &frame.model))
+    }
+    /// This view wrote `range` of the log: following does not show it again.
+    fn wrote(&mut self, range: std::ops::Range<u64>) {
+        if let Some(follow) = &mut self.follow {
+            follow.wrote(range);
+        }
+    }
+    /// Show what other views of the session added to the log since this one
+    /// last read it, and take the settings they recorded. True if anything
+    /// changed. A turn of its own holds the log, so nothing else adds to it.
+    fn follow(&mut self) -> bool {
+        if self.worker.is_some() {
+            return false;
+        }
+        let Some(follow) = &mut self.follow else {
+            return false;
+        };
+        let records = match follow.read() {
+            Ok(Some(records)) => records,
+            // The log no longer goes on from what was read: read it whole.
+            Ok(None) => return self.reload(),
+            // A failed read is read whole once, then again on each tick
+            // until it reads.
+            Err(_) if self.lost => return false,
+            Err(_) => return self.reload(),
+        };
+        self.lost = false;
+        if records.is_empty() {
+            return false;
+        }
+        let settings = records.iter().rev().find_map(|record| match record {
+            Record::Settings(settings) => Some(settings.clone()),
+            _ => None,
+        });
+        let frame = records.iter().rev().find_map(|record| match record {
+            Record::Frame(frame) => Some(frame.clone()),
+            _ => None,
+        });
+        self.state.followed(records);
+        if let Some(settings) = settings {
+            self.take_settings(settings);
+        }
+        if let Some(frame) = frame {
+            self.take_frame(&frame);
+        }
+        true
+    }
+    /// Read the log whole again: it no longer goes on from what was read, or
+    /// it began elsewhere. One that cannot be read is noted once, and the
+    /// length read so far kept, so a prompt is still checked against it.
+    fn reload(&mut self) -> bool {
+        let header = turn::header(&self.cfg);
+        match session::follow(&self.path, &header, &cancel::CANCELLED) {
+            Ok((history, follow)) => {
+                if self.follow.as_ref().is_some_and(|follow| follow.bytes > 0) {
+                    self.state.note("the log changed; shown again");
+                }
+                self.state.replay(&history);
+                // Read here like the log itself; each child's is as bounded.
+                self.state.children = session::spent(&self.path, &cancel::CANCELLED);
+                self.follow = Some(follow);
+                self.lost = false;
+                if let Some(settings) = history.settings {
+                    self.take_settings(settings);
+                }
+                if let Some(frame) = &history.frame {
+                    self.take_frame(frame);
+                }
+                true
+            }
+            Err(error) => {
+                let changed = !self.lost;
+                if changed {
+                    self.state.fail(&error);
+                    self.state.note("the log can no longer be followed");
+                }
+                self.lost = true;
+                changed
+            }
+        }
+    }
+    /// Take the settings another view of the session recorded: its name,
+    /// profile, and effort. One this view cannot take is noted,
+    /// and its own kept, but not recorded: the user did not change it.
+    fn take_settings(&mut self, settings: Settings) {
+        if self.settled.as_ref() == Some(&settings) {
+            return;
+        }
+        if settings.name != self.name {
+            self.name = settings.name.clone();
+            match &self.name {
+                Some(name) => self.state.note(&format!("name {name}")),
+                None => self.state.note("name cleared"),
+            }
+        }
+        if settings.profile != self.cfg.name || settings.effort != self.cfg.effort {
+            let header = turn::header(&self.cfg);
+            let next = Config::load(self.config_path, Some(&settings.profile))
+                .and_then(|cfg| turn::continued(cfg, &header, settings.effort));
+            match next {
+                Ok(next) => {
+                    if next.name != self.cfg.name {
+                        self.state.note(&format!("profile {}", next.name));
+                    }
+                    if next.effort != self.cfg.effort {
+                        let effort = next.effort.unwrap_or(Effort::Default);
+                        self.state.note(&format!("effort {}", effort.label()));
+                    }
+                    self.cfg = next;
+                }
+                Err(error) => {
+                    let (profile, name) = (&settings.profile, error.name());
+                    self.state
+                        .note(&format!("profile {profile} not followed: {name}"));
+                }
+            }
+        }
+        self.settled = Some(self.settings());
+        self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
+    }
+    /// Take the instructions of a frame another view of the session
+    /// recorded: ones it edited with Esc are this session's here too, so a
+    /// turn here does not call them a config change.
+    fn take_frame(&mut self, frame: &Frame) {
+        let own = Config::load(self.config_path, Some(&self.cfg.name));
+        let own = own.map(|cfg| cfg.prompts.instructions);
+        self.instructions = match own {
+            Ok(own) if own == frame.instructions => None,
+            _ => Some(frame.instructions.clone()),
+        };
+        (self.cfg.prompts.instructions).clone_from(&frame.instructions);
     }
     /// Drop the last `count` prompts and what followed them: an edit, like
     /// one made with Esc. The first of them returns to the prompt.
     fn rewind(&mut self, count: usize) -> Result<()> {
         let nothing = || Error::new("NothingToRewind");
-        let header = turn::header(&self.cfg)?;
-        let history = match session::history(&self.path, &header, &cancel::CANCELLED) {
+        let header = turn::header(&self.cfg);
+        let (history, read) = match session::follow(&self.path, &header, &cancel::CANCELLED) {
             Err(error) if error.name() == "FileNotFound" => return Err(nothing()),
-            history => history?,
+            read => read?,
         };
+        // The prompts dropped are ones the user saw.
+        if self.follow.as_ref().map(|follow| follow.bytes) != Some(read.bytes) {
+            return Err(Error::new("SessionChanged"));
+        }
         let messages = &history.messages;
         let (index, prompt) = (messages.iter().enumerate())
             .filter(|(_, m)| m.typed())
@@ -525,7 +811,9 @@ impl<'a> Ui<'a> {
             .ok_or_else(nothing)?;
         let prompt = prompt.content.clone().unwrap_or_default();
         let entries = (0..index).map(Entry::Keep).collect();
-        session::edit(&self.path, &header, messages, entries, &cancel::CANCELLED)?;
+        let (_, written) =
+            session::edit(&self.path, &header, messages, entries, &cancel::CANCELLED)?;
+        self.wrote(written);
         self.state.rewound(count, prompt);
         Ok(())
     }
@@ -545,33 +833,39 @@ impl<'a> Ui<'a> {
         let pager = program(&["PAGER"], "less");
         self.lend(term, &pager, &temp.0, "PagerFailed")
     }
-    /// Re-read the configuration and adopt another profile. The working
-    /// directory stays with the session; a change of endpoint, model, or wire
-    /// starts a new one.
-    fn switch(&mut self, name: &str) -> Result<()> {
+    /// The configuration `:profile name` makes: the profile read anew, in
+    /// this directory, at this effort where it offers it; and the effort it
+    /// drops, if any.
+    fn next(&self, name: &str) -> Result<(Config, Option<Effort>)> {
         let mut next = Config::load(self.config_path, Some(name))?;
         next.cwd = self.cfg.cwd.clone();
-        crate::file::directory(&next.cwd)?;
         let effort = self.cfg.effort;
         let dropped = effort.filter(|effort| !next.efforts().contains(effort));
         if let (Some(effort), None) = (effort, dropped) {
             next.set_effort(effort)?;
         }
+        Ok((next, dropped))
+    }
+    /// Whether `next` can continue this session: the wire decodes every
+    /// message and the key belongs to its endpoint.
+    fn continues(&self, next: &Config) -> bool {
+        let (old, new) = (&self.cfg.profile, &next.profile);
+        old.endpoint == new.endpoint && old.wire == new.wire
+    }
+    /// Re-read the configuration and adopt a profile, the current one too:
+    /// its frame is recorded, so what the model sees follows it. The working
+    /// directory stays with the session; a change of endpoint or wire starts
+    /// a new one.
+    fn switch(&mut self, name: &str) -> Result<()> {
+        let (next, dropped) = self.next(name)?;
+        crate::file::directory(&next.cwd)?;
         // Everything that can fail comes before anything changes.
-        let talks = |cfg: &Config| {
-            (
-                cfg.profile.endpoint.clone(),
-                cfg.profile.model.clone(),
-                cfg.profile.wire,
-            )
-        };
-        let opened = if talks(&self.cfg) == talks(&next) {
-            // The session keeps its own instructions and shell.
-            next.continues = self.cfg.continues.clone();
-            None
+        let (opened, cache) = if self.continues(&next) {
+            (None, self.cache(&next))
         } else {
             // A name for the old session goes to the new one.
-            Some(self.prepare(next.clone(), fresh(self.sessions)?, self.name.clone())?)
+            let opened = self.prepare(next.clone(), fresh(self.sessions)?, self.name.clone())?;
+            (Some(opened), None)
         };
         // The cause first: the switch, then the new session it needs.
         if let Some(effort) = dropped {
@@ -579,10 +873,21 @@ impl<'a> Ui<'a> {
             self.state
                 .note(&format!("effort {label} not offered by {}", next.name));
         }
-        self.state.note(&format!("profile {}", next.name));
+        self.state
+            .note(&noted(format!("profile {}", next.name), cache));
+        if (self.instructions.as_ref()).is_some_and(|edited| *edited != next.prompts.instructions) {
+            self.state
+                .note("the instructions edited with Esc give way to the config's");
+        }
         match opened {
             Some(opened) => self.adopt(opened),
-            None => self.cfg = next,
+            None => {
+                let whole = Reframe {
+                    whole: true,
+                    ..Reframe::default()
+                };
+                (self.cfg, self.reframe, self.instructions) = (next, whole, None);
+            }
         }
         self.settle();
         Ok(())
@@ -596,34 +901,30 @@ impl<'a> Ui<'a> {
         self.settle();
         Ok(())
     }
-    /// The checks and reads of `open`; nothing is written. The session keeps
-    /// the header it opens with, so a later change to the config's
-    /// instructions or shell does not break it.
+    /// The checks and reads of `open`; nothing is written.
     fn prepare(&self, mut cfg: Config, path: PathBuf, name: Option<String>) -> Result<Opened> {
         let existing = match std::fs::symlink_metadata(&path) {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        let header = turn::header(&cfg)?;
-        let history = if existing {
-            let history = session::history(&path, &header, &cancel::CANCELLED)?;
-            cfg.cwd = history
-                .cwd()
-                .ok_or(Error::new("InvalidSession"))?
-                .to_owned();
+        let header = turn::header(&cfg);
+        let (history, follow) = if existing {
+            let (history, follow) = session::follow(&path, &header, &cancel::CANCELLED)?;
+            let recorded = history.header().ok_or(Error::new("InvalidSession"))?;
+            cfg.cwd = recorded.cwd.clone();
             let back = crate::file::directory(&cfg.cwd);
             back.map_err(|error| error.during("returning to the session's directory"))?;
-            history
+            (history, follow)
         } else {
-            session::History::default()
+            (session::History::default(), session::Follow::new(&path, 0))
         };
-        cfg.continues = Some(header);
         Ok(Opened {
             cfg,
             path,
             existing,
             history,
+            follow,
             name,
         })
     }
@@ -633,31 +934,52 @@ impl<'a> Ui<'a> {
             path,
             existing,
             history,
+            follow,
             name,
         } = opened;
         let recorded = history.settings.as_ref();
         self.name = name.or_else(|| recorded?.name.clone());
-        self.settled = history.settings.clone();
-        self.state.meta = meta(&cfg, self.name.as_deref());
+        // Opening changes neither the profile nor the frame, even where the
+        // config no longer has the profile the session used last.
+        self.settled = recorded.map(|recorded| Settings {
+            profile: cfg.name.clone(),
+            effort: cfg.effort,
+            ..recorded.clone()
+        });
+        if let Some(gone) = recorded.filter(|recorded| recorded.profile != cfg.name) {
+            let profile = &gone.profile;
+            self.state.note(&format!(
+                "profile {profile} is not in the config: the session keeps its frame \
+                 until `:profile NAME` applies one"
+            ));
+        }
+        (self.reframe, self.instructions) = (Reframe::default(), None);
+        self.state.meta = meta(&cfg, self.name.as_deref(), &path, self.sessions);
         self.state.replay(&history);
+        self.state.children = session::spent(&path, &cancel::CANCELLED);
+        self.follow = Some(follow);
+        // Servers log to their session's directory and keep what they were
+        // told: the next use starts them again for this one.
+        self.servers = Arc::new(Servers::new(self.clock.clone()));
         // The first open already printed this on stdout as the startup
         // line; a later one is a note, since the UI owns the screen by then.
         if std::mem::replace(&mut self.opened, true) {
             let new = if existing { "" } else { "new " };
-            let id = path.file_name().unwrap_or_default().to_string_lossy();
             let cwd = home(&cfg.cwd);
-            self.state
-                .note(&format!("{new}session {} · {cwd}", short(&id)));
+            (self.state).note(&format!(
+                "{new}session {} · {cwd}",
+                session_id(self.sessions, &path)
+            ));
         }
         (self.cfg, self.path) = (cfg, path);
     }
     /// This session's id, as the startup line and the notes show it.
     fn id(&self) -> String {
-        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-        short(&name)
+        session_id(self.sessions, &self.path)
     }
-    /// Start a session here, optionally named. Nothing is written yet, so
-    /// the name waits for the first turn, like `:name` before one.
+    /// Start a session here, optionally named, with this profile read anew.
+    /// Nothing is written yet, so the name waits for the first turn, like
+    /// `:name` before one.
     fn new_session(&mut self, name: Option<String>) -> Result<()> {
         if name
             .as_deref()
@@ -665,28 +987,8 @@ impl<'a> Ui<'a> {
         {
             return Err(Error::new("InvalidName"));
         }
-        // The same model; today's instructions and shell.
-        let mut cfg = self.cfg.clone();
-        cfg.continues = None;
+        let (cfg, _) = self.next(&self.cfg.name)?;
         self.open(cfg, fresh(self.sessions)?, name)
-    }
-    /// Change the working directory in place: later commands run here, and
-    /// `$./` paths start here. The session's identity and history are
-    /// unchanged, so the conversation goes on and the provider's cache still
-    /// matches. The session keeps the directory beside its log, so a resume
-    /// continues here; a new session starts where lh does. The path is parsed
-    /// like a `$` path -- `/`, `~/`, or `./`, folded -- and must be an
-    /// existing directory. The current directory itself is a quiet no-op.
-    fn change_dir(&mut self, arg: &str) -> Result<()> {
-        let path = snippet::path(arg, &self.state.meta)?.ok_or(Error::new("InvalidPath"))?;
-        crate::file::directory(&path)?;
-        if path == self.cfg.cwd {
-            return Ok(());
-        }
-        self.cfg.cwd = path;
-        self.settle();
-        self.state.note(&format!("cwd {}", home(&self.cfg.cwd)));
-        Ok(())
     }
     fn sessions(&mut self) -> Result<()> {
         let inventory = crate::file::missing(session::inventory(self.sessions, SESSION_LIMIT))?
@@ -696,15 +998,16 @@ impl<'a> Ui<'a> {
         }
         for (index, entry) in inventory.entries.iter().enumerate() {
             // The name it was given, its id, the day it began, where, and
-            // its model. A session never named shows `-`.
-            let name = entry.settings.as_ref().and_then(|s| s.name.as_deref());
+            // its profile. A session never named shows `-`.
+            let settings = entry.settings.as_ref();
+            let name = settings.and_then(|s| s.name.as_deref());
+            let profile = settings.map_or("-", |s| s.profile.as_str());
             let (name, date) = (name.unwrap_or("-"), line::date(entry.created_ms));
             let text = format!(
-                "{:>2}  {name}  {}  {date}  {}  {}",
+                "{:>2}  {name}  {}  {date}  {}  {profile}",
                 index + 1,
-                short(&entry.id),
+                entry.id,
                 home(&entry.cwd),
-                entry.model
             );
             self.state.item(entry.path == self.path, &text);
         }
@@ -722,15 +1025,27 @@ impl<'a> Ui<'a> {
         self.listing = inventory.entries;
         Ok(())
     }
-    fn resume(&mut self, number: usize) -> Result<()> {
-        let listing = number
-            .checked_sub(1)
-            .and_then(|index| self.listing.get(index))
-            .ok_or_else(|| {
-                let listed = self.listing.len().to_string();
-                Error::new("UnknownSession").with(Fact::Detail("listed", listed))
-            })?;
-        let path = listing.path.clone();
+    /// Open session N of the list, else the session with id `arg`. A row is
+    /// digits with no leading zero, so `01` is an id.
+    fn resume(&mut self, arg: &str) -> Result<()> {
+        let row = (arg.bytes().all(|b| b.is_ascii_digit()) && !arg.starts_with('0'))
+            .then(|| arg.parse::<usize>().ok())
+            .flatten();
+        let listed = row
+            .and_then(|row| row.checked_sub(1))
+            .and_then(|index| self.listing.get(index));
+        let path = match listed {
+            Some(listing) => listing.path.clone(),
+            None if !session::valid_id(arg) => return Err(Error::new("InvalidArgument")),
+            None => match session::find(self.sessions, arg) {
+                Some(path) => path,
+                None if row.is_some() => {
+                    let listed = self.listing.len().to_string();
+                    return Err(Error::new("UnknownSession").with(Fact::Detail("listed", listed)));
+                }
+                None => return Err(Error::new("UnknownSession").path(&self.sessions.join(arg))),
+            },
+        };
         let cfg = turn::resume(self.config_path, &path, None, false)?;
         let cfg = cfg.ok_or_else(|| Error::new("UnknownSession").path(&path))?;
         self.open(cfg, path, None)
@@ -752,7 +1067,7 @@ impl<'a> Ui<'a> {
     /// Reopens the text with the problem on top until it reads back. Text
     /// without blocks, or unchanged since the problem, is discarded.
     fn edit_conversation(&mut self, term: &mut Terminal) -> Result<()> {
-        let header = turn::header(&self.cfg)?;
+        let header = turn::header(&self.cfg);
         let history = session::history(&self.path, &header, &cancel::CANCELLED)?;
         let messages = &history.messages;
         let mut text = edit::render(messages, &self.state.prompt.text);
@@ -771,14 +1086,30 @@ impl<'a> Ui<'a> {
                 None => Ok((edit, None)),
                 Some(entries) => {
                     session::edit(&self.path, &header, messages, entries, &cancel::CANCELLED)
-                        .map(|history| (edit, Some(history)))
+                        .map(|edited| (edit, Some(edited)))
                         .map_err(|error| error.name().to_owned())
                 }
             });
             match applied {
-                Ok((edit, history)) => {
-                    if history.is_some() {
+                Ok((edit, edited)) => {
+                    if let Some((_, written)) = &edited {
+                        self.wrote(written.clone());
                         self.state.usage.last = None;
+                    }
+                    // New instructions are a new frame.
+                    let mut cache = None;
+                    if let Some(instructions) = edit.instructions.clone() {
+                        let change = Reframe {
+                            instructions: Some(instructions.clone()),
+                            ..Reframe::default()
+                        };
+                        cache = self.change(&change);
+                        self.cfg.prompts.instructions.clone_from(&instructions);
+                        self.instructions = Some(instructions.clone());
+                        self.reframe.instructions = Some(instructions);
+                        self.settle();
+                    }
+                    if edited.is_some() || edit.instructions.is_some() {
                         let counts = [
                             (edit.changed, "changed"),
                             (edit.added, "added"),
@@ -788,9 +1119,20 @@ impl<'a> Ui<'a> {
                             .filter(|(count, _)| *count > 0)
                             .map(|(count, what)| format!("{count} {what}"))
                             .collect();
-                        match counts.is_empty() {
-                            true => self.state.note("edited"),
-                            false => self.state.note(&format!("edited: {}", counts.join(", "))),
+                        let note = match counts.is_empty() {
+                            true => "edited".into(),
+                            false => format!("edited: {}", counts.join(", ")),
+                        };
+                        self.state.note(&noted(note, cache));
+                        // What the edit costs the replies after it.
+                        let dir = file::Directory::open(&self.path);
+                        let unsent = dir.and_then(|d| {
+                            let history =
+                                session::history(&self.path, &header, &cancel::CANCELLED)?;
+                            turn::unsent(&self.cfg, &history, &d, &self.path)
+                        });
+                        if let Ok(count) = unsent {
+                            self.state.unsent(count);
                         }
                     }
                     self.state.edited(edit.prompt);
@@ -835,20 +1177,24 @@ mod tests {
         assert_eq!(super::quote("my dir/it's"), r"'my dir/it'\''s'");
         assert_eq!(super::quote(""), "''");
     }
-    #[test]
-    fn an_added_file_is_read_from_the_working_directory_and_stored() {
-        use crate::media::{KINDS, Kind};
-        use std::fs;
+    /// A PNG of 2x1 pixels, as far as lh checks one.
+    fn png() -> Vec<u8> {
         let chunk = |kind: &[u8], data: &[u8]| {
             [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
         };
-        let png = [
+        [
             &b"\x89PNG\r\n\x1a\n"[..],
             &chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 8, 2, 0, 0, 0]),
             &chunk(b"IDAT", b"x"),
             &chunk(b"IEND", b""),
         ]
-        .concat();
+        .concat()
+    }
+    #[test]
+    fn an_added_file_is_read_from_the_working_directory_and_stored() {
+        use crate::media::{KINDS, Kind};
+        use std::fs;
+        let png = png();
         let tmp = crate::test_support::tempdir();
         let (cwd, session) = (tmp.path().join("work"), tmp.path().join("session"));
         for dir in [&cwd, &session] {
@@ -910,20 +1256,26 @@ mod tests {
         )
     }
     /// A config with profiles `fixture` (the default) and `other`, both at
-    /// `url`, and a `sub` directory. Returns the config and sessions paths.
-    fn setup(root: &Path, url: &str, snippets: &[PathBuf]) -> (PathBuf, PathBuf) {
+    /// `url`, `far` at another endpoint, and the fields in `extra`. Returns
+    /// the config and sessions paths.
+    fn setup(root: &Path, url: &str, extra: Value) -> (PathBuf, PathBuf) {
         let endpoint = format!("{url}/model");
-        let file = json!({
+        let rates = json!({"input_usd_per_million": 2.0, "output_usd_per_million": 10.0});
+        let mut file = json!({
             "default": "fixture",
             "profiles": {
                 "fixture": {"endpoint": endpoint, "model": "fixture", "reasoning_effort": "high",
                             "reasoning_efforts": ["default", "low", "high"]},
-                "other": {"endpoint": endpoint, "model": "other"}
+                "other": {"endpoint": endpoint, "model": "other", "cost": rates},
+                "far": {"endpoint": format!("{url}/far"), "model": "far"}
             },
-            "allow_http": true, "cwd": root, "allow": ["pwd", "true"], "snippets": snippets
+            "allow_http": true, "cwd": root,
+            "policy": {"shell": {"(pwd|true)( [^;&|<>$`()\n]*)?": "allow"}}
         });
+        for (field, value) in extra.as_object().unwrap() {
+            file[field] = value.clone();
+        }
         crate::test_support::write(&root.join("config.json"), file);
-        fs::create_dir(root.join("sub")).unwrap();
         (root.join("config.json"), root.join("sessions"))
     }
     fn body(request: &Captured) -> String {
@@ -934,20 +1286,11 @@ mod tests {
     }
     /// The settings a session's log holds last.
     fn settings(session: &Path) -> Value {
-        let log = log(session).into_iter().rev();
-        (log.filter_map(|r| match r["type"].as_str() {
-            Some("settings") => Some(r),
-            Some("started") => Some(r["settings"].clone()),
-            _ => None,
-        }))
-        .next()
-        .unwrap()
+        let mut log = log(session).into_iter();
+        log.rfind(|r| r["type"] == "settings").unwrap()
     }
     fn count(dir: &Path) -> usize {
         fs::read_dir(dir).unwrap().count()
-    }
-    fn id8(session: &Path) -> String {
-        short(&session.file_name().unwrap().to_string_lossy())
     }
     impl<'a> Ui<'a> {
         fn test(
@@ -998,41 +1341,45 @@ mod tests {
     fn settings_change_in_place_and_a_new_session_records_them_at_its_first_turn() {
         let tmp = tempdir();
         let peer = Peer::start(vec![calls("pwd"), text("a"), text("b"), text("c")]);
-        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
-        let sub = tmp.path().join("sub");
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         // Refused changes change nothing, and say why.
         let before = ui.settings();
-        let gone = format!("path {}", home(&tmp.path().join("gone")));
         for (line, error) in [
             (":name .hidden", "InvalidName"),
-            (":cd sub", "InvalidPath"),
-            (":cd ./gone", "InvalidDirectory"),
             (":effort max", "InvalidEffort"),
+            (":cd sub", "UnknownCommand"),
         ] {
             let shown = ui.enter(line);
             assert!(shown.ends_with(error), "{line}: {shown}");
-            assert_eq!(line.ends_with("gone"), shown.contains(&gone), "{shown}");
         }
         assert_eq!(ui.settings(), before);
         // Before the first turn they wait, unwritten.
         assert_eq!(ui.enter(":name parser"), "name parser\n");
         assert_eq!(ui.enter(":name .hidden"), "InvalidName");
         assert_eq!(ui.state.meta.name.as_deref(), Some("parser"));
-        assert_eq!(ui.enter(":cd ./sub"), format!("cwd {}\n", home(&sub)));
         assert_eq!(ui.enter(":thinking"), "thinking shown\n");
         assert!(!ui.path.exists());
         ui.enter("run it");
         let path = ui.path.clone();
-        let log = log(&path);
-        assert!(log[0]["created_ms"].as_u64().unwrap() > 0);
-        let policy = log.iter().find(|r| r["type"] == "policy").unwrap();
-        assert_eq!(policy["cwd"], sub.to_str().unwrap());
-        let expected = json!({"name":"parser","cwd":sub,"profile":"fixture","effort":null});
+        let start = log(&path);
+        assert!(start[0]["created_ms"].as_u64().unwrap() > 0);
+        assert_eq!(start[0]["cwd"], tmp.path().to_str().unwrap());
+        // The frame follows the header: what every request carries.
+        assert_eq!(start[1]["type"], "frame");
+        assert_eq!(
+            (&start[1]["model"], &start[1]["effort"]),
+            (&json!("fixture"), &json!("high"))
+        );
+        let expected = json!({"type":"settings","name":"parser","profile":"fixture","effort":null});
         assert_eq!(settings(&path), expected);
-        // Effort: listed, changed in place, and back to the provider's own.
+        // Effort: listed, changed in place with what it costs the cache, and
+        // back to the provider's own; each change records a frame.
         assert_eq!(ui.enter(":effort"), "  default\n  low\n* high\n");
-        assert_eq!(ui.enter(":effort low"), "effort low\n");
+        assert_eq!(
+            ui.enter(":effort low"),
+            "effort low; may re-read ~1000 tokens\n"
+        );
         assert_eq!(ui.state.meta.head, "fixture low");
         assert_eq!(settings(&path)["effort"], "low");
         ui.enter("two");
@@ -1041,6 +1388,11 @@ mod tests {
         assert_eq!(ui.enter(":name"), "name cleared\n");
         assert_eq!(settings(&path)["name"], Value::Null);
         assert_eq!(count(&sessions), 1);
+        let efforts: Vec<_> = (log(&path).iter())
+            .filter(|r| r["type"] == "frame")
+            .map(|r| r["effort"].clone())
+            .collect();
+        assert_eq!(efforts, ["high", "low", "default"]);
         let requests = peer.finish();
         let bodies: Vec<Value> = (requests.iter())
             .map(|r| serde_json::from_slice(&r.body).unwrap())
@@ -1051,9 +1403,7 @@ mod tests {
             .collect();
         assert_eq!(efforts, [Some("high"), Some("high"), Some("low"), None]);
         for body in bodies {
-            // The name is a label and the directory a setting: neither is sent.
-            let system = body["messages"][0]["content"].as_str().unwrap();
-            assert!(!system.contains(sub.to_str().unwrap()), "{system}");
+            // The name is a label: it is not sent.
             assert!(!body.to_string().contains("parser"), "{body}");
         }
     }
@@ -1062,41 +1412,68 @@ mod tests {
     fn profiles_new_and_resume_choose_the_session_and_its_settings() {
         let tmp = tempdir();
         let cost = json!({"prompt_tokens":1000,"completion_tokens":100,"cost":0.0042});
-        let peer = Peer::start(vec![reply("one", None, cost), text("two"), text("three")]);
-        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
-        let (root, sub) = (home(tmp.path()), home(&tmp.path().join("sub")));
+        let replies = [
+            reply("one", None, cost),
+            text("two"),
+            text("three"),
+            text("four"),
+        ];
+        let peer = Peer::start(replies.to_vec());
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let root = home(tmp.path());
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
         // A provider's cost wins over local rates.
         assert!(ui.state.status(200).text().contains("$0.0042"));
         let first = ui.path.clone();
-        assert_eq!(ui.enter(":profile"), "* fixture\n  other\n");
-        // Another model needs another session; the first stays.
+        // Each profile says what switching does to the provider's cache.
+        assert_eq!(
+            ui.enter(":profile"),
+            "  far · new session\n* fixture · keeps cache\n  \
+             other · changes model, effort; re-reads ~1000 tokens, ~$0.002\n"
+        );
+        // Another model at the same endpoint continues the session.
         let shown = ui.enter(":profile other");
+        let note = "profile other; changes model, effort; re-reads ~1000 tokens, ~$0.002\n";
+        assert_eq!(shown, note);
+        assert_eq!(ui.path, first);
+        ui.enter("two");
+        // Each attempt is priced at the rates of the profile that made it.
+        let estimates: Vec<_> = (log(&first).iter())
+            .filter(|r| r["type"] == "attempt")
+            .map(|r| r["cost_usd_estimate"].clone())
+            .collect();
+        assert_eq!(estimates, [Value::Null, json!(0.003)]);
+        let models: Vec<_> = (log(&first).iter())
+            .filter(|r| r["type"] == "frame")
+            .map(|r| r["model"].clone())
+            .collect();
+        assert_eq!(models, ["fixture", "other"]);
+        // Another endpoint needs another session; the first stays.
+        let shown = ui.enter(":profile far");
         assert_eq!(
             shown,
-            format!("profile other\nnew session {} · {root}\n", ui.id())
+            format!("profile far\nnew session {} · {root}\n", ui.id())
         );
-        ui.enter("two");
+        ui.enter("three");
         let second = ui.path.clone();
-        // `:new` starts in this directory, named once its first turn creates it.
-        ui.enter(":cd ./sub");
+        // `:new` is named once its first turn creates it.
         assert!(ui.enter(":new planning").starts_with("new session"));
         assert!(!ui.path.exists());
-        ui.enter("three");
+        ui.enter("four");
         let third = ui.path.clone();
         assert_eq!(settings(&third)["name"], "planning");
-        assert_eq!(
-            settings(&third)["cwd"],
-            tmp.path().join("sub").to_str().unwrap()
-        );
         // The list, newest first, reads no history.
         let date = line::date(crate::clock::TEST_START_MS);
-        let (a, b, c) = (id8(&third), id8(&second), id8(&first));
+        let (a, b, c) = (
+            session_id(&sessions, &third),
+            session_id(&sessions, &second),
+            session_id(&sessions, &first),
+        );
         assert_eq!(
             ui.enter(":resume"),
             format!(
-                "*  1  planning  {a}  {date}  {sub}  other\n   2  -  {b}  {date}  {sub}  other\n   3  -  {c}  {date}  {root}  fixture\n"
+                "*  1  planning  {a}  {date}  {root}  far\n   2  -  {b}  {date}  {root}  far\n   3  -  {c}  {date}  {root}  other\n"
             )
         );
         assert_eq!(
@@ -1105,65 +1482,282 @@ mod tests {
         );
         // A name given to an unsaved session stays with it.
         ui.enter(":new");
-        ui.enter(&format!(":cd {}", tmp.path().display()));
         ui.enter(":name stray");
-        // Resuming brings back the recorded directory and name.
+        // Resuming brings back the recorded profile and name.
         assert!(
-            ui.enter(":resume 2")
-                .ends_with(&format!("session {b} · {sub}\n"))
+            ui.enter(":resume 3")
+                .ends_with(&format!("session {c} · {root}\n"))
         );
-        assert_eq!(
-            (ui.name.as_deref(), &ui.cfg.cwd),
-            (None, &tmp.path().join("sub"))
+        assert_eq!((ui.name.as_deref(), ui.cfg.name.as_str()), (None, "other"));
+        // An id opens one too, as typed in any case.
+        assert!(
+            ui.enter(&format!(":resume {}", b.to_uppercase()))
+                .ends_with(&format!("session {b} · {root}\n"))
         );
-        assert!(ui.enter(":resume 1").contains("three"));
+        assert_eq!(ui.path, second);
+        let unknown = ui.enter(":resume zzzzzzzz");
+        assert!(
+            unknown.starts_with("UnknownSession") && unknown.contains("zzzzzzzz"),
+            "{unknown}"
+        );
+        assert!(ui.enter(":resume 1").contains("four"));
         assert_eq!(ui.name.as_deref(), Some("planning"));
-        // The same profile again keeps the session.
-        assert_eq!(ui.enter(":profile other"), "profile other\n");
+        // The same profile again keeps the session, and its MCP servers;
+        // every other session gets its own.
+        let servers = Arc::downgrade(&ui.servers);
+        assert_eq!(ui.enter(":profile far"), "profile far\n");
+        assert!(servers.upgrade().is_some());
+        for (command, opened) in [(":new", "new session"), (":resume 3", "session")] {
+            let servers = Arc::downgrade(&ui.servers);
+            assert!(ui.enter(command).contains(opened));
+            assert!(servers.upgrade().is_none(), "{command} stops them");
+        }
+        ui.enter(":resume 1");
         assert_eq!((&ui.path, count(&sessions)), (&third, 3));
         assert_eq!(settings(&second)["name"], Value::Null);
         // A name given as a session opens renames it, and the cost reads back.
         drop(ui);
         let reopened = Ui::test(&config, &sessions, Some(&first), Some("titled"));
         assert_eq!(settings(&first)["name"], "titled");
-        assert!(reopened.state.status(200).text().contains("$0.0042"));
+        assert!(reopened.state.status(200).text().contains("$0.0072"));
         assert_eq!(count(&sessions), 3);
         let requests = peer.finish();
         let models: Vec<_> = (requests.iter())
             .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["model"].clone())
             .collect();
-        assert_eq!(models, ["fixture", "other", "other"]);
+        assert_eq!(models, ["fixture", "other", "far", "far"]);
     }
 
     #[test]
-    fn a_session_keeps_the_system_file_it_began_with() {
+    fn resume_takes_a_row_number_or_an_id_and_never_a_padded_number() {
         let tmp = tempdir();
-        let peer = Peer::start(vec![text("a"), text("b"), text("c")]);
-        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let peer = Peer::start(vec![text("one"), text("two")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let root = home(tmp.path());
+        crate::file::create_dir(&sessions).unwrap();
+        let (padded, three) = (sessions.join("01"), sessions.join("3"));
+        Ui::test(&config, &sessions, Some(&padded), None).enter("one");
+        let mut ui = Ui::test(&config, &sessions, Some(&three), None);
+        ui.enter("two");
+        // Newest first: row 1 is `3`, row 2 is `01`.
+        let listed = ui.enter(":resume");
+        assert!(listed.starts_with("*  1  -  3  "), "{listed}");
+        // `01` is no row, so it is the id, not row 1.
+        let opened = ui.enter(":resume 01");
+        assert!(
+            opened.ends_with(&format!("session 01 · {root}\n")),
+            "{opened}"
+        );
+        assert_eq!(ui.path, padded);
+        // A number with no row falls back to the directory of that name.
+        assert!(
+            ui.enter(":resume 3")
+                .ends_with(&format!("session 3 · {root}\n"))
+        );
+        assert_eq!(ui.path, three);
+        assert!(ui.enter(":resume 2").contains("one"));
+        assert_eq!(ui.path, padded);
+        // Anything that is not an id is refused as an argument.
+        assert!(ui.enter(":resume ..").starts_with("InvalidArgument"));
+        assert_eq!(ui.path, padded);
+    }
+
+    #[test]
+    fn a_new_session_whose_log_appears_first_is_refused_and_unchanged() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("a")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        crate::file::create_dir(&sessions).unwrap();
+        let path = sessions.join("k7m2x9qd");
+        let mut ui = Ui::test(&config, &sessions, Some(&path), None);
+        // Another lh writes the id's log before this view's first turn.
+        Ui::test(&config, &sessions, Some(&path), None).enter("other");
+        let log = path.join("conversation.jsonl");
+        let before = fs::read(&log).unwrap();
+        let shown = ui.enter("mine");
+        assert!(shown.contains("SessionChanged"), "{shown}");
+        assert_eq!(fs::read(&log).unwrap(), before);
+        assert_eq!(ui.state.prompt.text, "mine");
+    }
+
+    #[test]
+    fn a_session_keeps_its_frame_until_the_config_is_applied() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("a"), text("b"), text("c"), text("d")]);
         let rules = tmp.path().join("rules.md");
-        fs::write(&rules, "original rules").unwrap();
-        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        file["system"] = json!(rules);
-        crate::test_support::write(&config, file);
+        fs::write(&rules, "original rules\n").unwrap();
+        let extra = json!({"instructions": ["rules.md"]});
+        let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
         let first = ui.path.clone();
-        // A turn, a name, and the same profile again all continue it.
-        fs::write(&rules, "changed rules").unwrap();
-        ui.enter("two");
+        // A changed config changes no request, nor does a name; each turn
+        // says what applying it costs.
+        fs::write(&rules, "changed rules\n").unwrap();
+        let warning = "config changed: `:profile fixture` applies it \
+                       (changes instructions; re-reads ~1000 tokens)";
+        assert!(ui.enter("two").contains(warning));
         assert_eq!(ui.enter(":name kept"), "name kept\n");
-        assert_eq!(ui.enter(":profile fixture"), "profile fixture\n");
-        assert_eq!(ui.path, first);
-        // A new session takes today's.
-        ui.enter(":new");
+        // The same profile again applies it, in the same session.
+        assert_eq!(
+            ui.enter(":profile fixture"),
+            "profile fixture; changes instructions; re-reads ~1000 tokens\n"
+        );
         ui.enter("three");
+        assert_eq!(ui.path, first);
+        let frames: Vec<_> = (log(&first).iter())
+            .filter(|r| r["type"] == "frame")
+            .map(|r| r["instructions"].clone())
+            .collect();
+        assert_eq!(frames, ["original rules\n", "changed rules\n"]);
+        // A new session takes today's.
+        fs::write(&rules, "newest rules\n").unwrap();
+        ui.enter(":new");
+        ui.enter("four");
         assert_ne!(ui.path, first);
         let requests = peer.finish();
-        let rules: Vec<_> = (requests.iter())
-            .map(|r| body(r).contains("original rules"))
+        let bodies: Vec<Value> = (requests.iter())
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect();
-        assert_eq!(rules, [true, true, false]);
-        assert!(body(&requests[2]).contains("changed rules"));
+        let system: Vec<_> = (bodies.iter())
+            .map(|b| b["messages"][0]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            system,
+            [
+                "original rules",
+                "original rules",
+                "changed rules",
+                "newest rules"
+            ]
+        );
+        // Until applied, all but the new messages is the same, byte for byte.
+        let (mut before, mut after) = (bodies[0].clone(), bodies[1].clone());
+        let (old, new) = (before["messages"].take(), after["messages"].take());
+        assert_eq!(before.to_string(), after.to_string());
+        assert_eq!(old.as_array().unwrap()[..], new.as_array().unwrap()[..2]);
+    }
+
+    #[test]
+    fn a_change_here_records_only_its_own_field_over_the_newest_frame() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("a"), text("b"), text("c")]);
+        let rules = tmp.path().join("rules.md");
+        fs::write(&rules, "original rules\n").unwrap();
+        let extra = json!({"instructions": ["rules.md"]});
+        let (config, sessions) = setup(tmp.path(), &peer.url, extra);
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let newest = || {
+            let frame = log(&path).into_iter().rfind(|r| r["type"] == "frame");
+            let frame = frame.unwrap();
+            (frame["effort"].clone(), frame["instructions"].clone())
+        };
+        // A config edit waits to be applied: `:effort` records the effort
+        // alone, over the frame the session has.
+        fs::write(&rules, "changed rules\n").unwrap();
+        assert!(a.enter("two").contains("config changed"));
+        let shown = a.enter(":effort low");
+        assert_eq!(shown, "effort low; may re-read ~1000 tokens\n");
+        assert_eq!(newest(), (json!("low"), json!("original rules\n")));
+        // Instructions another view edited stay under a change here, made
+        // before this view read them; once read, they are no config change.
+        let header = turn::header(&a.cfg);
+        let edited = |history: &History| Frame {
+            instructions: "mine\n".into(),
+            ..history.frame.clone().unwrap()
+        };
+        let flag = &cancel::CANCELLED;
+        session::settle(&path, &header, None, &a.settings(), Some(&edited), flag).unwrap();
+        a.enter(":effort default");
+        assert_eq!(newest(), (json!("default"), json!("mine\n")));
+        assert!(a.follow());
+        let shown = a.enter("three");
+        assert!(!shown.contains("config changed"), "{shown}");
+        // Applying the config says what it changes, and that the edited
+        // instructions give way.
+        let shown = a.enter(":profile fixture");
+        assert!(shown.contains("changes instructions;"), "{shown}");
+        assert!(shown.contains("edited with Esc give way"), "{shown}");
+        assert_eq!(newest(), (json!("default"), json!("changed rules\n")));
+        let system: Vec<_> = (peer.finish().iter())
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+            .map(|b| b["messages"][0]["content"].clone())
+            .collect();
+        assert_eq!(system, ["original rules", "original rules", "mine"]);
+    }
+
+    #[test]
+    fn a_session_whose_profile_is_gone_opens_unchanged() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("a")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter(":profile other");
+        a.enter("one");
+        let path = a.path.clone();
+        drop(a);
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["profiles"].as_object_mut().unwrap().remove("other");
+        crate::test_support::write(&config, file);
+        let before = fs::read(path.join("conversation.jsonl")).unwrap();
+        let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
+        assert_eq!(cfg.name, "fixture");
+        let mut b = Ui::new(cfg.clone(), &config, &sessions, Clock::test(None));
+        b.open(cfg, path.clone(), None).unwrap();
+        // Nothing is written, and the note says how to go on.
+        assert_eq!(fs::read(path.join("conversation.jsonl")).unwrap(), before);
+        let shown = b.shown();
+        assert!(
+            shown.contains("profile other is not in the config"),
+            "{shown}"
+        );
+        // A change here records only itself.
+        b.enter(":name kept");
+        let logged = settings(&path);
+        assert_eq!(
+            (&logged["profile"], &logged["name"]),
+            (&json!("other"), &json!("kept"))
+        );
+        let frames: Vec<_> = (log(&path).into_iter())
+            .filter(|r| r["type"] == "frame")
+            .map(|r| r["model"].clone())
+            .collect();
+        assert_eq!(frames, ["other"]);
+        peer.finish();
+    }
+
+    #[test]
+    fn an_attempt_is_priced_only_at_rates_for_its_model() {
+        let tmp = tempdir();
+        let usage = json!({"prompt_tokens":1000,"completion_tokens":100});
+        let replies = [
+            reply("a", None, usage.clone()),
+            reply("b", None, usage.clone()),
+            reply("c", None, usage),
+        ];
+        let peer = Peer::start(replies.to_vec());
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({"default": "other"}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("one");
+        // The config names another model, not yet applied: its rates are not
+        // the price of the model the request goes to.
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["profiles"]["other"]["model"] = json!("renamed");
+        crate::test_support::write(&config, file);
+        ui.enter("two");
+        ui.enter(":profile other");
+        ui.enter("three");
+        let estimates: Vec<_> = (log(&ui.path).iter())
+            .filter(|r| r["type"] == "attempt")
+            .map(|r| r["cost_usd_estimate"].clone())
+            .collect();
+        assert_eq!(estimates, [json!(0.003), Value::Null, json!(0.003)]);
+        let models: Vec<_> = (peer.finish().iter())
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["model"].clone())
+            .collect();
+        assert_eq!(models, ["other", "other", "renamed"]);
     }
 
     #[test]
@@ -1179,7 +1773,7 @@ mod tests {
                 let _ = std::io::Write::write_all(stream, &replies[n]);
             }
         });
-        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         let at = |ui: &mut Ui<'_>, n: usize| assert_eq!(ui.pump(|_| arrivals.try_recv().ok()), n);
         ui.key("first");
@@ -1229,12 +1823,13 @@ mod tests {
             "e",
         ];
         let peer = Peer::start(replies.map(|r| text(&format!("{r} reply"))).to_vec());
-        let compact = tmp.path().join("compact.md");
-        fs::write(&compact, "Summarize for the fixture.\n").unwrap();
-        let (config, sessions) = setup(tmp.path(), &peer.url, &[]);
-        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        file["compact"] = json!(compact);
-        crate::test_support::write(&config, file);
+        fs::write(
+            tmp.path().join("compact.md"),
+            "Summarize for the fixture.\n",
+        )
+        .unwrap();
+        let extra = json!({"compact": ["compact.md"]});
+        let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
         assert_eq!(ui.enter(":rewind"), "NothingToRewind");
         assert!(ui.enter(":compact").contains("NothingToCompact"));
@@ -1248,7 +1843,7 @@ mod tests {
         assert_eq!(ui.state.prompt.text, "beta");
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
         ui.enter("gamma");
-        // Without text, `:compact` sends the config's `compact` file.
+        // Without text, `:compact` sends the configured compaction prompt.
         assert!(
             ui.enter(":compact")
                 .contains("compacted: 4 messages removed")
@@ -1270,5 +1865,232 @@ mod tests {
             !last.contains("delta") && !last.contains("Summarize"),
             "{last}"
         );
+    }
+
+    #[test]
+    fn every_view_follows_the_log_and_a_prompt_answers_only_what_it_saw() {
+        let tmp = tempdir();
+        let replies = ["first", "second", "third", "fourth"].map(text);
+        let peer = Peer::start(replies.to_vec());
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        b.shown();
+        // A view's own writes neither show again nor stop its prompts.
+        a.enter(":effort low");
+        assert!(!a.enter("two").contains("SessionChanged"));
+        assert!(!a.follow());
+        // Another view shows them as they come, and takes the settings.
+        assert!(b.follow());
+        let shown = b.shown();
+        assert!(shown.contains("› two\nsecond\n"), "{shown}");
+        assert!(shown.ends_with("effort low\n"), "{shown}");
+        assert_eq!(b.state.meta.head, "fixture low");
+        assert!(!b.follow());
+        // A prompt sent before the view read what changed answers nothing,
+        // and comes back once the change is shown.
+        b.enter("three");
+        let shown = a.enter("four");
+        assert!(shown.contains("the prompt is back") && shown.contains("SessionChanged"));
+        assert_eq!(a.state.prompt.text, "four");
+        assert!(a.follow());
+        assert!(a.shown().contains("› three\nthird\n"));
+        assert!(a.enter("four").contains("fourth"));
+        // Settings this view cannot take are noted, and its own kept.
+        let header = turn::header(&a.cfg);
+        let mut taken = a.settings();
+        (taken.name, taken.profile) = (Some("shared".into()), "gone".into());
+        session::settle(&path, &header, None, &taken, None, &cancel::CANCELLED).unwrap();
+        assert!(a.follow());
+        let shown = a.shown();
+        assert_eq!(
+            shown,
+            "name shared\nprofile gone not followed: UnknownProfile\n"
+        );
+        assert_eq!(
+            (a.name.as_deref(), a.cfg.name.as_str()),
+            (Some("shared"), "fixture")
+        );
+        // During another's turn the picker lists the session and opens it,
+        // and a prompt here is refused.
+        let turn = session::Session::existing(&path).unwrap();
+        assert!(a.enter(":resume").starts_with("*  1  shared"));
+        assert!(a.enter(":resume 1").contains("four"));
+        assert!(a.enter("five").contains("failed: SessionBusy"));
+        assert_eq!(a.state.prompt.text, "five");
+        drop(turn);
+        // An edit of its own is not shown again; another view says so.
+        a.enter(":rewind");
+        assert!(!a.follow());
+        assert!(b.follow());
+        assert!(b.shown().contains("edited"));
+        // A log that no longer goes on from what was read is shown again.
+        b.follow.as_mut().unwrap().bytes = u64::MAX;
+        assert!(b.follow());
+        let shown = b.shown();
+        assert!(
+            shown.starts_with("the log changed; shown again\n"),
+            "{shown}"
+        );
+        assert_eq!(peer.finish().len(), 4);
+    }
+
+    #[test]
+    fn a_failed_follow_keeps_the_length_so_the_next_prompt_is_checked() {
+        use std::io::Write;
+        let tmp = tempdir();
+        // One reply: the refused prompt must not reach the peer.
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let log = path.join("conversation.jsonl");
+        let seen = fs::metadata(&log).unwrap().len();
+        // A damaged line from another program: this view cannot read on, and
+        // says so once.
+        let mut damage = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        damage.write_all(b"not a record\n").unwrap();
+        assert!(a.follow());
+        assert!(a.shown().contains("the log can no longer be followed"));
+        assert!(!a.follow());
+        // The log then differs from what this view read, and goes on from
+        // its last whole record. The prompt is refused, not answered.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(seen)
+            .unwrap();
+        let header = turn::header(&a.cfg);
+        let mut taken = a.settings();
+        taken.name = Some("shared".into());
+        session::settle(&path, &header, None, &taken, None, &cancel::CANCELLED).unwrap();
+        let shown = a.enter("two");
+        assert!(shown.contains("SessionChanged"), "{shown}");
+        assert_eq!(a.state.prompt.text, "two");
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
+    fn a_log_that_vanishes_is_read_whole_and_noted_once() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        b.shown();
+        fs::remove_dir_all(&path).unwrap();
+        assert!(b.follow());
+        let shown = b.shown();
+        assert!(
+            shown.contains("the log can no longer be followed"),
+            "{shown}"
+        );
+        assert!(!b.follow());
+        assert_eq!(b.shown(), "");
+        // A prompt is refused, and starts no session in its place.
+        assert!(b.enter("two").contains("SessionChanged"));
+        assert_eq!(b.state.prompt.text, "two");
+        assert!(!path.exists());
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
+    fn a_view_records_only_the_settings_changed_in_it() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        // A change made here before this view read another's goes over it,
+        // and a rewind of what it did not show is refused.
+        b.enter(":effort low");
+        assert!(a.enter(":rewind").contains("SessionChanged"));
+        a.enter(":name shared");
+        let logged = settings(&path);
+        assert_eq!(
+            (logged["name"].as_str(), logged["effort"].as_str()),
+            (Some("shared"), Some("low"))
+        );
+        assert!(a.follow());
+        assert!(a.shown().ends_with("effort low\n"));
+        assert!(b.follow());
+        assert_eq!(b.name.as_deref(), Some("shared"));
+        // A profile this view cannot take is never written back: not on
+        // quit, which settles, nor with a change made here.
+        let header = turn::header(&a.cfg);
+        let mut gone = a.settings();
+        gone.profile = "gone".into();
+        session::settle(&path, &header, None, &gone, None, &cancel::CANCELLED).unwrap();
+        assert!(a.follow());
+        assert!(a.shown().contains("profile gone not followed"));
+        a.settle();
+        assert_eq!(settings(&path)["profile"], "gone");
+        a.enter(":name other");
+        let logged = settings(&path);
+        assert_eq!(
+            (logged["profile"].as_str(), logged["name"].as_str()),
+            (Some("gone"), Some("other"))
+        );
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
+    fn a_prompt_refused_while_busy_is_shown_once_when_sent_again() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one"), text("two")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let busy = session::Session::existing(&path).unwrap();
+        let shown = a.enter("hi");
+        assert!(shown.contains("failed: SessionBusy"), "{shown}");
+        assert!(!shown.contains("› hi"), "{shown}");
+        assert_eq!(a.state.prompt.text, "hi");
+        drop(busy);
+        let shown = a.enter("hi");
+        assert_eq!(shown.matches("› hi").count(), 1, "{shown}");
+        assert!(shown.contains("two"), "{shown}");
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn a_file_the_user_attached_is_input_by_its_name() {
+        use crate::conversation::{Message, Role};
+        let tmp = tempdir();
+        let arguments = json!({"command": "cmp - shot.png && echo same", "input": "shot.png"});
+        let call = json!({"index":0,"id":"read","type":"function",
+            "function":{"name":"shell","arguments":arguments.to_string()}});
+        let delta = json!({"content": "", "tool_calls": [call]});
+        let choice = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
+        let read = response(&(events(&[choice]) + "data: [DONE]\n\n"));
+        let peer = Peer::start(vec![text("one"), read, text("two")]);
+        let extra = json!({"policy": {"shell": "allow"}, "media": ["image/png"]});
+        let (config, sessions) = setup(tmp.path(), &peer.url, extra);
+        fs::write(tmp.path().join("shot.png"), png()).unwrap();
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("hi");
+        // The user adds the file in the editor, under a block of their own.
+        let header = turn::header(&ui.cfg);
+        let history = session::history(&ui.path, &header, &cancel::CANCELLED).unwrap();
+        let mut look = Message::text(Role::User, "look".into());
+        let kinds = &ui.cfg.profile.media;
+        look.files = vec![attach("shot.png", &ui.cfg.cwd, kinds, &ui.path).unwrap()];
+        let mut entries: Vec<_> = (0..history.messages.len()).map(Entry::Keep).collect();
+        entries.push(Entry::New(Box::new(look)));
+        let messages = &history.messages;
+        session::edit(&ui.path, &header, messages, entries, &cancel::CANCELLED).unwrap();
+        assert!(ui.follow());
+        ui.enter("compare it");
+        let requests = peer.finish();
+        assert!(body(&requests[2]).contains(r#""content":"exit 0\n\nsame\n""#));
     }
 }

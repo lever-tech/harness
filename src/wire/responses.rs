@@ -1,5 +1,5 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
-use super::{Decode, Effort, ModelResult, Replaced};
+use super::{Decode, Effort, ITEM_LIMIT, ModelResult, REPLAY_LIMIT, Replaced, bounded};
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     error::{Error, Result},
@@ -12,9 +12,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
-/// Output items of one reply.
-const ITEM_LIMIT: usize = 64;
 /// An output item: streamed until its final form arrives. Only final items
 /// are recorded and run; streamed tool arguments are ignored.
 struct Slot {
@@ -294,13 +291,15 @@ fn assemble(items: &[Value]) -> Result<Message> {
     }
     message.provider_state = Some(Replay {
         output: items.to_vec(),
+        prefix: None,
+        model: None,
     });
     Ok(message)
 }
 /// The request body without `extra_body`, which the caller merges.
 pub fn request(
     model: &str,
-    mut tool: Value,
+    mut tools: Vec<Value>,
     messages: &[Message],
     urls: &mut Urls,
     max_tokens: Option<u32>,
@@ -314,15 +313,17 @@ pub fn request(
     let mut input = Vec::new();
     for message in messages {
         validate_replay(message)?;
-        let output = message.provider_state.as_ref().map(|r| r.output.as_slice());
+        let state = message.provider_state.as_ref();
+        let output: Vec<Value> = (state.iter().flat_map(|r| &r.output))
+            .filter(|item| !foreign(message, model) || item["type"] != "reasoning")
+            .cloned()
+            .collect();
         match message.role {
             // The provider's own items, exactly as they came.
-            _ if output.is_some_and(|items| !only_reasoning(items)) => {
-                input.extend_from_slice(output.unwrap());
-            }
+            _ if !only_reasoning(&output) => input.extend(output),
             Role::Assistant => {
                 // Kept reasoning of an edited reply, then the reply itself.
-                input.extend_from_slice(output.unwrap_or_default());
+                input.extend(output);
                 if message.content.as_deref().is_some_and(|c| !c.is_empty()) {
                     input.push(
                         json!({"type":"message","role":"assistant","content":message.content}),
@@ -349,9 +350,11 @@ pub fn request(
             }
         }
     }
-    tool["type"] = "function".into();
-    tool["strict"] = false.into();
-    let mut request = json!({"model":model,"instructions":instructions.unwrap_or_default(),"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"tools":[tool]});
+    for tool in &mut tools {
+        tool["type"] = "function".into();
+        tool["strict"] = false.into();
+    }
+    let mut request = json!({"model":model,"instructions":instructions.unwrap_or_default(),"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"tools":tools});
     if let Some(value) = effort.and_then(Effort::wire) {
         request["reasoning"] = json!({"effort": value});
     }
@@ -405,8 +408,21 @@ pub fn validate_replay(message: &Message) -> Result<()> {
     }
     Ok(())
 }
-fn bounded(items: &[Value]) -> bool {
-    items.len() <= ITEM_LIMIT && json::encode(&items, REPLAY_LIMIT).is_ok()
+/// Whether `message` holds reasoning another model than `model` wrote,
+/// which is never sent.
+fn foreign(message: &Message, model: &str) -> bool {
+    let state = message.provider_state.as_ref();
+    let writer = state.and_then(|r| r.model.as_deref());
+    writer.is_some_and(|writer| writer != model)
+}
+/// The replies whose reasoning `request` leaves out, as `model` did not
+/// write it.
+pub fn unsent(model: &str, messages: &[Message]) -> usize {
+    let reasoned = |m: &&Message| summary(m.provider_state.as_ref().unwrap()).is_some();
+    (messages.iter())
+        .filter(|m| foreign(m, model))
+        .filter(reasoned)
+        .count()
 }
 fn only_reasoning(items: &[Value]) -> bool {
     items.iter().all(|item| item["type"] == "reasoning")
@@ -431,15 +447,24 @@ pub fn edited(replay: &Replay) -> Option<Replay> {
         .filter(|item| item["type"] == "reasoning")
         .cloned()
         .collect();
-    (!output.is_empty()).then_some(Replay { output })
+    (!output.is_empty()).then(|| Replay {
+        output,
+        prefix: None,
+        model: replay.model.clone(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::feed;
-    fn tool() -> Value {
-        conversation::shell_schema(60, true, &[])
+    fn tool() -> Vec<Value> {
+        vec![conversation::shell_schema(
+            include_str!("../prompts/shell.md"),
+            60,
+            true,
+            &[],
+        )]
     }
     #[test]
     fn reasoning_effort_is_encoded_and_default_is_omitted() {
@@ -646,7 +671,11 @@ mod tests {
         );
         // Hidden reasoning is still reasoning; a reply without any has none.
         let hidden = json!({"id":"r","type":"reasoning","summary":[],"encrypted_content":"x"});
-        let replay = |output| Replay { output };
+        let replay = |output| Replay {
+            output,
+            prefix: None,
+            model: None,
+        };
         assert_eq!(summary(&replay(vec![hidden])).as_deref(), Some(""));
         assert_eq!(summary(&replay(vec![message.clone()])), None);
         assert!(edited(&replay(vec![message])).is_none());
@@ -682,6 +711,8 @@ mod tests {
         feed(&mut d, stream.as_bytes(), 64).unwrap();
         let replay = Replay {
             output: vec![reasoning],
+            prefix: None,
+            model: None,
         };
         assert_eq!(d.shown().1, summary(&replay).unwrap());
     }

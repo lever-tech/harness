@@ -2,7 +2,8 @@
 //! block starts with a marker line: `::: kind [N] [{arguments}] [-- info]`.
 //! `N` is the number of the message the block came from; new blocks have
 //! none. A shell block's arguments are its call's, as a JSON object, less the
-//! command. A file block follows its user or result block: its argument is
+//! command. An mcp block's are its call's less `arguments`, which is its text.
+//! A file block follows its user or result block: its argument is
 //! the stored file's `sha256`, or a new one's text is a path. Info is only
 //! for reading. Unchanged messages are kept exactly as they were, so the
 //! cached prefix stays.
@@ -10,7 +11,7 @@ use crate::{
     conversation::{Call, Message, Prompt, Role, Status, ToolResult},
     media::Media,
     session::{Entry, artifact_index},
-    wire::{Wire, responses},
+    wire::{self, Wire},
 };
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
@@ -29,12 +30,14 @@ enum Kind {
     Reasoning,
     Assistant,
     Shell,
+    Mcp,
+    Agent,
     Result,
     /// A file of the user or result block above.
     File,
     Prompt,
 }
-const KINDS: [(&str, Kind); 10] = [
+const KINDS: [(&str, Kind); 12] = [
     ("system", Kind::System),
     ("user", Kind::User),
     ("compact", Kind::Compact),
@@ -42,6 +45,8 @@ const KINDS: [(&str, Kind); 10] = [
     ("thinking", Kind::Reasoning),
     ("assistant", Kind::Assistant),
     ("shell", Kind::Shell),
+    ("mcp", Kind::Mcp),
+    ("agent", Kind::Agent),
     ("result", Kind::Result),
     ("file", Kind::File),
     ("prompt", Kind::Prompt),
@@ -55,7 +60,7 @@ impl Kind {
         match self {
             Kind::Reasoning => Some(0),
             Kind::Assistant => Some(1),
-            Kind::Shell => Some(2),
+            Kind::Shell | Kind::Mcp | Kind::Agent => Some(2),
             _ => None,
         }
     }
@@ -110,10 +115,7 @@ fn message_blocks(n: usize, message: &Message) -> Vec<Block> {
 fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
     let content = message.content.as_deref().unwrap_or("");
     match message.role {
-        Role::System => vec![Block {
-            info: "read-only".into(),
-            ..Block::new(Kind::System, n, content)
-        }],
+        Role::System => vec![Block::new(Kind::System, n, content)],
         Role::User => {
             let kind = match message.prompt {
                 Some(Prompt::Compact) => Kind::Compact,
@@ -137,7 +139,7 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
             if let Some(reasoning) = &message.reasoning {
                 blocks.push(Block::new(Kind::Reasoning, n, reasoning));
             }
-            let summary = message.provider_state.as_ref().and_then(responses::summary);
+            let summary = message.provider_state.as_ref().and_then(wire::summary);
             if let Some(summary) = summary {
                 let info = if summary.is_empty() {
                     "hidden by the provider; keep or delete"
@@ -157,6 +159,14 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
                 let Ok(mut args) = serde_json::from_str::<Map<String, Value>>(arguments) else {
                     continue;
                 };
+                if call.function.name == "mcp" {
+                    blocks.push(mcp_block(n, args));
+                    continue;
+                }
+                if call.function.name == "agent" {
+                    blocks.push(agent_block(n, args));
+                    continue;
+                }
                 // A call that cannot run shows its arguments as they are.
                 let command = call.arguments(true).map_or_else(
                     |_| String::new(),
@@ -179,6 +189,41 @@ fn text_blocks(n: usize, message: &Message) -> Vec<Block> {
             }
             blocks
         }
+    }
+}
+
+/// An `mcp` call's block: its `arguments` object is the text, pretty.
+fn mcp_block(n: usize, mut args: Map<String, Value>) -> Block {
+    let text = match args.remove("arguments") {
+        Some(arguments @ Value::Object(_)) => {
+            serde_json::to_string_pretty(&arguments).unwrap_or_default()
+        }
+        Some(other) => {
+            // Not an object: the call cannot run; it shows as it is.
+            args.insert("arguments".into(), other);
+            String::new()
+        }
+        None => String::new(),
+    };
+    Block {
+        args,
+        ..Block::new(Kind::Mcp, n, &text)
+    }
+}
+
+/// An `agent` call's block: its `prompt` is the text.
+fn agent_block(n: usize, mut args: Map<String, Value>) -> Block {
+    let text = match args.remove("prompt") {
+        Some(Value::String(prompt)) => prompt,
+        Some(other) => {
+            args.insert("prompt".into(), other);
+            String::new()
+        }
+        None => String::new(),
+    };
+    Block {
+        args,
+        ..Block::new(Kind::Agent, n, &text)
     }
 }
 
@@ -232,6 +277,8 @@ fn marker(line: &str, fence: &str) -> bool {
 pub struct Edit {
     /// The new conversation, or `None` if nothing changed.
     pub entries: Option<Vec<Entry>>,
+    /// The new instructions, if the system block changed.
+    pub instructions: Option<String>,
     pub prompt: String,
     pub changed: usize,
     pub added: usize,
@@ -262,12 +309,15 @@ pub fn parse(
             block.line
         ));
     }
+    let mut instructions = None;
     if let Some(block) = blocks.first().filter(|b| b.kind == Kind::System) {
-        if !message_blocks(0, &messages[0])[0].same(block) {
-            return Err(format!(
-                "line {}: the system block is read-only",
-                block.line
-            ));
+        let old = messages.first().filter(|m| m.role == Role::System);
+        if old.is_none_or(|old| !message_blocks(0, old)[0].same(block)) {
+            let text = block.text.trim_end_matches('\n');
+            if text.trim().is_empty() {
+                return Err(format!("line {}: the system block is empty", block.line));
+            }
+            instructions = Some(format!("{text}\n"));
         }
         blocks.remove(0);
     }
@@ -283,6 +333,7 @@ pub fn parse(
         last: 0,
         edit: Edit {
             entries: None,
+            instructions,
             prompt,
             changed: 0,
             added: 0,
@@ -303,6 +354,7 @@ pub fn parse(
         return Err("the last shell block has no result".into());
     }
     let mut edit = builder.edit;
+    edit.changed += edit.instructions.is_some() as usize;
     edit.removed = (1..messages.len())
         .filter(|n| !builder.seen.contains(n))
         .count();
@@ -378,8 +430,14 @@ fn block(line: usize, rest: &str) -> Result<Block, String> {
     if rest.starts_with('{') {
         let mut values = serde_json::Deserializer::from_str(rest).into_iter();
         match values.next() {
-            Some(Ok(object)) if matches!(kind, Kind::Shell | Kind::File) => args = object,
-            Some(Ok(_)) => return fail("only shell and file blocks take arguments".into()),
+            Some(Ok(object))
+                if matches!(kind, Kind::Shell | Kind::Mcp | Kind::Agent | Kind::File) =>
+            {
+                args = object;
+            }
+            Some(Ok(_)) => {
+                return fail("only shell, mcp, agent, and file blocks take arguments".into());
+            }
             _ => return fail("the arguments are not a JSON object".into()),
         }
         rest = rest[values.byte_offset()..].trim_start();
@@ -462,10 +520,10 @@ impl Builder<'_> {
                     "line {line}: a file block goes under a user or result block"
                 ));
             }
-            Kind::User if head.text.is_empty() && blocks.len() == 1 => {
+            Kind::User if head.text.trim().is_empty() && blocks.len() == 1 => {
                 return Err(format!("line {line}: a user block needs text or a file"));
             }
-            Kind::Compact | Kind::Resume if head.text.is_empty() => {
+            Kind::Compact | Kind::Resume if head.text.trim().is_empty() => {
                 return Err(format!(
                     "line {line}: a {} block needs text",
                     head.kind.name()
@@ -607,47 +665,70 @@ impl Builder<'_> {
         let mut calls = Vec::new();
         for block in blocks {
             match block.kind {
-                Kind::Reasoning if self.wire == Wire::OpenaiResponses => {
+                Kind::Reasoning if self.wire != Wire::ChatCompletions => {
                     let state = original.and_then(|m| m.provider_state.as_ref());
-                    let kept = state.and_then(responses::summary);
+                    let kept = state.and_then(wire::summary);
                     if kept.is_none_or(|summary| norm(&summary) != norm(&block.text)) {
                         return Err(format!(
                             "line {}: this provider's thinking cannot be written or changed; keep or delete it",
                             block.line
                         ));
                     }
-                    message.provider_state = state.and_then(responses::edited);
+                    message.provider_state = state.and_then(|state| self.wire.edited(state));
                 }
                 Kind::Reasoning => message.reasoning = Some(block.text.clone()),
                 Kind::Assistant => message.content = Some(block.text.clone()),
                 _ => calls.push(self.call(block)?),
             }
         }
-        if message.content.is_none() && calls.is_empty() {
-            message.content = Some(String::new());
+        let text = message.content.as_deref().unwrap_or_default();
+        if calls.is_empty() && text.trim().is_empty() {
+            return Err(format!(
+                "line {}: an assistant reply needs text or a call",
+                blocks[0].line
+            ));
         }
         message.tool_calls = calls;
         Ok(message)
     }
-    /// A shell block as a call with a new ID; results follow calls by order.
+    /// A shell, mcp, or agent block as a call with a new ID; results follow calls
+    /// by order.
     fn call(&mut self, block: &Block) -> Result<Call, String> {
         let id = (1..)
             .map(|n| format!("edit-{n}"))
             .find(|id| !self.ids.contains(id))
             .unwrap();
         self.ids.insert(id.clone());
-        let mut args = block.args.clone();
-        args.insert("command".into(), block.text.clone().into());
-        let call = Call::shell(id, Value::Object(args).to_string());
         let line = block.line;
+        let mut args = block.args.clone();
+        let mut call = Call::shell(id, String::new());
+        if block.kind == Kind::Mcp {
+            call.function.name = "mcp".into();
+            if !block.text.is_empty() {
+                let arguments = serde_json::from_str::<Map<String, Value>>(&block.text);
+                let arguments = arguments.map_err(|_| {
+                    format!("line {line}: an mcp block's text is its arguments, a JSON object")
+                })?;
+                args.insert("arguments".into(), arguments.into());
+            }
+        } else if block.kind == Kind::Agent {
+            call.function.name = "agent".into();
+            if !block.text.is_empty() {
+                args.insert("prompt".into(), block.text.clone().into());
+            }
+        } else {
+            args.insert("command".into(), block.text.clone().into());
+        }
+        call.function.arguments = Value::Object(args).to_string();
+        let name = block.kind.name();
         call.validate().map_err(|e| {
             format!(
-                "line {line}: the shell arguments are not valid: {}",
+                "line {line}: the {name} arguments are not valid: {}",
                 e.name()
             )
         })?;
-        call.arguments(true)
-            .map_err(|why| format!("line {line}: the shell arguments are not valid: {why}"))?;
+        call.tool(true, true, true)
+            .map_err(|why| format!("line {line}: the {name} arguments are not valid: {why}"))?;
         Ok(call)
     }
 }
@@ -699,16 +780,75 @@ mod tests {
     }
 
     #[test]
+    fn mcp_calls_show_as_mcp_blocks_and_come_back() {
+        let mut messages = conversation();
+        let mcp = |id: &str, arguments: Value| Call {
+            function: crate::conversation::Function {
+                name: "mcp".into(),
+                arguments: arguments.to_string(),
+            },
+            ..Call::shell(id.into(), String::new())
+        };
+        messages[2].tool_calls = vec![
+            mcp(
+                "c1",
+                json!({"server": "git", "tool": "log", "arguments": {"n": 1}}),
+            ),
+            mcp("c2", json!({"server": "git"})),
+        ];
+        let listed = Message::tool("c2".into(), ToolResult::new(Status::Exited), "x".into());
+        messages.insert(4, listed);
+        let text = render(&messages, "");
+        let call = "::: mcp {\"server\":\"git\",\"tool\":\"log\"}\n{\n  \"n\": 1\n}\n\n";
+        assert!(text.contains(call), "{text}");
+        assert!(text.contains("::: mcp {\"server\":\"git\"}\n\n"), "{text}");
+        assert_eq!(chat(&text, &messages).unwrap().entries, None);
+        // Changed arguments make a new mcp call.
+        let changed = text.replace("\"n\": 1", "\"n\": 2");
+        let edit = chat(&changed, &messages).unwrap();
+        let Entry::New(reply) = &edit.entries.as_ref().unwrap()[2] else {
+            panic!()
+        };
+        let call = &reply.tool_calls[0];
+        assert_eq!(call.function.name, "mcp");
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+            json!({"server": "git", "tool": "log", "arguments": {"n": 2}})
+        );
+        assert_eq!(
+            reply.tool_calls[1].function.arguments,
+            r#"{"server":"git"}"#
+        );
+        // Text that is not an object, or arguments without a tool, fail.
+        let broken = text.replace("\"n\": 1", "\"n\" 1");
+        assert_eq!(
+            chat(&broken, &messages).unwrap_err(),
+            "line 13: an mcp block's text is its arguments, a JSON object"
+        );
+        let untooled = text.replace(",\"tool\":\"log\"", "");
+        assert_eq!(
+            chat(&untooled, &messages).unwrap_err(),
+            "line 13: the mcp arguments are not valid: arguments need a tool to call: give tool too"
+        );
+    }
+    #[test]
     fn unchanged_text_keeps_everything_and_returns_the_prompt() {
         let messages = conversation();
         let text = render(&messages, "next\nline");
-        assert!(text.starts_with(":::: system 0 -- read-only\nbe brief\n\n:::: user 1\nhi\n"));
+        assert!(text.starts_with(":::: system 0\nbe brief\n\n:::: user 1\nhi\n"));
         assert!(text.contains(":::: shell {\"timeout_s\":30}\nls\n::: user\n"));
         assert!(text.contains(":::: result 3 -- :tool 0\nexit 0\n\na\n\n"));
         assert!(text.ends_with(":::: prompt\nnext\nline\n\n"));
         let edit = chat(&text, &messages).unwrap();
-        assert_eq!(edit.entries, None);
+        assert_eq!((edit.entries, edit.instructions), (None, None));
         assert_eq!(edit.prompt, "next\nline");
+        // The instructions are the system block's text.
+        let edit = chat(&text.replace("be brief", "be long"), &messages).unwrap();
+        let instructions = Some("be long\n".to_owned());
+        assert_eq!(
+            (edit.entries, edit.instructions, edit.changed),
+            (None, instructions, 1)
+        );
         // Line ends and trailing spaces are not changes.
         let loose = text
             .replace("hi\n", "hi  \r\n")
@@ -911,8 +1051,8 @@ mod tests {
         let text = render(&messages, "");
         let cases = [
             (
-                text.replace("be brief", "be long"),
-                "line 1: the system block is read-only",
+                text.replace("be brief", " "),
+                "line 1: the system block is empty",
             ),
             (
                 text.replace("\na\n", "\n")
@@ -937,7 +1077,7 @@ mod tests {
             ),
             (
                 text.replace(":::: user 1", ":::: user 1 {}"),
-                "line 4: only shell and file blocks take arguments",
+                "line 4: only shell, mcp, agent, and file blocks take arguments",
             ),
             (
                 text.replace(r#"{"timeout_s":30}"#, r#"{"timeout_s":0}"#),
@@ -960,6 +1100,26 @@ mod tests {
         assert_eq!(body(&reopened), Some(text.as_str()));
         assert_eq!(chat(&reopened, &messages).unwrap().entries, None);
         assert_eq!(body("no blocks"), None);
+    }
+    #[test]
+    fn an_edited_reply_needs_text_or_a_call_on_every_wire() {
+        let messages = conversation();
+        let text = render(&messages, "");
+        for emptied in ["", "  "] {
+            let text = text.replace("done", emptied);
+            for wire in [
+                Wire::ChatCompletions,
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages,
+            ] {
+                let problem = parse(&text, &messages, wire, &mut |_| Err("no".into()));
+                let problem = problem.unwrap_err();
+                assert_eq!(
+                    problem, "line 22: an assistant reply needs text or a call",
+                    "{wire:?}"
+                );
+            }
+        }
     }
     #[test]
     fn text_from_the_model_cannot_make_blocks() {
@@ -993,6 +1153,8 @@ mod tests {
                 json!({"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"x"}),
                 json!({"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"answer"}]}),
             ],
+            prefix: None,
+            model: None,
         });
         let messages = vec![
             Message::text(Role::System, "s".into()),

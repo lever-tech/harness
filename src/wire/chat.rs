@@ -1,6 +1,6 @@
-use super::{Decode, Effort, ModelResult};
+use super::{Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Request, bounded};
 use crate::{
-    conversation::{self, Call, Function, Message, Role},
+    conversation::{self, Call, Function, Message, Replay, Role},
     error::{Error, Result},
     json::{self, field, optional, present},
     media::{Media, Urls},
@@ -8,12 +8,16 @@ use crate::{
     text::append,
     usage::{Speed, Usage},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[derive(Default)]
 pub struct Decoder {
     content: String,
     reasoning: String,
+    /// `reasoning_details` with their fragments joined, and the bytes the
+    /// fragments took.
+    details: Vec<Value>,
+    retained: usize,
     /// Tool calls by index, built from fragments, and whether their
     /// arguments passed the limit.
     calls: Vec<Option<(Call, bool)>>,
@@ -52,6 +56,12 @@ impl Decode for Decoder {
         }
         let mut message = Message::text(Role::Assistant, self.content.clone());
         message.reasoning = (!self.reasoning.is_empty()).then(|| self.reasoning.clone());
+        message.provider_state = (!self.details.is_empty()).then(|| Replay {
+            output: self.details.clone(),
+            prefix: None,
+            model: None,
+        });
+        validate_replay(&message).map_err(|_| Error::new("InvalidResponse"))?;
         let mut replaced = Vec::new();
         for call in &self.calls {
             let (mut call, long) = call.clone().ok_or(Error::new("InvalidToolCall"))?;
@@ -145,6 +155,7 @@ impl Decoder {
         // and replays on later requests. They are bounded like content and
         // tolerated, not rejected, so reasoning-capable providers work.
         append_reasoning(&mut self.reasoning, delta)?;
+        self.details(delta)?;
         if let Some(content) = optional(delta, "content")? {
             append(&mut self.content, content, conversation::TEXT_LIMIT)?;
         }
@@ -160,6 +171,43 @@ impl Decoder {
                 return Err(Error::new("IncompleteResponse"));
             }
             self.finish = Some(reason.into());
+        }
+        Ok(())
+    }
+    /// Structured reasoning, kept to send back as it came: Claude's thinking
+    /// carries a signature, without which the next request cannot return
+    /// it. A `reasoning.` fragment with the index and type of the detail
+    /// before it extends that detail: its text joins, and its other fields
+    /// replace. Any other `reasoning.` fragment starts a detail. A detail of
+    /// another type is skipped: not kept, not sent back.
+    fn details(&mut self, delta: &Value) -> Result<()> {
+        let Some(details) = present(delta, "reasoning_details") else {
+            return Ok(());
+        };
+        for detail in details.as_array().ok_or(Error::new("InvalidResponse"))? {
+            let fields = detail.as_object().ok_or(Error::new("InvalidResponse"))?;
+            if !reasoning_type(detail) {
+                continue;
+            }
+            let bytes = json::encode(detail, REPLAY_LIMIT)?.len();
+            if bytes > REPLAY_LIMIT - self.retained {
+                return Err(Error::new("ResponseLimit"));
+            }
+            self.retained += bytes;
+            let index = fields.get("index").filter(|index| !index.is_null());
+            let (count, last) = (self.details.len(), self.details.last_mut());
+            let same = |last: &&mut Value| {
+                index.is_some()
+                    && last.get("index") == index
+                    && last.get("type") == fields.get("type")
+            };
+            match last.filter(same) {
+                Some(last) => join(last, fields),
+                None if count == ITEM_LIMIT => {
+                    return Err(Error::new("ResponseLimit"));
+                }
+                None => self.details.push(detail.clone()),
+            }
         }
         Ok(())
     }
@@ -222,6 +270,39 @@ fn append_reasoning(out: &mut String, delta: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Adds a fragment's fields to its detail: text joins, and any other value
+/// that is not null replaces.
+fn join(detail: &mut Value, fields: &Map<String, Value>) {
+    for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+        match (&mut detail[key.as_str()], value) {
+            (Value::String(text), Value::String(more))
+                if matches!(key.as_str(), "text" | "summary" | "data") =>
+            {
+                text.push_str(more)
+            }
+            (old, value) => *old = value.clone(),
+        }
+    }
+}
+fn reasoning_type(detail: &Value) -> bool {
+    (detail["type"].as_str()).is_some_and(|kind| kind.starts_with("reasoning."))
+}
+/// A reply's state on this wire is its `reasoning_details` as the stream
+/// built them: objects of a `reasoning.` type, within the limits of a reply.
+pub fn validate_replay(message: &Message) -> Result<()> {
+    let Some(replay) = &message.provider_state else {
+        return Ok(());
+    };
+    let items = &replay.output;
+    if message.role != Role::Assistant
+        || items.is_empty()
+        || !items.iter().all(reasoning_type)
+        || !bounded(items)
+    {
+        return Err(Error::new("IncompatibleContinuation"));
+    }
+    Ok(())
+}
 /// A terminal accounting frame: repeats the finish reason without new output.
 /// OpenRouter attaches usage to such a frame after the finish-bearing chunk.
 fn accounting(value: &Value, finish: &str) -> Result<bool> {
@@ -242,24 +323,42 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
     }
     Ok(matches!(optional(delta, "role")?, None | Some("assistant")))
 }
-/// The request body without `extra_body`, which the caller merges.
+/// The request body without `extra_body`, which the caller merges, and the
+/// hash of all it sends: the `Prefix` of its reply.
 pub fn request(
     model: &str,
-    tool: Value,
+    tools: Vec<Value>,
     messages: &[Message],
     urls: &mut Urls,
     max_tokens: Option<u32>,
     effort: Option<Effort>,
-) -> Result<Value> {
-    if messages.iter().any(|m| m.provider_state.is_some()) {
-        return Err(Error::new("IncompatibleContinuation"));
+) -> Result<Request> {
+    for message in messages {
+        validate_replay(message)?;
     }
+    let tools: Vec<_> = (tools.into_iter())
+        .map(|tool| json!({"type":"function","function":tool}))
+        .collect();
+    let tools = Value::from(tools);
+    let mut prefix = Prefix::new(&tools);
     // Tool messages are text only: the files of a batch of calls follow it
     // in one user message.
     let mut wired = Vec::new();
     let mut viewed = Vec::new();
+    let mut unsent = 0;
     for (index, message) in messages.iter().enumerate() {
-        wired.push(wire(message, urls));
+        let mut value = wire(message, urls);
+        // A reply's details, signatures and all, go back only after the
+        // prefix they came after; once it changed, nothing does.
+        if let Some(replay) = &message.provider_state {
+            if prefix.holds(replay) {
+                value["reasoning_details"] = replay.output.clone().into();
+            } else if replay.prefix.is_some() {
+                unsent += 1;
+            }
+        }
+        prefix.add(&value);
+        wired.push(value);
         if message.role == Role::Tool {
             let id = message.tool_call_id.as_deref().unwrap_or_default();
             viewed.extend(
@@ -272,19 +371,25 @@ pub fn request(
         let next = messages.get(index + 1);
         if next.is_none_or(|m| m.role != Role::Tool) && !viewed.is_empty() {
             let content = parts("", viewed.drain(..), urls);
-            wired.push(json!({"role":"user","content":content}));
+            let value = json!({"role":"user","content":content});
+            prefix.add(&value);
+            wired.push(value);
         }
     }
     let messages = wired;
     let mut request = json!({"model":model,"messages":messages,"stream":true,"stream_options":{"include_usage":true},
-        "tools":[{"type":"function","function":tool}]});
+        "tools":tools});
     if let Some(count) = max_tokens {
         request["max_tokens"] = count.into();
     }
     if let Some(value) = effort.and_then(Effort::wire) {
         request["reasoning_effort"] = value.into();
     }
-    Ok(request)
+    Ok(Request {
+        body: request,
+        prefix: Some(prefix.hash()),
+        unsent,
+    })
 }
 
 /// A message as the wire takes it: without the tool result's record. A user
@@ -305,7 +410,11 @@ fn wire(message: &Message, urls: &mut Urls) -> Value {
     if let Some(id) = &message.tool_call_id {
         value["tool_call_id"] = id.as_str().into();
     }
-    if let Some(reasoning) = &message.reasoning {
+    // A reply with details sends them, or nothing (see `request`); else its
+    // text, which is all some providers stream.
+    if message.provider_state.is_none()
+        && let Some(reasoning) = &message.reasoning
+    {
         value["reasoning"] = reasoning.as_str().into();
     }
     value
@@ -335,8 +444,21 @@ fn parts<'a>(
 mod tests {
     use super::*;
     use crate::wire::feed;
-    fn tool() -> Value {
-        conversation::shell_schema(60, true, &[])
+    fn tool() -> Vec<Value> {
+        vec![conversation::shell_schema(
+            include_str!("../prompts/shell.md"),
+            60,
+            true,
+            &[],
+        )]
+    }
+    /// `reply` as the provider gave it to a request of `before`.
+    fn after(before: &[Message], mut reply: Message) -> Message {
+        let sent = request("m", tool(), before, &mut Urls::default(), None, None).unwrap();
+        if let Some(state) = &mut reply.provider_state {
+            state.prefix = sent.prefix;
+        }
+        reply
     }
     #[test]
     fn reasoning_effort_is_encoded_and_default_is_omitted() {
@@ -349,7 +471,8 @@ mod tests {
             Some(16),
             Some(Effort::Low),
         )
-        .unwrap();
+        .unwrap()
+        .body;
         assert_eq!(body["reasoning_effort"], "low");
         let body = request(
             "m",
@@ -359,7 +482,8 @@ mod tests {
             Some(16),
             Some(Effort::Disabled),
         )
-        .unwrap();
+        .unwrap()
+        .body;
         assert_eq!(body["reasoning_effort"], "none");
         let body = request(
             "m",
@@ -369,7 +493,8 @@ mod tests {
             None,
             Some(Effort::Default),
         )
-        .unwrap();
+        .unwrap()
+        .body;
         assert!(body.get("reasoning_effort").is_none());
         // No limit is sent unless the profile sets one.
         assert!(body.get("max_tokens").is_none());
@@ -409,7 +534,9 @@ mod tests {
             viewed,
             Message::tool("c2".into(), result, "exit 0".into()),
         ];
-        let body = request("m", tool(), &messages, &mut urls(), None, None).unwrap();
+        let body = request("m", tool(), &messages, &mut urls(), None, None)
+            .unwrap()
+            .body;
         let wired = body["messages"].as_array().unwrap();
         let text = |text: &str| json!({"type":"text","text":text});
         let image = |url: &str| json!({"type":"image_url","image_url":{"url":url}});
@@ -431,7 +558,9 @@ mod tests {
             &[Message::text(Role::Assistant, "done".into())],
         ]
         .concat();
-        let body = request("m", tool(), &more, &mut urls(), None, None).unwrap();
+        let body = request("m", tool(), &more, &mut urls(), None, None)
+            .unwrap()
+            .body;
         assert_eq!(body["messages"].as_array().unwrap()[..5], wired[..]);
         // A document goes as a file, named after its stored file.
         let mut documents = messages.to_vec();
@@ -441,7 +570,9 @@ mod tests {
             height: 0,
             ..file('b')
         }];
-        let body = request("m", tool(), &documents, &mut urls(), None, None).unwrap();
+        let body = request("m", tool(), &documents, &mut urls(), None, None)
+            .unwrap()
+            .body;
         let filename = format!("media-{}.pdf", "b".repeat(64));
         assert_eq!(
             body["messages"][4]["content"].as_array().unwrap()[..],
@@ -681,13 +812,300 @@ mod tests {
         let body = request(
             "m",
             tool(),
-            std::slice::from_ref(&result.message),
+            &[after(&[], result.message.clone())],
             &mut Urls::default(),
             Some(16),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .body;
+        // The details go back in place of the text; without them, the text.
+        let details = json!([
+            {"type":"reasoning.text","text":"think"},
+            {"type":"reasoning.summary","summary":" more"},
+            {"type":"reasoning.encrypted","data":"opaque"},
+        ]);
+        assert_eq!(body["messages"][0]["reasoning_details"], details);
+        assert!(body["messages"][0].get("reasoning").is_none());
+        // Details that came after another prefix go back as neither.
+        let body = request(
+            "m",
+            tool(),
+            std::slice::from_ref(&result.message),
+            &mut Urls::default(),
+            None,
+            None,
+        );
+        let sent = &body.unwrap().body["messages"][0];
+        assert!(sent.get("reasoning_details").is_none() && sent.get("reasoning").is_none());
+        let mut text = result.message;
+        text.provider_state = None;
+        let body = request("m", tool(), &[text], &mut Urls::default(), None, None)
+            .unwrap()
+            .body;
         assert_eq!(body["messages"][0]["reasoning"], "thinking more");
+        assert!(body["messages"][0].get("reasoning_details").is_none());
+    }
+    /// OpenRouter streams Claude's thinking in fragments of one detail and
+    /// sends its signature last.
+    fn openrouter(details: &[Value]) -> String {
+        let delta = |details: &Value| json!({"choices":[{"index":0,"delta":{"reasoning_details":[details]}}]});
+        let mut stream: String = (details.iter())
+            .map(|detail| format!("data: {}\n\n", delta(detail)))
+            .collect();
+        let call = r#"{"index":0,"id":"c","type":"function","function":{"name":"shell","arguments":"{}"}}"#;
+        stream += &format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{call}],\"reasoning_details\":[]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n"
+        );
+        stream + "data: [DONE]\n\n"
+    }
+    #[test]
+    fn reasoning_details_are_joined_by_index_and_sent_back_with_their_signature() {
+        let text = |text: &str, index: u64| json!({"type":"reasoning.text","text":text,"signature":null,"format":"anthropic-claude-v1","index":index});
+        let signed = |index: u64| json!({"type":"reasoning.text","signature":"c2ln","format":"anthropic-claude-v1","index":index});
+        let stream = openrouter(&[
+            text("Let ", 0),
+            text("me see.", 0),
+            signed(0),
+            json!({"type":"reasoning.encrypted","data":"b3Bh","format":"anthropic-claude-v1","index":1}),
+            text("Again.", 2),
+            signed(2),
+        ]);
+        for width in [1, 7, 64, 4096] {
+            let mut d = Decoder::default();
+            feed(&mut d, stream.as_bytes(), width).unwrap();
+            assert_eq!(d.shown().1, "Let me see.Again.");
+            let message = d.result().unwrap().message;
+            let joined = |text: &str, index: u64| json!({"type":"reasoning.text","text":text,"signature":"c2ln","format":"anthropic-claude-v1","index":index});
+            let details = vec![
+                joined("Let me see.", 0),
+                json!({"type":"reasoning.encrypted","data":"b3Bh","format":"anthropic-claude-v1","index":1}),
+                joined("Again.", 2),
+            ];
+            assert_eq!(
+                message.provider_state,
+                Some(Replay {
+                    output: details.clone(),
+                    prefix: None,
+                    model: None,
+                })
+            );
+            let message = after(&[], message);
+            // The reply goes back as it came, and later requests extend it.
+            let result = Message::tool(
+                "c".into(),
+                conversation::ToolResult::new(conversation::Status::Exited),
+                "exit 0".into(),
+            );
+            let first = request(
+                "m",
+                tool(),
+                std::slice::from_ref(&message),
+                &mut Urls::default(),
+                None,
+                None,
+            )
+            .unwrap()
+            .body;
+            let second = request(
+                "m",
+                tool(),
+                &[message, result],
+                &mut Urls::default(),
+                None,
+                None,
+            )
+            .unwrap()
+            .body;
+            assert_eq!(first["messages"][0]["reasoning_details"], json!(details));
+            assert_eq!(second["messages"][0], first["messages"][0]);
+        }
+    }
+    #[test]
+    fn reasoning_details_are_bounded_and_typed() {
+        let decode = |details: Vec<Value>| {
+            let mut d = Decoder::default();
+            feed(&mut d, openrouter(&details).as_bytes(), 4096)?;
+            d.result()
+        };
+        let encrypted = |index: usize, data: &str| json!({"type":"reasoning.encrypted","data":data,"index":index});
+        // As many details as a reply may hold, and no more.
+        let most: Vec<_> = (0..ITEM_LIMIT).map(|i| encrypted(i, "x")).collect();
+        assert_eq!(
+            decode(most.clone())
+                .unwrap()
+                .message
+                .provider_state
+                .unwrap()
+                .output
+                .len(),
+            ITEM_LIMIT
+        );
+        let more = [most, vec![encrypted(ITEM_LIMIT, "x")]].concat();
+        assert_eq!(decode(more).unwrap_err().name(), "ResponseLimit");
+        // Fragments of one detail count all their bytes.
+        let piece = "x".repeat(250_000);
+        let fragments = (0..9).map(|_| encrypted(0, &piece)).collect();
+        assert_eq!(decode(fragments).unwrap_err().name(), "ResponseLimit");
+        let fragments = (0..8).map(|_| encrypted(0, &piece)).collect();
+        let output = decode(fragments)
+            .unwrap()
+            .message
+            .provider_state
+            .unwrap()
+            .output;
+        assert_eq!(output[0]["data"].as_str().unwrap().len(), 8 * piece.len());
+        // Details of another type, or with none, are skipped, as their text is.
+        for detail in [json!({"text":"a"}), json!({"type":"thinking","text":"a"})] {
+            let message = decode(vec![detail]).unwrap().message;
+            assert_eq!(message.provider_state, None);
+        }
+        let other = json!({"type":"other","index":0});
+        let output = decode(vec![encrypted(0, "a"), other])
+            .unwrap()
+            .message
+            .provider_state
+            .unwrap()
+            .output;
+        assert_eq!(output, [encrypted(0, "a")]);
+        // A fragment that is not an object is not a detail at all.
+        assert_eq!(
+            decode(vec![json!("a")]).unwrap_err().name(),
+            "InvalidResponse"
+        );
+        // A fragment joins the detail with its index and type, and no other.
+        let fragment = json!({"type":"reasoning.encrypted","signature":"s","index":0});
+        let output = decode(vec![encrypted(0, "a"), fragment])
+            .unwrap()
+            .message
+            .provider_state
+            .unwrap()
+            .output;
+        assert_eq!(
+            output,
+            [json!({"type":"reasoning.encrypted","data":"a","signature":"s","index":0})]
+        );
+        let text = json!({"type":"reasoning.text","text":"b","index":0});
+        let output = decode(vec![encrypted(0, "a"), text.clone()])
+            .unwrap()
+            .message
+            .provider_state
+            .unwrap()
+            .output;
+        assert_eq!(output, [encrypted(0, "a"), text]);
+    }
+    #[test]
+    fn details_go_back_only_after_the_prefix_they_came_after() {
+        let reply = |n: usize, call: bool| {
+            let mut reply = Message::text(Role::Assistant, format!("reply {n}"));
+            reply.reasoning = Some("t".into());
+            let detail = json!({"type":"reasoning.text","text":"t","signature":format!("s{n}")});
+            reply.provider_state = Some(Replay {
+                output: vec![detail],
+                prefix: None,
+                model: None,
+            });
+            if call {
+                reply.tool_calls = vec![Call::shell(format!("c{n}"), "{}".into())];
+            }
+            reply
+        };
+        let result = |text: &str| {
+            let result = conversation::ToolResult::new(conversation::Status::Exited);
+            Message::tool("c1".into(), result, text.into())
+        };
+        // Each reply records the prefix of the request it answered.
+        let mut messages = vec![
+            Message::text(Role::System, "rules".into()),
+            Message::text(Role::User, "go".into()),
+        ];
+        messages.push(after(&messages, reply(1, true)));
+        messages.push(result("exit 0"));
+        messages.push(after(&messages, reply(2, false)));
+        // Which replies a request sends with their details; never the text.
+        let sent = |messages: &[Message], tools: Vec<Value>| -> Vec<bool> {
+            let body = request("m", tools, messages, &mut Urls::default(), None, None);
+            let body = body.unwrap().body;
+            let replies = body["messages"].as_array().unwrap().iter();
+            (replies.filter(|m| m["role"] == "assistant"))
+                .inspect(|m| assert!(m.get("reasoning").is_none(), "{m}"))
+                .map(|m| m.get("reasoning_details").is_some())
+                .collect()
+        };
+        assert_eq!(sent(&messages, tool()), [true, true]);
+        let mut next = messages.clone();
+        next.push(Message::text(Role::User, "more".into()));
+        assert_eq!(sent(&next, tool()), [true, true]);
+        // New instructions or tools, or an edit before both, stop both.
+        let changed = |n: usize, message: Message| {
+            let mut changed = messages.clone();
+            changed[n] = message;
+            changed
+        };
+        let rules = changed(0, Message::text(Role::System, "new rules".into()));
+        assert_eq!(sent(&rules, tool()), [false, false]);
+        let tools = vec![conversation::shell_schema(
+            include_str!("../prompts/shell.md"),
+            61,
+            true,
+            &[],
+        )];
+        assert_eq!(sent(&messages, tools), [false, false]);
+        let edited = changed(1, Message::text(Role::User, "go on".into()));
+        assert_eq!(sent(&edited, tool()), [false, false]);
+        // An edit between them stops only the later one.
+        assert_eq!(sent(&changed(3, result("edited")), tool()), [true, false]);
+        // The request counts the replies it sends without their details.
+        let unsent = |messages: &[Message]| {
+            let body = request("m", tool(), messages, &mut Urls::default(), None, None);
+            body.unwrap().unsent
+        };
+        let between = changed(3, result("edited"));
+        assert_eq!([&messages, &rules, &between].map(|m| unsent(m)), [0, 2, 1]);
+        // A compaction keeps the summary after its prompt alone: it no
+        // longer has the prefix it came after.
+        let prompt = Message::text(Role::User, "Summarize.".into());
+        let summary = after(
+            &[&messages[..], std::slice::from_ref(&prompt)].concat(),
+            reply(3, false),
+        );
+        let compacted = [messages[0].clone(), prompt, summary];
+        assert_eq!(sent(&compacted, tool()), [false]);
+        // A reply after the change came after the new prefix: it goes back.
+        let mut edited = edited;
+        edited.push(Message::text(Role::User, "more".into()));
+        edited.push(after(&edited, reply(4, false)));
+        assert_eq!(sent(&edited, tool()), [false, false, true]);
+    }
+    #[test]
+    fn a_recorded_reply_state_must_be_reasoning_details() {
+        let reply = |output: Vec<Value>| {
+            let mut message = Message::text(Role::Assistant, "hi".into());
+            message.provider_state = Some(Replay {
+                output,
+                prefix: None,
+                model: None,
+            });
+            message
+        };
+        let detail = json!({"type":"reasoning.text","text":"t","signature":"s"});
+        assert!(validate_replay(&reply(vec![detail.clone()])).is_ok());
+        let mut user = reply(vec![detail.clone()]);
+        user.role = Role::User;
+        let responses = json!({"type":"reasoning","id":"rs","summary":[]});
+        let long = json!({"type":"reasoning.encrypted","data":"x".repeat(REPLAY_LIMIT)});
+        for message in [
+            user,
+            reply(Vec::new()),
+            reply(vec![responses]),
+            reply(vec![detail; ITEM_LIMIT + 1]),
+            reply(vec![long]),
+        ] {
+            let error = validate_replay(&message).unwrap_err();
+            assert_eq!(error.name(), "IncompatibleContinuation");
+            let sent = request("m", tool(), &[message], &mut Urls::default(), None, None);
+            assert_eq!(sent.unwrap_err().name(), "IncompatibleContinuation");
+        }
     }
     #[test]
     fn a_semantic_finish_and_a_refusal_are_replies_the_provider_ended() {

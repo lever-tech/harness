@@ -6,10 +6,12 @@ use crate::{
     conversation::{self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
 };
+use serde::Deserialize;
 use std::{
     borrow::Cow,
     collections::VecDeque,
     ffi::OsString,
+    fs::File,
     io::{Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -20,10 +22,51 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-/// One shell call, decoded before policy runs. It and the turn's environment
+/// A program and its arguments, as a config names an MCP server or the
+/// `environment` commands run through, such as `["/bin/bash", "-c"]` or
+/// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
+/// NUL.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct Argv {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+impl TryFrom<Vec<String>> for Argv {
+    type Error = Error;
+    fn try_from(mut argv: Vec<String>) -> Result<Self> {
+        if argv.first().is_none_or(String::is_empty) || argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(Error::new("InvalidArgv"));
+        }
+        let program = argv.remove(0).into();
+        Ok(Self {
+            program,
+            args: argv,
+        })
+    }
+}
+impl Argv {
+    /// The program and its arguments, as a config writes them.
+    pub fn words(&self) -> Vec<String> {
+        let program = self.program.to_string_lossy().into_owned();
+        std::iter::once(program)
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+    /// Whether a command it runs, as one last argument, may start with `-`:
+    /// only when the argv ends in `--`, which ends a program's options. A
+    /// shell reads a dash after `-c` as an option of its own, and `--` as
+    /// the name of a script.
+    pub fn takes_dash(&self) -> bool {
+        matches!(self.args.last().map(String::as_str), Some("--"))
+    }
+}
+
+/// One shell call, decoded before policy runs. It and the turn's variables
 /// stay fixed while awaiting approval.
 #[derive(Clone)]
 pub struct ShellCall {
@@ -32,36 +75,58 @@ pub struct ShellCall {
     /// Shown to the user instead of the command.
     pub description: String,
     pub cwd: PathBuf,
-    pub shell: PathBuf,
+    /// What the command runs through: it is the last argument, never
+    /// parsed here.
+    pub environment: Argv,
     pub timeout_s: u32,
     /// Stdout is a file for the model to look at, and stderr the text.
     pub view: bool,
+    /// The saved output that is stdin; without one, stdin is empty.
+    pub input: Option<Input>,
+    /// The name the output is saved under; the model then reads only its size.
+    pub output: Option<String>,
 }
-/// Runs `call` with only `environment`; stdout and stderr go to `sink`, and
+/// A saved output, opened for a call to read as its stdin.
+#[derive(Clone)]
+pub struct Input {
+    /// As the call gave it: a name or a number.
+    pub name: String,
+    pub bytes: u64,
+    pub file: Arc<File>,
+}
+/// Runs `call` with only `variables`; stdout and stderr go to `sink`, and
 /// about `keep` bytes from their start and end stay in memory. With
-/// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`.
+/// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`. Stdin is
+/// the input's file itself, so a command that reads none of it, or stops
+/// early, is never waited on.
 pub fn execute(
     call: &ShellCall,
-    environment: &[(OsString, OsString)],
+    variables: &[(OsString, OsString)],
     sink: &mut dyn Write,
     file: &mut Vec<u8>,
     (limit, keep): (usize, usize),
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Run> {
-    let mut command = Command::new(&call.shell);
+    let mut command = Command::new(&call.environment.program);
     command
-        .arg("-c")
+        .args(&call.environment.args)
         .arg(&call.command)
         .current_dir(&call.cwd)
         .env_clear()
-        .envs(environment.iter().cloned());
+        .envs(variables.iter().cloned());
+    let input = (call.input.as_ref()).map(|input| input.file.try_clone());
+    let command = (command, input.transpose()?);
     let timeout = Duration::from_secs(call.timeout_s.into());
     let streams = match call.view {
         true => Streams::Apart(file, crate::media::FILE_LIMIT),
         false => Streams::Merged,
     };
-    supervise(command, streams, sink, (limit, keep), timeout, flag, clock)
+    let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
+    if run.error == Some(SPAWN_FAILED) && !call.cwd.is_dir() {
+        run.spawn_error = Some(format!("cwd {} is not a directory", call.cwd.display()));
+    }
+    Ok(run)
 }
 
 /// Where a supervised command's output goes.
@@ -70,16 +135,19 @@ pub enum Streams<'a> {
     Merged,
     /// Stdout as the text; stderr as the command has it.
     Stdout,
+    /// Stderr as the text; stdout discarded.
+    Stderr,
     /// Stderr as the text; stdout into the `Vec`, up to the limit.
     Apart(&'a mut Vec<u8>, usize),
 }
 
-/// Runs `command` in its own process group with empty stdin, and copies at
-/// most `limit` bytes of its text (see `Streams`) to `sink`, keeping the
-/// first quarter of `keep` and the last of the rest. The group is stopped
-/// when the leader exits, after `timeout`, or when `flag` is set.
+/// Runs `command` in its own process group, with `stdin` if given, else an
+/// empty one, and copies at most `limit` bytes of its text (see `Streams`)
+/// to `sink`, keeping the first quarter of `keep` and the last of the rest.
+/// The group is stopped when the leader exits, after `timeout`, or when
+/// `flag` is set.
 pub fn supervise(
-    mut command: Command,
+    (mut command, stdin): (Command, Option<File>),
     streams: Streams<'_>,
     sink: &mut dyn Write,
     (limit, keep): (usize, usize),
@@ -103,6 +171,10 @@ pub fn supervise(
         Streams::Stdout => {
             command.stdout(Stdio::from(OwnedFd::from(output)));
         }
+        Streams::Stderr => {
+            command.stderr(Stdio::from(OwnedFd::from(output)));
+            command.stdout(Stdio::null());
+        }
         Streams::Apart(file, most) => {
             let (input, stdout) = UnixStream::pair()?;
             input.set_nonblocking(true)?;
@@ -112,7 +184,8 @@ pub fn supervise(
             capture.file = Some(Stream::new(input, file, output, "FileLimit"));
         }
     }
-    command.stdin(Stdio::null()).process_group(0);
+    command.stdin(stdin.map_or_else(Stdio::null, Stdio::from));
+    command.process_group(0);
     // Timed from before the spawn: a command can move a test clock at once.
     let started = clock.now();
     let child = command.spawn();
@@ -149,7 +222,15 @@ pub fn output(
 ) -> Result<Vec<u8>> {
     command.stderr(Stdio::null());
     let (stdout, sink) = (Streams::Stdout, &mut std::io::sink());
-    let run = supervise(command, stdout, sink, (limit, limit), timeout, flag, clock)?;
+    let run = supervise(
+        (command, None),
+        stdout,
+        sink,
+        (limit, limit),
+        timeout,
+        flag,
+        clock,
+    )?;
     cancel::check(flag)?;
     match run.exit {
         Some(exit) if run.status == Status::Exited && exit.success() => {}
@@ -187,17 +268,56 @@ impl Run {
         let whole = self.head.len() + self.tail.len() == self.total;
         whole.then(|| [self.head, self.tail].concat())
     }
+    /// A run that ended as `status` with `bytes` as its whole output, kept
+    /// as `supervise` keeps it: at most `limit` bytes, about `keep` of them
+    /// in memory.
+    pub fn of(
+        (status, error, exit): (Status, Option<&'static str>, Option<ExitStatus>),
+        bytes: &[u8],
+        (limit, keep): (usize, usize),
+    ) -> Self {
+        let mut output = Output::new(limit, keep);
+        output.add(&bytes[..bytes.len().min(limit)]);
+        let (status, error) = match bytes.len() > limit {
+            true => (Status::Limit, Some("OutputLimit")),
+            false => (status, error),
+        };
+        Run {
+            status,
+            error,
+            exit,
+            total: output.total,
+            lines: output.lines,
+            elapsed_ms: 0,
+            head: output.head,
+            tail: output.tail.into(),
+            spawn_error: None,
+        }
+    }
     /// The result and the text the model reads: what happened, notes (`note`
     /// last), a blank line, then the output, cut in the middle if it is long.
+    /// The output is saved as output `number`; with `output`, the name the
+    /// call gave, the model reads its size instead of the output. A timeout
+    /// names `timeout_s`, the call's limit.
     pub fn report(
         mut self,
-        call: &ShellCall,
-        artifact: &str,
+        (output, timeout_s): (Option<&str>, u32),
+        number: usize,
         note: Option<&str>,
     ) -> (ToolResult, String) {
-        let full = format!("$LH_SESSION_DIR/{artifact}");
+        let count = |count: usize, word: &str| match count {
+            1 => format!("1 {word}"),
+            _ => format!("{count} {word}s"),
+        };
+        let saved = output.map(|name| {
+            let (bytes, lines) = (count(self.total, "byte"), count(self.lines, "line"));
+            format!("output saved as {name:?}: {bytes}, {lines}")
+        });
+        if saved.is_some() {
+            (self.head, self.tail) = (Vec::new(), Vec::new());
+        }
         let mut gap = String::new();
-        if self.head.len() + self.tail.len() < self.total {
+        if saved.is_none() && self.head.len() + self.tail.len() < self.total {
             // Cut at line ends if one is near, else between characters.
             let near = self.head.len().saturating_sub(CUT_SEARCH);
             let end = match self.head[near..].iter().rposition(|&b| b == b'\n') {
@@ -229,7 +349,7 @@ impl Run {
             } else {
                 "\n"
             };
-            gap = format!("{newline}[{omitted} omitted; full output in {full}]\n");
+            gap = format!("{newline}[{omitted} omitted; the whole output is input \"{number}\"]\n");
         }
         // Output that fits is decoded whole: the split between head and tail
         // may fall inside a character.
@@ -248,7 +368,7 @@ impl Run {
             signal: self.exit.and_then(|e| e.signal()),
             output_bytes: self.total,
             elapsed_ms: Some(self.elapsed_ms),
-            artifact: Some(artifact.into()),
+            artifact: Some(crate::session::artifact(number)),
             error: self.error.map(Into::into),
             ..ToolResult::new(self.status)
         };
@@ -256,13 +376,7 @@ impl Run {
         match (self.status, self.error) {
             (Status::Timeout, _) => {
                 let most = conversation::TIMEOUT_LIMIT;
-                text += &format!(
-                    "\ntime limit {}s; timeout_s can be up to {most}",
-                    call.timeout_s
-                );
-            }
-            (_, Some(SPAWN_FAILED)) if !call.cwd.is_dir() => {
-                text += &format!("\ncwd {} is not a directory", call.cwd.display());
+                text += &format!("\ntime limit {timeout_s}s; timeout_s can be up to {most}");
             }
             (_, Some(SPAWN_FAILED)) => {
                 if let Some(error) = &self.spawn_error {
@@ -272,7 +386,11 @@ impl Run {
             _ => {}
         }
         if lossy {
-            text += &format!("\nnot UTF-8: shown with U+FFFD; exact bytes in {full}");
+            text +=
+                &format!("\nnot UTF-8: shown with U+FFFD; the exact bytes are input \"{number}\"");
+        }
+        if let Some(saved) = saved {
+            text = text + "\n" + &saved;
         }
         if let Some(note) = note {
             text = text + "\n" + note;
@@ -535,7 +653,8 @@ impl Drop for OwnedChild {
         }
     }
 }
-fn exited(pid: libc::pid_t) -> Result<bool> {
+/// Whether child `pid` exited, without reaping it.
+pub(crate) fn exited(pid: libc::pid_t) -> Result<bool> {
     loop {
         // SAFETY: zero-initialized siginfo storage and an exact owned child ID.
         unsafe {
@@ -646,6 +765,25 @@ mod tests {
     }
 
     #[test]
+    fn an_argv_has_a_program_and_takes_a_dash_only_when_it_ends_in_dashes() {
+        let parse = |argv: &[&str]| {
+            Argv::try_from(argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+        };
+        for bad in [&[][..], &[""], &["/bin/sh", "-c\0"]] {
+            assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgv");
+        }
+        for (argv, dash) in [
+            (&["/bin/bash", "-c"][..], false),
+            (&["ssh", "-T", "box", "--"], true),
+            (&["ssh", "-T", "box"], false),
+            (&["lh-telegram"], false),
+            (&["sh", "--", "-c"], false),
+        ] {
+            assert_eq!(parse(argv).unwrap().takes_dash(), dash, "{argv:?}");
+        }
+    }
+
+    #[test]
     fn output_keeps_its_start_and_end_and_stops_at_the_limit() {
         fuzz(1000, |rng| {
             let damaged = rng.chance(30);
@@ -682,9 +820,11 @@ mod tests {
             command: "true".into(),
             description: String::new(),
             cwd: "/".into(),
-            shell: "/bin/sh".into(),
+            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             timeout_s: 1,
             view: false,
+            input: None,
+            output: None,
         };
         fuzz(1000, |rng| {
             let damaged = rng.chance(30);
@@ -706,7 +846,7 @@ mod tests {
                 tail: output.tail.into(),
                 spawn_error: None,
             };
-            let (result, text) = run.report(&call, "tool-0.bin", None);
+            let (result, text) = run.report((call.output.as_deref(), call.timeout_s), 0, None);
             assert_eq!(result.output_bytes, bytes.len());
             let valid = std::str::from_utf8(&bytes).is_ok();
             assert!(!valid || !text.contains("\nnot UTF-8"));
@@ -716,7 +856,7 @@ mod tests {
             if bytes.len() <= keep {
                 return assert_eq!(shown, String::from_utf8_lossy(&bytes));
             }
-            let gap = " omitted; full output in $LH_SESSION_DIR/tool-0.bin]\n";
+            let gap = " omitted; the whole output is input \"0\"]\n";
             let (before, tail) = shown.split_once(gap).unwrap();
             let (head, omitted) = before.split_at(before.rfind('[').unwrap());
             if !valid {

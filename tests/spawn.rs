@@ -9,12 +9,12 @@ use lh::{
     clock::{self, Clock},
     conversation::Status,
     conversation::ToolResult,
-    executor::{ShellCall, Streams, execute, supervise},
+    executor::{Argv, Input, ShellCall, Streams, execute, supervise},
 };
-use std::{ffi::OsString, path::Path, process::Command, time::Duration};
+use std::{ffi::OsString, fs::File, path::Path, process::Command, sync::Arc, time::Duration};
 use support::tempdir;
 
-/// Runs `command` and reports it as tool-N.bin, with the output in memory.
+/// Runs `command` and reports it as output 7, with the output in memory.
 fn run(command: &str, timeout_s: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
     run_in(
         command,
@@ -31,10 +31,18 @@ fn run_in(
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
-    run_with(Path::new("/bin/sh"), command, cwd, timeout_s, bounds, flag)
+    run_with(&["/bin/sh", "-c"], command, cwd, timeout_s, bounds, flag)
 }
+/// The environment `argv`.
+fn environment(argv: &[&str]) -> Argv {
+    let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
+    argv.try_into().unwrap()
+}
+/// A wrapper in front of `/bin/sh -c`, as `ssh` or `docker exec -i` would
+/// be: a process of its own between lh and the command.
+const WRAPPER: [&str; 4] = ["/bin/sh", "-c", "/bin/sh -c \"$1\"; exit $?", "wrapper"];
 fn run_with(
-    shell: &Path,
+    argv: &[&str],
     command: &str,
     cwd: &Path,
     timeout_s: u32,
@@ -46,10 +54,15 @@ fn run_with(
         command: command.into(),
         description: String::new(),
         cwd: cwd.into(),
-        shell: shell.into(),
+        environment: environment(argv),
         timeout_s,
+        input: None,
+        output: None,
         view: false,
     };
+    run_call(&call, bounds, flag)
+}
+fn run_call(call: &ShellCall, bounds: (usize, usize), flag: &Flag) -> (ToolResult, String) {
     let mut output = Vec::new();
     // A test clock the command moves through `LH_CLOCK`.
     let dir = tempdir();
@@ -62,7 +75,7 @@ fn run_with(
     ];
     let clock = Clock::test(Some(file));
     let run = execute(
-        &call,
+        call,
         &environment,
         &mut output,
         &mut Vec::new(),
@@ -72,7 +85,36 @@ fn run_with(
     )
     .unwrap();
     assert_eq!(output.len(), run.total);
-    run.report(&call, "tool-N.bin", None)
+    run.report((call.output.as_deref(), call.timeout_s), 7, None)
+}
+/// Runs `command` with `input` as its stdin, through `argv`.
+fn feed(argv: &[&str], command: &str, timeout_s: u32, input: &[u8]) -> (ToolResult, String) {
+    let dir = tempdir();
+    let path = dir.path().join("tool-3.bin");
+    std::fs::write(&path, input).unwrap();
+    let call = ShellCall {
+        input: Some(Input {
+            name: "3".into(),
+            bytes: input.len() as u64,
+            file: Arc::new(File::open(&path).unwrap()),
+        }),
+        environment: environment(argv),
+        ..shell_call(command, timeout_s)
+    };
+    run_call(&call, (1 << 20, 64 * 1024), &Flag::new(false))
+}
+fn shell_call(command: &str, timeout_s: u32) -> ShellCall {
+    ShellCall {
+        tool_call_id: "call".into(),
+        command: command.into(),
+        description: String::new(),
+        cwd: std::env::temp_dir(),
+        environment: environment(&["/bin/sh", "-c"]),
+        timeout_s,
+        input: None,
+        output: None,
+        view: false,
+    }
 }
 
 #[test]
@@ -116,15 +158,32 @@ fn output_exit_timeout_and_limit() {
     }
 }
 #[test]
+fn the_command_is_one_last_argument() {
+    let argv = [
+        "/bin/sh",
+        "-c",
+        "printf '[%s]' \"$0\" \"$@\"",
+        "zero",
+        "one",
+    ];
+    let cwd = std::env::temp_dir();
+    let flag = Flag::new(false);
+    let (_, text) = run_with(&argv, "two; 'three' $HOME", &cwd, 5, (1024, 1024), &flag);
+    assert_eq!(text, "exit 0\n\n[zero][one][two; 'three' $HOME]");
+}
+#[test]
 fn a_view_call_keeps_stdout_raw_and_reads_stderr() {
+    // Directly, and through a wrapper.
+    for argv in [&["/bin/sh", "-c"][..], &WRAPPER] {
+        view_png(argv);
+    }
+}
+fn view_png(argv: &[&str]) {
     let call = ShellCall {
-        tool_call_id: "call".into(),
         command: r"printf '\211PNG\r\n\032\n\000'; printf noise >&2".into(),
-        description: String::new(),
-        cwd: std::env::temp_dir(),
-        shell: "/bin/sh".into(),
-        timeout_s: 10,
+        environment: environment(argv),
         view: true,
+        ..shell_call("", 10)
     };
     let (mut text, mut file) = (Vec::new(), Vec::new());
     let clock = Clock::test(None);
@@ -142,7 +201,7 @@ fn a_view_call_keeps_stdout_raw_and_reads_stderr() {
         (text, file),
         (b"noise".to_vec(), b"\x89PNG\r\n\x1a\n\0".to_vec())
     );
-    let (result, text) = run.report(&call, "tool-N.bin", Some("attached: x"));
+    let (result, text) = run.report((None, call.timeout_s), 0, Some("attached: x"));
     assert_eq!(
         (result.status, text.as_str()),
         (Status::Exited, "exit 0\nattached: x\n\nnoise")
@@ -158,7 +217,7 @@ fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
     let (mut text, mut file) = (Vec::new(), Vec::new());
     let started = std::time::Instant::now();
     let run = supervise(
-        command,
+        (command, None),
         Streams::Apart(&mut file, 64 << 20),
         &mut text,
         (16 << 20, 1024),
@@ -172,12 +231,36 @@ fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 #[test]
+fn a_supervised_command_reads_its_input_or_nothing() {
+    let tmp = tempdir();
+    let path = tmp.path().join("input");
+    std::fs::write(&path, "given").unwrap();
+    for (input, expected) in [(None, "null"), (Some(File::open(&path).unwrap()), "given")] {
+        let mut command = Command::new("/bin/sh");
+        let script = "if [ /dev/stdin -ef /dev/null ]; then echo null; else cat; fi";
+        command.arg("-c").arg(script);
+        let mut text = Vec::new();
+        let run = supervise(
+            (command, input),
+            Streams::Stdout,
+            &mut text,
+            (1024, 1024),
+            Duration::from_secs(20),
+            &Flag::new(false),
+            &Clock::default(),
+        )
+        .unwrap();
+        assert_eq!(run.status, Status::Exited);
+        assert_eq!(String::from_utf8(text).unwrap().trim_end(), expected);
+    }
+}
+#[test]
 fn a_file_past_its_limit_stops_the_command() {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg("head -c 5000 /dev/zero; sleep 5");
     let mut file = Vec::new();
     let run = supervise(
-        command,
+        (command, None),
         Streams::Apart(&mut file, 1000),
         &mut Vec::new(),
         (1024, 1024),
@@ -216,7 +299,7 @@ fn a_command_that_closes_its_pipes_is_waited_for_not_spun_on() {
         };
         let before = cpu_ms();
         let run = supervise(
-            command,
+            (command, None),
             streams,
             &mut Vec::new(),
             (1024, 1024),
@@ -260,7 +343,8 @@ fn a_shell_that_cannot_start_says_why() {
     let flag = Flag::new(false);
     let cwd = std::env::temp_dir();
     // A directory exists but cannot be executed.
-    let (result, text) = run_with(&cwd, "pwd", &cwd, 1, (1024, 1024), &flag);
+    let program = cwd.to_str().unwrap();
+    let (result, text) = run_with(&[program], "pwd", &cwd, 1, (1024, 1024), &flag);
     assert_eq!(
         (result.status, result.error.as_deref()),
         (Status::Failed, Some("SpawnFailed"))
@@ -274,10 +358,10 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
     let run = |command, keep| run_in(command, &std::env::temp_dir(), 5, (1 << 20, keep), &flag);
     let (_, text) = run("printf 'a\\377b'", 1024);
-    let full = "$LH_SESSION_DIR/tool-N.bin";
+    let full = "the whole output is input \"7\"";
     assert_eq!(
         text,
-        format!("exit 0\nnot UTF-8: shown with U+FFFD; exact bytes in {full}\n\na\u{fffd}b")
+        "exit 0\nnot UTF-8: shown with U+FFFD; the exact bytes are input \"7\"\n\na\u{fffd}b"
     );
     // 3000 three-byte characters in one line: both cuts fall inside one.
     let euros = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "\342\202\254" }'"#;
@@ -285,7 +369,7 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     assert_eq!(result.output_bytes, 9000);
     let (head, tail) = ("€".repeat(1024 / 3), "€".repeat(3072 / 3));
     let omitted = 9000 - head.len() - tail.len();
-    let gap = format!("\n[{omitted} bytes omitted; full output in {full}]\n");
+    let gap = format!("\n[{omitted} bytes omitted; {full}]\n");
     assert_eq!(text, format!("exit 0\n\n{head}{gap}{tail}"));
     // 300 of them fit, though the head ends inside one.
     let fits = r#"awk 'BEGIN { for (i = 0; i < 300; i++) printf "\342\202\254" }'"#;
@@ -304,10 +388,7 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     );
     assert_eq!(
         lines[gap],
-        format!(
-            "[{} lines omitted; full output in {full}]",
-            after - before - 1
-        )
+        format!("[{} lines omitted; {full}]", after - before - 1)
     );
     // Short output is whole.
     let (_, text) = run("seq 1 3", 1024);
@@ -318,9 +399,8 @@ fn key_command_prints_one_valid_key_or_fails() {
     let dir = tempdir();
     let file = dir.path().join("clock");
     let clock = Clock::test(Some(file.clone()));
-    let sh = (Path::new("/bin/sh"), dir.path());
-    let minute = Duration::from_secs(60);
-    let key = |command: &str| command_key(command, sh, minute, &Flag::new(false), &clock);
+    let (cwd, minute) = (dir.path(), Duration::from_secs(60));
+    let key = |command: &str| command_key(command, cwd, minute, &Flag::new(false), &clock);
     assert_eq!(
         key("printf 'synthetic-key\\n'; echo noise >&2").unwrap(),
         "synthetic-key"
@@ -336,6 +416,50 @@ fn key_command_prints_one_valid_key_or_fails() {
     // The limit given is the limit.
     let late = format!("echo 60000 > '{}'; exec sleep 600", file.display());
     assert_eq!(key(&late).unwrap_err().name(), "ApiKeyCommandFailed");
-    let cancelled = command_key("sleep 600", sh, minute, &Flag::new(true), &clock);
+    let cancelled = command_key("sleep 600", cwd, minute, &Flag::new(true), &clock);
     assert_eq!(cancelled.unwrap_err().name(), "Cancelled");
+}
+#[test]
+fn an_input_is_the_commands_stdin_and_none_is_empty() {
+    // Directly, and through a wrapper.
+    for argv in [&["/bin/sh", "-c"][..], &WRAPPER] {
+        let (result, text) = feed(argv, "tr a-z A-Z", 5, b"one\ntwo\n");
+        assert_eq!(
+            (result.status, text.as_str()),
+            (Status::Exited, "exit 0\n\nONE\nTWO\n")
+        );
+    }
+    let (_, text) = run("wc -c", 5, 1024, &Flag::new(false));
+    assert_eq!(text.split_once("\n\n").unwrap().1.trim(), "0");
+}
+#[test]
+fn a_command_may_read_part_of_its_input_or_none() {
+    let large = vec![b'x'; 8 << 20];
+    // It stops reading early: nothing waits on the rest.
+    let (result, text) = feed(&["/bin/sh", "-c"], "head -c1", 5, &large);
+    assert_eq!(
+        (result.status, text.as_str()),
+        (Status::Exited, "exit 0\n\nx")
+    );
+    // It reads none and sleeps: the time limit still stops it.
+    let (result, _) = feed(
+        &["/bin/sh", "-c"],
+        "echo 1000 > \"$LH_CLOCK\"; exec sleep 600",
+        1,
+        &large,
+    );
+    assert_eq!(result.status, Status::Timeout);
+}
+#[test]
+fn saved_output_tells_its_size_not_its_content() {
+    let call = ShellCall {
+        output: Some("listing".into()),
+        ..shell_call("printf 'a\\377\\nb\\nc'", 5)
+    };
+    let (result, text) = run_call(&call, (1 << 20, 1024), &Flag::new(false));
+    assert_eq!(result.output_bytes, 6);
+    assert_eq!(
+        text,
+        "exit 0\noutput saved as \"listing\": 6 bytes, 2 lines"
+    );
 }

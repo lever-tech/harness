@@ -1,6 +1,7 @@
 //! Token counts as providers report them, their totals, and a local cost
 //! estimate. Never a bill.
 use crate::error::{Error, Result};
+use crate::wire::CacheTtl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,6 +16,10 @@ pub struct Usage {
     /// Input tokens written to an explicit provider cache, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    /// The part of `cache_write_tokens` kept for an hour, when Claude
+    /// reports it: such writes cost more than five-minute ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
     /// Output tokens spent on reasoning, when the wire reports them as a
     /// breakdown of `completion_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,12 +46,62 @@ impl Usage {
             completion_tokens: count("completion_tokens", "output_tokens")?,
             cached_tokens: detail("cached_tokens"),
             cache_write_tokens: detail("cache_write_tokens"),
+            cache_write_1h_tokens: None,
             reasoning_tokens: output
                 .and_then(|d| d.get("reasoning_tokens"))
                 .and_then(Value::as_u64),
             cost_usd: usage.get("cost").and_then(Value::as_f64),
         };
         Ok(usage.sanitize())
+    }
+    /// Claude's usage, whose `input_tokens` leaves out the cached part: the
+    /// prompt is it plus the reads and writes.
+    pub fn anthropic(usage: &Value) -> Result<Self> {
+        let count = |name| usage.get(name).and_then(Value::as_u64);
+        let input = count("input_tokens").ok_or(Error::new("InvalidUsage"))?;
+        let read = count("cache_read_input_tokens");
+        let write = count("cache_creation_input_tokens");
+        let usage = Self {
+            prompt_tokens: input
+                .checked_add(read.unwrap_or(0))
+                .and_then(|n| n.checked_add(write.unwrap_or(0)))
+                .ok_or(Error::new("InvalidUsage"))?,
+            completion_tokens: count("output_tokens").ok_or(Error::new("InvalidUsage"))?,
+            cached_tokens: read,
+            cache_write_tokens: write,
+            cache_write_1h_tokens: (usage.get("cache_creation"))
+                .and_then(|split| split.get("ephemeral_1h_input_tokens"))
+                .and_then(Value::as_u64),
+            reasoning_tokens: None,
+            cost_usd: None,
+        };
+        Ok(usage.sanitize())
+    }
+    /// This response's cost at local rates. `None` when a reported cache
+    /// component has no rate, so a missing price is never counted as zero.
+    /// With a `ttl`, the write rate is that TTL's, so writes of another TTL,
+    /// or of one not reported, are unknown too.
+    pub fn estimate(&self, cost: &Cost, ttl: Option<CacheTtl>) -> Option<f64> {
+        let (prompt, write) = (self.prompt_tokens, self.cache_write_tokens.unwrap_or(0));
+        let hour = match ttl {
+            Some(CacheTtl::OneHour) => write,
+            _ => 0,
+        };
+        if ttl.is_some() && self.cache_write_1h_tokens.unwrap_or(0) != hour {
+            return None;
+        }
+        let cached = self.cached_tokens.unwrap_or(0).min(prompt);
+        let write = write.min(prompt.saturating_sub(cached));
+        let uncached = prompt.saturating_sub(cached).saturating_sub(write);
+        let mut total = uncached as f64 * cost.input_usd_per_million
+            + self.completion_tokens as f64 * cost.output_usd_per_million;
+        if cached > 0 {
+            total += cached as f64 * cost.cache_read_usd_per_million?;
+        }
+        if write > 0 {
+            total += write as f64 * cost.cache_write_usd_per_million?;
+        }
+        Some(total / 1_000_000.0)
     }
     /// A nonsensical reported cost is discarded, not propagated or guessed.
     /// Cache counts that exceed the prompt total are dropped as inconsistent,
@@ -61,6 +116,9 @@ impl Usage {
             self.cached_tokens = None;
             self.cache_write_tokens = None;
         }
+        let write = self.cache_write_tokens;
+        self.cache_write_1h_tokens =
+            (self.cache_write_1h_tokens).filter(|&n| write.is_some_and(|w| n <= w));
         self
     }
     /// The same reply accounted twice. A provider may repeat the accounting
@@ -86,6 +144,7 @@ impl Usage {
             completion_tokens: self.completion_tokens,
             cached_tokens: count(self.cached_tokens, other.cached_tokens)?,
             cache_write_tokens: count(self.cache_write_tokens, other.cache_write_tokens)?,
+            cache_write_1h_tokens: count(self.cache_write_1h_tokens, other.cache_write_1h_tokens)?,
             reasoning_tokens: count(self.reasoning_tokens, other.reasoning_tokens)?,
             cost_usd: cost,
         })
@@ -163,13 +222,20 @@ pub struct UsageTotal {
     pub cached: u64,
     /// Recorded explicit cache writes; totals only.
     pub cache_write: u64,
+    /// The part of them reported as kept for an hour.
+    pub cache_write_1h: u64,
     /// Recorded reasoning output; totals only.
     pub reasoning: u64,
     pub last: Option<Usage>,
     /// Every response so far reported usage, and the sums did not overflow.
     pub complete: bool,
-    /// Sum of provider-reported costs, while every response reported one.
-    pub cost_usd: Option<f64>,
+    /// Sum of the costs of the responses that had one: the provider's, else
+    /// the estimate recorded with it.
+    pub cost_usd: f64,
+    /// Some response had a cost, some had an estimate, some had none.
+    pub priced: bool,
+    pub estimated: bool,
+    pub unpriced: bool,
     /// Summed rates of the responses that reported or measured one.
     pub encode: Rate,
     pub decode: Rate,
@@ -181,76 +247,106 @@ impl Default for UsageTotal {
             completion: 0,
             cached: 0,
             cache_write: 0,
+            cache_write_1h: 0,
             reasoning: 0,
             last: None,
             complete: true,
-            cost_usd: Some(0.0),
+            cost_usd: 0.0,
+            priced: false,
+            estimated: false,
+            unpriced: false,
             encode: Rate::default(),
             decode: Rate::default(),
         }
     }
 }
 impl UsageTotal {
-    /// Adds one response's usage. Recorded usage gets the same checks as
-    /// usage fresh from the wire.
-    pub fn add(&mut self, usage: Option<Usage>) {
+    /// Adds one response's usage, and the cost estimated for it when it was
+    /// recorded. Recorded usage gets the same checks as usage fresh from the
+    /// wire.
+    pub fn add(&mut self, usage: Option<Usage>, estimate: Option<f64>) {
         let usage = usage.map(Usage::sanitize);
         self.last = usage;
         let Some(usage) = usage else {
             self.complete = false;
-            self.cost_usd = None;
+            self.unpriced = true;
             return;
         };
+        let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
+        let estimate = estimate.filter(sane).map(|cost| (cost, true));
+        match usage.cost_usd.map(|cost| (cost, false)).or(estimate) {
+            Some((cost, estimated)) => {
+                self.cost_usd += cost;
+                self.priced = true;
+                self.estimated |= estimated;
+            }
+            None => self.unpriced = true,
+        }
         match (
             self.prompt.checked_add(usage.prompt_tokens),
             self.completion.checked_add(usage.completion_tokens),
             self.cached.checked_add(usage.cached_tokens.unwrap_or(0)),
             self.cache_write
                 .checked_add(usage.cache_write_tokens.unwrap_or(0)),
+            self.cache_write_1h
+                .checked_add(usage.cache_write_1h_tokens.unwrap_or(0)),
             self.reasoning
                 .checked_add(usage.reasoning_tokens.unwrap_or(0)),
         ) {
-            (Some(prompt), Some(completion), Some(cached), Some(cache_write), Some(reasoning)) => {
+            (
+                Some(prompt),
+                Some(completion),
+                Some(cached),
+                Some(cache_write),
+                Some(cache_write_1h),
+                Some(reasoning),
+            ) => {
                 self.prompt = prompt;
                 self.completion = completion;
                 self.cached = cached;
                 self.cache_write = cache_write;
+                self.cache_write_1h = cache_write_1h;
                 self.reasoning = reasoning;
             }
             _ => self.complete = false,
         }
-        self.cost_usd = self.cost_usd.zip(usage.cost_usd).map(|(a, b)| a + b);
     }
     pub fn timed(&mut self, speed: Speed) {
         self.encode.add(speed.encode.unwrap_or_default());
         self.decode.add(speed.decode.unwrap_or_default());
     }
-    /// Provider-reported total, only when every recorded response reported cost.
-    pub fn provider_cost(&self) -> Option<f64> {
-        self.cost_usd
-            .filter(|_| self.complete && self.last.is_some())
+    /// Adds the cost of another session's responses, priced as they were.
+    pub fn spent(&mut self, other: &UsageTotal) {
+        self.cost_usd += other.cost_usd;
+        self.priced |= other.priced;
+        self.estimated |= other.estimated;
+        self.unpriced |= other.unpriced;
     }
-    /// Estimated total from recorded token counts and profile rates. `None`
-    /// when usage is incomplete or a reported cache component has no rate, so
-    /// a missing price is never silently counted as zero.
-    pub fn estimate(&self, cost: &Cost) -> Option<f64> {
-        if !self.complete {
-            return None;
+    /// The cost so far: `$X` when every response was priced by its
+    /// provider, `~$X` when some were estimated from local rates, and
+    /// `≥ $X` when some had no price at all. Nothing when none had one.
+    pub fn cost(&self) -> Option<String> {
+        let dollars = dollars(self.cost_usd);
+        match (self.priced, self.unpriced, self.estimated) {
+            (false, ..) => None,
+            (true, true, _) => Some(format!("≥ {dollars}")),
+            (true, false, true) => Some(format!("~{dollars}")),
+            (true, false, false) => Some(dollars),
         }
-        let cached = self.cached.min(self.prompt);
-        let write = self.cache_write.min(self.prompt.saturating_sub(cached));
-        let uncached = self.prompt.saturating_sub(cached).saturating_sub(write);
-        let mut total = uncached as f64 * cost.input_usd_per_million
-            + self.completion as f64 * cost.output_usd_per_million;
-        if cached > 0 {
-            total += cached as f64 * cost.cache_read_usd_per_million?;
-        }
-        if write > 0 {
-            total += write as f64 * cost.cache_write_usd_per_million?;
-        }
-        Some(total / 1_000_000.0)
     }
 }
+/// Dollars: in cents from a cent (`$0.12`, `$3.40`), else to three
+/// significant digits (`$0.00583`, `$0.0004`), so a small cost keeps its size.
+pub fn dollars(cost: f64) -> String {
+    // From here, three digits round to a cent.
+    if cost >= 0.009995 || cost <= 0.0 {
+        return format!("${cost:.2}");
+    }
+    let decimals = (2 - cost.log10().floor() as i32) as usize;
+    let text = format!("{cost:.decimals$}");
+    format!("${}", text.trim_end_matches('0'))
+}
+
 /// Local per-million-token USD rates for one profile, used only for a TUI
 /// estimate when the provider does not report cost. Never a bill.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -281,6 +377,25 @@ const MAX_RATE: f64 = 1_000_000.0;
 mod tests {
     use super::*;
     #[test]
+    fn costs_show_cents_from_a_cent_and_three_digits_below() {
+        let costs = [
+            (0.0, "$0.00"),
+            (0.0000123, "$0.0000123"),
+            (0.0004, "$0.0004"),
+            (0.0024, "$0.0024"),
+            (0.005832, "$0.00583"),
+            (0.009994, "$0.00999"),
+            (0.009996, "$0.01"),
+            (0.1234, "$0.12"),
+            (0.1, "$0.10"),
+            (12.346, "$12.35"),
+        ];
+        for (cost, text) in costs {
+            assert_eq!(dollars(cost), text, "{cost}");
+        }
+    }
+
+    #[test]
     fn cache_tokens_are_sanitized_and_priced_when_rates_exist() {
         let cost = Cost {
             input_usd_per_million: 1.0,
@@ -293,21 +408,21 @@ mod tests {
             completion_tokens: completion,
             cached_tokens: cached,
             cache_write_tokens: write,
+            cache_write_1h_tokens: None,
             reasoning_tokens: None,
             cost_usd: None,
         };
-        let mut total = UsageTotal::default();
-        total.add(Some(usage(1000, 100, Some(400), Some(200))));
+        let reply = usage(1000, 100, Some(400), Some(200));
         // 400 uncached * 1 + 400 read * 0.1 + 200 write * 1.25 + 100 out * 2.
         let expected = (400.0 + 40.0 + 250.0 + 200.0) / 1_000_000.0;
-        assert_eq!(total.estimate(&cost), Some(expected));
+        assert_eq!(reply.estimate(&cost, None), Some(expected));
 
         // A reported component without a rate makes the estimate unavailable.
         let no_read = Cost {
             cache_read_usd_per_million: None,
             ..cost
         };
-        assert_eq!(total.estimate(&no_read), None);
+        assert_eq!(reply.estimate(&no_read, None), None);
 
         // Counts that cannot be a breakdown of the prompt are dropped.
         let bad = usage(10, 1, Some(11), Some(1)).sanitize();
@@ -325,13 +440,14 @@ mod tests {
             completion_tokens: 100,
             cached_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
             reasoning_tokens: reasoning,
             cost_usd: None,
         };
         let mut total = UsageTotal::default();
-        total.add(Some(usage(Some(60))));
-        total.add(Some(usage(None)));
-        total.add(Some(usage(Some(20))));
+        total.add(Some(usage(Some(60))), None);
+        total.add(Some(usage(None)), None);
+        total.add(Some(usage(Some(20))), None);
         assert_eq!(total.reasoning, 80);
     }
 
@@ -400,5 +516,94 @@ mod tests {
         let responses = serde_json::json!({"input_tokens": 5, "output_tokens": 9,
             "output_tokens_details": {"reasoning_tokens": 10}});
         assert_eq!(Usage::parse(&responses).unwrap().reasoning_tokens, None);
+    }
+
+    #[test]
+    fn claude_usage_adds_the_cache_to_the_prompt_and_prices_its_ttl() {
+        let usage = serde_json::json!({"input_tokens": 10, "output_tokens": 5,
+            "cache_read_input_tokens": 900, "cache_creation_input_tokens": 90,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 90}});
+        let usage = Usage::anthropic(&usage).unwrap();
+        assert_eq!(usage.prompt_tokens, 1000);
+        let parts = (usage.cached_tokens, usage.cache_write_tokens);
+        assert_eq!(
+            (parts, usage.cache_write_1h_tokens),
+            ((Some(900), Some(90)), Some(90))
+        );
+        let missing = serde_json::json!({"output_tokens": 5});
+        assert_eq!(
+            Usage::anthropic(&missing).unwrap_err().name(),
+            "InvalidUsage"
+        );
+        let cost = Cost {
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 2.0,
+            cache_read_usd_per_million: Some(0.1),
+            cache_write_usd_per_million: Some(2.0),
+        };
+        // 10 uncached * 1 + 900 read * 0.1 + 90 write * 2 + 5 out * 2.
+        let expected = (10.0 + 90.0 + 180.0 + 10.0) / 1_000_000.0;
+        assert_eq!(
+            usage.estimate(&cost, Some(CacheTtl::OneHour)),
+            Some(expected)
+        );
+        // Writes of the other TTL have another price: the cost is unknown.
+        assert_eq!(usage.estimate(&cost, Some(CacheTtl::FiveMinutes)), None);
+        let unsplit = Usage {
+            cache_write_1h_tokens: None,
+            ..usage
+        };
+        assert_eq!(unsplit.estimate(&cost, Some(CacheTtl::OneHour)), None);
+    }
+
+    #[test]
+    fn a_total_costs_what_each_response_cost_when_it_was_recorded() {
+        let usage = |cost_usd| Usage {
+            prompt_tokens: 10,
+            completion_tokens: 1,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            cost_usd,
+        };
+        let mut total = UsageTotal::default();
+        assert_eq!(total.cost(), None);
+        total.add(Some(usage(Some(0.5))), Some(9.0));
+        assert_eq!(total.cost().as_deref(), Some("$0.50"));
+        total.add(Some(usage(None)), Some(0.25));
+        assert_eq!(total.cost().as_deref(), Some("~$0.75"));
+        total.add(Some(usage(None)), None);
+        assert_eq!(total.cost().as_deref(), Some("≥ $0.75"));
+        // Spent but never counted is no price either.
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(Some(1.0))), None);
+        total.add(None, None);
+        assert_eq!(total.cost().as_deref(), Some("≥ $1.00"));
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(None)), None);
+        assert_eq!(total.cost(), None);
+    }
+
+    #[test]
+    fn a_child_without_a_price_makes_the_session_total_a_floor() {
+        let usage = |cost_usd| Usage {
+            prompt_tokens: 10,
+            completion_tokens: 1,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            cost_usd,
+        };
+        let mut child = UsageTotal::default();
+        child.add(Some(usage(Some(0.25))), None);
+        let mut total = UsageTotal::default();
+        total.spent(&child);
+        assert_eq!(total.cost().as_deref(), Some("$0.25"));
+        let mut unpriced = UsageTotal::default();
+        unpriced.add(Some(usage(None)), None);
+        total.spent(&unpriced);
+        assert_eq!(total.cost().as_deref(), Some("≥ $0.25"));
     }
 }

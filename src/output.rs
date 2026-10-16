@@ -37,7 +37,10 @@ impl Write for Stdout {
             // SAFETY: writable pollfd storage, borrowed valid descriptor, finite wait.
             let ready = unsafe { libc::poll(&mut fd, 1, 5) };
             if ready > 0 {
-                if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                // Not POLLNVAL: macOS gives it for devices such as
+                // `/dev/null`, which take the write; a bad descriptor fails
+                // the write itself.
+                if fd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 // 512 is POSIX's minimum PIPE_BUF. A single pipe writer cannot

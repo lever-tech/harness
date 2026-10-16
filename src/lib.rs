@@ -55,6 +55,9 @@ pub mod sse;
 // Supervised shell commands.
 pub mod executor;
 
+// MCP servers over stdio.
+pub mod mcp;
+
 // One HTTPS exchange.
 pub mod http;
 

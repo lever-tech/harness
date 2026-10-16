@@ -1,15 +1,17 @@
-//! One configuration file: shared runtime settings plus named provider/model
-//! profiles. Exactly one profile is selected per invocation.
+//! One configuration file: shared settings plus named profiles, over the
+//! default built into lh. Exactly one profile is selected per invocation.
 use crate::{
-    error::{Error, Result},
-    file::{absolute, directory, read, resolve},
+    conversation::{PROMPT_LIMIT, server_named, tool_named},
+    error::{Error, Fact, Result},
+    executor::Argv,
+    file::{self, absolute, directory, read, resolve},
     http::Url,
     json,
     media::Kind,
-    policy::Rule,
+    policy::Policy,
     text,
     usage::Cost,
-    wire::{Effort, Wire},
+    wire::{CacheTtl, Effort, Wire},
 };
 use serde::{
     Deserialize,
@@ -23,20 +25,33 @@ use std::{
 
 /// Bytes of a configuration file.
 const LIMIT: usize = 1024 * 1024;
-/// Rules in `allow`, and in `deny`.
-const RULES: usize = 256;
+/// The configuration built in: every field a file leaves out comes from it,
+/// and `lh init` writes it. Its relative paths name the files of `PROMPTS`.
+pub const DEFAULT: &str = include_str!("config.json");
+/// The prompt files the default names, by the path it names them with.
+pub const PROMPTS: [(&str, &str); 6] = [
+    (
+        "prompts/instructions.md",
+        include_str!("prompts/instructions.md"),
+    ),
+    ("prompts/compact.md", include_str!("prompts/compact.md")),
+    ("prompts/resume.md", include_str!("prompts/resume.md")),
+    ("prompts/shell.md", include_str!("prompts/shell.md")),
+    ("prompts/mcp.md", include_str!("prompts/mcp.md")),
+    ("prompts/agent.md", include_str!("prompts/agent.md")),
+];
 
-/// A whole number in `MIN..=MAX`, `DEF` when absent. Out of range fails the
-/// parse, so the error quotes the line.
+/// A whole number in `MIN..=MAX`. Out of range fails the parse, so the error
+/// quotes the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Int<const MIN: u32, const MAX: u32, const DEF: u32 = MIN>(pub u32);
-impl<'de, const MIN: u32, const MAX: u32, const DEF: u32> Deserialize<'de> for Int<MIN, MAX, DEF> {
+pub struct Int<const MIN: u32, const MAX: u32>(pub u32);
+impl<'de, const MIN: u32, const MAX: u32> Deserialize<'de> for Int<MIN, MAX> {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        decoder.deserialize_u64(Self(DEF))
+        decoder.deserialize_u64(Self(MIN))
     }
 }
 /// Its own visitor: the error comes from inside the number, at its position.
-impl<const MIN: u32, const MAX: u32, const DEF: u32> Visitor<'_> for Int<MIN, MAX, DEF> {
+impl<const MIN: u32, const MAX: u32> Visitor<'_> for Int<MIN, MAX> {
     type Value = Self;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "a whole number in {MIN}..={MAX}")
@@ -45,11 +60,6 @@ impl<const MIN: u32, const MAX: u32, const DEF: u32> Visitor<'_> for Int<MIN, MA
         let fits = u32::try_from(n).ok().filter(|n| (MIN..=MAX).contains(n));
         fits.map(Self)
             .ok_or_else(|| E::invalid_value(Unexpected::Unsigned(n), &self))
-    }
-}
-impl<const MIN: u32, const MAX: u32, const DEF: u32> Default for Int<MIN, MAX, DEF> {
-    fn default() -> Self {
-        Self(DEF)
     }
 }
 
@@ -113,103 +123,394 @@ impl Default for Colors {
     }
 }
 
-/// Provider and model fields of one named profile. Everything else in the file
-/// is shared runtime configuration.
-#[derive(Clone, Deserialize)]
+/// One layer of settings as a file writes it: the built-in default, the
+/// file, or one of its profiles. Each field it sets replaces the whole field
+/// of the layer under it; `over` stacks them.
+macro_rules! layer {
+    ($($(#[$doc:meta])* $field:ident: $type:ty,)*) => {
+        #[derive(Clone, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct Layer {
+            $($(#[$doc])* pub $field: Option<$type>,)*
+        }
+        impl Layer {
+            /// Every field, in the order `lh config show` prints them.
+            const FIELDS: &[&str] = &[$(stringify!($field)),*];
+            /// This layer over `under`: a field set here wins whole.
+            fn over(self, under: Self) -> Self {
+                Self {
+                    $($field: self.$field.or(under.$field),)*
+                }
+            }
+            /// Whether this layer sets `field`.
+            fn sets(&self, field: &str) -> bool {
+                match field {
+                    $(stringify!($field) => self.$field.is_some(),)*
+                    _ => false,
+                }
+            }
+        }
+    };
+}
+layer! {
+    /// Profile used when no `--profile` is given; required when there is
+    /// more than one profile. The file's own.
+    default: String,
+    /// The file's own: the default's are only examples `lh init` writes.
+    profiles: BTreeMap<String, Layer>,
+    endpoint: String,
+    model: String,
+    wire: Wire,
+    /// A shell command that prints the API key, run once per turn.
+    api_key_command: String,
+    /// Output cap. The provider is the authority on its own ceiling and
+    /// names it in a 400, so only zero and values past `u32` fail here.
+    /// Claude requires one.
+    max_tokens: Int<1, { u32::MAX }>,
+    /// How long Claude keeps the cached prompt; only on its wire.
+    cache_ttl: CacheTtl,
+    reasoning_effort: Effort,
+    /// Allowlist of efforts this model accepts, in picker order.
+    reasoning_efforts: Vec<Effort>,
+    /// Local rates for a cost estimate when the provider reports none.
+    cost: Cost,
+    /// Context window, shown against the last response's tokens.
+    context_tokens: Int<1, 1_000_000_000>,
+    /// Compact mid-turn, after a batch, once the last response's tokens
+    /// reach this; unset, four fifths of what the window leaves beside
+    /// `max_tokens`.
+    compact_threshold: Int<1, 1_000_000_000>,
+    /// Bytes of each command's output the model reads, from its start and
+    /// end; the output file keeps all of it.
+    command_output_bytes: Int<1024, 1_048_576>,
+    /// Types of file the model takes. With any, `shell` offers `view`.
+    media: Vec<Kind>,
+    /// The MCP servers and tools the model may use; none when unset.
+    mcp: Vec<McpEntry>,
+    /// The profiles this one may start as children; none when unset.
+    agents: Vec<String>,
+    /// Children of this profile that may run at once.
+    max_running_agents: Int<1, 64>,
+    extra_body: Map<String, Value>,
+    /// The system message: these files, joined byte for byte.
+    instructions: Vec<PathBuf>,
+    /// The compaction prompt, and the one after a mid-turn compaction.
+    compact: Vec<PathBuf>,
+    resume: Vec<PathBuf>,
+    tool_descriptions: ToolDescriptions,
+    /// Dirs and files a `$name` in the prompt reads on Tab.
+    snippets: Vec<PathBuf>,
+    /// MCP servers a profile's `mcp` may name, by name. The file's own.
+    mcp_servers: BTreeMap<ServerName, McpServer>,
+    /// For each tool, regexes that match a call's whole text and what each
+    /// does: allow, ask, deny, or a program that decides. The last match
+    /// wins; a call none matches asks.
+    policy: Policy,
+    /// Where a new session's commands run. Unset means the directory lh
+    /// starts in.
+    cwd: PathBuf,
+    /// What commands run through: a program and its first arguments; the
+    /// command is the last.
+    environment: Argv,
+    ca_file: PathBuf,
+    allow_http: bool,
+    allow_http_credentials: bool,
+    proxy_env: bool,
+    /// Longest silence allowed while waiting for a response or its next
+    /// chunk.
+    idle_timeout_ms: Int<1, 600_000>,
+    /// Default time limit for a shell call, in seconds.
+    command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
+    /// Each call shows the model's one-sentence description. Off shows the
+    /// command itself and drops the field from the tool schema.
+    command_descriptions: bool,
+    /// An approval that waits in the UI rings the bell and posts a desktop
+    /// notification.
+    notify: bool,
+    /// Further attempts per model call after the first. Retries and
+    /// continuations after a broken stream share this budget.
+    retry_max: Int<0, 16>,
+    /// First backoff delay; each further retry doubles it.
+    retry_base_ms: Int<1, 60_000>,
+    /// Upper bound on any single backoff delay; at least the first.
+    retry_max_ms: Int<1, 600_000>,
+    colors: Colors,
+}
+/// Fields only the file itself may set, never a profile.
+const FILE_ONLY: [&str; 3] = ["default", "profiles", "mcp_servers"];
+/// Fields lh no longer reads, and the field that replaced each.
+const REMOVED: [(&str, &str); 3] = [
+    ("shell", "environment"),
+    ("allow", "policy"),
+    ("deny", "policy"),
+];
+/// Names a snippet once had to replace a prompt.
+const PROMPT_NAMES: [&str; 3] = ["instructions", "compact", "resume"];
+
+/// The file that holds each tool's own description; lh adds the facts it
+/// knows, such as its limits.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ToolDescriptions {
+    pub shell: PathBuf,
+    pub mcp: PathBuf,
+    /// Unset, the text built in: a file written before `agent` names none.
+    #[serde(default)]
+    pub agent: Option<PathBuf>,
+}
+
+/// Provider and model fields of the selected profile, merged.
+#[derive(Clone)]
 pub struct Profile {
     pub endpoint: String,
     pub model: String,
-    #[serde(default)]
     pub wire: Wire,
-    /// A shell command that prints the API key, run once per turn.
     pub api_key_command: Option<String>,
-    /// Output cap. The provider is the authority on its own ceiling and names
-    /// it in a 400, so only zero and values past `u32` fail here.
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
+    pub cache_ttl: Option<CacheTtl>,
     pub reasoning_effort: Option<Effort>,
-    /// Optional allowlist of efforts this model accepts, in picker order.
     pub reasoning_efforts: Option<Vec<Effort>>,
-    /// Optional local rates for a cost estimate when the provider reports none.
     pub cost: Option<Cost>,
-    /// Context window, shown against the last response's tokens.
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
-    /// Compact mid-turn, after a batch, once the last response's tokens
-    /// reach this.
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
-    /// Bytes of each command's output the model reads, from its start and
-    /// end; the output file keeps all of it.
-    #[serde(default)]
-    pub command_output_bytes: Int<1024, 1_048_576, 32_768>,
-    /// Types of file the model takes. With any, `shell` offers `view`.
-    #[serde(default)]
+    pub command_output_bytes: Int<1024, 1_048_576>,
     pub media: Vec<Kind>,
+    pub mcp: Vec<McpEntry>,
+    pub agents: Vec<String>,
+    pub max_running_agents: Int<1, 64>,
     pub extra_body: Option<Map<String, Value>>,
 }
 
-/// The configuration file as written on disk.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The rest of the settings, merged: the file's, the profile's over them,
+/// and the default's under both.
+#[derive(Clone)]
 pub struct File {
-    /// Profile used when no `--profile` is given; required when there is more
-    /// than one profile.
     pub default: Option<String>,
-    pub profiles: BTreeMap<String, Profile>,
-    /// Dirs and files a `$name` in the prompt reads on Tab; unset lists none.
-    pub snippets: Option<Vec<PathBuf>>,
-    /// File injected as the session's first message, the user's own text, in
-    /// place of the built-in one.
-    pub system: Option<PathBuf>,
-    /// File replacing the built-in compaction prompt.
-    pub compact: Option<PathBuf>,
-    /// File replacing the built-in prompt after a mid-turn compaction.
-    pub resume: Option<PathBuf>,
-    /// Commands that run without asking, as word prefixes like `git status`.
-    #[serde(default)]
-    pub allow: Vec<Rule>,
-    /// Commands that never run; deny wins over allow and over approval.
-    #[serde(default)]
-    pub deny: Vec<Rule>,
-    /// Unset means the directory harness starts in.
+    pub instructions: Vec<PathBuf>,
+    pub compact: Vec<PathBuf>,
+    pub resume: Vec<PathBuf>,
+    pub tool_descriptions: ToolDescriptions,
+    pub snippets: Vec<PathBuf>,
+    pub mcp_servers: BTreeMap<ServerName, McpServer>,
+    pub policy: Policy,
     pub cwd: Option<PathBuf>,
-    pub shell: Option<PathBuf>,
+    pub environment: Argv,
     pub ca_file: Option<PathBuf>,
-    #[serde(default)]
     pub allow_http: bool,
-    #[serde(default)]
     pub allow_http_credentials: bool,
-    #[serde(default)]
     pub proxy_env: bool,
-    /// Longest silence allowed while waiting for a response or its next chunk.
-    #[serde(default)]
-    pub idle_timeout_ms: Int<1, 600_000, 120_000>,
-    /// Default time limit for a shell call, in seconds.
-    #[serde(default)]
-    pub command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }, 60>,
-    /// Each call shows the model's one-sentence description. Off shows the
-    /// command itself and drops the field from the tool schema.
-    #[serde(default = "described")]
+    pub idle_timeout_ms: Int<1, 600_000>,
+    pub command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
     pub command_descriptions: bool,
-    /// Further attempts per model call after the first. Retries and
-    /// continuations after a broken stream share this budget.
-    #[serde(default)]
-    pub retry_max: Int<0, 16, 4>,
-    /// First backoff delay; each further retry doubles it.
-    #[serde(default)]
-    pub retry_base_ms: Int<1, 60_000, 500>,
-    /// Upper bound on any single backoff delay; at least the first.
-    #[serde(default)]
-    pub retry_max_ms: Int<1, 600_000, 8_000>,
-    #[serde(default)]
+    pub notify: bool,
+    pub retry_max: Int<0, 16>,
+    pub retry_base_ms: Int<1, 60_000>,
+    pub retry_max_ms: Int<1, 600_000>,
     pub colors: Colors,
 }
-
-/// A missing `command_descriptions` keeps the descriptive mode.
-fn described() -> bool {
-    true
+/// A field the merged layers must set: the default sets all but the
+/// endpoint and model.
+fn need<T>(value: Option<T>, field: &'static str) -> Result<T> {
+    value.ok_or_else(|| Error::new("InvalidConfig").field(field))
+}
+impl File {
+    /// The settings of `layer`, merged, leaving its profile fields.
+    fn take(layer: &mut Layer) -> Result<Self> {
+        Ok(Self {
+            default: layer.default.take(),
+            instructions: need(layer.instructions.take(), "instructions")?,
+            compact: need(layer.compact.take(), "compact")?,
+            resume: need(layer.resume.take(), "resume")?,
+            tool_descriptions: need(layer.tool_descriptions.take(), "tool_descriptions")?,
+            snippets: layer.snippets.take().unwrap_or_default(),
+            mcp_servers: layer.mcp_servers.take().unwrap_or_default(),
+            policy: layer.policy.take().unwrap_or_default(),
+            cwd: layer.cwd.take(),
+            environment: need(layer.environment.take(), "environment")?,
+            ca_file: layer.ca_file.take(),
+            allow_http: layer.allow_http.unwrap_or_default(),
+            allow_http_credentials: layer.allow_http_credentials.unwrap_or_default(),
+            proxy_env: layer.proxy_env.unwrap_or_default(),
+            idle_timeout_ms: need(layer.idle_timeout_ms, "idle_timeout_ms")?,
+            command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
+            command_descriptions: need(layer.command_descriptions, "command_descriptions")?,
+            notify: need(layer.notify, "notify")?,
+            retry_max: need(layer.retry_max, "retry_max")?,
+            retry_base_ms: need(layer.retry_base_ms, "retry_base_ms")?,
+            retry_max_ms: need(layer.retry_max_ms, "retry_max_ms")?,
+            colors: layer.colors.unwrap_or_default(),
+        })
+    }
+}
+/// An MCP server's name: 1 to 64 of A-Z a-z 0-9 _ -.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ServerName(String);
+impl TryFrom<String> for ServerName {
+    type Error = Error;
+    fn try_from(name: String) -> Result<Self> {
+        match server_named(&name) {
+            true => Ok(Self(name)),
+            false => Err(Error::new("InvalidServerName")),
+        }
+    }
+}
+impl std::ops::Deref for ServerName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl std::borrow::Borrow<str> for ServerName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+/// How lh starts an MCP server over stdio. Which calls run is the policy's
+/// to say.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub command: Argv,
+    /// Variables the server gets even where commands would not: names only.
+    #[serde(default)]
+    pub env: Vec<EnvName>,
+}
+/// MCP tool names: a name, or a start ending in `*`; `*` alone is every
+/// tool.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ToolPattern(String);
+impl TryFrom<String> for ToolPattern {
+    type Error = Error;
+    fn try_from(pattern: String) -> Result<Self> {
+        match pattern.strip_suffix('*') {
+            Some("") => Ok(Self(pattern)),
+            Some(start) if tool_named(start) => Ok(Self(pattern)),
+            None if tool_named(&pattern) => Ok(Self(pattern)),
+            _ => Err(Error::new("InvalidToolPattern")),
+        }
+    }
+}
+impl ToolPattern {
+    pub fn matches(&self, tool: &str) -> bool {
+        match self.0.strip_suffix('*') {
+            Some(start) => tool.starts_with(start),
+            None => tool == self.0,
+        }
+    }
+}
+/// One entry of a profile's `mcp`: `SERVER`, every tool, or `SERVER PATTERN`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct McpEntry {
+    pub server: ServerName,
+    pub tools: ToolPattern,
+}
+impl TryFrom<String> for McpEntry {
+    type Error = Error;
+    fn try_from(entry: String) -> Result<Self> {
+        let (server, tools) = entry.split_once(' ').unwrap_or((&entry, "*"));
+        Ok(Self {
+            server: server.to_owned().try_into()?,
+            tools: tools.to_owned().try_into()?,
+        })
+    }
+}
+/// An environment variable's name: 1 to 128 of A-Z a-z 0-9 _, not starting
+/// with a digit.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct EnvName(String);
+impl TryFrom<String> for EnvName {
+    type Error = Error;
+    fn try_from(name: String) -> Result<Self> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let first = name.bytes().next();
+        match (1..=128).contains(&name.len())
+            && first.is_some_and(|b| !b.is_ascii_digit())
+            && name.bytes().all(plain)
+        {
+            true => Ok(Self(name)),
+            false => Err(Error::new("InvalidEnvName")),
+        }
+    }
+}
+impl std::ops::Deref for EnvName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Profile {
+    /// The provider and model fields of `layer`, merged.
+    fn take(layer: &mut Layer) -> Result<Self> {
+        let max_tokens = layer.max_tokens;
+        let context_tokens = layer.context_tokens;
+        // What the window leaves beside the reply, with a fifth to spare
+        // for the turn that crosses it.
+        let room = context_tokens.map(|window| {
+            let room = window.0.saturating_sub(max_tokens.map_or(0, |n| n.0));
+            Int((room / 5 * 4).max(1))
+        });
+        Ok(Self {
+            endpoint: need(layer.endpoint.take(), "endpoint")?,
+            model: need(layer.model.take(), "model")?,
+            wire: layer.wire.unwrap_or_default(),
+            api_key_command: layer.api_key_command.take(),
+            max_tokens,
+            cache_ttl: layer.cache_ttl,
+            reasoning_effort: layer.reasoning_effort,
+            reasoning_efforts: layer.reasoning_efforts.take(),
+            cost: layer.cost,
+            context_tokens,
+            compact_threshold: layer.compact_threshold.or(room),
+            command_output_bytes: need(layer.command_output_bytes, "command_output_bytes")?,
+            media: layer.media.take().unwrap_or_default(),
+            mcp: layer.mcp.take().unwrap_or_default(),
+            agents: layer.agents.take().unwrap_or_default(),
+            max_running_agents: need(layer.max_running_agents, "max_running_agents")?,
+            extra_body: layer.extra_body.take(),
+        })
+    }
+    /// The MCP servers this profile shows, each once, in order.
+    pub fn servers(&self) -> Vec<&str> {
+        let mut servers: Vec<&str> = Vec::new();
+        for entry in &self.mcp {
+            if !servers.contains(&&*entry.server) {
+                servers.push(&entry.server);
+            }
+        }
+        servers
+    }
+    /// Whether this profile shows `tool` of `server` to the model.
+    pub fn shows(&self, server: &str, tool: &str) -> bool {
+        (self.mcp.iter()).any(|entry| *entry.server == *server && entry.tools.matches(tool))
+    }
+    /// The cache TTL sent, on the wire that takes one.
+    pub fn effective_cache_ttl(&self) -> Option<CacheTtl> {
+        (self.wire == Wire::AnthropicMessages).then(|| self.cache_ttl.unwrap_or_default())
+    }
+    /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
+    /// no `none` or `minimal` effort; only Claude takes `cache_ttl`.
+    fn validate_wire(&self) -> Result<()> {
+        let claude = self.wire == Wire::AnthropicMessages;
+        if claude && self.max_tokens.is_none() {
+            return Err(Error::new("InvalidConfig").field("max_tokens"));
+        }
+        if !claude && self.cache_ttl.is_some() {
+            return Err(Error::new("InvalidConfig").field("cache_ttl"));
+        }
+        let offered = |effort: &Effort| self.wire.efforts().contains(effort);
+        if !self.reasoning_effort.iter().all(offered) {
+            return Err(Error::new("InvalidConfig").field("reasoning_effort"));
+        }
+        if !self.reasoning_efforts.iter().flatten().all(offered) {
+            return Err(Error::new("InvalidConfig").field("reasoning_efforts"));
+        }
+        Ok(())
+    }
     fn valid(&self) -> bool {
         let efforts = self.reasoning_efforts.as_deref();
         text::valid(&self.model, 256)
@@ -243,6 +544,61 @@ fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
         && default.is_none_or(|effort| efforts.contains(&effort))
 }
 
+/// The texts the prompt fields name, read as the configuration loads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prompts {
+    /// The system message.
+    pub instructions: String,
+    pub compact: String,
+    pub resume: String,
+    /// The tools' own descriptions.
+    pub shell: String,
+    pub mcp: String,
+    pub agent: String,
+}
+impl Prompts {
+    fn read(file: &File) -> Result<Self> {
+        let tools = &file.tool_descriptions;
+        let prompts = Self {
+            instructions: prompt(&file.instructions, "instructions")?,
+            compact: prompt(&file.compact, "compact")?,
+            resume: prompt(&file.resume, "resume")?,
+            shell: prompt(std::slice::from_ref(&tools.shell), "tool_descriptions")?,
+            mcp: prompt(std::slice::from_ref(&tools.mcp), "tool_descriptions")?,
+            agent: match &tools.agent {
+                Some(path) => prompt(std::slice::from_ref(path), "tool_descriptions")?,
+                None => PROMPTS[5].1.into(),
+            },
+        };
+        if prompts.compact.trim().is_empty() || prompts.resume.trim().is_empty() {
+            return Err(Error::new("InvalidPrompt"));
+        }
+        Ok(prompts)
+    }
+}
+/// The files at `paths`, joined byte for byte. A relative path is one the
+/// default names, beside it in the binary.
+fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
+    let mut text = String::new();
+    for path in paths {
+        let part = match PROMPTS.iter().find(|(name, _)| path == Path::new(name)) {
+            Some((_, part)) => (*part).to_owned(),
+            None if path.is_relative() => {
+                return Err(Error::new("InvalidPrompt").field(field).path(path));
+            }
+            None => {
+                let bytes = read(path, PROMPT_LIMIT).map_err(|error| error.field(field))?;
+                String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?
+            }
+        };
+        text += &part;
+        if text.len() > PROMPT_LIMIT {
+            return Err(Error::new("InvalidPrompt").field(field).path(path));
+        }
+    }
+    Ok(text)
+}
+
 /// One selected profile and the shared settings, with paths resolved.
 #[derive(Clone)]
 pub struct Config {
@@ -252,10 +608,8 @@ pub struct Config {
     pub profile: Profile,
     /// The effort chosen over the profile's, if any.
     pub effort: Option<Effort>,
-    /// The session this continues, whose model, wire, shell, and
-    /// instructions win over the file's (`turn::resume`).
-    pub continues: Option<crate::session::Header>,
     pub file: File,
+    pub prompts: Prompts,
     /// The configuration file, which an error names.
     pub path: PathBuf,
 }
@@ -264,22 +618,27 @@ impl Config {
         Self::read(path, profile, Fallback::Strict)
     }
 
-    /// The file alone, with `ca_file` resolved, for a command that needs no
-    /// profile.
+    /// The settings without a profile, with `ca_file` resolved, for a
+    /// command that needs none.
     pub fn file(path: &Path) -> Result<File> {
         let path = absolute(path)?;
-        let mut file = open(&path)?;
-        for (field, value) in [
-            ("ca_file", &mut file.ca_file),
-            ("system", &mut file.system),
-            ("compact", &mut file.compact),
-            ("resume", &mut file.resume),
-        ] {
-            if let Some(value) = value {
-                *value = resolve(base(&path)?, value).map_err(|e| e.field(field).path(&path))?;
-            }
-        }
-        Ok(file)
+        let file = || {
+            let mut layer = open(&path)?;
+            layer.profiles = None;
+            layer.resolve(base(&path)?)?;
+            File::take(&mut layer.over(builtin()))
+        };
+        file().map_err(|error| error.path(&path))
+    }
+
+    /// The names of the profiles in the file at `path`.
+    pub fn names(path: &Path) -> Result<Vec<String>> {
+        let path = absolute(path)?;
+        let profiles = open(&path).map(|layer| layer.profiles.unwrap_or_default());
+        Ok(profiles
+            .map_err(|error| error.path(&path))?
+            .into_keys()
+            .collect())
     }
 
     /// The UI's start, where a file with no default and several profiles
@@ -297,70 +656,56 @@ impl Config {
         merged.map_err(|error| error.path(&path))
     }
 
-    /// Merge the selected profile with the shared settings. `path` is where
-    /// the file was read; relative paths resolve against its directory.
+    /// The selected profile over the file over the default. `path` is where
+    /// the file was read; its relative paths resolve against its directory.
     fn merge(
-        file: File,
+        mut file: Layer,
         profile: Option<&str>,
         fallback: Fallback<'_>,
         path: &Path,
     ) -> Result<Self> {
         let base = base(path)?;
-        let name = select(&file, profile, fallback)?;
-        let cwd = match &file.cwd {
-            Some(cwd) if cwd.as_os_str().is_empty() => {
-                return Err(Error::new("InvalidConfig").field("cwd"));
+        let mut profiles = file.profiles.take().unwrap_or_default();
+        let name = select(&profiles, file.default.as_deref(), profile, fallback)?;
+        let names = profiles.keys().cloned().collect();
+        acyclic(&profiles, &file)?;
+        let mut selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
+        if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
+            return Err(Error::new("InvalidConfig").field(field));
+        }
+        file.resolve(base)?;
+        selected.resolve(base)?;
+        // A prompt the user names wins over a snippet of its name; one the
+        // default names would quietly lose to the snippet `lh` once read.
+        let named = PROMPT_NAMES.map(|field| file.sets(field) || selected.sets(field));
+        let environment_named = file.sets("environment") || selected.sets("environment");
+        let mut merged = selected.over(file).over(builtin());
+        let file = File::take(&mut merged)?;
+        let profile = Profile::take(&mut merged)?;
+        for (field, named) in PROMPT_NAMES.into_iter().zip(named) {
+            if !named {
+                snippet_prompt(&file.snippets, field)?;
             }
-            Some(cwd) => resolve(base, cwd).map_err(|error| error.field("cwd"))?,
+        }
+        let cwd = match &file.cwd {
+            Some(cwd) => cwd.clone(),
             None => std::env::current_dir()?,
         };
-        let mut config = Self {
-            profile: file
-                .profiles
-                .get(&name)
-                .cloned()
-                .ok_or(Error::new("UnknownProfile"))?,
-            profiles: file.profiles.keys().cloned().collect(),
+        let named = file.cwd.is_some();
+        directory(&cwd).map_err(|error| if named { error.field("cwd") } else { error })?;
+        check_program(&file.environment.program, environment_named)?;
+        let config = Self {
+            profile,
+            profiles: names,
+            prompts: Prompts::read(&file)?,
             name,
             cwd,
             effort: None,
-            continues: None,
             file,
             path: path.to_owned(),
         };
         config.validate()?;
-        let snippets = config.file.snippets.iter_mut().flatten();
-        for (field, path) in [
-            ("shell", config.file.shell.as_mut()),
-            ("ca_file", config.file.ca_file.as_mut()),
-            ("system", config.file.system.as_mut()),
-            ("compact", config.file.compact.as_mut()),
-            ("resume", config.file.resume.as_mut()),
-        ]
-        .into_iter()
-        .chain(snippets.map(|path| ("snippets", Some(path))))
-        {
-            if let Some(path) = path {
-                *path = resolve(base, path).map_err(|error| error.field(field))?;
-            }
-        }
-        let named = config.file.cwd.is_some();
-        directory(&config.cwd).map_err(|error| if named { error.field("cwd") } else { error })?;
         Ok(config)
-    }
-
-    /// Warnings this configuration earns without being invalid. Empty for a
-    /// coherent one; each is a name the caller prints, not an error.
-    pub fn warnings(&self) -> Vec<&'static str> {
-        let profile = &self.profile;
-        let mut warnings = Vec::new();
-        // A context window is shown, but nothing acts on it: only a
-        // `compact_threshold` starts a compaction, so the two are set
-        // together.
-        if profile.context_tokens.is_some() && profile.compact_threshold.is_none() {
-            warnings.push("ContextWindowWithoutCompaction");
-        }
-        warnings
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -369,9 +714,22 @@ impl Config {
             return Err(Error::new("InvalidConfig"));
         }
         profile.validate_auth(file)?;
+        profile.validate_wire()?;
         let media = &profile.media;
         if (media.iter().enumerate()).any(|(index, kind)| media[..index].contains(kind)) {
             return Err(Error::new("InvalidConfig").field("media"));
+        }
+        let (servers, mcp) = (&file.mcp_servers, &profile.mcp);
+        if let Some(entry) = mcp
+            .iter()
+            .find(|entry| !servers.contains_key(&*entry.server))
+        {
+            let name = entry.server.to_string();
+            let error = Error::new("UnknownServer").with(Fact::Detail("server", name));
+            return Err(error.field("mcp"));
+        }
+        if (mcp.iter().enumerate()).any(|(index, entry)| mcp[..index].contains(entry)) {
+            return Err(Error::new("InvalidConfig").field("mcp"));
         }
         let bad_key = |key: &String| key.is_empty() || key.len() > 64 || profile.wire.reserved(key);
         if let Some(extra) = &profile.extra_body
@@ -382,13 +740,13 @@ impl Config {
         Ok(())
     }
 
-    /// Effort values this profile offers: its allowlist, else the full
-    /// OpenAI-compatible vocabulary.
+    /// Effort values this profile offers: its allowlist, else all its wire
+    /// takes.
     pub fn efforts(&self) -> &[Effort] {
         self.profile
             .reasoning_efforts
             .as_deref()
-            .unwrap_or(&Effort::ALL)
+            .unwrap_or(self.profile.wire.efforts())
     }
 
     /// Apply an effort override, refusing values this profile does not offer.
@@ -400,6 +758,178 @@ impl Config {
         self.effort = Some(effort);
         Ok(())
     }
+
+    /// The settings that apply with `profile`, else as `run` picks them,
+    /// one per line with where each comes from: the profile, the file, or
+    /// the default built in. Fields none of them sets are left out; lists
+    /// keep their order.
+    pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
+        let cfg = Self::read(path, profile, Fallback::Strict)?;
+        let raw = |bytes: &[u8]| json::document::<Map<String, Value>>(&uncomment(bytes));
+        let file = raw(&read(&cfg.path, LIMIT)?).map_err(|error| error.path(&cfg.path))?;
+        let default = raw(DEFAULT.as_bytes())?;
+        let selected = (file.get("profiles"))
+            .and_then(|profiles| profiles.get(&cfg.name))
+            .and_then(Value::as_object);
+        let mut out = format!(
+            "// profile {:?} of {}\n{{\n",
+            cfg.name,
+            crate::error::home(&cfg.path)
+        );
+        for field in Layer::FIELDS.iter().filter(|field| **field != "profiles") {
+            let layers = [(selected, "profile"), (Some(&file), "file")];
+            let default = (!FILE_ONLY.contains(field)).then_some((Some(&default), "default"));
+            // A null is an unset field, as the loader reads it.
+            let found = (layers.into_iter().chain(default)).find_map(|(layer, source)| {
+                let value = layer?.get(*field).filter(|value| !value.is_null())?;
+                Some((value, source))
+            });
+            if let Some((value, source)) = found {
+                // Rules print in the order lh read them, which a map sorts.
+                let value = match *field {
+                    "policy" => cfg.file.policy.json(),
+                    _ => value.to_string(),
+                };
+                out += &format!("  {field:?}: {value}, // {source}\n");
+            }
+        }
+        out += "}\n";
+        Ok(out)
+    }
+}
+impl Layer {
+    /// This layer's paths against `base`, the directory of the file that
+    /// names them. A program without a slash, of the environment or an MCP
+    /// server or a policy program, is left for `PATH`.
+    fn resolve(&mut self, base: &Path) -> Result<()> {
+        let at = |field: &'static str| {
+            move |path: &mut PathBuf| -> Result<()> {
+                *path = resolve(base, path).map_err(|error| error.field(field))?;
+                Ok(())
+            }
+        };
+        if self
+            .cwd
+            .as_ref()
+            .is_some_and(|cwd| cwd.as_os_str().is_empty())
+        {
+            return Err(Error::new("InvalidConfig").field("cwd"));
+        }
+        for (field, path) in [
+            ("cwd", self.cwd.as_mut()),
+            ("ca_file", self.ca_file.as_mut()),
+        ] {
+            path.map(at(field)).transpose()?;
+        }
+        for (field, paths) in [
+            ("instructions", self.instructions.as_mut()),
+            ("compact", self.compact.as_mut()),
+            ("resume", self.resume.as_mut()),
+            ("snippets", self.snippets.as_mut()),
+        ] {
+            paths.into_iter().flatten().try_for_each(at(field))?;
+        }
+        if let Some(tools) = &mut self.tool_descriptions {
+            [&mut tools.shell, &mut tools.mcp]
+                .into_iter()
+                .chain(tools.agent.as_mut())
+                .try_for_each(at("tool_descriptions"))?;
+        }
+        if let Some(environment) = &mut self.environment
+            && environment.program.to_string_lossy().contains('/')
+        {
+            at("environment")(&mut environment.program)?;
+        }
+        for server in self.mcp_servers.iter_mut().flat_map(BTreeMap::values_mut) {
+            let program = &mut server.command.program;
+            if program.to_string_lossy().contains('/') {
+                at("mcp_servers")(program)?;
+            }
+        }
+        for argv in self.policy.iter_mut().flat_map(Policy::programs) {
+            if argv.program.to_string_lossy().contains('/') {
+                at("policy")(&mut argv.program)?;
+            }
+        }
+        Ok(())
+    }
+}
+/// Every name in a profile's `agents`, its own or the file's, is a profile,
+/// and no profile can start itself through them, however deep: so a tree of
+/// children is never deeper than the profiles.
+fn acyclic(profiles: &BTreeMap<String, Layer>, file: &Layer) -> Result<()> {
+    let agents = |name: &str| {
+        let profile = profiles.get(name).and_then(|layer| layer.agents.as_ref());
+        profile
+            .or(file.agents.as_ref())
+            .map_or(&[][..], Vec::as_slice)
+    };
+    for name in profiles.keys() {
+        if let Some(unknown) = agents(name).iter().find(|a| !profiles.contains_key(*a)) {
+            let error = Error::new("UnknownProfile").with(Fact::Detail("profile", unknown.into()));
+            return Err(error.field("agents"));
+        }
+    }
+    // Depth first from each profile; the path so far is the cycle once a
+    // name comes back.
+    fn visit<'a>(
+        name: &'a str,
+        path: &mut Vec<&'a str>,
+        agents: &dyn Fn(&str) -> &'a [String],
+    ) -> Result<()> {
+        if let Some(at) = path.iter().position(|seen| *seen == name) {
+            let cycle = (path[at..].iter().chain([&name])).copied();
+            let cycle = cycle.collect::<Vec<_>>().join(" -> ");
+            let error = Error::new("AgentCycle").with(Fact::Detail("profiles", cycle));
+            return Err(error.field("agents"));
+        }
+        path.push(name);
+        for child in agents(name) {
+            visit(child, path, agents)?;
+        }
+        path.pop();
+        Ok(())
+    }
+    for name in profiles.keys() {
+        visit(name, &mut Vec::new(), &agents)?;
+    }
+    Ok(())
+}
+/// The default's layer, without its example profiles.
+fn builtin() -> Layer {
+    let layer = json::document::<Layer>(&uncomment(DEFAULT.as_bytes()));
+    let layer = layer.expect("the default configuration parses");
+    Layer {
+        default: None,
+        profiles: None,
+        ..layer
+    }
+}
+/// A snippet named like the prompt `field` once replaced it; now it would
+/// quietly not, so it fails until the file names that prompt itself.
+fn snippet_prompt(snippets: &[PathBuf], field: &'static str) -> Result<()> {
+    let mut paths = snippets.iter().map(|entry| match entry.is_dir() {
+        true => entry.join(field),
+        false => entry.clone(),
+    });
+    match paths.find(|path| path.is_file() && path.ends_with(field)) {
+        Some(path) => Err(Error::new("PromptSnippet").field(field).path(&path)),
+        None => Ok(()),
+    }
+}
+/// The environment's program, when it has a slash, must be a file. The
+/// default's bash is the one a system without bash lacks: then the error
+/// names the `sh` setting, unless the config set `environment` itself.
+fn check_program(program: &Path, named: bool) -> Result<()> {
+    if !program.to_string_lossy().contains('/') || program.is_file() {
+        return Ok(());
+    }
+    let error = Error::new("InvalidEnvironment").path(program);
+    let sh = r#""environment": ["/bin/sh", "-c"]"#;
+    Err(match named {
+        true => error.field("environment"),
+        false => error.with(Fact::Detail("set", sh.into())),
+    })
 }
 
 /// Where the interactive commands keep their files, from the XDG variables or
@@ -408,6 +938,8 @@ impl Config {
 pub struct Paths {
     pub config: PathBuf,
     pub sessions: PathBuf,
+    /// The ChatGPT login `auth` uses without `--auth-dir`.
+    pub auth: PathBuf,
 }
 impl Paths {
     pub fn discover() -> Result<Self> {
@@ -430,6 +962,7 @@ impl Paths {
         Ok(Self {
             config: app_path(&config, "config.json"),
             sessions: app_path(&state, "sessions"),
+            auth: state.join("lh").join("chatgpt"),
         })
     }
 }
@@ -462,60 +995,123 @@ fn uncomment(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-const TEMPLATE: &str = r##"// lh configuration: JSON plus whole-line // comments.
-// Every field is described in the README under "Configuration".
-{
-  "profiles": {
-    "main": {
-      // Any OpenAI-compatible chat completions URL.
-      "endpoint": "https://openrouter.ai/api/v1/chat/completions",
-      "model": "MODEL",
-      // Prints the key; e.g. "pass show openrouter" or, on macOS,
-      // "security find-generic-password -s openrouter -w".
-      "api_key_command": "printenv OPENROUTER_API_KEY"
-      // Optional: "context_tokens": 200000, "reasoning_effort": "high",
-      // "cost": {"input_usd_per_million": 1.0, "output_usd_per_million": 2.0}
+/// Write the default configuration to `path` and the prompt files it names
+/// beside it, and return the files written. One already there as written is
+/// kept; one that differs fails, or with `force` moves to `NAME.old`, which
+/// must not exist yet. Conflicts are checked before anything is written. The
+/// prompts go first and the config last, so a config never names a missing
+/// prompt. A file is replaced only once its old bytes are on disk as
+/// `NAME.old`, and a failed write removes what it began.
+pub fn init(path: &Path, force: bool) -> Result<Vec<PathBuf>> {
+    let dir = base(path)?;
+    let files = PROMPTS
+        .map(|(name, text)| (dir.join(name), text))
+        .into_iter()
+        .chain([(path.to_owned(), DEFAULT)]);
+    let mut writes = Vec::new();
+    for (path, text) in files {
+        let old = match file::missing(file::read_bytes(&path, LIMIT))? {
+            Some(old) if old == text.as_bytes() => continue,
+            Some(_) if !force => return Err(Error::new("PathAlreadyExists").path(&path)),
+            old => old,
+        };
+        let mut saved = path.clone().into_os_string();
+        saved.push(".old");
+        let saved = PathBuf::from(saved);
+        if old.is_some() && saved.symlink_metadata().is_ok() {
+            return Err(Error::new("PathAlreadyExists").path(&saved));
+        }
+        writes.push((path, text, old.map(|old| (saved, old))));
     }
-    // ChatGPT subscription: lh auth login --auth-dir DIR, then
-    // "chatgpt": {"endpoint": "https://chatgpt.com/backend-api/codex/responses",
-    //   "wire": "openai_responses", "model": "MODEL",
-    //   "api_key_command": "lh auth token --auth-dir DIR",
-    //   "media": ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]}
-  },
-  // With several profiles, "default" names the one used without --profile.
-  // UI colors, each "default", a palette number 0-255, or "#rrggbb":
-  // "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3},
-  // Tab on a $word in the prompt inserts a snippet file from these paths,
-  // in order, or what it prints if executable; relative paths resolve against
-  // this file.
-  // "snippets": ["snippets", "extra.md"],
-  // Files replacing the built-in prompts, relative to this file: the session's
-  // first message, the compaction prompt, and the prompt after a compaction.
-  // "system": "system.md", "compact": "compact.md", "resume": "resume.md",
-  // Commands that start with these words run without asking, e.g.
-  // ["git status", "ls"], or never run; everything else asks.
-  "allow": [],
-  "deny": []
+    for (path, text, old) in &writes {
+        let dir = base(path)?;
+        file::create_dir(dir)?;
+        let Some((saved, old)) = old else {
+            durable(path, text.as_bytes())?;
+            continue;
+        };
+        durable(saved, old)?;
+        let mut temporary = path.clone().into_os_string();
+        temporary.push(format!("-{}.tmp", file::random()?));
+        let temporary = PathBuf::from(temporary);
+        let replaced = durable(&temporary, text.as_bytes())
+            .and_then(|()| sync(dir))
+            .and_then(|()| {
+                std::fs::rename(&temporary, path).map_err(|e| Error::from(e).path(path))
+            });
+        if let Err(error) = replaced {
+            // The file stays as it was: drop the copy and the temporary.
+            let _ = std::fs::remove_file(&temporary);
+            let _ = std::fs::remove_file(saved);
+            return Err(error);
+        }
+        sync(dir)?;
+    }
+    Ok(writes.into_iter().map(|(path, ..)| path).collect())
 }
-"##;
-
-/// Write a starter configuration, never replacing a file.
-pub fn init(path: &Path) -> Result<()> {
-    let parent = path.parent().ok_or(Error::new("InvalidPath"))?;
-    crate::file::create_dir(parent)?;
-    crate::file::create_file(path, TEMPLATE.as_bytes())
+/// A new private file at `path` holding `bytes`, on disk once this returns;
+/// one that fails partway is removed.
+fn durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut options = std::fs::OpenOptions::new();
+    let opened = options.write(true).create_new(true).mode(0o600).open(path);
+    let mut created = opened.map_err(|error| Error::from(error).path(path))?;
+    let written = created.write_all(bytes).and_then(|()| created.sync_all());
+    written.map_err(|error| {
+        let _ = std::fs::remove_file(path);
+        Error::from(error).path(path)
+    })
+}
+/// Put `dir`'s entries on disk: a rename after this cannot outlive the files
+/// it depends on.
+fn sync(dir: &Path) -> Result<()> {
+    let synced = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+    synced.map_err(|error| Error::from(error).path(dir))
 }
 
 /// The file at `path`. A mistake quotes its line: configuration holds no
 /// secret.
-fn open(path: &Path) -> Result<File> {
+fn open(path: &Path) -> Result<Layer> {
     let bytes = read(path, LIMIT)?;
-    let file: File =
-        (json::document(&uncomment(&bytes))).map_err(|error| error.quote(&bytes).path(path))?;
-    if file.allow.len() > RULES || file.deny.len() > RULES {
-        return Err(Error::new("RuleLimit").path(path));
+    let text = uncomment(&bytes);
+    removed(&text).map_err(|error| error.path(path))?;
+    (json::document(&text)).map_err(|error| error.quote(&bytes).path(path))
+}
+/// A field lh no longer reads, in the file or a profile, fails by name with
+/// the field that replaced it. A file that does not parse is left to the
+/// parser, which quotes its line.
+fn removed(bytes: &[u8]) -> Result<()> {
+    let Ok(Value::Object(file)) = json::value(bytes) else {
+        return Ok(());
+    };
+    let profiles = file.get("profiles").and_then(Value::as_object);
+    let profiles = profiles.into_iter().flat_map(Map::values);
+    let layers = std::iter::once(&file).chain(profiles.filter_map(Value::as_object));
+    for layer in layers {
+        if let Some((field, by)) = REMOVED.iter().find(|(field, _)| layer.contains_key(*field)) {
+            let error = Error::new("RemovedField").field(field);
+            let error = error.with(Fact::Detail("replaced by", (*by).into()));
+            // A word prefix moved as is would allow `git status; rm -rf ~`.
+            return Err(match *by {
+                "policy" => error.with(Fact::Detail(
+                    "see",
+                    "the safe argument class in README.md, Policy and execution".into(),
+                )),
+                _ => error,
+            });
+        }
     }
-    Ok(file)
+    // A server's `allow` became the policy's rules for its tools.
+    let servers = file.get("mcp_servers").and_then(Value::as_object);
+    let mut servers = servers
+        .into_iter()
+        .flat_map(Map::values)
+        .filter_map(Value::as_object);
+    if servers.any(|server| server.contains_key("allow")) {
+        let error = Error::new("RemovedField").field("allow");
+        return Err(error.with(Fact::Detail("replaced by", "policy.mcp".into())));
+    }
+    Ok(())
 }
 /// The directory of the file at `path`, which its relative paths resolve
 /// against.
@@ -546,39 +1142,39 @@ pub enum Fallback<'a> {
 }
 /// The profile named by `--profile`, else the file default, else the
 /// fallback: the only profile, or the UI's, or the file's first by name.
-fn select(file: &File, requested: Option<&str>, fallback: Fallback<'_>) -> Result<String> {
-    if file.profiles.is_empty() {
+fn select(
+    profiles: &BTreeMap<String, Layer>,
+    default: Option<&str>,
+    requested: Option<&str>,
+    fallback: Fallback<'_>,
+) -> Result<String> {
+    if profiles.is_empty() {
         return Err(Error::new("MissingProfile"));
     }
-    if file.profiles.keys().any(|name| !valid_name(name)) {
+    if profiles.keys().any(|name| !valid_name(name)) {
         return Err(Error::new("InvalidProfile"));
     }
-    if let Some(name) = requested.or(file.default.as_deref()) {
+    if let Some(name) = requested.or(default) {
         if !valid_name(name) {
             return Err(Error::new("InvalidProfile"));
         }
-        return (file.profiles.contains_key(name))
+        return (profiles.contains_key(name))
             .then(|| name.to_owned())
             .ok_or(Error::new("UnknownProfile"));
     }
-    if file.profiles.len() == 1 {
-        return Ok(file.profiles.keys().next().unwrap().clone());
+    if profiles.len() == 1 {
+        return Ok(profiles.keys().next().unwrap().clone());
     }
     // No default, several profiles. The UI repeats the profile used last,
     // when this file still offers it, else takes the first by name.
     if let Fallback::Ui(remembered) = fallback
         && let Some(name) =
-            remembered.filter(|name| valid_name(name) && file.profiles.contains_key(*name))
+            remembered.filter(|name| valid_name(name) && profiles.contains_key(*name))
     {
         return Ok(name.to_owned());
     }
     if matches!(fallback, Fallback::Ui(_)) {
-        return Ok(file
-            .profiles
-            .keys()
-            .next()
-            .expect("checked non-empty")
-            .clone());
+        return Ok(profiles.keys().next().expect("checked non-empty").clone());
     }
     Err(Error::new("MissingProfile"))
 }
@@ -591,10 +1187,10 @@ pub fn endpoint_url(endpoint: &str) -> Result<Url> {
     }
     Ok(url)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{Action, Rules, Verdict};
     use serde_json::json;
 
     fn config(value: Value) -> Result<Config> {
@@ -619,21 +1215,286 @@ mod tests {
     }
 
     #[test]
-    fn a_context_window_without_a_compaction_threshold_warns() {
-        // Only a `compact_threshold` acts on the context, so a window alone
-        // is worth one warning, and never an error.
-        let alone = config(profile(json!({"context_tokens": 10000}))).unwrap();
-        assert_eq!(alone.warnings(), ["ContextWindowWithoutCompaction"]);
-        let paired = config(profile(
-            json!({"context_tokens": 10000, "compact_threshold": 8000}),
-        ))
-        .unwrap();
-        assert!(paired.warnings().is_empty());
-        let neither = config(profile(json!({}))).unwrap();
-        assert!(neither.warnings().is_empty());
-        // A threshold with no window is complete on its own.
-        let threshold = config(profile(json!({"compact_threshold": 8000}))).unwrap();
-        assert!(threshold.warnings().is_empty());
+    fn a_profile_starts_only_known_profiles_and_never_itself() {
+        let mut file = profile(json!({"agents": ["b"]}));
+        file["profiles"]["b"] = json!({"endpoint": "https://provider.invalid/x", "model": "m"});
+        file["default"] = json!("a");
+        let cfg = config(file.clone()).unwrap();
+        assert_eq!(cfg.profile.agents, ["b"]);
+        assert_eq!(cfg.profile.max_running_agents.0, 4);
+        // `b` has none of its own, so it takes the file's: `b` starts `b`.
+        file["agents"] = json!(["b"]);
+        let cycle = config(file.clone()).err().unwrap();
+        assert_eq!(cycle.name(), "AgentCycle");
+        assert!(cycle.to_string().contains("b -> b"), "{cycle}");
+        file["profiles"]["b"]["agents"] = json!(["a"]);
+        let cycle = config(file.clone()).err().unwrap().to_string();
+        assert!(cycle.contains("a -> b -> a"), "{cycle}");
+        file["profiles"]["b"]["agents"] = json!(["c"]);
+        assert_eq!(error(file), "UnknownProfile");
+    }
+
+    #[test]
+    fn compaction_starts_at_four_fifths_of_what_the_window_leaves() {
+        let threshold = |fields: Value| {
+            let cfg = config(profile(fields)).unwrap();
+            cfg.profile.compact_threshold.map(|n| n.0)
+        };
+        assert_eq!(threshold(json!({})), None);
+        assert_eq!(threshold(json!({"context_tokens": 10000})), Some(8000));
+        let capped = json!({"context_tokens": 10000, "max_tokens": 5000});
+        assert_eq!(threshold(capped), Some(4000));
+        let full = json!({"context_tokens": 10000, "max_tokens": 10000});
+        assert_eq!(threshold(full), Some(1));
+        let set = json!({"context_tokens": 10000, "compact_threshold": 9000});
+        assert_eq!(threshold(set), Some(9000));
+    }
+
+    #[test]
+    fn a_profile_over_the_file_over_the_default_each_field_whole() {
+        let file = json!({
+            "default": "b",
+            "endpoint": "https://file.invalid/x",
+            "model": "file",
+            "notify": false,
+            "colors": {"accent": 1},
+            "profiles": {
+                "a": {},
+                "b": {"model": "b", "policy": {"mcp": "allow"}, "colors": {"gray": 2}},
+            },
+        });
+        // Read from text: a `json!` object sorts its keys, which would hide
+        // the file's order. `rm.*` comes first, as the file gives it.
+        let policy = r#"{"shell": {"rm.*": "deny", "git status": "allow"}}"#;
+        let policy: Policy = crate::json::document(policy.as_bytes()).unwrap();
+        let load = |name| {
+            let mut layer: Layer = serde_json::from_value(file.clone()).unwrap();
+            layer.policy = Some(policy.clone());
+            Config::merge(
+                layer,
+                Some(name),
+                Fallback::Strict,
+                Path::new("/tmp/c.json"),
+            )
+            .unwrap()
+        };
+        let a = load("a");
+        assert_eq!(a.profile.endpoint, "https://file.invalid/x");
+        assert_eq!(a.profile.model, "file");
+        let shell = r#"{"shell": {"rm.*": "deny", "git status": "allow"}}"#;
+        assert_eq!(a.file.policy.json(), shell);
+        let b = load("b");
+        assert_eq!(b.profile.model, "b");
+        // A policy a profile sets replaces the file's whole: its shell asks.
+        assert_eq!(b.file.policy.json(), r#"{"mcp": "allow"}"#);
+        assert!(!b.file.notify);
+        // So does an object: the colors the profile leaves out are the
+        // built-in ones, not the file's.
+        assert_eq!(b.file.colors.gray, Color::Index(2));
+        assert_eq!(b.file.colors.accent, Color::Index(3));
+        assert_eq!(a.file.colors.accent, Color::Index(1));
+        // The default fills the rest.
+        assert_eq!(b.file.retry_max, Int(4));
+        assert_eq!(b.profile.command_output_bytes, Int(32_768));
+    }
+
+    #[test]
+    fn only_the_file_sets_its_default_its_profiles_and_its_servers() {
+        for field in FILE_ONLY {
+            let mut file = profile(json!({}));
+            file["profiles"]["a"][field] = json!({});
+            if field == "default" {
+                file["profiles"]["a"][field] = json!("a");
+            }
+            let error = config(file).err().unwrap();
+            assert_eq!(error.name(), "InvalidConfig");
+            assert!(error.report(false).contains(field), "{error}");
+        }
+        // The built-in example profiles never apply.
+        assert_eq!(error(json!({})), "MissingProfile");
+        let error = config(json!({"profiles": {"a": {}}})).err().unwrap();
+        assert!(error.report(false).contains("endpoint"), "{error}");
+    }
+
+    #[test]
+    fn prompt_fields_join_their_files_byte_for_byte() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        std::fs::write(tmp.path().join("a.md"), "one\n").unwrap();
+        std::fs::write(tmp.path().join("b.md"), "two").unwrap();
+        let mut file = profile(json!({}));
+        file["instructions"] = json!(["a.md", "b.md", "a.md"]);
+        file["tool_descriptions"] = json!({"shell": "b.md", "mcp": "a.md"});
+        std::fs::write(&path, file.to_string()).unwrap();
+        let cfg = Config::load(&path, None).unwrap();
+        assert_eq!(cfg.prompts.instructions, "one\ntwoone\n");
+        assert_eq!(cfg.prompts.shell, "two");
+        // A relative path the file names is beside it, never built in.
+        file["tool_descriptions"]["mcp"] = json!("prompts/mcp.md");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let failed = Config::load(&path, None).err().unwrap();
+        assert_eq!(failed.name(), "FileNotFound");
+        assert!(
+            failed.report(false).contains("field `tool_descriptions`"),
+            "{failed}"
+        );
+        file["tool_descriptions"]["mcp"] = json!("a.md");
+        std::fs::write(&path, file.to_string()).unwrap();
+        std::fs::remove_file(tmp.path().join("b.md")).unwrap();
+        let failed = Config::load(&path, None).err().unwrap();
+        assert_eq!(failed.name(), "FileNotFound");
+        assert!(
+            failed.report(false).contains("field `instructions`"),
+            "{failed}"
+        );
+        // The default's prompts are built in.
+        let cfg = config(profile(json!({}))).unwrap();
+        assert_eq!(cfg.prompts.instructions, PROMPTS[0].1);
+        assert_eq!(cfg.prompts.compact, PROMPTS[1].1);
+        assert_eq!(cfg.prompts.mcp, PROMPTS[4].1);
+        // A profile sets its own; an empty compaction prompt fails.
+        let mut file = profile(json!({"compact": []}));
+        file["instructions"] = json!([]);
+        assert_eq!(error(file), "InvalidPrompt");
+        let cfg = config(profile(json!({"instructions": []}))).unwrap();
+        assert_eq!(cfg.prompts.instructions, "");
+    }
+
+    #[test]
+    fn a_snippet_named_like_a_prompt_fails_until_the_file_names_that_prompt() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        std::fs::create_dir(tmp.path().join("snippets")).unwrap();
+        std::fs::write(tmp.path().join("snippets/compact"), "mine").unwrap();
+        std::fs::write(tmp.path().join("mine.md"), "mine").unwrap();
+        let mut file = profile(json!({}));
+        file["snippets"] = json!(["snippets"]);
+        std::fs::write(&path, file.to_string()).unwrap();
+        let error = Config::load(&path, None).err().unwrap();
+        assert_eq!(error.name(), "PromptSnippet");
+        assert!(error.report(false).contains("field `compact`"), "{error}");
+        file["compact"] = json!(["mine.md"]);
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(Config::load(&path, None).unwrap().prompts.compact, "mine");
+    }
+
+    #[test]
+    fn show_names_where_each_field_comes_from() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "retry_max": null}));
+        file["policy"] = json!({"shell": "deny"});
+        file["notify"] = json!(false);
+        file["default"] = json!("a");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let shown = Config::show(&path, None).unwrap();
+        assert!(shown.starts_with("// profile \"a\" of "), "{shown}");
+        for line in [
+            "  \"default\": \"a\", // file\n",
+            "  \"model\": \"m\", // profile\n",
+            "  \"policy\": {\"shell\": {\"ls\": \"allow\"}}, // profile\n",
+            "  \"notify\": false, // file\n",
+            // A null is unset, so the default applies and says so.
+            "  \"retry_max\": 4, // default\n",
+            "  \"instructions\": [\"prompts/instructions.md\"], // default\n",
+        ] {
+            assert!(shown.contains(line), "{line}{shown}");
+        }
+        assert!(!shown.contains("\"profiles\""), "{shown}");
+        assert!(!shown.contains("\"cwd\""), "{shown}");
+        let error = Config::show(&path, Some("b")).err().unwrap();
+        assert_eq!(error.name(), "UnknownProfile");
+        // Without a default, two profiles pick none, as `run` does.
+        file["default"] = Value::Null;
+        file["profiles"]["b"] = profile(json!({}))["profiles"]["a"].clone();
+        std::fs::write(&path, file.to_string()).unwrap();
+        let error = Config::show(&path, None).err().unwrap();
+        assert_eq!(error.name(), "MissingProfile");
+        assert_eq!(
+            Config::load(&path, None).err().unwrap().name(),
+            "MissingProfile"
+        );
+    }
+
+    #[test]
+    fn the_default_is_a_config_and_init_writes_it_with_its_prompts() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("lh/config.json");
+        let written = init(&path, false).unwrap();
+        assert_eq!(written.len(), 1 + PROMPTS.len());
+        let cfg = Config::load(&path, None).unwrap();
+        assert_eq!(cfg.name, "claude");
+        assert_eq!(cfg.profiles, ["chatgpt", "claude", "openrouter"]);
+        assert_eq!(cfg.prompts.instructions, PROMPTS[0].1);
+        assert_eq!(
+            cfg.file.instructions,
+            [tmp.path().join("lh/prompts/instructions.md")]
+        );
+        assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
+        for name in ["openrouter", "chatgpt"] {
+            Config::load(&path, Some(name)).unwrap();
+        }
+        // The same files again are kept.
+        assert!(init(&path, false).unwrap().is_empty());
+        // A changed one is kept unless forced, and then saved once.
+        let prompt = tmp.path().join("lh/prompts/compact.md");
+        std::fs::write(&prompt, "mine").unwrap();
+        let error = init(&path, false).err().unwrap();
+        assert_eq!(error.name(), "PathAlreadyExists");
+        assert_eq!(init(&path, true).unwrap(), std::slice::from_ref(&prompt));
+        let saved = tmp.path().join("lh/prompts/compact.md.old");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), PROMPTS[1].1);
+        std::fs::write(&prompt, "again").unwrap();
+        let error = init(&path, true).err().unwrap();
+        assert_eq!(error.name(), "PathAlreadyExists");
+        assert!(error.report(false).contains("compact.md.old"), "{error}");
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "again");
+    }
+
+    #[test]
+    fn a_failed_write_stops_before_the_config_and_a_retry_finishes() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("lh/config.json");
+        // A dangling link where the config goes: the prompts are written,
+        // then the config write fails.
+        std::fs::create_dir_all(tmp.path().join("lh")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &path).unwrap();
+        assert!(init(&path, false).is_err());
+        let prompt = tmp.path().join("lh/prompts/compact.md");
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), PROMPTS[1].1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(init(&path, false).unwrap(), std::slice::from_ref(&path));
+        Config::load(&path, None).unwrap();
+    }
+
+    #[test]
+    fn a_forced_init_that_fails_keeps_the_old_config_and_a_retry_saves_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::test_support::tempdir();
+        let (dir, path) = (tmp.path().join("lh"), tmp.path().join("lh/config.json"));
+        init(&path, false).unwrap();
+        let prompt = dir.join("prompts/compact.md");
+        std::fs::write(&prompt, "my prompt").unwrap();
+        std::fs::write(&path, "{\"default\": \"mine\"}\n").unwrap();
+        // The config's directory takes no new file: the prompt is replaced,
+        // then saving the config fails before it is touched.
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&dir, mode(0o500)).unwrap();
+        let failed = init(&path, true);
+        std::fs::set_permissions(&dir, mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), PROMPTS[1].1);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("prompts/compact.md.old"), "my prompt");
+        assert_eq!(read("config.json"), "{\"default\": \"mine\"}\n");
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        left.retain(|entry| entry.file_name() != "prompts");
+        assert_eq!(left.len(), 1, "{left:?}");
+        // A retry finishes, and the old config is saved.
+        assert_eq!(init(&path, true).unwrap(), std::slice::from_ref(&path));
+        assert_eq!(read("config.json.old"), "{\"default\": \"mine\"}\n");
+        Config::load(&path, None).unwrap();
     }
 
     #[test]
@@ -808,7 +1669,7 @@ mod tests {
         );
         assert_eq!(error(json!({"profiles": {}})), "MissingProfile");
         assert_eq!(
-            error(json!({"profiles": {"one": one}, "endpoint": "https://x.invalid/a"})),
+            error(json!({"profiles": {"one": one}, "endpoints": "https://x.invalid/a"})),
             "InvalidJson"
         );
     }
@@ -853,6 +1714,33 @@ mod tests {
                 json!({"reasoning_effort": "low", "reasoning_efforts": []})
             )),
             "InvalidConfig"
+        );
+    }
+
+    /// A Claude profile with `fields`.
+    fn claude(fields: Value) -> Value {
+        let mut profile = json!({"wire": "anthropic_messages", "max_tokens": 1000});
+        let fields = fields.as_object().unwrap().clone();
+        profile.as_object_mut().unwrap().extend(fields);
+        profile
+    }
+    #[test]
+    fn a_claude_profile_caches_for_an_hour_and_offers_its_efforts() {
+        let thinking = json!({"thinking": {"type": "adaptive", "display": "summarized"}});
+        let cfg = config(profile(claude(json!({"extra_body": thinking})))).unwrap();
+        assert_eq!(cfg.profile.effective_cache_ttl(), Some(CacheTtl::OneHour));
+        assert_eq!(cfg.efforts(), &Effort::ANTHROPIC);
+        let cfg = config(profile(claude(json!({"cache_ttl": "5m"})))).unwrap();
+        assert_eq!(
+            cfg.profile.effective_cache_ttl(),
+            Some(CacheTtl::FiveMinutes)
+        );
+        assert_eq!(
+            config(profile(json!({})))
+                .unwrap()
+                .profile
+                .effective_cache_ttl(),
+            None
         );
     }
 
@@ -957,6 +1845,23 @@ mod tests {
                 json!({"media": ["image/png", "image/png"]}),
                 "InvalidConfig",
             ),
+            (json!({"cache_ttl": "1h"}), "InvalidConfig"),
+            (json!({"cache_ttl": "2h"}), "InvalidJson"),
+            (claude(json!({"max_tokens": null})), "InvalidConfig"),
+            (claude(json!({"reasoning_effort": "none"})), "InvalidConfig"),
+            (
+                claude(json!({"reasoning_efforts": ["minimal"]})),
+                "InvalidConfig",
+            ),
+            (claude(extra(json!({"system": []}))), "InvalidExtraBody"),
+            (
+                claude(extra(json!({"output_config": {}}))),
+                "InvalidExtraBody",
+            ),
+            (
+                claude(extra(json!({"cache_control": {}}))),
+                "InvalidExtraBody",
+            ),
         ] {
             assert_eq!(error(profile(fields.clone())), name, "{fields}");
         }
@@ -1037,13 +1942,16 @@ mod tests {
             },
             "allow_http": true,
             "allow_http_credentials": true,
-            "allow": ["git status", "'my tool'"],
+            "policy": {"shell": {"git status": "allow", "'my tool'": "ask"}},
         }))
         .unwrap();
         assert_eq!(cfg.name, "https");
         assert!(cfg.file.allow_http);
         assert!(cfg.file.allow_http_credentials);
-        assert_eq!(cfg.file.allow.len(), 2);
+        assert_eq!(
+            Rules::verdict(cfg.file.policy.shell.decide("git status")),
+            &Verdict::Action(Action::Allow)
+        );
         let file = json!({
             "profiles": {
                 "a": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m", "api_key_command": "printenv KEY"},
@@ -1062,17 +1970,27 @@ mod tests {
     }
 
     #[test]
-    fn command_descriptions_default_on_and_can_be_turned_off() {
-        let toggle = |fields: Value| {
+    fn switches_default_on_and_can_be_turned_off() {
+        // (command_descriptions, notify) for the given file fields.
+        let switches = |fields: Value| {
             let mut file = profile(json!({}));
             file.as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
-            config(file).unwrap().file.command_descriptions
+            let file = config(file).unwrap().file;
+            (file.command_descriptions, file.notify)
         };
-        assert!(toggle(json!({})));
-        assert!(!toggle(json!({"command_descriptions": false})));
-        assert!(toggle(json!({"command_descriptions": true})));
+        assert_eq!(switches(json!({})), (true, true));
+        assert_eq!(
+            switches(json!({"command_descriptions": false})),
+            (false, true)
+        );
+        assert_eq!(
+            switches(json!({"command_descriptions": true})),
+            (true, true)
+        );
+        assert_eq!(switches(json!({"notify": false})), (true, false));
+        assert_eq!(switches(json!({"notify": true})), (true, true));
     }
 
     #[test]
@@ -1085,19 +2003,6 @@ mod tests {
         let text = b"{\n  // note\n  \"a\": \"// kept\"\n}";
         let value: Value = json::parse(&uncomment(text)).unwrap();
         assert_eq!(value["a"], "// kept");
-    }
-
-    #[test]
-    fn init_template_loads_and_defaults_cwd_to_the_start_directory() {
-        let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("lh/config.json");
-        init(&path).unwrap();
-        assert_eq!(init(&path).err().unwrap().name(), "PathAlreadyExists");
-        let cfg = Config::load(&path, None).unwrap();
-        assert_eq!(cfg.name, "main");
-        assert!(cfg.profile.api_key_command.is_some());
-        assert!(cfg.file.allow.is_empty() && cfg.file.deny.is_empty());
-        assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
     }
 
     #[test]
@@ -1126,6 +2031,74 @@ mod tests {
     }
 
     #[test]
+    fn the_environment_is_an_argv_whose_program_must_exist() {
+        let argv = |cfg: Config| {
+            let environment = cfg.file.environment;
+            (environment.program, environment.args)
+        };
+        let default = argv(config(profile(json!({}))).unwrap());
+        assert_eq!(default, ("/bin/bash".into(), vec!["-c".to_owned()]));
+        // A profile's wins; a program without a slash is left for PATH.
+        let mut file = profile(json!({"environment": ["ssh", "-T", "box"]}));
+        file["environment"] = json!(["/bin/sh", "-c"]);
+        let ssh = argv(config(file).unwrap());
+        assert_eq!(ssh, ("ssh".into(), vec!["-T".to_owned(), "box".to_owned()]));
+        // One with a slash is relative to the file, and must be there.
+        let missing = profile(json!({"environment": ["./missing"]}));
+        assert_eq!(error(missing), "InvalidEnvironment");
+        for bad in [json!([]), json!([""]), json!(["/bin/sh", "a\0b"])] {
+            assert_eq!(error(profile(json!({"environment": bad}))), "InvalidJson");
+        }
+        // `shell` is gone, in the file or a profile, and says what replaced it.
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        for file in [
+            json!({"shell": "/bin/sh", "profiles": {}}),
+            profile(json!({"shell": "/bin/sh"})),
+        ] {
+            std::fs::write(&path, file.to_string()).unwrap();
+            let error = Config::load(&path, None).err().unwrap();
+            assert_eq!(error.name(), "RemovedField");
+            assert!(error.report(false).contains("replaced by: environment"));
+        }
+        // So are `allow` and `deny`, whose word prefixes the policy's
+        // regexes replace; a prefix moved as is would allow too much.
+        for file in [
+            profile(json!({"allow": ["git status"]})),
+            json!({"deny": ["rm"], "profiles": {}}),
+        ] {
+            std::fs::write(&path, file.to_string()).unwrap();
+            let error = Config::load(&path, None).err().unwrap();
+            assert_eq!(error.name(), "RemovedField");
+            let report = error.report(false);
+            assert!(report.contains("replaced by: policy"), "{report}");
+            assert!(report.contains("safe argument class"), "{report}");
+        }
+        // A server's `allow` points at the policy's `mcp` rules instead.
+        let server = json!({"mcp_servers": {"a": {"command": ["x"], "allow": ["read"]}}});
+        std::fs::write(&path, server.to_string()).unwrap();
+        let error = Config::load(&path, None).err().unwrap();
+        assert_eq!(error.name(), "RemovedField");
+        let report = error.report(false);
+        assert!(report.contains("replaced by: policy.mcp"), "{report}");
+        assert!(!report.contains("safe argument class"), "{report}");
+    }
+
+    #[test]
+    fn a_missing_program_names_sh_unless_the_config_set_it() {
+        let tmp = crate::test_support::tempdir();
+        let bash = tmp.path().join("bash");
+        let error = check_program(&bash, false).unwrap_err();
+        assert_eq!(error.name(), "InvalidEnvironment");
+        let report = error.report(false);
+        assert!(report.ends_with(r#"set: "environment": ["/bin/sh", "-c"]"#));
+        let named = check_program(&bash, true).unwrap_err();
+        assert!(named.report(false).ends_with("in: field `environment`"));
+        // A program with no slash is left for PATH to find.
+        assert!(check_program(Path::new("ssh"), false).is_ok());
+    }
+
+    #[test]
     fn xdg_paths_win_over_home_and_relative_values_are_ignored() {
         let path = |p: &str| Some(PathBuf::from(p));
         let paths = Paths::from(path("/xdg/config"), path("relative"), path("/home/t")).unwrap();
@@ -1134,6 +2107,7 @@ mod tests {
             paths.sessions,
             Path::new("/home/t/.local/state/lh/sessions")
         );
+        assert_eq!(paths.auth, Path::new("/home/t/.local/state/lh/chatgpt"));
         let paths = Paths::from(None, None, path("/home/t")).unwrap();
         assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.json"));
         assert!(Paths::from(None, None, path("relative")).is_err());
@@ -1179,32 +2153,9 @@ mod tests {
         file["snippets"] = json!(["snips", "/abs/one.md"]);
         assert_eq!(
             config(file).unwrap().file.snippets,
-            Some(vec![
-                PathBuf::from("/tmp/snips"),
-                PathBuf::from("/abs/one.md")
-            ])
+            [PathBuf::from("/tmp/snips"), PathBuf::from("/abs/one.md")]
         );
-        assert_eq!(config(profile(json!({}))).unwrap().file.snippets, None);
-    }
-
-    #[test]
-    fn prompt_files_resolve_against_the_config_file() {
-        let mut file = profile(json!({}));
-        file["system"] = json!("system.md");
-        file["compact"] = json!("prompts/compact.txt");
-        file["resume"] = json!("/abs/resume.md");
-        let cfg = config(file).unwrap().file;
-        assert_eq!(cfg.system, Some(PathBuf::from("/tmp/system.md")));
-        assert_eq!(cfg.compact, Some(PathBuf::from("/tmp/prompts/compact.txt")));
-        assert_eq!(cfg.resume, Some(PathBuf::from("/abs/resume.md")));
-        // Unset leaves the built-in prompt.
-        let built_in = config(profile(json!({}))).unwrap().file;
-        assert!(built_in.system.is_none());
-        assert!(built_in.compact.is_none() && built_in.resume.is_none());
-        // An empty name is not a path.
-        let mut empty = profile(json!({}));
-        empty["system"] = json!("");
-        assert_eq!(error(empty), "InvalidPath");
+        assert!(config(profile(json!({}))).unwrap().file.snippets.is_empty());
     }
 
     #[test]
@@ -1264,19 +2215,151 @@ mod tests {
     }
 
     #[test]
+    fn mcp_servers_are_checked_as_the_file_loads() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        let load = |servers: Value, mcp: Value| {
+            let mut file = profile(json!({"mcp": mcp}));
+            file["mcp_servers"] = servers;
+            std::fs::write(&path, file.to_string()).unwrap();
+            Config::load(&path, None)
+        };
+        // A program with a slash is the config's; one without, `PATH`'s.
+        let servers = json!({
+            "files": {"command": ["./bin/files", "--root", "."]},
+            "git_2": {"command": ["git-mcp"]},
+        });
+        let cfg = load(servers.clone(), json!(["files"])).unwrap();
+        let files = &cfg.file.mcp_servers["files"].command;
+        assert_eq!(files.program, tmp.path().join("bin/files"));
+        assert_eq!(files.args, ["--root", "."]);
+        assert_eq!(
+            cfg.file.mcp_servers["git_2"].command.program,
+            Path::new("git-mcp")
+        );
+        assert_eq!(cfg.profile.mcp.len(), 1);
+        // Without `mcp`, a profile has no server.
+        let mut file = profile(json!({}));
+        file["mcp_servers"] = servers.clone();
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert!(Config::load(&path, None).unwrap().profile.mcp.is_empty());
+        // A bad name, command, or field quotes its line.
+        for (servers, reason) in [
+            (json!({"a b": {"command": ["x"]}}), "InvalidServerName"),
+            (
+                json!({&"a".repeat(65): {"command": ["x"]}}),
+                "InvalidServerName",
+            ),
+            (json!({"a": {"command": []}}), "InvalidArgv"),
+            (json!({"a": {"command": [""]}}), "InvalidArgv"),
+            (json!({"a": {"command": "x"}}), "expected a sequence"),
+            (
+                json!({"a": {"command": ["x"], "deny": []}}),
+                "unknown field `deny`",
+            ),
+            (
+                json!({"a": {"command": ["x"], "env": ["A-B"]}}),
+                "InvalidEnvName",
+            ),
+        ] {
+            let error = load(servers, json!([])).err().unwrap();
+            assert_eq!(error.name(), "InvalidJson");
+            let report = error.report(false);
+            assert!(report.lines().next().unwrap().contains(reason), "{report}");
+            assert!(report.contains("\n  1 | {"), "{report}");
+        }
+        // A profile names only servers the file has, each once.
+        let error = load(servers.clone(), json!(["files", "nope"]))
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "UnknownServer");
+        assert!(error.report(false).contains("server: nope"), "{error}");
+        let error = load(servers.clone(), json!(["files", "files"]))
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "InvalidConfig");
+        // `SERVER` is `SERVER *`.
+        let error = load(servers.clone(), json!(["files *", "files"])).err();
+        assert_eq!(error.unwrap().name(), "InvalidConfig");
+        // A bad entry quotes its line.
+        for (entry, reason) in [
+            ("files  x", "InvalidToolPattern"),
+            ("files x y", "InvalidToolPattern"),
+            ("a,b x", "InvalidServerName"),
+            ("", "InvalidServerName"),
+        ] {
+            let error = load(servers.clone(), json!([entry])).err().unwrap();
+            assert_eq!(error.name(), "InvalidJson");
+            let report = error.report(false);
+            assert!(report.lines().next().unwrap().contains(reason), "{report}");
+        }
+        // Entries for one server add up; `env` loads as written.
+        let mut servers = servers;
+        servers["files"]["env"] = json!(["LINEAR_API_KEY", "_X1"]);
+        let cfg = load(servers, json!(["files get_*", "git_2", "files put"])).unwrap();
+        let profile = &cfg.profile;
+        assert_eq!(profile.servers(), ["files", "git_2"]);
+        let shown = [("files", "get_x"), ("files", "put"), ("git_2", "any")];
+        assert!(
+            shown
+                .iter()
+                .all(|(server, tool)| profile.shows(server, tool))
+        );
+        let hidden = [("files", "put_x"), ("files", "ge"), ("other", "get_x")];
+        assert!(
+            !hidden
+                .iter()
+                .any(|(server, tool)| profile.shows(server, tool))
+        );
+        let files = &cfg.file.mcp_servers["files"];
+        let env: Vec<&str> = files.env.iter().map(|name| &**name).collect();
+        assert_eq!(env, ["LINEAR_API_KEY", "_X1"]);
+    }
+
+    #[test]
+    fn a_tool_pattern_is_a_name_or_a_start_and_a_star() {
+        let pattern = |text: &str| ToolPattern::try_from(text.to_owned()).ok();
+        for good in ["*", "get_*", "a", "a.b-c_D9", "x*", &"a".repeat(128)] {
+            assert!(pattern(good).is_some(), "{good}");
+        }
+        let long = format!("{}*", "a".repeat(129));
+        for bad in ["", "**", "*a", "a*b", "a**", "a b", "a/b", "é", &long] {
+            assert!(pattern(bad).is_none(), "{bad}");
+        }
+        let all = pattern("*").unwrap();
+        assert!(all.matches("anything") && all.matches(""));
+        let start = pattern("get_*").unwrap();
+        assert!(start.matches("get_") && start.matches("get_and_delete"));
+        assert!(!start.matches("get") && !start.matches("forget_x"));
+        let exact = pattern("get").unwrap();
+        assert!(exact.matches("get") && !exact.matches("get_x"));
+        // Variable names: no digit first, no other characters.
+        let env = |text: &str| EnvName::try_from(text.to_owned()).is_ok();
+        assert!(env("A") && env("_1") && env("lower_Case9"));
+        assert!(!env("") && !env("1A") && !env("A=B") && !env("A B") && !env(&"A".repeat(129)));
+    }
+
+    #[test]
     fn a_bad_rule_or_missing_directory_names_where() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.json");
         let shown = crate::error::home(&path);
         let mut file = profile(json!({}));
-        file["deny"] = json!(["git push", "ls > f"]);
+        file["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});
         std::fs::write(&path, file.to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
         assert!(error.to_string().contains("InvalidRule"), "{error}");
-        file["deny"] = json!(vec!["ls"; RULES + 1]);
+        let many = (0..=crate::policy::RULES).map(|n| (format!("ls {n}"), json!("deny")));
+        file["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
         std::fs::write(&path, file.to_string()).unwrap();
-        assert_eq!(Config::load(&path, None).err().unwrap().name(), "RuleLimit");
-        file["deny"] = json!(vec!["ls"; RULES]);
+        assert!(
+            Config::load(&path, None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("RuleLimit")
+        );
+        file["policy"] = json!({"shell": "deny"});
         file["cwd"] = json!("gone");
         std::fs::write(&path, file.to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();

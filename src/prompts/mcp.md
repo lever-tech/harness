@@ -1,0 +1,1 @@
+Use the tools of an MCP server. Give only `server` to list its tools, add `tool` to read that tool's description and input schema, and add `arguments` to call it. The result reads like a command's output.

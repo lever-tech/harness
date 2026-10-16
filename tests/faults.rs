@@ -5,7 +5,7 @@
 mod support;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::Mutex, time::Duration};
-use support::{Captured, Peer, Rng, body, call, events, fuzz, lh, response, stream};
+use support::{Captured, Peer, Rng, body, call, events, fuzz, lh, named, response, stream};
 
 const KEY: &str = "synthetic-fault-key";
 /// The provider's own words: shown as a warning, never recorded.
@@ -20,10 +20,12 @@ enum Fault {
     Answer,
     /// A call to `printf x`.
     Call,
-    /// An HTTP status, with the provider's message or without: 408, 425,
-    /// 429, 500, and 503 are retried; 400 is not, and 401 runs the key
-    /// command again once per model call.
-    Status(u16, bool),
+    /// An HTTP status, with the provider's message or without, and the
+    /// seconds it asks to wait or not: 408, 425, 429, 500, 503, and Claude's
+    /// 529 are retried; 400 is not, and 401 runs the key command again once per model
+    /// call. The wait counts after 429 and 5xx: a retry waits at least that
+    /// long, and a wait longer than the longest retry delay is not retried.
+    Status(u16, bool, Option<u64>),
     /// The connection closes before a reply, or after one that is not HTTP.
     Drop,
     /// The reply stops before its end, and the connection closes.
@@ -49,8 +51,16 @@ impl Fault {
         match rng.below(16) {
             0 => Answer,
             1 | 2 => Call,
-            3 | 4 => Status(*rng.pick(&[408, 425, 429, 500, 503]), rng.chance(50)),
-            5 => Status(*rng.pick(&[400, 401]), rng.chance(50)),
+            3 | 4 => Status(
+                *rng.pick(&[408, 425, 429, 500, 503, 529]),
+                rng.chance(50),
+                *rng.pick(&[None, Some(0), Some(1), Some(5), Some(30)]),
+            ),
+            5 => Status(
+                *rng.pick(&[400, 401]),
+                rng.chance(50),
+                *rng.pick(&[None, Some(1)]),
+            ),
             6 => Drop,
             7 | 8 => Cut,
             9 => Stall,
@@ -66,14 +76,24 @@ impl Fault {
     fn reply(self, rng: &mut Rng, wire: &str, n: usize) -> Vec<u8> {
         let calls = json!([call(0, &format!("call-{n}"), "printf x")]);
         let chat = wire == "chat_completions";
+        let claude = wire == "anthropic_messages";
         let created = json!({"type":"response.created","response":{"id":"r"}});
+        let started = json!({"type":"message_start","message":{"id":"m","type":"message",
+            "role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}});
+        let stop = |reason: &str| json!({"type":"message_delta","delta":{"stop_reason":reason}});
         // Text the user saw, before the reply went wrong.
-        let shown = |end: Value| match chat {
-            true => events(&[
+        let shown = |end: Value| match wire {
+            "chat_completions" => events(&[
                 json!({"choices":[{"index":0,"delta":{"content":LOST}}]}),
                 end,
             ]),
-            false => events(&[
+            "anthropic_messages" => named(&[
+                started.clone(),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":LOST}}),
+                json!({"type":"content_block_stop","index":0}),
+                end,
+            ]),
+            _ => events(&[
                 created.clone(),
                 json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m","role":"assistant","status":"in_progress","content":[]}}),
                 json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":LOST}),
@@ -93,14 +113,15 @@ impl Fault {
         match self {
             Answer => response(&stream(wire, None)),
             Call => response(&stream(wire, Some(calls))),
-            Status(status, said) => {
+            Status(status, said, wait) => {
                 let body = match said {
                     true => json!({"error":{"message":SAID}}).to_string(),
                     false => String::new(),
                 };
+                let wait = wait.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
                 format!(
-                    "HTTP/1.1 {status} Fault\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Fault\r\nContent-Type: application/json\r\n{wait}\
+                     Request-Id: req-{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .into_bytes()
@@ -110,9 +131,10 @@ impl Fault {
                 let calls = rng.chance(50).then_some(calls);
                 let body = stream(wire, calls);
                 // Never past the line of the event that ends the stream.
-                let last = match chat {
-                    true => body.rfind("data: {").unwrap(),
-                    false => body.find(r#""type":"response.completed""#).unwrap(),
+                let last = match wire {
+                    "chat_completions" => body.rfind("data: {").unwrap(),
+                    "anthropic_messages" => body.find(r#""type":"message_stop""#).unwrap(),
+                    _ => body.find(r#""type":"response.completed""#).unwrap(),
                 };
                 let end = last + body[last..].find('\n').unwrap();
                 let length = match rng.chance(50) {
@@ -120,8 +142,8 @@ impl Fault {
                     false => String::new(),
                 };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{length}\
-                     Connection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Request-Id: req-{n}\r\n{length}Connection: close\r\n\r\n"
                 );
                 let bytes = [head.as_bytes(), &body.as_bytes()[..rng.below(end)]].concat();
                 // Silence may also come before the head is whole.
@@ -135,6 +157,11 @@ impl Fault {
             Empty if chat => response(&events(&[
                 json!({"choices":[{"index":0,"delta":{"role":"assistant"}}]}),
             ])),
+            Empty if claude => response(&named(&[
+                started,
+                stop("end_turn"),
+                json!({"type":"message_stop"}),
+            ])),
             Empty => response(&events(&[
                 created.clone(),
                 json!({"type":"response.completed","response":{"id":"r","output":[]}}),
@@ -144,10 +171,16 @@ impl Fault {
                 let calls = (0..17).map(|i| call(i, &format!("c{i}"), "true")).collect();
                 response(&stream(wire, Some(Value::Array(calls))))
             }
-            BadCalls if chat => response(&stream(wire, Some(json!([call(0, "", "pwd")])))),
+            BadCalls if chat || claude => {
+                response(&stream(wire, Some(json!([call(0, "", "pwd")]))))
+            }
             BadCalls => response(&item(json!({"id":"i","type":"function_call","call_id":"",
                 "name":"shell","arguments":"{}","status":"completed"}))),
             Streamed if chat => response(&events(&[json!({"error":{"message":SAID}})])),
+            Streamed if claude => response(&named(&[
+                started,
+                json!({"type":"error","error":{"type":"overloaded_error","message":SAID}}),
+            ])),
             Streamed => response(&events(&[
                 created.clone(),
                 json!({"type":"response.failed","response":{"id":"r","error":{"message":SAID}}}),
@@ -158,6 +191,7 @@ impl Fault {
                     json!({"choices":[{"index":0,"delta":{},"finish_reason":rng.pick(&["length","content_filter"])}]}),
                 ) + "data: [DONE]\n\n"),
             ),
+            Capped if claude => response(&shown(stop(rng.pick(&["max_tokens", "pause_turn"])))),
             Capped => response(&shown(
                 json!({"type":"response.incomplete","response":{"id":"r"}}),
             )),
@@ -165,6 +199,7 @@ impl Fault {
                 &(events(&[json!({"choices":[{"index":0,"delta":{"refusal":LOST}}]})])
                     + "data: [DONE]\n\n"),
             ),
+            Refused if claude => response(&shown(stop("refusal"))),
             Refused => response(&item(json!({"id":"m","type":"message","role":"assistant",
                 "status":"completed","content":[{"type":"refusal","refusal":LOST}]}))),
         }
@@ -184,17 +219,22 @@ struct Expected<'a> {
 
 /// What each request should log and send, and the exit code, by the retry
 /// rules: a retryable fault repeats the request up to `retry_max` times after
-/// `base * 2^n` capped at `ceiling`, the first 401 repeats it at once with a
-/// new key, and a call starts a new request with its own retries.
+/// `base * 2^n` capped at `ceiling`, or the provider's longer wait if that is
+/// within `ceiling`; the first 401 repeats it at once with a new key, and a
+/// call starts a new request with its own retries.
 fn predict(faults: &[Fault], wire: &str, retry: [u64; 3]) -> (Vec<Expected<'static>>, i32) {
     let [retry_max, base, ceiling] = retry;
     let (mut retries, mut renewed, mut key) = (0, false, 0);
     let mut attempts = Vec::new();
     for fault in faults {
+        let wait = match *fault {
+            Status(429 | 500..=599, _, Some(wait)) => wait * 1000,
+            _ => 0,
+        };
         let (status, error, retryable) = match *fault {
             Answer | Call => (Some(200), Some(None), false),
-            Status(status, _) => {
-                let retryable = matches!(status, 408 | 425 | 429 | 500..=599);
+            Status(status, _, _) => {
+                let retryable = matches!(status, 408 | 425 | 429 | 500..=599) && wait <= ceiling;
                 (Some(status), Some(Some("HttpStatus")), retryable)
             }
             Drop | Cut | Stall => (None, None, true),
@@ -208,10 +248,10 @@ fn predict(faults: &[Fault], wire: &str, retry: [u64; 3]) -> (Vec<Expected<'stat
             Capped => (Some(200), Some(Some("IncompleteResponse")), false),
             Refused => (Some(200), Some(Some("ProviderRefusal")), false),
         };
-        let renew = matches!(fault, Status(401, _)) && !renewed;
+        let renew = matches!(fault, Status(401, ..)) && !renewed;
         let retry_ms = match fault {
             _ if renew => Some(0),
-            _ if retryable && retries < retry_max => Some((base << retries).min(ceiling)),
+            _ if retryable && retries < retry_max => Some((base << retries).min(ceiling).max(wait)),
             _ => None,
         };
         attempts.push(Expected {
@@ -234,8 +274,8 @@ fn predict(faults: &[Fault], wire: &str, retry: [u64; 3]) -> (Vec<Expected<'stat
 /// Each request repeats or extends the one before.
 fn extends(wire: &str, requests: &[Captured]) {
     let key = match wire {
-        "chat_completions" => "messages",
-        _ => "input",
+        "openai_responses" => "input",
+        _ => "messages",
     };
     for pair in requests.windows(2) {
         let (mut before, mut after) = (body(&pair[0]), body(&pair[1]));
@@ -262,8 +302,8 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
-    fuzz(24, |rng| {
-        let wire = *rng.pick(&["chat_completions", "openai_responses"]);
+    fuzz(32, |rng| {
+        let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
         // Each setting is left to its default at times: 4 retries after
         // 500 ms, doubling to at most 8 s.
         let retry_max = rng.range(0..=4) as u64;
@@ -313,8 +353,11 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             counter.display()
         );
         let mut config = support::config(json!({"endpoint":peer.url,"model":"fixture",
-            "wire":wire,"allow_http":true,"allow":["printf"],"idle_timeout_ms":1000,
+            "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},"idle_timeout_ms":1000,
             "api_key_command":command}));
+        if wire == "anthropic_messages" {
+            config["profiles"]["fixture"]["max_tokens"] = 1024.into();
+        }
         for (field, value, default) in [
             ("retry_max", retry_max, 4),
             ("retry_base_ms", base, 500),
@@ -365,10 +408,25 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         let requests = peer.stop();
         assert_eq!(requests.len(), count + 1, "{context}");
         extends(wire, &requests);
+        // Claude takes no reply to continue from: after a broken stream the
+        // same request goes again.
+        for (n, fault) in faults[..count].iter().enumerate() {
+            if claude_retries(wire, fault, &expected[n]) {
+                assert_eq!(requests[n].body, requests[n + 1].body, "{context}");
+            }
+        }
 
-        // Each attempt is logged as the rules say, and sent with its key.
+        // Each attempt is logged as the rules say, and sent with its key in
+        // the header its wire uses; Claude sends no Authorization header.
         let key = |r: &Captured| {
-            let key = r.head.split(&format!("Bearer {KEY}-")).nth(1).unwrap();
+            let sent = match wire {
+                "anthropic_messages" => {
+                    assert!(!r.head.to_ascii_lowercase().contains("authorization"));
+                    r.head.split("x-api-key: ").nth(1)
+                }
+                _ => r.head.split("authorization: Bearer ").nth(1),
+            };
+            let key = sent.unwrap().split(&format!("{KEY}-")).nth(1).unwrap();
             key.split(|c: char| !c.is_ascii_digit())
                 .next()
                 .unwrap()
@@ -391,6 +449,21 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 matches!(faults[n], Answer | Call),
                 "{context}"
             );
+            // A failure after the head names the request: a status, or a
+            // stream cut. The detail's parts are whole, so req-1 is not req-10.
+            if let Status(..) | Cut = faults[n] {
+                let detail = attempt["detail"].as_str().unwrap();
+                let id = format!("request id req-{n}");
+                assert!(detail.split(" · ").any(|part| part == id), "{detail}");
+            }
+            // A failed status also names the wait that counts.
+            if let Status(status, _, wait) = faults[n] {
+                let detail = attempt["detail"].as_str().unwrap();
+                match wait.filter(|_| matches!(status, 429 | 500..=599)) {
+                    Some(s) => assert!(detail.contains(&format!("retry after {s}s")), "{detail}"),
+                    None => assert!(!detail.contains("retry after"), "{detail}"),
+                }
+            }
         }
         // The next run runs the key command again.
         assert_eq!(key(&requests[count]), expected[count - 1].key + 1);
@@ -405,7 +478,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         }
         // The provider's message is shown once per reply that had one.
         let said = |fault: &Fault| match *fault {
-            Status(status, true) => Some(format!("provider {status}: fault said this")),
+            Status(status, true, _) => Some(format!("provider {status}: fault said this")),
             Streamed => Some("provider: fault said this".into()),
             _ => None,
         };
@@ -440,6 +513,9 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
     }
 }
 
+fn claude_retries(wire: &str, fault: &Fault, expected: &Expected) -> bool {
+    wire == "anthropic_messages" && matches!(fault, Cut | Stall) && expected.retry_ms.is_some()
+}
 /// The index of the first request of the model call that request `n` is in.
 fn first_of_call(faults: &[Fault], n: usize) -> usize {
     (faults[..n].iter().rposition(|f| matches!(f, Call))).map_or(0, |call| call + 1)

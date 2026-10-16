@@ -1,26 +1,24 @@
 //! The conversation a log holds, and the records that change it. Every
 //! record is checked against the history before it, so a log either loads
 //! whole or not at all.
-use super::{Header, artifact_index};
+use super::{Header, artifact, artifact_index};
 use crate::{
     config::valid_name,
     conversation::{
-        self, CAPTURE_FAILED, CLEANUP_FAILED, Message, PROMPT_LIMIT, REASON_LIMIT, Role,
-        SPAWN_FAILED, Skip, Status, ToolResult, Transcript,
+        self, AgentAction, CAPTURE_FAILED, CLEANUP_FAILED, Call, McpArguments, Message,
+        PROMPT_LIMIT, REASON_LIMIT, Role, SERVER_FAILED, SPAWN_FAILED, Skip, Status, Tool,
+        ToolResult, Transcript,
     },
     error::{Error, Result},
-    file,
     policy::{self, Action, Approval},
     text,
     turn::Outcome,
     usage::{Rate, Speed, Usage, UsageTotal},
-    wire::{Effort, Wire},
+    wire::{CacheTtl, Effort, Wire},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
-};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Messages a history keeps in its tail, to show when a session opens.
 pub const REPLAY_LIMIT: usize = 64;
@@ -40,15 +38,21 @@ pub enum Record {
     Edit {
         messages: Vec<Entry>,
     },
-    /// What `:name`, `:cd`, `:profile`, or `:effort` changed between turns.
+    /// What the model sees from here on besides the messages.
+    Frame(Frame),
+    /// What `:name`, `:profile`, or `:effort` changed.
     Settings(Settings),
-    /// A turn begins, numbered from 1, at a wall-clock time.
+    /// A turn begins, at a wall-clock time.
     Started {
-        turn: u64,
         at_ms: u64,
-        settings: Settings,
     },
     Attempt(Attempt),
+    /// An `agent` call sends the child `name`, in `agents/NAME`, a message:
+    /// the first starts it with `profile`, which it keeps.
+    Child {
+        name: String,
+        profile: String,
+    },
     /// The end of a turn, `ms` after it began.
     Done {
         outcome: Option<Outcome>,
@@ -87,27 +91,78 @@ pub enum Entry {
 #[serde(deny_unknown_fields)]
 pub struct PolicyRecord {
     pub tool_call_id: String,
-    pub command: String,
-    pub cwd: PathBuf,
+    /// A shell call's command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// An `mcp` call's server, tool, and arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpRecord>,
+    /// The profile of the child an `agent` call sends a message to: the
+    /// text its rules match. Waiting and stopping have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub decision: Option<Action>,
+    /// The number from 1 of the policy rule that decided, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<u32>,
     pub approval: Option<Approval>,
 }
+/// What an `mcp` call asks of which server: a list without a tool, a
+/// description without arguments, else a call.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct McpRecord {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Map<String, Value>>,
+}
 /// What a turn runs with and the request never carries: the session's name,
-/// where commands run, and the profile and explicit effort that answer.
+/// and the profile and explicit effort that answer.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub name: Option<String>,
-    pub cwd: PathBuf,
     pub profile: String,
     pub effort: Option<Effort>,
 }
 impl Settings {
     fn valid(&self) -> bool {
-        self.name.as_deref().is_none_or(valid_name)
-            && valid_name(&self.profile)
-            && self.cwd.is_absolute()
-            && file::resolve(Path::new("/"), &self.cwd).is_ok_and(|cwd| cwd == self.cwd)
+        self.name.as_deref().is_none_or(valid_name) && valid_name(&self.profile)
+    }
+}
+/// Everything a request carries besides the messages, as the profile gave
+/// it when the frame was written: requests use the newest frame, never the
+/// configuration as it is now, so an edit to the file cannot break the
+/// cached prefix. Tools are as lh builds them, before any wire's form.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub max_tokens: Option<u32>,
+    /// The system message.
+    pub instructions: String,
+    pub tools: Vec<Value>,
+    pub extra_body: Option<Map<String, Value>>,
+    pub cache_ttl: Option<CacheTtl>,
+}
+impl Frame {
+    fn valid(&self) -> bool {
+        let named = |tool: &Value| tool.get("name").is_some_and(Value::is_string);
+        text::valid(&self.model, 256)
+            && self.instructions.len() <= PROMPT_LIMIT
+            && self.max_tokens != Some(0)
+            && self.tools.iter().all(named)
+    }
+    /// The system message it makes.
+    pub fn system(&self) -> Message {
+        Message::text(Role::System, self.instructions.trim_end().to_owned())
+    }
+    /// The tool named `name`, if it offers one.
+    pub fn tool(&self, name: &str) -> Option<&Value> {
+        (self.tools.iter()).find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
     }
 }
 /// One HTTP exchange with the model, as raw facts: never content, a key, or
@@ -135,6 +190,17 @@ pub struct Attempt {
     /// The server's own timing, from llama.cpp.
     pub timings: Option<Speed>,
     pub body_sha256: String,
+    /// Replies whose thinking the body left out, as history before them
+    /// changed or another model wrote them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unsent_thinking: usize,
+    /// The cost at the rates of the profile in use, when the provider
+    /// reported none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd_estimate: Option<f64>,
+}
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 impl Attempt {
     fn valid(&self) -> bool {
@@ -150,6 +216,7 @@ impl Attempt {
             && span(self.answer_ms)
             && timings
             && (ok || (self.usage.is_none() && self.timings.is_none()))
+            && (self.cost_usd_estimate).is_none_or(|cost| cost.is_finite() && cost >= 0.0)
             && self.body_sha256.len() == 16
             && self.body_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     }
@@ -179,10 +246,10 @@ impl Attempt {
     /// failed after output began, tokens spent but never counted.
     pub fn count(&self, total: &mut UsageTotal) {
         if self.error.is_none() {
-            total.add(self.usage);
+            total.add(self.usage, self.cost_usd_estimate);
             total.timed(self.speed());
         } else if self.output_ms.is_some() {
-            total.add(None);
+            total.add(None, None);
         }
     }
 }
@@ -233,12 +300,22 @@ pub struct History {
     /// records them as interrupted.
     pub transcript: Transcript,
     pub tool_index: usize,
+    /// The output each name refers to, by number: set by the newest result
+    /// of a call that gave the name, and gone when that call made none.
+    /// Edits keep them, as they keep output numbers.
+    pub outputs: HashMap<String, usize>,
     pub usage: UsageTotal,
+    /// The newest frame: what requests carry besides the messages.
+    pub frame: Option<Frame>,
     /// The newest settings, if any were recorded.
     pub settings: Option<Settings>,
     /// Turns begun, and whether the last one has no `done` yet.
     pub turns: u64,
     pub open: bool,
+    /// How the last turn that ended did: its outcome, else its error.
+    pub ended: Option<std::result::Result<Outcome, String>>,
+    /// The children `agent` calls sent messages, by name.
+    pub children: BTreeMap<String, Child>,
     /// The log ended in a line cut short, which the next write drops.
     pub torn: bool,
     /// The newest records, up to `REPLAY_LIMIT` messages, when kept; and how
@@ -250,6 +327,13 @@ pub struct History {
     /// What the last policy record allows the next tool result to be.
     expected: Option<Expected>,
 }
+/// A child of the session: its profile, and how many messages its parent
+/// sent it; the user may have sent it others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Child {
+    pub profile: String,
+    pub sent: u64,
+}
 /// What the policy record allowed for the next tool result.
 #[derive(Clone, Copy)]
 enum Expected {
@@ -257,42 +341,58 @@ enum Expected {
     Skipped(Skip),
 }
 impl History {
+    /// A history of `header` alone: its first frame makes the system
+    /// message.
     pub(super) fn new(header: Header) -> Self {
-        // The system message is the user's instructions alone: the harness
-        // injects nothing about the session or the system around it.
-        let instructions = Message::text(Role::System, header.instructions.trim_end().to_owned());
         Self {
             header: Some(header),
-            messages: vec![instructions],
             ..Self::default()
         }
     }
-    /// Where commands run: as the settings last said, else where the session
-    /// began.
-    pub fn cwd(&self) -> Option<&Path> {
-        let settings = self.settings.as_ref().map(|s| s.cwd.as_path());
-        settings.or(self.header.as_ref().map(|h| h.cwd.as_path()))
+    /// The number of the output `name` refers to: for a number, that output;
+    /// else the one last saved under the name.
+    pub fn output(&self, name: &str) -> Option<usize> {
+        if !conversation::number(name) {
+            return self.outputs.get(name).copied();
+        }
+        let number: usize = name.parse().ok()?;
+        (number < self.tool_index && number.to_string() == name).then_some(number)
     }
+    /// The file in the session's directory that `input` `name` reads: the
+    /// output `name` refers to, else the newest file the user attached under
+    /// that name.
+    pub fn input(&self, name: &str) -> Option<String> {
+        let attached = || {
+            let mut files = self.messages.iter().rev().flat_map(|m| &m.files);
+            files
+                .find(|file| file.name.as_deref() == Some(name))
+                .map(|file| file.file())
+        };
+        self.output(name).map(artifact).or_else(attached)
+    }
+    /// The session record: where it sends and where its commands run.
+    pub fn header(&self) -> Option<&Header> {
+        self.header.as_ref()
+    }
+    /// A profile of another endpoint or wire cannot continue this session:
+    /// the wire decodes every message. The rest may change with a frame.
     pub(super) fn check(&self, expected: &Header) -> Result<()> {
         // Named field by field, so a new one cannot be missed.
         let Header {
             endpoint,
-            model,
             wire,
-            // Not part of the session's identity: it is where commands
-            // happen to run, and `:cd` may move it mid-session.
+            // Fixed when the session began; the configuration's applies only
+            // to a new one.
             cwd: _,
-            shell,
-            instructions,
             created_ms: _,
         } = self.header.as_ref().ok_or(Error::new("InvalidSession"))?;
-        if *endpoint != expected.endpoint
-            || *model != expected.model
-            || *wire != expected.wire
-            || *shell != expected.shell
-            || *instructions != expected.instructions
-        {
-            return Err(Error::new("SessionConfigMismatch"));
+        if *endpoint != expected.endpoint || *wire != expected.wire {
+            let error = Error::new("SessionConfigMismatch");
+            return Err(error.field(if *wire != expected.wire {
+                "wire"
+            } else {
+                "endpoint"
+            }));
         }
         Ok(())
     }
@@ -305,9 +405,10 @@ impl History {
             .wire;
         let kept = self.keep.then(|| record.clone());
         let valid = match &record {
+            Record::Frame(frame) => frame.valid(),
+            // Every other record follows the first frame.
+            _ if self.frame.is_none() => false,
             Record::Settings(settings) => settings.valid(),
-            // After a crash a turn may begin while the last one never ended.
-            Record::Started { turn, settings, .. } => *turn == self.turns + 1 && settings.valid(),
             Record::Attempt(attempt) => self.open && attempt.valid(),
             Record::Done {
                 outcome,
@@ -320,6 +421,11 @@ impl History {
                     && outcome.is_some() != error.is_some()
                     && valid_failure(error, detail, at)
             }
+            Record::Child { name, profile } => {
+                conversation::child_named(name)
+                    && valid_name(profile)
+                    && (self.children.get(name)).is_none_or(|child| child.profile == *profile)
+            }
             _ => true,
         };
         if !valid {
@@ -329,12 +435,28 @@ impl History {
             Record::Message { message } => self.message(wire, message)?,
             Record::Policy(policy) => self.policy(policy)?,
             Record::Edit { messages } => self.edit(wire, messages)?,
-            Record::Settings(settings) => self.settings = Some(settings),
-            Record::Started { turn, settings, .. } => {
-                (self.turns, self.open, self.settings) = (turn, true, Some(settings));
+            Record::Frame(frame) => {
+                match self.messages.first_mut() {
+                    Some(system) => *system = frame.system(),
+                    None => self.messages.push(frame.system()),
+                }
+                self.frame = Some(frame);
             }
+            Record::Settings(settings) => self.settings = Some(settings),
+            // After a crash a turn may begin while the last one never ended.
+            Record::Started { .. } => (self.turns, self.open) = (self.turns + 1, true),
             Record::Attempt(attempt) => attempt.count(&mut self.usage),
-            Record::Done { .. } => self.open = false,
+            Record::Done { outcome, error, .. } => {
+                self.open = false;
+                self.ended = Some(outcome.ok_or_else(|| error.unwrap_or_default()));
+            }
+            Record::Child { name, profile } => {
+                let child = self
+                    .children
+                    .entry(name)
+                    .or_insert(Child { profile, sent: 0 });
+                child.sent += 1;
+            }
         }
         if let Some(record) = kept {
             let message = |record: &Record| matches!(record, Record::Message { .. });
@@ -363,9 +485,17 @@ impl History {
         if message.role == Role::Assistant && self.messages.len() == 1 {
             return Err(Error::new("InvalidRecord"));
         }
+        let named = (message.tool_call_id.as_deref())
+            .and_then(|id| self.pending(id))
+            .and_then(Call::output);
         self.transcript.push(&message)?;
         if message.role == Role::Tool {
             self.expected = None;
+        }
+        match (named, artifact) {
+            (Some(name), true) => _ = self.outputs.insert(name, self.tool_index),
+            (Some(name), false) => _ = self.outputs.remove(&name),
+            (None, _) => {}
         }
         self.tool_index += artifact as usize;
         self.messages.push(message);
@@ -377,20 +507,67 @@ impl History {
         if self.expected.is_some() || self.transcript.pending().front() != Some(id) {
             return Err(invalid());
         }
-        // Pending calls always belong to the latest assistant message.
-        let call = (self.messages.iter().rev())
-            .find(|m| m.role == Role::Assistant)
-            .and_then(|m| m.tool_calls.iter().find(|c| &c.id == id))
-            .ok_or_else(invalid)?;
-        let args = (call.arguments(true)).map_err(|_| Error::new("InvalidToolArguments"))?;
-        // The recorded `cwd` is audit detail, not identity: a `:cd` may have
-        // moved where the call ran, so only the command must still match.
-        if policy.command != args.command {
+        let call = self.pending(id).ok_or_else(invalid)?;
+        let tool = (call.tool(true, true, true)).map_err(|_| Error::new("InvalidToolArguments"))?;
+        let same = match tool {
+            Tool::Shell(args) => {
+                policy.mcp.is_none()
+                    && policy.agent.is_none()
+                    && policy.command == Some(args.command)
+            }
+            Tool::Agent(args) => {
+                let sends = matches!(args.action, AgentAction::Send { .. });
+                // A known child's message may leave its profile out.
+                let profile = match args.action {
+                    AgentAction::Send { name, profile, .. } => {
+                        profile.or_else(|| Some(self.children.get(&name)?.profile.clone()))
+                    }
+                    AgentAction::Wait { .. } | AgentAction::Stop { .. } => None,
+                };
+                policy.command.is_none()
+                    && policy.mcp.is_none()
+                    && policy.agent == profile
+                    && (!sends || profile.is_some() || policy.decision.is_none())
+            }
+            Tool::Mcp(args) => {
+                let McpArguments {
+                    server,
+                    tool,
+                    arguments,
+                    ..
+                } = args;
+                let mcp = McpRecord {
+                    server,
+                    tool,
+                    arguments,
+                };
+                policy.command.is_none() && policy.agent.is_none() && policy.mcp == Some(mcp)
+            }
+        };
+        if !same {
+            return Err(invalid());
+        }
+        let rules = 1..=policy::RULES as u32;
+        if policy
+            .rule
+            .is_some_and(|rule| !rules.contains(&rule) || policy.decision.is_none())
+        {
             return Err(invalid());
         }
         let skip = policy::skip_reason(policy.decision, policy.approval)?;
         self.expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
         Ok(())
+    }
+    /// The call `id`, if it is pending.
+    fn pending(&self, id: &str) -> Option<&Call> {
+        let pending = self.transcript.pending();
+        if !pending.iter().any(|pending| pending == id) {
+            return None;
+        }
+        // Pending calls always belong to the latest assistant message.
+        (self.messages.iter().rev())
+            .find(|m| m.role == Role::Assistant)
+            .and_then(|m| m.tool_calls.iter().find(|c| c.id == id))
     }
     /// Replace the conversation. Kept messages stay in order; new ones are
     /// checked where they stand, and every call needs its result. Artifact
@@ -500,12 +677,16 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
                 && error.is_some_and(|e| text::valid(e, REASON_LIMIT))
         }
         (Status::Interrupted, None, _) => quiet && error.is_none(),
+        // Only a deny says why: its program's reason.
         (Status::Skipped, Some(reason), Some(Expected::Skipped(skip))) => {
-            reason == skip && quiet && error.is_none() && result.artifact.is_none()
+            reason == skip
+                && quiet
+                && result.artifact.is_none()
+                && error.is_none_or(|e| reason == Skip::Denied && text::valid(e, REASON_LIMIT))
         }
         // The executor's own failure ran the call; the harness's came first.
         (Status::Failed, None, Some(Expected::Execution)) => match error {
-            Some(SPAWN_FAILED | CAPTURE_FAILED | CLEANUP_FAILED) => ran,
+            Some(SPAWN_FAILED | CAPTURE_FAILED | CLEANUP_FAILED | SERVER_FAILED) => ran,
             _ => quiet && error.is_some_and(|e| text::valid(e, 256)),
         },
         (Status::Limit, None, Some(Expected::Execution)) => {
@@ -539,6 +720,7 @@ mod tests {
             completion_tokens,
             cached_tokens: None,
             cache_write_tokens: None,
+            cache_write_1h_tokens: None,
             reasoning_tokens,
             cost_usd: None,
         };

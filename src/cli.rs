@@ -8,8 +8,9 @@ use crate::{
     error::{Error, Fact, Result},
     file,
     http::Client,
+    mcp::{Failure as McpFailure, Launch, Servers},
     output,
-    policy::{self, Action},
+    policy::{Action, Rules, Verdict},
     session::{self, Attempt, PolicyRecord, Record},
     text,
     turn::{self, Event, Failure, Outcome, Sink, Task},
@@ -21,6 +22,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
@@ -28,6 +30,8 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 /// every `--name` is an option and takes the value named after it in
 /// capitals, `A|B` for a value of either kind. A bare option is required;
 /// `(a | b)` takes exactly one of its options and `[a | b]` at most one.
+/// Capitals after no option are values in that order, `[A]` an optional one;
+/// after `--`, every argument is a value.
 const SPECS: &[(&str, &str, Handler)] = &[
     (
         "",
@@ -39,10 +43,16 @@ const SPECS: &[(&str, &str, Handler)] = &[
         "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
     ),
-    ("policy check", "[--config FILE] --command TEXT", check),
-    ("auth login", "--auth-dir DIR [--config FILE]", login),
-    ("auth token", "--auth-dir DIR [--config FILE]", token),
-    ("init", "[--config FILE]", init),
+    (
+        "policy check",
+        "[--config FILE] [--profile NAME] TOOL TEXT",
+        check,
+    ),
+    ("mcp tools", "[--config FILE] [SERVER]", tools),
+    ("auth login", "[--auth-dir DIR] [--config FILE]", login),
+    ("auth token", "[--auth-dir DIR] [--config FILE]", token),
+    ("init", "[--config FILE] [--force]", init),
+    ("config show", "[--config FILE] [--profile NAME]", show),
 ];
 /// The groups of a usage line: whether one option is required, and each
 /// option's name and whether it takes a value.
@@ -68,9 +78,25 @@ fn groups(usage: &str) -> Vec<(bool, Vec<(&str, bool)>)> {
     }
     groups
 }
+/// The values of a usage line that follow no option, and whether each is
+/// required.
+fn positionals(usage: &str) -> Vec<(&str, bool)> {
+    let tokens: Vec<&str> = usage.split(' ').collect();
+    let option = |token: &str| token.trim_start_matches(['[', '(']).starts_with("--");
+    (tokens.iter().enumerate())
+        .filter_map(|(at, token)| {
+            let bare = token.trim_matches(['[', ']', '(', ')']);
+            let capitals = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_uppercase());
+            let value = at > 0 && option(tokens[at - 1]);
+            (capitals && !value).then_some((bare, !token.starts_with('[')))
+        })
+        .collect()
+}
 struct Invocation<'a> {
     spec: &'static (&'static str, &'static str, Handler),
     options: BTreeMap<&'a str, &'a str>,
+    /// The values that follow no option, in order.
+    values: Vec<&'a str>,
 }
 impl<'a> Invocation<'a> {
     fn get(&self, key: &str) -> Option<&'a str> {
@@ -79,9 +105,6 @@ impl<'a> Invocation<'a> {
     fn has(&self, key: &str) -> bool {
         self.options.contains_key(key)
     }
-    fn required(&self, key: &str) -> &'a str {
-        self.get(key).expect("required by grammar")
-    }
     /// The usage groups, then the values the usage line cannot express.
     fn valid(&self, groups: &[(bool, Vec<(&str, bool)>)]) -> bool {
         let given = |options: &[(&str, bool)]| options.iter().filter(|o| self.has(o.0)).count();
@@ -89,8 +112,8 @@ impl<'a> Invocation<'a> {
             .all(|(required, options)| matches!((given(options), required), (1, _) | (0, false)))
             && (self.get("model")).is_none_or(|model| text::valid(model, 256))
             && (self.get("effort")).is_none_or(|effort| Effort::parse(effort).is_some())
-            // A session with no `/` is an id under the sessions root.
-            && (self.get("session")).is_none_or(|s| s.contains('/') || session::valid_id(s))
+            // A session that is not a path is an id under the sessions root.
+            && (self.get("session")).is_none_or(|s| is_path(s) || session::valid_id(s))
             // The UI's stdin is its keyboard.
             && !(self.spec.0.is_empty() && self.get("prompt-file") == Some("-"))
             // A name is a label shown as written, like a profile name; an
@@ -120,10 +143,27 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     let mut invocation = Invocation {
         spec,
         options: BTreeMap::new(),
+        values: Vec::new(),
     };
     let groups = groups(spec.1);
     let options = groups.iter().flat_map(|(_, options)| options);
+    let positionals = positionals(spec.1);
+    let mut ended = false;
     while let Some((arg, tail)) = rest.split_first() {
+        // `--` ends the options: a value after it may start with `--`.
+        if arg == "--" && !ended && !positionals.is_empty() {
+            ended = true;
+            rest = tail;
+            continue;
+        }
+        if ended || !arg.starts_with("--") {
+            if invocation.values.len() == positionals.len() {
+                return Err(invalid());
+            }
+            invocation.values.push(arg);
+            rest = tail;
+            continue;
+        }
         let &(name, valued) = (arg.strip_prefix("--"))
             .and_then(|name| options.clone().find(|option| option.0 == name))
             .ok_or_else(invalid)?;
@@ -137,7 +177,8 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
         }
         rest = tail;
     }
-    if !invocation.valid(&groups) {
+    let required = positionals.iter().filter(|(_, required)| *required).count();
+    if !invocation.valid(&groups) || invocation.values.len() < required {
         return Err(invalid());
     }
     Ok(invocation)
@@ -153,7 +194,7 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path with a /. run sends one message and stops at the\nfirst approval; --prompt-file - reads it from stdin. init writes a\nstarter config. Command rules match leading words; anything lh cannot\nread asks. They are not a sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage and stops at the first approval; --prompt-file - reads it from stdin. init writes the\ndefault config; config show prints what applies. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nRules are not a sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -190,12 +231,14 @@ fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
         (_, Some(path)) => file::read(Path::new(path), limit)?,
         _ => return Ok(None),
     };
-    if bytes.is_empty() || bytes.len() > limit {
+    if bytes.len() > limit {
         return Err(Error::new("InvalidPrompt"));
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| Error::new("InvalidUtf8"))
+    let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))?;
+    if text.trim().is_empty() {
+        return Err(Error::new("InvalidPrompt"));
+    }
+    Ok(Some(text))
 }
 /// One turn, and whether its `done` record was printed.
 fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> (Result<Outcome>, bool) {
@@ -213,6 +256,8 @@ fn turn_once(
     let prompt = prompt(invocation)?.expect("required by grammar");
     let _signals = Signals::install()?;
     let path = session(invocation)?.expect("required by grammar");
+    // A session given by path runs without a sessions root.
+    let sessions = Paths::discover().ok().map(|paths| paths.sessions);
     let cfg = load(&config_path(invocation)?, &path, invocation)?;
     // Text mode: the final reply on stdout once the turn ends, anything the
     // caller must act on as JSON lines on stderr. A reply that calls tools is
@@ -251,6 +296,9 @@ fn turn_once(
             _ => Ok(()),
         }
     };
+    let clock = Clock::from_env();
+    // Dropped when the turn ends, they stop the servers it started.
+    let servers = Servers::new(clock.clone());
     let outcome = turn::run(
         &cfg,
         &Task::Prompt(prompt),
@@ -259,10 +307,14 @@ fn turn_once(
         &mut Sink {
             emit: &mut emit,
             approve: None,
+            ask: None,
             queued: None,
+            servers: &servers,
+            sessions: sessions.as_deref(),
+            seen: None,
         },
         &cancel::CANCELLED,
-        &Clock::from_env(),
+        &clock,
     )?;
     if !json {
         output::text(out, &answer)?;
@@ -275,15 +327,31 @@ fn turn_once(
     Ok(outcome)
 }
 /// The configuration for a turn in `session`, with the invocation's profile,
-/// model, and effort. A session that exists continues as it began; a new one
-/// takes the strict selection: scripts need the same profile on every run.
+/// model, and effort. A new session takes the strict selection: scripts need
+/// the same profile on every run.
 fn load(path: &Path, session: &Path, invocation: &Invocation<'_>) -> Result<Config> {
     let profile = invocation.get("profile");
-    let cfg = match missing(turn::resume(path, session, profile, true), path, invocation)? {
-        Some(cfg) => Ok(cfg),
-        None => Config::load(path, profile),
-    };
-    apply(missing(cfg, path, invocation), invocation)
+    match missing(turn::resume(path, session, profile, true), path, invocation)? {
+        Some(cfg) => applied(cfg, session, invocation),
+        None => apply(
+            missing(Config::load(path, profile), path, invocation),
+            invocation,
+        ),
+    }
+}
+/// `cfg` continuing `session`. Given `--profile`, `--model`, or `--effort`,
+/// the user chose what the model sees: the session records it, and stderr
+/// says what that does to the provider's cache.
+fn applied(cfg: Config, session: &Path, invocation: &Invocation<'_>) -> Result<Config> {
+    let cfg = apply(Ok(cfg), invocation)?;
+    if ["profile", "model", "effort"]
+        .iter()
+        .any(|option| invocation.has(option))
+        && let Some(note) = turn::apply(&cfg, session, &cancel::CANCELLED)?
+    {
+        let _ = writeln!(std::io::stderr(), "lh: profile {}: {note}", cfg.name);
+    }
+    Ok(cfg)
 }
 /// The file `--config` names, else the default one the UI uses.
 fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
@@ -330,19 +398,10 @@ fn start(path: &Path, paths: &Paths, invocation: &Invocation<'_>) -> Result<Conf
 fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
     let mut cfg = cfg?;
     if let Some(model) = invocation.get("model") {
-        // A session keeps its model.
-        if cfg.continues.is_some() && model != cfg.profile.model {
-            return Err(Error::new("SessionConfigMismatch").field("model"));
-        }
         cfg.profile.model = model.into();
     }
     if let Some(effort) = invocation.get("effort").and_then(Effort::parse) {
         cfg.set_effort(effort)?;
-    }
-    // A coherent configuration is silent; a warning is a fact the user needs
-    // once, on the same stderr the failures use, never a reason to stop.
-    for warning in cfg.warnings() {
-        let _ = writeln!(std::io::stderr(), "lh: warning: {warning}");
     }
     Ok(cfg)
 }
@@ -386,9 +445,9 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
         )?,
         None => None,
     };
-    let cfg = match resumed {
-        Some(cfg) => apply(Ok(cfg), invocation)?,
-        None => start(&path, &paths, invocation)?,
+    let cfg = match (resumed, &session) {
+        (Some(cfg), Some(session)) => applied(cfg, session, invocation)?,
+        _ => start(&path, &paths, invocation)?,
     };
     let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
@@ -397,36 +456,63 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     ui::run(cfg, &path, &paths, session.as_deref(), name, prompt, clock)?;
     Ok(0)
 }
-/// The session `--session` names, if any: a directory when it has a `/`,
-/// else the id of one under the sessions root.
+/// The session `--session` names, if any: a directory when the value is a
+/// path, else the id of one under the sessions root.
 fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
     match invocation.get("session") {
-        Some(dir) if dir.contains('/') => Ok(Some(file::absolute(Path::new(dir))?)),
+        Some(dir) if is_path(dir) => {
+            // A `~/` the shell left, as when quoted.
+            let dir = match dir.strip_prefix("~/") {
+                Some(rest) => (std::env::var_os("HOME").map(PathBuf::from))
+                    .filter(|home| home.is_absolute())
+                    .ok_or(Error::new("HomeUnavailable"))?
+                    .join(rest),
+                None => dir.into(),
+            };
+            Ok(Some(file::absolute(&dir)?))
+        }
         Some(id) => {
-            let path = Paths::discover()?.sessions.join(id);
-            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                return Err(Error::new("UnknownSession").path(&path));
-            }
-            Ok(Some(path))
+            let sessions = Paths::discover()?.sessions;
+            let found = session::find(&sessions, id);
+            let unknown = || Error::new("UnknownSession").path(&sessions.join(id));
+            Ok(Some(found.ok_or_else(unknown)?))
         }
         None => Ok(None),
     }
 }
-/// A client with the proxy and CA of the configuration `--config` names.
+/// Whether a `--session` value is a directory: it starts with `/`, `./`,
+/// `../` or `~/`. Anything else, even `PARENT/NAME`, is an id.
+fn is_path(session: &str) -> bool {
+    ["/", "./", "../", "~/"]
+        .iter()
+        .any(|start| session.starts_with(start))
+}
+/// A client with the proxy and CA of `--config`, else of the default config.
+/// A login may come before `lh init` or with no home directory: then there
+/// is no default config, and the client has neither.
 fn client(invocation: &Invocation<'_>) -> Result<Client> {
-    let file = invocation
-        .get("config")
-        .map(|path| Config::file(Path::new(path)));
-    let (ca, proxy_env) = file
-        .transpose()?
-        .map_or((None, false), |f| (f.ca_file, f.proxy_env));
+    let file = match invocation.get("config") {
+        Some(path) => Some(Config::file(Path::new(path))?),
+        None => match Paths::discover() {
+            Ok(paths) if paths.config.try_exists()? => Some(Config::file(&paths.config)?),
+            _ => None,
+        },
+    };
+    let (ca, proxy_env) = file.map_or((None, false), |f| (f.ca_file, f.proxy_env));
     Client::new(ca.as_deref(), proxy_env, Clock::from_env())
+}
+/// The login `--auth-dir` names, else the default one.
+fn auth_dir(invocation: &Invocation<'_>) -> Result<PathBuf> {
+    match invocation.get("auth-dir") {
+        Some(dir) => Ok(dir.into()),
+        None => Ok(Paths::discover()?.auth),
+    }
 }
 /// `auth token`: a fresh ChatGPT access token, for `api_key_command`.
 fn token(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
-    let dir = Path::new(invocation.required("auth-dir"));
-    let token = auth::chatgpt::credential(&client(invocation)?, dir, &cancel::CANCELLED)?;
+    let dir = auth_dir(invocation)?;
+    let token = auth::chatgpt::credential(&client(invocation)?, &dir, &cancel::CANCELLED)?;
     writeln!(out, "{token}")?;
     out.flush()?;
     Ok(0)
@@ -435,7 +521,7 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
     auth::chatgpt::login(
         &client(invocation)?,
-        Path::new(invocation.required("auth-dir")),
+        &auth_dir(invocation)?,
         out,
         &cancel::CANCELLED,
     )?;
@@ -454,30 +540,158 @@ fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         Outcome::Completed => 0,
     })
 }
-/// `policy check`: exit 0 for allow, 3 for deny, 4 for ask.
+/// `policy check`: which rule decides `TEXT` for `TOOL`, `shell`, `mcp` or
+/// `agent`,
+/// with the profile's policy. Exit 0 for allow, 3 for deny, 4 for ask or a
+/// program, which only a turn runs.
 fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    let file = missing(Config::file(&path), &path, invocation)?;
-    let decision = policy::evaluate(invocation.required("command"), &file.allow, &file.deny)?;
+    let cfg = missing(
+        Config::load(&path, invocation.get("profile")),
+        &path,
+        invocation,
+    )?;
+    let [tool, text] = invocation.values[..] else {
+        unreachable!("required by grammar")
+    };
+    let tools = Fact::Detail("tools", "shell, mcp, agent".into());
+    let rules = (cfg.file.policy.rules(tool)).ok_or(Error::new("UnknownTool").with(tools))?;
+    let decided = rules.decide(text);
     let source = invocation
         .get("config")
         .map_or(path.to_string_lossy(), Into::into);
-    let report = json!({"version":1,"type":"policy","source":source,"decision":decision});
+    let mut report =
+        json!({"version":1,"type":"policy","source":source,"profile":cfg.name,"tool":tool});
+    let (decision, code) = match Rules::verdict(decided) {
+        Verdict::Action(Action::Allow) => (json!("allow"), 0),
+        Verdict::Action(Action::Deny) => (json!("deny"), 3),
+        Verdict::Action(Action::Ask) => (json!("ask"), 4),
+        Verdict::Program(argv) => {
+            report["program"] = json!(argv.words());
+            (json!("program"), 4)
+        }
+    };
+    report["decision"] = decision;
+    if let Some((number, rule)) = decided {
+        report["rule"] = json!(number);
+        if let Some(regex) = &rule.regex {
+            report["regex"] = json!(regex);
+        }
+    }
     output::json(out, &report)?;
-    Ok(match decision {
-        Action::Allow => 0,
-        Action::Deny => 3,
-        Action::Ask => 4,
-    })
+    Ok(code)
 }
+/// `mcp tools`: each tool of each server a profile offers, or of `SERVER`,
+/// and what every profile does with a call to it: hidden, or its policy's
+/// decision. A server no profile offers is never started.
+fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let path = config_path(invocation)?;
+    let names = missing(Config::names(&path), &path, invocation)?;
+    let cfgs = (names.iter())
+        .map(|name| Config::load(&path, Some(name)))
+        .collect::<Result<Vec<_>>>()?;
+    let first = cfgs.first().ok_or(Error::new("MissingProfile"))?;
+    let offering = |name: &str| {
+        cfgs.iter()
+            .find(|cfg| cfg.profile.servers().contains(&name))
+    };
+    let offered = (first.file.mcp_servers.iter()).filter(|(name, _)| offering(name).is_some());
+    let wanted = invocation.values.first();
+    if let Some(name) = wanted
+        && offering(name).is_none()
+    {
+        let names = offered.map(|(name, _)| name.to_string());
+        let names = Fact::Detail("servers", names.collect::<Vec<_>>().join(", "));
+        let server = Fact::Detail("server", (*name).into());
+        return Err(Error::new("UnknownServer").with(server).with(names));
+    }
+    let servers: Vec<_> = offered
+        .filter(|(name, _)| wanted.is_none_or(|wanted| **wanted == ***name))
+        .collect();
+    let _signals = Signals::install()?;
+    let clock = Clock::from_env();
+    // A server never sees a turn's key, under any name: each key command
+    // runs, as a turn's does, so that no profile's key reaches one.
+    let mut commands: Vec<(&Config, &str)> = Vec::new();
+    for cfg in cfgs.iter().filter(|cfg| {
+        let reaches = cfg.profile.servers();
+        servers.iter().any(|(name, _)| reaches.contains(&&***name))
+    }) {
+        if let Some(command) = cfg.profile.api_key_command.as_deref()
+            && !commands.iter().any(|(_, known)| *known == command)
+        {
+            commands.push((cfg, command));
+        }
+    }
+    let keys = (commands.iter())
+        .map(|(cfg, command)| turn::api_key(cfg, command, &cancel::CANCELLED, &clock))
+        .collect::<Result<Vec<_>>>()?;
+    let running = Servers::new(clock.clone());
+    for (name, server) in servers {
+        let cfg = offering(name).expect("offered");
+        let env: Vec<String> = server.env.iter().map(|name| name.to_string()).collect();
+        let mut environment = turn::scrub(std::env::vars_os(), &env, None);
+        environment.retain(|(_, value)| !keys.iter().any(|key| *value == **key));
+        let launch = Launch {
+            program: &server.command.program,
+            args: &server.command.args,
+            cwd: &cfg.cwd,
+            environment,
+            logs: None,
+        };
+        let timeout = Duration::from_secs(cfg.file.command_timeout_s.0.into());
+        let until = (clock.now() + timeout, &cancel::CANCELLED);
+        let listed = running.tools(name, &launch, true, until);
+        let tools = listed.map_err(|failure| {
+            let why = match failure {
+                McpFailure::Cancelled => return Error::new("Cancelled"),
+                McpFailure::Timeout => format!("no list within {}s", timeout.as_secs()),
+                McpFailure::Failed(why) => why,
+            };
+            let server = Fact::Detail("server", name.to_string());
+            Error::new("ServerFailed")
+                .with(server)
+                .with(Fact::Detail("because", why))
+        })?;
+        for tool in tools {
+            let states = cfgs.iter().map(|cfg| {
+                let text = format!("{} {}", &**name, tool.name);
+                let state = match cfg.profile.shows(name, &tool.name) {
+                    false => "hidden".into(),
+                    true => match Rules::verdict(cfg.file.policy.mcp.decide(&text)) {
+                        Verdict::Program(_) => "program".into(),
+                        verdict => verdict.to_string(),
+                    },
+                };
+                format!("{} {state}", cfg.name)
+            });
+            let states = states.collect::<Vec<_>>().join(", ");
+            output::text(out, &format!("{} {} · {states}\n", &**name, tool.name))?;
+        }
+    }
+    out.flush()?;
+    Ok(0)
+}
+/// `init`: the default config and its prompt files; `--force` keeps a file
+/// that differs as `NAME.old`.
 fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    config::init(&path)?;
-    writeln!(
-        out,
-        "Wrote {}.\nNext: set the model and api_key_command in the config.",
-        path.display()
-    )?;
+    let written = config::init(&path, invocation.has("force"))?;
+    for path in &written {
+        writeln!(out, "Wrote {}", path.display())?;
+    }
+    if written.is_empty() {
+        writeln!(out, "{} is the default already.", path.display())?;
+    }
+    writeln!(out, "Next: check the profiles and their api_key_command.")?;
+    out.flush()?;
+    Ok(0)
+}
+/// `config show`: the settings that apply, and where each comes from.
+fn show(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    let path = config_path(invocation)?;
+    let shown = Config::show(&path, invocation.get("profile"));
+    output::text(out, &missing(shown, &path, invocation)?)?;
     out.flush()?;
     Ok(0)
 }
@@ -518,7 +732,7 @@ mod tests {
         let named = args("run --config x --session ./s --prompt a --name parser");
         let named = parse(&named).unwrap();
         assert_eq!(named.get("name"), Some("parser"));
-        // A session without a `/` is an id, so it must be one.
+        // A session that is not a path is an id, so it must be one.
         let by_id = args("run --session abc_DEF-123 --prompt a");
         let by_id = parse(&by_id).unwrap();
         assert_eq!(by_id.get("session"), Some("abc_DEF-123"));
@@ -538,6 +752,24 @@ mod tests {
         assert_eq!(started.get("prompt-file"), Some("task.md"));
         assert!(parse(&args("--session ./s --prompt-file -")).is_err());
         assert!(parse(&args("--prompt a --prompt-file task.md")).is_err());
+        // Capitals after no option are values, in order.
+        let check = SPECS.iter().find(|spec| spec.0 == "policy check").unwrap();
+        assert_eq!(positionals(check.1), [("TOOL", true), ("TEXT", true)]);
+        assert!(parse(&args("policy check --profile p mcp files read")).is_err());
+        let line = ["policy", "check", "shell", "git status", "--profile", "p"].map(String::from);
+        let checked = parse(&line).unwrap();
+        assert_eq!(checked.values, ["shell", "git status"]);
+        assert_eq!(checked.get("profile"), Some("p"));
+        let line = args("mcp tools files");
+        let tools = parse(&line).unwrap();
+        assert_eq!(tools.values, ["files"]);
+        // After `--`, a value may start with `--`, and an option is a value.
+        let line = args("policy check -- shell --version");
+        assert_eq!(parse(&line).unwrap().values, ["shell", "--version"]);
+        let line = args("policy check --profile p -- shell --profile");
+        let checked = parse(&line).unwrap();
+        assert_eq!(checked.values, ["shell", "--profile"]);
+        assert_eq!(checked.get("profile"), Some("p"));
     }
     #[test]
     fn grammar_rejects_ambiguity() {
@@ -548,12 +780,23 @@ mod tests {
             "run --config x --session ./s --prompt a --stdin",
             "run --config x --session ./s",
             "run --config x --session ./s --prompt a --effort maximum",
-            "auth login",
             "auth login --method device",
-            "auth token",
+            "auth login --auth-dir",
             "policy check --policy p --command ls",
+            "policy check --config c --command ls",
+            "policy check shell",
+            "policy check shell ls extra",
+            "mcp tools a b",
+            "mcp tools --server a",
+            "policy check shell -- ls x",
+            "policy check -- shell ls --profile p",
+            "mcp tools -- a b",
+            "init --",
             "init --profile p",
             "init extra",
+            "init --force x",
+            "config",
+            "config show --force",
             "session inspect",
             "auth status --auth-dir x",
             "models --auth-dir x",
@@ -561,6 +804,9 @@ mod tests {
             "--session x --session y",
             "--session-id x",
             "--session .",
+            "--session a//b",
+            "--session a/",
+            "--session a/..",
             "--name",
             "--help --json",
         ] {
@@ -571,18 +817,37 @@ mod tests {
             ("auth login --auth-dir x", "auth login"),
             ("auth login --auth-dir x --config c", "auth login"),
             ("auth token --auth-dir x", "auth token"),
-            ("policy check --config c --command ls", "policy check"),
+            ("auth login", "auth login"),
+            ("auth token --config c", "auth token"),
+            ("policy check --config c shell ls", "policy check"),
+            ("policy check shell ls --profile p", "policy check"),
+            ("mcp tools", "mcp tools"),
+            ("mcp tools --config c files", "mcp tools"),
             ("init", "init"),
             ("init --config x.json", "init"),
+            ("init --force", "init"),
+            ("config show", "config show"),
+            ("config show --config c --profile p", "config show"),
             ("--effort high", ""),
             ("--session abc_DEF-123", ""),
             ("--session a/b", ""),
+            ("--session ~/s", ""),
             (
                 "run --config x --session ./s --prompt a --effort default",
                 "run",
             ),
         ] {
             assert_eq!(parse(&args(line)).unwrap().spec.0, expected, "{line}");
+        }
+    }
+    #[test]
+    fn a_session_is_a_directory_only_by_how_it_starts() {
+        for dir in ["/s", "./s1", "../s", "~/s", "./a/b", "/tmp/x/child"] {
+            assert!(is_path(dir), "{dir}");
+        }
+        // `PARENT/NAME` is a child's id.
+        for id in ["s1", "a/b", "k7m2x9qd/review", ".s", "~s", "..s"] {
+            assert!(!is_path(id) && session::valid_id(id), "{id}");
         }
     }
 }
