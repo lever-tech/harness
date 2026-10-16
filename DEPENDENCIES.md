@@ -89,13 +89,11 @@ pty; a resumed one is covered by the pty suite, which opens a session by
 
 The startup line, the window title, and `--version` gained the name's two
 glyphs (`🭊🭊 lever harness v0.0.0`, `src/lib.rs` `NAME`), and the
-startup line now reads in the UI's colors: the name in the accent, the
-session in gray (`src/ui/terminal.rs` `banner`). The line is written to
+startup line now reads in the UI's colors: the name in the foreground, the
+session in secondary (`src/ui/terminal.rs` `banner`). The line is written to
 stdout as a terminal frame rather than through `output::text`, which escapes
-control characters; a `default` accent falls back to the palette-3 yellow the
-harness itself defaults to, so the name always reads as the accent, unlike
-the badge, which reads plain. A pty run with a temporary `HOME` was read back by
-hand for the bytes. Unverified: terminals whose fonts lack U+1FB4A (the
+control characters; the accent never colors it. A pty run with a temporary
+`HOME` was read back by hand for the bytes. Unverified: terminals whose fonts lack U+1FB4A (the
 glyphs are one column in `ui/width.rs`, where it is a Symbols for Legacy
 Computing block character). (2026-10-08, Linux x86_64, rustc 1.97.1): fmt,
 Clippy, and every test passes offline.

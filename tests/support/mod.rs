@@ -209,6 +209,9 @@ pub fn lh(dir: &Path) -> Command {
         .current_dir(dir)
         .env_remove("LH_BIN")
         .env_remove("TMUX")
+        // Colors depend on these alone; a test that needs one sets it.
+        .env_remove("NO_COLOR")
+        .env_remove("COLORTERM")
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_STATE_HOME", dir.join("state"))

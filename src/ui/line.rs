@@ -10,7 +10,7 @@ pub enum Style {
     #[default]
     Plain,
     Bold,
-    Gray,
+    Secondary,
     Accent,
     Name,
 }
@@ -26,12 +26,12 @@ impl Line {
     pub fn raw(style: Style, text: String) -> Self {
         Self(vec![(style, text)])
     }
-    /// Escaped parts, with a gray ` · ` between them.
+    /// Escaped parts, with ` · ` in secondary between them.
     pub fn parts(parts: impl IntoIterator<Item = (Style, String)>) -> Self {
         let mut line = Self(Vec::new());
         for (index, part) in parts.into_iter().enumerate() {
             if index > 0 {
-                line.0.push((Style::Gray, " · ".into()));
+                line.0.push((Style::Secondary, " · ".into()));
             }
             line.0.push(part);
         }

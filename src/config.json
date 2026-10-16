@@ -77,5 +77,5 @@
   "retry_base_ms": 500,
   "retry_max_ms": 8000,
   // UI colors, each "default", a palette number 0-255, or "#rrggbb".
-  "colors": {"background": "default", "foreground": "default", "gray": 8, "accent": 3}
+  "colors": {"background": "default", "foreground": "default", "secondary": 8, "accent": 3}
 }

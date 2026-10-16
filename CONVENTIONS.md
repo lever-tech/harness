@@ -68,14 +68,17 @@ must justify its code, context, and maintenance cost.
   have one form: a prompt that starts with `:`. A snippet expands in the
   buffer on Tab, never on send: nothing rewrites a prompt the user sent. The
   UI has four colors, picked by role (`ui/line.rs` `Style`); add a role
-  before a color. A session's own name is a `settings` record: a rename must
-  change no message and no request.
+  before a color. `ui/palette.rs` reads NO_COLOR and COLORTERM once; tests
+  pass their values in, and a binary test sets or removes both. A session's
+  own name is a `settings` record: a rename must change no message and no
+  request.
 - No placeholder, ever. Anything shown is real: the line that opens a session
   carries the program, its version, and that session's id, glyphs and all
-  (`lib.rs` `NAME`); the name reads in the accent, the session in gray.
+  (`lib.rs` `NAME`); the name reads in the foreground, the session in secondary.
 - One wording. Counts put the number first (`850 in`, `4 lines`,
   `1.1k/10k ctx`); names and states put the name first (`profile work`,
-  `exit 1`). A gray ` · ` separates parts, `, ` items in a part, `: ` a detail.
+  `exit 1`). ` · ` in secondary separates parts, `, ` items in a part, `: ` a
+  detail.
   Tokens go through `tokens`, times through `duration`, costs through `dollars`,
   counted words through `plural`; zero parts are left out. UI lines are
   lowercase fragments, CLI output is sentences, and a stderr message starts
