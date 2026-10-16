@@ -1,5 +1,5 @@
-// lh configuration: JSON plus whole-line // comments. Every field is described
-// in the README under "Configuration". A field this file leaves out takes the
+// lh configuration: JSON plus whole-line // comments. The README lists the
+// main fields under "Configuration". A field this file leaves out takes the
 // value lh has built in, which is this file as `lh init` wrote it; `lh config
 // show` prints what applies and where each value comes from.
 {
