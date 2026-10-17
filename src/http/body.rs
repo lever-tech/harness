@@ -55,6 +55,14 @@ impl Head {
         let text = std::str::from_utf8(digits).ok()?;
         Some(text.parse().unwrap_or(u64::MAX))
     }
+    /// False when `content-type` names something other than an event
+    /// stream, such as a JSON error or a portal's HTML page.
+    pub fn event_stream(&self) -> bool {
+        self.values("content-type").next().is_none_or(|value| {
+            let value = String::from_utf8_lossy(value).to_ascii_lowercase();
+            value.trim_start().starts_with("text/event-stream")
+        })
+    }
     /// `request-id`, the provider's name for the request, if it is a plain
     /// token of at most 128 bytes.
     pub fn request_id(&self) -> Option<String> {
@@ -308,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_in_seconds_and_a_plain_request_id_are_read() {
+    fn a_wait_a_stream_type_and_a_plain_request_id_are_read() {
         let head = |line: &str| parse(&format!("HTTP/1.1 429 Slow\r\n{line}\r\n\r\n")).unwrap();
         assert_eq!(head("Retry-After: 30").retry_after(), Some(30));
         assert_eq!(head("retry-after: 0").retry_after(), Some(0));
@@ -318,6 +326,12 @@ mod tests {
             let line = format!("retry-after: {value}");
             assert_eq!(head(&line).retry_after(), None, "{value}");
         }
+        assert!(head("Content-Type: Text/Event-Stream; charset=utf-8").event_stream());
+        assert!(
+            head("x: y").event_stream(),
+            "no content-type may still stream"
+        );
+        assert!(!head("Content-Type: application/json").event_stream());
         let id = head("Request-Id: req_011CX-a.b:c").request_id();
         assert_eq!(id.as_deref(), Some("req_011CX-a.b:c"));
         let long = format!("request-id: {}", "a".repeat(129));

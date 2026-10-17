@@ -80,7 +80,11 @@ impl Session {
             Err(error) if error.name() == "PathAlreadyExists" => (Directory::open(path)?, false),
             Err(error) => return Err(error),
         };
-        Ok((Self::lock(dir, created)?, created))
+        let session = Self::lock(dir, created)?;
+        // A crash between making the log and writing its first line leaves
+        // it empty: under the lock, that is still a new session.
+        let empty = session.log.metadata()?.len() == 0;
+        Ok((session, created || empty))
     }
     /// A session that exists; load it next.
     pub fn existing(path: &Path) -> Result<Self> {
@@ -110,7 +114,7 @@ impl Session {
         })
     }
     pub fn load(&mut self, flag: &Flag) -> Result<()> {
-        let scan = replay(&self.dir, &mut self.log, false, flag)?;
+        let scan = replay(&mut self.log, false, flag)?;
         (self.history, self.bytes, self.records) = (scan.history, scan.bytes, scan.records);
         // The exclusive lock covers both scanning and appending.
         self.log.seek(SeekFrom::Start(self.bytes as u64))?;
@@ -146,8 +150,14 @@ impl Session {
     /// Applies `record` to the history, then writes it.
     pub fn append(&mut self, record: Record) -> Result<()> {
         let line = self.encode(&record)?;
+        let done = matches!(record, Record::Done { .. });
         self.history.apply(record)?;
-        self.write(line)
+        self.write(line)?;
+        // A finished turn reaches the disk before anyone acts on it.
+        if done {
+            self.log.sync_data()?;
+        }
+        Ok(())
     }
     fn encode(&self, value: &impl Serialize) -> Result<Vec<u8>> {
         if self.failed {
@@ -157,7 +167,7 @@ impl Session {
         let mut line = json::encode(value, RECORD_LIMIT - 1)?;
         line.push(b'\n');
         if self.records == RECORD_COUNT_LIMIT || line.len() > HISTORY_LIMIT - self.bytes {
-            return Err(Error::new("HistoryLimit"));
+            return Err(full());
         }
         Ok(line)
     }
@@ -191,6 +201,13 @@ impl Drop for Session {
     }
 }
 
+/// A log at its limit takes no more. Compaction cannot help: it only hides
+/// records, and the log keeps them all.
+fn full() -> Error {
+    let next = "start a new session: :new, or lh run without --session";
+    Error::new("HistoryLimit").with(Fact::Detail("next", next.into()))
+}
+
 /// What of a log loads: the history of its records and their size.
 struct Scan {
     history: History,
@@ -203,7 +220,7 @@ impl Scan {
     fn line(&mut self, line: &[u8]) -> Result<()> {
         let count = line.len();
         if self.bytes + count > HISTORY_LIMIT || self.records == RECORD_COUNT_LIMIT {
-            return Err(Error::new("HistoryLimit"));
+            return Err(full());
         }
         if count > RECORD_LIMIT {
             return Err(Error::new("RecordLimit"));
@@ -221,12 +238,12 @@ impl Scan {
     }
 }
 /// The whole log, which must load but for a last line a crash cut short or a
-/// writer is still writing, and every output file it names. `keep` keeps the
-/// tail of records. What a writer appends after the read began is left out.
-fn replay(dir: &Directory, log: &mut File, keep: bool, flag: &Flag) -> Result<Scan> {
+/// writer is still writing. An output file it names is checked only when
+/// read. `keep` keeps the tail of records. What a writer appends after the read began is left out.
+fn replay(log: &mut File, keep: bool, flag: &Flag) -> Result<Scan> {
     let len = log.metadata()?.len();
     if len > HISTORY_LIMIT as u64 {
-        return Err(Error::new("HistoryLimit"));
+        return Err(full());
     }
     let mut reader = BufReader::new((&*log).take(len));
     let mut scan = Scan {
@@ -252,16 +269,7 @@ fn replay(dir: &Directory, log: &mut File, keep: bool, flag: &Flag) -> Result<Sc
     if scan.history.header().is_none() {
         return Err(Error::new("InvalidSession"));
     }
-    artifacts(dir, &scan.history)?;
     Ok(scan)
-}
-fn artifacts(dir: &Directory, history: &History) -> Result<()> {
-    for index in 0..history.tool_index {
-        if file::missing(dir.file(&artifact(index), Open::Read))?.is_none() {
-            return Err(Error::new("MissingArtifact"));
-        }
-    }
-    Ok(())
 }
 fn parse_header(line: &[u8]) -> Result<Header> {
     let mut value = json::value(line)?;
@@ -283,10 +291,8 @@ fn parse_header(line: &[u8]) -> Result<Header> {
 }
 
 /// Open the log to read it, without a lock: a turn may be writing it.
-fn reader(path: &Path) -> Result<(Directory, File)> {
-    let dir = Directory::open(path)?;
-    let log = dir.file(LOG, Open::Read)?;
-    Ok((dir, log))
+fn reader(path: &Path) -> Result<File> {
+    Directory::open(path)?.file(LOG, Open::Read)
 }
 /// Validated, read-only snapshot, with the tail of records to show. Never
 /// creates or repairs a session.
@@ -295,13 +301,13 @@ pub fn history(path: &Path, flag: &Flag) -> Result<History> {
 }
 /// `history`, and where to follow the log from: the end of what it read.
 pub fn follow(path: &Path, flag: &Flag) -> Result<(History, Follow)> {
-    let (dir, mut log) = reader(path)?;
-    let scan = replay(&dir, &mut log, true, flag)?;
+    let mut log = reader(path)?;
+    let scan = replay(&mut log, true, flag)?;
     Ok((scan.history, Follow::new(path, scan.bytes as u64)))
 }
 /// Whether a turn holds the session at `path`, in this process or another.
 pub fn busy(path: &Path) -> bool {
-    let Ok((_, log)) = reader(path) else {
+    let Ok(log) = reader(path) else {
         return false;
     };
     match file::lock(&log) {
@@ -425,20 +431,10 @@ fn save(dir: &Directory, log: &mut File) -> Result<String> {
     Err(Error::new("PathAlreadyExists"))
 }
 
-/// The file that keeps the full output of tool call `index`.
-pub fn artifact(index: usize) -> String {
-    format!("tool-{index}.bin")
-}
-pub fn artifact_index(name: &str) -> Option<usize> {
-    let digits = name.strip_prefix("tool-")?.strip_suffix(".bin")?;
-    let index: usize = digits.parse().ok()?;
-    (index < usize::MAX && digits == index.to_string()).then_some(index)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Call, Role};
+    use crate::conversation::{Call, Role, artifact, artifact_index};
     use crate::test_support::{Rng, fuzz};
     use crate::wire::Wire;
     use serde_json::json;
@@ -550,6 +546,11 @@ mod tests {
         Directory::create(&empty).unwrap();
         assert_eq!(Session::open(&empty).err().unwrap().name(), "FileNotFound");
         assert!(!empty.join(LOG).exists());
+        // A crash before the first line leaves an empty log: still new.
+        let crashed = tmp.path().join("crashed");
+        drop(Session::open(&crashed).unwrap());
+        drop(start(&crashed));
+        assert_eq!(prompts(&read(&crashed).unwrap()), 0);
         // A header the picker could not read is never written.
         let escaped = Header {
             cwd: format!("/{}", "\u{1}".repeat(100_000)).into(),
@@ -722,7 +723,7 @@ mod tests {
         fs::write(path.join(LOG), &lines[0][..9]).unwrap();
         assert_eq!(read(&path).err().unwrap().name(), "IncompleteRecord");
         assert!(!path.join("damaged-2.jsonl").exists());
-        // Output files the whole lines name must still exist.
+        // A missing output file fails only what reads it, not the load.
         let mut session = start(&tmp.path().join("artifact"));
         text(&mut session, Role::User, "one");
         called(&mut session, "call");
@@ -736,7 +737,7 @@ mod tests {
         session.dir.remove("tool-0.bin").unwrap();
         drop(session);
         let path = tmp.path().join("artifact");
-        assert_eq!(read(&path).err().unwrap().name(), "MissingArtifact");
+        assert_eq!(read(&path).unwrap().tool_index, 1);
     }
 
     #[test]
@@ -1100,9 +1101,11 @@ mod tests {
         );
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         session.bytes = HISTORY_LIMIT;
-        assert_eq!(
-            session.append(keep_system()).unwrap_err().name(),
-            "HistoryLimit"
+        let full = session.append(keep_system()).unwrap_err();
+        assert_eq!(full.name(), "HistoryLimit");
+        assert!(
+            full.report(false).contains(":new"),
+            "says what to do: {full}"
         );
         assert!(!session.failed);
         session.bytes = 0;
@@ -1224,12 +1227,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_logs_and_interrupted_headers_are_not_continuable() {
+    fn empty_logs_start_over_and_interrupted_headers_are_not_continuable() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
         let (session, _) = Session::open(&path).unwrap();
         drop(session);
-        assert_eq!(load_error(&path).name(), "InvalidSession");
+        // Readers see no session yet; the next writer starts one.
+        assert_eq!(read(&path).err().unwrap().name(), "InvalidSession");
+        assert!(Session::open(&path).unwrap().1);
         fs::write(path.join(LOG), b"{\"type\":\"session\"").unwrap();
         assert_eq!(load_error(&path).name(), "IncompleteRecord");
         assert_eq!(fs::read(path.join(LOG)).unwrap(), b"{\"type\":\"session\"");
@@ -1561,7 +1566,14 @@ mod tests {
             let whole = ends.iter().filter(|&&end| end <= cut).count();
             fs::write(path.join(LOG), &log[..cut]).unwrap();
             let loaded = read(&path);
-            if cut == 0 || whole == 0 {
+            // Cut to nothing, there is no session yet: the next writer
+            // starts one.
+            if cut == 0 {
+                assert_eq!(loaded.err().unwrap().name(), "InvalidSession");
+                assert!(Session::open(&path).unwrap().1);
+                return;
+            }
+            if whole == 0 {
                 assert_eq!(loaded.err().unwrap().name(), "IncompleteRecord");
                 assert_eq!(write_once(&path).err().unwrap().name(), "IncompleteRecord");
                 assert_eq!(fs::read(path.join(LOG)).unwrap(), &log[..cut]);

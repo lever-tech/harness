@@ -42,7 +42,10 @@ impl Turn<'_, '_> {
             return false;
         };
         let last = self.session.history.usage.last;
-        last.is_some_and(|last| last.prompt_tokens + last.completion_tokens >= u64::from(limit.0))
+        // Counts are the provider's: a sum past u64 is still full.
+        let tokens =
+            |last: crate::usage::Usage| last.prompt_tokens.saturating_add(last.completion_tokens);
+        last.is_some_and(|last| tokens(last) >= u64::from(limit.0))
     }
     /// Sends `prompt` as a user message and keeps its summary. On failure
     /// nothing changes.

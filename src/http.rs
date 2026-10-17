@@ -68,6 +68,8 @@ pub struct Response<'a> {
     pub retry_after: Option<u64>,
     /// The provider's ID for this request, for its support.
     pub request_id: Option<String>,
+    /// Whether the body may be an event stream, by its `content-type`.
+    pub event_stream: bool,
     /// Body bytes read so far.
     pub bytes: usize,
     body: Body<BufReader<Stream<'a>>>,
@@ -88,7 +90,7 @@ impl Client {
         let ca = match ca {
             Some(path) => {
                 let mut roots = RootCertStore::empty();
-                let bytes = crate::file::read(path, 1024 * 1024)?;
+                let bytes = crate::file::read(path, 1024 * 1024)?.into_bytes();
                 for cert in CertificateDer::pem_slice_iter(&bytes) {
                     let cert = cert.map_err(|_| Error::new("InvalidCertificate"))?;
                     roots
@@ -113,11 +115,18 @@ impl Client {
         if let Some(tls) = self.tls.get() {
             return Ok(tls);
         }
-        let roots = self.ca.clone().unwrap_or_else(|| {
-            let mut roots = RootCertStore::empty();
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            roots
-        });
+        let roots = match self.ca.clone() {
+            Some(roots) => roots,
+            None => {
+                let mut roots = RootCertStore::empty();
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+                // Every certificate would fail as untrusted; name the cause.
+                if roots.is_empty() {
+                    return Err(Error::new("NoSystemRoots"));
+                }
+                roots
+            }
+        };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -159,13 +168,19 @@ impl Client {
         let peer = proxy.unwrap_or(&url);
         // Host and port only: a URL's path or query can hold a key.
         let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host, url.port));
+        // The roots load before connecting: loading system roots can take
+        // seconds, long enough for a server to drop an idle connection.
+        let tls = match url.scheme == "https" {
+            true => Some(self.tls()?),
+            false => None,
+        };
         let mut stream = Stream::connect(peer.name(), peer.port, flag, idle, &self.clock)
             .map_err(|error| error.with(host(peer)))?;
-        if url.scheme == "https" {
+        if let Some(tls) = tls {
             if proxy.is_some() {
                 stream = tunnel(stream, &url).map_err(|error| error.with(host(peer)))?;
             }
-            let tls = stream.tls(self.tls()?, url.name());
+            let tls = stream.tls(tls, url.name());
             stream = tls.map_err(|error| error.with(host(&url)))?;
         }
         // Through a proxy, plain HTTP names the whole URL.
@@ -196,6 +211,7 @@ impl<'a> Unsent<'a> {
             status: head.status,
             retry_after: head.retry_after(),
             request_id: head.request_id(),
+            event_stream: head.event_stream(),
             bytes: 0,
             body: Body {
                 framing: head.framing()?,
@@ -472,7 +488,14 @@ mod tests {
     #[test]
     fn tls_peer_checks_root_and_hostname() {
         for mode in ["trusted", "untrusted", "wrong-host"] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let host = if mode == "wrong-host" {
+                "127.0.0.1"
+            } else {
+                "localhost"
+            };
+            // Listen where the client connects first: `localhost` may be
+            // `::1`, whose port another program can hold.
+            let listener = TcpListener::bind((host, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let tls = acceptor();
             let peer = thread::spawn(move || {
@@ -510,11 +533,6 @@ mod tests {
                 Clock::test(None),
             )
             .unwrap();
-            let host = if mode == "wrong-host" {
-                "127.0.0.1"
-            } else {
-                "localhost"
-            };
             let request = Request {
                 timeout_ms: 3000,
                 ..Request::default()

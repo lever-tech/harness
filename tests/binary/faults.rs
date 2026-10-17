@@ -2,7 +2,7 @@
 //! attempts, and end with the exit code that a model of the retry rules
 //! predicts. Its requests must extend one another, it must leak no key and
 //! record no provider message, and its session must continue.
-mod support;
+use crate::support;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::Mutex, time::Duration};
 use support::{Captured, Peer, Rng, body, call, events, fuzz, lh, named, response, stream};
@@ -22,8 +22,8 @@ enum Fault {
     Call,
     /// An HTTP status, with the provider's message or without, and the
     /// seconds it asks to wait or not: 408, 425, 429, 500, 503, and Claude's
-    /// 529 are retried; 400 is not, and 401 runs the key command again once per model
-    /// call. The wait counts after 429 and 5xx: a retry waits at least that
+    /// 529 are retried; 400 is not, nor is a 200 that is JSON, not a stream;
+    /// 401 runs the key command again once per model call. The wait counts after 429 and 5xx: a retry waits at least that
     /// long, and a wait longer than the longest retry delay is not retried.
     Status(u16, bool, Option<u64>),
     /// The connection closes before a reply, or after one that is not HTTP.
@@ -57,7 +57,7 @@ impl Fault {
                 *rng.pick(&[None, Some(0), Some(1), Some(5), Some(30)]),
             ),
             5 => Status(
-                *rng.pick(&[400, 401]),
+                *rng.pick(&[200, 400, 401]),
                 rng.chance(50),
                 *rng.pick(&[None, Some(1)]),
             ),
@@ -219,11 +219,11 @@ struct Expected<'a> {
 
 /// What each request should log and send, and the exit code, by the retry
 /// rules: a retryable fault repeats the request up to `retry_max` times after
-/// `base * 2^n` capped at `ceiling`, or the provider's longer wait if that is
-/// within `ceiling`; the first 401 repeats it at once with a new key, and a
+/// 500 ms doubling to at most 8 s, or the provider's longer wait if that is
+/// within 8 s; the first 401 repeats it at once with a new key, and a
 /// call starts a new request with its own retries.
-fn predict(faults: &[Fault], wire: &str, retry: [u64; 3]) -> (Vec<Expected<'static>>, i32) {
-    let [retry_max, base, ceiling] = retry;
+fn predict(faults: &[Fault], wire: &str, retry_max: u64) -> (Vec<Expected<'static>>, i32) {
+    let (base, ceiling) = (500, 8_000);
     let (mut retries, mut renewed, mut key) = (0, false, 0);
     let mut attempts = Vec::new();
     for fault in faults {
@@ -235,7 +235,11 @@ fn predict(faults: &[Fault], wire: &str, retry: [u64; 3]) -> (Vec<Expected<'stat
             Answer | Call => (Some(200), Some(None), false),
             Status(status, _, _) => {
                 let retryable = matches!(status, 408 | 425 | 429 | 500..=599) && wait <= ceiling;
-                (Some(status), Some(Some("HttpStatus")), retryable)
+                let error = match status {
+                    200 => "NotEventStream",
+                    _ => "HttpStatus",
+                };
+                (Some(status), Some(Some(error)), retryable)
             }
             Drop | Cut | Stall => (None, None, true),
             Empty if wire == "chat_completions" => {
@@ -302,16 +306,10 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
-    fuzz(32, |rng| {
+    fuzz(40, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
-        // Each setting is left to its default at times: 4 retries after
-        // 500 ms, doubling to at most 8 s.
+        // Left to its default of 4 at times.
         let retry_max = rng.range(0..=4) as u64;
-        let base = *rng.pick(&[1, 500, 20_000]);
-        let ceiling = match base {
-            500 if rng.chance(50) => 8_000,
-            _ => base * rng.range(1..=20) as u64,
-        };
         let mut calls = 0;
         let mut faults: Vec<Fault> = (0..64)
             .map(|_| match Fault::random(rng) {
@@ -322,7 +320,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 }
             })
             .collect();
-        let (expected, code) = predict(&faults, wire, [retry_max, base, ceiling]);
+        let (expected, code) = predict(&faults, wire, retry_max);
         let count = expected.len();
         // One more request: the next run, which continues the session.
         faults[count] = Answer;
@@ -353,20 +351,13 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             counter.display()
         );
         let mut config = support::config(json!({"endpoint":peer.url,"model":"fixture",
-            "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},"idle_timeout_ms":1000,
+            "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},"idle_timeout_s":1,
             "api_key_command":command}));
         if wire == "anthropic_messages" {
             config["profiles"]["fixture"]["max_tokens"] = 1024.into();
         }
-        for (field, value, default) in [
-            ("retry_max", retry_max, 4),
-            ("retry_base_ms", base, 500),
-            ("retry_max_ms", ceiling, 8_000),
-        ] {
-            match value != default || rng.chance(50) {
-                true => config[field] = json!(value),
-                false => drop(config.as_object_mut().unwrap().remove(field)),
-            }
+        if retry_max != 4 || rng.chance(50) {
+            config["retry_max"] = json!(retry_max);
         }
         support::write(&tmp.path().join("config"), config);
         let run = |prompt: &str| {
@@ -385,7 +376,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         let first = run("fault");
         let stdout = String::from_utf8_lossy(&first.stdout);
         let context = format!(
-            "{wire} retry {retry_max} {base} {ceiling} {:?}: {}{stdout}",
+            "{wire} retry {retry_max} {:?}: {}{stdout}",
             &faults[..count],
             String::from_utf8_lossy(&first.stderr),
         );

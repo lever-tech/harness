@@ -1,12 +1,12 @@
 //! `$` snippets for the prompt: the word before the cursor, replaced on Tab
-//! by a file's text, or by what it prints when it is executable. A path
-//! starts with `/`, `~/`, or `./`; a name is the first match under the
-//! config's `snippets` entries.
+//! by a file's text. A name is the first match under the config's
+//! `snippets` entries, and one that is executable gives what it prints. A
+//! path starts with `/`, `~/`, or `./`, and only ever gives its text: a
+//! file anyone could leave there never runs.
 use super::state::Meta;
 use crate::{
     error::{Error, Result},
     file,
-    text::{self, Choice},
 };
 use std::path::{Path, PathBuf};
 
@@ -26,13 +26,26 @@ pub fn word(text: &str, at: usize) -> Option<(usize, &str)> {
     text[start..at].strip_prefix('$').map(|rest| (start, rest))
 }
 
-/// What Tab on the word `rest` does: one file to replace the word, or the
-/// names that match. `None` when no snippet matches.
-pub fn complete(rest: &str, meta: &Meta) -> Result<Option<Choice<PathBuf>>> {
-    match path(rest, meta)? {
-        Some(path) => Ok(Some(Choice::One(rest.into(), path))),
-        None => Ok(text::choose(rest, candidates(rest, &meta.snippets))),
+/// What Tab on a `$` word finds.
+#[derive(Debug)]
+pub enum Found {
+    /// One file; `runs` when an executable one gives what it prints.
+    One { path: PathBuf, runs: bool },
+    /// Several names start with the word.
+    Many,
+}
+
+/// What Tab on the word `rest` does. `None` when no snippet matches.
+pub fn complete(rest: &str, meta: &Meta) -> Result<Option<Found>> {
+    if let Some(path) = path(rest, meta)? {
+        return Ok(Some(Found::One { path, runs: false }));
     }
+    let mut found = candidates(rest, &meta.snippets);
+    Ok(match found.len() {
+        0 => None,
+        1 => found.pop().map(|(_, path)| Found::One { path, runs: true }),
+        _ => Some(Found::Many),
+    })
 }
 
 /// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
@@ -107,12 +120,18 @@ fn candidates(prefix: &str, entries: &[PathBuf]) -> Vec<(String, PathBuf)> {
     Vec::new()
 }
 
-/// The file's text, or what `run` gets it to print when it is executable,
-/// trailing newlines dropped; empty would take the word with it, so it fails.
-pub fn text(path: &Path, room: usize, run: impl FnOnce() -> Result<Vec<u8>>) -> Result<String> {
-    let bytes = match file::executable(path) {
+/// The file's text, or what `run` gets it to print when it `runs` and is
+/// executable, trailing newlines dropped; empty would take the word with
+/// it, so it fails.
+pub fn text(
+    path: &Path,
+    room: usize,
+    runs: bool,
+    run: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<String> {
+    let bytes = match runs && file::executable(path) {
         true => run()?,
-        false => file::read(path, room)?,
+        false => file::read(path, room)?.into_bytes(),
     };
     let text = String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8"))?;
     let text = text.trim_end_matches(['\n', '\r']);
@@ -139,15 +158,15 @@ mod tests {
     /// What Tab on `rest` inserts; an executable prints "ran".
     fn inserted(rest: &str, room: usize, meta: &Meta) -> Result<String> {
         match complete(rest, meta)? {
-            Some(Choice::One(_, path)) => text(&path, room, || Ok(b"ran\n".to_vec())),
+            Some(Found::One { path, runs }) => text(&path, room, runs, || Ok(b"ran\n".to_vec())),
             _ => panic!("expected one file"),
         }
     }
-    fn listed(result: Result<Option<Choice<PathBuf>>>) -> (String, Vec<String>) {
-        match result.unwrap() {
-            Some(Choice::Many(common, names)) => (common, names),
-            _ => panic!("expected several names"),
-        }
+    /// The names Tab on `rest` lists.
+    fn listed(rest: &str, meta: &Meta) -> Vec<String> {
+        assert!(matches!(complete(rest, meta), Ok(Some(Found::Many))));
+        let found = candidates(rest, &meta.snippets);
+        found.into_iter().map(|(name, _)| name).collect()
     }
 
     #[test]
@@ -178,12 +197,12 @@ mod tests {
         assert_eq!(inserted("notes", 100, &meta).unwrap(), "notes");
         // An executable gives what it prints, not its text.
         assert_eq!(inserted("to", 100, &meta).unwrap(), "ran");
-        let (common, deep) = listed(complete("review", &meta));
-        assert_eq!(common, "review.");
-        assert_eq!(deep, ["review.md", "review.txt"]);
+        assert_eq!(listed("review", &meta), ["review.md", "review.txt"]);
         // The empty word lists every name; a dotfile is not one.
-        let (_, deep) = listed(complete("", &meta));
-        assert_eq!(deep, ["notes", "review.md", "review.txt", "tool"]);
+        assert_eq!(
+            listed("", &meta),
+            ["notes", "review.md", "review.txt", "tool"]
+        );
         assert!(complete("gone", &meta).unwrap().is_none());
     }
 
@@ -194,6 +213,11 @@ mod tests {
         let meta = meta(tmp.path());
         assert_eq!(inserted("./draft.md", 100, &meta).unwrap(), "draft");
         assert_eq!(inserted("~/draft.md", 100, &meta).unwrap(), "draft");
+        // A path form never runs a file, executable or not.
+        let tool = tmp.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(inserted("./tool", 100, &meta).unwrap(), "#!/bin/sh");
         let absolute = tmp.path().join("draft.md");
         let rest = absolute.to_str().unwrap();
         assert_eq!(inserted(rest, 100, &meta).unwrap(), "draft");
@@ -222,8 +246,7 @@ mod tests {
         for n in 0..300 {
             std::fs::write(tmp.path().join(format!("c{n:03}")), "x").unwrap();
         }
-        let (_, deep) = listed(complete("c", &meta));
-        assert_eq!(deep.len(), LIST_LIMIT);
+        assert_eq!(listed("c", &meta).len(), LIST_LIMIT);
         // Names that do not match never use up the scan.
         std::fs::write(tmp.path().join("zz"), "last").unwrap();
         assert_eq!(inserted("zz", 100, &meta).unwrap(), "last");

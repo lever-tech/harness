@@ -32,6 +32,10 @@
       "cost": {"input_usd_per_million": 4.0, "output_usd_per_million": 20.0,
         "cache_read_usd_per_million": 0.2, "cache_write_usd_per_million": 8.0}
     },
+    // A local OpenAI-compatible server, such as llama.cpp; plain HTTP to a
+    // loopback host needs no setting, any other host "allow_http": true.
+    // "local": {"endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+    //   "model": "local"},
     // ChatGPT subscription: run lh auth login, then set the model.
     "chatgpt": {
       "endpoint": "https://chatgpt.com/backend-api/codex/responses",
@@ -41,17 +45,17 @@
       "media": ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]
     }
   },
-  // The system message: these files, joined byte for byte. Relative paths
-  // resolve against this file; lh init writes these beside it.
-  "instructions": ["prompts/instructions.md"],
-  // The compaction prompt, and the prompt after a mid-turn compaction.
-  "compact": ["prompts/compact.md"],
-  "resume": ["prompts/resume.md"],
-  // Each tool's description; lh adds the facts it knows, such as limits.
-  "tool_descriptions": {"shell": "prompts/shell.md", "mcp": "prompts/mcp.md",
-    "agent": "prompts/agent.md"},
+  // Prompts, each in place of the one built in; unset, the built-in one
+  // applies, and changes with lh. Files are joined byte for byte; relative
+  // paths resolve against this file. The system message:
+  // "instructions": ["instructions.md"],
+  // The compaction prompt, and the prompt after a mid-turn compaction:
+  // "compact": ["compact.md"], "resume": ["resume.md"],
+  // Each tool's description; lh adds the facts it knows, such as limits:
+  // "tool_descriptions": {"shell": "shell.md", "mcp": "mcp.md", "agent": "agent.md"},
   // Tab on a $word in the prompt inserts a snippet file from these paths,
   // in order, or what it prints if executable, e.g. ["snippets", "extra.md"].
+  // $./FILE, $~/FILE, and $/FILE insert a file's text and never run it.
   "snippets": [],
   // What commands run through: the command is one more argument, the last.
   // E.g. ["ssh", "-T", "host"]; a system without bash sets ["/bin/sh", "-c"].
@@ -65,7 +69,7 @@
   // See README.md, Policy and execution.
   "policy": {},
   // The longest silence within a response, and a command's time limit.
-  "idle_timeout_ms": 120000,
+  "idle_timeout_s": 120,
   "command_timeout_s": 60,
   // Bytes of each command's output the model reads.
   "command_output_bytes": 32768,
@@ -73,10 +77,8 @@
   "command_descriptions": true,
   // An approval that waits rings the bell and posts a notification.
   "notify": true,
-  // Further attempts per model call, the first wait, and the longest one.
+  // Further attempts per model call; the waits double from 0.5s to 8s.
   "retry_max": 4,
-  "retry_base_ms": 500,
-  "retry_max_ms": 8000,
   // UI colors, each "default", a palette number 0-255, or "#rrggbb".
   "colors": {"background": "default", "foreground": "default", "secondary": 8, "accent": 3}
 }

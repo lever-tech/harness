@@ -226,10 +226,10 @@ pub fn run(
 /// makes it. `mcp` and `agent` stay declared for a conversation that called
 /// them, as providers may refuse calls to a tool they were not offered.
 pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
-    let (profile, prompts) = (&cfg.profile, &cfg.prompts);
+    let profile = &cfg.profile;
     let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
     let mut tools = vec![conversation::shell_schema(
-        &prompts.shell,
+        &cfg.prompts.shell,
         timeout_s,
         described,
         &profile.media,
@@ -237,7 +237,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
     if !profile.mcp.is_empty() || conversation::used(messages, "mcp") {
         let servers = profile.servers();
         tools.push(conversation::mcp_schema(
-            &prompts.mcp,
+            &cfg.prompts.mcp,
             &servers,
             timeout_s,
             described,
@@ -245,7 +245,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
     }
     if !profile.agents.is_empty() || conversation::used(messages, "agent") {
         tools.push(conversation::agent_schema(
-            &prompts.agent,
+            &cfg.prompts.agent,
             &profile.agents,
             profile.max_running_agents.0,
             described,
@@ -257,7 +257,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
         model: profile.model.clone(),
         effort: profile.reasoning_effort,
         max_tokens: profile.max_tokens.map(|n| n.0),
-        instructions: prompts.instructions.clone(),
+        instructions: cfg.prompts.instructions.clone(),
         tools,
         extra_body: profile.extra_body.clone(),
         cache_ttl: profile.effective_cache_ttl(),
@@ -267,7 +267,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 /// What applying `cfg` to the session `history` holds changes, in words,
 /// such as "changes model, tools; re-reads ~N tokens, ~$X": the frame's
 /// fields, then what `change` says.
-pub fn note(cfg: &Config, history: &History) -> Option<String> {
+pub fn note(cfg: &Config, history: &History, session: &Path) -> Option<String> {
     let (old, new) = (history.frame.as_ref()?, frame(cfg, &history.messages));
     let fields = [
         ("endpoint", old.endpoint != new.endpoint),
@@ -284,15 +284,21 @@ pub fn note(cfg: &Config, history: &History) -> Option<String> {
         .filter(|(_, changed)| *changed)
         .map(|(name, _)| *name)
         .collect();
-    let cache = change(history, &new, rates(cfg, &new.model))?;
+    let cache = change(history, &new, rates(cfg, &new.model), session)?;
     Some(format!("changes {}; {cache}", changed.join(", ")))
 }
 /// What recording `new` over the newest frame in `history` does to the
 /// provider's cache, in words, such as "re-reads ~N tokens, ~$X": `None`
 /// when it changes nothing. N is the last request's prompt, unknown after an
 /// edit; $X its price as a cache write, else as input, at `cost`'s rates
-/// for a prompt of N.
-pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<String> {
+/// for a prompt of N. It also says when the next request, in the session at
+/// `session`, would leave out more reasoning than now.
+pub fn change(
+    history: &History,
+    new: &Frame,
+    cost: Option<Cost>,
+    session: &Path,
+) -> Option<String> {
     let old = history.frame.as_ref().filter(|old| *old != new)?;
     // The model reads the prefix anew, or the provider may: effort and
     // extra fields can be part of the cache key. Another endpoint or wire
@@ -318,10 +324,13 @@ pub fn change(history: &History, new: &Frame, cost: Option<Cost>) -> Option<Stri
             format!("{verb} ~{n} tokens, ~{price}")
         }
     };
-    // Reasoning that goes back now but not with the new frame.
-    let unsent =
-        |frame: &Frame| (frame.wire).unsent(&frame.endpoint, &frame.model, &history.messages);
-    if unsent(new) > unsent(old) {
+    // Reasoning that goes back now but not with the new frame: a seal for
+    // another model, or a prefix the new tools or instructions change.
+    let unsent = |frame: &Frame| model::dropped(frame, &history.messages, session);
+    if unsent(new)
+        .zip(unsent(old))
+        .is_some_and(|(new, old)| new > old)
+    {
         note += "; drops reasoning";
     }
     Some(note)
@@ -338,7 +347,7 @@ pub fn rates(cfg: &Config, model: &str) -> Option<Cost> {
 pub fn apply(cfg: &Config, path: &Path, flag: &Flag) -> Result<Option<String>> {
     let mut session = Session::existing(path)?;
     session.load(flag)?;
-    let note = note(cfg, &session.history);
+    let note = note(cfg, &session.history, path);
     settle(&mut session, cfg, None)?;
     session.frame(frame(cfg, &session.history.messages))?;
     Ok(note)
@@ -362,7 +371,7 @@ fn settle(session: &mut Session, cfg: &Config, name: Option<&str>) -> Result<()>
 /// there is none yet. It takes `profile`, else the profile the session used
 /// last, and the effort used last when that profile offers it. When the file
 /// no longer has the last profile, `strict` fails (`UnknownProfile`), as a
-/// script needs; else the UI's fallback picks one.
+/// script needs; else the file picks one.
 pub fn resume(
     config: &Path,
     session: &Path,
@@ -379,7 +388,7 @@ pub fn resume(
     } else {
         let profiles = Config::names(config)?;
         let profile = profile.or(last.filter(|name| profiles.iter().any(|p| p == name)));
-        Config::start(config, profile, None)?
+        Config::load(config, profile)?
     };
     let effort = settings.and_then(|settings| settings.effort);
     continued(cfg, &cwd, effort).map(Some)
@@ -396,12 +405,14 @@ pub fn continued(mut cfg: Config, cwd: &Path, effort: Option<Effort>) -> Result<
     Ok(cfg)
 }
 
-/// The key `command` prints, run on this machine in the session's directory
+/// The key `command` prints, run on this machine in the config's directory
 /// with the configured command time limit: never through the environment,
-/// so the key stays here.
+/// so the key stays here, and never in the project, so a relative helper
+/// path cannot be one the project put there.
 pub(crate) fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
-    auth::command_key(command, &cfg.cwd, timeout, flag, clock)
+    let dir = cfg.path.parent().unwrap_or(&cfg.cwd);
+    auth::command_key(command, dir, timeout, flag, clock)
 }
 
 struct Turn<'a, 'b> {
@@ -505,7 +516,7 @@ impl Turn<'_, '_> {
             })?;
         }
         // The frame changes only when the user applies it.
-        if let Some(note) = note(self.cfg, &self.session.history) {
+        if let Some(note) = note(self.cfg, &self.session.history, self.session.dir.path()) {
             let apply = match self.sink.queued {
                 Some(_) => ":profile",
                 None => "--profile",

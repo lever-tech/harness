@@ -314,27 +314,26 @@ pub(super) fn banner(colors: &Colors, id: &str) -> String {
     frame
 }
 
-/// A private file in the temporary directory, removed on drop.
+/// A file holding `text` in a private directory of the temporary
+/// directory, both removed on drop. The directory keeps the file private
+/// even when an editor saves by writing a new file with looser modes.
 pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
     pub(super) fn new(text: &str) -> Result<Self> {
-        Self::from_parts(&[text.as_bytes()])
-    }
-    /// A temporary file holding `parts` in order: the header text, then the
-    /// raw command output.
-    pub(super) fn from_parts(parts: &[&[u8]]) -> Result<Self> {
-        let temp = Self(std::env::temp_dir().join(format!("lh-{}.md", crate::file::random()?)));
-        let mut bytes = Vec::new();
-        for part in parts {
-            bytes.extend_from_slice(part);
-        }
-        crate::file::create_file(&temp.0, &bytes)?;
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("lh-{}", crate::file::random()?));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let temp = Self(dir.join("conversation.md"));
+        crate::file::create_file(&temp.0, text.as_bytes())?;
         Ok(temp)
     }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 /// The first set variable, else `default`.

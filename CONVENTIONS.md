@@ -6,8 +6,9 @@
 - The key command, policy programs, MCP servers, and snippets run locally.
 - A session's directory is fixed when it starts.
 - One workflow over overlapping options. Minimal API, no implicit state.
-- The UI remembers profile and effort from the newest log; config `default`
-  outranks it; scripts ignore it.
+- User-facing times are in seconds. A setting nobody tunes is a constant.
+- The config picks the profile, for the UI and scripts alike; the UI
+  remembers only the effort from the newest log.
 - Concrete types, owned resources; no registries, plugins, daemons, or
   frameworks. A trait needs two real users.
 - Module edges point down. One concept per file. `lib.rs` is the module map.

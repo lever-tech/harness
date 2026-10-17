@@ -74,6 +74,9 @@ pub struct Decoder {
     pasting: bool,
     /// The current paste went over the limit.
     dropping: bool,
+    /// Bytes of the current paste already searched for its end mark, so a
+    /// large paste arriving in pieces is searched once, not once a piece.
+    searched: usize,
 }
 enum Step {
     Key(Key, usize),
@@ -118,14 +121,18 @@ impl Decoder {
     /// Pasted text once its end mark arrives. Past the limit, the bytes go
     /// as they come, all but a possible start of the end mark.
     fn paste(&mut self) -> Option<Input> {
-        let Some(at) = find(&self.bytes, PASTE_END) else {
+        // A mark may start in the last bytes searched.
+        let from = self.searched.saturating_sub(PASTE_END.len() - 1);
+        let Some(at) = find(&self.bytes[from..], PASTE_END).map(|at| from + at) else {
             if self.bytes.len() > PASTE_LIMIT {
                 self.dropping = true;
                 self.bytes.drain(..self.bytes.len() - (PASTE_END.len() - 1));
             }
             debug_assert!(self.bytes.len() <= PASTE_LIMIT);
+            self.searched = self.bytes.len();
             return None;
         };
+        self.searched = 0;
         self.pasting = false;
         let text = (!std::mem::take(&mut self.dropping))
             .then(|| String::from_utf8_lossy(&self.bytes[..at]).into_owned());

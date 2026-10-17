@@ -43,6 +43,10 @@ use std::{
 use terminal::{Temp, Terminal, program, restore};
 use worker::{Message, Worker};
 
+/// Where a thread other than the UI's panicked, for after the terminal is
+/// restored.
+static PANICKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Sessions `:session` lists. Older ones are counted, not read.
 const SESSION_LIMIT: usize = 64;
 /// Stops a running snippet.
@@ -71,7 +75,7 @@ fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta 
         home: std::env::var_os("HOME").map(PathBuf::from),
         described: cfg.file.command_descriptions,
         notify: cfg.file.notify,
-        id: session_id(sessions, path),
+        id: session::id(sessions, path),
         // Set by tmux itself in every pane it runs.
         tmux: std::env::var_os("TMUX").is_some(),
     }
@@ -191,12 +195,26 @@ pub fn run(
     // Check the session and prompts before raw mode, even before the first
     // prompt.
     ui.open(cfg, path, name)?;
-    // Restore before the ordinary panic reporter prints. The hook is
-    // process-wide; this executable owns its UI.
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {
-        restore();
-        eprintln!("lh: InternalFailure");
+    // The hook is process-wide; this executable owns its UI. A panic on the
+    // UI's own thread restores the terminal and names where it happened. One
+    // on another thread leaves the UI running: its joiner fails by name, and
+    // the place is printed once the terminal is back.
+    std::panic::set_hook(Box::new(|info| {
+        let place = info
+            .location()
+            .map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));
+        let thread = std::thread::current();
+        match thread.name() {
+            Some("main") => {
+                restore();
+                eprintln!("lh: InternalFailure{place}");
+            }
+            name => {
+                let name = name.unwrap_or("unnamed");
+                let mut noted = PANICKED.lock().unwrap_or_else(|e| e.into_inner());
+                noted.get_or_insert(format!("lh: InternalFailure in {name}{place}"));
+            }
+        }
     }));
     // The line that opens a session, on stdout before the UI takes the
     // screen, so the terminal's own scrollback keeps it: the program, its
@@ -206,7 +224,11 @@ pub fn run(
     out.write_all(banner.as_bytes())?;
     out.flush()?;
     let result = ui.terminal(prompt);
-    std::panic::set_hook(previous_hook);
+    drop(std::panic::take_hook());
+    let noted = PANICKED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(noted) = noted {
+        eprintln!("{noted}");
+    }
     // Nothing sent means nothing saved: name only a session that exists.
     let summary = if ui.path.exists() {
         let command = ui.resume_command(&paths.config);
@@ -246,10 +268,6 @@ fn noted(note: String, cache: Option<String>) -> String {
         Some(cache) => format!("{note}; {cache}"),
         None => note,
     }
-}
-/// The id of the session at `path`, as the startup line and the notes show it.
-fn session_id(sessions: &Path, path: &Path) -> String {
-    session::id(sessions, path)
 }
 /// Quote a word for a POSIX shell unless it is plainly safe.
 pub(crate) fn quote(word: &str) -> String {
@@ -372,8 +390,8 @@ impl<'a> Ui<'a> {
                 }
             }
             Action::Edit => self.edit(term),
-            Action::Snippet(start, path, room) => {
-                let text = snippet::text(&path, room, || self.output(&path, room, term));
+            Action::Snippet(start, path, room, runs) => {
+                let text = snippet::text(&path, room, runs, || self.output(&path, room, term));
                 self.state.insert(start, text);
             }
             Action::Cancel => self.cancel(),
@@ -618,7 +636,7 @@ impl<'a> Ui<'a> {
                 let detail = match (self.next(&name), &history) {
                     (Err(error), _) => error.name().to_owned(),
                     (Ok((next, _)), Some(history)) => {
-                        let note = turn::note(&next, history);
+                        let note = turn::note(&next, history, &self.path);
                         let note = note.unwrap_or("keeps cache".into());
                         format!("{} · {note}", next.profile.model)
                     }
@@ -730,14 +748,19 @@ impl<'a> Ui<'a> {
     /// changes nothing, or there is no session yet.
     fn cache(&self, cfg: &Config) -> Option<String> {
         let history = session::history(&self.path, &cancel::CANCELLED).ok()?;
-        turn::note(cfg, &history)
+        turn::note(cfg, &history, &self.path)
     }
     /// What recording `reframe` does to this session, in words, priced at
     /// this profile's rates; `None` when it changes nothing.
     fn change(&self, reframe: &Reframe) -> Option<String> {
         let history = session::history(&self.path, &cancel::CANCELLED).ok()?;
         let frame = reframe.frame(&self.cfg, &history);
-        turn::change(&history, &frame, turn::rates(&self.cfg, &frame.model))
+        turn::change(
+            &history,
+            &frame,
+            turn::rates(&self.cfg, &frame.model),
+            &self.path,
+        )
     }
     /// This view wrote `range` of the log: following does not show it again.
     fn wrote(&mut self, range: std::ops::Range<u64>) {
@@ -1048,14 +1071,14 @@ impl<'a> Ui<'a> {
             let cwd = home(&cfg.cwd);
             (self.state).note(&format!(
                 "{new}session {} · {cwd}",
-                session_id(self.sessions, &path)
+                session::id(self.sessions, &path)
             ));
         }
         (self.cfg, self.path) = (cfg, path);
     }
     /// This session's id, as the startup line and the notes show it.
     fn id(&self) -> String {
-        session_id(self.sessions, &self.path)
+        session::id(self.sessions, &self.path)
     }
     /// Start a session here, optionally named, with this profile read anew.
     /// Nothing is written yet, so the name waits for the first turn, like
@@ -1219,8 +1242,7 @@ impl<'a> Ui<'a> {
         let file = Temp::new(text)?;
         let editor = program(&["VISUAL", "EDITOR"], "vi");
         self.lend(term, &editor, &file.0, "EditorFailed")?;
-        // Validated as UTF-8 by the bounded read.
-        Ok(String::from_utf8(crate::file::read(&file.0, limit)?).unwrap())
+        crate::file::read(&file.0, limit)
     }
 }
 
@@ -1687,7 +1709,10 @@ mod tests {
         assert_eq!(settings(&third)["name"], "planning");
         // The list, newest first, reads no history.
         let date = line::date(crate::clock::TEST_START_MS);
-        let (a, c) = (session_id(&sessions, &third), session_id(&sessions, &first));
+        let (a, c) = (
+            session::id(&sessions, &third),
+            session::id(&sessions, &first),
+        );
         assert_eq!(
             ui.list(":session"),
             [
@@ -2111,13 +2136,7 @@ mod tests {
             "e",
         ];
         let peer = Peer::start(replies.map(|r| text(&format!("{r} reply"))).to_vec());
-        fs::write(
-            tmp.path().join("compact.md"),
-            "Summarize for the fixture.\n",
-        )
-        .unwrap();
-        let extra = json!({"compact": ["compact.md"]});
-        let (config, sessions) = setup(tmp.path(), &peer.url, extra);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         assert_eq!(ui.enter(":rewind"), "NothingToRewind");
         assert!(ui.enter(":compact").contains("NothingToCompact"));
@@ -2144,7 +2163,7 @@ mod tests {
         assert_eq!(ui.state.prompt.text, "beta");
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
         ui.enter("gamma");
-        // Without text, `:compact` sends the configured compaction prompt.
+        // Without text, `:compact` sends the built-in compaction prompt.
         assert!(
             ui.enter(":compact")
                 .contains("compacted: 4 messages removed")
@@ -2154,7 +2173,7 @@ mod tests {
         ui.enter("epsilon");
         let requests: Vec<_> = peer.finish().iter().map(body).collect();
         assert!(requests[2].contains("alpha reply") && !requests[2].contains("beta"));
-        assert!(requests[3].contains("Summarize for the fixture."));
+        assert!(requests[3].contains("Replace the conversation above"));
         assert!(requests[4].contains("first summary") && !requests[4].contains("alpha"));
         // A compaction keeps only its prompt and the summary.
         let last = &requests[6];

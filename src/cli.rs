@@ -228,7 +228,7 @@ fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
     let bytes = match (invocation.get("prompt"), invocation.get("prompt-file")) {
         (Some(prompt), _) => prompt.as_bytes().to_vec(),
         (_, Some("-")) => file::read_all(std::io::stdin().lock(), limit)?,
-        (_, Some(path)) => file::read(Path::new(path), limit)?,
+        (_, Some(path)) => file::read(Path::new(path), limit)?.into_bytes(),
         _ => return Ok(None),
     };
     if bytes.len() > limit {
@@ -317,7 +317,12 @@ fn turn_once(
         &clock,
     )?;
     if !json {
-        output::text(out, &answer)?;
+        // Escaped only for a terminal: a pipe or file gets the reply's
+        // bytes, which no escape sequence can reach a screen through.
+        match std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            true => output::text(out, &answer)?,
+            false => out.write_all(answer.as_bytes())?,
+        }
         writeln!(out)?;
         out.flush()?;
         if outcome == Outcome::ApprovalRequired {
@@ -378,13 +383,11 @@ fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Re
     }
 }
 /// The UI's configuration for a new session. The newest readable session's
-/// last settings fill in: its profile when the config names no default, and
-/// its effort when none is given and the profile offers it.
+/// effort fills in when none is given and the profile offers it.
 fn start(path: &Path, paths: &Paths, invocation: &Invocation<'_>) -> Result<Config> {
     let newest = session::inventory(&paths.sessions, 16).ok();
     let last = newest.and_then(|list| list.entries.into_iter().find_map(|e| e.settings));
-    let remembered = last.as_ref().map(|settings| settings.profile.as_str());
-    let cfg = Config::start(path, invocation.get("profile"), remembered);
+    let cfg = Config::load(path, invocation.get("profile"));
     let mut cfg = apply(missing(cfg, path, invocation), invocation)?;
     if let Some(effort) = last.and_then(|settings| settings.effort)
         && invocation.get("effort").is_none()
@@ -672,16 +675,13 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     out.flush()?;
     Ok(0)
 }
-/// `init`: the default config and its prompt files; `--force` keeps a file
-/// that differs as `NAME.old`.
+/// `init`: the default config; `--force` keeps one that differs as
+/// `NAME.old`.
 fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let path = config_path(invocation)?;
-    let written = config::init(&path, invocation.has("force"))?;
-    for path in &written {
-        writeln!(out, "Wrote {}", path.display())?;
-    }
-    if written.is_empty() {
-        writeln!(out, "{} is the default already.", path.display())?;
+    match config::init(&path, invocation.has("force"))? {
+        true => writeln!(out, "Wrote {}", path.display())?,
+        false => writeln!(out, "{} is the default already.", path.display())?,
     }
     writeln!(out, "Next: check the profiles and their api_key_command.")?;
     out.flush()?;

@@ -10,7 +10,7 @@ into README, then delete the file. Never commit plans.
 ## Commands
 
 ```text
-CARGO_HOME="$PWD/.cargo-home" nix develop --offline --no-update-lock-file
+nix develop --offline --no-update-lock-file
 mk          # fmt-check, clippy, test: run before calling a change done
 mk fmt      # format
 ```
@@ -19,11 +19,9 @@ Use `mk` tasks from `Taskfile.lua`, not ad-hoc scripts. Never fetch, update
 locks, or install without approval. The user's shell is fish: wrap multi-step
 commands in `sh -c '...'`.
 
-The devshell does not build offline here, so `rustfmt` and `clippy` are
-missing. Put the store's `rustfmt-1.97.1` and `clippy-1.97.1` on `PATH` (and
-`rustc-1.97.1/lib` on `LD_LIBRARY_PATH`) beside the system cargo. A change is
-done when `mk` passes, or the note says which of fmt, clippy, and test could
-not run and why.
+The devshell has `rustfmt` and `clippy`; crates come from the default cargo
+home, which `mk fetch` filled. A change is done when `mk` passes, or the
+note says which of fmt, clippy, and test could not run and why.
 
 ## Rules
 

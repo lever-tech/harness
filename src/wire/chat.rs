@@ -1,5 +1,5 @@
 use super::{
-    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Request, Wire, bounded,
+    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Request, Wire, append, bounded,
 };
 use crate::{
     conversation::{self, Call, Function, Message, Replay, Role},
@@ -7,7 +7,6 @@ use crate::{
     json::{self, field, optional, present},
     media::{Media, Urls},
     sse,
-    text::append,
     usage::{Speed, Usage},
 };
 use serde_json::{Map, Value, json};

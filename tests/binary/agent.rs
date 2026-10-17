@@ -1,9 +1,9 @@
-mod support;
+use crate::support;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use support::{
-    Peer, assert_prefix_stable, body, call, chat, events, lh, records, response, responses, stream,
-    write,
+    Peer, assert_prefix_stable, body, call, chat, events, exited, lh, records, response, responses,
+    stream, write,
 };
 
 /// `lh run` of one prompt with JSON output.
@@ -33,8 +33,12 @@ fn configure(dir: &Path, mut config: Value) {
 }
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,
 /// or a plain command whose arguments do not chain, redirect, or expand.
+/// The built-in compaction prompt, for a config that sets no `compact`.
+const COMPACT: &str = include_str!("../../src/prompts/compact.md");
 fn allow() -> Value {
-    let commands = r"sh -c '[^']*'|(pwd|printf|true|echo|sleep|cat|exit)( [^;&|<>$`()\n]*)?";
+    // Commands may read a saved output: a rule sees it as `< "NAME"`.
+    let commands = r#"sh -c '[^']*'|(pwd|printf|true|echo|sleep|cat|exit)( [^;&|<>$`()
+]*)?( < "\w+")?"#;
     json!({"shell": {(commands): "allow"}})
 }
 #[test]
@@ -134,7 +138,7 @@ fn each_wire_executes_and_continues_with_recorded_output() {
                 &body["messages"].as_array().unwrap()[..],
             ),
         };
-        let instructions = include_str!("../src/prompts/instructions.md");
+        let instructions = include_str!("../../src/prompts/instructions.md");
         assert_eq!(system.as_str().unwrap(), instructions.trim_end());
         let text = |message: &Value| match &message["content"] {
             Value::Array(blocks) => blocks[0]["text"].clone(),
@@ -536,6 +540,31 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
     assert_eq!(result(3, "resumed"), "exit 0\n\nkept");
 }
 #[test]
+fn a_rule_sees_stdin_as_a_redirect() {
+    let shell = |index, id: &str, arguments: Value| {
+        let arguments = arguments.to_string();
+        json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":arguments}})
+    };
+    let calls = json!([
+        shell(0, "save", json!({"command":"printf x","output":"list"})),
+        shell(1, "plain", json!({"command":"cat"})),
+        shell(2, "fed", json!({"command":"cat","input":"list"})),
+    ]);
+    let safe = "(printf|cat)( [^;&|<>$`()\\n]*)?";
+    let (tmp, peer) = fixture(
+        vec![response(&chat(Some(calls))), response(&chat(None))],
+        json!({"policy":{"shell":{safe:"allow", "cat < \"list\"":"deny"}}}),
+    );
+    support::succeeded(&run(tmp.path(), "go"));
+    peer.finish();
+    let policies: Vec<_> = (support::records(&tmp.path().join("session/conversation.jsonl")))
+        .into_iter()
+        .filter(|record| record["type"] == "policy")
+        .map(|record| record["decision"].clone())
+        .collect();
+    assert_eq!(policies, [json!("allow"), json!("allow"), json!("deny")]);
+}
+#[test]
 fn descriptions_off_drops_the_field_from_the_tool_schema() {
     let (tmp, peer) = fixture(
         vec![
@@ -868,8 +897,9 @@ fn command_environment_excludes_selected_and_known_secrets() {
         fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
         b"||||||"
     );
-    // The key command runs where tool calls do.
-    assert!(tmp.path().join("sub/key-cwd").is_file());
+    // The key command runs in the config's directory, never the project's.
+    assert!(tmp.path().join("key-cwd").is_file());
+    assert!(!tmp.path().join("sub/key-cwd").exists());
     let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
     assert!(!log.contains("synthetic-selected") && !log.contains("synthetic-known"));
     assert!(peer.finish()[0].head.contains("Bearer synthetic-selected"));
@@ -943,7 +973,7 @@ fn an_old_or_empty_environment_fails_to_load() {
         (
             "shell",
             json!("/bin/sh"),
-            "lh: RemovedField\n  replaced by: environment\n",
+            "lh: InvalidJson: unknown field `shell`",
         ),
         ("environment", json!([]), "lh: InvalidJson: InvalidArgv"),
     ] {
@@ -992,12 +1022,7 @@ fn proxy_variables_count_only_with_proxy_env() {
 
 #[test]
 fn observed_cancellation_stops_batch_and_records_remaining_calls() {
-    use std::{
-        io::Read,
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{io::Read, process::Stdio, thread};
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
         response(&chat(Some(json!([
@@ -1026,11 +1051,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
         stdout.read_to_end(&mut bytes).unwrap();
         bytes
     });
-    let deadline = Instant::now() + support::HANG;
-    while !tmp.path().join("ready").exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    let ready = tmp.path().join("ready").exists();
+    let ready = support::until(|| tmp.path().join("ready").exists());
     let competing = run_in(tmp.path());
     assert_eq!(competing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&competing.stderr).contains("SessionBusy"));
@@ -1038,17 +1059,10 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     let signaled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(signaled, 0);
     // Startup and the competing-writer probe must not consume the cleanup budget.
-    let deadline = Instant::now() + support::HANG;
-    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    if child.try_wait().unwrap().is_none() {
-        let _ = child.kill();
-    }
-    let status = child.wait().unwrap();
+    let code = exited(&mut child);
     reader.join().unwrap();
     assert!(ready, "fixture command never started");
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(code, Some(130));
     assert!(!tmp.path().join("marker").exists());
     let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
     assert!(log.contains(r#""status":"cancelled""#));
@@ -1082,14 +1096,7 @@ fn broken_required_output_is_not_success() {
 
 #[test]
 fn unread_stdout_pipe_does_not_prevent_cancellation() {
-    use std::{
-        io::Write,
-        net::TcpListener,
-        process::Stdio,
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{io::Write, net::TcpListener, process::Stdio, sync::mpsc, thread, time::Duration};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (received, receipt) = mpsc::channel();
@@ -1124,17 +1131,10 @@ fn unread_stdout_pipe_does_not_prevent_cancellation() {
     // SAFETY: only this exact, unreaped fixture child is signaled.
     let signaled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(signaled, 0);
-    let deadline = Instant::now() + support::HANG;
-    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-    if child.try_wait().unwrap().is_none() {
-        let _ = child.kill();
-    }
-    let status = child.wait().unwrap();
+    let code = exited(&mut child);
     drop(child.stdout.take());
     serving.join().unwrap();
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(code, Some(130));
     assert!(logged(tmp.path()).contains("Cancelled"));
 }
 
@@ -1295,17 +1295,6 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
             ]
         ]
     );
-    // A snippet named like a prompt the file does not set once replaced it:
-    // it is refused, not quietly ignored.
-    fs::create_dir(tmp.path().join("snips")).unwrap();
-    fs::write(tmp.path().join("snips/compact"), "text").unwrap();
-    changed["snippets"] = json!(["snips"]);
-    write(&tmp.path().join("config"), &changed);
-    let result = support::output(lh(tmp.path()).args(turn("config", "./other", "next")));
-    assert_eq!(result.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("PromptSnippet"), "{stderr}");
-    assert!(!tmp.path().join("other/conversation.jsonl").exists());
     let requests = peer.finish();
     let bodies: Vec<Value> = (requests.iter())
         .map(|r| serde_json::from_slice(&r.body).unwrap())
@@ -1372,6 +1361,37 @@ fn another_model_drops_reasoning_only_where_the_wire_checks_the_model() {
             .collect();
         assert_eq!(unsent, [0, drops as u64], "{wire}");
     }
+}
+
+#[test]
+fn new_instructions_say_they_drop_claudes_thinking() {
+    let tmp = support::tempdir();
+    let wire = "anthropic_messages";
+    let peer = Peer::start((0..2).map(|_| response(&stream(wire, None))).collect());
+    let config = support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
+        "allow_http":true,"wire":wire,"max_tokens":64}));
+    write(&tmp.path().join("config"), &config);
+    support::succeeded(&run_in(tmp.path()));
+    // Thinking goes back only while the prefix before it, the system
+    // message included, is the same: the note says so before it applies.
+    fs::write(tmp.path().join("rules.md"), "new rules").unwrap();
+    let mut changed = config.clone();
+    changed["instructions"] = json!(["rules.md"]);
+    write(&tmp.path().join("config"), &changed);
+    let applied = support::output(
+        lh(tmp.path())
+            .args(turn("config", "./session", "applied"))
+            .args(["--profile", "fixture"]),
+    );
+    support::succeeded(&applied);
+    let stderr = String::from_utf8_lossy(&applied.stderr);
+    assert!(stderr.contains("; drops reasoning"), "{stderr}");
+    peer.finish();
+    let unsent: Vec<_> = (records(&tmp.path().join("session/conversation.jsonl")).iter())
+        .filter(|r| r["type"] == "attempt")
+        .map(|r| r["unsent_thinking"].as_u64().unwrap_or(0))
+        .collect();
+    assert_eq!(unsent, [0, 1]);
 }
 
 #[test]
@@ -1473,7 +1493,7 @@ fn a_changed_working_directory_continues_the_session() {
 
 #[test]
 fn damaged_history_is_never_repaired_or_executed() {
-    for damage in ["interior", "wrong_result_id", "policy", "missing_artifact"] {
+    for damage in ["interior", "wrong_result_id", "policy"] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(
@@ -1506,9 +1526,6 @@ fn damaged_history_is_never_repaired_or_executed() {
             "policy" => {
                 values.iter_mut().find(|r| r["type"] == "policy").unwrap()["command"] =
                     "different".into();
-            }
-            "missing_artifact" => {
-                fs::remove_file(tmp.path().join("session/tool-0.bin")).unwrap();
             }
             _ => {}
         }
@@ -1878,7 +1895,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":endpoint,"model":"fixture",
-                "allow_http":true,"policy":allow(),"idle_timeout_ms":300,"retry_max":0}),
+                "allow_http":true,"policy":allow(),"idle_timeout_s":1,"retry_max":0}),
         );
         let mut child = lh(tmp.path())
             .args(turn("config", "./session", "next message"))
@@ -1902,12 +1919,12 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         if stall {
             socket.write_all(piece.as_bytes()).unwrap();
             support::until_closed(&mut socket, || {
-                support::advance(tmp.path(), Duration::from_millis(400));
+                support::advance(tmp.path(), Duration::from_millis(1100));
             });
         } else {
             // Each gap is under the idle limit; all of them are far over it.
             for _ in 0..pieces {
-                support::advance(tmp.path(), Duration::from_millis(200));
+                support::advance(tmp.path(), Duration::from_millis(700));
                 socket.write_all(piece.as_bytes()).unwrap();
                 // The next gap starts once this piece is through.
                 let text = |line: &str| line.contains(r#""type":"text""#);
@@ -2283,7 +2300,7 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
 }
 
 /// A provider's wait after 429 or 5xx: a retry waits at least that long, and
-/// a wait longer than `retry_max_ms` fails at once, naming it.
+/// a wait longer than the longest retry delay, 8s, fails at once, naming it.
 #[test]
 fn a_provider_wait_is_kept_or_ends_the_call() {
     let busy = |status: &str, wait: u64| {
@@ -2441,6 +2458,7 @@ fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary(
             answer(wire, "after the compaction"),
             answer(wire, "second answer"),
         ];
+        // The config's own prompts replace the built-in ones.
         let extra = json!({"wire":wire,"compact":["snips/compact"],"resume":["snips/resume"],"compact_threshold":100});
         let (tmp, peer) = fixture(replies, extra);
         fs::create_dir(tmp.path().join("snips")).unwrap();
@@ -2521,7 +2539,7 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
     // Without a `compact` snippet the built-in prompt is sent; the failure left the
     // conversation as it was.
     let prompt = sent(wire, &requests[1]).pop().unwrap().1;
-    assert_eq!(prompt, include_str!("../src/prompts/compact.md"));
+    assert_eq!(prompt, include_str!("../../src/prompts/compact.md"));
     let after = String::from_utf8_lossy(&requests[2].body).into_owned();
     assert!(after.contains("tool-output"), "{after}");
     assert!(!after.contains("The context is nearly full"), "{after}");
@@ -2765,11 +2783,8 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
             answer(wire, "the summary"),
             answer(wire, "second answer"),
         ];
-        let extra = json!({"wire":wire,"compact":["snips/compact"],"resume":["snips/resume"],"compact_threshold":100});
+        let extra = json!({"wire":wire,"compact_threshold":100});
         let (tmp, peer) = fixture(replies, extra);
-        fs::create_dir(tmp.path().join("snips")).unwrap();
-        fs::write(tmp.path().join("snips/compact"), "Summarize.").unwrap();
-        fs::write(tmp.path().join("snips/resume"), "Go on.").unwrap();
         let first = run(tmp.path(), "first");
         support::succeeded(&first);
         assert_eq!(
@@ -2794,11 +2809,11 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
         // summary prompt; the user's second prompt follows the edit.
         assert_eq!(
             sent(wire, &requests[1]).last().unwrap(),
-            &("user".into(), "Summarize.".into()),
+            &("user".into(), COMPACT.into()),
             "{wire}"
         );
         let mut expected = sent(wire, &requests[0])[..1].to_vec();
-        expected.push(("user".into(), "Summarize.".into()));
+        expected.push(("user".into(), COMPACT.into()));
         expected.push(("assistant".into(), "the summary".into()));
         expected.push(("user".into(), "second".into()));
         assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
@@ -2977,7 +2992,7 @@ fn gone(pid: libc::pid_t) -> bool {
 /// children, and each talks to its own peer. `lead` and `worker` add fields
 /// to each profile.
 fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value)) {
-    let mut config = json!({"default":"lead","allow_http":true,"retry_base_ms":1,
+    let mut config = json!({"default":"lead","allow_http":true,
         "policy":{"shell":"allow","agent":"allow"},
         "profiles":{
             "lead":{"endpoint":lead.url,"model":"lead-model","agents":["worker"]},
@@ -3000,20 +3015,7 @@ fn hold(dir: &Path) -> String {
 }
 /// Wait, up to the hang bound, until `done`.
 fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + support::HANG;
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "{what} never came");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-/// The exit code of `child`, waiting up to the hang bound.
-fn exited(child: &mut std::process::Child) -> Option<i32> {
-    let deadline = std::time::Instant::now() + support::HANG;
-    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let _ = child.kill();
-    child.wait().unwrap().code()
+    assert!(support::until(done), "{what} never came");
 }
 /// `lh run` of one prompt in `dir`, started and left running.
 fn spawned(dir: &Path, prompt: &str) -> std::process::Child {
@@ -3457,7 +3459,7 @@ fn mcp_lists_and_describes_freely_and_every_call_asks() {
         let tmp = support::tempdir();
         let log = tmp.path().join("mcp.log");
         let clock = support::clock(tmp.path());
-        let command = support::mcp_command("mcp_server", &log, &clock, "2025-06-18");
+        let command = support::mcp_command("agent::mcp_server", &log, &clock, "2025-06-18");
         let mcp = |index, id, arguments| tool_call(index, id, "mcp", arguments);
         let first = json!([
             mcp(0, "list", json!({"server":"fake","output":"tools"})),
@@ -3565,7 +3567,7 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
     let tmp = support::tempdir();
     let log = tmp.path().join("mcp.log");
     let clock = support::clock(tmp.path());
-    let command = support::mcp_command("mcp_server", &log, &clock, "2025-06-18");
+    let command = support::mcp_command("agent::mcp_server", &log, &clock, "2025-06-18");
     let mcp = |index, id, arguments| tool_call(index, id, "mcp", arguments);
     let call = |tool: &str| json!({"server":"fake","tool":tool,"arguments":{}});
     let first = json!([
@@ -3687,7 +3689,7 @@ fn mcp_tools_says_what_each_profile_does_with_each_tool() {
     let command = ["/bin/sh", "-c", &note, "sh"].map(String::from).into_iter();
     let command: Vec<_> = command
         .chain(support::mcp_command(
-            "mcp_server",
+            "agent::mcp_server",
             &log,
             &clock,
             "2025-06-18",
@@ -3749,7 +3751,7 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     let tmp = support::tempdir();
     let log = tmp.path().join("mcp.log");
     let clock = support::clock(tmp.path());
-    let command = support::mcp_command("mcp_server", &log, &clock, "2025-06-18");
+    let command = support::mcp_command("agent::mcp_server", &log, &clock, "2025-06-18");
     let echo = json!({"server":"fake","tool":"echo","arguments":{},"timeout_s":30});
     let peer = Peer::start(vec![
         response(&chat(Some(json!([tool_call(0, "echo", "mcp", echo)])))),
@@ -3768,7 +3770,10 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     support::succeeded(&support::output(lh.args(turn("config", "./session", "go"))));
     let requests = peer.finish();
     let result = tool_result(&requests[1], "echo");
-    assert!(result.starts_with("timed out"), "{result}");
+    // The limit passes during the second page or once it is in: the clock
+    // moves before the page arrives, so either may be seen first.
+    let listing = result.contains("did not list its tools within 30s");
+    assert!(result.starts_with("timed out") || listing, "{result}");
     // So the call never went out.
     let seen = fs::read_to_string(&log).unwrap();
     assert!(seen.contains(r#""method":"tools/list""#), "{seen}");

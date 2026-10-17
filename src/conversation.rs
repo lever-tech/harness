@@ -1064,6 +1064,16 @@ pub fn used(messages: &[Message], tool: &str) -> bool {
     calls.into_iter().any(|call| call.function.name == tool)
 }
 
+/// The file that keeps the full output of tool call `index`.
+pub fn artifact(index: usize) -> String {
+    format!("tool-{index}.bin")
+}
+pub fn artifact_index(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix("tool-")?.strip_suffix(".bin")?;
+    let index: usize = digits.parse().ok()?;
+    (index < usize::MAX && digits == index.to_string()).then_some(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
