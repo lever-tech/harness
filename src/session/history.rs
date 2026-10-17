@@ -1,7 +1,8 @@
 //! The conversation a log holds, and the records that change it. Every
 //! record is checked against the history before it, so a log either loads
 //! whole or not at all.
-use super::{Header, artifact, artifact_index};
+use super::Header;
+use crate::conversation::{artifact, artifact_index};
 use crate::{
     config::{endpoint_url, valid_name},
     conversation::{

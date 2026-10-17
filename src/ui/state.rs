@@ -1,12 +1,15 @@
 //! Pure UI state: the prompt, `:` commands, and the lines a turn adds to the
 //! scrollback. Nothing here touches the terminal.
+mod ask;
+mod transcript;
+
 use super::{
     command::{Command, entries, parse, usages},
     input::{Code, Input, Key},
     line::{Line, Style, clip, layout, plural, safe, tokens},
     pick::{Item, Kind, Pick},
     prompt::{INPUT_LIMIT, Prompt, clean},
-    snippet,
+    snippet::{self, Found},
     width::columns,
 };
 use crate::{
@@ -15,7 +18,6 @@ use crate::{
     error::{Error, Fact, Result},
     policy::Approval,
     session::{History, Record},
-    text::Choice,
     turn::{Event, Outcome, Request},
     usage::{Rate, UsageTotal},
 };
@@ -46,7 +48,7 @@ pub enum Action {
     Edit,
     /// Replace the `$` word from this start to the cursor with the snippet
     /// at this path, in at most this many bytes.
-    Snippet(usize, PathBuf, usize),
+    Snippet(usize, PathBuf, usize, bool),
     Cancel,
     Quit,
 }
@@ -293,7 +295,8 @@ impl State {
                 } else if prompt.text.is_empty() {
                     Action::Quit
                 } else {
-                    prompt.clear();
+                    // The draft goes to the sent prompts: Up brings it back.
+                    prompt.replace(String::new());
                     Action::None
                 };
             }
@@ -324,13 +327,13 @@ impl State {
         match snippet::complete(rest, &self.meta) {
             Ok(None) => {}
             Err(error) => self.fail(&error),
-            Ok(Some(Choice::One(_, path))) => {
+            Ok(Some(Found::One { path, runs })) => {
                 // Room for the replacement: what the prompt has free, plus
                 // the word it takes away.
                 let free = INPUT_LIMIT.saturating_sub(prompt.text.len());
-                return Action::Snippet(start, path, free + (prompt.cursor - start));
+                return Action::Snippet(start, path, free + (prompt.cursor - start), runs);
             }
-            Ok(Some(Choice::Many(..))) if list => {
+            Ok(Some(Found::Many)) if list => {
                 let head = prompt.text[..=start].to_owned();
                 let names = snippet::names(&self.meta);
                 let items = (names.into_iter())
@@ -343,7 +346,7 @@ impl State {
                     .collect();
                 self.pick = Some(Pick::new(Kind::Snippet, &head, items, rest));
             }
-            Ok(Some(Choice::Many(..))) => {}
+            Ok(Some(Found::Many)) => {}
         }
         Action::None
     }
@@ -590,514 +593,6 @@ impl State {
         if cut {
             self.message = "InputLimit".into();
         }
-    }
-    /// Streamed text is printed a whole line at a time, so the terminal wraps
-    /// it and re-wraps it on resize. The unfinished line stays live. Blank
-    /// lines at the start and end of a block are dropped, and runs of them
-    /// kept as one.
-    fn stream(&mut self, style: Style, text: &str) {
-        if style != self.stream_style {
-            self.flush();
-            self.stream_style = style;
-        }
-        for (index, part) in text.split('\n').enumerate() {
-            if index > 0 {
-                let line = std::mem::take(&mut self.stream);
-                self.line(line);
-            }
-            self.stream.push_str(&safe(part));
-        }
-    }
-    fn line(&mut self, text: String) {
-        if text.trim().is_empty() {
-            self.blank |= self.begun;
-            return;
-        }
-        if std::mem::take(&mut self.blank) {
-            self.out.push(Line(Vec::new()));
-        }
-        self.begun = true;
-        self.out.push(Line::raw(self.stream_style, text));
-    }
-    fn flush(&mut self) {
-        let text = std::mem::take(&mut self.stream);
-        self.line(text);
-        (self.begun, self.blank) = (false, false);
-    }
-    /// Reasoning streams in: the activity says so, and the trace stays in
-    /// the log, for the editor, never on the screen.
-    fn think(&mut self) {
-        if !self.streamed {
-            self.activity = Some(if self.compacting {
-                self.working()
-            } else {
-                "thinking"
-            });
-        }
-    }
-    fn message(&mut self, message: &Message) {
-        match message.role {
-            Role::System => {}
-            // As `:compact` shows it: a turn that starts with the note.
-            Role::User if message.prompt == Some(conversation::Prompt::Compact) => {
-                self.gap();
-                self.note(COMPACTING)
-            }
-            Role::User if message.prompt == Some(conversation::Prompt::Resume) => {
-                self.gap();
-                self.note(RESUMING)
-            }
-            Role::User => self.user(message.content.as_deref().unwrap_or("")),
-            Role::Assistant => {
-                let replayed = !self.streamed;
-                if let Some(text) = message.content.as_deref().filter(|_| replayed) {
-                    self.stream(Style::Plain, text);
-                }
-                self.flush();
-                self.streamed = false;
-                for call in &message.tool_calls {
-                    let mut shown = Call {
-                        id: call.id.clone(),
-                        description: String::new(),
-                        command: "?".into(),
-                        input: None,
-                        output: None,
-                        view: false,
-                        tool: "shell",
-                        since: self.clock.now(),
-                    };
-                    match call.tool(true, true, true) {
-                        Ok(Tool::Shell(a)) => {
-                            (shown.command, shown.description) = (a.command, a.description);
-                            (shown.input, shown.output, shown.view) = (a.input, a.output, a.view);
-                        }
-                        Ok(Tool::Mcp(a)) => {
-                            shown.command = conversation::mcp_text(&a);
-                            (shown.description, shown.output) = (a.description, a.output);
-                            shown.tool = "mcp";
-                        }
-                        Ok(Tool::Agent(a)) => {
-                            shown.command = conversation::agent_text(&a.action);
-                            (shown.description, shown.output) = (a.description, a.output);
-                            shown.tool = "agent";
-                        }
-                        Err(_) => {}
-                    }
-                    self.calls.push(shown);
-                }
-            }
-            Role::Tool => {
-                let index = self
-                    .calls
-                    .iter()
-                    .position(|call| Some(&call.id) == message.tool_call_id.as_ref());
-                let call = index.map(|i| self.calls.remove(i)).unwrap_or(Call {
-                    id: String::new(),
-                    description: String::new(),
-                    command: "?".into(),
-                    input: None,
-                    output: None,
-                    view: false,
-                    tool: "shell",
-                    since: self.clock.now(),
-                });
-                self.result(&call, message);
-            }
-        }
-    }
-    /// A finished call: `$`, then the model's description or the command,
-    /// then metadata, all in secondary. The output itself stays in the file
-    /// and is never printed. A status other than success needs attention.
-    fn result(&mut self, call: &Call, message: &Message) {
-        let result = message.result.as_ref();
-        let fine = result.is_some_and(|r| match r.status {
-            conversation::Status::Exited => r.exit_code == Some(0),
-            conversation::Status::Edited => true,
-            _ => false,
-        });
-        // Success is quiet: only another exit code is shown.
-        let exited = result.is_some_and(|r| r.status == conversation::Status::Exited);
-        let style = if fine {
-            Style::Secondary
-        } else {
-            Style::Accent
-        };
-        // The text is a headline and notes, a blank line, then the output.
-        let mut note: Vec<(Style, String)> = Vec::new();
-        note.extend(
-            result
-                .map(|r| (style, safe(&r.headline())))
-                .filter(|_| !(fine && exited)),
-        );
-        // A view call's file, or why it has none.
-        note.extend(
-            message
-                .files
-                .iter()
-                .map(|file| (Style::Secondary, safe(&file.label()))),
-        );
-        if let Some(why) = result
-            .and_then(|r| r.error.as_deref())
-            .filter(|_| fine && exited)
-        {
-            note.push((Style::Accent, safe(&format!("no file: {why}"))));
-        }
-        // A call under a tenth of a second shows no time; the record keeps it.
-        if let Some(ms) = result.and_then(|r| r.elapsed_ms).filter(|ms| *ms >= 100) {
-            note.push((Style::Secondary, duration(Duration::from_millis(ms), true)));
-        }
-        let note = (!note.is_empty()).then(|| {
-            let mut line = Line::raw(Style::Secondary, "  ".into());
-            line.0.extend(Line::parts(note).0);
-            line
-        });
-        self.out.push(self.call(call, note));
-    }
-    /// The call's line, in secondary: `$`, the tool's name unless it is the
-    /// shell, then the text the mode shows -- the model's description, else
-    /// the command's first line, with ` …` when it goes on -- then `note`.
-    /// The text gives way so the note fits.
-    fn call(&self, call: &Call, note: Option<Line>) -> Line {
-        let mut text = match call.tool {
-            "shell" => String::new(),
-            tool => format!("{tool} "),
-        };
-        if self.meta.described && !call.description.is_empty() {
-            text.push_str(&call.description);
-        } else {
-            // A literal command, or a call recorded before descriptions
-            // existed: its first line only.
-            text.push_str(call.command.lines().next().unwrap_or(""));
-            if call.command.contains('\n') {
-                text.push_str(" …");
-            }
-        }
-        let text = safe(&text);
-        let width = self.limit();
-        let note_width = note.as_ref().map_or(0, |note| columns(&note.text()));
-        let room = width.saturating_sub(3 + note_width);
-        let text = clip(&text, room.max(1));
-        let mut line = Line::raw(Style::Secondary, format!("$ {text}"));
-        line.0.extend(note.into_iter().flat_map(|note| note.0));
-        line.clip(width)
-    }
-    /// A prompt waiting for the turn's next pause: its first line in secondary.
-    fn waiting(&self, text: &str) -> Line {
-        let mut first = text.lines().next().unwrap_or("").to_owned();
-        if text.contains('\n') {
-            first.push_str(" …");
-        }
-        Line::raw(Style::Secondary, "» ".into())
-            .and(Style::Secondary, safe(&first))
-            .clip(self.limit())
-    }
-    /// The activity while a turn makes progress.
-    fn working(&self) -> &'static str {
-        if self.compacting {
-            "compacting"
-        } else {
-            "working"
-        }
-    }
-    pub fn update(&mut self, event: Event) {
-        match event {
-            Event::Record(record) => self.record_event(record),
-            Event::Text { content } => {
-                self.activity = Some(self.working());
-                self.streamed = true;
-                self.stream(Style::Plain, &content);
-            }
-            Event::Reasoning { .. } => self.think(),
-            Event::Warning { content } => self.message = safe(&content),
-            Event::Dropped => {
-                self.flush();
-                self.streamed = false;
-                self.note("dropped: the retry starts over");
-            }
-            Event::Compacting => {
-                self.flush();
-                self.compacting = true;
-                self.activity = Some(self.working());
-                self.note(COMPACTING);
-            }
-            Event::Compacted { removed, failure } => {
-                self.flush();
-                self.compacting = false;
-                self.activity = Some(self.working());
-                match failure.error {
-                    None => {
-                        self.usage.last = None;
-                        let messages = plural(removed, "message");
-                        self.note(&format!("compacted: {messages} removed"));
-                    }
-                    Some(error) => {
-                        self.alert(&format!("compaction failed: {error}; nothing changed"));
-                        if let Some(detail) = &failure.detail {
-                            self.note(detail);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    /// A record, as the turn appends it or as a replay reads it back: both
-    /// fold usage the same way, so a resumed session shows its times, speed,
-    /// and cost.
-    fn record_event(&mut self, record: Record) {
-        let live = !self.replaying;
-        match record {
-            Record::Started { .. } => {
-                self.turn = UsageTotal::default();
-                if live {
-                    self.activity = Some(self.working());
-                }
-            }
-            Record::Attempt(attempt) => {
-                attempt.count(&mut self.usage);
-                attempt.count(&mut self.turn);
-                match live {
-                    true => self.unsent(attempt.unsent_thinking),
-                    false => self.unsent = attempt.unsent_thinking,
-                }
-                if live && attempt.retry_ms.is_some() {
-                    self.activity = Some("retrying");
-                    self.message = attempt.error.unwrap_or("retry".into());
-                }
-            }
-            Record::Message { message } => {
-                let prompt = message.role == Role::User && message.prompt.is_some();
-                if live && message.typed() {
-                    let text = message.content.as_deref().unwrap_or("");
-                    self.sent.take_if(|sent| sent == text);
-                    self.entered(text);
-                } else if !(live && prompt) {
-                    // Live, a compaction says so itself; a resume prompt is
-                    // the harness's, not the user's.
-                    self.message(&message);
-                }
-            }
-            Record::Edit { .. } if !live => {
-                self.flush();
-                self.calls.clear();
-                self.usage.last = None;
-                self.note("edited");
-            }
-            Record::Done {
-                outcome,
-                error,
-                detail,
-                ms,
-                ..
-            } => {
-                self.flush();
-                self.end(outcome, error.as_deref(), ms);
-                if let Some(detail) = detail.filter(|_| !live) {
-                    self.note(&detail);
-                }
-            }
-            Record::Edit { .. }
-            | Record::Policy(_)
-            | Record::Settings(_)
-            | Record::Frame(_)
-            | Record::Child { .. } => {}
-        }
-    }
-    /// Ask about the full, escaped request above the prompt, at `now`, with
-    /// `why`, the policy rule that asks; the answer goes to `reply`. A
-    /// `child`'s request is labeled with its name. While another waits, it
-    /// waits its turn.
-    pub fn ask(
-        &mut self,
-        request: &Request,
-        child: Option<&str>,
-        why: &str,
-        reply: SyncSender<Approval>,
-        now: Instant,
-    ) {
-        let escaped = |bytes: &[u8]| bytes.escape_ascii().to_string();
-        let (id, command, details) = match request {
-            Request::Shell(request) => {
-                let timeout = Duration::from_secs(request.timeout_s.into());
-                let environment = &request.environment;
-                let argv: Vec<_> = (std::iter::once(environment.program.to_string_lossy()))
-                    .chain(environment.args.iter().map(Into::into))
-                    .map(|word| crate::ui::quote(&escaped(word.as_bytes())))
-                    .collect();
-                let details = format!(
-                    "environment {} · timeout {}{}{}",
-                    argv.join(" "),
-                    duration(timeout, false),
-                    (request.input.as_ref())
-                        .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
-                        .unwrap_or_default(),
-                    if request.view {
-                        " · view: stdout goes to the model as a file"
-                    } else {
-                        ""
-                    },
-                );
-                (
-                    &request.tool_call_id,
-                    escaped(request.command.as_bytes()),
-                    details,
-                )
-            }
-            Request::Mcp(request) => {
-                // The server and tool, then the arguments, one JSON line
-                // per row: escaped as a command is, but not joined.
-                let tool = request.tool.as_deref().unwrap_or_default();
-                let mut command = format!("{} {tool}", request.server);
-                let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
-                let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
-                for line in pretty.lines() {
-                    command = command + "\n" + &escaped(line.as_bytes());
-                }
-                let timeout = Duration::from_secs(request.timeout_s.into());
-                let program = std::iter::once(request.program.as_os_str().as_encoded_bytes())
-                    .chain(request.args.iter().map(|arg| arg.as_bytes()))
-                    .map(escaped)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let details = format!(
-                    "MCP server {}: {program} · timeout {}",
-                    request.server,
-                    duration(timeout, false)
-                );
-                (&request.tool_call_id, command, details)
-            }
-            Request::Agent(request) => {
-                // The child and its profile, then the prompt it gets.
-                let mut command = conversation::agent_text(&request.action);
-                if let conversation::AgentAction::Send {
-                    name,
-                    profile,
-                    prompt,
-                    ..
-                } = &request.action
-                {
-                    let profile = profile.as_deref().unwrap_or_default();
-                    command = format!("agent {name} ({profile})");
-                    for line in prompt.lines() {
-                        command = command + "\n" + &escaped(line.as_bytes());
-                    }
-                }
-                let details = "a child: it runs its own turns with its profile's policy".into();
-                (&request.tool_call_id, command, details)
-            }
-        };
-        let label = child.map_or(String::new(), |child| format!("child {} · ", safe(child)));
-        let ask = Ask {
-            id: id.clone(),
-            child: child.map(str::to_owned),
-            command,
-            details: format!("{label}{details}\n{}", crate::text::escape(why, &[])),
-            live: true,
-            reply,
-            ready: now + GUARD,
-        };
-        self.asking.push_back(ask);
-        if self.asking.len() == 1 {
-            self.show(now);
-        }
-        if self.meta.notify {
-            self.notify();
-        }
-    }
-    /// Show the first call that waits, from `now`.
-    fn show(&mut self, now: Instant) {
-        self.flush();
-        let Some(ask) = self.asking.front() else {
-            return;
-        };
-        let rows = self.request(ask);
-        // With the answer keys and the status line. One taller than half the
-        // terminal goes to the scrollback, so all of it stays in view.
-        let tall = rows.len() + 2 > self.height / 2;
-        if tall {
-            self.out.extend(rows);
-        }
-        let ask = self.asking.front_mut().unwrap();
-        (ask.live, ask.ready) = (!tall, now + GUARD);
-    }
-    /// The bell, then a desktop notification (OSC 777) that names the
-    /// session, never the command: notification centers keep what they
-    /// show, and a command can hold a secret. tmux passes the notification
-    /// on only wrapped, with `allow-passthrough on`; the bell goes as it is.
-    fn notify(&mut self) {
-        let session = self.meta.name.as_deref().unwrap_or(&self.meta.id);
-        // A `;` would end the body's field early.
-        let osc = format!(
-            "\x1b]777;notify;lh;approval waiting ({})\x07",
-            safe(session).replace(';', ",")
-        );
-        self.notification.push('\x07');
-        match self.meta.tmux {
-            true => {
-                let doubled = osc.replace('\x1b', "\x1b\x1b");
-                self.notification += &format!("\x1bPtmux;{doubled}\x1b\\");
-            }
-            false => self.notification += &osc,
-        }
-    }
-    /// `? command` and its details, wrapped to the width.
-    fn request(&self, ask: &Ask) -> Vec<Line> {
-        let width = self.limit();
-        let (command, _, _) = layout(&ask.command, "? ", width, 0);
-        let details = (ask.details.lines()).flat_map(|line| layout(line, "  ", width, 0).0);
-        let mut rows: Vec<Line> = (command.into_iter().enumerate())
-            .map(|(index, text)| match index {
-                0 => Line::raw(Style::Accent, "? ".into()).and(Style::Plain, text[2..].into()),
-                _ => Line::raw(Style::Plain, text),
-            })
-            .collect();
-        rows.extend(
-            details
-                .into_iter()
-                .map(|text| Line::raw(Style::Secondary, text)),
-        );
-        rows
-    }
-    pub fn asking(&self) -> bool {
-        !self.asking.is_empty()
-    }
-    /// What `input`, read at `now`, does to the call waiting: y or n answer
-    /// it, Esc and Ctrl-C cancel the turn, Ctrl-D quits. Any other input,
-    /// pasted text included, restarts the guard.
-    pub fn answer(&mut self, input: &Input, now: Instant) -> Result<Action> {
-        let Some(ask) = self.asking.front_mut() else {
-            return Ok(Action::None);
-        };
-        let mut choice = None;
-        if let Input::Key(key) = input {
-            let control = key.control;
-            let ready = !control && !key.alt && now >= ask.ready;
-            match key.code {
-                Code::Char('d') if control => return Ok(Action::Quit),
-                Code::Char('c') if control => return Ok(Action::Cancel),
-                Code::Esc => return Ok(Action::Cancel),
-                Code::Char('y') if ready => choice = Some(Approval::AllowOnce),
-                Code::Char('n') if ready => choice = Some(Approval::Deny),
-                _ => {}
-            }
-        }
-        let Some(choice) = choice else {
-            ask.ready = now + GUARD;
-            return Ok(Action::None);
-        };
-        let sent = ask.reply.try_send(choice);
-        let child = self.asking.pop_front().and_then(|ask| ask.child);
-        self.show(now);
-        match sent {
-            // A child stopped since it asked: nothing waits for the answer.
-            Err(TrySendError::Disconnected(_)) if child.is_some() => Ok(Action::None),
-            Err(_) => Err(Error::new("ApprovalClosed")),
-            Ok(()) => Ok(Action::None),
-        }
-    }
-    /// The questions are gone once the turn stops; the calls' results show
-    /// what happened. Dropping their replies refuses calls not answered.
-    pub fn answered(&mut self) {
-        self.asking.clear();
     }
     /// The line that ends a turn: how long it took, its tokens, speed, and
     /// cost, and how it failed if it did.
@@ -1477,7 +972,7 @@ mod tests {
         assert_eq!(press(&mut ui, "hello\r"), Action::Send("hello".into()));
         assert_eq!(ui.prompt.text, "");
         assert_eq!(press(&mut ui, "   \r"), Action::None);
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         ui.key(Key::new(Code::Up));
         assert_eq!(ui.prompt.text, "hello");
         ui.key(Key::new(Code::Down));
@@ -1581,33 +1076,16 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_z_and_ctrl_shift_z_take_back_a_change_and_put_it_back() {
+    fn ctrl_c_clears_the_prompt_and_up_brings_it_back() {
         let mut ui = state();
         press(&mut ui, "one two");
-        control(&mut ui, 'z');
-        assert_eq!(ui.prompt.text, "", "the whole typing run");
-        control(&mut ui, 'z');
-        assert_eq!(ui.prompt.text, "", "nothing left to take back");
-        ui.key(Key {
-            control: true,
-            shift: true,
-            ..Key::new(Code::Char('z'))
-        });
-        assert_eq!(ui.prompt.text, "one two");
-        control(&mut ui, 'z');
+        control(&mut ui, 'c');
         assert_eq!(ui.prompt.text, "");
-        // A terminal may report the shifted key as Z instead of the shift
-        // bit; that redoes too, rather than undoing again.
-        ui.key(Key {
-            control: true,
-            ..Key::new(Code::Char('Z'))
-        });
+        ui.key(Key::new(Code::Up));
         assert_eq!(ui.prompt.text, "one two");
-        // A sent prompt stays sent: Ctrl-Z never takes it back.
-        ui.prompt.set("kept".into());
-        assert_eq!(press(&mut ui, "\r"), Action::Send("kept".into()));
+        // Ctrl-Z is no key of the prompt's.
         control(&mut ui, 'z');
-        assert_eq!(ui.prompt.text, "");
+        assert_eq!(ui.prompt.text, "one two");
     }
 
     #[test]
@@ -1709,7 +1187,7 @@ mod tests {
         press(&mut ui, "\r");
         assert_eq!(ui.message, "UnknownCommand");
         assert_eq!(ui.prompt.text, ":bogus", "a failed command stays to fix");
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         assert_eq!(
             press(&mut ui, " :not a command\r"),
             Action::Send(" :not a command".into())
@@ -1830,10 +1308,10 @@ mod tests {
         ui.meta.cwd = tmp.path().to_path_buf();
         // One match expands, the words around it stay.
         let tab = |ui: &mut State, keys: &str| {
-            let Action::Snippet(start, path, room) = press(ui, keys) else {
+            let Action::Snippet(start, path, room, runs) = press(ui, keys) else {
                 panic!("expected one snippet");
             };
-            let text = snippet::text(&path, room, || panic!("not executable"));
+            let text = snippet::text(&path, room, runs, || panic!("not executable"));
             ui.insert(start, text);
         };
         tab(&mut ui, "please $review.m\t");
@@ -1841,7 +1319,7 @@ mod tests {
         assert_eq!(ui.prompt.cursor, "please review it".len());
         // Several open a list, filtered by the word; Enter expands the
         // choice, Tab only fills in its name.
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         press(&mut ui, "see $review\t");
         let rows = listed(&ui);
         assert_eq!(rows[0], "2/2");
@@ -1856,26 +1334,26 @@ mod tests {
         ui.prompt.set("$".into());
         super::tests::tab(&mut ui);
         assert_eq!(listed(&ui)[0], "2/2", "a bare `$` lists them all");
-        let Action::Snippet(start, path, _) = press(&mut ui, "\r") else {
+        let Action::Snippet(start, path, _, _) = press(&mut ui, "\r") else {
             panic!("Enter expands the choice");
         };
         assert_eq!((start, path), (0, tmp.path().join("review.md")));
         // No match leaves the word, and that Tab takes no tab with it,
         // as a `:` line with no match does; a Tab outside a `$` word is
         // still a tab.
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         press(&mut ui, "$gone\t");
         assert_eq!(ui.prompt.text, "$gone");
         assert_eq!(ui.message, "");
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         press(&mut ui, "plain\t");
         assert_eq!(ui.prompt.text, "plain\t");
         // An unreadable path names its error in the message.
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         tab(&mut ui, "$./gone\t");
         assert_eq!(ui.prompt.text, "$./gone");
         assert_eq!(ui.message, "FileNotFound");
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
     }
 
     #[test]
@@ -2438,7 +1916,7 @@ mod tests {
         ui.since = Some(ui.clock.now());
         assert_eq!(ui.status(80).text(), "work high · HTTP allowed");
         ui.clock.advance(Duration::from_secs(75));
-        ui.prompt.clear();
+        ui.prompt.set(String::new());
         let (live, _, _) = ui.live(10);
         assert_eq!(live[0].text(), "working 1m15s · ctrl-c cancels");
         assert_eq!(

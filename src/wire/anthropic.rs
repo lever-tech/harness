@@ -1,8 +1,8 @@
 //! Claude's Messages API. A reply's content blocks are its state: they go
 //! back verbatim, thinking only while the history before it is unchanged.
 use super::{
-    CacheTtl, Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request,
-    Wire, bounded,
+    CacheTtl, Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Wire, append,
+    bounded,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -10,7 +10,6 @@ use crate::{
     json::{self, field, text},
     media::{Media, Urls},
     sse,
-    text::append,
     usage::Usage,
 };
 use serde_json::{Map, Value, json};
@@ -242,11 +241,7 @@ impl Decoder {
     }
 }
 fn index(value: &Value) -> Result<usize> {
-    field(value, "index")?
-        .as_u64()
-        .filter(|&i| i < ITEM_LIMIT as u64)
-        .map(|i| i as usize)
-        .ok_or(Error::new("InvalidResponseIndex"))
+    super::index(value, "index")
 }
 
 fn thinking(block: &Value) -> bool {
@@ -307,17 +302,10 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
     {
         return Err(Error::new("EmptyResponse"));
     }
-    let replay = Replay::new(Wire::AnthropicMessages, blocks.to_vec());
-    message.reasoning = summary(&replay).filter(|text| !text.is_empty());
-    if message
-        .reasoning
-        .as_ref()
-        .is_some_and(|text| text.len() > conversation::TEXT_LIMIT)
-    {
-        return Err(Error::new("ResponseLimit"));
-    }
-    message.provider_state = Some(replay);
-    Ok(message)
+    super::sealed(
+        message,
+        Replay::new(Wire::AnthropicMessages, blocks.to_vec()),
+    )
 }
 
 /// The request body without `extra_body`, which the caller merges, the hash
@@ -500,25 +488,8 @@ fn blocks<'a>(
 /// A reply's state is its content blocks, which must say exactly what the
 /// message's text and calls say, or after an edit only its thinking.
 pub fn validate_replay(message: &Message) -> Result<()> {
-    let Some(replay) = &message.provider_state else {
-        return Ok(());
-    };
-    let incompatible = || Error::new("IncompatibleContinuation");
-    if message.role != Role::Assistant {
-        return Err(incompatible());
-    }
-    if only_thinking(&replay.output) {
-        if replay.output.is_empty() || !bounded(&replay.output) || !replay.output.iter().all(whole)
-        {
-            return Err(incompatible());
-        }
-        return Ok(());
-    }
-    let rebuilt = assemble(&replay.output).map_err(|_| incompatible())?;
-    if rebuilt.content != message.content || rebuilt.tool_calls != message.tool_calls {
-        return Err(incompatible());
-    }
-    Ok(())
+    let edit = |blocks: &[Value]| only_thinking(blocks).then(|| blocks.iter().all(whole));
+    super::replays(message, edit, assemble)
 }
 fn only_thinking(blocks: &[Value]) -> bool {
     blocks.iter().all(thinking)
@@ -538,17 +509,8 @@ pub fn summary(replay: &Replay) -> Option<String> {
 /// The state of an edited reply: its leading thinking, which still came
 /// after the same prefix, or none.
 pub fn edited(replay: &Replay) -> Option<Replay> {
-    let output: Vec<Value> = (replay.output.iter())
-        .take_while(|block| thinking(block))
-        .cloned()
-        .collect();
-    (!output.is_empty()).then(|| Replay {
-        output,
-        endpoint: replay.endpoint.clone(),
-        wire: replay.wire,
-        model: replay.model.clone(),
-        prefix: replay.prefix.clone(),
-    })
+    let output = (replay.output.iter()).take_while(|block| thinking(block));
+    super::kept(replay, output.cloned().collect(), replay.prefix.clone())
 }
 
 #[cfg(test)]

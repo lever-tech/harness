@@ -15,7 +15,7 @@ use std::{
 /// The first record and the newest settings. Never validates or repairs the
 /// rest of the log, so a damaged tail cannot hide a resumable header.
 pub fn recorded(path: &Path) -> Result<(Header, Option<Settings>)> {
-    let log = reader(path)?.1;
+    let log = reader(path)?;
     Ok((header_of(&log)?, settings(&log)))
 }
 fn header_of(log: &File) -> Result<Header> {
@@ -39,6 +39,8 @@ fn settings(log: &File) -> Option<Settings> {
         start -= step;
         let mut chunk = vec![0; step];
         log.read_exact_at(&mut chunk, start as u64).ok()?;
+        // Whole lines after the chunk were searched already; only the line
+        // the chunk cuts can still hold a mark that starts in it.
         chunk.extend_from_slice(&tail);
         tail = chunk;
         // Only marks that begin in the new chunk are new. A line without
@@ -53,6 +55,9 @@ fn settings(log: &File) -> Option<Settings> {
                 Record::Settings(settings) => Some(settings),
                 _ => None,
             };
+        }
+        if let Some(cut) = tail.iter().position(|&b| b == b'\n') {
+            tail.truncate(cut + 1);
         }
     }
     None
@@ -112,7 +117,7 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
 }
 /// One session's row, then its children's.
 fn list(entries: &mut Vec<Listing>, unavailable: &mut usize, id: String, path: PathBuf) {
-    let log = reader(&path).map(|(_, log)| log);
+    let log = reader(&path);
     match log.and_then(|log| Ok((header_of(&log)?, settings(&log)))) {
         Ok((header, settings)) => entries.push(Listing {
             id: id.clone(),
@@ -125,5 +130,38 @@ fn list(entries: &mut Vec<Listing>, unavailable: &mut usize, id: String, path: P
     }
     for (name, child) in super::children(&path) {
         list(entries, unavailable, format!("{id}/{name}"), child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_found_wherever_a_read_cuts_them() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("log");
+        let record = Record::Settings(Settings {
+            name: None,
+            profile: "found".into(),
+            effort: None,
+        });
+        let line = format!("{}\n", serde_json::to_string(&record).unwrap());
+        let chunk = 64 * 1024;
+        let filler = |n: usize| format!("{}\n", "x".repeat(n.max(1) - 1));
+        // After the settings: lines that put each byte of them on a cut, and
+        // a single line longer than a read.
+        let mut afters: Vec<String> = (chunk - 80..chunk + 8).map(filler).collect();
+        afters.push(filler(3 * chunk + 5));
+        afters.push(filler(100).repeat(2000));
+        for after in afters {
+            let body = format!("{{\"type\":\"session\"}}\n{line}{after}");
+            std::fs::write(&path, body).unwrap();
+            let found = settings(&File::open(&path).unwrap());
+            assert_eq!(found.map(|s| s.profile), Some("found".into()));
+        }
+        // A settings line still being written is not one.
+        std::fs::write(&path, format!("{{}}\n{}", line.trim_end())).unwrap();
+        assert!(settings(&File::open(&path).unwrap()).is_none());
     }
 }

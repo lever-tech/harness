@@ -50,14 +50,14 @@
           };
         });
 
-      # `nix build` and `nix profile install` take the binary, `nix run` runs
-      # it, and `nix build .#tests` runs the suite as part of the build.
+      # `nix build` and `nix profile install` take the binary; `nix run` runs
+      # it.
       packages = forAll (system: {
         default = lh system false;
-        tests = lh system true;
       });
 
       # Checks are derivations: content-hashed and cached in the store.
+      # `nix flake check` runs them all: the one command CI needs.
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
           tests = lh system true;
@@ -74,27 +74,6 @@
             touch $out
           '';
           clippy = lint system "clippy" "cargo clippy --offline --locked --all-targets -- -D warnings";
-        });
-
-      # Task-runner style entry points: `nix run .#fmt`.
-      apps = forAll (system:
-        let pkgs = pkgsFor system; in {
-          fmt = {
-            type = "app";
-            program = "${pkgs.writeShellApplication {
-              name = "fmt";
-              runtimeInputs = [ pkgs.cargo pkgs.rustfmt ];
-              text = "cargo fmt --all -- --check";
-            }}/bin/fmt";
-          };
-          clippy = {
-            type = "app";
-            program = "${pkgs.writeShellApplication {
-              name = "clippy";
-              runtimeInputs = [ pkgs.cargo pkgs.clippy ];
-              text = "cargo clippy --offline --locked --all-targets -- -D warnings";
-            }}/bin/clippy";
-          };
         });
     };
 }

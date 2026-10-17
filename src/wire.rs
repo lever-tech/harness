@@ -6,7 +6,7 @@ pub mod responses;
 
 use crate::{
     conversation::{Message, Replay, Role},
-    error::Result,
+    error::{Error, Result},
     media::Urls,
     sse::{Event, Events},
     usage::{Speed, Usage},
@@ -22,6 +22,70 @@ const ITEM_LIMIT: usize = 64;
 /// Whether a reply's provider state is within both limits.
 fn bounded(items: &[Value]) -> bool {
     items.len() <= ITEM_LIMIT && crate::json::encode(&items, REPLAY_LIMIT).is_ok()
+}
+/// Append provider text within `limit` bytes.
+fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
+    if text.len() > limit.saturating_sub(out.len()) {
+        return Err(Error::new("ResponseLimit"));
+    }
+    out.push_str(text);
+    Ok(())
+}
+/// The item index a stream event names under `key`, within the item limit.
+fn index(value: &Value, key: &str) -> Result<usize> {
+    crate::json::field(value, key)?
+        .as_u64()
+        .filter(|&i| i < ITEM_LIMIT as u64)
+        .map(|i| i as usize)
+        .ok_or(Error::new("InvalidResponseIndex"))
+}
+/// A reply with its provider state, and the readable reasoning in it.
+fn sealed(mut message: Message, replay: Replay) -> Result<Message> {
+    message.reasoning = summary(&replay).filter(|text| !text.is_empty());
+    let long = |text: &String| text.len() > crate::conversation::TEXT_LIMIT;
+    if message.reasoning.as_ref().is_some_and(long) {
+        return Err(Error::new("ResponseLimit"));
+    }
+    message.provider_state = Some(replay);
+    Ok(message)
+}
+/// What an edited reply keeps of `replay`: `output`, its reasoning, after
+/// `prefix`; none when that is empty.
+fn kept(replay: &Replay, output: Vec<Value>, prefix: Option<String>) -> Option<Replay> {
+    (!output.is_empty()).then(|| Replay {
+        output,
+        endpoint: replay.endpoint.clone(),
+        wire: replay.wire,
+        model: replay.model.clone(),
+        prefix,
+    })
+}
+/// A reply's state must say exactly what its message says, as `assemble`
+/// reads it, or be reasoning an edit kept, as `edit` checks it.
+fn replays(
+    message: &Message,
+    edit: impl Fn(&[Value]) -> Option<bool>,
+    assemble: impl Fn(&[Value]) -> Result<Message>,
+) -> Result<()> {
+    let Some(replay) = &message.provider_state else {
+        return Ok(());
+    };
+    let incompatible = || Error::new("IncompatibleContinuation");
+    if message.role != Role::Assistant {
+        return Err(incompatible());
+    }
+    // `Some` when the state is only reasoning: whether it is whole.
+    if let Some(whole) = edit(&replay.output) {
+        return match whole && !replay.output.is_empty() && bounded(&replay.output) {
+            true => Ok(()),
+            false => Err(incompatible()),
+        };
+    }
+    let rebuilt = assemble(&replay.output).map_err(|_| incompatible())?;
+    if rebuilt.content != message.content || rebuilt.tool_calls != message.tool_calls {
+        return Err(incompatible());
+    }
+    Ok(())
 }
 
 /// What a request sends before a message, hashed as the request is built:
@@ -69,6 +133,19 @@ pub enum Wire {
     OpenaiResponses,
     AnthropicMessages,
 }
+/// Where a request goes and what it carries besides the tools and the
+/// conversation. `cache_key` routes every turn of a session to the same
+/// prompt cache, where the wire has one; `cache_ttl` is how long Claude keeps
+/// it.
+#[derive(Clone, Copy, Default)]
+pub struct Target<'a> {
+    pub endpoint: &'a str,
+    pub model: &'a str,
+    pub max_tokens: Option<u32>,
+    pub effort: Option<Effort>,
+    pub cache_key: &'a str,
+    pub cache_ttl: CacheTtl,
+}
 /// A request body, without `extra_body`, and what its reply records of it.
 #[derive(Debug)]
 pub struct Request {
@@ -96,31 +173,37 @@ pub fn check(message: &Message) -> Result<()> {
     }
 }
 impl Wire {
-    /// The request body to `endpoint`. `cache_key` routes every turn of a
-    /// session to the same prompt cache, where the wire has one; `cache_ttl`
-    /// is how long Claude keeps it.
-    #[allow(clippy::too_many_arguments)]
+    /// The request body to `to`.
     pub fn request(
         self,
-        endpoint: &str,
-        model: &str,
+        to: &Target,
         tools: Vec<Value>,
         messages: &[Message],
         urls: &mut Urls,
-        max_tokens: Option<u32>,
-        effort: Option<Effort>,
-        cache_key: &str,
-        cache_ttl: CacheTtl,
     ) -> Result<Request> {
-        // A seal that does not go is left out: the reply goes as its text,
-        // reasoning, and calls.
-        let sealed = |m: &Message| m.provider_state.is_some() && !self.seals(endpoint, model, m);
-        let unsent = self.unsent(endpoint, model, messages);
-        let messages: Cow<[Message]> = match messages.iter().any(sealed) {
+        let &Target {
+            endpoint,
+            model,
+            max_tokens,
+            effort,
+            cache_key,
+            cache_ttl,
+        } = to;
+        // Whether each message's seal goes, worked out once. One that does
+        // not is left out: the reply goes as its text, reasoning, and calls.
+        let seals: Vec<bool> = (messages.iter())
+            .map(|m| self.seals(endpoint, model, m))
+            .collect();
+        let unsent = (messages.iter().zip(&seals))
+            .filter(|(m, sealed)| !**sealed && self.drops(m))
+            .count();
+        let left = |(m, sealed): (&Message, &bool)| m.provider_state.is_some() && !sealed;
+        let messages: Cow<[Message]> = match messages.iter().zip(&seals).any(left) {
             false => Cow::Borrowed(messages),
-            true => (messages.iter().cloned())
-                .map(|mut m| {
-                    if sealed(&m) {
+            true => (messages.iter().zip(&seals))
+                .map(|(m, sealed)| {
+                    let mut m = m.clone();
+                    if !sealed {
                         m.provider_state = None;
                     }
                     m
@@ -172,35 +255,32 @@ impl Wire {
     /// out. Responses and Claude send reasoning only in their own seal, so
     /// every other reply with reasoning counts. Chat sends reasoning as text,
     /// so only a sealed reply with no reasoning text counts.
-    pub fn unsent(self, endpoint: &str, model: &str, messages: &[Message]) -> usize {
-        let drops = |m: &Message| {
-            let sealed = (m.provider_state.as_ref())
-                .is_some_and(|r| r.wire == Self::ChatCompletions || summary(r).is_some());
-            match self {
-                Self::ChatCompletions => sealed && m.reasoning.is_none(),
-                _ => sealed || m.reasoning.is_some(),
-            }
-        };
+    #[cfg(test)]
+    fn unsent(self, endpoint: &str, model: &str, messages: &[Message]) -> usize {
         (messages.iter())
-            .filter(|m| !self.seals(endpoint, model, m) && drops(m))
+            .filter(|m| !self.seals(endpoint, model, m) && self.drops(m))
             .count()
+    }
+    /// Whether `message` loses reasoning when its seal does not go.
+    fn drops(self, message: &Message) -> bool {
+        let sealed = (message.provider_state.as_ref())
+            .is_some_and(|r| r.wire == Self::ChatCompletions || summary(r).is_some());
+        match self {
+            Self::ChatCompletions => sealed && message.reasoning.is_none(),
+            _ => sealed || message.reasoning.is_some(),
+        }
     }
     /// Body fields the harness writes itself: those of a request with every
     /// option set. `extra_body` may not replace them.
     pub fn reserved(self, key: &str) -> bool {
         let effort = Some(Effort::High);
         let system = Message::text(Role::System, "-".into());
-        let body = self.request(
-            "",
-            "",
-            vec![json!({})],
-            &[system],
-            &mut Urls::default(),
-            Some(1),
+        let to = Target {
+            max_tokens: Some(1),
             effort,
-            "",
-            CacheTtl::default(),
-        );
+            ..Target::default()
+        };
+        let body = self.request(&to, vec![json!({})], &[system], &mut Urls::default());
         body.is_ok_and(|request| request.body.get(key).is_some())
     }
     /// The seal an edited reply keeps: its reasoning items, which go back
@@ -223,7 +303,11 @@ impl Wire {
 /// The readable reasoning a reply's state holds: `None` without any, empty
 /// when the provider hid all of it.
 pub fn summary(replay: &Replay) -> Option<String> {
-    responses::summary(replay).or_else(|| anthropic::summary(replay))
+    match replay.wire {
+        Wire::OpenaiResponses => responses::summary(replay),
+        Wire::AnthropicMessages => anthropic::summary(replay),
+        Wire::ChatCompletions => None,
+    }
 }
 
 /// How long Claude keeps a cached prefix.
@@ -410,15 +494,17 @@ mod tests {
         ];
         let body = |wire: Wire| {
             let request = wire.request(
-                "http://127.0.0.1:1",
-                "m",
+                &Target {
+                    endpoint: "http://127.0.0.1:1",
+                    model: "m",
+                    max_tokens: Some(64),
+                    effort: None,
+                    cache_key: "key",
+                    cache_ttl: CacheTtl::OneHour,
+                },
                 Vec::new(),
                 &messages,
                 &mut Urls::default(),
-                Some(64),
-                None,
-                "key",
-                CacheTtl::OneHour,
             );
             request.unwrap().body
         };
@@ -465,15 +551,17 @@ mod tests {
         let request = |wire: Wire, endpoint: &str| {
             let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
             (wire.request(
-                endpoint,
-                "m",
+                &Target {
+                    endpoint,
+                    model: "m",
+                    max_tokens: None,
+                    effort: None,
+                    cache_key: "",
+                    cache_ttl: ttl,
+                },
                 Vec::new(),
                 &messages,
                 urls,
-                None,
-                None,
-                "",
-                ttl,
             ))
             .unwrap()
         };
@@ -537,15 +625,17 @@ mod tests {
         let send = |wire: Wire, model: &str, messages: &[Message]| {
             let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
             let request = wire.request(
-                "https://a",
-                model,
+                &Target {
+                    endpoint: "https://a",
+                    model,
+                    max_tokens: Some(64),
+                    effort: None,
+                    cache_key: "",
+                    cache_ttl: ttl,
+                },
                 Vec::new(),
                 messages,
                 urls,
-                Some(64),
-                None,
-                "",
-                ttl,
             );
             request.unwrap().body
         };
@@ -603,15 +693,17 @@ mod tests {
     fn send_a(wire: Wire, messages: &[Message]) -> Request {
         let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
         wire.request(
-            "https://a",
-            "m",
+            &Target {
+                endpoint: "https://a",
+                model: "m",
+                max_tokens: Some(64),
+                effort: None,
+                cache_key: "key",
+                cache_ttl: ttl,
+            },
             Vec::new(),
             messages,
             urls,
-            Some(64),
-            None,
-            "key",
-            ttl,
         )
         .unwrap()
     }
@@ -1060,15 +1152,17 @@ mod tests {
                 let send = |model: &str, messages: &[Message]| {
                     let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
                     let request = wire.request(
-                        "https://a",
-                        model,
+                        &Target {
+                            endpoint: "https://a",
+                            model,
+                            max_tokens: Some(64),
+                            effort: None,
+                            cache_key: "key",
+                            cache_ttl: ttl,
+                        },
                         Vec::new(),
                         messages,
                         urls,
-                        Some(64),
-                        None,
-                        "key",
-                        ttl,
                     );
                     request.unwrap()
                 };

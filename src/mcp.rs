@@ -37,7 +37,9 @@ const TOOL_LIMIT: usize = 1024;
 const LOG_LIMIT: u64 = 1024 * 1024;
 /// Lines waiting each way. A server that sends more than lh takes waits
 /// on its stdout; lines to one that does not read its stdin are dropped.
-const QUEUE: usize = 64;
+/// Small, as each line read may be a whole message: at most four of them,
+/// 64 MiB, wait per server.
+const QUEUE: usize = 4;
 /// How long stopped servers get to exit before KILL.
 const GRACE: Duration = Duration::from_millis(200);
 

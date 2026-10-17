@@ -21,6 +21,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Bytes one model stream may carry. A stream spends about 200 bytes of
+/// framing per token, so this fits a million tokens of output; what is kept
+/// of it has its own, smaller limits.
+const STREAM_LIMIT: usize = 256 * 1024 * 1024;
+/// The first retry's delay, which each further one doubles up to the
+/// ceiling. A provider's longer wait than the ceiling fails at once.
+const RETRY_BASE: Duration = Duration::from_millis(500);
+const RETRY_CEILING: Duration = Duration::from_secs(8);
+
 impl Turn<'_, '_> {
     fn headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("accept".into(), "text/event-stream".into())];
@@ -69,17 +78,16 @@ impl Turn<'_, '_> {
             };
             // A short-lived key may have expired since the turn began.
             let renew = status == 401 && !renewed && self.cfg.profile.api_key_command.is_some();
-            let (base, ceiling) = (self.cfg.file.retry_base_ms.0, self.cfg.file.retry_max_ms.0);
             // The provider's wait counts, unless it is longer than the
-            // longest the config allows: then the request fails now, with
-            // the wait in its error.
+            // longest retry delay: then the request fails now, with the wait
+            // in its error.
             let wait = retry_after.unwrap_or_default();
-            let retryable = (result.as_ref()).is_err_and(|e| retryable(e, status))
-                && wait <= Duration::from_millis(ceiling.into());
+            let retryable =
+                (result.as_ref()).is_err_and(|e| retryable(e, status)) && wait <= RETRY_CEILING;
             let delay = match renew {
                 true => Some(Duration::ZERO),
                 false => (retryable && retries < self.cfg.file.retry_max.0)
-                    .then(|| backoff(base, ceiling, retries).max(wait)),
+                    .then(|| backoff(retries).max(wait)),
             };
             let Failure { error, detail, at } = Failure::of(&result);
             let reply = result.as_ref().ok();
@@ -194,7 +202,7 @@ impl Turn<'_, '_> {
     /// The request body for the conversation so far, its files read back.
     fn body(&self) -> Result<Body> {
         let (cfg, messages) = (self.cfg, &self.session.history.messages);
-        let mut urls = urls(cfg, messages, &self.session.dir)?;
+        let mut urls = urls(&cfg.profile.media, messages, &self.session.dir)?;
         body(self.frame(), messages, &mut urls, &self.path)
     }
     fn attempt<D: Decode + Default>(
@@ -206,7 +214,8 @@ impl Turn<'_, '_> {
         let request = Request {
             body: &body.bytes,
             headers,
-            timeout_ms: cfg.file.idle_timeout_ms.0,
+            timeout_ms: cfg.file.idle_timeout_s.0 * 1000,
+            response_limit: STREAM_LIMIT,
             ..Request::default()
         };
         let mut decoder = D::default();
@@ -227,7 +236,7 @@ impl Turn<'_, '_> {
                     .filter(|_| matches!(status, 429 | 500..=599))
                     .map(Duration::from_secs);
                 let result = match status {
-                    200 => {
+                    200 if response.event_stream => {
                         let result =
                             wire::decode(&mut decoder, BufReader::new(&mut response), &mut |d| {
                                 let now = clock.now();
@@ -248,6 +257,11 @@ impl Turn<'_, '_> {
                             (emit)(Event::Warning {
                                 content: format!("provider {status}: {line}"),
                             })?;
+                        }
+                        // A 200 that is not a stream gets the same body on
+                        // a repeat: final, not a broken stream.
+                        if status == 200 {
+                            return Err(Error::new("NotEventStream"));
                         }
                         let error = Error::new("HttpStatus").with(Fact::Status(status));
                         Err(match retry_after {
@@ -361,14 +375,14 @@ fn show(
 }
 
 /// The conversation's files as data URLs, each read back and checked: still
-/// there, unchanged, and of a type the profile takes.
-fn urls(cfg: &Config, messages: &[Message], dir: &Directory) -> Result<Urls> {
+/// there, unchanged, and of a type in `taken`.
+fn urls(taken: &[media::Kind], messages: &[Message], dir: &Directory) -> Result<Urls> {
     let mut urls = Urls::default();
     for media in messages.iter().flat_map(|m| &m.files) {
         let name = media.file();
         let path = dir.path().join(&name);
         let fail = |error: &'static str| Error::new(error).path(&path);
-        if !cfg.profile.media.contains(&media.kind) {
+        if !taken.contains(&media.kind) {
             return Err(fail("UnsupportedMedia"));
         }
         if urls.again(&media.sha256) {
@@ -390,17 +404,15 @@ fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, session: &Path) ->
     let cache_key = session_id(session);
     let ttl = frame.cache_ttl.unwrap_or_default();
     let tools = frame.tools.clone();
-    let mut request = frame.wire.request(
-        &frame.endpoint,
-        &frame.model,
-        tools,
-        messages,
-        urls,
-        frame.max_tokens,
-        frame.effort,
-        &cache_key,
-        ttl,
-    )?;
+    let to = wire::Target {
+        endpoint: &frame.endpoint,
+        model: &frame.model,
+        max_tokens: frame.max_tokens,
+        effort: frame.effort,
+        cache_key: &cache_key,
+        cache_ttl: ttl,
+    };
+    let mut request = frame.wire.request(&to, tools, messages, urls)?;
     if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
         body.extend(extra.clone());
     }
@@ -419,8 +431,22 @@ pub fn unsent(cfg: &Config, history: &History, dir: &Directory, path: &Path) -> 
         return Ok(0);
     };
     let messages = &history.messages;
-    let mut urls = urls(cfg, messages, dir)?;
+    let mut urls = urls(&cfg.profile.media, messages, dir)?;
     Ok(body(frame, messages, &mut urls, path)?.unsent)
+}
+/// Replies whose thinking a request with `frame` would leave out, in the
+/// session at `path`: seals that do not go, and reasoning a changed prefix
+/// drops. `None` when its files cannot be read back.
+pub fn dropped(frame: &Frame, messages: &[Message], path: &Path) -> Option<usize> {
+    let dir = Directory::open(path).ok()?;
+    // The frame's instructions are the system message, as recording it makes.
+    let mut messages = messages.to_vec();
+    match messages.first_mut() {
+        Some(system) => *system = frame.system(),
+        None => messages.push(frame.system()),
+    }
+    let mut urls = urls(&media::KINDS, &messages, &dir).ok()?;
+    Some(body(frame, &messages, &mut urls, path).ok()?.unsent)
 }
 
 /// The first 8 bytes of a request body's SHA-256, as 16 lowercase hex
@@ -497,9 +523,8 @@ fn provider_line(message: &str) -> Option<String> {
     Some(format!("{text}{cut}"))
 }
 /// `base * 2^attempt` for the zero-based attempt, saturating at `ceiling`.
-fn backoff(base_ms: u32, ceiling_ms: u32, attempt: u32) -> Duration {
-    let delay = (base_ms as u64).saturating_mul(1u64 << attempt.min(16));
-    Duration::from_millis(delay.min(ceiling_ms as u64))
+fn backoff(attempt: u32) -> Duration {
+    (RETRY_BASE * (1 << attempt.min(16))).min(RETRY_CEILING)
 }
 
 #[cfg(test)]

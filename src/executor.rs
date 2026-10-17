@@ -368,7 +368,7 @@ impl Run {
             signal: self.exit.and_then(|e| e.signal()),
             output_bytes: self.total,
             elapsed_ms: Some(self.elapsed_ms),
-            artifact: Some(crate::session::artifact(number)),
+            artifact: Some(crate::conversation::artifact(number)),
             error: self.error.map(Into::into),
             ..ToolResult::new(self.status)
         };

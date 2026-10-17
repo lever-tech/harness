@@ -26,20 +26,17 @@ use std::{
 /// Bytes of a configuration file.
 const LIMIT: usize = 1024 * 1024;
 /// The configuration built in: every field a file leaves out comes from it,
-/// and `lh init` writes it. Its relative paths name the files of `PROMPTS`.
+/// and `lh init` writes it.
 pub const DEFAULT: &str = include_str!("config.json");
-/// The prompt files the default names, by the path it names them with.
-pub const PROMPTS: [(&str, &str); 6] = [
-    (
-        "prompts/instructions.md",
-        include_str!("prompts/instructions.md"),
-    ),
-    ("prompts/compact.md", include_str!("prompts/compact.md")),
-    ("prompts/resume.md", include_str!("prompts/resume.md")),
-    ("prompts/shell.md", include_str!("prompts/shell.md")),
-    ("prompts/mcp.md", include_str!("prompts/mcp.md")),
-    ("prompts/agent.md", include_str!("prompts/agent.md")),
-];
+/// The built-in prompts, each of which a field may replace: unset, the one
+/// built in applies, so a new version's prompts reach every config that
+/// left them alone.
+pub const INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
+pub const COMPACT: &str = include_str!("prompts/compact.md");
+pub const RESUME: &str = include_str!("prompts/resume.md");
+pub const SHELL: &str = include_str!("prompts/shell.md");
+pub const MCP: &str = include_str!("prompts/mcp.md");
+pub const AGENT: &str = include_str!("prompts/agent.md");
 
 /// A whole number in `MIN..=MAX`. Out of range fails the parse, so the error
 /// quotes the line.
@@ -195,7 +192,8 @@ layer! {
     /// works. A profile's own.
     hidden: bool,
     extra_body: Map<String, Value>,
-    /// The system message: these files, joined byte for byte.
+    /// The system message: these files, joined byte for byte, in place of
+    /// the built-in one.
     instructions: Vec<PathBuf>,
     /// The compaction prompt, and the one after a mid-turn compaction.
     compact: Vec<PathBuf>,
@@ -216,12 +214,13 @@ layer! {
     /// command is the last.
     environment: Argv,
     ca_file: PathBuf,
+    /// Plain HTTP to any host, keys included; to a loopback host it is
+    /// always allowed.
     allow_http: bool,
-    allow_http_credentials: bool,
     proxy_env: bool,
     /// Longest silence allowed while waiting for a response or its next
-    /// chunk.
-    idle_timeout_ms: Int<1, 600_000>,
+    /// chunk, in seconds.
+    idle_timeout_s: Int<1, 600>,
     /// Default time limit for a shell call, in seconds.
     command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
     /// Each call shows the model's one-sentence description. Off shows the
@@ -233,32 +232,17 @@ layer! {
     /// Further attempts per model call after the first. Retries and
     /// continuations after a broken stream share this budget.
     retry_max: Int<0, 16>,
-    /// First backoff delay; each further retry doubles it.
-    retry_base_ms: Int<1, 60_000>,
-    /// Upper bound on any single backoff delay; at least the first.
-    retry_max_ms: Int<1, 600_000>,
     colors: Colors,
 }
 /// Fields only the file itself may set, never a profile.
 const FILE_ONLY: [&str; 3] = ["default", "profiles", "mcp_servers"];
-/// Fields lh no longer reads, and the field that replaced each.
-const REMOVED: [(&str, &str); 3] = [
-    ("shell", "environment"),
-    ("allow", "policy"),
-    ("deny", "policy"),
-];
-/// Names a snippet once had to replace a prompt.
-const PROMPT_NAMES: [&str; 3] = ["instructions", "compact", "resume"];
-
-/// The file that holds each tool's own description; lh adds the facts it
-/// knows, such as its limits.
-#[derive(Clone, Debug, Deserialize)]
+/// The files that replace tools' own descriptions, each optional; lh adds
+/// the facts it knows, such as limits.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDescriptions {
-    pub shell: PathBuf,
-    pub mcp: PathBuf,
-    /// Unset, the text built in: a file written before `agent` names none.
-    #[serde(default)]
+    pub shell: Option<PathBuf>,
+    pub mcp: Option<PathBuf>,
     pub agent: Option<PathBuf>,
 }
 
@@ -289,9 +273,10 @@ pub struct Profile {
 #[derive(Clone)]
 pub struct File {
     pub default: Option<String>,
-    pub instructions: Vec<PathBuf>,
-    pub compact: Vec<PathBuf>,
-    pub resume: Vec<PathBuf>,
+    /// Each prompt's files; unset, the built-in prompt.
+    pub instructions: Option<Vec<PathBuf>>,
+    pub compact: Option<Vec<PathBuf>>,
+    pub resume: Option<Vec<PathBuf>>,
     pub tool_descriptions: ToolDescriptions,
     pub snippets: Vec<PathBuf>,
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
@@ -300,15 +285,12 @@ pub struct File {
     pub environment: Argv,
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
-    pub allow_http_credentials: bool,
     pub proxy_env: bool,
-    pub idle_timeout_ms: Int<1, 600_000>,
+    pub idle_timeout_s: Int<1, 600>,
     pub command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
     pub command_descriptions: bool,
     pub notify: bool,
     pub retry_max: Int<0, 16>,
-    pub retry_base_ms: Int<1, 60_000>,
-    pub retry_max_ms: Int<1, 600_000>,
     pub colors: Colors,
 }
 /// A field the merged layers must set: the default sets all but the
@@ -321,10 +303,10 @@ impl File {
     fn take(layer: &mut Layer) -> Result<Self> {
         Ok(Self {
             default: layer.default.take(),
-            instructions: need(layer.instructions.take(), "instructions")?,
-            compact: need(layer.compact.take(), "compact")?,
-            resume: need(layer.resume.take(), "resume")?,
-            tool_descriptions: need(layer.tool_descriptions.take(), "tool_descriptions")?,
+            instructions: layer.instructions.take(),
+            compact: layer.compact.take(),
+            resume: layer.resume.take(),
+            tool_descriptions: layer.tool_descriptions.take().unwrap_or_default(),
             snippets: layer.snippets.take().unwrap_or_default(),
             mcp_servers: layer.mcp_servers.take().unwrap_or_default(),
             policy: layer.policy.take().unwrap_or_default(),
@@ -332,15 +314,12 @@ impl File {
             environment: need(layer.environment.take(), "environment")?,
             ca_file: layer.ca_file.take(),
             allow_http: layer.allow_http.unwrap_or_default(),
-            allow_http_credentials: layer.allow_http_credentials.unwrap_or_default(),
             proxy_env: layer.proxy_env.unwrap_or_default(),
-            idle_timeout_ms: need(layer.idle_timeout_ms, "idle_timeout_ms")?,
+            idle_timeout_s: need(layer.idle_timeout_s, "idle_timeout_s")?,
             command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
             command_descriptions: need(layer.command_descriptions, "command_descriptions")?,
             notify: need(layer.notify, "notify")?,
             retry_max: need(layer.retry_max, "retry_max")?,
-            retry_base_ms: need(layer.retry_base_ms, "retry_base_ms")?,
-            retry_max_ms: need(layer.retry_max_ms, "retry_max_ms")?,
             colors: layer.colors.unwrap_or_default(),
         })
     }
@@ -514,23 +493,28 @@ impl Profile {
         }
         Ok(())
     }
-    fn valid(&self) -> bool {
+    /// The model's name, the effort allowlist, and the rates; a failure
+    /// names its field.
+    fn validate(&self) -> Result<()> {
         let efforts = self.reasoning_efforts.as_deref();
-        text::valid(&self.model, 256)
-            && efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort))
-            && self.cost.is_none_or(|cost| cost.valid())
+        let invalid = |field| Err(Error::new("InvalidConfig").field(field));
+        if !text::valid(&self.model, 256) {
+            return invalid("model");
+        }
+        if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort)) {
+            return invalid("reasoning_efforts");
+        }
+        if !self.cost.is_none_or(|cost| cost.valid()) {
+            return invalid("cost");
+        }
+        Ok(())
     }
-    /// One credential source, and no key over plaintext HTTP unless allowed.
+    /// One credential source; plain HTTP only to a loopback host, unless
+    /// allowed.
     fn validate_auth(&self, file: &File) -> Result<()> {
         let url = endpoint_url(&self.endpoint).map_err(|e| e.field("endpoint"))?;
-        if url.scheme == "http" {
-            if !file.allow_http {
-                return Err(Error::new("InvalidTransport").field("endpoint"));
-            }
-            let keyed = self.api_key_command.is_some();
-            if keyed && !file.allow_http_credentials && !loopback(&url) {
-                return Err(Error::new("PlaintextCredentialsNotAllowed").field("api_key_command"));
-            }
+        if url.scheme == "http" && !file.allow_http && !loopback(&url) {
+            return Err(Error::new("InvalidTransport").field("endpoint"));
         }
         let command = self.api_key_command.as_deref();
         if !command.is_none_or(|command| text::valid(command, 4096)) {
@@ -547,7 +531,7 @@ fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
         && default.is_none_or(|effort| efforts.contains(&effort))
 }
 
-/// The texts the prompt fields name, read as the configuration loads.
+/// The prompts, each from the files its field names, else built in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prompts {
     /// The system message.
@@ -561,40 +545,37 @@ pub struct Prompts {
 }
 impl Prompts {
     fn read(file: &File) -> Result<Self> {
-        let tools = &file.tool_descriptions;
-        let prompts = Self {
-            instructions: prompt(&file.instructions, "instructions")?,
-            compact: prompt(&file.compact, "compact")?,
-            resume: prompt(&file.resume, "resume")?,
-            shell: prompt(std::slice::from_ref(&tools.shell), "tool_descriptions")?,
-            mcp: prompt(std::slice::from_ref(&tools.mcp), "tool_descriptions")?,
-            agent: match &tools.agent {
-                Some(path) => prompt(std::slice::from_ref(path), "tool_descriptions")?,
-                None => PROMPTS[5].1.into(),
-            },
+        let joined = |paths: &Option<Vec<PathBuf>>, field, built: &str| match paths {
+            Some(paths) => prompt(paths, field),
+            None => Ok(built.to_owned()),
         };
-        if prompts.compact.trim().is_empty() || prompts.resume.trim().is_empty() {
-            return Err(Error::new("InvalidPrompt"));
+        let tools = &file.tool_descriptions;
+        let tool = |path: &Option<PathBuf>, built: &str| match path {
+            Some(path) => prompt(std::slice::from_ref(path), "tool_descriptions"),
+            None => Ok(built.to_owned()),
+        };
+        let prompts = Self {
+            instructions: joined(&file.instructions, "instructions", INSTRUCTIONS)?,
+            compact: joined(&file.compact, "compact", COMPACT)?,
+            resume: joined(&file.resume, "resume", RESUME)?,
+            shell: tool(&tools.shell, SHELL)?,
+            mcp: tool(&tools.mcp, MCP)?,
+            agent: tool(&tools.agent, AGENT)?,
+        };
+        // A compaction must ask for something, and say how to go on.
+        for (field, text) in [("compact", &prompts.compact), ("resume", &prompts.resume)] {
+            if text.trim().is_empty() {
+                return Err(Error::new("InvalidPrompt").field(field));
+            }
         }
         Ok(prompts)
     }
 }
-/// The files at `paths`, joined byte for byte. A relative path is one the
-/// default names, beside it in the binary.
+/// The files at `paths`, joined byte for byte.
 fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
     let mut text = String::new();
     for path in paths {
-        let part = match PROMPTS.iter().find(|(name, _)| path == Path::new(name)) {
-            Some((_, part)) => (*part).to_owned(),
-            None if path.is_relative() => {
-                return Err(Error::new("InvalidPrompt").field(field).path(path));
-            }
-            None => {
-                let bytes = read(path, PROMPT_LIMIT).map_err(|error| error.field(field))?;
-                String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?
-            }
-        };
-        text += &part;
+        text += &read(path, PROMPT_LIMIT).map_err(|error| error.field(field))?;
         if text.len() > PROMPT_LIMIT {
             return Err(Error::new("InvalidPrompt").field(field).path(path));
         }
@@ -619,8 +600,12 @@ pub struct Config {
     pub path: PathBuf,
 }
 impl Config {
+    /// The file at `path`, merged, with `profile` or else the one the file
+    /// picks; any error names the file.
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
-        Self::read(path, profile, Fallback::Strict)
+        let path = absolute(path)?;
+        let merged = open(&path).and_then(|file| Self::merge(file, profile, &path));
+        merged.map_err(|error| error.path(&path))
     }
 
     /// The settings without a profile, with `ca_file` resolved, for a
@@ -647,33 +632,12 @@ impl Config {
         Ok(shown(&profiles(path)?, current))
     }
 
-    /// The UI's start, where a file with no default and several profiles
-    /// still works: the profile used last applies, else the first by name
-    /// that is not hidden, or the first when all are. Scripts keep the
-    /// strict `load`, so a remembered name never changes which model `run`
-    /// uses.
-    pub fn start(path: &Path, profile: Option<&str>, remembered: Option<&str>) -> Result<Self> {
-        Self::read(path, profile, Fallback::Ui(remembered))
-    }
-
-    /// The file at `path`, merged; any error names the file.
-    fn read(path: &Path, profile: Option<&str>, fallback: Fallback<'_>) -> Result<Self> {
-        let path = absolute(path)?;
-        let merged = open(&path).and_then(|file| Self::merge(file, profile, fallback, &path));
-        merged.map_err(|error| error.path(&path))
-    }
-
     /// The selected profile over the file over the default. `path` is where
     /// the file was read; its relative paths resolve against its directory.
-    fn merge(
-        mut file: Layer,
-        profile: Option<&str>,
-        fallback: Fallback<'_>,
-        path: &Path,
-    ) -> Result<Self> {
+    fn merge(mut file: Layer, profile: Option<&str>, path: &Path) -> Result<Self> {
         let base = base(path)?;
         let mut profiles = file.profiles.take().unwrap_or_default();
-        let name = select(&profiles, file.default.as_deref(), profile, fallback)?;
+        let name = select(&profiles, file.default.as_deref(), profile)?;
         let names = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
         let mut selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
@@ -682,18 +646,10 @@ impl Config {
         }
         file.resolve(base)?;
         selected.resolve(base)?;
-        // A prompt the user names wins over a snippet of its name; one the
-        // default names would quietly lose to the snippet `lh` once read.
-        let named = PROMPT_NAMES.map(|field| file.sets(field) || selected.sets(field));
         let environment_named = file.sets("environment") || selected.sets("environment");
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
-        for (field, named) in PROMPT_NAMES.into_iter().zip(named) {
-            if !named {
-                snippet_prompt(&file.snippets, field)?;
-            }
-        }
         let cwd = match &file.cwd {
             Some(cwd) => cwd.clone(),
             None => std::env::current_dir()?,
@@ -717,9 +673,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let (file, profile) = (&self.file, &self.profile);
-        if file.retry_max_ms.0 < file.retry_base_ms.0 || !profile.valid() {
-            return Err(Error::new("InvalidConfig"));
-        }
+        profile.validate()?;
         profile.validate_auth(file)?;
         profile.validate_wire()?;
         let media = &profile.media;
@@ -771,9 +725,10 @@ impl Config {
     /// the default built in. Fields none of them sets are left out; lists
     /// keep their order.
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
-        let cfg = Self::read(path, profile, Fallback::Strict)?;
+        let cfg = Self::load(path, profile)?;
         let raw = |bytes: &[u8]| json::document::<Map<String, Value>>(&uncomment(bytes));
-        let file = raw(&read(&cfg.path, LIMIT)?).map_err(|error| error.path(&cfg.path))?;
+        let file =
+            raw(read(&cfg.path, LIMIT)?.as_bytes()).map_err(|error| error.path(&cfg.path))?;
         let default = raw(DEFAULT.as_bytes())?;
         let selected = (file.get("profiles"))
             .and_then(|profiles| profiles.get(&cfg.name))
@@ -837,9 +792,10 @@ impl Layer {
             paths.into_iter().flatten().try_for_each(at(field))?;
         }
         if let Some(tools) = &mut self.tool_descriptions {
-            [&mut tools.shell, &mut tools.mcp]
+            let paths = [&mut tools.shell, &mut tools.mcp, &mut tools.agent];
+            paths
                 .into_iter()
-                .chain(tools.agent.as_mut())
+                .flatten()
                 .try_for_each(at("tool_descriptions"))?;
         }
         if let Some(environment) = &mut self.environment
@@ -878,12 +834,17 @@ fn acyclic(profiles: &BTreeMap<String, Layer>, file: &Layer) -> Result<()> {
         }
     }
     // Depth first from each profile; the path so far is the cycle once a
-    // name comes back.
+    // name comes back. A name already cleared is not walked again, so
+    // profiles that share children take linear time.
     fn visit<'a>(
         name: &'a str,
         path: &mut Vec<&'a str>,
+        cleared: &mut Vec<&'a str>,
         agents: &dyn Fn(&str) -> &'a [String],
     ) -> Result<()> {
+        if cleared.contains(&name) {
+            return Ok(());
+        }
         if let Some(at) = path.iter().position(|seen| *seen == name) {
             let cycle = (path[at..].iter().chain([&name])).copied();
             let cycle = cycle.collect::<Vec<_>>().join(" -> ");
@@ -892,13 +853,15 @@ fn acyclic(profiles: &BTreeMap<String, Layer>, file: &Layer) -> Result<()> {
         }
         path.push(name);
         for child in agents(name) {
-            visit(child, path, agents)?;
+            visit(child, path, cleared, agents)?;
         }
         path.pop();
+        cleared.push(name);
         Ok(())
     }
+    let mut cleared = Vec::new();
     for name in profiles.keys() {
-        visit(name, &mut Vec::new(), &agents)?;
+        visit(name, &mut Vec::new(), &mut cleared, &agents)?;
     }
     Ok(())
 }
@@ -923,18 +886,6 @@ fn builtin() -> Layer {
         default: None,
         profiles: None,
         ..layer
-    }
-}
-/// A snippet named like the prompt `field` once replaced it; now it would
-/// quietly not, so it fails until the file names that prompt itself.
-fn snippet_prompt(snippets: &[PathBuf], field: &'static str) -> Result<()> {
-    let mut paths = snippets.iter().map(|entry| match entry.is_dir() {
-        true => entry.join(field),
-        false => entry.clone(),
-    });
-    match paths.find(|path| path.is_file() && path.ends_with(field)) {
-        Some(path) => Err(Error::new("PromptSnippet").field(field).path(&path)),
-        None => Ok(()),
     }
 }
 /// The environment's program, when it has a slash, must be a file. The
@@ -980,24 +931,10 @@ impl Paths {
         let config = root(config, ".config", "ConfigPathUnavailable")?;
         let state = root(state, ".local/state", "StatePathUnavailable")?;
         Ok(Self {
-            config: app_path(&config, "config.json"),
-            sessions: app_path(&state, "sessions"),
+            config: config.join("lh").join("config.json"),
+            sessions: state.join("lh").join("sessions"),
             auth: state.join("lh").join("chatgpt"),
         })
-    }
-}
-
-/// `root/lh/rest`, or the `root/harness/rest` an earlier version wrote while
-/// that is the only one there: a config and its sessions survive the rename,
-/// and nothing is orphaned. Remove once no user
-/// can still have the old directory.
-fn app_path(root: &Path, rest: &str) -> PathBuf {
-    let new = root.join("lh").join(rest);
-    let old = root.join("harness").join(rest);
-    if new.exists() || !old.exists() {
-        new
-    } else {
-        old
     }
 }
 
@@ -1015,59 +952,45 @@ fn uncomment(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Write the default configuration to `path` and the prompt files it names
-/// beside it, and return the files written. One already there as written is
-/// kept; one that differs fails, or with `force` moves to `NAME.old`, which
-/// must not exist yet. Conflicts are checked before anything is written. The
-/// prompts go first and the config last, so a config never names a missing
-/// prompt. A file is replaced only once its old bytes are on disk as
-/// `NAME.old`, and a failed write removes what it began.
-pub fn init(path: &Path, force: bool) -> Result<Vec<PathBuf>> {
+/// Write the default configuration to `path`, and whether it did: one
+/// already there as written is kept. One that differs fails, or with
+/// `force` moves to `NAME.old`, which must not exist yet; it is replaced
+/// only once its old bytes are on disk there, and a failed write leaves it
+/// as it was.
+pub fn init(path: &Path, force: bool) -> Result<bool> {
     let dir = base(path)?;
-    let files = PROMPTS
-        .map(|(name, text)| (dir.join(name), text))
-        .into_iter()
-        .chain([(path.to_owned(), DEFAULT)]);
-    let mut writes = Vec::new();
-    for (path, text) in files {
-        let old = match file::missing(file::read_bytes(&path, LIMIT))? {
-            Some(old) if old == text.as_bytes() => continue,
-            Some(_) if !force => return Err(Error::new("PathAlreadyExists").path(&path)),
-            old => old,
-        };
-        let mut saved = path.clone().into_os_string();
-        saved.push(".old");
-        let saved = PathBuf::from(saved);
-        if old.is_some() && saved.symlink_metadata().is_ok() {
-            return Err(Error::new("PathAlreadyExists").path(&saved));
-        }
-        writes.push((path, text, old.map(|old| (saved, old))));
-    }
-    for (path, text, old) in &writes {
-        let dir = base(path)?;
-        file::create_dir(dir)?;
-        let Some((saved, old)) = old else {
-            durable(path, text.as_bytes())?;
-            continue;
-        };
-        durable(saved, old)?;
-        let mut temporary = path.clone().into_os_string();
-        temporary.push(format!("-{}.tmp", file::random()?));
-        let temporary = PathBuf::from(temporary);
-        let replaced = durable(&temporary, text.as_bytes())
-            .and_then(|()| sync(dir))
-            .and_then(|()| {
-                std::fs::rename(&temporary, path).map_err(|e| Error::from(e).path(path))
-            });
-        if let Err(error) = replaced {
-            // The file stays as it was: drop the copy and the temporary.
-            let _ = std::fs::remove_file(&temporary);
-            let _ = std::fs::remove_file(saved);
-            return Err(error);
-        }
+    let old = match file::missing(file::read_bytes(path, LIMIT))? {
+        Some(old) if old == DEFAULT.as_bytes() => return Ok(false),
+        Some(_) if !force => return Err(Error::new("PathAlreadyExists").path(path)),
+        old => old,
+    };
+    file::create_dir(dir)?;
+    let Some(old) = old else {
+        durable(path, DEFAULT.as_bytes())?;
         sync(dir)?;
+        return Ok(true);
+    };
+    let mut saved = path.to_owned().into_os_string();
+    saved.push(".old");
+    let saved = PathBuf::from(saved);
+    if saved.symlink_metadata().is_ok() {
+        return Err(Error::new("PathAlreadyExists").path(&saved));
     }
-    Ok(writes.into_iter().map(|(path, ..)| path).collect())
+    durable(&saved, &old)?;
+    let mut temporary = path.to_owned().into_os_string();
+    temporary.push(format!("-{}.tmp", file::random()?));
+    let temporary = PathBuf::from(temporary);
+    let replaced = durable(&temporary, DEFAULT.as_bytes())
+        .and_then(|()| sync(dir))
+        .and_then(|()| std::fs::rename(&temporary, path).map_err(|e| Error::from(e).path(path)));
+    if let Err(error) = replaced {
+        // The file stays as it was: drop the copy and the temporary.
+        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(&saved);
+        return Err(error);
+    }
+    sync(dir)?;
+    Ok(true)
 }
 /// A new private file at `path` holding `bytes`, on disk once this returns;
 /// one that fails partway is removed.
@@ -1092,51 +1015,14 @@ fn sync(dir: &Path) -> Result<()> {
 /// The file at `path`. A mistake quotes its line: configuration holds no
 /// secret.
 fn open(path: &Path) -> Result<Layer> {
-    let bytes = read(path, LIMIT)?;
+    let bytes = read(path, LIMIT)?.into_bytes();
     let text = uncomment(&bytes);
-    removed(&text).map_err(|error| error.path(path))?;
     let layer: Layer = (json::document(&text)).map_err(|error| error.quote(&bytes).path(path))?;
     // Only a profile may set `hidden`.
     if layer.hidden.is_some() {
         return Err(Error::new("InvalidConfig").field("hidden").path(path));
     }
     Ok(layer)
-}
-/// A field lh no longer reads, in the file or a profile, fails by name with
-/// the field that replaced it. A file that does not parse is left to the
-/// parser, which quotes its line.
-fn removed(bytes: &[u8]) -> Result<()> {
-    let Ok(Value::Object(file)) = json::value(bytes) else {
-        return Ok(());
-    };
-    let profiles = file.get("profiles").and_then(Value::as_object);
-    let profiles = profiles.into_iter().flat_map(Map::values);
-    let layers = std::iter::once(&file).chain(profiles.filter_map(Value::as_object));
-    for layer in layers {
-        if let Some((field, by)) = REMOVED.iter().find(|(field, _)| layer.contains_key(*field)) {
-            let error = Error::new("RemovedField").field(field);
-            let error = error.with(Fact::Detail("replaced by", (*by).into()));
-            // A word prefix moved as is would allow `git status; rm -rf ~`.
-            return Err(match *by {
-                "policy" => error.with(Fact::Detail(
-                    "see",
-                    "the safe argument class in README.md, Policy and execution".into(),
-                )),
-                _ => error,
-            });
-        }
-    }
-    // A server's `allow` became the policy's rules for its tools.
-    let servers = file.get("mcp_servers").and_then(Value::as_object);
-    let mut servers = servers
-        .into_iter()
-        .flat_map(Map::values)
-        .filter_map(Value::as_object);
-    if servers.any(|server| server.contains_key("allow")) {
-        let error = Error::new("RemovedField").field("allow");
-        return Err(error.with(Fact::Detail("replaced by", "policy.mcp".into())));
-    }
-    Ok(())
 }
 /// The directory of the file at `path`, which its relative paths resolve
 /// against.
@@ -1158,25 +1044,13 @@ pub fn valid_name(name: &str) -> bool {
         && !name.ends_with(char::is_whitespace)
         && !name.chars().any(char::is_control)
 }
-/// Where a file that names no default and holds several profiles falls back.
-/// A script must not change which profile it uses, so it fails instead.
-pub enum Fallback<'a> {
-    Strict,
-    /// The UI repeats the profile used last, when the file still offers it.
-    Ui(Option<&'a str>),
-}
-/// The profile named by `--profile`, else the file default, else the
-/// fallback: the only profile, or the UI's, or the file's first by name.
-/// The UI's own pick skips a hidden profile, unless all are.
+/// The profile named by `--profile`, else the file default, else the only
+/// profile that is not hidden. Several leave the choice to the user.
 fn select(
     profiles: &BTreeMap<String, Layer>,
     default: Option<&str>,
     requested: Option<&str>,
-    fallback: Fallback<'_>,
 ) -> Result<String> {
-    if profiles.is_empty() {
-        return Err(Error::new("MissingProfile"));
-    }
     if profiles.keys().any(|name| !valid_name(name)) {
         return Err(Error::new("InvalidProfile"));
     }
@@ -1188,22 +1062,19 @@ fn select(
             .then(|| name.to_owned())
             .ok_or(Error::new("UnknownProfile"));
     }
-    if profiles.len() == 1 {
-        return Ok(profiles.keys().next().unwrap().clone());
+    let mut offered = (profiles.iter()).filter(|(_, profile)| profile.hidden != Some(true));
+    match (offered.next(), offered.next(), profiles.len()) {
+        (Some((name, _)), None, _) => Ok(name.clone()),
+        (None, _, 1) => Ok(profiles.keys().next().expect("one profile").clone()),
+        _ => {
+            let names = profiles.keys().cloned().collect::<Vec<_>>().join(", ");
+            let error = Error::new("MissingProfile");
+            Err(match names.is_empty() {
+                true => error,
+                false => error.with(Fact::Detail("profiles", names)),
+            })
+        }
     }
-    // No default, several profiles. The UI repeats the profile used last,
-    // when this file still offers it and it is not hidden, else takes the
-    // first by name that is not hidden (the first when all are).
-    let Fallback::Ui(remembered) = fallback else {
-        return Err(Error::new("MissingProfile"));
-    };
-    let offered = |name: &&str| profiles.get(*name).is_some_and(|p| p.hidden != Some(true));
-    if let Some(name) = remembered.filter(offered) {
-        return Ok(name.to_owned());
-    }
-    let mut names = profiles.keys().map(String::as_str);
-    let first = names.clone().find(offered).or(names.next());
-    Ok(first.expect("checked non-empty").to_owned())
 }
 
 /// URL shape shared by configuration endpoints and session frames.
@@ -1224,7 +1095,6 @@ mod tests {
         Config::merge(
             serde_json::from_value(value).map_err(|_| Error::new("InvalidJson"))?,
             None,
-            Fallback::Strict,
             Path::new("/tmp/config.json"),
         )
     }
@@ -1297,13 +1167,7 @@ mod tests {
         let load = |name| {
             let mut layer: Layer = serde_json::from_value(file.clone()).unwrap();
             layer.policy = Some(policy.clone());
-            Config::merge(
-                layer,
-                Some(name),
-                Fallback::Strict,
-                Path::new("/tmp/c.json"),
-            )
-            .unwrap()
+            Config::merge(layer, Some(name), Path::new("/tmp/c.json")).unwrap()
         };
         let a = load("a");
         assert_eq!(a.profile.endpoint, "https://file.invalid/x");
@@ -1344,29 +1208,24 @@ mod tests {
     }
 
     #[test]
-    fn prompt_fields_join_their_files_byte_for_byte() {
+    fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.json");
         std::fs::write(tmp.path().join("a.md"), "one\n").unwrap();
         std::fs::write(tmp.path().join("b.md"), "two").unwrap();
         let mut file = profile(json!({}));
         file["instructions"] = json!(["a.md", "b.md", "a.md"]);
-        file["tool_descriptions"] = json!({"shell": "b.md", "mcp": "a.md"});
+        file["compact"] = json!(["b.md"]);
+        file["tool_descriptions"] = json!({"mcp": "a.md"});
         std::fs::write(&path, file.to_string()).unwrap();
         let cfg = Config::load(&path, None).unwrap();
         assert_eq!(cfg.prompts.instructions, "one\ntwoone\n");
-        assert_eq!(cfg.prompts.shell, "two");
-        // A relative path the file names is beside it, never built in.
-        file["tool_descriptions"]["mcp"] = json!("prompts/mcp.md");
-        std::fs::write(&path, file.to_string()).unwrap();
-        let failed = Config::load(&path, None).err().unwrap();
-        assert_eq!(failed.name(), "FileNotFound");
-        assert!(
-            failed.report(false).contains("field `tool_descriptions`"),
-            "{failed}"
-        );
-        file["tool_descriptions"]["mcp"] = json!("a.md");
-        std::fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(cfg.prompts.compact, "two");
+        assert_eq!(cfg.prompts.mcp, "one\n");
+        // A tool the field leaves out keeps its built-in description, as
+        // does a prompt no field names.
+        assert_eq!(cfg.prompts.shell, SHELL);
+        assert_eq!(cfg.prompts.resume, RESUME);
         std::fs::remove_file(tmp.path().join("b.md")).unwrap();
         let failed = Config::load(&path, None).err().unwrap();
         assert_eq!(failed.name(), "FileNotFound");
@@ -1374,35 +1233,31 @@ mod tests {
             failed.report(false).contains("field `instructions`"),
             "{failed}"
         );
-        // The default's prompts are built in.
+        // Unset, every prompt is built in; a profile sets its own.
         let cfg = config(profile(json!({}))).unwrap();
-        assert_eq!(cfg.prompts.instructions, PROMPTS[0].1);
-        assert_eq!(cfg.prompts.compact, PROMPTS[1].1);
-        assert_eq!(cfg.prompts.mcp, PROMPTS[4].1);
-        // A profile sets its own; an empty compaction prompt fails.
-        let mut file = profile(json!({"compact": []}));
-        file["instructions"] = json!([]);
-        assert_eq!(error(file), "InvalidPrompt");
+        let built = [INSTRUCTIONS, COMPACT, RESUME, SHELL, MCP, AGENT];
+        let prompts = &cfg.prompts;
+        let read = [
+            &prompts.instructions,
+            &prompts.compact,
+            &prompts.resume,
+            &prompts.shell,
+            &prompts.mcp,
+            &prompts.agent,
+        ];
+        assert!(read.iter().zip(built).all(|(read, built)| *read == built));
         let cfg = config(profile(json!({"instructions": []}))).unwrap();
         assert_eq!(cfg.prompts.instructions, "");
-    }
-
-    #[test]
-    fn a_snippet_named_like_a_prompt_fails_until_the_file_names_that_prompt() {
-        let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
-        std::fs::create_dir(tmp.path().join("snippets")).unwrap();
-        std::fs::write(tmp.path().join("snippets/compact"), "mine").unwrap();
-        std::fs::write(tmp.path().join("mine.md"), "mine").unwrap();
-        let mut file = profile(json!({}));
-        file["snippets"] = json!(["snippets"]);
-        std::fs::write(&path, file.to_string()).unwrap();
-        let error = Config::load(&path, None).err().unwrap();
-        assert_eq!(error.name(), "PromptSnippet");
-        assert!(error.report(false).contains("field `compact`"), "{error}");
-        file["compact"] = json!(["mine.md"]);
-        std::fs::write(&path, file.to_string()).unwrap();
-        assert_eq!(Config::load(&path, None).unwrap().prompts.compact, "mine");
+        // An empty compaction or resume prompt fails, naming its field.
+        for field in ["compact", "resume"] {
+            let error = config(profile(json!({field: []}))).err().unwrap();
+            assert_eq!(error.name(), "InvalidPrompt");
+            assert!(error.report(false).contains(field), "{error}");
+        }
+        assert_eq!(
+            error(profile(json!({"tool_descriptions": {"other": "a.md"}}))),
+            "InvalidJson"
+        );
     }
 
     #[test]
@@ -1423,12 +1278,16 @@ mod tests {
             "  \"notify\": false, // file\n",
             // A null is unset, so the default applies and says so.
             "  \"retry_max\": 4, // default\n",
-            "  \"instructions\": [\"prompts/instructions.md\"], // default\n",
+            "  \"idle_timeout_s\": 120, // default\n",
         ] {
             assert!(shown.contains(line), "{line}{shown}");
         }
         assert!(!shown.contains("\"profiles\""), "{shown}");
         assert!(!shown.contains("\"cwd\""), "{shown}");
+        assert!(
+            !shown.contains("\"instructions\""),
+            "the built-in one: {shown}"
+        );
         let error = Config::show(&path, Some("b")).err().unwrap();
         assert_eq!(error.name(), "UnknownProfile");
         // Without a default, two profiles pick none, as `run` does.
@@ -1444,55 +1303,35 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_a_config_and_init_writes_it_with_its_prompts() {
+    fn the_default_is_a_config_and_init_writes_it_alone() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("lh/config.json");
-        let written = init(&path, false).unwrap();
-        assert_eq!(written.len(), 1 + PROMPTS.len());
+        assert!(init(&path, false).unwrap());
+        let written: Vec<_> = std::fs::read_dir(tmp.path().join("lh")).unwrap().collect();
+        assert_eq!(written.len(), 1);
         let cfg = Config::load(&path, None).unwrap();
         assert_eq!(cfg.name, "claude");
         assert_eq!(cfg.profiles, ["chatgpt", "claude", "openrouter"]);
-        assert_eq!(cfg.prompts.instructions, PROMPTS[0].1);
-        assert_eq!(
-            cfg.file.instructions,
-            [tmp.path().join("lh/prompts/instructions.md")]
-        );
+        assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
         assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
         for name in ["openrouter", "chatgpt"] {
             Config::load(&path, Some(name)).unwrap();
         }
-        // The same files again are kept.
-        assert!(init(&path, false).unwrap().is_empty());
+        // The same file again is kept.
+        assert!(!init(&path, false).unwrap());
         // A changed one is kept unless forced, and then saved once.
-        let prompt = tmp.path().join("lh/prompts/compact.md");
-        std::fs::write(&prompt, "mine").unwrap();
+        std::fs::write(&path, "mine").unwrap();
         let error = init(&path, false).err().unwrap();
         assert_eq!(error.name(), "PathAlreadyExists");
-        assert_eq!(init(&path, true).unwrap(), std::slice::from_ref(&prompt));
-        let saved = tmp.path().join("lh/prompts/compact.md.old");
+        assert!(init(&path, true).unwrap());
+        let saved = tmp.path().join("lh/config.json.old");
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "mine");
-        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), PROMPTS[1].1);
-        std::fs::write(&prompt, "again").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT);
+        std::fs::write(&path, "again").unwrap();
         let error = init(&path, true).err().unwrap();
         assert_eq!(error.name(), "PathAlreadyExists");
-        assert!(error.report(false).contains("compact.md.old"), "{error}");
-        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "again");
-    }
-
-    #[test]
-    fn a_failed_write_stops_before_the_config_and_a_retry_finishes() {
-        let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("lh/config.json");
-        // A dangling link where the config goes: the prompts are written,
-        // then the config write fails.
-        std::fs::create_dir_all(tmp.path().join("lh")).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &path).unwrap();
-        assert!(init(&path, false).is_err());
-        let prompt = tmp.path().join("lh/prompts/compact.md");
-        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), PROMPTS[1].1);
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(init(&path, false).unwrap(), std::slice::from_ref(&path));
-        Config::load(&path, None).unwrap();
+        assert!(error.report(false).contains("config.json.old"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "again");
     }
 
     #[test]
@@ -1501,25 +1340,19 @@ mod tests {
         let tmp = crate::test_support::tempdir();
         let (dir, path) = (tmp.path().join("lh"), tmp.path().join("lh/config.json"));
         init(&path, false).unwrap();
-        let prompt = dir.join("prompts/compact.md");
-        std::fs::write(&prompt, "my prompt").unwrap();
         std::fs::write(&path, "{\"default\": \"mine\"}\n").unwrap();
-        // The config's directory takes no new file: the prompt is replaced,
-        // then saving the config fails before it is touched.
+        // The config's directory takes no new file: saving the config fails
+        // before it is touched.
         let mode = |mode| std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(&dir, mode(0o500)).unwrap();
         let failed = init(&path, true);
         std::fs::set_permissions(&dir, mode(0o700)).unwrap();
         assert!(failed.is_err());
-        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), PROMPTS[1].1);
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
-        assert_eq!(read("prompts/compact.md.old"), "my prompt");
         assert_eq!(read("config.json"), "{\"default\": \"mine\"}\n");
-        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
-        left.retain(|entry| entry.file_name() != "prompts");
-        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // A retry finishes, and the old config is saved.
-        assert_eq!(init(&path, true).unwrap(), std::slice::from_ref(&path));
+        assert!(init(&path, true).unwrap());
         assert_eq!(read("config.json.old"), "{\"default\": \"mine\"}\n");
         Config::load(&path, None).unwrap();
     }
@@ -1536,7 +1369,6 @@ mod tests {
         let selected = Config::merge(
             serde_json::from_value(file.clone()).unwrap(),
             Some("first"),
-            Fallback::Strict,
             Path::new("/tmp/config.json"),
         )
         .unwrap();
@@ -1550,99 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn a_default_always_wins_over_the_profile_used_last() {
-        let file = json!({
-            "default": "second",
-            "profiles": {
-                "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
-                "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
-            },
-        });
-        let load = |remembered: Option<&str>| {
-            Config::merge(
-                serde_json::from_value(file.clone()).unwrap(),
-                None,
-                Fallback::Ui(remembered),
-                Path::new("/tmp/config.json"),
-            )
-            .unwrap()
-            .name
-        };
-        // `--profile` beats the default; the default beats the last used one.
-        assert_eq!(load(Some("first")), "second");
-        assert_eq!(
-            Config::merge(
-                serde_json::from_value(file.clone()).unwrap(),
-                Some("first"),
-                Fallback::Ui(Some("first")),
-                Path::new("/tmp/config.json"),
-            )
-            .unwrap()
-            .name,
-            "first"
-        );
-    }
-
-    #[test]
-    fn a_remembered_profile_only_decides_an_ambiguous_config() {
-        // One shared record: a config that names a profile ignores it, so
-        // two configs with a profile of the same name cannot disagree.
-        let one = json!({
-            "default": "work",
-            "profiles": {"work": {"endpoint": "https://a.invalid/v1/chat/completions", "model": "one"}},
-        });
-        let resolved = Config::merge(
-            serde_json::from_value(one).unwrap(),
-            None,
-            Fallback::Ui(Some("work")),
-            Path::new("/tmp/config.json"),
-        )
-        .unwrap();
-        assert_eq!(resolved.name, "work");
-        assert_eq!(resolved.profile.model, "one");
-    }
-
-    #[test]
-    fn without_a_default_the_last_used_profile_wins_else_the_first() {
-        let file = json!({
-            "profiles": {
-                "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
-                "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
-            },
-        });
-        let load = |remembered: Option<&str>| {
-            Config::merge(
-                serde_json::from_value(file.clone()).unwrap(),
-                None,
-                Fallback::Ui(remembered),
-                Path::new("/tmp/config.json"),
-            )
-            .unwrap()
-            .name
-        };
-        // Names sort, so `first` is what no memory falls back to.
-        assert_eq!(load(None), "first");
-        assert_eq!(load(Some("second")), "second");
-        // A name this file no longer has is ignored, as is a malformed one.
-        assert_eq!(load(Some("gone")), "first");
-        assert_eq!(load(Some(".hidden")), "first");
-        // A single profile is still taken, memory or not.
-        let one = json!({"profiles": {"only": {"endpoint": "https://x.invalid/a", "model": "m"}}});
-        assert_eq!(
-            Config::merge(
-                serde_json::from_value(one).unwrap(),
-                None,
-                Fallback::Ui(Some("other")),
-                Path::new("/tmp/config.json"),
-            )
-            .unwrap()
-            .name,
-            "only"
-        );
-    }
-
-    #[test]
-    fn the_own_pick_skips_hidden_profiles_and_naming_one_works() {
+    fn without_a_default_the_one_profile_not_hidden_is_picked() {
         let file = |hidden: &[&str]| {
             let mut file = json!({"profiles": {}});
             for name in ["a", "b", "c"] {
@@ -1651,21 +1391,21 @@ mod tests {
             }
             file
         };
-        let load = |hidden: &[&str], profile: Option<&str>, remembered: Option<&str>| {
+        let load = |hidden: &[&str], profile: Option<&str>| {
             let file = serde_json::from_value(file(hidden)).unwrap();
-            let path = Path::new("/tmp/config.json");
-            Config::merge(file, profile, Fallback::Ui(remembered), path).unwrap()
+            Config::merge(file, profile, Path::new("/tmp/config.json"))
         };
-        // Hidden, neither the first by name nor the one used last is picked.
-        assert_eq!(load(&["a"], None, None).name, "b");
-        assert_eq!(load(&["a", "c"], None, Some("c")).name, "b");
-        assert_eq!(load(&["a"], None, Some("c")).name, "c");
-        // Only the others are offered.
-        assert_eq!(load(&["a", "c"], None, None).profiles, ["b"]);
-        // All hidden, the first by name.
-        assert_eq!(load(&["a", "b", "c"], None, Some("c")).name, "a");
-        // Naming one always works: `--profile`, and a default for a script.
-        assert_eq!(load(&["a", "b", "c"], Some("c"), Some("b")).name, "c");
+        assert_eq!(load(&["a", "c"], None).unwrap().name, "b");
+        assert_eq!(load(&["a", "c"], None).unwrap().profiles, ["b"]);
+        // Several to choose from, or none, leave it to the user: the error
+        // names them.
+        for hidden in [&["a"][..], &["a", "b", "c"]] {
+            let error = load(hidden, None).err().unwrap();
+            assert_eq!(error.name(), "MissingProfile");
+            assert!(error.to_string().contains("a, b, c"), "{error}");
+        }
+        // Naming one always works: `--profile`, and a default.
+        assert_eq!(load(&["a", "b", "c"], Some("c")).unwrap().name, "c");
         let mut named = file(&["a", "b", "c"]);
         named["default"] = json!("b");
         assert_eq!(config(named).unwrap().name, "b");
@@ -1695,26 +1435,6 @@ mod tests {
     }
 
     #[test]
-    fn a_script_keeps_the_strict_selection() {
-        // The UI falls back; `run` must not, or a remembered name would
-        // change which model a script uses.
-        let file = json!({
-            "profiles": {
-                "first": {"endpoint": "https://first.invalid/v1/chat/completions", "model": "one"},
-                "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
-            },
-        });
-        let file = serde_json::from_value(file).unwrap();
-        assert_eq!(
-            Config::merge(file, None, Fallback::Strict, Path::new("/tmp"))
-                .err()
-                .unwrap()
-                .name(),
-            "MissingProfile"
-        );
-    }
-
-    #[test]
     fn profile_selection_is_strict() {
         let file = json!({
             "profiles": {
@@ -1724,15 +1444,10 @@ mod tests {
         });
         let choose = |profile: Option<&str>| {
             let file = serde_json::from_value(file.clone()).unwrap();
-            Config::merge(
-                file,
-                profile,
-                Fallback::Strict,
-                Path::new("/tmp/config.json"),
-            )
-            .err()
-            .unwrap()
-            .name()
+            Config::merge(file, profile, Path::new("/tmp/config.json"))
+                .err()
+                .unwrap()
+                .name()
         };
         assert_eq!(choose(Some("three")), "UnknownProfile");
         assert_eq!(choose(Some("bad name")), "UnknownProfile");
@@ -1761,8 +1476,7 @@ mod tests {
             let mut profiles = serde_json::Map::new();
             profiles.insert(name.to_owned(), one.clone());
             let file = serde_json::from_value(json!({"profiles": profiles})).unwrap();
-            Config::merge(file, None, Fallback::Strict, Path::new("/tmp/config.json"))
-                .map(|config| config.name)
+            Config::merge(file, None, Path::new("/tmp/config.json")).map(|config| config.name)
         };
         for name in [
             "GLM 5.3 Flash",
@@ -1967,10 +1681,21 @@ mod tests {
         ] {
             assert_eq!(error(profile(fields.clone())), name, "{fields}");
         }
-        let mut file = profile(json!({}));
-        file["retry_base_ms"] = 100.into();
-        file["retry_max_ms"] = 50.into();
-        assert_eq!(error(file), "InvalidConfig");
+        // Each names its field.
+        for (fields, field) in [
+            (json!({"model": ""}), "model"),
+            (
+                json!({"reasoning_efforts": ["low", "low"]}),
+                "reasoning_efforts",
+            ),
+            (
+                json!({"reasoning_effort": "low", "reasoning_efforts": ["high"]}),
+                "reasoning_efforts",
+            ),
+        ] {
+            let error = config(profile(fields)).err().unwrap();
+            assert!(error.report(false).contains(field), "{error}");
+        }
     }
 
     #[test]
@@ -2055,13 +1780,11 @@ mod tests {
                 "plain": {"endpoint": "http://127.0.0.1:8080/v1/chat/completions", "model": "m"},
             },
             "allow_http": true,
-            "allow_http_credentials": true,
             "policy": {"shell": {"git status": "allow", "'my tool'": "ask"}},
         }))
         .unwrap();
         assert_eq!(cfg.name, "https");
         assert!(cfg.file.allow_http);
-        assert!(cfg.file.allow_http_credentials);
         assert_eq!(
             Rules::verdict(cfg.file.policy.shell.decide("git status")),
             &Verdict::Action(Action::Allow)
@@ -2073,13 +1796,7 @@ mod tests {
             },
         });
         let file = serde_json::from_value(file).unwrap();
-        let cfg = Config::merge(
-            file,
-            Some("a"),
-            Fallback::Strict,
-            Path::new("/tmp/config.json"),
-        )
-        .unwrap();
+        let cfg = Config::merge(file, Some("a"), Path::new("/tmp/config.json")).unwrap();
         assert_eq!(cfg.profile.api_key_command.as_deref(), Some("printenv KEY"));
     }
 
@@ -2163,39 +1880,13 @@ mod tests {
         for bad in [json!([]), json!([""]), json!(["/bin/sh", "a\0b"])] {
             assert_eq!(error(profile(json!({"environment": bad}))), "InvalidJson");
         }
-        // `shell` is gone, in the file or a profile, and says what replaced it.
+        // A field lh no longer reads fails as unknown, naming it.
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.json");
-        for file in [
-            json!({"shell": "/bin/sh", "profiles": {}}),
-            profile(json!({"shell": "/bin/sh"})),
-        ] {
-            std::fs::write(&path, file.to_string()).unwrap();
-            let error = Config::load(&path, None).err().unwrap();
-            assert_eq!(error.name(), "RemovedField");
-            assert!(error.report(false).contains("replaced by: environment"));
-        }
-        // So are `allow` and `deny`, whose word prefixes the policy's
-        // regexes replace; a prefix moved as is would allow too much.
-        for file in [
-            profile(json!({"allow": ["git status"]})),
-            json!({"deny": ["rm"], "profiles": {}}),
-        ] {
-            std::fs::write(&path, file.to_string()).unwrap();
-            let error = Config::load(&path, None).err().unwrap();
-            assert_eq!(error.name(), "RemovedField");
-            let report = error.report(false);
-            assert!(report.contains("replaced by: policy"), "{report}");
-            assert!(report.contains("safe argument class"), "{report}");
-        }
-        // A server's `allow` points at the policy's `mcp` rules instead.
-        let server = json!({"mcp_servers": {"a": {"command": ["x"], "allow": ["read"]}}});
-        std::fs::write(&path, server.to_string()).unwrap();
+        std::fs::write(&path, profile(json!({"shell": "/bin/sh"})).to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
-        assert_eq!(error.name(), "RemovedField");
-        let report = error.report(false);
-        assert!(report.contains("replaced by: policy.mcp"), "{report}");
-        assert!(!report.contains("safe argument class"), "{report}");
+        assert_eq!(error.name(), "InvalidJson");
+        assert!(error.report(false).contains("unknown field `shell`"));
     }
 
     #[test]
@@ -2226,39 +1917,6 @@ mod tests {
         assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.json"));
         assert!(Paths::from(None, None, path("relative")).is_err());
         assert!(Paths::from(path("/c"), None, None).is_err());
-    }
-
-    #[test]
-    fn a_config_under_the_old_name_still_loads() {
-        let tmp = crate::test_support::tempdir();
-        let old = tmp.path().join("config/harness");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("config.json"), b"{}").unwrap();
-        let given = || {
-            (
-                Some(tmp.path().join("config")),
-                Some(tmp.path().join("state")),
-            )
-        };
-        let (config, state) = given();
-        assert_eq!(
-            Paths::from(config, state, None).unwrap().config,
-            old.join("config.json")
-        );
-        // The new directory wins as soon as it holds the same file.
-        let new = tmp.path().join("config/lh");
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(new.join("config.json"), b"{}").unwrap();
-        let (config, state) = given();
-        assert_eq!(
-            Paths::from(config, state, None).unwrap().config,
-            new.join("config.json")
-        );
-        // Sessions and the remembered profile fall back the same way.
-        let sessions = tmp.path().join("state/harness/sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        let (config, state) = given();
-        assert_eq!(Paths::from(config, state, None).unwrap().sessions, sessions);
     }
 
     #[test]

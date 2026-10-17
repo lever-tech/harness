@@ -311,7 +311,7 @@ impl Turn<'_, '_> {
     pub(super) fn agent(&mut self, call: &AgentCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let number = self.session.history.tool_index;
-        let artifact = session::artifact(number);
+        let artifact = crate::conversation::artifact(number);
         let clock = self.client.clock().clone();
         let started = clock.now();
         let file =

@@ -10,9 +10,10 @@ See [CONVENTIONS](CONVENTIONS.md) and [DEPENDENCIES](DEPENDENCIES.md).
 ## Develop
 
 ```text
-CARGO_HOME="$PWD/.cargo-home" nix develop --no-update-lock-file   # add --offline after fetching
+nix develop --no-update-lock-file   # add --offline after fetching
 mk fetch          # download dependencies once
 mk                # fmt-check, clippy, test
+mk ci             # nix flake check: the same, as hermetic builds
 mk build          # release build, at target/release/lh
 mk test-bin       # the binary tests; LH_BIN=PATH tests another build
 mk fuzz           # the seeded tests, 20 times over on new seeds
@@ -26,7 +27,7 @@ Copy the binary onto your `PATH`. A failing seeded test prints the
 ## Quick start
 
 ```text
-lh init                  # writes ~/.config/lh/config.json and its prompts
+lh init                  # writes ~/.config/lh/config.json
 lh auth login            # optional: log in with a ChatGPT subscription
 lh                       # open the terminal UI
 ```
@@ -71,9 +72,8 @@ it. Thinking itself is never shown; Esc shows it in the editor.
 | Esc | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
 | Tab | Complete a `:` command or `$name` snippet; several open a list |
-| Ctrl-Z, Ctrl-Shift-Z | Undo, redo a change to the prompt |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
-| Ctrl-C | Cancel the turn; else clear the prompt; else exit |
+| Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
 | Ctrl-D | Exit, on an empty prompt |
 
 | Command | Action |
@@ -144,7 +144,7 @@ server, run a local stdio bridge.
 JSON with `//` line comments. Each field comes from the profile, else the
 file, else the [default config](src/config.json), which explains its fields.
 `lh config show` prints what applies and where each value comes from.
-`--profile` picks a profile, else `default`, else the only one.
+`--profile` picks a profile, else `default`, else the only one not hidden.
 
 | Field | Meaning |
 | --- | --- |
@@ -158,8 +158,9 @@ file, else the [default config](src/config.json), which explains its fields.
 | `environment` | What commands run through; default `["/bin/bash", "-c"]` |
 | `media` | File types the model may read with `view`, such as `image/png` |
 | `agents`, `mcp` | Profiles it may start; MCP servers it may use |
-| `instructions`, `snippets` | System prompt files; where Tab finds `$name` |
-| `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP, CA roots, proxies |
+| `instructions`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt |
+| `snippets` | Where Tab finds `$name` |
+| `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP beyond loopback, CA roots, proxies |
 | `extra_body` | Fields merged into each request |
 | `colors` | Four UI colors; `NO_COLOR` turns them off |
 
@@ -172,7 +173,7 @@ Rules, environment, and limits apply at once.
 ```json
 "policy": {
   "shell": {
-    "(git (status|diff|log)|ls|rg|cat)( [^;&|<>$`()\\n]*)?": "allow",
+    "(git (status|diff)|ls|cat)( [^;&|<>$`()\\n]*)?": "allow",
     "git push.*": "deny"
   },
   "mcp": {"github (get_issue|list_issues)": "allow"}
@@ -181,7 +182,8 @@ Rules, environment, and limits apply at once.
 
 - Each key is a regex ([regex-lite](https://docs.rs/regex-lite)) that must
   match the call's whole text: the command, `SERVER TOOL`, or the child's
-  profile.
+  profile. A command that reads a saved output is checked as
+  `COMMAND < "NAME"`.
 - The last rule that matches wins. A call no rule matches asks. Headless, a
   call that asks stops with exit 4.
 - An action is `allow`, `ask`, `deny`, or a program that decides (exit 0
@@ -193,14 +195,15 @@ Rules, environment, and limits apply at once.
   `git status; rm -rf ~`.
 
 **Rules are not a sandbox.** They see only the text: allowing `find` allows
-`find -exec`. The boundary is the `environment` each command runs through,
+`find -exec`, `rg` allows `rg --pre=PROG`, and `git log` allows
+`git log --output=FILE`. The boundary is the `environment` each command runs through,
 such as `["ssh", "-T", "host"]` or a sandbox wrapper (`sandbox-exec`,
 `bwrap`). For unattended runs, use a sandbox with `"shell": "allow"`.
 
 ## Privacy and safety
 
-- Keys come only from `api_key_command`, which runs on this machine, never
-  through `environment`. A key is never written to the config, sessions, or
+- Keys come only from `api_key_command`, which runs on this machine in the
+  config's directory, never through `environment`. A key is never written to the config, sessions, or
   logs. Commands never see `*_API_KEY` variables or a key lh fetched. An MCP
   server gets the same variables plus the ones its `env` names, but never a
   key lh fetched.
@@ -224,11 +227,13 @@ jq -c 'select(.type=="attempt") | [.http_status, .usage.completion_tokens, .erro
 ```
 
 On exit the UI prints the command that resumes the session; `:session` and
-`lh --session ID` open one. Nothing is deleted automatically.
+`lh --session ID` open one. Several windows may open one session: each shows
+what the others write, and one turn runs at a time. Nothing is deleted
+automatically.
 
 ## Compaction
 
 When the context passes `compact_threshold` (by default four fifths of what
 `context_tokens` leaves beside `max_tokens`), lh asks the model for a summary
 and drops everything before it; the log keeps the full history. `:compact`
-does it now.
+does it now. `compact` and `resume` replace its built-in prompts.

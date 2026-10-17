@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -521,10 +521,11 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
-    // Ctrl-Z in raw mode is a key that takes typing back, never SIGTSTP.
+    // Ctrl-Z in raw mode is a key that does nothing, never SIGTSTP; Ctrl-U
+    // then erases the line.
     tui.send(b"x");
     tui.until("\u{203a} x");
-    tui.send(b"\x1a");
+    tui.send(b"\x1a\x15");
     // Bracketed paste must not submit the embedded newline.
     tui.send(b"\x1b[200~hello\nworld\x1b[201~");
     // Shift-Enter, as the kitty keyboard protocol sends it, adds a newline.
@@ -827,7 +828,7 @@ fn failures_before_the_screen_is_taken_leave_the_terminal_alone() {
 /// The newest readable session's profile and effort return on the next
 /// start, unless the config names a default or a flag says otherwise.
 #[test]
-fn the_profile_and_effort_used_last_return_on_the_next_start() {
+fn the_effort_used_last_returns_on_the_next_start() {
     let tmp = support::tempdir();
     let root = tmp.path();
     let sessions = root.join("state/lh/sessions");
@@ -836,15 +837,10 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
     let config = root.join("config/lh/config.json");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     // No `cwd`: a new session starts where lh is launched.
-    let write_config = |default: Option<&str>| {
-        let profile = |model| json!({"endpoint": format!("{}/model", peer.url), "model": model, "reasoning_efforts": ["low", "high"]});
-        let mut file = json!({"profiles": {"first": profile("one"), "second": profile("two")}, "allow_http": true});
-        if let Some(default) = default {
-            file["default"] = json!(default);
-        }
-        write(&config, file);
-    };
-    write_config(None);
+    let profile = |model| json!({"endpoint": format!("{}/model", peer.url), "model": model, "reasoning_efforts": ["low", "high"]});
+    let file = json!({"default": "first", "allow_http": true,
+        "profiles": {"first": profile("one"), "second": profile("two")}});
+    write(&config, file);
     // The status line leads with the profile and the effort.
     let head = |args: &[&str], expected: &str| {
         let mut tui = Pty::start(root, args);
@@ -852,9 +848,10 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
         tui
     };
     head(&[], "first").quit();
-    // A headless run, in another directory, is remembered too.
+    // A headless run, in another directory, is remembered too; the profile
+    // is the file's to pick.
     let run = |profile: &str, effort: &str| {
-        let session = sessions.join(profile);
+        let session = sessions.join(format!("{profile}-{effort}"));
         let args = [
             "run",
             "--config",
@@ -876,16 +873,13 @@ fn the_profile_and_effort_used_last_return_on_the_next_start() {
         session
     };
     run("second", "high");
-    head(&[], "second high").quit();
-    head(&["--profile", "first"], "first high").quit();
-    head(&["--effort", "low"], "second low").quit();
-    write_config(Some("first"));
     head(&[], "first high").quit();
-    write_config(None);
+    head(&["--profile", "second"], "second high").quit();
+    head(&["--effort", "low"], "first low").quit();
     // A newer session that does not load is no memory: the one before it is.
     let newest = run("first", "low");
     head(&[], "first low").quit();
     fs::write(newest.join("conversation.jsonl"), "not json\n").unwrap();
-    head(&[], "second high").quit();
+    head(&[], "first high").quit();
     peer.finish();
 }

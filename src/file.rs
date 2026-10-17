@@ -145,10 +145,9 @@ pub fn read_all(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 }
 /// A regular UTF-8 file of at most `limit` bytes. Unlike `Directory`, it may be
 /// any user's file: config, policy, prompt, CA bundle.
-pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub fn read(path: &Path, limit: usize) -> Result<String> {
     let bytes = read_bytes(path, limit)?;
-    std::str::from_utf8(&bytes).map_err(|_| Error::new("InvalidUtf8").path(path))?;
-    Ok(bytes)
+    String::from_utf8(bytes).map_err(|_| Error::new("InvalidUtf8").path(path))
 }
 /// A regular file of at most `limit` bytes, such as an image the user adds.
 pub fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {

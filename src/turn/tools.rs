@@ -13,7 +13,7 @@ use crate::{
     mcp::{self, Failure, Launch},
     media::{self, Media},
     policy::{self, Action, Approval, Rules, Verdict},
-    session::{self, McpRecord, PolicyRecord, Record},
+    session::{McpRecord, PolicyRecord, Record},
 };
 use serde_json::{Value, json};
 use std::{
@@ -274,7 +274,15 @@ impl Turn<'_, '_> {
         }
         let policy = &self.cfg.file.policy;
         let (tool, text, rules) = match request {
-            Request::Shell(call) => ("shell", call.command.clone(), &policy.shell),
+            // Stdin is part of what runs: a rule sees it as a redirect, which
+            // the safe class excludes, so the call asks.
+            Request::Shell(call) => match &call.input {
+                Some(input) => {
+                    let text = format!("{} < {:?}", call.command, input.name);
+                    ("shell", text, &policy.shell)
+                }
+                None => ("shell", call.command.clone(), &policy.shell),
+            },
             Request::Mcp(McpCall {
                 server,
                 tool: Some(tool),
@@ -299,8 +307,15 @@ impl Turn<'_, '_> {
             Verdict::Action(action) => (*action, None),
             Verdict::Program(program) => {
                 let mut input = json!({"tool": tool, "text": text, "profile": self.cfg.name});
-                if let Request::Mcp(call) = request {
-                    input["arguments"] = Value::Object(call.arguments.clone().unwrap_or_default());
+                match request {
+                    Request::Mcp(call) => {
+                        let arguments = call.arguments.clone().unwrap_or_default();
+                        input["arguments"] = Value::Object(arguments);
+                    }
+                    Request::Shell(ShellCall {
+                        input: Some(stdin), ..
+                    }) => input["input"] = json!(stdin.name),
+                    _ => {}
                 }
                 let variables = self.variables();
                 let place = (&self.session.dir, variables.as_slice());
@@ -391,7 +406,7 @@ impl Turn<'_, '_> {
     fn serve(&mut self, call: &McpCall, checking: Duration) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let number = self.session.history.tool_index;
-        let artifact = session::artifact(number);
+        let artifact = crate::conversation::artifact(number);
         let clock = self.client.clock().clone();
         let started = clock.now();
         let limit = Duration::from_secs(call.timeout_s.into());
@@ -471,7 +486,7 @@ impl Turn<'_, '_> {
     /// artifact if the file was made. Returns why the batch stops.
     fn execute(&mut self, call: &ShellCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
-        let artifact = session::artifact(self.session.history.tool_index);
+        let artifact = crate::conversation::artifact(self.session.history.tool_index);
         let variables = &self.variables();
         let (dir, flag) = (&self.session.dir, self.flag);
         let clock = self.client.clock();
@@ -540,7 +555,7 @@ impl Turn<'_, '_> {
     }
     /// The next artifact's name if its file exists.
     pub(super) fn claim_artifact(&self) -> Option<String> {
-        let artifact = session::artifact(self.session.history.tool_index);
+        let artifact = crate::conversation::artifact(self.session.history.tool_index);
         self.session.dir.file(&artifact, Open::Read).ok()?;
         Some(artifact)
     }
@@ -701,7 +716,7 @@ mod tests {
             let task = Task::Prompt("go".into());
             let outcome = turn::run(&cfg, &task, &session, None, sink, &flag, &clock);
             assert_eq!(outcome.err().map(|error| error.name()), Some("Cancelled"));
-            session::history(&session, &Flag::new(false)).unwrap();
+            crate::session::history(&session, &Flag::new(false)).unwrap();
             let log = records(&session.join("conversation.jsonl"));
             let result = log.iter().find_map(|r| r["message"]["result"].as_object());
             let result = result.unwrap();

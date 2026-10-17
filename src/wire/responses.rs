@@ -1,12 +1,11 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
-use super::{Decode, Effort, ITEM_LIMIT, ModelResult, REPLAY_LIMIT, Replaced, Wire, bounded};
+use super::{Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Wire, append, bounded};
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     error::{Error, Result},
     json::{self, field, present, text},
     media::{Media, Urls},
     sse,
-    text::append,
     usage::Usage,
 };
 use serde_json::{Value, json};
@@ -109,26 +108,17 @@ impl Decoder {
                     .map_or(0, str::len);
                 Ok(())
             }
-            "response.in_progress"
-            | "response.function_call_arguments.done"
-            | "response.content_part.added"
-            | "response.content_part.done"
-            | "response.output_text.done"
-            | "response.output_text.annotation.added"
-            | "response.reasoning_summary_part.added"
-            | "response.reasoning_summary_part.done"
-            | "response.reasoning_summary_text.done"
-            | "response.reasoning_text.done"
-            | "codex.rate_limits"
-            | "codex.response.metadata"
-            | "response.metadata" => Ok(()),
-            _ => Err(Error::new("UnsupportedResponseEvent")),
+            // Done markers, metadata, and the event types the API adds: the
+            // final items in `response.completed` are what counts.
+            _ => Ok(()),
         }
     }
     fn added(&mut self, value: &Value) -> Result<()> {
         let item = field(value, "item")?;
         let item_id = id(item, "id")?;
-        if index(value)? != self.slots.len() || self.slots.iter().any(|s| s.id == item_id) {
+        if super::index(value, "output_index")? != self.slots.len()
+            || self.slots.iter().any(|s| s.id == item_id)
+        {
             return Err(Error::new("InvalidResponseItem"));
         }
         self.slots.push(Slot {
@@ -189,7 +179,7 @@ impl Decoder {
     fn streaming(&mut self, value: &Value, id: &str) -> Result<&mut Slot> {
         let slot = self
             .slots
-            .get_mut(index(value)?)
+            .get_mut(super::index(value, "output_index")?)
             .ok_or(Error::new("InvalidStream"))?;
         if slot.id != id || slot.item.is_some() {
             return Err(Error::new("InvalidStream"));
@@ -217,13 +207,6 @@ impl Decoder {
         }
         Ok((items, replaced))
     }
-}
-fn index(value: &Value) -> Result<usize> {
-    field(value, "output_index")?
-        .as_u64()
-        .filter(|&i| i < ITEM_LIMIT as u64)
-        .map(|i| i as usize)
-        .ok_or(Error::new("InvalidResponseIndex"))
 }
 fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     let id = text(value, key)?;
@@ -289,17 +272,7 @@ fn assemble(items: &[Value]) -> Result<Message> {
     if message.content.as_deref() == Some("") && message.tool_calls.is_empty() {
         return Err(Error::new("EmptyResponse"));
     }
-    let replay = Replay::new(Wire::OpenaiResponses, items.to_vec());
-    message.reasoning = summary(&replay).filter(|text| !text.is_empty());
-    if message
-        .reasoning
-        .as_ref()
-        .is_some_and(|text| text.len() > conversation::TEXT_LIMIT)
-    {
-        return Err(Error::new("ResponseLimit"));
-    }
-    message.provider_state = Some(replay);
-    Ok(message)
+    super::sealed(message, Replay::new(Wire::OpenaiResponses, items.to_vec()))
 }
 /// The request body without `extra_body`, which the caller merges.
 pub fn request(
@@ -387,23 +360,11 @@ fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) ->
 /// A reply's state is the provider's items, which must say exactly what the
 /// message's text and calls say, or after an edit only its reasoning items.
 pub fn validate_replay(message: &Message) -> Result<()> {
-    let Some(replay) = &message.provider_state else {
-        return Ok(());
-    };
-    if message.role != Role::Assistant {
-        return Err(Error::new("IncompatibleContinuation"));
-    }
-    if only_reasoning(&replay.output) {
-        if replay.output.is_empty() || !bounded(&replay.output) {
-            return Err(Error::new("IncompatibleContinuation"));
-        }
-        return Ok(());
-    }
-    let rebuilt = assemble(&replay.output)?;
-    if rebuilt.content != message.content || rebuilt.tool_calls != message.tool_calls {
-        return Err(Error::new("IncompatibleContinuation"));
-    }
-    Ok(())
+    super::replays(
+        message,
+        |items| only_reasoning(items).then_some(true),
+        assemble,
+    )
 }
 fn only_reasoning(items: &[Value]) -> bool {
     items.iter().all(|item| item["type"] == "reasoning")
@@ -434,17 +395,8 @@ pub fn summary(replay: &Replay) -> Option<String> {
 }
 /// The state of an edited reply: only its reasoning items, or none.
 pub fn edited(replay: &Replay) -> Option<Replay> {
-    let output: Vec<Value> = (replay.output.iter())
-        .filter(|item| item["type"] == "reasoning")
-        .cloned()
-        .collect();
-    (!output.is_empty()).then(|| Replay {
-        output,
-        endpoint: replay.endpoint.clone(),
-        wire: replay.wire,
-        model: replay.model.clone(),
-        prefix: None,
-    })
+    let output = (replay.output.iter()).filter(|item| item["type"] == "reasoning");
+    super::kept(replay, output.cloned().collect(), None)
 }
 
 #[cfg(test)]
@@ -609,6 +561,8 @@ mod tests {
             json!({"type":"response.output_item.added","output_index":1,"item":{"id":"m","type":"message","role":"assistant","content":[],"status":"in_progress"}}),
             json!({"type":"response.output_text.delta","item_id":"m","output_index":1,"delta":"hello"}),
             json!({"type":"response.output_text.done","item_id":"m","output_index":1,"text":"hello"}),
+            // An event type the API added since is passed over.
+            json!({"type":"response.future_event","item_id":"m"}),
             json!({"type":"response.output_item.done","output_index":1,"item":message}),
             json!({"type":"response.completed","response":{"id":"resp","output":[reasoning,message]}}),
         ];

@@ -152,6 +152,23 @@ pub fn accept(listener: &TcpListener) -> TcpStream {
     }
 }
 /// Runs `tick` until the client closes `stream`, as a client does that gives
+/// Whether `done` came true within the hang bound.
+pub fn until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + HANG;
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+/// The exit code of `child`, waiting up to the hang bound, then killing it.
+pub fn exited(child: &mut process::Child) -> Option<i32> {
+    until(|| !matches!(child.try_wait(), Ok(None)));
+    let _ = child.kill();
+    child.wait().unwrap().code()
+}
 /// up on a silent server once `tick` moved its clock far enough.
 pub fn until_closed(stream: &mut TcpStream, mut tick: impl FnMut()) {
     stream
@@ -371,12 +388,9 @@ pub fn assert_prefix_stable(wire: &str, requests: &[Captured]) {
 /// Convert a flat, single-model test configuration into the profile schema:
 /// provider fields move into the `fixture` profile, everything else stays
 /// shared. Tests may still pass one-profile configurations this way.
-/// Retry delays default to 1 ms.
 pub fn config(value: Value) -> Value {
     let mut map = value.as_object().unwrap().clone();
     map.remove("version");
-    // Retries and continuations must not slow the suite down.
-    map.entry("retry_base_ms").or_insert(1.into());
     let mut profile = serde_json::Map::new();
     for key in [
         "endpoint",

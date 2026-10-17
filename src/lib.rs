@@ -11,6 +11,9 @@ pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSI
 
 // ======== Primitives
 
+// Text checks and escaping.
+pub mod text;
+
 // Error names, never secrets.
 pub mod error;
 
@@ -19,9 +22,6 @@ pub mod cancel;
 
 // Real or test time.
 pub mod clock;
-
-// Text checks and escaping.
-pub mod text;
 
 // Prompts the user sends while a turn runs, taken at its next pause.
 pub mod queue;

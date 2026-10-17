@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 use support::{Peer, lh, output, write};
@@ -47,28 +47,13 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
     let written = fs::read(&config).unwrap();
     let mode = fs::metadata(&config).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    // The config and the prompts it names; its rules are empty, so
-    // everything asks.
-    let names = |dir: &Path| {
-        let mut names: Vec<_> = (fs::read_dir(dir).unwrap())
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    };
-    assert_eq!(names(&dir), ["config.json", "prompts"]);
-    assert_eq!(
-        names(&dir.join("prompts")),
-        [
-            "agent.md",
-            "compact.md",
-            "instructions.md",
-            "mcp.md",
-            "resume.md",
-            "shell.md"
-        ]
-    );
-    assert_eq!(stdout.matches("Wrote ").count(), 7, "{stdout}");
+    // The config alone, as the prompts are built in; its rules are empty,
+    // so everything asks.
+    let names: Vec<_> = (fs::read_dir(&dir).unwrap())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["config.json"]);
+    assert_eq!(stdout.matches("Wrote ").count(), 1, "{stdout}");
     let policy = output(lh(tmp.path()).args([
         "policy",
         "check",
