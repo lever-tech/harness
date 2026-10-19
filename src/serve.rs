@@ -347,7 +347,19 @@ impl Serve {
                     asked.ask(|id| approval(id, request, Some(label), why), ask, flag)
                 });
                 let mut seen = seen;
-                let mut emit = |event| hub.push(&event);
+                // The done record is written while the turn still owns its
+                // log. Publish it only after run releases that lock and the
+                // hub has the result: a client can send its next turn as
+                // soon as it reads done.
+                let mut done = None;
+                let mut emit = |event| {
+                    if matches!(&event, Event::Record(Record::Done { .. })) {
+                        done = Some(serde_json::to_vec(&event)?);
+                        Ok(())
+                    } else {
+                        hub.push(&event)
+                    }
+                };
                 let mut approve = |request: &Call, why: &str| {
                     hub.ask(|id| approval(id, request, None, why), ask, &turn_flag)
                 };
@@ -369,13 +381,7 @@ impl Serve {
                     &flag,
                     &clock,
                 );
-                // Prompts the turn never took come back rather than vanish.
-                for text in queue.take() {
-                    let first = text.lines().next().unwrap_or("");
-                    let content = format!("not sent: {first}");
-                    let _ = hub.push(&Event::Note { content });
-                }
-                hub.finish(Finished { result, seen });
+                hub.finish(Finished { result, seen }, done.as_deref());
             });
         match spawned {
             Ok(_) => {
@@ -398,6 +404,13 @@ impl Serve {
         let Some(finished) = self.hub.take_finished() else {
             return;
         };
+        // Sending and this final drain share the Serve lock. A prompt
+        // accepted after the worker stopped taking input is returned here,
+        // never stranded in the queue or carried into another session.
+        for text in self.queue.take() {
+            let first = text.lines().next().unwrap_or("");
+            let _ = self.note(&format!("not sent: {first}"));
+        }
         self.busy = false;
         if let Err(error) = &finished.result {
             // The client reads the `done` record; this is for the terminal
@@ -457,30 +470,42 @@ impl Serve {
     /// Send from `cfg` from now on. What the model sees is recorded when the
     /// session exists, so the next request carries it.
     fn adopt(&mut self, cfg: Config) -> Result<()> {
-        let change = match self.path.exists() {
-            true => {
-                let change = turn::apply(&cfg, &self.path, &cancel::CANCELLED)?;
-                // Applying wrote the settings and the frame: this server has
-                // read up to there, so the next turn answers what it saw.
-                let (_, follow) = session::follow(&self.path, &cancel::CANCELLED)?;
-                self.seen = Some(follow.bytes());
-                change
+        self.follow();
+        let change = if self.path.exists() {
+            let mut session = session::Session::existing(&self.path)?;
+            session.load(&cancel::CANCELLED)?;
+            let start = session.bytes();
+            if self.seen != Some(start) {
+                return Err(Error::new("SessionChanged"));
             }
-            false => None,
+            let change = turn::note(&cfg, &session.history, &self.path);
+            let settings = Settings {
+                name: self.name.clone(),
+                profile: cfg.name.clone(),
+                effort: cfg.effort,
+            };
+            if session.history.settings.as_ref() != Some(&settings) {
+                let record = Record::Settings(settings);
+                session.append(record.clone())?;
+                self.hub.push(&Event::Record(record))?;
+            }
+            let frame = turn::frame(&cfg, &session.history.messages);
+            if session.frame(frame.clone())? {
+                self.hub.push(&Event::Record(Record::Frame(frame)))?;
+            }
+            self.wrote(start..session.bytes());
+            self.settled = session.history.settings.clone();
+            change
+        } else {
+            None
         };
-        let label = format!("profile {}", cfg.name);
+        let effort = cfg.effort.unwrap_or(Effort::Default);
+        let label = format!("effort {}", effort.label());
         self.cfg = cfg;
-        self.settle();
         match change {
             Some(change) => self.note(&format!("{label}; {change}")),
             None => self.note(&label),
         }
-    }
-    /// The configuration `:profile NAME` makes: the file read again, in this
-    /// session's directory, at this effort where the profile offers it.
-    fn next(&self, name: &str) -> Result<Config> {
-        let next = Config::load(&self.config_path, Some(name))?;
-        turn::continued(next, &self.cfg.cwd, self.cfg.effort)
     }
     /// Use the session at `path` with `cfg`, as a new one starts.
     fn open(&mut self, cfg: Config, path: PathBuf) -> Result<()> {
@@ -576,14 +601,9 @@ fn name(serve: &mut Serve, name: Option<String>) -> Result<bool> {
     serve.note(&note)?;
     Ok(true)
 }
-/// `:profile [TEXT]`: switch profile. The web client does not ask about the
-/// cost first; the note says what the switch does to the conversation.
-fn profile(serve: &mut Serve, name: Option<String>) -> Result<bool> {
-    serve.idle()?;
-    let name = name.ok_or(Error::new("InvalidArgument"))?;
-    let next = serve.next(&name)?;
-    serve.adopt(next)?;
-    Ok(true)
+/// The browser cannot select a profile; choose it when starting the server.
+fn profile(_: &mut Serve, _: Option<String>) -> Result<bool> {
+    Err(Error::new("UnsupportedCommand"))
 }
 /// `:effort [VALUE]`: set the reasoning effort.
 fn effort(serve: &mut Serve, value: Option<String>) -> Result<bool> {
@@ -603,8 +623,18 @@ fn session(serve: &mut Serve, id: Option<String>) -> Result<bool> {
     }
     let path = session::find(&serve.sessions, &id)
         .ok_or_else(|| Error::new("UnknownSession").path(&serve.sessions.join(&id)))?;
-    let cfg = turn::resume(&serve.config_path, &path, None, false)?
+    let (_, recorded) = session::recorded(&path)?;
+    if recorded
+        .as_ref()
+        .is_some_and(|settings| settings.profile != serve.cfg.name)
+    {
+        return Err(Error::new("SessionProfileMismatch"));
+    }
+    let cfg = turn::resume(&serve.config_path, &path, None, true)?
         .ok_or_else(|| Error::new("UnknownSession").path(&path))?;
+    if cfg.name != serve.cfg.name {
+        return Err(Error::new("SessionProfileMismatch"));
+    }
     serve.open(cfg, path)?;
     Ok(true)
 }
@@ -678,21 +708,59 @@ fn prompts(count: usize) -> String {
     }
 }
 
-/// The request body, as JSON and nothing else: a page from another origin
-/// cannot send this content type without a preflight lh never answers, so
-/// nothing but the client can ask for a turn.
-fn body<T: serde::de::DeserializeOwned>(request: &http::Request) -> Result<T> {
-    let kind = request.header("content-type").map(|value| {
-        value
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-    });
-    if kind.as_deref() != Some("application/json") {
-        return Err(Error::new("InvalidContentType"));
+/// Only IP literals and localhost can name this server: a DNS name could
+/// rebind to it after serving an attacker's page. Ports may differ through
+/// a tunnel. All browser actions must come from this page, never a form or
+/// another origin. Non-browser clients may omit Origin and Sec-Fetch-Site.
+fn guard(request: &http::Request) -> Result<()> {
+    for name in ["host", "origin", "sec-fetch-site", "content-type"] {
+        if request
+            .headers
+            .iter()
+            .filter(|(key, _)| key == name)
+            .count()
+            > 1
+        {
+            return Err(Error::new("InvalidRequest"));
+        }
     }
+    let host = request.header("host").ok_or(Error::new("InvalidHost"))?;
+    if host.contains(['/', '?', '#']) {
+        return Err(Error::new("InvalidHost"));
+    }
+    let url = crate::http::Url::parse(&format!("http://{host}"))
+        .map_err(|_| Error::new("InvalidHost"))?;
+    if url.name() != "localhost" && url.name().parse::<std::net::IpAddr>().is_err() {
+        return Err(Error::new("InvalidHost"));
+    }
+    if request
+        .header("origin")
+        .is_some_and(|origin| origin != format!("http://{host}"))
+    {
+        return Err(Error::new("InvalidOrigin"));
+    }
+    if let Some(site) = request.header("sec-fetch-site") {
+        let landing = request.method == "GET" && request.path() == "/";
+        let navigation = request.method == "GET" && site == "none";
+        if site != "same-origin"
+            && !navigation
+            && !(landing && matches!(site, "cross-site" | "same-site"))
+        {
+            return Err(Error::new("InvalidOrigin"));
+        }
+    }
+    if request.method == "POST" {
+        let kind = request
+            .header("content-type")
+            .map(|value| value.split(';').next().unwrap_or("").trim());
+        if !kind.is_some_and(|kind| kind.eq_ignore_ascii_case("application/json")) {
+            return Err(Error::new("InvalidContentType"));
+        }
+    }
+    Ok(())
+}
+/// A JSON body, after the request guard checked its content type.
+fn body<T: serde::de::DeserializeOwned>(request: &http::Request) -> Result<T> {
     json::parse(&request.body)
 }
 /// What `POST /prompt` carries.
@@ -719,6 +787,13 @@ enum Choice {
 /// One request, routed. A failure is answered as JSON, never as a connection
 /// that ends without a word.
 fn route(serve: &Arc<Mutex<Serve>>, request: http::Request, mut stream: TcpStream) -> Result<()> {
+    if let Err(error) = guard(&request) {
+        return http::json(
+            &mut stream,
+            http::status(&error),
+            &json!({"error": error.name()}),
+        );
+    }
     let (method, path) = (request.method.clone(), request.path().to_owned());
     let result = match (method.as_str(), path.as_str()) {
         ("GET", "/") => http::reply(
@@ -1080,6 +1155,217 @@ mod tests {
     }
 
     #[test]
+    fn effort_never_skips_records_the_client_has_not_read() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        remade(tmp.path(), &peer.url, json!({}), "fixture");
+        let config_path = tmp.path().join("config.json");
+        let cfg = Config::load(&config_path, None).unwrap();
+        let path = tmp.path().join("sessions/one");
+        file::create_dir(path.parent().unwrap()).unwrap();
+        let (mut log, _) = session::Session::open(&path).unwrap();
+        log.start(
+            session::Header {
+                cwd: tmp.path().into(),
+                created_ms: 0,
+            },
+            turn::frame(&cfg, &[]),
+        )
+        .unwrap();
+        log.append(Record::Settings(Settings {
+            name: None,
+            profile: cfg.name.clone(),
+            effort: cfg.effort,
+        }))
+        .unwrap();
+        drop(log);
+        let mut serve = Serve::new(
+            cfg,
+            &config_path,
+            &tmp.path().join("sessions"),
+            Some(&path),
+            None,
+            Clock::test(None),
+        )
+        .unwrap();
+        let (mut log, _) = session::Session::open(&path).unwrap();
+        log.load(&cancel::CANCELLED).unwrap();
+        log.append(said("unseen terminal prompt")).unwrap();
+        let bytes = log.bytes();
+        drop(log);
+        let mut next = serve.cfg.clone();
+        next.set_effort(Effort::Low).unwrap();
+        assert_eq!(
+            serve.adopt(next.clone()).unwrap_err().name(),
+            "SessionChanged"
+        );
+        assert_eq!(
+            session::follow(&path, &cancel::CANCELLED)
+                .unwrap()
+                .1
+                .bytes(),
+            bytes
+        );
+        let frames = serve.hub.read(0, Duration::ZERO);
+        assert!(frames.iter().any(|(_, frame)| String::from_utf8_lossy(frame).contains("unseen terminal prompt")));
+        serve.hub.sent(frames.last().unwrap().0);
+        serve.applied();
+        serve.adopt(next).unwrap();
+        assert_eq!(serve.cfg.effort, Some(Effort::Low));
+    }
+
+    #[test]
+    fn completion_returns_even_a_prompt_queued_after_the_worker_finished() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        remade(tmp.path(), &peer.url, json!({}), "fixture");
+        let config_path = tmp.path().join("config.json");
+        let cfg = Config::load(&config_path, None).unwrap();
+        let mut serve = Serve::new(
+            cfg,
+            &config_path,
+            &tmp.path().join("sessions"),
+            None,
+            None,
+            Clock::test(None),
+        )
+        .unwrap();
+        serve.busy = true;
+        serve.hub.finish(
+            Finished {
+                result: Ok(turn::Outcome::Completed),
+                seen: None,
+            },
+            Some(br#"{"type":"done"}"#),
+        );
+        serve.send("late prompt".into()).unwrap();
+        serve.applied();
+        assert!(!serve.busy);
+        assert!(serve.queue.take().is_empty());
+        let frames = serve.hub.read(0, Duration::ZERO);
+        assert!(
+            frames
+                .iter()
+                .any(|(_, frame)| String::from_utf8_lossy(frame).contains("not sent: late prompt"))
+        );
+        new(&mut serve, None).unwrap();
+        assert!(serve.queue.first().is_none());
+    }
+
+    #[test]
+    fn only_literal_hosts_and_same_origin_actions_are_accepted() {
+        let request = |host: &str| http::Request {
+            method: "POST".into(),
+            target: "/cancel".into(),
+            headers: vec![
+                ("host".into(), host.into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: Vec::new(),
+        };
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:9000",
+            "localhost",
+            "LOCALHOST:8790",
+            "[::1]:8790",
+            "[::ffff:127.0.0.1]:9000",
+            "192.168.1.2:8790",
+        ] {
+            assert!(guard(&request(host)).is_ok(), "{host}");
+        }
+        for host in [
+            "",
+            "evil.test",
+            "localhost.evil.test:8790",
+            "127.0.0.1.nip.io",
+            "localhost/",
+            "localhost?x",
+            "localhost#x",
+            "localhost:bad",
+            "localhost:0",
+            "user@localhost",
+        ] {
+            assert_eq!(
+                guard(&request(host)).unwrap_err().name(),
+                "InvalidHost",
+                "{host}"
+            );
+        }
+        let mut missing = request("localhost");
+        missing.headers.remove(0);
+        assert_eq!(guard(&missing).unwrap_err().name(), "InvalidHost");
+        for (key, value, accepted) in [
+            ("origin", "http://localhost:9000", true),
+            ("origin", "http://localhost:8790", false),
+            ("origin", "https://localhost:9000", false),
+            ("origin", "http://evil.test", false),
+            ("origin", "null", false),
+            ("sec-fetch-site", "same-origin", true),
+            ("sec-fetch-site", "same-site", false),
+            ("sec-fetch-site", "cross-site", false),
+            ("sec-fetch-site", "none", false),
+        ] {
+            let mut req = request("localhost:9000");
+            req.headers.push((key.into(), value.into()));
+            assert_eq!(guard(&req).is_ok(), accepted, "{key}: {value}");
+        }
+        for key in ["host", "origin", "sec-fetch-site", "content-type"] {
+            let mut req = request("localhost");
+            req.headers.push((key.into(), "one".into()));
+            req.headers.push((key.into(), "two".into()));
+            assert_eq!(guard(&req).unwrap_err().name(), "InvalidRequest", "{key}");
+        }
+        let mut req = request("localhost");
+        req.method = "GET".into();
+        req.target = "/".into();
+        req.headers
+            .push(("sec-fetch-site".into(), "cross-site".into()));
+        assert!(guard(&req).is_ok(), "navigation may open the page");
+        for path in ["/events", "/sessions", "/artifact/tool-0.bin"] {
+            req.target = path.into();
+            assert_eq!(guard(&req).unwrap_err().name(), "InvalidOrigin", "{path}");
+        }
+    }
+
+    #[test]
+    fn every_route_checks_the_host_and_every_post_requires_json() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        let server = server(tmp.path(), &peer.url, json!({}));
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/sessions"),
+            ("GET", "/events"),
+            ("POST", "/prompt"),
+            ("POST", "/answer"),
+            ("POST", "/cancel"),
+        ] {
+            let (status, body) = server.raw(&format!(
+                "{method} {path} HTTP/1.1\r\nhost: evil.test\r\ncontent-length: 0\r\n\r\n"
+            ));
+            assert_eq!(status, 403, "{path}: {body}");
+            assert_eq!(body["error"], "InvalidHost");
+        }
+        for path in ["/prompt", "/answer", "/cancel"] {
+            for kind in [
+                "text/plain",
+                "application/x-www-form-urlencoded",
+                "multipart/form-data",
+            ] {
+                let (status, body) = server.raw(&format!("POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: {kind}\r\ncontent-length: 0\r\n\r\n"));
+                assert_eq!(status, 400, "{path}: {kind}");
+                assert_eq!(body["error"], "InvalidContentType");
+            }
+            let (status, body) = server.raw(&format!("POST {path} HTTP/1.1\r\nhost: localhost\r\norigin: http://evil.test\r\ncontent-type: application/json\r\ncontent-length: 0\r\n\r\n"));
+            assert_eq!(status, 403, "{path}: {body}");
+        }
+        let (status, body) = server.request("POST", "/cancel", None);
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], false);
+    }
+
+    #[test]
     fn every_command_the_grammar_has_is_wired() {
         let wired: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
         let grammar: Vec<&str> = (command::entries()).map(|(name, _, _)| name).collect();
@@ -1104,6 +1390,9 @@ mod tests {
             "the client, not something else"
         );
         assert!(page.contains("/events"), "{page}");
+        assert!(page.contains("content-security-policy: frame-ancestors 'none'"));
+        assert!(page.contains("x-frame-options: DENY"));
+        assert!(page.contains("x-content-type-options: nosniff"));
         let (status, commands) = server.request("GET", "/commands", None);
         assert_eq!(status, 200);
         let first = &commands[0];
@@ -1223,7 +1512,8 @@ mod tests {
         assert_eq!(policy["approval"], "allow_once");
         assert_eq!(policy["command"], "echo asked");
         // The call ran, and its output is served by name.
-        let (status, output) = server.raw("GET /artifact/tool-0.bin HTTP/1.1\r\nhost: x\r\n\r\n");
+        let (status, output) =
+            server.raw("GET /artifact/tool-0.bin HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
         assert_eq!(status, 200);
         assert_eq!(output, Value::Null, "the output is text, not JSON");
     }
@@ -1375,30 +1665,81 @@ mod tests {
         let turn = |prompt: &str| {
             let body = json!({"text": prompt}).to_string();
             server.events(
-                || assert_eq!(server.request("POST", "/prompt", Some(&body)).0, 200),
+                || {
+                    let (status, answer) = server.request("POST", "/prompt", Some(&body));
+                    assert_eq!(status, 200, "{answer}");
+                },
                 |_| {},
                 |events| events.iter().any(|event| event["type"] == "done"),
             )
         };
         // The first turn is the one that makes the session.
         assert_eq!(turn("hello").last().unwrap()["outcome"], "completed");
-        // The file changed on disk, so `:profile` records a new frame while
-        // the settings stay as they are: the log grew, and no settings
-        // record says so.
-        remade(
-            tmp.path(),
-            &peer.url,
-            json!({"shell": "allow"}),
-            "fixture-2",
-        );
+        // Changing effort records the settings and a new request frame.
         let before = server.log().len();
-        let (status, body) =
-            server.request("POST", "/prompt", Some(r#"{"text":":profile fixture"}"#));
+        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":":effort low"}"#));
         assert_eq!(status, 200);
         assert_eq!(body["reload"], true);
-        assert!(server.log().len() > before, "the frame was recorded");
+        let log = server.log();
+        assert!(log.len() > before, "the frame was recorded");
+        assert_eq!(
+            log[before..]
+                .iter()
+                .filter(|record| record["type"] == "settings")
+                .count(),
+            1
+        );
         let events = turn("again");
         assert_eq!(events.last().unwrap()["outcome"], "completed", "{events:?}");
+    }
+
+    #[test]
+    fn the_browser_cannot_change_profile_directly_or_through_a_session() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        turn_of(&server, "hello");
+        let current = server.log();
+        let other = server.dir.join("sessions/other");
+        file::create_dir(&other).unwrap();
+        std::fs::copy(
+            server.session().join("conversation.jsonl"),
+            other.join("conversation.jsonl"),
+        )
+        .unwrap();
+        let (mut view, _) = session::Session::open(&other).unwrap();
+        view.load(&cancel::CANCELLED).unwrap();
+        view.append(Record::Settings(Settings {
+            name: None,
+            profile: "other".into(),
+            effort: None,
+        }))
+        .unwrap();
+        drop(view);
+        let path = tmp.path().join("config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["profiles"]["other"] = config["profiles"]["fixture"].clone();
+        write(&path, config.clone());
+        for text in [":profile fixture", ":profile other", ":session other"] {
+            let (status, body) =
+                server.request("POST", "/prompt", Some(&json!({"text": text}).to_string()));
+            assert_eq!(status, 400, "{text}: {body}");
+            let expected = if text.starts_with(":session") {
+                "SessionProfileMismatch"
+            } else {
+                "UnsupportedCommand"
+            };
+            assert_eq!(body["error"], expected);
+            assert_eq!(server.log(), current, "{text} changed the log");
+        }
+        config["profiles"].as_object_mut().unwrap().remove("other");
+        write(&path, config);
+        let (status, body) =
+            server.request("POST", "/prompt", Some(r#"{"text":":session other"}"#));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "SessionProfileMismatch");
+        let (_, list) = server.request("GET", "/sessions", None);
+        assert_ne!(list["current"], "other");
     }
 
     #[test]
@@ -1412,7 +1753,11 @@ mod tests {
         let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":":help"}"#));
         assert_eq!(status, 200);
         assert_eq!(body["reload"], false);
-        for (line, name) in [(":bogus", "UnknownCommand"), (":q", "UnsupportedCommand")] {
+        for (line, name) in [
+            (":bogus", "UnknownCommand"),
+            (":q", "UnsupportedCommand"),
+            (":profile fixture", "UnsupportedCommand"),
+        ] {
             let (status, body) =
                 server.request("POST", "/prompt", Some(&json!({"text": line}).to_string()));
             assert_eq!(status, 400, "{line}");
@@ -1451,7 +1796,10 @@ mod tests {
     fn turn_of(server: &Server, prompt: &str) -> Vec<Value> {
         let body = json!({"text": prompt}).to_string();
         server.events(
-            || assert_eq!(server.request("POST", "/prompt", Some(&body)).0, 200),
+            || {
+                let (status, answer) = server.request("POST", "/prompt", Some(&body));
+                assert_eq!(status, 200, "{answer}");
+            },
             |_| {},
             |events| events.iter().any(|event| event["type"] == "done"),
         )

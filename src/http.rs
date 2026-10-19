@@ -527,12 +527,12 @@ mod tests {
                 true
             });
             let ca = Path::new(FIXTURES).join("ca.pem");
-            let client = Client::new(
-                if mode == "untrusted" { None } else { Some(&ca) },
-                false,
-                Clock::test(None),
-            )
-            .unwrap();
+            let mut client = Client::new(Some(&ca), false, Clock::test(None)).unwrap();
+            if mode == "untrusted" {
+                // An explicit empty trust store tests certificate rejection,
+                // independently of the host keychain or Nix build sandbox.
+                client.ca = Some(RootCertStore::empty());
+            }
             let request = Request {
                 timeout_ms: 3000,
                 ..Request::default()

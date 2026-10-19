@@ -3,6 +3,7 @@ default("check")
 
 local cargo = bin("cargo")
 local nix = bin("nix")
+local node = bin("node")
 
 -- Provision dependencies once; fetching is the one step that needs network.
 task("fetch", cargo("fetch", "--locked"))
@@ -34,6 +35,8 @@ task("test-bin", seq(
   with_env({ LH_BIN = os.getenv("LH_BIN") or built }, cargo("test", "--offline", "--locked", "--test", "binary"))
 ))
 
-task("check", needs("fmt-check", "clippy", "test"))
+task("test-client", node("--test", "src/serve/client.test.cjs"))
+
+task("check", needs("fmt-check", "clippy", "test", "test-client"))
 -- What CI runs: fmt, Clippy, and the tests, each a hermetic Nix build.
 task("ci", nix("flake", "check"))
