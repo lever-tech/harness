@@ -6,7 +6,7 @@ mod transcript;
 use super::{
     command::{Command, entries, parse, usages},
     input::{Code, Input, Key},
-    line::{Line, Style, clip, layout, plural, safe, tokens},
+    line::{Line, Style, layout, plural, safe, tokens},
     pick::{Item, Kind, Pick},
     prompt::{INPUT_LIMIT, Prompt, clean},
     snippet::{self, Found},
@@ -125,6 +125,15 @@ struct Call {
     since: Instant,
 }
 
+
+/// The kind of the last row added to the transcript: a call block and the
+/// reply text around it never touch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Call,
+    Text,
+}
+
 #[derive(Default)]
 pub struct State {
     pub width: usize,
@@ -152,6 +161,9 @@ pub struct State {
     out: Vec<Line>,
     /// Lines went to the scrollback; the next turn is set apart from them.
     printed: bool,
+    /// The kind of the last row, kept as rows print, so a call block and
+    /// the reply text around it never touch.
+    last: Option<Row>,
     stream: String,
     /// The streamed block has text, and a blank line waits for more.
     begun: bool,
@@ -217,12 +229,33 @@ impl State {
     /// A reply keeps at most one in a row, so two can only start a turn.
     fn gap(&mut self) {
         if self.printed || !self.out.is_empty() {
-            self.out.extend([Line(Vec::new()), Line(Vec::new())]);
+            self.row(Line(Vec::new()));
+            self.row(Line(Vec::new()));
         }
     }
     pub fn note(&mut self, text: &str) {
         for line in text.split('\n') {
-            self.out.push(Line::new(Style::Secondary, line));
+            self.row(Line::new(Style::Secondary, line));
+        }
+    }
+    /// A row that is neither call nor text: a note, a prompt, a turn's end.
+    /// The next call row is not set apart from it.
+    fn row(&mut self, line: Line) {
+        self.last = None;
+        self.out.push(line);
+    }
+    /// A call's row. One blank line sets it apart from the text above it,
+    /// and consecutive calls stay together.
+    fn call_row(&mut self, line: Line) {
+        if self.last.replace(Row::Call) == Some(Row::Text) {
+            self.out.push(Line(Vec::new()));
+        }
+        self.out.push(line);
+    }
+    /// A text row. One blank line sets it apart from a call block above it.
+    fn text_row(&mut self) {
+        if self.last.replace(Row::Text) == Some(Row::Call) {
+            self.out.push(Line(Vec::new()));
         }
     }
     /// A failure: its name on the status line and, when facts locate its
@@ -235,7 +268,7 @@ impl State {
     }
     /// A line that needs attention.
     fn alert(&mut self, text: &str) {
-        self.out.push(Line::new(Style::Accent, text));
+        self.row(Line::new(Style::Accent, text));
     }
     fn limit(&self) -> usize {
         self.width.saturating_sub(1).max(2)
@@ -555,7 +588,7 @@ impl State {
                 0 => Line::raw(Style::Accent, "› ".into()),
                 _ => Line(Vec::new()),
             };
-            self.out.push(prefix.and(Style::Bold, safe(line)));
+            self.row(prefix.and(Style::Bold, safe(line)));
         }
     }
     /// A prompt sent while the turn runs: it waits above the prompt until
@@ -630,7 +663,8 @@ impl State {
         }
         // In accent, so the end of a turn is easy to find.
         let line = Line::parts(parts.iter().map(|part| (Style::Accent, safe(part))));
-        self.out.push(line.clip(self.limit()));
+        let line = line.clip(self.limit());
+        self.row(line);
     }
     /// The turn's thread ended; its `done` record already drew the line.
     /// An error's facts follow it.
@@ -724,7 +758,9 @@ impl State {
         for call in std::mem::take(&mut self.calls) {
             let note = "  no result: it may have run";
             let note = Line::raw(Style::Accent, note.into());
-            self.out.push(self.call(&call, Some(note)));
+            for line in self.call(&call, Some(note)) {
+                self.call_row(line);
+            }
         }
     }
 
@@ -800,10 +836,11 @@ impl State {
         let width = self.limit();
         let mut top = Vec::new();
         if !self.stream.is_empty() {
-            if self.blank {
+            // The blank line the text's own rows will carry once printed.
+            if self.blank || self.last == Some(Row::Call) {
                 top.push(Line(Vec::new()));
             }
-            let (stream, _, _) = layout(&self.stream, "", width, 0);
+            let (stream, _, _) = layout(&self.stream, "", "", width, 0);
             top.extend(
                 stream
                     .into_iter()
@@ -820,7 +857,7 @@ impl State {
                 Style::Secondary,
                 format!("  {}", duration(self.clock.since(call.since), false)),
             );
-            top.push(self.call(call, Some(note)));
+            top.extend(self.call(call, Some(note)));
         }
         top.extend(self.doing());
         // The prompt is set apart as the turn it starts will be.
@@ -852,7 +889,7 @@ impl State {
                 .collect();
             let waiting = rows.len();
             let prompt = &self.prompt;
-            let (prompt, row, column) = layout(&prompt.text, "› ", width, prompt.cursor);
+            let (prompt, row, column) = layout(&prompt.text, "› ", "", width, prompt.cursor);
             // Secondary while a turn runs: a prompt sent now is queued.
             let marker = match self.activity {
                 Some(_) => Style::Secondary,
@@ -1396,9 +1433,10 @@ mod tests {
         ui.width = 40;
         let (live, _, _) = ui.live(10);
         assert_eq!(
-            texts(&live[..4]),
-            ["$ print 1..4  0s", "", "", "› "],
-            "a running call shows its description and time; two blank lines set the prompt apart"
+            texts(&live[..5]),
+            ["", "$ print 1..4  0s", "", "", "› "],
+            "a running call shows its description and time, set apart from the \
+text above it; two blank lines set the prompt apart"
         );
         let result = ToolResult {
             exit_code: Some(0),
@@ -1410,11 +1448,12 @@ mod tests {
         let lines = ui.take();
         assert_eq!(
             texts(&lines),
-            ["$ print 1..4"],
-            "`$` leads, then the description; no output is printed"
+            ["", "$ print 1..4"],
+            "one blank line above the call; `$` leads, then the description; \
+no output is printed"
         );
         assert!(
-            lines[0]
+            lines[1]
                 .0
                 .iter()
                 .all(|(style, _)| *style == Style::Secondary),
@@ -1440,14 +1479,26 @@ mod tests {
             Message::tool("two".into(), failed, "exit 1".into()),
         );
         let lines = ui.take();
-        let line = lines.last().unwrap();
+        let shown = texts(&lines);
+        // The description wraps instead of being cut: no row passes the
+        // width and no letter is lost. The note, which does not fit after
+        // the last row, takes a row of its own.
+        assert!(shown[0].starts_with("$ x"), "{shown:?}");
+        assert!(shown.len() > 1, "the call wraps: {shown:?}");
         assert!(
-            line.text().ends_with("x  exit 1"),
-            "the description gives way: {}",
-            line.text()
+            lines.iter().all(|line| columns(&line.text()) < 30),
+            "{shown:?}"
         );
-        assert_eq!(columns(&line.text()), 28);
-        assert_eq!(line.0.last().unwrap(), &(Style::Accent, "exit 1".into()));
+        let letters: usize = shown[..shown.len() - 1]
+            .iter()
+            .map(|row| row.matches('x').count())
+            .sum();
+        assert_eq!(letters, 80, "every letter stays: {shown:?}");
+        assert_eq!(shown.last().unwrap(), "  exit 1");
+        assert_eq!(
+            lines.last().unwrap().0.last().unwrap(),
+            &(Style::Accent, "exit 1".into())
+        );
         // Thinking is never shown; the turn's end line follows directly.
         ui.update(Event::Reasoning {
             content: "hmm".into(),
@@ -1509,7 +1560,11 @@ mod tests {
             r#"{"command":"ls","description":"list"}"#.into(),
         ));
         say(&mut ui, message);
-        assert_eq!(row(&ui), "$ list  0s");
+        assert_eq!(
+            texts(&ui.live(20).0)[..2],
+            ["", "$ list  0s"],
+            "a running call is set apart from the reply text above it"
+        );
         ui.activity = Some("cancelling");
         ui.calls.clear();
         assert_eq!(row(&ui), "cancelling 0s");
@@ -1519,6 +1574,50 @@ mod tests {
         message.reasoning = Some("the whole look of it".into());
         replay(&mut ui, &[message]);
         assert_eq!(texts(&ui.take()), ["answer"]);
+    }
+
+    #[test]
+    fn one_blank_line_sets_a_call_block_apart_from_the_reply_text() {
+        let mut ui = state();
+        ui.width = 60;
+        let mut reply = Message::text(Role::Assistant, "looking".into());
+        for id in ["one", "two"] {
+            reply.tool_calls.push(ToolCall::shell(
+                id.into(),
+                r#"{"command":"true","description":"run"}"#.into(),
+            ));
+        }
+        let result = || ToolResult {
+            exit_code: Some(0),
+            ..ToolResult::new(crate::conversation::Status::Exited)
+        };
+        let messages = [
+            Message::text(Role::User, "go".into()),
+            reply,
+            Message::tool("one".into(), result(), "exit 0".into()),
+            Message::tool("two".into(), result(), "exit 0".into()),
+            Message::text(Role::Assistant, "done".into()),
+        ];
+        replay(&mut ui, &messages);
+        assert_eq!(
+            texts(&ui.take()),
+            ["› go", "looking", "", "$ run", "$ run", "", "done"],
+            "one blank line on each edge of the call block, none between calls"
+        );
+        // A call block still ends the turn with nothing after it.
+        let mut ui = state();
+        ui.width = 60;
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"true"}"#.into(),
+        ));
+        replay(&mut ui, &[Message::text(Role::User, "go".into()), reply]);
+        assert_eq!(
+            texts(&ui.take()),
+            ["› go", "$ true  no result: it may have run"],
+            "no blank line above the first row of the transcript"
+        );
     }
 
     #[test]
@@ -1548,6 +1647,25 @@ mod tests {
             Message::tool("one".into(), result, "exit 0\n\nw\n".into()),
         );
         assert_eq!(texts(&ui.take()), ["$ for w in top …"]);
+    }
+
+    #[test]
+    fn a_call_wider_than_the_terminal_wraps_instead_of_being_cut() {
+        let mut ui = state();
+        ui.meta.described = false;
+        ui.width = 20;
+        let mut message = Message::text(Role::Assistant, String::new());
+        message.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"git commit -m 'fix the long thing'","description":"hidden"}"#.into(),
+        ));
+        say(&mut ui, message);
+        let (live, _, _) = ui.live(10);
+        assert_eq!(
+            texts(&live)[..2],
+            ["$ git commit -m 'fi", "  x the long thing'"],
+            "the command wraps, its second row hanging under the first"
+        );
     }
 
     #[test]
@@ -1724,6 +1842,57 @@ mod tests {
         let mut ui = State::new(meta(Some("parser"), false, false), Clock::test(None));
         finish(&mut ui, Ok(Outcome::Completed), 1_000);
         assert_eq!(ui.take_notification(), "");
+    }
+
+    #[test]
+    fn a_long_approval_wraps_under_its_own_rows_and_keeps_its_text() {
+        let mut ui = state();
+        ui.width = 20;
+        ui.ask(
+            &Request::Shell(ShellCall {
+                tool_call_id: "one".into(),
+                // Plain text with a wide letter: kept as it is, never as
+                // escape bytes; a newline starts a row that hangs under `? `.
+                command: "echo \u{4e16}\u{754c}\nsecond line that is long".into(),
+                description: String::new(),
+                cwd: "/fixture".into(),
+                environment: environment(&["/bin/sh", "-c"]),
+                timeout_s: 1,
+                input: None,
+                output: None,
+                view: false,
+            }),
+            None,
+            WHY,
+            mpsc::sync_channel(1).0,
+            Instant::now(),
+        );
+        let (live, _, _) = ui.live(40);
+        let rows = texts(&live);
+        let at = rows.iter().position(|row| row.starts_with("? ")).unwrap();
+        // The command's rows: the newline's row hangs, and a row longer than
+        // the width wraps, still hanging.
+        assert_eq!(
+            rows[at..at + 3],
+            [
+                "? echo \u{4e16}\u{754c}",
+                "  second line that ",
+                "  is long"
+            ]
+        );
+        // Nothing is lost: the rows rebuild the text apart from the width.
+        let rebuilt: String = rows[at..(at + 8)]
+            .iter()
+            .map(|row| {
+                row.strip_prefix("? ")
+                    .or_else(|| row.strip_prefix("  "))
+                    .unwrap_or(row)
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(rebuilt.starts_with("echo \u{4e16}\u{754c}second line that is long"));
+        assert!(rebuilt.contains("environment /bin/sh -c · timeout 1s"));
+        assert!(rebuilt.ends_with("no shell rule matches: ask"));
     }
 
     #[test]

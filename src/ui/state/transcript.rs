@@ -29,6 +29,7 @@ impl State {
             self.out.push(Line(Vec::new()));
         }
         self.begun = true;
+        self.text_row();
         self.out.push(Line::raw(self.stream_style, text));
     }
     pub(super) fn flush(&mut self) {
@@ -163,13 +164,16 @@ impl State {
             line.0.extend(Line::parts(note).0);
             line
         });
-        self.out.push(self.call(call, note));
+        for line in self.call(call, note) {
+            self.call_row(line);
+        }
     }
-    /// The call's line, in secondary: `$`, the tool's name unless it is the
+    /// The call's rows, in secondary: `$`, the tool's name unless it is the
     /// shell, then the text the mode shows -- the model's description, else
-    /// the command's first line, with ` …` when it goes on -- then `note`.
-    /// The text gives way so the note fits.
-    pub(super) fn call(&self, call: &Call, note: Option<Line>) -> Line {
+    /// the command's first line, with ` …` when it goes on. A text wider than
+    /// the terminal wraps, its later rows hanging under the text; `note`
+    /// follows the last row, or gets a row of its own when it cannot fit.
+    pub(super) fn call(&self, call: &Call, note: Option<Line>) -> Vec<Line> {
         let mut text = match call.tool {
             "shell" => String::new(),
             tool => format!("{tool} "),
@@ -184,14 +188,22 @@ impl State {
                 text.push_str(" …");
             }
         }
-        let text = safe(&text);
         let width = self.limit();
-        let note_width = note.as_ref().map_or(0, |note| columns(&note.text()));
-        let room = width.saturating_sub(3 + note_width);
-        let text = clip(&text, room.max(1));
-        let mut line = Line::raw(Style::Secondary, format!("$ {text}"));
-        line.0.extend(note.into_iter().flat_map(|note| note.0));
-        line.clip(width)
+        let mut rows: Vec<Line> = layout(&text, "$ ", "  ", width, 0)
+            .0
+            .into_iter()
+            .map(|row| Line::raw(Style::Secondary, row))
+            .collect();
+        if let Some(note) = note {
+            let room = rows
+                .last()
+                .is_some_and(|last| columns(&last.text()) + columns(&note.text()) <= width);
+            match room {
+                true => rows.last_mut().unwrap().0.extend(note.0),
+                false => rows.push(note.clip(width)),
+            }
+        }
+        rows
     }
     /// A prompt waiting for the turn's next pause: its first line in secondary.
     pub(super) fn waiting(&self, text: &str) -> Line {
@@ -220,6 +232,11 @@ impl State {
                 self.stream(Style::Plain, &content);
             }
             Event::Reasoning { .. } => self.think(),
+            // Only the web client receives these: the terminal UI shows a
+            // command's effect on its status line, and asks through its own
+            // channel.
+            Event::Note { content } => self.note(&content),
+            Event::Approval { .. } => {}
             Event::Warning { content } => self.message = safe(&content),
             Event::Dropped => {
                 self.flush();
