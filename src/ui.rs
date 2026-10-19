@@ -1,6 +1,6 @@
 //! The inline terminal UI. Finished lines go to the terminal's own scrollback;
 //! only the prompt, running calls, and the status line are redrawn.
-mod command;
+pub mod command;
 mod edit;
 mod input;
 mod line;

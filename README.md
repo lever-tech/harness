@@ -103,6 +103,31 @@ bell and post a desktop notification naming the session
 (`"notify": false` turns both off). **y** runs the call once, **n** declines
 it, Esc cancels the turn. Nothing is remembered.
 
+## Web client
+
+```text
+lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N]
+```
+
+`lh serve` answers one session over HTTP for a browser on the same network:
+the same turn, the same log, and the same `:` commands as the terminal UI,
+with each event streamed as the JSON line `lh run --json` already prints. It
+listens on `127.0.0.1` unless `--bind` says otherwise, and on port 8790 unless
+`--port` does. Bind the LAN address, never `0.0.0.0`, which would answer on
+every interface, a VPN among them. There is no TLS and no password: the
+network is the boundary. Run it in your own session — a terminal, or a user
+service — since the configured `environment` may need `systemd-run --user`.
+
+The page it serves shows the transcript, an input line, a palette built from
+`:help`, and buttons for a call that asks; `POST /answer` answers it and
+`POST /cancel` stops the turn. A call nobody answers is cancelled after five
+minutes, so a closed browser cannot hold a turn forever. A prompt sent while a
+turn runs waits for the turn's next pause, as one typed in the terminal does,
+and a turn another view of the session runs shows as running here, with its
+records arriving as they land.
+A call's output is at `/artifact/tool-N.bin`. One session is served at a time,
+and the profile cannot be chosen from the browser.
+
 ## Scripted use
 
 ```text

@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lh</title>
+<style>
+:root { color-scheme: dark; --bg:#14161a; --fg:#e6e6e6; --dim:#8b93a1; --line:#272b33;
+        --accent:#7fb3ff; --warn:#ffb86b; --bad:#ff7b72; --ok:#7ee787; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+header { position:sticky; top:0; background:var(--bg); border-bottom:1px solid var(--line);
+         padding:.5rem .75rem; display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+header .grow { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+header small { color:var(--dim); }
+main { padding:.75rem; display:flex; flex-direction:column; gap:.5rem; }
+.row { white-space:pre-wrap; word-break:break-word; }
+.me { color:var(--accent); }
+.dim { color:var(--dim); }
+.warn { color:var(--warn); }
+.bad { color:var(--bad); }
+.ok { color:var(--ok); }
+pre { margin:0; font:inherit; }
+.tool { color:var(--dim); border-left:2px solid var(--line); padding-left:.5rem; }
+form { position:sticky; bottom:0; background:var(--bg); border-top:1px solid var(--line);
+       padding:.5rem .75rem; display:flex; gap:.5rem; }
+textarea { flex:1; resize:none; background:#1c1f26; color:var(--fg); border:1px solid var(--line);
+           border-radius:.5rem; padding:.5rem; font:inherit; min-height:2.5rem; max-height:40vh; }
+button { background:#1c1f26; color:var(--fg); border:1px solid var(--line); border-radius:.5rem;
+         padding:.5rem .75rem; font:inherit; }
+button:active { background:#2a2f38; }
+.palette { position:sticky; bottom:3.5rem; background:var(--bg); border:1px solid var(--line);
+           border-radius:.5rem; margin:0 .75rem; max-height:40vh; overflow:auto; }
+.palette div { padding:.35rem .6rem; border-bottom:1px solid var(--line); }
+.palette div small { color:var(--dim); }
+.ask { border:1px solid var(--warn); border-radius:.5rem; padding:.5rem .6rem; }
+.ask pre { margin:.25rem 0; }
+.hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="grow"><span id="who">…</span><br><small id="meta"></small></div>
+  <button id="sessions" title="sessions">sessions</button>
+  <button id="cancel" title="cancel the turn">cancel</button>
+</header>
+<main id="log"></main>
+<div id="asks"></div>
+<div class="palette hidden" id="palette"></div>
+<form id="compose">
+  <textarea id="text" rows="1" placeholder="message, or : for a command" autocomplete="off"></textarea>
+  <button id="send">send</button>
+</form>
+<script>
+"use strict";
+// The transcript is the event stream: one event per frame, as lh reports it,
+// and nothing is kept here that the log does not hold. An event this client
+// does not know is shown as it came.
+const log = document.getElementById("log");
+const asks = document.getElementById("asks");
+const palette = document.getElementById("palette");
+const text = document.getElementById("text");
+let at = 0, streaming = null, commands = [], pending = new Map(), sessions = null;
+// The turn the log says is running: `started` shows it, `done` ends it, and
+// `busy` says whether one a `started` left open still runs.
+let running = null, busy = false;
+
+const row = (kind, content) => {
+  const div = document.createElement("div");
+  div.className = "row " + kind;
+  div.textContent = content;
+  log.append(div);
+  window.scrollTo(0, document.body.scrollHeight);
+  return div;
+};
+const pre = (kind, content) => {
+  const div = document.createElement("div");
+  div.className = "row " + kind;
+  const box = document.createElement("pre");
+  box.textContent = content;
+  div.append(box);
+  log.append(div);
+  window.scrollTo(0, document.body.scrollHeight);
+  return div;
+};
+// One call: its command, what the policy decided, and how it ended.
+const call = (policy) => {
+  const what = policy.command ?? (policy.mcp ? policy.mcp.server + " " + (policy.mcp.tool ?? "") : null);
+  if (what === null) return;
+  const decision = policy.approval ? policy.decision + " (" + policy.approval + ")" : policy.decision;
+  row("dim tool", "$ " + what + " · " + (decision ?? ""));
+};
+const message = (m) => {
+  if (m.role === "system") return;
+  if (m.role === "user") return pre("me", m.content ?? "");
+  if (m.role === "tool") {
+    const result = m.result ?? {};
+    const state = result.status === "ok" ? "ok" : result.status + (result.error ? ": " + result.error : "");
+    const seconds = result.elapsed_ms ? " · " + (result.elapsed_ms / 1000).toFixed(1) + "s" : "";
+    const div = pre(result.status === "ok" ? "dim tool" : "bad tool", (m.content ?? "") + "\n" + state + seconds);
+    if (result.artifact) {
+      const link = document.createElement("a");
+      link.href = "/artifact/" + result.artifact;
+      link.className = "dim";
+      link.textContent = "the output as a file";
+      div.append(link);
+    }
+    return;
+  }
+  if (m.role === "assistant") {
+    if (m.tool_calls && m.tool_calls.length) return;
+    return pre("", m.content ?? "");
+  }
+};
+// The turn that runs, with the seconds since the log's own clock timed it.
+const start_running = (at_ms) => {
+  if (running) return;
+  const div = row("dim", "");
+  const tick = () => {
+    const seconds = Math.max(0, Math.round((Date.now() - at_ms) / 1000));
+    div.textContent = "running " + seconds + "s";
+  };
+  tick();
+  let waited = 0;
+  running = {
+    div,
+    timer: setInterval(() => {
+      tick();
+      // A writer that died leaves no `done`: `busy` says it is over.
+      if (++waited % 30 === 0) check_busy();
+    }, 1000),
+  };
+};
+const stop_running = () => {
+  if (!running) return;
+  clearInterval(running.timer);
+  running.div.remove();
+  running = null;
+};
+// Whether the session this page shows holds a turn, now.
+const check_busy = async () => {
+  try {
+    const list = await (await fetch("/sessions")).json();
+    busy = (list.sessions ?? []).find((s) => s.current)?.busy ?? false;
+    if (!busy) stop_running();
+  } catch (error) { /* the connection says so itself */ }
+};
+const show = (event) => {
+  switch (event.type) {
+    case "text": streaming = streaming ?? row("", ""); streaming.textContent += event.content; break;
+    case "dropped": if (streaming) { streaming.textContent = ""; } break;
+    case "reasoning": break; // thinking is never shown
+    case "warning": row("warn", event.content); break;
+    case "note": row("dim", event.content); break;
+    case "compacting": row("dim", "compacting…"); break;
+    case "compacted":
+      row(event.error ? "warn" : "dim", event.error
+        ? "compaction failed: " + event.error
+        : "compacted: " + event.removed + " messages dropped");
+      break;
+    case "approval": ask(event); break;
+    case "settings":
+      document.getElementById("who").textContent = event.name ?? "(unnamed session)";
+      break;
+    case "started": streaming = null; start_running(event.at_ms); break;
+    case "done":
+      streaming = null;
+      stop_running();
+      for (const [id, div] of pending) { div.remove(); pending.delete(id); }
+      if (event.error) row("bad", "the turn failed: " + event.error + (event.detail ? ": " + event.detail : ""));
+      break;
+    case "message": message(event.message); break;
+    case "policy": call(event); break;
+    case "frame": break;
+    case "edit": break;
+    case "attempt": break;
+    case "child": break;
+    default: row("dim", JSON.stringify(event));
+  }
+};
+// A call that waits: the command, the rule, and two answers.
+const ask = (event) => {
+  const div = document.createElement("div");
+  div.className = "ask";
+  const label = document.createElement("pre");
+  label.className = "warn";
+  label.textContent = (event.child ? "child " + event.child + ": " : "") + event.call;
+  const why = document.createElement("div");
+  why.className = "dim";
+  why.textContent = event.why;
+  const yes = document.createElement("button");
+  yes.textContent = "run once";
+  const no = document.createElement("button");
+  no.textContent = "no";
+  yes.onclick = () => reply(event.id, "allow", div);
+  no.onclick = () => reply(event.id, "deny", div);
+  div.append(label, why, yes, no);
+  asks.append(div);
+  pending.set(event.id, div);
+  window.scrollTo(0, document.body.scrollHeight);
+};
+const reply = async (id, choice, div) => {
+  div.remove();
+  pending.delete(id);
+  await post("/answer", { id, choice });
+};
+const post = async (path, payload) => {
+  const answer = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await answer.json().catch(() => ({}));
+  if (!answer.ok) throw new Error(body.error ?? answer.status);
+  return body;
+};
+// The stream resumes where it stopped: `at` is the id of the last event
+// this page read, and the server sends everything after it.
+let dropped = false;
+const open = () => {
+  const source = new EventSource("/events?from=" + at);
+  source.onmessage = (frame) => {
+    if (frame.lastEventId) at = Number(frame.lastEventId);
+    dropped = false;
+    let event;
+    try { event = JSON.parse(frame.data); } catch (e) { return; }
+    show(event);
+  };
+  source.onerror = () => {
+    source.close();
+    if (!dropped) {
+      dropped = true;
+      row("warn", "the connection dropped; reconnecting");
+    }
+    setTimeout(open, 2000);
+  };
+};
+const load = async () => {
+  const [grammar, list] = await Promise.all([
+    fetch("/commands").then((r) => r.json()),
+    fetch("/sessions").then((r) => r.json()),
+  ]);
+  commands = grammar;
+  sessions = list;
+  busy = (list.sessions ?? []).find((s) => s.current)?.busy ?? false;
+  // A `started` the stream replayed whose writer is gone: nothing runs.
+  if (!busy) stop_running();
+  document.getElementById("who").textContent = list.name ?? list.current;
+  document.getElementById("meta").textContent =
+    (list.current ? list.current + " · " : "") + (list.sessions.find((s) => s.current)?.profile ?? "");
+};
+// One row of the palette: a label, a dim detail, and what a tap does.
+const entry = (label, detail, act) => {
+  const div = document.createElement("div");
+  const name = document.createElement("b");
+  name.textContent = label;
+  const note = document.createElement("small");
+  note.textContent = detail;
+  div.append(name, " ", note);
+  div.onclick = act;
+  return div;
+};
+// `:` opens the palette; typing filters it, and a tap fills the line in.
+const palette_for = (line) => {
+  if (!line.startsWith(":")) return palette.classList.add("hidden");
+  const typed = line.slice(1).trim().split(/\s+/)[0];
+  const found = commands.filter((c) => c.name.startsWith(typed));
+  palette.replaceChildren(...found.map((c) => entry(":" + c.usage, c.what, () => {
+    text.value = ":" + c.name + (c.usage.includes("[") ? " " : "");
+    text.focus();
+    palette_for(text.value);
+  })));
+  palette.classList.toggle("hidden", found.length === 0);
+};
+// The sessions this server can open, newest first: a tap sends `:session`.
+const palette_sessions = () => {
+  const rows = (sessions?.sessions ?? []).map((s) => entry(
+    (s.name ? s.name + " · " : "") + s.id,
+    (s.current ? "this one" : "") + (s.busy ? " · busy" : "") + " · " + (s.profile ?? "") + " · " + s.cwd,
+    async () => {
+      palette.classList.add("hidden");
+      if (s.current) return;
+      try {
+        const answer = await post("/prompt", { text: ":session " + s.id });
+        if (answer.reload) location.reload();
+      } catch (error) { row("bad", String(error.message)); }
+    },
+  ));
+  palette.replaceChildren(...rows);
+  palette.classList.toggle("hidden", rows.length === 0);
+};
+document.getElementById("compose").onsubmit = async (event) => {
+  event.preventDefault();
+  const line = text.value.trim();
+  if (!line) return;
+  text.value = "";
+  palette.classList.add("hidden");
+  try {
+    const answer = await post("/prompt", { text: line });
+    if (answer.reload) location.reload();
+  } catch (error) {
+    row("bad", String(error.message));
+    text.value = line;
+  }
+};
+text.oninput = () => palette_for(text.value);
+text.onkeydown = (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    document.getElementById("compose").requestSubmit();
+  }
+};
+document.getElementById("cancel").onclick = () => post("/cancel", {}).catch(() => {});
+document.getElementById("sessions").onclick = () => palette_sessions();
+load().catch(() => {});
+open();
+</script>
+</body>
+</html>

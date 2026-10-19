@@ -84,6 +84,9 @@ pub mod turn;
 // The terminal UI.
 pub mod ui;
 
+// The session over HTTP, for a browser on the same network.
+pub mod serve;
+
 // The command line.
 pub mod cli;
 
