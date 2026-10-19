@@ -125,6 +125,19 @@ struct Call {
     since: Instant,
 }
 
+/// The turn a run of records leaves running: the newest `Started` with no
+/// `Done` after it, as the record's own clock timed it.
+fn started<'a>(records: impl Iterator<Item = &'a Record>) -> Option<u64> {
+    let mut running = None;
+    for record in records {
+        match record {
+            Record::Started { at_ms } => running = Some(*at_ms),
+            Record::Done { .. } => running = None,
+            _ => {}
+        }
+    }
+    running
+}
 
 /// The kind of the last row added to the transcript: a call block and the
 /// reply text around it never touch.
@@ -143,6 +156,9 @@ pub struct State {
     /// Set while a turn runs, since `since`.
     pub activity: Option<&'static str>,
     pub since: Option<Instant>,
+    /// A turn another view of the session started and did not end: it shows
+    /// as running here until a `Done`, or `busy`, says it is not.
+    pub following: bool,
     /// The calls waiting for an answer, the session's own and its
     /// children's, in the order they came; the first is shown.
     asking: VecDeque<Ask>,
@@ -675,6 +691,7 @@ impl State {
         self.compacting = false;
         self.activity = None;
         self.since = None;
+        self.following = false;
         // The model stopped, and the user, who may have walked away, is the
         // one up next. An approval still waiting announced itself already.
         if self.meta.notify && self.asking.is_empty() {
@@ -714,6 +731,7 @@ impl State {
     /// Show the newest records of a session as they first showed, and offer
     /// its prompts as history.
     pub fn replay(&mut self, history: &History) {
+        let running = started(history.tail.iter());
         for message in history.messages.iter().filter(|m| m.typed()) {
             self.prompt
                 .remember(message.content.as_deref().unwrap_or(""));
@@ -732,10 +750,15 @@ impl State {
         self.replaying = false;
         self.unanswered();
         self.usage = history.usage.clone();
+        match running {
+            Some(at_ms) => self.running(at_ms),
+            None => self.unfollowed(),
+        }
     }
     /// Show records another view of the session appended, as a replay
     /// shows them, and offer their prompts as history.
     pub fn followed(&mut self, records: Vec<Record>) {
+        let running = started(records.iter());
         self.replaying = true;
         for record in records {
             let done = matches!(record, Record::Done { .. });
@@ -748,9 +771,30 @@ impl State {
             self.record_event(record);
             if done {
                 self.unanswered();
+                self.unfollowed();
             }
         }
         self.replaying = false;
+        if let Some(at_ms) = running {
+            self.running(at_ms);
+        }
+    }
+    /// A turn another view of the session runs: shown as running here, timed
+    /// from the record's own clock, which the turn wrote.
+    fn running(&mut self, at_ms: u64) {
+        self.activity = Some(self.working());
+        self.since = Some(self.clock.at(at_ms));
+        self.following = true;
+    }
+    /// No turn of another view runs here any more: the `Started` this view
+    /// saw left no `Done`, and `busy` says nothing holds the log.
+    pub fn unfollowed(&mut self) {
+        if !self.following {
+            return;
+        }
+        self.following = false;
+        self.activity = None;
+        self.since = None;
     }
     /// Calls a turn left without a result: it stopped, or another view's
     /// turn ended without running them.
@@ -848,6 +892,15 @@ impl State {
             );
         }
         let asked = self.asking.front().map(|ask| ask.id.as_str());
+        let running = self
+            .calls
+            .iter()
+            .any(|call| Some(call.id.as_str()) != asked);
+        // Running calls stand where their printed rows will, apart from
+        // the text above them.
+        if running && self.last == Some(Row::Text) {
+            top.push(Line(Vec::new()));
+        }
         for call in self
             .calls
             .iter()
@@ -2180,6 +2233,56 @@ no output is printed"
             ["ok", "1.2s · 1k in, 100 out, 700 cached"],
             "the cached part sits with the prompt it breaks down"
         );
+    }
+
+    #[test]
+    fn a_turn_another_view_runs_shows_as_running_until_it_ends() {
+        let mut ui = state();
+        ui.width = 60;
+        let row = |ui: &State| texts(&ui.live(20).0)[0].clone();
+        // A followed `Started` with no `Done` is a turn another view runs,
+        // timed from the clock the record carries.
+        ui.followed(vec![Record::Started {
+            at_ms: ui.clock.wall_ms(),
+        }]);
+        assert_eq!(ui.activity, Some("working"));
+        assert!(ui.following);
+        ui.clock.advance(Duration::from_secs(75));
+        assert_eq!(row(&ui), "working 1m15s · ctrl-c cancels");
+        // A record that does not end it leaves it running.
+        say(&mut ui, Message::text(Role::Assistant, "hi".into()));
+        assert!(ui.following);
+        // Its own `Done` ends it, and so does a writer that died.
+        ui.followed(vec![Record::done(&Ok(Outcome::Completed), 1000)]);
+        assert_eq!(ui.activity, None);
+        assert!(!ui.following);
+        ui.followed(vec![Record::Started {
+            at_ms: ui.clock.wall_ms(),
+        }]);
+        assert!(ui.following);
+        ui.unfollowed();
+        assert_eq!(ui.activity, None);
+        // A turn that ends in the same read never shows as running.
+        ui.followed(vec![
+            Record::Started {
+                at_ms: ui.clock.wall_ms(),
+            },
+            Record::done(&Ok(Outcome::Completed), 1000),
+        ]);
+        assert_eq!(ui.activity, None);
+        assert!(!ui.following);
+        // A log that ends in a `Started` shows it as running here too.
+        let mut history = History::default();
+        history.tail = [Record::Started {
+            at_ms: ui.clock.wall_ms(),
+        }]
+        .into();
+        ui.replay(&history);
+        assert!(ui.following);
+        assert_eq!(ui.activity, Some("working"));
+        // A log that does not ends whatever was running.
+        ui.replay(&History::default());
+        assert!(!ui.following);
     }
 
     #[test]

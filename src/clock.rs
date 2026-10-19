@@ -67,6 +67,12 @@ impl Clock {
     pub fn since(&self, then: Instant) -> Duration {
         self.now().saturating_duration_since(then)
     }
+    /// The time this clock counted when the wall clock read `ms`: a record's
+    /// own timestamp, so a view can time a turn another process started.
+    pub fn at(&self, ms: u64) -> Instant {
+        let behind = Duration::from_millis(self.wall_ms().saturating_sub(ms));
+        self.now().checked_sub(behind).unwrap_or_else(|| self.now())
+    }
     /// The wall time in Unix milliseconds; 0 if the system's clock is
     /// before 1970.
     pub fn wall_ms(&self) -> u64 {

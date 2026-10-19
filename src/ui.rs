@@ -763,7 +763,15 @@ impl<'a> Ui<'a> {
         if self.worker.is_some() {
             return false;
         }
+        // A turn another view started, whose writer died: no `Done` comes,
+        // so `busy` says it ended.
+        let mut changed = false;
+        if self.state.following && !session::busy(&self.path) {
+            self.state.unfollowed();
+            changed = true;
+        }
         let Some(tail) = &mut self.follow else {
+            return changed;
         };
         let appended = match tail.read() {
             Ok(Some(appended)) => appended,
@@ -771,11 +779,13 @@ impl<'a> Ui<'a> {
             Ok(None) => return self.reload(),
             // A failed read is read whole once, then again on each tick
             // until it reads.
+            Err(_) if self.lost => return changed,
             Err(_) => return self.reload(),
         };
         self.lost = false;
         let (records, settings, frame) = appended.into_parts();
         if records.is_empty() {
+            return changed;
         }
         self.state.followed(records);
         if let Some(settings) = settings {
@@ -2243,6 +2253,43 @@ mod tests {
             "{shown}"
         );
         assert_eq!(peer.finish().len(), 4);
+    }
+
+    #[test]
+    fn a_view_shows_a_turn_another_view_runs_until_the_writer_lets_go() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        b.shown();
+        assert_eq!(b.state.activity, None);
+        // Another view of the session runs a turn: the log ends in a
+        // `Started` and the session is held.
+        let mut turn = session::Session::existing(&path).unwrap();
+        turn.load(&cancel::CANCELLED).unwrap();
+        let at_ms = b.clock.wall_ms();
+        turn.append(Record::Started { at_ms }).unwrap();
+        assert!(b.follow());
+        assert_eq!(b.state.activity, Some("working"));
+        assert!(b.state.following);
+        // The running row is the turn's own, timed from the record.
+        b.state.width = 60;
+        b.clock.advance(Duration::from_secs(75));
+        let live: Vec<String> = (b.state.live(20).0.iter())
+            .map(crate::ui::line::Line::text)
+            .collect();
+        assert!(
+            live.iter().any(|row| row.starts_with("working 1m15s")),
+            "{live:?}"
+        );
+        // The writer let go without a `Done`: nothing runs any more.
+        drop(turn);
+        assert!(b.follow());
+        assert_eq!(b.state.activity, None);
+        assert!(!b.state.following);
     }
 
     #[test]
