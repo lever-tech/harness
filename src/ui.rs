@@ -68,7 +68,9 @@ fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta 
         name: name.map(str::to_owned),
         // One status part: spaces, not the ` · ` between parts.
         head: head.join(" "),
-        context_tokens: cfg.profile.context_tokens.map(|n| n.0.into()),
+        // The line measures against the compaction threshold, not the
+        // model's window: that is the number the user acts on.
+        compact_at: cfg.profile.compact_threshold.map(|n| n.0.into()),
         http: cfg.file.allow_http,
         snippets: cfg.file.snippets.clone(),
         cwd: cfg.cwd.clone(),

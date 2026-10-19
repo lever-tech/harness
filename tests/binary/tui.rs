@@ -244,10 +244,11 @@ fn configure(root: &Path, endpoint: &str) {
         support::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,
                    "policy":{"shell":{(ALLOW):"allow"}},
-                   // A window for the status line, with a threshold that no
-                   // test reaches, so the fixture is coherent and silent; the
-                   // compaction tests set their own.
-                   "context_tokens":10000,"compact_threshold":1000000000,
+                   // The status line measures against the threshold, not the
+                   // window: 1.1k of 8k here, a reply this fixture never
+                   // reaches, so no compaction runs; the compaction tests set
+                   // their own.
+                   "context_tokens":10000,"compact_threshold":8000,
                    "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0},
                    "colors":{"background":"#000000"}}),
         ),
@@ -546,7 +547,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("**plain reply**");
     // Each turn ends with its time, tokens, and cost.
     tui.until("s · 2k in, 200 out · ~$0.0024");
-    tui.until("1.1k/10k ctx · ~$0.0024");
+    tui.until("1.1k/8k ctx · ~$0.0024");
     tui.idle();
     // Output is never printed to the chat; it stays in the session's file.
     assert!(!tui.output.contains("top-row"));
