@@ -171,11 +171,13 @@ layer! {
     reasoning_efforts: Vec<Effort>,
     /// Local rates for a cost estimate when the provider reports none.
     cost: Cost,
-    /// Context window, shown against the last response's tokens.
+    /// Context window, the source of the default `compact_threshold`;
+    /// the status line shows the last response's tokens against that
+    /// threshold, which is the number the user acts on.
     context_tokens: Int<1, 1_000_000_000>,
     /// Compact mid-turn, after a batch, once the last response's tokens
-    /// reach this; unset, four fifths of what the window leaves beside
-    /// `max_tokens`.
+    /// reach this, which the status line shows too; unset, four fifths of
+    /// what the window leaves beside `max_tokens`.
     compact_threshold: Int<1, 1_000_000_000>,
     /// Bytes of each command's output the model reads, from its start and
     /// end; the output file keeps all of it.

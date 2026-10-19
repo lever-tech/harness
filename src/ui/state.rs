@@ -60,7 +60,9 @@ pub struct Meta {
     pub name: Option<String>,
     /// Profile, model, and effort.
     pub head: String,
-    pub context_tokens: Option<u64>,
+    /// The tokens that trigger compaction: the last response's tokens
+    /// are shown against this, not against the model's window.
+    pub compact_at: Option<u64>,
     pub http: bool,
     /// `$name` snippet dirs and files, in order; empty lists no names.
     pub snippets: Vec<PathBuf>,
@@ -742,8 +744,10 @@ impl State {
             .usage
             .last
             .map(|usage| usage.prompt_tokens + usage.completion_tokens);
-        let context = match (filled, self.meta.context_tokens) {
-            (Some(filled), Some(max)) => Some(format!("{}/{} ctx", tokens(filled), tokens(max))),
+        let context = match (filled, self.meta.compact_at) {
+            (Some(filled), Some(limit)) => {
+                Some(format!("{}/{} ctx", tokens(filled), tokens(limit)))
+            }
             (Some(filled), None) => Some(format!("{} ctx", tokens(filled))),
             _ => None,
         };
@@ -1813,7 +1817,7 @@ mod tests {
         assert_eq!(live.len(), 8);
         assert_eq!((row, column), (6, 0), "cursor row stays above the status");
         assert!(live.iter().all(|line| columns(&line.text()) < 20));
-        ui.meta.context_tokens = Some(10_000);
+        ui.meta.compact_at = Some(10_000);
         ui.usage.add(
             Some(Usage {
                 prompt_tokens: 1000,

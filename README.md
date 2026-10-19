@@ -153,7 +153,7 @@ file, else the [default config](src/config.json), which explains its fields.
 | `api_key_command` | Command that prints the key |
 | `max_tokens`, `reasoning_effort` | Output cap; effort, `none` to `max` |
 | `cost` | USD per million tokens, for the cost shown |
-| `context_tokens`, `compact_threshold` | Context window; when to compact |
+| `context_tokens`, `compact_threshold` | Context window; when to compact, and what the status line measures against |
 | `policy` | Rules for each tool call (see below) |
 | `environment` | What commands run through; default `["/bin/bash", "-c"]` |
 | `media` | File types the model may read with `view`, such as `image/png` |
@@ -235,5 +235,6 @@ automatically.
 
 When the context passes `compact_threshold` (by default four fifths of what
 `context_tokens` leaves beside `max_tokens`), lh asks the model for a summary
-and drops everything before it; the log keeps the full history. `:compact`
+and drops everything before it; the log keeps the full history. The status
+line shows the last response's tokens against that threshold. `:compact`
 does it now. `compact` and `resume` replace its built-in prompts.
