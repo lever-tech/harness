@@ -8,7 +8,7 @@ mod history;
 mod id;
 mod list;
 
-pub use follow::Follow;
+pub use follow::{Appended, Follow, Tail};
 
 pub use history::{
     Attempt, Child, Entry, Failure, Frame, History, McpRecord, PolicyRecord, REPLAY_LIMIT, Record,
@@ -300,10 +300,10 @@ pub fn history(path: &Path, flag: &Flag) -> Result<History> {
     Ok(follow(path, flag)?.0)
 }
 /// `history`, and where to follow the log from: the end of what it read.
-pub fn follow(path: &Path, flag: &Flag) -> Result<(History, Follow)> {
+pub fn follow(path: &Path, flag: &Flag) -> Result<(History, Tail)> {
     let mut log = reader(path)?;
     let scan = replay(&mut log, true, flag)?;
-    Ok((scan.history, Follow::new(path, scan.bytes as u64)))
+    Ok((scan.history, Tail::new(path, scan.bytes as u64)))
 }
 /// Whether a turn holds the session at `path`, in this process or another.
 pub fn busy(path: &Path) -> bool {
@@ -571,31 +571,31 @@ mod tests {
         let mut session = start(&path);
         assert!(follow.read().unwrap().is_none());
         let (_, mut follow) = super::follow(&path, &flag()).unwrap();
-        assert_eq!(follow.bytes, session.bytes());
+        assert_eq!(follow.bytes(), session.bytes());
         turn(&mut session, "one");
         session.log.write_all(b"{\"type\":\"mess").unwrap();
         let records = follow.read().unwrap().unwrap();
-        assert_eq!(records.len(), 2);
-        assert!(follow.read().unwrap().unwrap().is_empty());
+        assert_eq!(records.records.len(), 2);
+        assert!(follow.read().unwrap().unwrap().records.is_empty());
         // The cut line is dropped by the next write, as after a crash.
         drop(session);
         let (mut session, _) = Session::open(&path).unwrap();
         session.load(&flag()).unwrap();
-        assert_eq!(follow.bytes, session.bytes());
+        assert_eq!(follow.bytes(), session.bytes());
         turn(&mut session, "two");
-        assert_eq!(follow.read().unwrap().unwrap().len(), 2);
+        assert_eq!(follow.read().unwrap().unwrap().records.len(), 2);
         // A view's own write is not read again, unless others wrote first.
         let start = session.bytes();
         session.append(settings("one")).unwrap();
         follow.wrote(start..session.bytes());
-        assert!(follow.read().unwrap().unwrap().is_empty());
+        assert!(follow.read().unwrap().unwrap().records.is_empty());
         let start = session.bytes();
         turn(&mut session, "three");
         let own = session.bytes();
         session.append(settings("other")).unwrap();
         follow.wrote(own..session.bytes());
-        assert_eq!(follow.read().unwrap().unwrap().len(), 3);
-        assert_eq!(follow.bytes, session.bytes());
+        assert_eq!(follow.read().unwrap().unwrap().records.len(), 3);
+        assert_eq!(follow.bytes(), session.bytes());
         // A log that no longer goes on from what was read is read whole.
         session.log.set_len(start).unwrap();
         assert!(follow.read().unwrap().is_none());
@@ -617,7 +617,7 @@ mod tests {
         let mut session = start(&path);
         let (_, mut follow) = super::follow(&path, &flag()).unwrap();
         session.log.write_all(b"{\"type\":\"mess").unwrap();
-        assert!(follow.read().unwrap().unwrap().is_empty());
+        assert!(follow.read().unwrap().unwrap().records.is_empty());
         session.log.write_all(&vec![b'a'; RECORD_LIMIT]).unwrap();
         assert_eq!(follow.read().err().unwrap().name(), "RecordLimit");
     }

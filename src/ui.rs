@@ -133,7 +133,7 @@ struct Opened {
     path: PathBuf,
     existing: bool,
     history: session::History,
-    follow: session::Follow,
+    follow: session::Tail,
     name: Option<String>,
 }
 
@@ -156,7 +156,7 @@ struct Ui<'a> {
     /// How far this view has read the log, to show what other views of the
     /// session add to it. Kept when a read fails, so a prompt is still
     /// checked against what was seen.
-    follow: Option<session::Follow>,
+    follow: Option<session::Tail>,
     /// The log could not be read whole. Noted once; reads go on each tick.
     lost: bool,
     state: State,
@@ -430,7 +430,7 @@ impl<'a> Ui<'a> {
     }
     fn start(&mut self, task: Task) -> Result<()> {
         self.refresh();
-        let seen = self.follow.as_ref().map(|follow| follow.bytes);
+        let seen = self.follow.as_ref().map(|follow| follow.bytes());
         let worker = Worker::start(
             self.cfg.clone(),
             self.path.clone(),
@@ -506,8 +506,11 @@ impl<'a> Ui<'a> {
                 }
                 Ok(Message::Finished(result, seen, children)) => {
                     self.worker = None;
-                    if let (Some(follow), Some(seen)) = (&mut self.follow, seen) {
-                        follow.bytes = seen;
+                    if let (Some(tail), Some(seen)) = (&mut self.follow, seen) {
+                        // The turn's own records were shown as it wrote
+                        // them: following goes on from where it left off.
+                        let start = tail.bytes();
+                        tail.wrote(start..seen);
                     }
                     self.state.finished(&result);
                     self.state.children = children;
@@ -775,30 +778,20 @@ impl<'a> Ui<'a> {
         if self.worker.is_some() {
             return false;
         }
-        let Some(follow) = &mut self.follow else {
-            return false;
+        let Some(tail) = &mut self.follow else {
         };
-        let records = match follow.read() {
-            Ok(Some(records)) => records,
+        let appended = match tail.read() {
+            Ok(Some(appended)) => appended,
             // The log no longer goes on from what was read: read it whole.
             Ok(None) => return self.reload(),
             // A failed read is read whole once, then again on each tick
             // until it reads.
-            Err(_) if self.lost => return false,
             Err(_) => return self.reload(),
         };
         self.lost = false;
+        let (records, settings, frame) = appended.into_parts();
         if records.is_empty() {
-            return false;
         }
-        let settings = records.iter().rev().find_map(|record| match record {
-            Record::Settings(settings) => Some(settings.clone()),
-            _ => None,
-        });
-        let frame = records.iter().rev().find_map(|record| match record {
-            Record::Frame(frame) => Some(frame.clone()),
-            _ => None,
-        });
         self.state.followed(records);
         if let Some(settings) = settings {
             self.take_settings(settings);
@@ -814,7 +807,11 @@ impl<'a> Ui<'a> {
     fn reload(&mut self) -> bool {
         match session::follow(&self.path, &cancel::CANCELLED) {
             Ok((history, follow)) => {
-                if self.follow.as_ref().is_some_and(|follow| follow.bytes > 0) {
+                if self
+                    .follow
+                    .as_ref()
+                    .is_some_and(|follow| follow.bytes() > 0)
+                {
                     self.state.note("the log changed; shown again");
                 }
                 self.state.replay(&history);
@@ -900,7 +897,7 @@ impl<'a> Ui<'a> {
             read => read?,
         };
         // The prompts dropped are ones the user saw.
-        if self.follow.as_ref().map(|follow| follow.bytes) != Some(read.bytes) {
+        if self.follow.as_ref().map(|follow| follow.bytes()) != Some(read.bytes()) {
             return Err(Error::new("SessionChanged"));
         }
         let messages = &history.messages;
@@ -1020,7 +1017,7 @@ impl<'a> Ui<'a> {
             back.map_err(|error| error.during("returning to the session's directory"))?;
             (history, follow)
         } else {
-            (session::History::default(), session::Follow::new(&path, 0))
+            (session::History::default(), session::Tail::new(&path, 0))
         };
         Ok(Opened {
             cfg,
@@ -2246,7 +2243,14 @@ mod tests {
         assert!(b.follow());
         assert!(b.shown().contains("edited"));
         // A log that no longer goes on from what was read is shown again.
-        b.follow.as_mut().unwrap().bytes = u64::MAX;
+        let log = path.join("conversation.jsonl");
+        let len = fs::metadata(&log).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
         assert!(b.follow());
         let shown = b.shown();
         assert!(
