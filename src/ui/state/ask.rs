@@ -16,14 +16,13 @@ impl State {
         reply: SyncSender<Approval>,
         now: Instant,
     ) {
-        let escaped = |bytes: &[u8]| bytes.escape_ascii().to_string();
         let (id, command, details) = match request {
             Request::Shell(request) => {
                 let timeout = Duration::from_secs(request.timeout_s.into());
                 let environment = &request.environment;
                 let argv: Vec<_> = (std::iter::once(environment.program.to_string_lossy()))
                     .chain(environment.args.iter().map(Into::into))
-                    .map(|word| crate::ui::quote(&escaped(word.as_bytes())))
+                    .map(|word| crate::ui::quote(&safe(&word)))
                     .collect();
                 let details = format!(
                     "environment {} · timeout {}{}{}",
@@ -38,26 +37,22 @@ impl State {
                         ""
                     },
                 );
-                (
-                    &request.tool_call_id,
-                    escaped(request.command.as_bytes()),
-                    details,
-                )
+                (&request.tool_call_id, request.command.clone(), details)
             }
             Request::Mcp(request) => {
                 // The server and tool, then the arguments, one JSON line
-                // per row: escaped as a command is, but not joined.
+                // each: the command's own newlines, not escaped ones.
                 let tool = request.tool.as_deref().unwrap_or_default();
                 let mut command = format!("{} {tool}", request.server);
                 let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
                 let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
                 for line in pretty.lines() {
-                    command = command + "\n" + &escaped(line.as_bytes());
+                    command = command + "\n" + line;
                 }
                 let timeout = Duration::from_secs(request.timeout_s.into());
                 let program = std::iter::once(request.program.as_os_str().as_encoded_bytes())
                     .chain(request.args.iter().map(|arg| arg.as_bytes()))
-                    .map(escaped)
+                    .map(|word| safe(&String::from_utf8_lossy(word)))
                     .collect::<Vec<_>>()
                     .join(" ");
                 let details = format!(
@@ -80,7 +75,7 @@ impl State {
                     let profile = profile.as_deref().unwrap_or_default();
                     command = format!("agent {name} ({profile})");
                     for line in prompt.lines() {
-                        command = command + "\n" + &escaped(line.as_bytes());
+                        command = command + "\n" + line;
                     }
                 }
                 let details = "a child: it runs its own turns with its profile's policy".into();
@@ -89,10 +84,11 @@ impl State {
         };
         let label = child.map_or(String::new(), |child| format!("child {} · ", safe(child)));
         let ask = Ask {
-            id: id.clone(),
+            id: id.to_owned(),
             child: child.map(str::to_owned),
             command,
-            details: format!("{label}{details}\n{}", crate::text::escape(why, &[])),
+            details: format!("{label}{details}"),
+            why: crate::text::escape(why, &[]),
             live: true,
             reply,
             ready: now + GUARD,
@@ -142,11 +138,12 @@ impl State {
             false => self.notification += &osc,
         }
     }
-    /// `? command` and its details, wrapped to the width.
+    /// `? command`, the call's details, and the rule that asks, each wrapped
+    /// to the width and kept off the left edge, so a long call reads as a
+    /// block.
     pub(super) fn request(&self, ask: &Ask) -> Vec<Line> {
         let width = self.limit();
-        let (command, _, _) = layout(&ask.command, "? ", width, 0);
-        let details = (ask.details.lines()).flat_map(|line| layout(line, "  ", width, 0).0);
+        let (command, _, _) = layout(&ask.command, "? ", "  ", width, 0);
         let mut rows: Vec<Line> = (command.into_iter().enumerate())
             .map(|(index, text)| match index {
                 0 => Line::raw(Style::Accent, "? ".into()).and(Style::Plain, text[2..].into()),
@@ -154,9 +151,13 @@ impl State {
             })
             .collect();
         rows.extend(
-            details
-                .into_iter()
-                .map(|text| Line::raw(Style::Secondary, text)),
+            [
+                layout(&ask.details, "  ", "  ", width, 0).0,
+                layout(&ask.why, "  ", "  ", width, 0).0,
+            ]
+            .concat()
+            .into_iter()
+            .map(|text| Line::raw(Style::Secondary, text)),
         );
         rows
     }

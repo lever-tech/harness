@@ -86,15 +86,19 @@ pub struct Meta {
 /// typing that was meant for the prompt cannot answer.
 const GUARD: Duration = Duration::from_millis(400);
 
-/// A command waiting for the user's approval, escaped. `live` while it
+/// A command waiting for the user's approval, raw, as the call gave it;
+/// `request` escapes and wraps it as it is shown. `live` while it
 /// is shown above the prompt, until the answer; else it is in the scrollback.
 /// Dropping `reply` refuses the call.
 struct Ask {
     id: String,
     /// The child that asks, if not the session itself.
     child: Option<String>,
+    /// The call, raw: it is escaped and wrapped as `request` shows it.
     command: String,
     details: String,
+    /// The policy rule that asks, as it is shown under the call.
+    why: String,
     live: bool,
     reply: SyncSender<Approval>,
     /// When an approval key starts to count.
@@ -2025,18 +2029,21 @@ no output is printed"
             "the question stays out of the scrollback"
         );
         let (live, row, _) = ui.live(10);
+        // The command keeps its own newlines, escapes only what must be,
+        // and its later rows hang under the `? `.
         assert_eq!(
-            texts(&live[..6]),
+            texts(&live[..7]),
             [
                 "",
                 "",
-                "? echo \\x1b[2J\\xe2\\x80\\x8b\\n\\t",
+                "? echo \\u{1b}[2J\u{200b}",
+                "      ",
                 "  environment /bin/sh -c · timeout 1s",
                 "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
         );
-        assert_eq!(row, 5);
+        assert_eq!(row, 6);
         ui.answered();
         assert!(ui.take().is_empty());
         let (live, _, _) = ui.live(10);
