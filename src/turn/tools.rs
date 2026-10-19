@@ -704,6 +704,7 @@ mod tests {
             };
             let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
             let sink = &mut Sink {
+                origin: None,
                 emit: &mut emit,
                 approve: None,
                 ask: None,

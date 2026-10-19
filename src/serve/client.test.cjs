@@ -236,3 +236,13 @@ test("failed unrecorded streamed text is removed when the turn ends", () => {
   c.emit({ type: "done", error: "IncompleteResponse" });
   assert.deepEqual(c.rows(), ["the turn failed: IncompleteResponse"]);
 });
+
+
+test("local tracing metadata stays out of the transcript", () => {
+  const view = client();
+  view.start();
+  const before = view.rows();
+  view.emit({ type: "trace", build: { version: "fixture" }, cost: null });
+  assert.deepEqual(view.rows(), before);
+  view.done();
+});

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -352,7 +353,7 @@ pub fn dollars(cost: f64) -> String {
 
 /// Local per-million-token USD rates for one profile, used only for a TUI
 /// estimate when the provider does not report cost. Never a bill.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Cost {
     pub input_usd_per_million: f64,
@@ -366,7 +367,7 @@ pub struct Cost {
 }
 /// The rates of a request whose prompt has more than `tokens` tokens: they
 /// price the whole request, and none is taken from the base rates.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Above {
     pub tokens: Int<1, 1_000_000_000>,
@@ -403,7 +404,9 @@ impl Cost {
             self.cache_write_usd_per_million,
         ];
         // The largest prompt is priced at `above`'s rates.
-        let above = self.above.is_none_or(|_| self.rates(u64::MAX).valid());
+        let above = self
+            .above
+            .is_none_or(|above| above.tokens.valid() && self.rates(u64::MAX).valid());
         rates.into_iter().flatten().all(valid) && above
     }
 }
@@ -486,6 +489,21 @@ mod tests {
             cache_write_usd_per_million: Some(2.0),
             above: Some(above),
         };
+        for (tokens, valid) in [
+            (0, false),
+            (1, true),
+            (1_000_000_000, true),
+            (1_000_000_001, false),
+        ] {
+            let constructed = Cost {
+                above: Some(Above {
+                    tokens: Int(tokens),
+                    ..above
+                }),
+                ..cost
+            };
+            assert_eq!(constructed.valid(), valid, "threshold {tokens}");
+        }
         let usage = |prompt, cached, write| Usage {
             prompt_tokens: prompt,
             completion_tokens: 10,
