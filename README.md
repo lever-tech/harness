@@ -12,9 +12,10 @@ See [CONVENTIONS](CONVENTIONS.md) and [DEPENDENCIES](DEPENDENCIES.md).
 ```text
 nix develop --no-update-lock-file   # add --offline after fetching
 mk fetch          # download dependencies once
-mk                # fmt-check, clippy, test
+mk                # fmt-check, clippy, Rust and client tests
 mk ci             # nix flake check: the same, as hermetic builds
 mk build          # release build, at target/release/lh
+mk test-client    # the browser event renderer, in Node with a fake DOM
 mk test-bin       # the binary tests; LH_BIN=PATH tests another build
 mk fuzz           # the seeded tests, 20 times over on new seeds
 mk run -- ARGS    # run lh
@@ -115,8 +116,10 @@ with each event streamed as the JSON line `lh run --json` already prints. It
 listens on `127.0.0.1` unless `--bind` says otherwise, and on port 8790 unless
 `--port` does. Bind the LAN address, never `0.0.0.0`, which would answer on
 every interface, a VPN among them. There is no TLS and no password: the
-network is the boundary. Run it in your own session — a terminal, or a user
-service — since the configured `environment` may need `systemd-run --user`.
+network is the boundary. Open it by IP address or `localhost`, not a DNS
+name. Other origins cannot submit actions or embed the page. Run it in your
+own session — a terminal, or a user service — since the configured
+`environment` may need `systemd-run --user`.
 
 The page it serves shows the transcript, an input line, a palette built from
 `:help`, and buttons for a call that asks; `POST /answer` answers it and
@@ -126,7 +129,11 @@ turn runs waits for the turn's next pause, as one typed in the terminal does,
 and a turn another view of the session runs shows as running here, with its
 records arriving as they land.
 A call's output is at `/artifact/tool-N.bin`. One session is served at a time,
-and the profile cannot be chosen from the browser.
+and the profile cannot be chosen from the browser: `:profile` is refused,
+and `:session` only opens sessions with the current profile. Choose a different
+profile by restarting `lh serve --profile NAME`. Profile changes made in
+another local view are followed. To apply config edits to an existing
+session, restart with `--session ID --profile NAME`.
 
 ## Scripted use
 

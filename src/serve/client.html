@@ -108,7 +108,14 @@ const message = (m) => {
     return;
   }
   if (m.role === "assistant") {
-    if (m.tool_calls && m.tool_calls.length) return;
+    // The record finalizes this message, including text before tool calls.
+    if (streaming) {
+      if (m.content) streaming.textContent = m.content;
+      else streaming.remove();
+      streaming = null;
+      return;
+    }
+    if (m.tool_calls && m.tool_calls.length && !m.content) return;
     return pre("", m.content ?? "");
   }
 };
@@ -148,7 +155,10 @@ const check_busy = async () => {
 const show = (event) => {
   switch (event.type) {
     case "text": streaming = streaming ?? row("", ""); streaming.textContent += event.content; break;
-    case "dropped": if (streaming) { streaming.textContent = ""; } break;
+    case "dropped":
+      if (streaming) streaming.remove();
+      streaming = null;
+      break;
     case "reasoning": break; // thinking is never shown
     case "warning": row("warn", event.content); break;
     case "note": row("dim", event.content); break;
@@ -164,6 +174,7 @@ const show = (event) => {
       break;
     case "started": streaming = null; start_running(event.at_ms); break;
     case "done":
+      if (streaming) streaming.remove();
       streaming = null;
       stop_running();
       for (const [id, div] of pending) { div.remove(); pending.delete(id); }

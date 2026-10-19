@@ -151,22 +151,24 @@ impl Hub {
             state.waiting.insert(id, reply);
             (id, receiver)
         };
-        self.push(&event(id))?;
-        let deadline = self.clock.now() + timeout;
-        let answer = loop {
-            cancel::check(flag)?;
-            match receiver.recv_timeout(POLL) {
-                Ok(choice) => break choice,
-                Err(RecvTimeoutError::Timeout) if self.clock.now() >= deadline => {
-                    break Approval::Cancelled;
+        let result = (|| {
+            self.push(&event(id))?;
+            let deadline = self.clock.now() + timeout;
+            loop {
+                cancel::check(flag)?;
+                match receiver.recv_timeout(POLL) {
+                    Ok(choice) => return Ok(choice),
+                    Err(RecvTimeoutError::Timeout) if self.clock.now() >= deadline => {
+                        return Ok(Approval::Cancelled);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // The sender is gone: no answer can come.
+                    Err(RecvTimeoutError::Disconnected) => return Ok(Approval::Cancelled),
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                // The sender is gone: no answer can come.
-                Err(RecvTimeoutError::Disconnected) => break Approval::Cancelled,
             }
-        };
+        })();
         self.lock().waiting.remove(&id);
-        Ok(answer)
+        result
     }
     /// Answer the call `id` waits on; false when nothing waits on it.
     pub fn answer(&self, id: u64, choice: Approval) -> bool {
@@ -191,10 +193,13 @@ impl Hub {
         }
     }
     /// The turn ended: the state that started it reads this next.
-    pub fn finish(&self, finished: Finished) {
+    pub fn finish(&self, finished: Finished, done: Option<&[u8]>) {
         let mut state = self.lock();
         state.flag = None;
         state.finished = Some(finished);
+        if let Some(done) = done {
+            state.push(done, None);
+        }
         drop(state);
         self.ready.notify_all();
     }
@@ -239,5 +244,30 @@ impl State {
             let gone = self.frames.pop_front().expect("one frame");
             kept -= gone.bytes.len();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_cancelled_approval_leaves_no_waiter() {
+        let hub = Hub::new(Clock::test(None));
+        let flag = Flag::new(false);
+        let result = hub.ask(
+            |_| {
+                flag.store(true, Ordering::Relaxed);
+                Event::Note {
+                    content: "cancelled".into(),
+                }
+            },
+            ASK,
+            &flag,
+        );
+        assert_eq!(result.unwrap_err().name(), "Cancelled");
+        assert!(hub.lock().waiting.is_empty());
+        assert!(!hub.answer(0, Approval::AllowOnce));
     }
 }

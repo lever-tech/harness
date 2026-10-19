@@ -143,6 +143,9 @@ fn wait(listener: &TcpListener) -> Result<()> {
 }
 /// Read one request from `stream` and let `handle` answer it.
 fn one(mut stream: TcpStream, handle: &Handler) -> Result<()> {
+    // On macOS accept inherits the listener's nonblocking mode. Request
+    // reads use timeouts, not WouldBlock: a header may arrive in pieces.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let request = match read(&mut stream) {
@@ -161,6 +164,7 @@ fn one(mut stream: TcpStream, handle: &Handler) -> Result<()> {
 }
 /// Tell a client lh is at its limit, then let it go.
 fn refuse(mut stream: TcpStream) -> Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     reply(
         &mut stream,
@@ -232,7 +236,9 @@ fn head_line(reader: &mut impl BufRead, total: &mut usize) -> Result<String> {
 pub fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
-         cache-control: no-store\r\nconnection: close\r\n\r\n",
+         cache-control: no-store\r\nx-content-type-options: nosniff\r\n\
+         content-security-policy: frame-ancestors 'none'\r\nx-frame-options: DENY\r\n\
+         connection: close\r\n\r\n",
         reason(status),
         body.len()
     );
@@ -266,12 +272,24 @@ pub fn status(error: &Error) -> u16 {
     match error.name() {
         "NotFound" | "FileNotFound" | "UnknownSession" | "NotRegularFile" => 404,
         "MethodNotAllowed" => 405,
+        "InvalidHost" | "InvalidOrigin" => 403,
         "Busy" | "SessionBusy" | "QueueFull" => 409,
         "BodyTooLong" | "RequestTooLong" | "PromptLimit" | "InputLimit" | "RecordLimit" => 413,
-        "UnknownCommand" | "InvalidArgument" | "InvalidRequest" | "InvalidPrompt"
-        | "InvalidJson" | "InvalidUtf8" | "InvalidName" | "InvalidEffort" | "UnknownProfile"
-        | "InvalidContentType" | "UnsupportedCommand" | "NothingToRewind" | "SessionChanged"
-        | "InvalidSession" => 400,
+        "UnknownCommand"
+        | "InvalidArgument"
+        | "InvalidRequest"
+        | "InvalidPrompt"
+        | "InvalidJson"
+        | "InvalidUtf8"
+        | "InvalidName"
+        | "InvalidEffort"
+        | "UnknownProfile"
+        | "InvalidContentType"
+        | "UnsupportedCommand"
+        | "NothingToRewind"
+        | "SessionChanged"
+        | "InvalidSession"
+        | "SessionProfileMismatch" => 400,
         _ => 500,
     }
 }
@@ -279,6 +297,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -286,5 +305,34 @@ fn reason(status: u16) -> &'static str {
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_accepted_socket_is_blocking_before_the_handler_runs() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Reproduce the mode macOS inherits from a nonblocking listener.
+        accepted.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .unwrap();
+        one(accepted, &|_, mut stream| {
+            // SAFETY: F_GETFL only inspects the flags of this live socket.
+            let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            assert_eq!(flags & libc::O_NONBLOCK, 0);
+            reply(&mut stream, 200, "text/plain", b"ok").unwrap();
+        })
+        .unwrap();
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("\r\n\r\nok"));
     }
 }

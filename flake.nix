@@ -45,7 +45,7 @@
           default = pkgs.mkShell {
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.gitMinimal
-              pkgs.cacert
+              pkgs.cacert pkgs.nodejs
             ];
           };
         });
@@ -61,6 +61,13 @@
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
           tests = lh system true;
+          client = pkgs.runCommand "lh-client-check" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+          } ''
+            export HOME="$TMPDIR"
+            node --test ${./.}/src/serve/client.test.cjs
+            touch $out
+          '';
           # `fmt` needs no dependencies, so it stays a plain command with
           # nothing to resolve; `clippy` compiles every target and so uses the
           # same offline, lockfile-pinned vendoring the build does.
