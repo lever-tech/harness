@@ -641,6 +641,11 @@ impl State {
         self.compacting = false;
         self.activity = None;
         self.since = None;
+        // The model stopped, and the user, who may have walked away, is the
+        // one up next. An approval still waiting announced itself already.
+        if self.meta.notify && self.asking.is_empty() {
+            self.notify("turn ended");
+        }
         self.asking.clear();
         // A prompt the turn did not take, as when another lh changed the
         // session or runs a turn in it, goes back to the prompt.
@@ -1613,9 +1618,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn each_approval_notifies_once_and_never_names_the_command() {
-        let call = Request::Shell(ShellCall {
+    /// A call whose command holds a secret, for the notification tests.
+    fn secret_call() -> Request {
+        Request::Shell(ShellCall {
             tool_call_id: "one".into(),
             command: "curl -H 'token: synthetic-secret'".into(),
             description: String::new(),
@@ -1625,7 +1630,12 @@ mod tests {
             input: None,
             output: None,
             view: false,
-        });
+        })
+    }
+
+    #[test]
+    fn each_approval_notifies_once_and_never_names_the_command() {
+        let call = secret_call();
         let asked = |meta: Meta, times: usize| {
             let mut ui = State::new(meta, Clock::test(None));
             let mut written = Vec::new();
@@ -1670,6 +1680,50 @@ mod tests {
             ..meta(None, true)
         };
         assert_eq!(asked(off, 2), ["", ""]);
+    }
+
+    #[test]
+    fn the_end_of_a_turn_notifies_once_unless_an_approval_waits() {
+        let meta = |name: Option<&str>, tmux, notify| Meta {
+            notify,
+            id: "abcd1234".into(),
+            name: name.map(Into::into),
+            tmux,
+            ..Meta::default()
+        };
+        let mut ui = State::new(meta(Some("parser"), false, true), Clock::test(None));
+        finish(&mut ui, Ok(Outcome::Completed), 1_000);
+        assert_eq!(
+            ui.take_notification(),
+            "\x07\x1b]777;notify;lh;turn ended (parser)\x07"
+        );
+        assert_eq!(ui.take_notification(), "", "written once");
+        // tmux passes the notification on only wrapped.
+        let mut ui = State::new(meta(None, true, true), Clock::test(None));
+        finish(&mut ui, Err(Error::new("WorkerFailed")), 1_000);
+        assert_eq!(
+            ui.take_notification(),
+            "\x07\x1bPtmux;\x1b\x1b]777;notify;lh;turn ended (abcd1234)\x07\x1b\\"
+        );
+        // An approval announced itself already: its turn ends without a
+        // second notification, and one answer later the next end does ring.
+        let mut ui = State::new(meta(Some("parser"), false, true), Clock::test(None));
+        ui.ask(
+            &secret_call(),
+            None,
+            WHY,
+            mpsc::sync_channel(1).0,
+            Instant::now(),
+        );
+        assert!(ui.take_notification().contains("approval waiting"));
+        finish(&mut ui, Ok(Outcome::ApprovalRequired), 1_000);
+        assert_eq!(ui.take_notification(), "");
+        finish(&mut ui, Ok(Outcome::Completed), 1_000);
+        assert!(ui.take_notification().contains("turn ended"));
+        // Off: nothing at all, not even the bell.
+        let mut ui = State::new(meta(Some("parser"), false, false), Clock::test(None));
+        finish(&mut ui, Ok(Outcome::Completed), 1_000);
+        assert_eq!(ui.take_notification(), "");
     }
 
     #[test]
