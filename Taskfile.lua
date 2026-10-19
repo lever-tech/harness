@@ -16,6 +16,9 @@ task("clean", cargo("clean"))
 -- Everything below is offline and lockfile-pinned.
 task("clippy", cargo("clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"))
 task("test", cargo("test", "--offline", "--locked"))
+task("audit", cargo("run", "--offline", "--locked", "--example", "session-audit", "--", args()))
+task("test-audit", cargo("test", "--offline", "--locked", "--example", "session-audit"))
+task("measure-tracing", cargo("test", "--offline", "--locked", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
 task("test-release", cargo("test", "--offline", "--locked", "--release"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.

@@ -198,6 +198,7 @@ file, else the [default config](src/config.json), which explains its fields.
 | `snippets` | Where Tab finds `$name` |
 | `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP beyond loopback, CA roots, proxies |
 | `extra_body` | Fields merged into each request |
+| `tracing` | Additional local execution metadata; off by default, nothing uploaded |
 | `colors` | Four UI colors; `NO_COLOR` turns them off |
 
 A session keeps its model, instructions, and tools until `:profile` (or
@@ -266,6 +267,50 @@ On exit the UI prints the command that resumes the session; `:session` and
 `lh --session ID` open one. Several windows may open one session: each shows
 what the others write, and one turn runs at a time. Nothing is deleted
 automatically.
+
+## Local tracing
+
+Set `"tracing": true` in the file or a profile for additional local metadata:
+build provenance, effective rates/limits, child dispatch origin and completion
+wall time. It is **off by default**; omitted, `null` (unset), or `false` uses
+normal config precedence. Each child resolves its own setting. Changes apply
+on the next turn; turning it off never deletes earlier data.
+
+No provider requests, prompts or caches change. Nothing is uploaded. Ordinary
+conversation/usage/tool logs continue with tracing off. Trace records stay
+hidden in both UIs and appear in `lh run --json`. Existing logs remain
+readable without conversion; older binaries cannot read traced logs.
+See the [runbook](examples/session_audit/README.md#tracing-records) for metadata,
+privacy, build-identity limits and format details.
+
+## Offline session audits
+
+Run the separate, read-only auditor manually; tracing need not be enabled:
+
+```text
+mk audit -- snapshot --output /absolute/new-audit-dir SESSION_ID OTHER_ID
+mk audit -- report --manifest /absolute/new-audit-dir/manifest.json
+mk test-audit
+```
+
+It writes a private manifest and compact text/JSON reports: cost coverage,
+usage, turns, requests, tools, delegation, repeated-call candidates, and
+recorded tracing provenance. Counts do not establish that work was wasteful
+or that quality was preserved. Reports omit transcript text, commands,
+outputs, provider state, and model/profile labels; the manifest contains
+private source paths. Nothing is uploaded, executed, repaired, or repriced.
+
+For historical work, pin **every** participating log with `--lines ID=N`;
+a parent's cutoff never clips its children. Reports revalidate the frozen
+complete-line prefixes and pinned recipe/options; changed prefixes fail,
+while later append-only work stays excluded. Discovery is not an atomic
+snapshot, and an unterminated turn is not assumed to be running or crashed.
+
+Use new output directories outside session trees. Source paths must have no
+symlink components (on macOS use `/private/tmp`, not `/tmp`), and logs must
+retain their private permissions. Keep the manifest and matching auditor
+sources/binary to reproduce an audit. See the [runbook](examples/session_audit/README.md)
+and `mk audit -- --help` for limits, accounting rules, and copying a dataset.
 
 ## Compaction
 

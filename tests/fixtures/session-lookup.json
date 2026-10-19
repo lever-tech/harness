@@ -1,0 +1,35 @@
+{
+  "directories": [
+    "k7m2x9qd/agents/Review/agents/Deep", "k7m2x9qd/flat", "10a0b1cd",
+    "Mixed", "1o", "10", "p/agents/Child/agents/Deep", "linked-agents"
+  ],
+  "symlinks": {
+    "linked": "k7m2x9qd",
+    "linked-agents/agents": "k7m2x9qd/agents",
+    "p/agents/Linked": "k7m2x9qd/agents/Review",
+    "lo": "Mixed"
+  },
+  "cases": [
+    {"id":"k7m2x9qd","expected":"k7m2x9qd"},
+    {"id":"K7M2X9QD","expected":"k7m2x9qd"},
+    {"id":"lOAoBICD","expected":"10a0b1cd"},
+    {"id":"iOaObLcd","expected":"10a0b1cd"},
+    {"id":"1o","expected":"1o"},
+    {"id":"1O","expected":"10"},
+    {"id":"Mixed","expected":"Mixed"},
+    {"id":"mixed","expected":null},
+    {"id":"K7M2X9QD/Review","expected":"k7m2x9qd/agents/Review"},
+    {"id":"K7M2X9QD/Review/Deep","expected":"k7m2x9qd/agents/Review/agents/Deep"},
+    {"id":"k7m2x9qd/review","expected":null},
+    {"id":"k7m2x9qd/flat","expected":null},
+    {"id":"p/Child/Deep","expected":"p/agents/Child/agents/Deep"},
+    {"id":"p/child","expected":null},
+    {"id":"k7m2","expected":null},
+    {"id":"k7m2x9qd0","expected":null},
+    {"id":"linked","expected":null},
+    {"id":"linked/Review","expected":null},
+    {"id":"linked-agents/Review","expected":null},
+    {"id":"p/Linked","expected":null},
+    {"id":"lo","expected":null}
+  ]
+}
