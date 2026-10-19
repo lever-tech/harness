@@ -129,10 +129,18 @@ pub fn plural(count: usize, word: &str) -> String {
     format!("{count} {word}{s}")
 }
 
-/// `text` after `prefix`, cut into rows of `width` columns at newlines and
-/// wherever a row is full, and the cell of byte offset `at`. Only the first
-/// row carries `prefix`; later rows start at the left edge.
-pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>, usize, usize) {
+/// `text` after `prefix`, broken into rows of `width` columns at its own
+/// newlines and wherever a row is full, with `hang` starting every row after
+/// the first; the cell of byte offset `at` comes back with them. Every
+/// control and bidi character is escaped, so nothing printed can move the
+/// cursor or reorder a row.
+pub fn layout(
+    text: &str,
+    prefix: &str,
+    hang: &str,
+    width: usize,
+    at: usize,
+) -> (Vec<String>, usize, usize) {
     let mut rows = vec![String::from(prefix)];
     let mut column = columns(prefix);
     let mut cursor = (0, column);
@@ -142,16 +150,16 @@ pub fn layout(text: &str, prefix: &str, width: usize, at: usize) -> (Vec<String>
             if index == at {
                 cursor = (rows.len() - 1, column);
             }
-            rows.push(String::new());
-            column = 0;
+            rows.push(String::from(hang));
+            column = columns(hang);
             continue;
         }
         cell.clear();
         shown(ch, &mut cell);
         let cells = columns(&cell);
-        if column + cells > width {
-            rows.push(String::new());
-            column = 0;
+        if column + cells > width && column > columns(hang) {
+            rows.push(String::from(hang));
+            column = columns(hang);
         }
         if index == at {
             cursor = (rows.len() - 1, column);
@@ -181,11 +189,22 @@ mod tests {
 
     #[test]
     fn wrapped_and_new_rows_start_at_the_left() {
-        let (rows, row, column) = layout("ab\ncd", "\u{203a} ", 4, 4);
+        let (rows, row, column) = layout("ab\ncd", "\u{203a} ", "", 4, 4);
         assert_eq!(rows, ["\u{203a} ab", "cd"]);
         assert_eq!((row, column), (1, 1));
-        let (rows, ..) = layout("abcd", "\u{203a} ", 3, 2);
+        let (rows, ..) = layout("abcd", "\u{203a} ", "", 3, 2);
         assert_eq!(rows, ["\u{203a} a", "bcd"]);
+    }
+
+    #[test]
+    fn later_rows_hang_under_the_prefix_and_escapes_count_columns() {
+        // The hang starts every row after the first, at its own width.
+        let (rows, ..) = layout("abcd", "? ", "  ", 3, 0);
+        assert_eq!(rows, ["? a", "  b", "  c", "  d"]);
+        // A control character becomes several columns of text, and a tab
+        // four spaces; neither moves the cursor.
+        let (rows, _, _) = layout("a\x1b\tb", "", "", 80, 0);
+        assert_eq!(rows, ["a\\u{1b}    b"]);
     }
 
     #[test]
