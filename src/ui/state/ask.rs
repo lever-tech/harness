@@ -1,12 +1,13 @@
 //! Approvals: a call that asks waits here for y or n, behind a quiet guard,
-//! with one notification each.
+//! with one notification each. `notify` is shared: the end of a turn posts
+//! one through it too.
 use super::*;
 
 impl State {
-    /// Ask about the full, escaped request above the prompt, at `now`, with
-    /// `why`, the policy rule that asks; the answer goes to `reply`. A
-    /// `child`'s request is labeled with its name. While another waits, it
-    /// waits its turn.
+    /// Ask about the full request above the prompt, at `now`, with `why`,
+    /// the policy rule that asks; the answer goes to `reply`. A `child`'s
+    /// request is labeled with its name. While another waits, it waits its
+    /// turn. The text is kept raw: `request` escapes and wraps it.
     pub fn ask(
         &mut self,
         request: &Request,
@@ -101,7 +102,7 @@ impl State {
             self.show(now);
         }
         if self.meta.notify {
-            self.notify();
+            self.notify("approval waiting");
         }
     }
     /// Show the first call that waits, from `now`.
@@ -121,14 +122,15 @@ impl State {
         (ask.live, ask.ready) = (!tall, now + GUARD);
     }
     /// The bell, then a desktop notification (OSC 777) that names the
-    /// session, never the command: notification centers keep what they
-    /// show, and a command can hold a secret. tmux passes the notification
-    /// on only wrapped, with `allow-passthrough on`; the bell goes as it is.
-    pub(super) fn notify(&mut self) {
+    /// session and `event`, never the command: notification centers keep
+    /// what they show, and a command can hold a secret. tmux passes the
+    /// notification on only wrapped, with `allow-passthrough on`; the bell
+    /// goes as it is.
+    pub(super) fn notify(&mut self, event: &str) {
         let session = self.meta.name.as_deref().unwrap_or(&self.meta.id);
         // A `;` would end the body's field early.
         let osc = format!(
-            "\x1b]777;notify;lh;approval waiting ({})\x07",
+            "\x1b]777;notify;lh;{event} ({})\x07",
             safe(session).replace(';', ",")
         );
         self.notification.push('\x07');

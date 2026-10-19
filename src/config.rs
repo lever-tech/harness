@@ -228,8 +228,8 @@ layer! {
     /// Each call shows the model's one-sentence description. Off shows the
     /// command itself and drops the field from the tool schema.
     command_descriptions: bool,
-    /// An approval that waits in the UI rings the bell and posts a desktop
-    /// notification.
+    /// The UI rings the bell and posts a desktop notification: for an
+    /// approval that waits, and for a turn that ends.
     notify: bool,
     /// Further attempts per model call after the first. Retries and
     /// continuations after a broken stream share this budget.
