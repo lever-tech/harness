@@ -290,6 +290,22 @@ fn parse_header(line: &[u8]) -> Result<Header> {
     Ok(header)
 }
 
+/// A path for a new session under `sessions`, with an id no session there
+/// has; the root is made when it is not there. The first turn creates the
+/// session: a directory nobody writes is never a session.
+pub fn fresh(sessions: &Path) -> Result<PathBuf> {
+    file::create_dir(sessions)?;
+    Directory::open(sessions)?;
+    // Unbounded: a draw collides with chance n/2^40 for n sessions.
+    loop {
+        let path = sessions.join(new_id()?);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(Error::from(error).path(&path)),
+            Ok(_) => {}
+        }
+    }
+}
 /// Open the log to read it, without a lock: a turn may be writing it.
 fn reader(path: &Path) -> Result<File> {
     Directory::open(path)?.file(LOG, Open::Read)

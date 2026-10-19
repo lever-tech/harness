@@ -81,23 +81,6 @@ fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta 
     }
 }
 
-/// A path for a new session under `sessions`, with an id no session there
-/// has. The first turn creates it; if another lh writes its log first, that
-/// turn fails with SessionChanged and writes nothing.
-fn fresh(sessions: &Path) -> Result<PathBuf> {
-    crate::file::create_dir(sessions)?;
-    crate::file::Directory::open(sessions)?;
-    // Unbounded: a draw collides with chance n/2^40 for n sessions.
-    loop {
-        let path = sessions.join(session::new_id()?);
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
-            Err(error) => return Err(Error::from(error).path(&path)),
-            Ok(_) => {}
-        }
-    }
-}
-
 /// What the user changed here in what the model sees, still to be recorded:
 /// the whole frame the config makes, or only its effort or instructions over
 /// the newest frame in the log, so what another view recorded stays.
@@ -189,7 +172,7 @@ pub fn run(
 ) -> Result<()> {
     let path = match selected {
         Some(path) => crate::file::absolute(path)?,
-        None => fresh(&paths.sessions)?,
+        None => session::fresh(&paths.sessions)?,
     };
     let mut ui = Ui::new(cfg.clone(), config_path, &paths.sessions, clock);
     // Check the session and prompts before raw mode, even before the first
@@ -1088,7 +1071,7 @@ impl<'a> Ui<'a> {
             return Err(Error::new("InvalidName"));
         }
         let (cfg, _) = self.next(&self.cfg.name)?;
-        self.open(cfg, fresh(self.sessions)?, name)
+        self.open(cfg, session::fresh(self.sessions)?, name)
     }
     /// The newest sessions: each its name, else its id, then its id, the day
     /// it began, where, and its profile.
@@ -1376,7 +1359,7 @@ mod tests {
             let cfg = Config::load(config, None).unwrap();
             let mut ui = Ui::new(cfg.clone(), config, sessions, Clock::test(None));
             ui.state.width = 1000;
-            let path = path.map_or_else(|| fresh(sessions).unwrap(), Path::to_owned);
+            let path = path.map_or_else(|| session::fresh(sessions).unwrap(), Path::to_owned);
             ui.open(cfg, path, name.map(str::to_owned)).unwrap();
             ui
         }
