@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Lever Harness: a small native agent — streaming inference, rule-checked shell commands, and private conversation logs"
 
+[[example]]
+name = "session-audit"
+test = true
+
 [dependencies]
 libc = "0.2"
 regex-lite = "0.1.9"

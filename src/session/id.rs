@@ -192,6 +192,30 @@ mod tests {
         assert_eq!(find(tmp.path(), "plain"), None);
     }
     #[test]
+    fn runtime_and_offline_auditor_share_lookup_cases() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/session-lookup.json")).unwrap();
+        let tmp = crate::test_support::tempdir();
+        for directory in fixture["directories"].as_array().unwrap() {
+            std::fs::create_dir_all(tmp.path().join(directory.as_str().unwrap())).unwrap();
+        }
+        for (link, target) in fixture["symlinks"].as_object().unwrap() {
+            symlink(
+                tmp.path().join(target.as_str().unwrap()),
+                tmp.path().join(link),
+            )
+            .unwrap();
+        }
+        for case in fixture["cases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let actual =
+                find(tmp.path(), id).map(|path| path.strip_prefix(tmp.path()).unwrap().to_owned());
+            let expected = case["expected"].as_str().map(PathBuf::from);
+            assert_eq!(actual, expected, "{id}");
+        }
+    }
+
+    #[test]
     fn a_link_is_never_followed_inside_an_id() {
         let tmp = crate::test_support::tempdir();
         let (sessions, elsewhere) = (tmp.path().join("sessions"), tmp.path().join("elsewhere"));
