@@ -31,6 +31,8 @@
   `Started` record it left, and `busy` says whether it still runs.
 - Token refresh, session append, and `init` writes stay separate.
 - One log per session, read with `jq`; totals are folds over it.
+- Extra tracing is local, opt-in, metadata-only, and outside provider frames.
+  Reuse recorded evidence before adding fields; never log secrets or bodies.
 - UI logic is plain state, tested without a terminal. Editing is `$EDITOR`'s.
 - Snippets expand on Tab, never on send. Renaming changes no request.
 - UI colors are roles; add a role before a color.

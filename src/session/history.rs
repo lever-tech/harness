@@ -1,7 +1,7 @@
 //! The conversation a log holds, and the records that change it. Every
 //! record is checked against the history before it, so a log either loads
 //! whole or not at all.
-use super::Header;
+use super::{Header, Trace};
 use crate::conversation::{artifact, artifact_index};
 use crate::{
     config::{endpoint_url, valid_name},
@@ -48,13 +48,15 @@ pub enum Record {
         at_ms: u64,
     },
     Attempt(Attempt),
+    /// Opt-in local metadata; never part of the model-visible conversation.
+    Trace(Trace),
     /// An `agent` call sends the child `name`, in `agents/NAME`, a message:
     /// the first starts it with `profile`, which it keeps.
     Child {
         name: String,
         profile: String,
     },
-    /// The end of a turn, `ms` after it began.
+    /// The end of a turn.
     Done {
         outcome: Option<Outcome>,
         error: Option<String>,
@@ -62,7 +64,11 @@ pub enum Record {
         detail: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         at: Option<String>,
+        /// Total invocation duration, including preflight, in milliseconds.
         ms: u64,
+        /// Actual wall-clock completion time in Unix milliseconds; tracing only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<u64>,
     },
 }
 impl Record {
@@ -76,6 +82,7 @@ impl Record {
             detail,
             at,
             ms,
+            at_ms: None,
         }
     }
 }
@@ -208,7 +215,8 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 impl Attempt {
-    fn valid(&self) -> bool {
+    /// Validate canonical attempt metadata, as session readers and writers do.
+    pub fn valid(&self) -> bool {
         let span = |span: Option<[u64; 2]>| span.is_none_or(|[first, last]| first <= last);
         let server = |rate: Option<Rate>| rate.is_none_or(|rate| !rate.measured);
         let timings = self
@@ -317,6 +325,8 @@ pub struct History {
     /// Turns begun, and whether the last one has no `done` yet.
     pub turns: u64,
     pub open: bool,
+    /// Metadata validation state, reset at every turn boundary.
+    traced: bool,
     /// How the last turn that ended did: its outcome, else its error.
     pub ended: Option<std::result::Result<Outcome, String>>,
     /// The children `agent` calls sent messages, by name.
@@ -391,6 +401,7 @@ impl History {
             _ if self.frame.is_none() => false,
             Record::Settings(settings) => settings.valid(),
             Record::Attempt(attempt) => self.open && attempt.valid(),
+            Record::Trace(trace) => self.open && !self.traced && trace.valid(),
             Record::Done {
                 outcome,
                 error,
@@ -425,7 +436,11 @@ impl History {
             }
             Record::Settings(settings) => self.settings = Some(settings),
             // After a crash a turn may begin while the last one never ended.
-            Record::Started { .. } => (self.turns, self.open) = (self.turns + 1, true),
+            Record::Started { .. } => {
+                (self.turns, self.open) = (self.turns + 1, true);
+                self.traced = false;
+            }
+            Record::Trace(_) => self.traced = true,
             Record::Attempt(attempt) => attempt.count(&mut self.usage),
             Record::Done { outcome, error, .. } => {
                 self.open = false;
@@ -698,6 +713,52 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_attempt_usage_rejects_unknown_fields() {
+        let usage = Usage::parse(&serde_json::json!({
+            "prompt_tokens": 3, "completion_tokens": 2
+        }))
+        .unwrap();
+        let attempt = Attempt {
+            attempt: 1,
+            http_status: 200,
+            usage: Some(usage),
+            body_sha256: "0123456789abcdef".into(),
+            ..Attempt::default()
+        };
+        assert!(attempt.valid());
+        let mut record = serde_json::to_value(Record::Attempt(attempt)).unwrap();
+        assert!(serde_json::from_value::<Record>(record.clone()).is_ok());
+        record["usage"]["unexpected"] = serde_json::json!({"nested": true});
+        assert!(serde_json::from_value::<Record>(record.clone()).is_err());
+        // Provider parsing deliberately accepts fields outside canonical Usage.
+        assert_eq!(Usage::parse(&record["usage"]).unwrap(), usage);
+    }
+
+    #[test]
+    fn done_completion_time_is_optional_and_the_helper_leaves_it_unset() {
+        let result = Ok(Outcome::Completed);
+        let mut record = serde_json::to_value(Record::done(&result, 50)).unwrap();
+        assert!(record.get("at_ms").is_none());
+        assert!(matches!(
+            serde_json::from_value::<Record>(record.clone()).unwrap(),
+            Record::Done {
+                ms: 50,
+                at_ms: None,
+                ..
+            }
+        ));
+        record["at_ms"] = serde_json::json!(123);
+        assert!(matches!(
+            serde_json::from_value::<Record>(record).unwrap(),
+            Record::Done {
+                ms: 50,
+                at_ms: Some(123),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn decode_is_measured_over_the_output_that_was_timed() {
         let usage = |completion_tokens, reasoning_tokens| Usage {

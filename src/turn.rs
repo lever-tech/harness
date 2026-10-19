@@ -22,7 +22,7 @@ use crate::{
     mcp::Servers,
     policy::Approval,
     queue::Queue,
-    session::{Frame, Header, History, Record, Session, Settings},
+    session::{Frame, Header, History, Origin, Record, Session, Settings, Trace},
     usage::Cost,
     wire::Effort,
 };
@@ -163,6 +163,8 @@ pub type Approve<'a> = dyn FnMut(&Request, &str) -> Result<Approval> + 'a;
 /// `NAME/SUB`, while its own flag says whether it still runs.
 pub type Ask = dyn Fn(&str, &Request, &str, &Flag) -> Result<Approval> + Send + Sync;
 pub struct Sink<'a> {
+    /// Parent dispatch, present only when this child's own tracing is on.
+    pub origin: Option<Origin>,
     pub emit: &'a mut dyn FnMut(Event) -> Result<()>,
     /// Without an approver, `ask` ends the turn with `approval_required`.
     pub approve: Option<&'a mut Approve<'a>>,
@@ -204,12 +206,20 @@ pub fn run(
     clock: &Clock,
 ) -> Result<Outcome> {
     let started = clock.now();
-    let ms = || clock.since(started).as_millis() as u64;
+    let done = |result: &Result<Outcome>| {
+        let mut done = Record::done(result, clock.since(started).as_millis() as u64);
+        if cfg.file.tracing
+            && let Record::Done { at_ms, .. } = &mut done
+        {
+            *at_ms = Some(clock.wall_ms());
+        }
+        done
+    };
     let mut turn = match Turn::open(cfg, task, path, sink, flag, clock) {
         Ok(turn) => turn,
         Err(error) => {
             let result = Err(error);
-            let _ = (sink.emit)(Event::Record(Record::done(&result, ms())));
+            let _ = (sink.emit)(Event::Record(done(&result)));
             return result;
         }
     };
@@ -227,7 +237,7 @@ pub fn run(
         Ok(Outcome::Completed) if turn.agents.stuck => Ok(Outcome::ApprovalRequired),
         result => result,
     };
-    let done = Record::done(&result, ms());
+    let done = done(&result);
     // A turn that began ends in the log; else it is only reported.
     if turn.session.history.open {
         let _ = turn.session.append(done.clone());
@@ -559,6 +569,11 @@ impl Turn<'_, '_> {
         }
         let at_ms = self.client.clock().wall_ms();
         self.log(Record::Started { at_ms })?;
+        if self.cfg.file.tracing {
+            let cost = rates(self.cfg, &self.frame().model);
+            let trace = Trace::turn(self.cfg, cost, self.sink.origin.clone());
+            self.log(Record::Trace(trace))?;
+        }
         // A process that stopped mid-batch left calls without results. Record
         // them truthfully: the first may have run, and may have an artifact.
         let pending: Vec<String> = self

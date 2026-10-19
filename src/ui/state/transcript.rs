@@ -327,6 +327,7 @@ impl State {
             Record::Edit { .. }
             | Record::Policy(_)
             | Record::Settings(_)
+            | Record::Trace(_)
             | Record::Frame(_)
             | Record::Child { .. } => {}
         }

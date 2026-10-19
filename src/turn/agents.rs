@@ -327,7 +327,7 @@ impl Turn<'_, '_> {
                 profile,
                 prompt,
                 ..
-            } => self.send(name, profile.as_deref().unwrap_or_default(), prompt),
+            } => self.send(name, profile.as_deref().unwrap_or_default(), prompt, &id),
             AgentAction::Wait { names, timeout_s } => self.wait(names, *timeout_s),
             AgentAction::Stop { name } => Ok(self.halt(name)),
         };
@@ -356,7 +356,13 @@ impl Turn<'_, '_> {
     }
     /// Start the child `name` on `prompt`, or give it its next message;
     /// what the model reads, and whether it failed.
-    fn send(&mut self, name: &str, profile: &str, prompt: &str) -> Result<(String, bool)> {
+    fn send(
+        &mut self,
+        name: &str,
+        profile: &str,
+        prompt: &str,
+        call: &str,
+    ) -> Result<(String, bool)> {
         let path = self.child(name);
         let config = &self.cfg.path;
         // A child goes on as its session began; a new one starts where its
@@ -373,6 +379,11 @@ impl Turn<'_, '_> {
             Ok(cfg) => cfg,
             Err(error) => return Ok((format!("{name} could not start: {error}\n"), true)),
         };
+        let origin = cfg.file.tracing.then(|| crate::session::Origin {
+            turn: self.session.history.turns,
+            tool_call_id: call.into(),
+            parent_bytes: self.session.bytes(),
+        });
         self.agents.reap();
         self.agents.failed.remove(name);
         // The parent's session holds its children's.
@@ -398,7 +409,7 @@ impl Turn<'_, '_> {
                     &path,
                     sessions.as_deref(),
                     &prompt,
-                    (&label, ask),
+                    (&label, ask, origin),
                     &servers,
                     &child,
                     &clock,
@@ -562,7 +573,7 @@ fn run(
     path: &Path,
     sessions: Option<&Path>,
     prompt: &str,
-    (label, ask): (&str, Option<Arc<Ask>>),
+    (label, ask, origin): (&str, Option<Arc<Ask>>, Option<crate::session::Origin>),
     servers: &Servers,
     flag: &Flag,
     clock: &Clock,
@@ -579,6 +590,7 @@ fn run(
         ) as Arc<Ask>
     });
     let mut sink = Sink {
+        origin,
         emit: &mut emit,
         approve: approve.as_mut().map(|approve| approve as &mut Approve),
         servers,

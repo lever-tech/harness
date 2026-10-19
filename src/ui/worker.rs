@@ -75,6 +75,7 @@ impl Worker {
                 &path,
                 name.as_deref(),
                 &mut Sink {
+                    origin: None,
                     emit: &mut |event| post(&sender, Message::Event(event)),
                     approve: Some(&mut |request, why| {
                         await_approval(&sender, request, None, why, &flag)

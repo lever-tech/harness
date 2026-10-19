@@ -3779,3 +3779,241 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     assert!(seen.contains(r#""method":"tools/list""#), "{seen}");
     assert!(!seen.contains(r#""method":"tools/call""#), "{seen}");
 }
+
+/// Tracing never changes a wire request or a model-visible message.
+#[test]
+fn tracing_is_local_and_leaves_every_wire_request_unchanged() {
+    for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
+        let tmp = support::tempdir();
+        let peer = Peer::start((0..3).map(|_| response(&stream(wire, None))).collect());
+        let mut frames = Vec::new();
+        let mut messages = Vec::new();
+        for (name, tracing) in [("omitted", None), ("off", Some(false)), ("on", Some(true))] {
+            let mut config = json!({"endpoint":peer.url,"model":"fixture","wire":wire,
+                "allow_http":true,"api_key_command":"printf synthetic-tracing-secret",
+                "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,
+                    "above":{"tokens":1000,"input_usd_per_million":3.0,"output_usd_per_million":4.0}}});
+            if let Some(tracing) = tracing {
+                config["tracing"] = tracing.into();
+            }
+            configure(tmp.path(), config);
+            let session = "./session";
+            let output = support::output(lh(tmp.path()).args(turn(
+                "config",
+                session,
+                "synthetic-private-prompt",
+            )));
+            support::succeeded(&output);
+            let log = records(&tmp.path().join("session/conversation.jsonl"));
+            let traces: Vec<_> = log
+                .iter()
+                .filter(|record| record["type"] == "trace")
+                .collect();
+            assert_eq!(
+                traces.len(),
+                if tracing == Some(true) { 1 } else { 0 },
+                "{wire}"
+            );
+            let done = log.iter().find(|record| record["type"] == "done").unwrap();
+            assert_eq!(done.get("at_ms").is_some(), tracing == Some(true), "{wire}");
+            let emitted_done = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|record| record["type"] == "done")
+                .unwrap();
+            assert_eq!(&emitted_done, done, "{wire}");
+            if tracing == Some(true) {
+                assert!(done["at_ms"].as_u64().is_some());
+                assert_eq!(traces[0]["cost"]["above"]["tokens"], 1000);
+                let metadata = serde_json::to_string(&traces).unwrap();
+                for private in [
+                    "synthetic-tracing-secret",
+                    "synthetic-private-prompt",
+                    &peer.url,
+                    "fixture",
+                    "api_key_command",
+                ] {
+                    assert!(!metadata.contains(private), "metadata leaked {private}");
+                }
+            }
+            fs::rename(tmp.path().join("session"), tmp.path().join(name)).unwrap();
+            frames.push(
+                log.iter()
+                    .find(|record| record["type"] == "frame")
+                    .unwrap()
+                    .clone(),
+            );
+            messages.push(
+                log.iter()
+                    .filter(|record| record["type"] == "message")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let requests = peer.finish();
+        for index in 1..3 {
+            assert_eq!(requests[0].body, requests[index].body, "{wire}");
+            assert_eq!(frames[0], frames[index], "{wire}");
+            assert_eq!(messages[0], messages[index], "{wire}");
+        }
+    }
+}
+
+#[test]
+fn tracing_completion_time_excludes_preflight_from_the_recorded_wall_interval() {
+    use std::io::Write;
+    for enabled in [false, true] {
+        let tmp = support::tempdir();
+        let dir = tmp.path().to_owned();
+        let peer = Peer::serve(1, move |_, socket| {
+            support::advance(&dir, Duration::from_millis(700));
+            socket.write_all(&response(&chat(None))).unwrap();
+        });
+        configure(
+            tmp.path(),
+            json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"tracing":enabled,
+                "api_key_command":"printf 5000 > \"$LH_CLOCK\"; printf synthetic-key"}),
+        );
+        support::succeeded(&run(tmp.path(), "work"));
+        peer.finish();
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        let started = log
+            .iter()
+            .find(|record| record["type"] == "started")
+            .unwrap();
+        let done = log.iter().find(|record| record["type"] == "done").unwrap();
+        assert_eq!(started["at_ms"], lh::clock::TEST_START_MS + 5000);
+        assert_eq!(done["ms"], 5700, "duration still includes preflight");
+        if enabled {
+            assert_eq!(done["at_ms"], lh::clock::TEST_START_MS + 5700);
+            assert_ne!(
+                started["at_ms"].as_u64().unwrap() + done["ms"].as_u64().unwrap(),
+                done["at_ms"].as_u64().unwrap(),
+                "Started plus invocation duration is not the wall completion time"
+            );
+        } else {
+            assert!(done.get("at_ms").is_none());
+        }
+    }
+}
+
+#[test]
+fn tracing_can_toggle_on_resume_and_records_only_rates_for_the_logged_model() {
+    let tmp = support::tempdir();
+    let peer = Peer::start((0..4).map(|_| response(&chat(None))).collect());
+    let mut previous = Vec::new();
+    for (index, enabled) in [false, true, false, true].into_iter().enumerate() {
+        configure(
+            tmp.path(),
+            json!({"endpoint":peer.url,"model":if index == 3 {"changed-model"} else {"fixture"},
+            "allow_http":true,"tracing":enabled,
+            "cost":{"input_usd_per_million":index + 1,"output_usd_per_million":2}}),
+        );
+        support::succeeded(&run(tmp.path(), "continue"));
+        let bytes = fs::read(tmp.path().join("session/conversation.jsonl")).unwrap();
+        assert!(bytes.starts_with(&previous));
+        previous = bytes;
+    }
+    peer.finish();
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    let traces: Vec<_> = log
+        .iter()
+        .filter(|record| record["type"] == "trace")
+        .collect();
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[0]["cost"]["input_usd_per_million"], 2.0);
+    assert!(
+        traces[1]["cost"].is_null(),
+        "do not assign the changed model's rates to the old frame"
+    );
+    assert!(traces[0]["origin"].is_null());
+    let completion_times: Vec<_> = log
+        .iter()
+        .filter(|record| record["type"] == "done")
+        .map(|record| record.get("at_ms").is_some())
+        .collect();
+    assert_eq!(completion_times, [false, true, false, true]);
+}
+
+#[test]
+fn tracing_groups_retries_and_marks_compaction_requests() {
+    let retry = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        .to_vec();
+    let (tmp, peer) = fixture(
+        vec![
+            retry,
+            reported(
+                "chat_completions",
+                &chat(Some(json!([call(0, "trace-check", "printf result")]))),
+                100,
+            ),
+            answer("chat_completions", "summary"),
+            answer("chat_completions", "finished"),
+        ],
+        json!({"tracing":true,"compact_threshold":100}),
+    );
+    support::succeeded(&run(tmp.path(), "work"));
+    peer.finish();
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    // Logical request groups and purpose already have durable evidence;
+    // tracing adds no redundant per-attempt or per-request records.
+    let attempts: Vec<_> = log
+        .iter()
+        .filter(|r| r["type"] == "attempt")
+        .map(|r| r["attempt"].as_u64().unwrap())
+        .collect();
+    assert_eq!(attempts, [1, 2, 1, 1]);
+    assert!(log.iter().any(|r| r["message"]["prompt"] == "compact"));
+    assert_eq!(log.iter().filter(|r| r["type"] == "trace").count(), 1);
+}
+
+#[test]
+fn child_tracing_is_independent_and_correlates_the_dispatch() {
+    for parent_on in [false, true] {
+        for child_on in [false, true] {
+            let tmp = support::tempdir();
+            let lead = Peer::start(vec![
+                response(&chat(Some(json!([
+                    agent(
+                        0,
+                        "dispatch-1",
+                        json!({"name":"w","profile":"worker","prompt":"look"})
+                    ),
+                    agent(1, "wait-1", json!({"wait":["w"]})),
+                ])))),
+                response(&chat(None)),
+            ]);
+            let worker = Peer::start(vec![response(&chat(None))]);
+            team(
+                tmp.path(),
+                (&lead, &worker),
+                (json!({"tracing":parent_on}), json!({"tracing":child_on})),
+            );
+            support::succeeded(&run(tmp.path(), "delegate"));
+            lead.finish();
+            worker.finish();
+            for (path, enabled) in [("session", parent_on), ("session/agents/w", child_on)] {
+                let log = records(&tmp.path().join(path).join("conversation.jsonl"));
+                let traces: Vec<_> = log.iter().filter(|r| r["type"] == "trace").collect();
+                assert_eq!(!traces.is_empty(), enabled);
+                let done = log.iter().find(|record| record["type"] == "done").unwrap();
+                assert_eq!(done.get("at_ms").is_some(), enabled, "{path}");
+                if enabled && path.ends_with("/w") {
+                    let parent = fs::read(tmp.path().join("session/conversation.jsonl")).unwrap();
+                    let mut parent_bytes = 0;
+                    for line in parent.split_inclusive(|byte| *byte == b'\n') {
+                        parent_bytes += line.len();
+                        let record: Value = serde_json::from_slice(line).unwrap();
+                        if record["type"] == "policy" && record["tool_call_id"] == "dispatch-1" {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        traces[0]["origin"],
+                        json!({"turn":1,"tool_call_id":"dispatch-1","parent_bytes":parent_bytes})
+                    );
+                }
+            }
+        }
+    }
+}

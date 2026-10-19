@@ -7,6 +7,7 @@ mod follow;
 mod history;
 mod id;
 mod list;
+mod trace;
 
 pub use follow::{Appended, Follow, Tail};
 
@@ -16,6 +17,7 @@ pub use history::{
 };
 pub use id::{argument, find, id, new_id, valid_id};
 pub use list::{Inventory, Listing, inventory, recorded};
+pub use trace::{Build, Origin, Trace};
 
 use crate::{
     cancel::{self, Flag},
@@ -1204,6 +1206,102 @@ mod tests {
     }
 
     #[test]
+    fn trace_metadata_is_strict_bounded_and_does_not_change_the_conversation() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        let trace: Trace = serde_json::from_value(json!({
+            "build":{"version":"fixture","revision":null,"dirty":null},
+            "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,
+                "above":{"tokens":1,"input_usd_per_million":3.0,"output_usd_per_million":4.0}},
+            "retry_max":2,"idle_timeout_s":60,"command_timeout_s":30,
+            "command_output_bytes":1024,"max_running_agents":16,
+            "compact_threshold":100000,"origin":null
+        }))
+        .unwrap();
+        let record = || Record::Trace(trace.clone());
+        assert!(
+            session.append(record()).is_err(),
+            "metadata needs an open turn"
+        );
+        session.append(Record::Started { at_ms: 1 }).unwrap();
+        let messages = serde_json::to_vec(&session.history.messages).unwrap();
+        let frame = session.history.frame.clone();
+        let bytes = session.bytes();
+        let source = fs::read(path.join(LOG)).unwrap();
+        let mut invalid = trace.clone();
+        invalid.retry_max.0 = 17;
+        assert!(session.append(Record::Trace(invalid)).is_err());
+        assert_eq!(session.bytes(), bytes, "invalid metadata changes nothing");
+        let mut invalid = trace.clone();
+        let above = invalid.cost.as_mut().unwrap().above.as_mut().unwrap();
+        above.tokens = crate::config::Int(0);
+        assert!(session.append(Record::Trace(invalid)).is_err());
+        assert_eq!(session.bytes(), bytes, "invalid tier changes nothing");
+        assert_eq!(fs::read(path.join(LOG)).unwrap(), source);
+        session.append(record()).unwrap();
+        assert!(
+            session.bytes() - bytes < 4096,
+            "bounded incremental bytes per traced turn"
+        );
+        let after = session.bytes();
+        assert!(
+            session.append(record()).is_err(),
+            "only one provenance record per turn"
+        );
+        let mut invalid = trace.clone();
+        invalid.retry_max.0 = 17;
+        assert!(session.append(Record::Trace(invalid)).is_err());
+        assert_eq!(session.bytes(), after, "invalid metadata changes nothing");
+        assert_eq!(
+            serde_json::to_vec(&session.history.messages).unwrap(),
+            messages
+        );
+        assert_eq!(session.history.frame, frame);
+        assert_eq!(session.history.usage.prompt, 0);
+        session
+            .append(Record::done(&Ok(crate::turn::Outcome::Completed), 0))
+            .unwrap();
+        session.append(Record::Started { at_ms: 2 }).unwrap();
+        session.append(record()).unwrap();
+        drop(session);
+        let history = read(&path).unwrap();
+        assert_eq!(history.turns, 2);
+        assert_eq!(history.frame, frame);
+        assert_eq!(serde_json::to_vec(&history.messages).unwrap(), messages);
+        assert!(history.open, "a traced turn can remain open after a crash");
+        let (mut session, _) = Session::open(&path).unwrap();
+        session.load(&flag()).unwrap();
+        let before = fs::read(path.join(LOG)).unwrap();
+        assert!(
+            session.append(record()).is_err(),
+            "replay remembers the trace"
+        );
+        assert_eq!(fs::read(path.join(LOG)).unwrap(), before);
+        // A resumed invocation starts a new turn even after an open crashed one.
+        session.append(Record::Started { at_ms: 3 }).unwrap();
+        session.append(record()).unwrap();
+        drop(session);
+        let history = read(&path).unwrap();
+        assert_eq!((history.turns, history.open), (3, true));
+        assert_eq!(history.frame, frame);
+        assert_eq!(serde_json::to_vec(&history.messages).unwrap(), messages);
+        let original = serde_json::to_value(trace).unwrap();
+        for (field, value) in [
+            ("retry_max", json!(17)),
+            ("max_running_agents", json!(0)),
+            ("idle_timeout_s", json!(601)),
+            ("compact_threshold", json!(0)),
+            ("command_output_bytes", json!(1023)),
+            ("unexpected", json!("synthetic-secret")),
+        ] {
+            let mut corrupt = original.clone();
+            corrupt[field] = value;
+            assert!(serde_json::from_value::<Trace>(corrupt).is_err(), "{field}");
+        }
+    }
+
+    #[test]
     fn a_child_keeps_the_profile_it_began_with() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("session");
@@ -1399,7 +1497,9 @@ mod tests {
         let message = |message: Value| json!({"type": "message", "message": message});
         // A pending call is mostly answered; otherwise the turn goes on.
         // Turn records come anywhere, mostly where they fit.
-        let turn = ["started", "attempt", "attempt", "done", "settings", "frame"];
+        let turn = [
+            "started", "attempt", "attempt", "trace", "trace", "done", "settings", "frame",
+        ];
         let kind = match (pending, &skip) {
             _ if rng.chance(25) => *rng.pick(&turn),
             (Some(_), Some(_)) => *rng.pick(&["result", "result", "result", "policy", "user"]),
@@ -1435,6 +1535,39 @@ mod tests {
                     "answer_ms": null,
                     "usage": if rng.chance(70) { usage } else { json!(null) },
                     "timings": null, "body_sha256": "0123456789abcdef"})
+            }
+            "trace" => {
+                let mut record = json!({
+                    "type":"trace",
+                    "build":{"version":"fixture","revision":null,"dirty":null},
+                    "cost":null,"retry_max":2,"idle_timeout_s":60,"command_timeout_s":30,
+                    "command_output_bytes":1024,"max_running_agents":16,
+                    "compact_threshold":100000,"origin":null
+                });
+                if rng.chance(50) {
+                    record["origin"] = json!({
+                        "turn":history.turns.max(1),"tool_call_id":"call",
+                        "parent_bytes":session.bytes()
+                    });
+                }
+                if rng.chance(30) {
+                    let invalid = [
+                        ("retry_max", json!(17)),
+                        ("build", json!({"version":"","revision":null,"dirty":null})),
+                        (
+                            "cost",
+                            json!({"input_usd_per_million":-1.0,"output_usd_per_million":0.0}),
+                        ),
+                        (
+                            "origin",
+                            json!({"turn":1,"tool_call_id":"call","parent_bytes":0}),
+                        ),
+                        ("unexpected", json!(true)),
+                    ];
+                    let (field, value) = rng.pick(&invalid);
+                    record[*field] = value.clone();
+                }
+                record
             }
             "done" => {
                 let failed = rng.chance(30);

@@ -14,7 +14,7 @@ use crate::{
     wire::{CacheTtl, Effort, Wire},
 };
 use serde::{
-    Deserialize,
+    Deserialize, Serialize,
     de::{self, Unexpected, Visitor},
 };
 use serde_json::{Map, Value};
@@ -40,8 +40,14 @@ pub const AGENT: &str = include_str!("prompts/agent.md");
 
 /// A whole number in `MIN..=MAX`. Out of range fails the parse, so the error
 /// quotes the line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Int<const MIN: u32, const MAX: u32>(pub u32);
+impl<const MIN: u32, const MAX: u32> Int<MIN, MAX> {
+    /// Also check values constructed in Rust before writing them to a log.
+    pub(crate) fn valid(self) -> bool {
+        (MIN..=MAX).contains(&self.0)
+    }
+}
 impl<'de, const MIN: u32, const MAX: u32> Deserialize<'de> for Int<MIN, MAX> {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
         decoder.deserialize_u64(Self(MIN))
@@ -231,6 +237,9 @@ layer! {
     /// The UI rings the bell and posts a desktop notification: for an
     /// approval that waits, and for a turn that ends.
     notify: bool,
+    /// Record additional local execution metadata for later analysis.
+    /// Disabled by default. Nothing is uploaded.
+    tracing: bool,
     /// Further attempts per model call after the first. Retries and
     /// continuations after a broken stream share this budget.
     retry_max: Int<0, 16>,
@@ -292,6 +301,7 @@ pub struct File {
     pub command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
     pub command_descriptions: bool,
     pub notify: bool,
+    pub tracing: bool,
     pub retry_max: Int<0, 16>,
     pub colors: Colors,
 }
@@ -321,6 +331,7 @@ impl File {
             command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
             command_descriptions: need(layer.command_descriptions, "command_descriptions")?,
             notify: need(layer.notify, "notify")?,
+            tracing: need(layer.tracing, "tracing")?,
             retry_max: need(layer.retry_max, "retry_max")?,
             colors: layer.colors.unwrap_or_default(),
         })
@@ -1824,6 +1835,99 @@ mod tests {
         );
         assert_eq!(switches(json!({"notify": false})), (true, false));
         assert_eq!(switches(json!({"notify": true})), (true, true));
+    }
+
+    #[test]
+    fn tracing_defaults_off_and_shows_the_winning_layer() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        for (file_value, profile_value, expected, source) in [
+            (None, None, false, "default"),
+            (Some(false), None, false, "file"),
+            (Some(true), None, true, "file"),
+            (None, Some(false), false, "profile"),
+            (None, Some(true), true, "profile"),
+            (Some(false), Some(false), false, "profile"),
+            (Some(false), Some(true), true, "profile"),
+            (Some(true), Some(false), false, "profile"),
+            (Some(true), Some(true), true, "profile"),
+        ] {
+            let mut file = profile(json!({}));
+            if let Some(value) = file_value {
+                file["tracing"] = json!(value);
+            }
+            if let Some(value) = profile_value {
+                file["profiles"]["a"]["tracing"] = json!(value);
+            }
+            std::fs::write(&path, file.to_string()).unwrap();
+            assert_eq!(
+                Config::load(&path, None).unwrap().file.tracing,
+                expected,
+                "{file}"
+            );
+            assert_eq!(
+                Config::file(&path).unwrap().tracing,
+                file_value.unwrap_or(false),
+                "{file}"
+            );
+            let shown = Config::show(&path, None).unwrap();
+            let line = format!("  \"tracing\": {expected}, // {source}\n");
+            assert!(shown.contains(&line), "{line}{shown}");
+        }
+    }
+
+    #[test]
+    fn tracing_null_inherits_the_file_or_the_builtin_default() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        for file_value in [Value::Null, json!(false), json!(true)] {
+            let mut file = profile(json!({"tracing": null}));
+            file["tracing"] = file_value.clone();
+            std::fs::write(&path, file.to_string()).unwrap();
+            let expected = file_value.as_bool().unwrap_or(false);
+            assert_eq!(Config::load(&path, None).unwrap().file.tracing, expected);
+            assert_eq!(Config::file(&path).unwrap().tracing, expected);
+            let source = if file_value.is_null() {
+                "default"
+            } else {
+                "file"
+            };
+            let shown = Config::show(&path, None).unwrap();
+            let line = format!("  \"tracing\": {expected}, // {source}\n");
+            assert!(shown.contains(&line), "{line}{shown}");
+        }
+    }
+
+    #[test]
+    fn tracing_rejects_nonboolean_values_in_the_file_and_profiles() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        for value in [
+            json!("true"),
+            json!("false"),
+            json!(0),
+            json!(1),
+            json!(1.5),
+            json!([]),
+            json!({}),
+        ] {
+            for in_profile in [false, true] {
+                let mut file = profile(json!({}));
+                let layer = if in_profile {
+                    &mut file["profiles"]["a"]
+                } else {
+                    &mut file
+                };
+                layer["tracing"] = value.clone();
+                std::fs::write(&path, file.to_string()).unwrap();
+                let error = Config::load(&path, None).err().unwrap();
+                assert_eq!(error.name(), "InvalidJson", "{file}");
+                assert!(
+                    error.report(false).contains("expected a boolean"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]

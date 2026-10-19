@@ -77,6 +77,9 @@
   "command_descriptions": true,
   // An approval that waits rings the bell and posts a notification.
   "notify": true,
+  // Record additional local execution metadata for later analysis.
+  // Disabled by default. Nothing is uploaded.
+  "tracing": false,
   // Further attempts per model call; the waits double from 0.5s to 8s.
   "retry_max": 4,
   // UI colors, each "default", a palette number 0-255, or "#rrggbb".
