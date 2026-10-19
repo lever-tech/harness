@@ -69,6 +69,23 @@ pub enum Event {
         #[serde(flatten)]
         failure: Failure,
     },
+    /// A `:` command ran outside a turn; `content` says what it did. The
+    /// terminal UI shows this on its status line instead, so only the web
+    /// client receives one.
+    Note {
+        content: String,
+    },
+    /// A call waiting for the user's answer, which the web client gives
+    /// over HTTP: `id` is what its answer names, and `call` is the command,
+    /// the MCP call, or the message to a child, as it is shown.
+    Approval {
+        id: u64,
+        tool_call_id: String,
+        call: String,
+        why: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        child: Option<String>,
+    },
     #[serde(untagged)]
     Record(Record),
 }
