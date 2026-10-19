@@ -21,6 +21,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     io::Write,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -42,6 +43,11 @@ const SPECS: &[(&str, &str, Handler)] = &[
         "run",
         "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
         headless,
+    ),
+    (
+        "serve",
+        "[--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N]",
+        serve,
     ),
     (
         "policy check",
@@ -112,6 +118,9 @@ impl<'a> Invocation<'a> {
             .all(|(required, options)| matches!((given(options), required), (1, _) | (0, false)))
             && (self.get("model")).is_none_or(|model| text::valid(model, 256))
             && (self.get("effort")).is_none_or(|effort| Effort::parse(effort).is_some())
+            // Where `serve` listens: an address, and a port.
+            && (self.get("bind")).is_none_or(|bind| bind.parse::<IpAddr>().is_ok())
+            && (self.get("port")).is_none_or(|port| port.parse::<u16>().is_ok())
             // A session that is not a path is an id under the sessions root.
             && (self.get("session")).is_none_or(|s| is_path(s) || session::valid_id(s))
             // The UI's stdin is its keyboard.
@@ -194,7 +203,8 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage and stops at the first approval; --prompt-file - reads it from stdin. init writes the\ndefault config; config show prints what applies. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nRules are not a sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage and stops at the first approval; --prompt-file - reads it from stdin. init writes the\ndefault config; config show prints what applies. serve answers one session over HTTP
+for a browser on the same network, at --bind and --port. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nRules are not a sandbox. See README.md."
     )?;
     out.flush()?;
     Ok(())
@@ -542,6 +552,45 @@ fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         Outcome::ApprovalRequired => 4,
         Outcome::Completed => 0,
     })
+}
+/// `serve`: the session over HTTP, for a browser on the same network. One
+/// turn at a time, and the address it binds is the caller's to choose:
+/// `0.0.0.0` would expose the session on every interface, a VPN among them.
+fn serve(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
+    let paths = Paths::discover()?;
+    let path = config_path(invocation)?;
+    let session = session(invocation)?;
+    let resumed = match &session {
+        Some(session) => missing(
+            turn::resume(&path, session, invocation.get("profile"), false),
+            &path,
+            invocation,
+        )?,
+        None => None,
+    };
+    let cfg = match (resumed, &session) {
+        (Some(cfg), Some(session)) => applied(cfg, session, invocation)?,
+        _ => start(&path, &paths, invocation)?,
+    };
+    let name = invocation.get("name").map(str::to_owned);
+    let clock = Clock::from_env();
+    let server =
+        crate::serve::Serve::new(cfg, &path, &paths.sessions, session.as_deref(), name, clock)?;
+    server.run(bind(invocation)?)?;
+    Ok(0)
+}
+/// Where `serve` listens: `--bind` and `--port`, loopback without them.
+fn bind(invocation: &Invocation<'_>) -> Result<SocketAddr> {
+    let host: IpAddr = invocation
+        .get("bind")
+        .unwrap_or("127.0.0.1")
+        .parse()
+        .map_err(|_| Error::new("InvalidArgument"))?;
+    let port = match invocation.get("port") {
+        Some(port) => port.parse().map_err(|_| Error::new("InvalidArgument"))?,
+        None => crate::serve::PORT,
+    };
+    Ok(SocketAddr::new(host, port))
 }
 /// `policy check`: which rule decides `TEXT` for `TOOL`, `shell`, `mcp` or
 /// `agent`,
