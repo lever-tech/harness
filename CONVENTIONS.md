@@ -23,7 +23,12 @@
 - No silent history conversion, billing fallback, or consumer-token
   workaround beyond the ChatGPT login.
 - Change the compaction prompt's rules only after a new seeded eval.
-- A grammar lives in its help text, not in tables.
+- A grammar lives in its help text, not in tables; each front end says what
+  it does with every command, and a test holds the two together.
+- One event schema, one `:` grammar, one log format: a second front end
+  renders what the first one already reports, and unknown events generically.
+- A view of a session reads its log: a turn in flight shows from the
+  `Started` record it left, and `busy` says whether it still runs.
 - Token refresh, session append, and `init` writes stay separate.
 - One log per session, read with `jq`; totals are folds over it.
 - UI logic is plain state, tested without a terminal. Editing is `$EDITOR`'s.
@@ -31,8 +36,9 @@
 - UI colors are roles; add a role before a color.
 - A choice is picked from a list the typed text filters; text that matches
   one choice acts at once. An action with a cost asks y/n first.
-- The transcript stays quiet: calls are one secondary `$` line, thinking is
-  never shown, and what the turn does sits on its last line.
+- The transcript stays quiet: calls are secondary `$` rows, wrapped to the
+  width, thinking is never shown, and what the turn does sits on its last
+  line.
 - Nothing shown is a placeholder. Counts put the number first.
 - Validate external data with errors; assert only invariants.
 - Bound every buffer and operation; test each limit.
