@@ -191,7 +191,7 @@ file, else the [default config](src/config.json), which explains its fields.
 | `cost` | USD per million tokens, for the cost shown |
 | `context_tokens`, `compact_threshold` | Context window; when to compact, and what the status line measures against |
 | `policy` | Rules for each tool call (see below) |
-| `environment` | What commands run through; default `["/bin/bash", "-c"]` |
+| `environment` | What commands run through; default `["bash", "-c"]`, found on `PATH` |
 | `media` | File types the model may read with `view`, such as `image/png` |
 | `agents`, `mcp` | Profiles it may start; MCP servers it may use |
 | `instructions`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt |
