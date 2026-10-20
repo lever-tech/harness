@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -586,6 +586,23 @@ pub fn output(command: &mut Command) -> Output {
     };
     assert!(status.is_some(), "child timeout: {output:?}");
     output
+}
+
+/// The bash the tests that need one run: `LH_TEST_SHELL` names it, or `PATH`
+/// finds it. A machine without one has `None`, and those tests skip with the
+/// reason; no other test needs bash.
+pub fn bash() -> Option<&'static Path> {
+    static BASH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let found = BASH.get_or_init(|| {
+        let named = std::env::var_os("LH_TEST_SHELL").map(PathBuf::from);
+        named.or_else(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("bash"))
+                .find(|program| program.is_file())
+        })
+    });
+    found.as_deref()
 }
 
 /// The command of a fake MCP server: this test binary again, running only

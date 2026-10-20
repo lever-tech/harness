@@ -24,11 +24,18 @@ fn run(dir: &Path, prompt: &str) -> std::process::Output {
     support::output(lh(dir).args(turn("config", "./session", prompt)))
 }
 /// Write `dir/config` from a flat single-profile configuration.
-/// Claude needs a reply limit; fixtures that set none get one.
+/// Claude needs a reply limit; fixtures that set none get one. Commands run
+/// through the POSIX shell, so a machine without bash runs these tests too:
+/// the shipped default bash is one test's subject, not every fixture's.
 fn configure(dir: &Path, mut config: Value) {
     if config["wire"] == "anthropic_messages" && config.get("max_tokens").is_none() {
         config["max_tokens"] = 1024.into();
     }
+    config
+        .as_object_mut()
+        .unwrap()
+        .entry("environment")
+        .or_insert(json!(["/bin/sh", "-c"]));
     write(&dir.join("config"), support::config(config));
 }
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,
@@ -864,6 +871,13 @@ fn policy_check_names_the_rule_that_decides() {
 
 #[test]
 fn command_environment_excludes_selected_and_known_secrets() {
+    // `BASH_ENV` is bash's startup file, so only bash shows that lh clears
+    // it: a machine without bash has nothing here to check.
+    let Some(bash) = support::bash() else {
+        eprintln!("skipped: bash not on PATH");
+        return;
+    };
+    let bash = bash.to_str().unwrap();
     let tmp = support::tempdir();
     let shell = r#"sh -c 'printf "%s|%s|%s|%s|%s|%s|%s" "$FIXTURE_KEY" "$KEY_COPY" "$OPENAI_API_KEY" "$BASH_ENV" "$HTTPS_PROXY" "$LH_SESSION_DIR" "$LH_CONFIG"'"#;
     let peer = Peer::start(vec![
@@ -874,7 +888,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
             "api_key_command":"pwd > key-cwd; printenv FIXTURE_KEY","policy":allow(),
-            "cwd":tmp.path().join("sub")}),
+            "environment":[bash, "-c"], "cwd":tmp.path().join("sub")}),
     );
     // A startup file that prints would corrupt the key, so no shell reads one.
     fs::create_dir(tmp.path().join("sub")).unwrap();
@@ -953,10 +967,11 @@ fn the_default_environment_rejects_a_leading_dash() {
         response(&chat(Some(json!([call(0, "one", "-n x")])))),
         response(&chat(None)),
     ]);
-    configure(
-        tmp.path(),
-        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "api_key_command":"printf synthetic-local","policy":{"shell":"allow"}}),
+    write(
+        &tmp.path().join("config"),
+        support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
+            "allow_http":true,"api_key_command":"printf synthetic-local",
+            "policy":{"shell":"allow"}})),
     );
     let result = run(tmp.path(), "fixture");
     assert_eq!(result.status.code(), Some(0));
@@ -965,6 +980,31 @@ fn the_default_environment_rejects_a_leading_dash() {
         said.starts_with("not run: a command must not start with \"-\""),
         "{said}"
     );
+}
+#[test]
+fn the_shipped_default_environment_is_bash() {
+    // No `environment` is set, so the shipped default runs the command, and
+    // only bash sets `BASH_VERSION`: another shell prints the empty line.
+    if support::bash().is_none() {
+        eprintln!("skipped: bash not on PATH, so the default cannot run");
+        return;
+    }
+    let command = r#"echo "${BASH_VERSION:+bash}""#;
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "one", command)])))),
+        response(&chat(None)),
+    ]);
+    write(
+        &tmp.path().join("config"),
+        support::config(json!({"version":1,"endpoint":peer.url,"model":"fixture",
+            "allow_http":true,"api_key_command":"printf synthetic-local",
+            "policy":{"shell":"allow"}})),
+    );
+    let result = run(tmp.path(), "fixture");
+    assert_eq!(result.status.code(), Some(0));
+    let said = tool_result(&peer.finish()[1], "one");
+    assert_eq!(said, "exit 0\n\nbash\n");
 }
 #[test]
 fn an_old_or_empty_environment_fails_to_load() {
@@ -1186,6 +1226,7 @@ fn closed_stops_continue_with_fresh_policy_and_credentials_not_old_authority() {
     ]);
     let mut config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
+        "environment":["/bin/sh","-c"],
         "policy":{"shell":{"sh -c 'printf x >> counter'": "allow"}},
         "api_key_command":"printenv FIRST_SYNTHETIC_KEY"}),
     );
@@ -2993,7 +3034,9 @@ fn gone(pid: libc::pid_t) -> bool {
 /// children, and each talks to its own peer. `lead` and `worker` add fields
 /// to each profile.
 fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value)) {
+    // A team's commands run through the POSIX shell, as `configure` says.
     let mut config = json!({"default":"lead","allow_http":true,
+        "environment":["/bin/sh","-c"],
         "policy":{"shell":"allow","agent":"allow"},
         "profiles":{
             "lead":{"endpoint":lead.url,"model":"lead-model","agents":["worker"]},

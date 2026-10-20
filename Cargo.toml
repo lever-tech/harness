@@ -9,6 +9,13 @@ description = "Lever Harness: a small native agent — streaming inference, rule
 name = "session-audit"
 test = true
 
+# The child the spawn tests run: a program of its own, with `main`, so a
+# test's child needs no shell on the machine.
+[[test]]
+name = "worker"
+path = "tests/worker.rs"
+harness = false
+
 [dependencies]
 libc = "0.2"
 regex-lite = "0.1.9"
