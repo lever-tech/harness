@@ -58,8 +58,9 @@
   // $./FILE, $~/FILE, and $/FILE insert a file's text and never run it.
   "snippets": [],
   // What commands run through: the command is one more argument, the last.
-  // E.g. ["ssh", "-T", "host"]; a system without bash sets ["/bin/sh", "-c"].
-  "environment": ["/bin/bash", "-c"],
+  // A program without a slash is found on PATH; set one to pin a shell.
+  // E.g. ["ssh", "-T", "host"] or ["/usr/local/bin/bash", "-c"].
+  "environment": ["bash", "-c"],
   // A profile may list the profiles its model may start as children with
   // the agent tool, e.g. "agents": ["claude"]; at most this many run at once.
   "max_running_agents": 4,

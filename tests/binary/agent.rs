@@ -907,19 +907,20 @@ fn command_environment_excludes_selected_and_known_secrets() {
 
 #[test]
 fn the_environment_runs_commands_and_the_key_command_stays_local() {
-    // `echo` is no shell: it says the text back, unparsed.
+    // `echo` is no shell: it says the text back, unparsed. It is named
+    // without a path, as the environment's program is: PATH finds it.
     for (argv, command, expected) in [
         (
-            json!(["/bin/echo", "said"]),
+            json!(["echo", "said"]),
             "pwd; $HOME",
             "exit 0\n\nsaid pwd; $HOME\n",
         ),
         (
-            json!(["/bin/echo"]),
+            json!(["echo"]),
             "-n x",
             "not run: a command must not start with \"-\"",
         ),
-        (json!(["/bin/echo", "--"]), "-n x", "exit 0\n\n-- -n x\n"),
+        (json!(["echo", "--"]), "-n x", "exit 0\n\n-- -n x\n"),
     ] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![

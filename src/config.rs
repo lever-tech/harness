@@ -659,7 +659,6 @@ impl Config {
         }
         file.resolve(base)?;
         selected.resolve(base)?;
-        let environment_named = file.sets("environment") || selected.sets("environment");
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
@@ -669,7 +668,6 @@ impl Config {
         };
         let named = file.cwd.is_some();
         directory(&cwd).map_err(|error| if named { error.field("cwd") } else { error })?;
-        check_program(&file.environment.program, environment_named)?;
         let config = Self {
             profile,
             profiles: names,
@@ -901,21 +899,6 @@ fn builtin() -> Layer {
         ..layer
     }
 }
-/// The environment's program, when it has a slash, must be a file. The
-/// default's bash is the one a system without bash lacks: then the error
-/// names the `sh` setting, unless the config set `environment` itself.
-fn check_program(program: &Path, named: bool) -> Result<()> {
-    if !program.to_string_lossy().contains('/') || program.is_file() {
-        return Ok(());
-    }
-    let error = Error::new("InvalidEnvironment").path(program);
-    let sh = r#""environment": ["/bin/sh", "-c"]"#;
-    Err(match named {
-        true => error.field("environment"),
-        false => error.with(Fact::Detail("set", sh.into())),
-    })
-}
-
 /// Where the interactive commands keep their files, from the XDG variables or
 /// else `HOME`. Relative values are ignored, as the XDG spec requires.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1968,21 +1951,26 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_is_an_argv_whose_program_must_exist() {
+    fn the_environment_is_an_argv_resolved_like_any_other_program() {
         let argv = |cfg: Config| {
             let environment = cfg.file.environment;
             (environment.program, environment.args)
         };
+        // The default names a program, not a path: PATH decides where it is,
+        // so one file serves every system.
         let default = argv(config(profile(json!({}))).unwrap());
-        assert_eq!(default, ("/bin/bash".into(), vec!["-c".to_owned()]));
+        assert_eq!(default, ("bash".into(), vec!["-c".to_owned()]));
         // A profile's wins; a program without a slash is left for PATH.
         let mut file = profile(json!({"environment": ["ssh", "-T", "box"]}));
         file["environment"] = json!(["/bin/sh", "-c"]);
         let ssh = argv(config(file).unwrap());
         assert_eq!(ssh, ("ssh".into(), vec!["-T".to_owned(), "box".to_owned()]));
-        // One with a slash is relative to the file, and must be there.
+        // One with a slash is relative to the file. Whether it is there is
+        // the spawn's to say, not the parse's: a config loads with a program
+        // no system has, and only a call that needs it fails.
         let missing = profile(json!({"environment": ["./missing"]}));
-        assert_eq!(error(missing), "InvalidEnvironment");
+        let resolved = argv(config(missing).unwrap());
+        assert_eq!(resolved.0, Path::new("/tmp/missing"));
         for bad in [json!([]), json!([""]), json!(["/bin/sh", "a\0b"])] {
             assert_eq!(error(profile(json!({"environment": bad}))), "InvalidJson");
         }
@@ -1993,20 +1981,6 @@ mod tests {
         let error = Config::load(&path, None).err().unwrap();
         assert_eq!(error.name(), "InvalidJson");
         assert!(error.report(false).contains("unknown field `shell`"));
-    }
-
-    #[test]
-    fn a_missing_program_names_sh_unless_the_config_set_it() {
-        let tmp = crate::test_support::tempdir();
-        let bash = tmp.path().join("bash");
-        let error = check_program(&bash, false).unwrap_err();
-        assert_eq!(error.name(), "InvalidEnvironment");
-        let report = error.report(false);
-        assert!(report.ends_with(r#"set: "environment": ["/bin/sh", "-c"]"#));
-        let named = check_program(&bash, true).unwrap_err();
-        assert!(named.report(false).ends_with("in: field `environment`"));
-        // A program with no slash is left for PATH to find.
-        assert!(check_program(Path::new("ssh"), false).is_ok());
     }
 
     #[test]

@@ -27,7 +27,7 @@ use std::{
 };
 
 /// A program and its arguments, as a config names an MCP server or the
-/// `environment` commands run through, such as `["/bin/bash", "-c"]` or
+/// `environment` commands run through, such as `["bash", "-c"]` or
 /// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
 /// NUL.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -123,8 +123,21 @@ pub fn execute(
         false => Streams::Merged,
     };
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
-    if run.error == Some(SPAWN_FAILED) && !call.cwd.is_dir() {
-        run.spawn_error = Some(format!("cwd {} is not a directory", call.cwd.display()));
+    // The system's reason names no program, so a shell it could not start is
+    // named here, with the field that sets it: the config is where to fix it.
+    if run.error == Some(SPAWN_FAILED) {
+        let program = &call.environment.program;
+        let environment = |reason: String| {
+            Some(format!(
+                "{}: {reason} (set by the `environment` field)",
+                program.display()
+            ))
+        };
+        run.spawn_error = match (call.cwd.is_dir(), run.spawn_error) {
+            (false, _) => Some(format!("cwd {} is not a directory", call.cwd.display())),
+            (true, Some(reason)) => environment(reason),
+            (true, None) => None,
+        };
     }
     Ok(run)
 }
@@ -811,6 +824,47 @@ mod tests {
             }
             assert_eq!(seen, bytes.len().min(limit));
         });
+    }
+
+    #[test]
+    fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
+        let call = |program: &str| ShellCall {
+            tool_call_id: "c".into(),
+            command: "true".into(),
+            description: String::new(),
+            cwd: "/".into(),
+            environment: vec![program.into(), "-c".into()].try_into().unwrap(),
+            timeout_s: 1,
+            view: false,
+            input: None,
+            output: None,
+        };
+        let flag = Flag::new(false);
+        let clock = Clock::test(None);
+        let run = |call: &ShellCall| {
+            let mut file = Vec::new();
+            execute(
+                call,
+                &[],
+                &mut std::io::sink(),
+                &mut file,
+                (64 * 1024, 64 * 1024),
+                &flag,
+                &clock,
+            )
+            .unwrap()
+        };
+        // A program no system has fails here, not as the config loads: the
+        // call that needed it is the one that reports it.
+        let missing = run(&call("/nonexistent/bash"));
+        assert_eq!(missing.error, Some(SPAWN_FAILED));
+        let (result, text) = missing.report((None, 1), 0, None);
+        assert_eq!(result.status, Status::Failed);
+        assert!(text.contains("/nonexistent/bash"), "{text}");
+        assert!(text.contains("environment"), "{text}");
+        // A shell that is there runs.
+        let there = run(&call("/bin/sh"));
+        assert_eq!(there.error, None);
     }
 
     #[test]
