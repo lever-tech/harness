@@ -203,6 +203,10 @@ file, else the [default config](src/config.json), which explains its fields.
 | `tracing` | Additional local execution metadata; off by default, nothing uploaded |
 | `colors` | Four UI colors; `NO_COLOR` turns them off |
 
+The session name uses `accent` as its badge background, with text in the
+UI background color (including the terminal default). A `default` accent
+leaves the name plain.
+
 A session keeps its model, instructions, and tools until `:profile` (or
 `lh run --profile`) applies a changed config; each turn warns until then.
 Rules, environment, and limits apply at once.

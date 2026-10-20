@@ -259,9 +259,9 @@ impl Drop for Terminal {
 /// Each span in its style's color. A set background fills the row; a
 /// `Style::Name` span carries its own background instead, the accent, with
 /// the text in the background color: the badge is set on top of it, so it
-/// keeps the row's shade of the accent. With a `default` background the
-/// badge has no background color to name in, and a `default` accent none
-/// to fill with: both read in the foreground plain.
+/// keeps the row's shade of the accent. With a `default` background,
+/// reverse video puts the terminal's own background into the text and the
+/// accent behind it. A `default` accent leaves the name plain.
 fn print(frame: &mut String, line: &Line, colors: &Colors) {
     let background = colors.background != Color::Default;
     if background {
@@ -278,11 +278,16 @@ fn print(frame: &mut String, line: &Line, colors: &Colors) {
             Style::Bold => {
                 let _ = write!(frame, "\x1b[1m{text}\x1b[22m");
             }
-            Style::Name if background && colors.accent != Color::Default => {
-                color(frame, 38, colors.background);
-                color(frame, 48, colors.accent);
-                frame.push_str(text);
-                color(frame, 48, colors.background);
+            Style::Name if colors.accent != Color::Default => {
+                if background {
+                    color(frame, 38, colors.background);
+                    color(frame, 48, colors.accent);
+                    frame.push_str(text);
+                    color(frame, 48, colors.background);
+                } else {
+                    color(frame, 38, colors.accent);
+                    let _ = write!(frame, "\x1b[7m{text}\x1b[27m");
+                }
             }
             _ => frame.push_str(text),
         }
@@ -370,6 +375,39 @@ pub(super) mod tests {
         // cursor's own row up to the cursor.
         assert_eq!(rows_up(&[79, 0, 10], 45, 40), 5);
         assert_eq!(rows_up(&[80], 0, 80), 1, "a full row does not wrap");
+    }
+
+    #[test]
+    fn a_name_badge_uses_accent_over_the_terminals_default_background() {
+        let line = Line::raw(Style::Name, " parser ".into()).and(Style::Secondary, " rest".into());
+        let mut frame = String::new();
+        print(&mut frame, &line, &Colors::default());
+        // Reverse video uses the terminal's own background for the text,
+        // without knowing its RGB value. It ends before the next span.
+        assert_eq!(
+            frame,
+            "\x1b[39m\x1b[38;5;3m\x1b[7m parser \x1b[27m\x1b[38;5;8m rest\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn a_default_accent_keeps_the_name_plain() {
+        let line = Line::raw(Style::Name, " parser ".into());
+        for background in [Color::Default, Color::Rgb(10, 20, 30)] {
+            let colors = Colors {
+                background,
+                accent: Color::Default,
+                ..Colors::default()
+            };
+            let mut frame = String::new();
+            print(&mut frame, &line, &colors);
+            let expected = if background == Color::Default {
+                "\x1b[39m parser \x1b[0m"
+            } else {
+                "\x1b[48;2;10;20;30m\x1b[39m parser \x1b[K\x1b[0m"
+            };
+            assert_eq!(frame, expected);
+        }
     }
 
     #[test]
