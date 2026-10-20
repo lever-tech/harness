@@ -2426,7 +2426,9 @@ mod tests {
         let choice = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
         let read = response(&(events(&[choice]) + "data: [DONE]\n\n"));
         let peer = Peer::start(vec![text("one"), read, text("two")]);
-        let extra = json!({"policy": {"shell": "allow"}, "media": ["image/png"]});
+        // The command runs through the POSIX shell, as the binary fixtures do.
+        let extra = json!({"policy": {"shell": "allow"}, "media": ["image/png"],
+            "environment": ["/bin/sh", "-c"]});
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut ui = Ui::test(&config, &sessions, None, None);

@@ -53,6 +53,8 @@
 - `cargo fmt`, Clippy clean, direct control flow.
 - Tests are offline, seeded, with synthetic secrets, and never wait on real
   time. Test failures and cleanup; a failed operation changes nothing.
+- A test's child is a program the suite ships; a test that needs a shell names
+  it, and skips with the reason when it is missing.
 - Plant a bug once to see the test catch it.
 - Finish with diff review, fmt, Clippy, tests, and what was not verified.
 - Ask before fetching, installing, live account actions, publishing, or

@@ -243,6 +243,9 @@ fn configure(root: &Path, endpoint: &str) {
         &dir.join("config.json"),
         support::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,
+                   // Commands run through the POSIX shell, as in agent.rs:
+                   // only a test that says so needs bash.
+                   "environment":["/bin/sh","-c"],
                    "policy":{"shell":{(ALLOW):"allow"}},
                    // The status line measures against the threshold, not the
                    // window: 1.1k of 8k here, a reply this fixture never
