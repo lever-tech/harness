@@ -771,6 +771,21 @@ fn no_color_leaves_the_startup_line_in_the_terminal_colors() {
     tui.quit();
 }
 
+/// The default background still gives the session name an accent badge.
+#[test]
+fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
+    let tmp = support::tempdir();
+    configure(tmp.path(), "http://127.0.0.1:1/model");
+    let path = tmp.path().join("config/lh/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["colors"]["background"] = json!("default");
+    write(&path, config);
+    let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
+    tui.until(&ready());
+    tui.until("\x1b[38;5;3m\x1b[7m parser \x1b[27m\x1b[38;5;8m · ");
+    tui.quit();
+}
+
 /// The line that opens a session, the window title, and the name's badge.
 #[test]
 fn the_startup_line_the_title_and_the_badge_show_the_session() {
