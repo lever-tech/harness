@@ -13,54 +13,8 @@ const SEQUENCE_LIMIT: usize = 64;
 /// How long the rest of a started sequence may take, so a lone Esc is a key.
 const SEQUENCE_WAIT: Duration = Duration::from_millis(30);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Code {
-    Char(char),
-    Enter,
-    Tab,
-    Backspace,
-    Delete,
-    Esc,
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-    /// A key the UI has no use for, such as F1 or Page Up.
-    Other,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Key {
-    pub code: Code,
-    pub shift: bool,
-    pub alt: bool,
-    pub control: bool,
-}
-impl Key {
-    pub const fn new(code: Code) -> Self {
-        Self {
-            code,
-            shift: false,
-            alt: false,
-            control: false,
-        }
-    }
-    const fn control(ch: char) -> Self {
-        Self {
-            control: true,
-            ..Self::new(Code::Char(ch))
-        }
-    }
-    /// The kitty and xterm modifier number: one plus a bit set.
-    fn with(mut self, modifiers: u32) -> Self {
-        let bits = modifiers.saturating_sub(1);
-        self.shift |= bits & 1 != 0;
-        self.alt |= bits & 2 != 0;
-        self.control |= bits & 4 != 0;
-        self
-    }
-}
+pub use crate::keys::{Code, Key};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
     Key(Key),
@@ -291,7 +245,14 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         (b'~', Some(4 | 8)) => key(Code::End),
         (b'~', Some(3)) => key(Code::Delete),
         (b'~', Some(201)) => Step::Skip(used),
-        (b'~' | b'Z', _) => key(Code::Other),
+        (b'Z', _) => Step::Key(
+            Key {
+                shift: true,
+                ..Key::new(Code::Tab)
+            },
+            used,
+        ),
+        (b'~', _) => key(Code::Other),
         (b'u', Some(code)) => key(match code {
             13 => Code::Enter,
             9 => Code::Tab,
@@ -383,7 +344,7 @@ mod tests {
             (b"\x1b[4~", Key::new(Code::End)),
             (b"\x1b[3~", Key::new(Code::Delete)),
             (b"\x1b[5~", Key::new(Code::Other)),
-            (b"\x1b[Z", Key::new(Code::Other)),
+            (b"\x1b[Z", with(Code::Tab, true, false, false)),
             (b"\x1bOP", Key::new(Code::Other)),
             (b"\x1b[13;2u", with(Code::Enter, true, false, false)),
             (b"\x1b[27u", Key::new(Code::Esc)),

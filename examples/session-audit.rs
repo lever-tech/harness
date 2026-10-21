@@ -138,6 +138,7 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ),
     ("src/http/url.rs", include_bytes!("../src/http/url.rs")),
     ("src/json.rs", include_bytes!("../src/json.rs")),
+    ("src/keys.rs", include_bytes!("../src/keys.rs")),
     ("src/lib.rs", include_bytes!("../src/lib.rs")),
     ("src/main.rs", include_bytes!("../src/main.rs")),
     ("src/mcp.rs", include_bytes!("../src/mcp.rs")),

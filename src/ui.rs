@@ -134,7 +134,7 @@ struct Ui<'a> {
     settled: Option<Settings>,
     /// What the user changed here in the frame, still to be recorded.
     reframe: Reframe,
-    /// Instructions edited with Esc, here or in another view: this
+    /// Instructions edited with ctrl-g, here or in another view: this
     /// session's own until it applies the config or another opens.
     instructions: Option<String>,
     path: PathBuf,
@@ -266,6 +266,9 @@ pub(crate) fn quote(word: &str) -> String {
 
 impl<'a> Ui<'a> {
     fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
+        let keys = cfg.file.keys.clone();
+        let mut state = State::new(Meta::default(), clock.clone());
+        state.keys = keys;
         Ui {
             env: palette::Env::from_env(),
             cfg,
@@ -278,13 +281,18 @@ impl<'a> Ui<'a> {
             path: PathBuf::new(),
             follow: None,
             lost: false,
-            state: State::new(Meta::default(), clock.clone()),
+            state,
             worker: None,
             servers: Arc::new(Servers::new(clock.clone())),
             queue: Arc::new(Queue::default()),
             opened: false,
             clock,
         }
+    }
+    /// Make `cfg` the config, with the keys it binds.
+    fn use_config(&mut self, cfg: Config) {
+        self.state.keys = cfg.file.keys.clone();
+        self.cfg = cfg;
     }
     /// The command that reopens this session; it keeps its own profile and
     /// model.
@@ -442,7 +450,7 @@ impl<'a> Ui<'a> {
                 if let Some(instructions) = &self.instructions {
                     fresh.prompts.instructions.clone_from(instructions);
                 }
-                self.cfg = fresh;
+                self.use_config(fresh);
             }
             Err(error) => {
                 let name = error.name();
@@ -674,7 +682,7 @@ impl<'a> Ui<'a> {
             ..Reframe::default()
         };
         let cache = self.change(&change);
-        self.cfg = next;
+        self.use_config(next);
         self.reframe.effort = Some(effort);
         self.settle();
         self.state
@@ -859,7 +867,7 @@ impl<'a> Ui<'a> {
                         let effort = next.effort.unwrap_or(Effort::Default);
                         self.state.note(&format!("effort {}", effort.label()));
                     }
-                    self.cfg = next;
+                    self.use_config(next);
                 }
                 Err(error) => {
                     let (profile, name) = (&settings.profile, error.name());
@@ -872,7 +880,7 @@ impl<'a> Ui<'a> {
         self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
     }
     /// Take the instructions of a frame another view of the session
-    /// recorded: ones it edited with Esc are this session's here too, so a
+    /// recorded: ones it edited with ctrl-g are this session's here too, so a
     /// turn here does not call them a config change.
     fn take_frame(&mut self, frame: &Frame) {
         let own = Config::load(self.config_path, Some(&self.cfg.name));
@@ -884,7 +892,7 @@ impl<'a> Ui<'a> {
         (self.cfg.prompts.instructions).clone_from(&frame.instructions);
     }
     /// Drop the last `count` prompts and what followed them: an edit, like
-    /// one made with Esc. The first of them returns to the prompt.
+    /// one made with ctrl-g. The first of them returns to the prompt.
     fn rewind(&mut self, count: usize) -> Result<()> {
         let nothing = || Error::new("NothingToRewind");
         let (history, read) = match session::follow(&self.path, &cancel::CANCELLED) {
@@ -978,12 +986,13 @@ impl<'a> Ui<'a> {
             .note(&noted(format!("profile {}", next.name), cache));
         if (self.instructions.as_ref()).is_some_and(|edited| *edited != next.prompts.instructions) {
             self.state
-                .note("the instructions edited with Esc give way to the config's");
+                .note("the instructions edited with ctrl-g give way to the config's");
         }
         let whole = Reframe {
             whole: true,
             ..Reframe::default()
         };
+        self.state.keys = next.file.keys.clone();
         (self.cfg, self.reframe, self.instructions) = (next, whole, None);
         self.settle();
         Ok(())
@@ -1517,7 +1526,7 @@ mod tests {
         // Before the first turn a switch keeps or re-reads nothing.
         assert_eq!(
             ui.list("/profile"),
-            ["2/2", "    far  far", "› * fixture  fixture"]
+            ["2/2", "    far      far", "› * fixture  fixture"]
         );
         assert!(ui.enter("/profile other").starts_with("profile other"));
         assert_eq!(ui.cfg.name, "other");
@@ -1526,9 +1535,9 @@ mod tests {
             ui.list("/profile"),
             [
                 "3/3",
-                "    far  far",
+                "    far      far",
                 "    fixture  fixture",
-                "› * other  other"
+                "› * other    other"
             ]
         );
     }
@@ -1588,7 +1597,7 @@ mod tests {
         let note = "changes endpoint, wire, model, effort, max_tokens, cache_ttl; \
                     re-reads ~1000 tokens; drops reasoning";
         let listed = a.list("/profile");
-        assert_eq!(listed[1], format!("    claude  claude · {note}"));
+        assert_eq!(listed[1], format!("    claude   claude · {note}"));
         assert_eq!(a.state.question(), None);
         assert_eq!(
             a.confirmed("/profile claude"),
@@ -1654,9 +1663,9 @@ mod tests {
             ui.list("/profile"),
             [
                 "3/3",
-                "    far  far · changes endpoint, model, effort; re-reads ~1000 tokens",
+                "    far      far · changes endpoint, model, effort; re-reads ~1000 tokens",
                 "› * fixture  fixture · keeps cache",
-                "    other  other · changes model, effort; re-reads ~1000 tokens, ~$0.002",
+                "    other    other · changes model, effort; re-reads ~1000 tokens, ~$0.002",
             ]
         );
         // A switch that costs asks first, with the cost; no keeps everything.
@@ -1932,7 +1941,7 @@ mod tests {
         // instructions give way.
         let shown = a.confirmed("/profile fixture");
         assert!(shown.contains("changes instructions;"), "{shown}");
-        assert!(shown.contains("edited with Esc give way"), "{shown}");
+        assert!(shown.contains("edited with ctrl-g give way"), "{shown}");
         assert_eq!(newest(), (json!("default"), json!("changed rules\n")));
         let system: Vec<_> = (peer.finish().iter())
             .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
@@ -2139,7 +2148,7 @@ mod tests {
             ui.list("/rewind"),
             [
                 "2/2",
-                "›   beta  drops 1 prompt",
+                "›   beta     drops 1 prompt",
                 "    alpha 3  drops 2 prompts"
             ],
             "newest first, each with what it drops"

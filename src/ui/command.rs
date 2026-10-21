@@ -5,11 +5,11 @@ use crate::error::{Error, Result};
 /// name, then its argument, bracketed when optional: `N` a number, `TEXT`
 /// the rest of the line, `A|B` a word of either kind.
 pub const HELP: &str = "\
-enter sends, or queues while a turn runs · shift-enter adds a line · esc edits the conversation in $EDITOR · ctrl-c cancels, clears (up brings it back), or exits
+enter sends, or queues while a turn runs · shift-enter adds a line · esc closes a list or cancels a turn · ctrl-g edits the conversation in $EDITOR · ctrl-c cancels, clears (up brings it back), or exits
 ctrl-w ctrl-u delete a word, to the line start · ctrl-a ctrl-e jump to the line's start or end
 left, right, home, end, backspace and delete move and edit
 up and down move between lines, then step through sent prompts at the edges
-tab completes a / command or $ snippet, or lists them · in a list, typing filters, up and down move, enter picks, tab fills in, esc closes
+typing / lists the commands, filtered as you type · tab completes a / command or $ snippet, or lists them · in a list, typing filters, up and down move, enter picks, tab fills in, esc closes
 /new [TEXT]         start a new session, named TEXT
 /name [TEXT]        name this session, or clear the name
 /profile [TEXT]     switch profile, or pick one

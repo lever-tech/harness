@@ -7,6 +7,7 @@ use crate::{
     file::{self, absolute, directory, read, resolve},
     http::Url,
     json,
+    keys::Bindings,
     media::Kind,
     policy::Policy,
     text,
@@ -244,9 +245,27 @@ layer! {
     /// continuations after a broken stream share this budget.
     retry_max: Int<0, 16>,
     colors: Colors,
+    /// Each key's actions, in the order they are tried; a key listed here
+    /// replaces its built-in actions, and `[]` leaves it unbound.
+    keys: BTreeMap<String, Chain>,
 }
 /// Fields only the file itself may set, never a profile.
-const FILE_ONLY: [&str; 3] = ["default", "profiles", "mcp_servers"];
+const FILE_ONLY: [&str; 4] = ["default", "profiles", "mcp_servers", "keys"];
+/// A key's actions: one name, or a list of them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Chain {
+    One(String),
+    Many(Vec<String>),
+}
+impl Chain {
+    fn names(self) -> Vec<String> {
+        match self {
+            Self::One(name) => vec![name],
+            Self::Many(names) => names,
+        }
+    }
+}
 /// The files that replace tools' own descriptions, each optional; lh adds
 /// the facts it knows, such as limits.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -304,6 +323,7 @@ pub struct File {
     pub tracing: bool,
     pub retry_max: Int<0, 16>,
     pub colors: Colors,
+    pub keys: Bindings,
 }
 /// A field the merged layers must set: the default sets all but the
 /// endpoint and model.
@@ -334,6 +354,11 @@ impl File {
             tracing: need(layer.tracing, "tracing")?,
             retry_max: need(layer.retry_max, "retry_max")?,
             colors: layer.colors.unwrap_or_default(),
+            keys: Bindings::parse(
+                &(layer.keys.take().unwrap_or_default().into_iter())
+                    .map(|(key, chain)| (key, chain.names()))
+                    .collect(),
+            )?,
         })
     }
 }
@@ -628,6 +653,7 @@ impl Config {
         let file = || {
             let mut layer = open(&path)?;
             layer.profiles = None;
+            layer.keys = Some(keys_over_builtin(layer.keys.take()));
             layer.resolve(base(&path)?)?;
             File::take(&mut layer.over(builtin()))
         };
@@ -650,6 +676,7 @@ impl Config {
     fn merge(mut file: Layer, profile: Option<&str>, path: &Path) -> Result<Self> {
         let base = base(path)?;
         let mut profiles = file.profiles.take().unwrap_or_default();
+        file.keys = Some(keys_over_builtin(file.keys.take()));
         let name = select(&profiles, file.default.as_deref(), profile)?;
         let names = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
@@ -888,6 +915,13 @@ fn shown(profiles: &BTreeMap<String, Layer>, current: &str) -> Vec<String> {
         .filter(|(name, profile)| name.as_str() == current || profile.hidden != Some(true))
         .map(|(name, _)| name.clone())
         .collect()
+}
+/// The keys the file names, over the built-in ones: a key the file leaves
+/// out keeps its built-in actions.
+fn keys_over_builtin(file: Option<BTreeMap<String, Chain>>) -> BTreeMap<String, Chain> {
+    let mut keys = builtin().keys.unwrap_or_default();
+    keys.extend(file.unwrap_or_default());
+    keys
 }
 /// The default's layer, without its example profiles.
 fn builtin() -> Layer {
@@ -1997,6 +2031,50 @@ mod tests {
         assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.json"));
         assert!(Paths::from(None, None, path("relative")).is_err());
         assert!(Paths::from(path("/c"), None, None).is_err());
+    }
+
+    #[test]
+    fn the_default_keys_are_the_built_in_table() {
+        let keys = builtin().keys.unwrap_or_default();
+        let table: BTreeMap<String, Vec<String>> = crate::keys::DEFAULTS
+            .iter()
+            .map(|(key, actions)| {
+                let actions = actions.iter().map(|name| (*name).to_owned()).collect();
+                ((*key).to_owned(), actions)
+            })
+            .collect();
+        let keys: BTreeMap<String, Vec<String>> = (keys.into_iter())
+            .map(|(key, chain)| (key, chain.names()))
+            .collect();
+        assert_eq!(keys, table, "config.json and keys.rs DEFAULTS agree");
+    }
+
+    #[test]
+    fn a_file_key_replaces_only_its_own_actions() {
+        let mut file = profile(json!({}));
+        file["keys"] = json!({"ctrl+g": [], "ctrl+e": "editor.open", "esc": ["turn.cancel"]});
+        let keys = config(file).unwrap().file.keys;
+        let chain = |key: &str| keys.chain(crate::keys::Key::parse(key).unwrap()).to_vec();
+        let once = |bound| crate::keys::Entry {
+            bound,
+            twice: false,
+        };
+        assert!(chain("ctrl+g").is_empty());
+        assert_eq!(chain("ctrl+e"), [once(crate::keys::Bound::EditorOpen)]);
+        assert_eq!(chain("esc"), [once(crate::keys::Bound::TurnCancel)]);
+        assert_eq!(chain("tab").len(), 2, "tab keeps its built-in actions");
+    }
+
+    #[test]
+    fn a_bad_key_or_action_in_the_file_names_the_field() {
+        let mut file = profile(json!({}));
+        file["keys"] = json!({"hyper+a": ["app.quit"]});
+        assert_eq!(error(file), "InvalidKey");
+        let mut file = profile(json!({}));
+        file["keys"] = json!({"esc": ["app.nope"]});
+        assert_eq!(error(file), "UnknownAction");
+        // Keys belong to the file, not to a profile.
+        assert_eq!(error(profile(json!({"keys": {}}))), "InvalidConfig");
     }
 
     #[test]

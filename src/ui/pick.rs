@@ -7,6 +7,13 @@ use super::{
 
 /// Rows shown at most, the count above them aside.
 pub const ROWS: usize = 8;
+/// Columns before a label: the marker and the current flag.
+const MARKERS: usize = 4;
+/// Columns between a label and its description.
+const GAP: usize = 2;
+/// Columns a description keeps when labels are aligned, else they wrap to
+/// the unaligned layout.
+const DETAIL_MIN: usize = 20;
 /// Items kept; the rest are left out, so a list stays bounded.
 pub const ITEM_LIMIT: usize = 1024;
 
@@ -98,12 +105,19 @@ impl Pick {
         self.items.get(index)
     }
     /// The count, then at most `height - 1` rows around the choice, each
-    /// clipped to `width`.
+    /// clipped to `width`. When the widest label and a useful part of the
+    /// description fit, the descriptions start in one column.
     pub fn rows(&self, width: usize, height: usize) -> Vec<Line> {
         let matches = self.matches();
         let shown = height.saturating_sub(1).clamp(1, ROWS);
         let top = self.selected.saturating_sub(shown - 1);
         let count = format!("{}/{}", matches.len(), self.items.len());
+        let labels = matches
+            .iter()
+            .map(|&index| columns(&safe(&self.items[index].label)))
+            .max()
+            .unwrap_or(0);
+        let aligned = MARKERS + labels + GAP + DETAIL_MIN <= width;
         let mut rows = vec![Line::new(Style::Secondary, &count)];
         for (row, &index) in matches.iter().enumerate().skip(top).take(shown) {
             let item = &self.items[index];
@@ -114,13 +128,17 @@ impl Pick {
             };
             let current = if item.current { "* " } else { "  " };
             let label = safe(&item.label);
+            let pad = match aligned && !item.detail.is_empty() {
+                true => labels - columns(&label),
+                false => 0,
+            };
             let mut line = Line::raw(Style::Accent, marker.into())
                 .and(Style::Secondary, current.into())
-                .and(style, label);
+                .and(style, label + &" ".repeat(pad));
             if !item.detail.is_empty() {
-                let room = width.saturating_sub(columns(&line.text()) + 2);
+                let room = width.saturating_sub(columns(&line.text()) + GAP);
                 let detail = clip(&safe(&item.detail), room);
-                line = line.and(Style::Secondary, format!("  {detail}"));
+                line = line.and(Style::Secondary, format!("{}{detail}", " ".repeat(GAP)));
             }
             rows.push(line.clip(width));
         }
@@ -159,7 +177,7 @@ mod tests {
             texts(&pick),
             [
                 "3/3",
-                "    fast  gpt-5-mini",
+                "    fast   gpt-5-mini",
                 "› * local  qwen · fast enough",
                 "    fable  claude"
             ]
@@ -170,7 +188,7 @@ mod tests {
             texts(&pick),
             [
                 "3/3",
-                "›   fast  gpt-5-mini",
+                "›   fast   gpt-5-mini",
                 "    fable  claude",
                 "  * local  qwen · fast enough"
             ]
@@ -180,6 +198,28 @@ mod tests {
         pick.filter("zzz");
         assert_eq!(pick.chosen(), None);
         assert_eq!(texts(&pick), ["0/3"]);
+    }
+
+    #[test]
+    fn descriptions_start_in_one_column_unless_the_width_is_too_small() {
+        let items = vec![
+            item("effort [VALUE]", "set reasoning effort, or pick one", false),
+            item("q", "quit", false),
+        ];
+        let pick = Pick::new(Kind::Command, "/", items.clone(), "");
+        assert_eq!(
+            texts(&pick)[1..],
+            [
+                "›   effort [VALUE]  set reasoning effort, or pick one",
+                "    q               quit",
+            ]
+            .map(String::from)
+        );
+        // Too narrow to keep DETAIL_MIN columns after the labels: no padding.
+        let narrow = pick.rows(4 + 14 + GAP + DETAIL_MIN - 1, 5);
+        assert_eq!(narrow[0].text(), "2/2");
+        assert_eq!(narrow[1].text(), "›   effort [VALUE]  set reasoning effor");
+        assert_eq!(narrow[2].text(), "    q  quit");
     }
 
     #[test]

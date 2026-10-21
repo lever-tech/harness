@@ -16,6 +16,7 @@ use crate::{
     clock::Clock,
     conversation::{self, Message, Role, Tool},
     error::{Error, Fact, Result},
+    keys::{Bindings, Bound},
     policy::Approval,
     session::{History, Record},
     turn::{Event, Outcome, Request},
@@ -129,6 +130,18 @@ struct Call {
     since: Instant,
 }
 
+/// The `/` commands, each as a choice in their list.
+fn command_items() -> Vec<Item> {
+    entries()
+        .map(|(name, usage, what)| Item {
+            value: name.into(),
+            label: usage.into(),
+            detail: what.into(),
+            current: false,
+        })
+        .collect()
+}
+
 /// The turn a run of records leaves running: the newest `Started` with no
 /// `Done` after it, as the record's own clock timed it.
 fn started<'a>(records: impl Iterator<Item = &'a Record>) -> Option<u64> {
@@ -171,6 +184,11 @@ pub struct State {
     pick: Option<Pick>,
     /// The question a costly command waits on, if any.
     confirm: Option<Confirm>,
+    /// What each key does, from config.
+    pub keys: Bindings,
+    /// The last key press, which did nothing, and when: a second press of
+    /// the same key soon after acts as `twice` entries say.
+    armed: Option<(Key, Instant)>,
     pub usage: UsageTotal,
     /// What the session's children spent, and theirs, as last read.
     pub children: UsageTotal,
@@ -226,6 +244,9 @@ pub(super) fn duration(elapsed: Duration, tenths: bool) -> String {
         _ => format!("{}h{:02}m", secs / 3600, secs / 60 % 60),
     }
 }
+
+/// How soon a second press of a key must come to act as `twice`.
+const TWICE: std::time::Duration = std::time::Duration::from_millis(1000);
 
 impl State {
     pub fn new(meta: Meta, clock: Clock) -> Self {
@@ -336,39 +357,102 @@ impl State {
         if self.confirm.is_some() {
             return self.confirm_key(key);
         }
-        if self.pick.is_some() {
-            return self.pick_key(key);
+        let armed = self
+            .armed
+            .take()
+            .is_some_and(|(pressed, at)| pressed == key && self.clock.since(at) <= TWICE);
+        for entry in self.keys.chain(key).to_vec() {
+            if entry.twice && !armed {
+                continue;
+            }
+            if let Some(action) = self.apply(entry.bound) {
+                return action;
+            }
         }
-        let (control, shift) = (key.control, key.shift);
-        let prompt = &mut self.prompt;
-        match key.code {
-            Code::Char('c') if control => {
-                return if self.activity.is_some() {
-                    Action::Cancel
-                } else if prompt.text.is_empty() {
-                    Action::Quit
-                } else {
-                    // The draft goes to the sent prompts: Up brings it back.
-                    prompt.replace(String::new());
-                    Action::None
-                };
-            }
-            Code::Char('d') if control && prompt.text.is_empty() => return Action::Quit,
-            Code::Enter if !shift && !key.alt => return self.submit(),
-            Code::Esc => return Action::Edit,
-            Code::Tab if prompt.text.starts_with('/') && !prompt.text.contains('\n') => {
-                return self.complete();
-            }
-            Code::Tab if snippet::word(&prompt.text, prompt.cursor).is_some() => {
-                return self.snippet(true);
-            }
-            _ => {
-                if let Err(error) = prompt.key(key) {
-                    self.fail(&error);
-                }
-            }
+        // Nothing acts: the key edits the prompt as it always has, and this
+        // press arms the key for a second one.
+        self.armed = Some((key, self.clock.now()));
+        if let Err(error) = self.prompt.key(key) {
+            self.fail(&error);
+        }
+        if self.pick.is_some() {
+            self.refilter();
+        } else {
+            self.open_commands();
         }
         Action::None
+    }
+    /// `bound` acts if its condition holds in this state, else `None`.
+    fn apply(&mut self, bound: Bound) -> Option<Action> {
+        let listed = self.pick.is_some();
+        let typed = !self.prompt.text.is_empty();
+        let command = self.prompt.text.starts_with('/') && !self.prompt.text.contains('\n');
+        let action = match bound {
+            Bound::ListClose if listed => {
+                self.pick = None;
+                Action::None
+            }
+            Bound::ListUp | Bound::ListDown if listed => {
+                let down = bound == Bound::ListDown;
+                if let Some(pick) = self.pick.as_mut() {
+                    pick.step(down);
+                }
+                Action::None
+            }
+            Bound::ListPick
+                if self
+                    .pick
+                    .as_ref()
+                    .is_some_and(|pick| pick.chosen().is_some()) =>
+            {
+                self.take_pick(true)
+            }
+            Bound::ListFill if listed => self.take_pick(false),
+            Bound::PromptSend => {
+                self.pick = None;
+                self.submit()
+            }
+            Bound::PromptComplete if !listed && command => self.complete(),
+            Bound::PromptComplete
+                if !listed && snippet::word(&self.prompt.text, self.prompt.cursor).is_some() =>
+            {
+                self.snippet(true)
+            }
+            Bound::PromptClear if typed => {
+                self.pick = None;
+                self.prompt.replace(String::new());
+                Action::None
+            }
+            Bound::AppQuit if !typed => Action::Quit,
+            Bound::TurnCancel if self.activity.is_some() => {
+                self.pick = None;
+                Action::Cancel
+            }
+            Bound::EditorOpen => {
+                self.pick = None;
+                Action::Edit
+            }
+            _ => return None,
+        };
+        Some(action)
+    }
+    /// A `/` line whose command name is being typed opens the list of the
+    /// commands that name matches. No match, or a space, leaves it closed.
+    fn open_commands(&mut self) {
+        if self.pick.is_some() {
+            return;
+        }
+        let (text, cursor) = (&self.prompt.text, self.prompt.cursor);
+        let word = (text.strip_prefix('/'))
+            .filter(|_| !text.contains('\n'))
+            .and_then(|_| text.get(1..cursor));
+        let Some(word) = word.filter(|word| !word.contains(char::is_whitespace)) else {
+            return;
+        };
+        let pick = Pick::new(Kind::Command, "/", command_items(), word);
+        if !pick.matches().is_empty() {
+            self.pick = Some(pick);
+        }
     }
     /// Tab on the `$` word before the cursor: one file replaces it; several
     /// open a list when `list`, and no match leaves the word as typed.
@@ -426,28 +510,6 @@ impl State {
             _ => Action::None,
         }
     }
-    /// A key while a list is open: move, pick, fill in, close, or edit the
-    /// word that filters it.
-    fn pick_key(&mut self, key: Key) -> Action {
-        let pick = self.pick.as_mut().unwrap();
-        match key.code {
-            Code::Up => pick.step(false),
-            Code::Down => pick.step(true),
-            Code::Char('p') if key.control => pick.step(false),
-            Code::Char('n') if key.control => pick.step(true),
-            Code::Esc => self.pick = None,
-            Code::Char('c') if key.control => self.pick = None,
-            Code::Enter if !key.shift && !key.alt => return self.take_pick(true),
-            Code::Tab => return self.take_pick(false),
-            _ => {
-                if let Err(error) = self.prompt.key(key) {
-                    self.fail(&error);
-                }
-                self.refilter();
-            }
-        }
-        Action::None
-    }
     /// The word the open list filters by, or `None` once the prompt left it:
     /// the text before it changed, the cursor went before it, or it holds
     /// what its kind cannot.
@@ -467,6 +529,11 @@ impl State {
         match self.word().map(str::to_owned) {
             Some(word) => self.pick.as_mut().unwrap().filter(&word),
             None => self.pick = None,
+        }
+        if (self.pick.as_ref())
+            .is_some_and(|pick| pick.kind == Kind::Command && pick.matches().is_empty())
+        {
+            self.pick = None;
         }
     }
     /// Close the list and put its choice in place of the word. `run` sends
@@ -569,15 +636,12 @@ impl State {
                 self.prompt.set(format!("/{one}{space}"));
             }
             _ => {
-                let items = (entries())
-                    .map(|(name, usage, what)| Item {
-                        value: name.into(),
-                        label: usage.into(),
-                        detail: what.into(),
-                        current: false,
-                    })
-                    .collect();
-                self.pick = Some(Pick::new(Kind::Command, &line[..start], items, name));
+                self.pick = Some(Pick::new(
+                    Kind::Command,
+                    &line[..start],
+                    command_items(),
+                    name,
+                ));
             }
         }
         Action::None
@@ -715,7 +779,7 @@ impl State {
         if let Err(error) = result
             && (error.facts().iter()).any(|f| matches!(f, Fact::Files(_)))
         {
-            self.note("the conversation holds files: Esc removes them");
+            self.note("the conversation holds files: ctrl-g removes them");
         }
     }
     /// Says when more replies' reasoning is left out of requests than before.
@@ -880,6 +944,8 @@ impl State {
     /// cursor's row and column.
     pub fn live(&self, height: usize) -> (Vec<Line>, usize, usize) {
         let width = self.limit();
+        // The status line's row, unless the picker is open over it.
+        let status = usize::from(self.pick.is_none());
         let mut top = Vec::new();
         if !self.stream.is_empty() {
             // The blank line the text's own rows will carry once printed.
@@ -958,15 +1024,16 @@ impl State {
                     _ => Line::raw(Style::Plain, text),
                 }),
             );
-            // The list sits under the prompt, in what room there is.
+            // The list sits under the prompt, in what room there is; while
+            // it is open the status line is hidden and the list takes its row.
             if let Some(pick) = &self.pick {
-                let room = height.saturating_sub(rows.len() + 1).min(height / 2);
+                let room = height.saturating_sub(rows.len() + status).min(height / 2);
                 rows.extend(pick.rows(width, room.max(2)));
             }
             (rows, row + waiting, column)
         };
         // Keep the cursor row and the status in view; drop from the top.
-        let room = height.saturating_sub(1).max(1);
+        let room = height.saturating_sub(status).max(1);
         if rows.len() > room {
             let start = row.saturating_sub(room - 1).min(rows.len() - room);
             rows = rows.split_off(start);
@@ -978,7 +1045,9 @@ impl State {
         let row = row + top.len();
         let mut lines = top;
         lines.extend(rows);
-        lines.push(self.status(width));
+        if status == 1 {
+            lines.push(self.status(width));
+        }
         (lines, row, column)
     }
 }
@@ -1068,6 +1137,89 @@ mod tests {
     }
 
     #[test]
+    fn esc_twice_cancels_a_turn_then_twice_clears_the_prompt() {
+        let mut ui = state();
+        press(&mut ui, "draft");
+        ui.activity = Some("working");
+        // One press does nothing; the second, soon after, cancels the turn.
+        assert_eq!(press(&mut ui, "\x1b"), Action::None);
+        assert_eq!(press(&mut ui, "\x1b"), Action::Cancel);
+        assert_eq!(ui.prompt.text, "draft", "the text stays with the turn");
+        ui.activity = None;
+        // A press that acted leaves nothing armed: the next pair starts over.
+        assert_eq!(press(&mut ui, "\x1b"), Action::None);
+        assert_eq!(ui.prompt.text, "draft");
+        assert_eq!(press(&mut ui, "\x1b"), Action::None);
+        assert_eq!(ui.prompt.text, "");
+    }
+
+    #[test]
+    fn esc_twice_on_an_idle_prompt_clears_it_and_a_single_press_keeps_it() {
+        let mut ui = state();
+        press(&mut ui, "draft");
+        assert_eq!(press(&mut ui, "\x1b"), Action::None);
+        assert_eq!(ui.prompt.text, "draft");
+        assert_eq!(press(&mut ui, "\x1b"), Action::None);
+        assert_eq!(ui.prompt.text, "");
+    }
+
+    #[test]
+    fn a_second_esc_too_late_or_after_another_key_does_not_act() {
+        let mut ui = state();
+        press(&mut ui, "draft");
+        press(&mut ui, "\x1b");
+        ui.clock.advance(std::time::Duration::from_secs(2));
+        press(&mut ui, "\x1b");
+        assert_eq!(ui.prompt.text, "draft", "too late to count as twice");
+        press(&mut ui, "\x1b");
+        assert_eq!(ui.prompt.text, "");
+        press(&mut ui, "x");
+        press(&mut ui, "\x1b");
+        assert_eq!(ui.prompt.text, "x", "typing in between disarms it");
+    }
+
+    #[test]
+    fn ctrl_c_clears_then_quits_and_a_turn_comes_first() {
+        let mut ui = state();
+        press(&mut ui, "draft");
+        assert_eq!(control(&mut ui, 'c'), Action::None);
+        assert_eq!(ui.prompt.text, "");
+        assert_eq!(control(&mut ui, 'c'), Action::Quit);
+        ui.activity = Some("working");
+        assert_eq!(control(&mut ui, 'c'), Action::Cancel);
+        ui.activity = None;
+    }
+
+    #[test]
+    fn a_configured_key_runs_its_actions_and_an_unbound_one_types_nothing() {
+        let mut ui = state();
+        ui.keys = Bindings::parse(&std::collections::BTreeMap::from([
+            ("ctrl+e".to_owned(), vec!["editor.open".to_owned()]),
+            ("ctrl+g".to_owned(), Vec::new()),
+        ]))
+        .unwrap();
+        assert_eq!(control(&mut ui, 'e'), Action::Edit);
+        assert_eq!(control(&mut ui, 'g'), Action::None);
+        assert_eq!(ui.prompt.text, "");
+    }
+
+    #[test]
+    fn an_action_whose_condition_fails_falls_through_to_editing() {
+        let mut ui = state();
+        ui.keys = Bindings::parse(&std::collections::BTreeMap::from([(
+            "up".to_owned(),
+            vec!["app.quit".to_owned()],
+        )]))
+        .unwrap();
+        // Quit needs an empty prompt; with text, Up is the prompt's own key.
+        ui.prompt.set("a\nb".into());
+        assert_eq!(ui.key(Key::new(Code::Up)), Action::None);
+        assert_eq!(ui.prompt.text, "a\nb");
+        ui.prompt.set(String::new());
+        assert_eq!(ui.key(Key::new(Code::Up)), Action::Quit);
+    }
+
+    #[test]
     fn keys_edit_send_and_recall() {
         let mut ui = state();
         assert_eq!(press(&mut ui, "hello\r"), Action::Send("hello".into()));
@@ -1110,7 +1262,7 @@ mod tests {
         control(&mut ui, 'u');
         assert_eq!(ui.prompt.text, "");
         press(&mut ui, "draft");
-        assert_eq!(press(&mut ui, "\x1b"), Action::Edit);
+        assert_eq!(control(&mut ui, 'g'), Action::Edit);
         ui.edited("from editor\n".into());
         assert_eq!(ui.prompt.text, "from editor");
         ui.activity = Some("working");
@@ -1215,7 +1367,7 @@ mod tests {
     fn listed(state: &State) -> Vec<String> {
         let rows = texts(&state.live(30).0);
         let start = rows.iter().position(|row| row.starts_with("› ")).unwrap() + 1;
-        rows[start..rows.len() - 1].to_vec()
+        rows[start..].to_vec()
     }
     fn items(names: &[&str], current: &str) -> Vec<Item> {
         (names.iter())
@@ -1226,6 +1378,30 @@ mod tests {
                 current: *name == current,
             })
             .collect()
+    }
+
+    #[test]
+    fn typing_slash_opens_the_commands_and_each_letter_filters_them() {
+        let mut ui = state();
+        press(&mut ui, "/");
+        let rows = listed(&ui);
+        assert_eq!(rows[0], format!("{0}/{0}", usages().count()));
+        press(&mut ui, "r");
+        let rows = listed(&ui);
+        assert!(rows[1].starts_with("›   rewind"), "{rows:?}");
+        press(&mut ui, "x");
+        assert!(listed_closed(&ui), "no match closes the list");
+        press(&mut ui, "\x08");
+        assert_eq!(ui.prompt.text, "/r");
+        assert!(!listed_closed(&ui), "a backspace that matches reopens it");
+        press(&mut ui, " ");
+        assert!(listed_closed(&ui), "a space ends the name");
+        // Text set without typing does not open the list; the next key does.
+        ui.prompt.set("/r".into());
+        assert!(listed_closed(&ui));
+        press(&mut ui, "\x08");
+        assert_eq!(ui.prompt.text, "/");
+        assert!(!listed_closed(&ui));
     }
 
     #[test]
@@ -1242,7 +1418,7 @@ mod tests {
         tab(&mut ui);
         let rows = listed(&ui);
         assert_eq!(rows[0], format!("{0}/{0}", usages().count()));
-        assert!(rows[1].starts_with("›   new [TEXT]  start a new session"));
+        assert!(rows[1].starts_with("›   new [TEXT]      start a new session"));
         press(&mut ui, "n");
         let rows = listed(&ui);
         assert!(rows[1].starts_with("›   new [TEXT]"), "{rows:?}");
@@ -1340,11 +1516,12 @@ mod tests {
         assert_eq!(control(&mut ui, 'c'), Action::None);
         assert!(listed_closed(&ui));
         assert_eq!(ui.prompt.text, "/effort h");
-        // A paste filters as typing does; no match picks nothing.
+        // A paste filters as typing does; with no match, Enter sends what
+        // was typed, as the command it is.
         ui.offer("effort", "", items(&["low", "high"], ""));
         ui.paste(Some("zz"));
         assert_eq!(listed(&ui), ["0/2"]);
-        assert_eq!(press(&mut ui, "\r"), Action::None);
+        assert!(matches!(press(&mut ui, "\r"), Action::Run(_)));
         assert!(listed_closed(&ui));
         // The list fits a short terminal and leaves the prompt in view.
         ui.offer("effort", "", items(&["low", "high"], ""));
@@ -2511,7 +2688,7 @@ no output is printed"
         // A refusal in a conversation that holds files says how to fix it.
         let refused = Error::new("HttpStatus").with(Fact::Status(400));
         finish(&mut ui, Err(refused.clone()), 0);
-        let hint = "the conversation holds files: Esc removes them";
+        let hint = "the conversation holds files: ctrl-g removes them";
         assert!(!ui.take().iter().any(|l| l.text() == hint));
         let files = refused.with(Fact::Files("/s".into()));
         finish(&mut ui, Err(files), 0);
