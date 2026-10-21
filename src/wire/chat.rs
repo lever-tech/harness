@@ -1,5 +1,6 @@
 use super::{
-    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Request, Wire, append, bounded,
+    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Reasoning, Request, Wire,
+    append, bounded,
 };
 use crate::{
     conversation::{self, Call, Function, Message, Replay, Role},
@@ -330,6 +331,7 @@ pub fn request(
     urls: &mut Urls,
     max_tokens: Option<u32>,
     effort: Option<Effort>,
+    reasoning: Reasoning,
 ) -> Result<Request> {
     for message in messages {
         validate_replay(message)?;
@@ -348,15 +350,30 @@ pub fn request(
         let mut value = wire(message, urls);
         // A reply's details, signatures and all, go back only after the
         // prefix they came after; else its text, which is all some
-        // providers stream.
+        // providers stream, under the name the backend reads it by.
         let state = message.provider_state.as_ref();
-        match (
+        let thought = match (
             state.filter(|replay| prefix.holds(replay)),
             &message.reasoning,
         ) {
-            (Some(replay), _) => value["reasoning_details"] = replay.output.clone().into(),
-            (None, Some(reasoning)) => value["reasoning"] = reasoning.as_str().into(),
-            (None, None) => unsent += state.is_some_and(|r| r.prefix.is_some()) as usize,
+            (Some(replay), _) => {
+                value["reasoning_details"] = replay.output.clone().into();
+                message.reasoning.as_deref()
+            }
+            (None, Some(text)) => {
+                value[reasoning.field()] = text.as_str().into();
+                Some(text.as_str())
+            }
+            (None, None) => {
+                unsent += state.is_some_and(|r| r.prefix.is_some()) as usize;
+                None
+            }
+        };
+        // A thinking-mode gateway checks every replayed assistant message for
+        // the field, so one that carried no reasoning says so with an empty
+        // one rather than leaving it out.
+        if reasoning == Reasoning::Content && message.role == Role::Assistant {
+            value[reasoning.field()] = thought.unwrap_or_default().into();
         }
         prefix.add(&value);
         wired.push(value);
@@ -438,6 +455,25 @@ fn parts<'a>(
 mod tests {
     use super::*;
     use crate::wire::feed;
+    /// A test request, which sends reasoning as most backends read it.
+    fn request(
+        model: &str,
+        tools: Vec<Value>,
+        messages: &[Message],
+        urls: &mut Urls,
+        max_tokens: Option<u32>,
+        effort: Option<Effort>,
+    ) -> Result<Request> {
+        super::request(
+            model,
+            tools,
+            messages,
+            urls,
+            max_tokens,
+            effort,
+            Reasoning::Text,
+        )
+    }
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
             include_str!("../prompts/shell.md"),
@@ -787,6 +823,67 @@ mod tests {
         let speed = d.result().unwrap().speed;
         assert_eq!(speed.encode.map(|r| (r.tokens, r.ms)), Some((100, 125)));
         assert_eq!(speed.decode.map(|r| (r.tokens, r.ms)), Some((9, 200)));
+    }
+    /// OpenCode's gateway refuses a replayed assistant message under its
+    /// thinking mode unless it carries `reasoning_content`, empty or not, and
+    /// ignores the `reasoning` every other chat backend reads.
+    #[test]
+    fn a_thinking_mode_backend_gets_its_reasoning_field_on_every_reply() {
+        let stream = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"half\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut d = Decoder::default();
+        feed(&mut d, stream.as_bytes(), 64).unwrap();
+        let mut thought = d.result().unwrap().message;
+        thought.provider_state = None;
+        let mut calls = Message::text(Role::Assistant, String::new());
+        calls.tool_calls = vec![Call::shell("c".into(), r#"{"command":"ls"}"#.into())];
+        // A reply that streamed no thinking at all, followed by the user's
+        // next prompt: the field goes back empty rather than absent.
+        let history = [
+            Message::text(Role::User, "look".into()),
+            thought,
+            Message::tool(
+                "c".into(),
+                conversation::ToolResult::new(conversation::Status::Exited),
+                "out".into(),
+            ),
+            calls,
+            Message::text(Role::User, "go on".into()),
+        ];
+        let body = |reasoning: Reasoning| {
+            super::request(
+                "m",
+                tool(),
+                &history,
+                &mut Urls::default(),
+                None,
+                None,
+                reasoning,
+            )
+            .unwrap()
+            .body
+        };
+        let content = body(Reasoning::Content);
+        let messages = content["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["reasoning_content"], "half");
+        assert!(messages[1].get("reasoning").is_none());
+        assert_eq!(messages[3]["reasoning_content"], "");
+        // Every other backend gets the field it streams, and only when there
+        // is thinking to replay.
+        let text = body(Reasoning::Text);
+        let messages = text["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["reasoning"], "half");
+        assert!(messages[1].get("reasoning_content").is_none());
+        assert!(messages[3].get("reasoning").is_none());
+        // Nothing else in the request moves: only the reasoning field differs.
+        let (mut before, mut after) = (content.clone(), text.clone());
+        for body in [&mut before, &mut after] {
+            body.as_object_mut().unwrap().remove("messages");
+        }
+        assert_eq!(before, after);
     }
     #[test]
     fn reasoning_deltas_are_stored_and_replayed() {

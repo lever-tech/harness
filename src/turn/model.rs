@@ -12,7 +12,7 @@ use crate::{
     media::{self, FILE_LIMIT, Urls},
     text,
     usage::Speed,
-    wire::{self, Decode, ModelResult, Wire, anthropic, chat, responses},
+    wire::{self, Decode, ModelResult, Reasoning, Wire, anthropic, chat, responses},
 };
 use std::{
     io::{BufReader, Read},
@@ -411,6 +411,7 @@ fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, session: &Path) ->
         effort: frame.effort,
         cache_key: &cache_key,
         cache_ttl: ttl,
+        reasoning: reasoning(&frame.endpoint),
     };
     let mut request = frame.wire.request(&to, tools, messages, urls)?;
     if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
@@ -463,6 +464,22 @@ fn fingerprint(body: &[u8]) -> String {
 /// across turns and restarts, that does not reveal the path.
 fn session_id(session: &Path) -> String {
     base64::encode(&crate::file::sha256(session.as_os_str().as_bytes()))
+}
+/// The name a backend reads a replayed reply's reasoning under. OpenCode's
+/// gateway runs thinking-mode models behind Chat Completions and checks each
+/// assistant message for `reasoning_content`, so there the field is sent even
+/// empty, which keeps a reply that streamed no thinking from failing the next
+/// request. Every other endpoint takes `reasoning`, as OpenAI-compatible
+/// servers stream it.
+fn reasoning(endpoint: &str) -> Reasoning {
+    let host = Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.scheme == "https")
+        .map(|url| url.host);
+    match host.as_deref() {
+        Some("opencode.ai") => Reasoning::Content,
+        _ => Reasoning::Text,
+    }
 }
 /// OpenCode routes and caches by a per-conversation ID and asks clients to
 /// send one in a header. No other origin receives that header.
@@ -583,6 +600,65 @@ x: y"}}"#;
             "http://127.0.0.1:8080/v1/chat/completions",
         ] {
             assert!(!opencode(other), "{other}");
+        }
+    }
+    /// The rule reaches the wire: a request body built for an OpenCode
+    /// endpoint names a replayed thinking as `reasoning_content`.
+    #[test]
+    fn a_body_for_a_thinking_mode_backend_carries_its_field() {
+        let mut reply = Message::text(Role::Assistant, "answer".into());
+        reply.reasoning = Some("half".into());
+        let messages = [
+            Message::text(Role::System, "rules".into()),
+            Message::text(Role::User, "go".into()),
+            reply,
+        ];
+        let frame = |endpoint: &str| Frame {
+            endpoint: endpoint.into(),
+            wire: Wire::ChatCompletions,
+            model: "m".into(),
+            effort: None,
+            max_tokens: None,
+            instructions: "rules".into(),
+            tools: Vec::new(),
+            extra_body: None,
+            cache_ttl: None,
+        };
+        let opencode = frame("https://opencode.ai/zen/go/v1/chat/completions");
+        let opencode =
+            super::body(&opencode, &messages, &mut Urls::default(), Path::new("/s")).unwrap();
+        let sent = json::value(&opencode.bytes).unwrap();
+        assert_eq!(sent["messages"][2]["reasoning_content"], "half");
+        assert!(sent["messages"][2].get("reasoning").is_none());
+        // A loopback peer, which every offline test sends to, keeps the
+        // field its streams carry.
+        let local = frame("http://127.0.0.1:1/v1/chat/completions");
+        let local = super::body(&local, &messages, &mut Urls::default(), Path::new("/s")).unwrap();
+        let sent = json::value(&local.bytes).unwrap();
+        assert_eq!(sent["messages"][2]["reasoning"], "half");
+        assert!(sent["messages"][2].get("reasoning_content").is_none());
+    }
+    /// A thinking-mode gateway checks every replayed assistant message for
+    /// its own reasoning field; every other endpoint takes the usual one.
+    #[test]
+    fn the_backend_decides_the_reasoning_field() {
+        for (endpoint, expected) in [
+            (
+                "https://opencode.ai/zen/go/v1/chat/completions",
+                Reasoning::Content,
+            ),
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                Reasoning::Text,
+            ),
+            ("http://127.0.0.1:8080/v1/chat/completions", Reasoning::Text),
+            (
+                "http://opencode.ai/zen/go/v1/chat/completions",
+                Reasoning::Text,
+            ),
+            ("https://opencode.ai.example.com/v1", Reasoning::Text),
+        ] {
+            assert_eq!(reasoning(endpoint), expected, "{endpoint}");
         }
     }
     /// tests/faults.rs drives the rest of the retry rules through a provider
