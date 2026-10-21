@@ -133,10 +133,29 @@ pub enum Wire {
     OpenaiResponses,
     AnthropicMessages,
 }
+/// The name a backend reads a replayed reply's reasoning under. On the chat
+/// wire, most take `reasoning`; a gateway whose thinking mode checks every
+/// assistant message takes `reasoning_content`, present even when the reply
+/// had no reasoning text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reasoning {
+    #[default]
+    Text,
+    Content,
+}
+impl Reasoning {
+    /// The request field the reasoning goes in.
+    fn field(self) -> &'static str {
+        match self {
+            Self::Text => "reasoning",
+            Self::Content => "reasoning_content",
+        }
+    }
+}
 /// Where a request goes and what it carries besides the tools and the
 /// conversation. `cache_key` routes every turn of a session to the same
 /// prompt cache, where the wire has one; `cache_ttl` is how long Claude keeps
-/// it.
+/// it; `reasoning` is how the backend wants a reply's thinking named back.
 #[derive(Clone, Copy, Default)]
 pub struct Target<'a> {
     pub endpoint: &'a str,
@@ -145,6 +164,7 @@ pub struct Target<'a> {
     pub effort: Option<Effort>,
     pub cache_key: &'a str,
     pub cache_ttl: CacheTtl,
+    pub reasoning: Reasoning,
 }
 /// A request body, without `extra_body`, and what its reply records of it.
 #[derive(Debug)]
@@ -188,6 +208,7 @@ impl Wire {
             effort,
             cache_key,
             cache_ttl,
+            reasoning,
         } = to;
         // Whether each message's seal goes, worked out once. One that does
         // not is left out: the reply goes as its text, reasoning, and calls.
@@ -212,7 +233,7 @@ impl Wire {
         };
         let mut request = match self {
             Self::ChatCompletions => {
-                chat::request(model, tools, &messages, urls, max_tokens, effort)?
+                chat::request(model, tools, &messages, urls, max_tokens, effort, reasoning)?
             }
             Self::OpenaiResponses => {
                 let mut body =
@@ -501,6 +522,7 @@ mod tests {
                     effort: None,
                     cache_key: "key",
                     cache_ttl: CacheTtl::OneHour,
+                    reasoning: Reasoning::Text,
                 },
                 Vec::new(),
                 &messages,
@@ -558,6 +580,7 @@ mod tests {
                     effort: None,
                     cache_key: "",
                     cache_ttl: ttl,
+                    reasoning: Reasoning::Text,
                 },
                 Vec::new(),
                 &messages,
@@ -632,6 +655,7 @@ mod tests {
                     effort: None,
                     cache_key: "",
                     cache_ttl: ttl,
+                    reasoning: Reasoning::Text,
                 },
                 Vec::new(),
                 messages,
@@ -700,6 +724,7 @@ mod tests {
                 effort: None,
                 cache_key: "key",
                 cache_ttl: ttl,
+                reasoning: Reasoning::Text,
             },
             Vec::new(),
             messages,
@@ -1159,6 +1184,7 @@ mod tests {
                             effort: None,
                             cache_key: "key",
                             cache_ttl: ttl,
+                            reasoning: Reasoning::Text,
                         },
                         Vec::new(),
                         messages,

@@ -46,7 +46,9 @@ a ChatGPT login.
 - **OpenRouter**, or any OpenAI-compatible Chat Completions server (such as
   llama.cpp): the default wire. Set extra request fields in `extra_body`.
 - **OpenCode Go**: `https://opencode.ai/zen/go/v1/chat/completions`; some
-  models need `"wire": "openai_responses"`.
+  models need `"wire": "openai_responses"`. On the chat wire its thinking
+  mode checks every replayed reply for `reasoning_content`, so lh sends that
+  field there, empty when a reply had no thinking, instead of `reasoning`.
 - **ChatGPT** subscription: `lh auth login`, then the `chatgpt` profile of
   the default config.
 
