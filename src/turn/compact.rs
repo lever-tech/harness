@@ -23,7 +23,7 @@ impl Turn<'_, '_> {
     /// turn later, before the next user message rather than after it.
     pub(super) fn auto_compact(&mut self, resume: bool) -> Result<()> {
         // Nothing new since the last summary is nothing to compact: a no-op,
-        // not the failure the explicit `:compact` reports.
+        // not the failure the explicit `/compact` reports.
         if self.compacting || !self.full() || !fresh(&self.session.history.messages) {
             return Ok(());
         }

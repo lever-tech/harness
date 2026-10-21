@@ -2667,7 +2667,7 @@ fn a_scripted_run_resumes_a_session_by_id() {
         json!({}),
     );
     // A session under the sessions root, named as the UI would. The first
-    // turn opens it by its directory, the way `:new` does.
+    // turn opens it by its directory, the way `/new` does.
     let sessions = tmp.path().join("state/lh/sessions");
     fs::create_dir_all(&sessions).unwrap();
     let id = "a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY";

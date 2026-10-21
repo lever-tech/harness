@@ -747,7 +747,7 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     tui.until(&ready());
     tui.send(b"run it\r");
     tui.until("$ cat gate");
-    tui.send(b":name during\r");
+    tui.send(b"/name during\r");
     tui.until("name during");
     // Quitting stops the call; the name still goes in.
     tui.quit();
@@ -818,7 +818,7 @@ fn the_startup_line_the_title_and_the_badge_show_the_session() {
     tui.idle();
     assert!(!tui.output.contains("enter sends"));
     // Clearing the name takes the title back to plain.
-    tui.send(b":name\r");
+    tui.send(b"/name\r");
     tui.until(&format!("\x1b]2;{NAME}\x07"));
     tui.quit();
 }

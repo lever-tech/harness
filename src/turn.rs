@@ -69,7 +69,7 @@ pub enum Event {
         #[serde(flatten)]
         failure: Failure,
     },
-    /// A `:` command ran outside a turn; `content` says what it did. The
+    /// A `/` command ran outside a turn; `content` says what it did. The
     /// terminal UI shows this on its status line instead, so only the web
     /// client receives one.
     Note {
@@ -545,7 +545,7 @@ impl Turn<'_, '_> {
         // The frame changes only when the user applies it.
         if let Some(note) = note(self.cfg, &self.session.history, self.session.dir.path()) {
             let apply = match self.sink.queued {
-                Some(_) => ":profile",
+                Some(_) => "/profile",
                 None => "--profile",
             };
             let content = format!(
