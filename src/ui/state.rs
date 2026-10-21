@@ -148,6 +148,7 @@ fn started<'a>(records: impl Iterator<Item = &'a Record>) -> Option<u64> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Call,
+    User,
     Text,
 }
 
@@ -264,19 +265,16 @@ impl State {
         self.last = None;
         self.out.push(line);
     }
-    /// A call's row. One blank line sets it apart from the text above it,
-    /// and consecutive calls stay together.
-    fn call_row(&mut self, line: Line) {
-        if self.last.replace(Row::Call) == Some(Row::Text) {
+    /// A transcript block. One blank line separates unlike blocks; rows in
+    /// one block stay together.
+    fn block_row(&mut self, kind: Row, line: Line) {
+        if self.last.replace(kind).is_some_and(|last| last != kind) {
             self.out.push(Line(Vec::new()));
         }
         self.out.push(line);
     }
-    /// A text row. One blank line sets it apart from a call block above it.
-    fn text_row(&mut self) {
-        if self.last.replace(Row::Text) == Some(Row::Call) {
-            self.out.push(Line(Vec::new()));
-        }
+    fn call_row(&mut self, line: Line) {
+        self.block_row(Row::Call, line);
     }
     /// A failure: its name on the status line and, when facts locate its
     /// cause, the whole of it in a note.
@@ -608,7 +606,7 @@ impl State {
                 0 => Line::raw(Style::Accent, "› ".into()),
                 _ => Line(Vec::new()),
             };
-            self.row(prefix.and(Style::Bold, safe(line)));
+            self.block_row(Row::User, prefix.and(Style::Bold, safe(line)));
         }
     }
     /// A prompt sent while the turn runs: it waits above the prompt until
@@ -1658,8 +1656,8 @@ no output is printed"
         replay(&mut ui, &messages);
         assert_eq!(
             texts(&ui.take()),
-            ["› go", "looking", "", "$ run", "$ run", "", "done"],
-            "one blank line on each edge of the call block, none between calls"
+            ["› go", "", "looking", "", "$ run", "$ run", "", "done"],
+            "user, reply and call blocks are separated; calls stay together"
         );
         // A call block still ends the turn with nothing after it.
         let mut ui = state();
@@ -1672,8 +1670,8 @@ no output is printed"
         replay(&mut ui, &[Message::text(Role::User, "go".into()), reply]);
         assert_eq!(
             texts(&ui.take()),
-            ["› go", "$ true  no result: it may have run"],
-            "no blank line above the first row of the transcript"
+            ["› go", "", "$ true  no result: it may have run"],
+            "a call is separated from the user message"
         );
     }
 
@@ -2184,7 +2182,7 @@ no output is printed"
         finish(&mut ui, Ok(Outcome::Completed), 3240);
         // No reply reported a cache read, so the part is left out entirely.
         let end = "3.2s · 850 in, 2.5k out · 800/s enc, ~5.3/s dec · ~$0.00585";
-        assert_eq!(texts(&ui.take()), ["› hi", "ok", end]);
+        assert_eq!(texts(&ui.take()), ["› hi", "", "ok", end]);
         // Only turns are set apart.
         ui.user("again");
         begin(&mut ui);
