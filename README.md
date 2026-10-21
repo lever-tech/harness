@@ -69,18 +69,27 @@ One blank line sets user messages, calls, and reply text apart from one
 another; calls in a batch stay together.
 Its output stays in `tool-N.bin` in the session directory. While the model
 works, the last line says so (`thinking 4s`) until its reply or calls replace
-it. Thinking itself is never shown; Esc shows it in the editor.
+it. Thinking itself is never shown; Ctrl-G shows it in the editor.
 
 | Key | Action |
 | --- | --- |
 | Enter | Send; while a turn runs, queue for the turn's next pause |
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
-| Esc | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
+| Esc | Close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
+| Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
+| `/` | Open the command list at once; each letter filters it |
 | Tab | Complete a `/` command or `$name` snippet; several open a list |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
 | Ctrl-D | Exit, on an empty prompt |
+
+The `keys` section of the config binds each key to actions, tried in order: the
+first whose condition holds runs, and a key none applies to types as usual.
+A key listed there replaces its built-in actions; `[]` leaves it unbound.
+`twice:NAME` acts only when the key is pressed a second time within a second,
+the first press having done nothing. Typing,
+editing, Shift-Enter, and the keys of confirmations and approvals are fixed.
 
 | Command | Action |
 | --- | --- |

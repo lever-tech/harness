@@ -38,6 +38,9 @@ pub mod file;
 // Image types and sizes, read from their structure.
 pub mod media;
 
+// Keys and what they do: parsed from config, decoded from the terminal.
+pub mod keys;
+
 // Stdout writes that stay cancelable.
 pub mod output;
 

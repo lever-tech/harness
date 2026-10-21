@@ -459,8 +459,12 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         let path = session_path(tmp.path());
         match action {
             "ctrl-c" | "esc" => {
-                // Cancelling needs no guard delay.
-                tui.send(if action == "esc" { b"\x1b" } else { b"\x03" });
+                // Cancelling needs no guard delay; Esc takes two presses.
+                tui.send(if action == "esc" {
+                    b"\x1b\x1b"
+                } else {
+                    b"\x03"
+                });
                 tui.until("cancelled · ");
                 tui.idle();
                 tui.quit();
@@ -554,8 +558,8 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.idle();
     // Output is never printed to the chat; it stays in the session's file.
     assert!(!tui.output.contains("top-row"));
-    // Esc edits the conversation and the prompt in $VISUAL; Enter sends.
-    tui.send(b"\x1b");
+    // Ctrl-G edits the conversation and the prompt in $VISUAL; Enter sends.
+    tui.send(b"\x07");
     tui.until("from editor");
     tui.idle();
     tui.send(b"\r");
@@ -611,7 +615,7 @@ fn a_turn_goes_on_while_the_editor_has_the_terminal() {
     tui.until(&ready());
     tui.send(b"first\r");
     tui.until("$ cat gate");
-    tui.send(b"\x1b");
+    tui.send(b"\x07");
     tui.until("final words");
     tui.until("› waited");
     tui.idle();
@@ -674,7 +678,7 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
 }
 
 #[test]
-fn escape_edits_the_whole_conversation() {
+fn ctrl_g_edits_the_whole_conversation() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
         chat(None, "alpha reply"),
@@ -689,12 +693,12 @@ fn escape_edits_the_whole_conversation() {
     let editor = tmp.path().join("editor.sh");
     // Text without blocks is discarded, even when the editor repeats it.
     fs::write(&editor, "printf 'nothing\\n' > \"$1\"\n").unwrap();
-    tui.send(b"\x1b");
+    tui.send(b"\x07");
     tui.until("edit discarded");
     // A mistake reopens the text with the problem on top; the same text
     // again gives up.
     fs::write(&editor, "printf '::: user 1\\n' > \"$1\"\n").unwrap();
-    tui.send(b"\x1b");
+    tui.send(b"\x07");
     tui.until("edit discarded");
     let session = session_path(tmp.path());
     assert!(!log(&session).iter().any(|r| r["type"] == "edit"));
@@ -705,7 +709,7 @@ fn escape_edits_the_whole_conversation() {
          mv \"$1.new\" \"$1\"\nprintf 'gamma\\n' >> \"$1\"\n",
     )
     .unwrap();
-    tui.send(b"\x1b");
+    tui.send(b"\x07");
     // The instructions are the session's frame: an edit records a new one.
     tui.until("edited: 3 changed; re-reads");
     tui.idle();

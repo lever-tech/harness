@@ -84,5 +84,27 @@
   // Further attempts per model call; the waits double from 0.5s to 8s.
   "retry_max": 4,
   // UI colors, each "default", a palette number 0-255, or "#rrggbb".
-  "colors": {"background": "default", "foreground": "default", "secondary": 8, "accent": 3}
+  "colors": {"background": "default", "foreground": "default", "secondary": 8, "accent": 3},
+  // Keys, each with its actions in the order they are tried: the first whose
+  // condition holds runs, and a key none applies to types as usual. A key
+  // listed here replaces its actions; [] leaves it unbound. "twice:NAME" acts
+  // only on a second press of the key within a second, the first having done
+  // nothing. Keys: esc,
+  // enter, tab, up, ctrl+c, shift+tab, alt+x, ctrl+g, ... (ctrl+i, ctrl+m,
+  // ctrl+h and a bare letter are refused). Actions: list.close, list.up,
+  // list.down, list.pick, list.fill, prompt.send, prompt.complete,
+  // prompt.clear, app.quit, turn.cancel, editor.open. Enter and Ctrl-C in a
+  // confirmation or approval are fixed.
+  "keys": {
+    "esc": ["list.close", "twice:turn.cancel", "twice:prompt.clear"],
+    "ctrl+c": ["list.close", "turn.cancel", "prompt.clear", "app.quit"],
+    "ctrl+d": ["app.quit"],
+    "ctrl+g": ["editor.open"],
+    "enter": ["list.pick", "prompt.send"],
+    "tab": ["list.fill", "prompt.complete"],
+    "up": ["list.up"],
+    "down": ["list.down"],
+    "ctrl+p": ["list.up"],
+    "ctrl+n": ["list.down"]
+  }
 }
