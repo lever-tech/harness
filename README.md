@@ -65,7 +65,8 @@ Output goes to the terminal's own scrollback. Each call shows as one dimmed
 line: `$ git status · 1.2s` for the shell, `$ mcp SERVER TOOL …` and
 `$ agent NAME …` for the others; only a failure such as `exit 1` stands out.
 A call wider than the terminal wraps, its later rows indented under it.
-One blank line sets a batch of calls apart from the reply text around it.
+One blank line sets user messages, calls, and reply text apart from one
+another; calls in a batch stay together.
 Its output stays in `tool-N.bin` in the session directory. While the model
 works, the last line says so (`thinking 4s`) until its reply or calls replace
 it. Thinking itself is never shown; Esc shows it in the editor.

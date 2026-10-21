@@ -29,8 +29,7 @@ impl State {
             self.out.push(Line(Vec::new()));
         }
         self.begun = true;
-        self.text_row();
-        self.out.push(Line::raw(self.stream_style, text));
+        self.block_row(Row::Text, Line::raw(self.stream_style, text));
     }
     pub(super) fn flush(&mut self) {
         let text = std::mem::take(&mut self.stream);

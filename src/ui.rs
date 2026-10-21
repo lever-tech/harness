@@ -2197,7 +2197,7 @@ mod tests {
         // Another view shows them as they come, and takes the settings.
         assert!(b.follow());
         let shown = b.shown();
-        assert!(shown.contains("› two\nsecond\n"), "{shown}");
+        assert!(shown.contains("› two\n\nsecond\n"), "{shown}");
         assert!(shown.ends_with("effort low\n"), "{shown}");
         assert_eq!(b.state.meta.head, "fixture low");
         assert!(!b.follow());
@@ -2208,7 +2208,7 @@ mod tests {
         assert!(shown.contains("the prompt is back") && shown.contains("SessionChanged"));
         assert_eq!(a.state.prompt.text, "four");
         assert!(a.follow());
-        assert!(a.shown().contains("› three\nthird\n"));
+        assert!(a.shown().contains("› three\n\nthird\n"));
         assert!(a.enter("four").contains("fourth"));
         // Settings this view cannot take are noted, and its own kept.
         let mut taken = a.settings();
