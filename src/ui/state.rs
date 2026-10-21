@@ -356,7 +356,7 @@ impl State {
             Code::Char('d') if control && prompt.text.is_empty() => return Action::Quit,
             Code::Enter if !shift && !key.alt => return self.submit(),
             Code::Esc => return Action::Edit,
-            Code::Tab if prompt.text.starts_with(':') && !prompt.text.contains('\n') => {
+            Code::Tab if prompt.text.starts_with('/') && !prompt.text.contains('\n') => {
                 return self.complete();
             }
             Code::Tab if snippet::word(&prompt.text, prompt.cursor).is_some() => {
@@ -498,9 +498,9 @@ impl State {
             (Kind::Argument, false) => Action::None,
         }
     }
-    /// Open a list for `:name`'s argument, with the prompt as `:name TEXT`.
+    /// Open a list for `/name`'s argument, with the prompt as `/name TEXT`.
     pub fn offer(&mut self, name: &str, text: &str, items: Vec<Item>) {
-        let head = format!(":{name} ");
+        let head = format!("/{name} ");
         self.prompt.set(format!("{head}{text}"));
         self.pick = Some(Pick::new(Kind::Argument, &head, items, text));
     }
@@ -528,7 +528,7 @@ impl State {
         if text.trim().is_empty() {
             return Action::None;
         }
-        let parsed = match text.strip_prefix(':') {
+        let parsed = match text.strip_prefix('/') {
             Some(line) => parse(line).map(Action::Run),
             None => Ok(Action::Send(text.clone())),
         };
@@ -543,7 +543,7 @@ impl State {
         self.prompt.remember(&text);
         action
     }
-    /// Tab on a `:` line. A command name with one match completes; several
+    /// Tab on a `/` line. A command name with one match completes; several
     /// open a list. A command whose argument has choices asks for them.
     fn complete(&mut self) -> Action {
         let line = self.prompt.text.clone();
@@ -566,7 +566,7 @@ impl State {
             [(one, _, _)] => {
                 let takes = usages().any(|(n, arg)| n == one && arg.is_some());
                 let space = if takes { " " } else { "" };
-                self.prompt.set(format!(":{one}{space}"));
+                self.prompt.set(format!("/{one}{space}"));
             }
             _ => {
                 let items = (entries())
@@ -1231,14 +1231,14 @@ mod tests {
     #[test]
     fn tab_completes_one_command_and_lists_several() {
         let mut ui = state();
-        press(&mut ui, ":pr");
+        press(&mut ui, "/pr");
         assert_eq!(tab(&mut ui), Action::None);
-        assert_eq!(ui.prompt.text, ":profile ");
-        ui.prompt.set(":he".into());
+        assert_eq!(ui.prompt.text, "/profile ");
+        ui.prompt.set("/he".into());
         tab(&mut ui);
-        assert_eq!(ui.prompt.text, ":help", "a bare command takes no space");
-        // A bare `:` lists every command; typing filters, prefixes first.
-        ui.prompt.set(":".into());
+        assert_eq!(ui.prompt.text, "/help", "a bare command takes no space");
+        // A bare `/` lists every command; typing filters, prefixes first.
+        ui.prompt.set("/".into());
         tab(&mut ui);
         let rows = listed(&ui);
         assert_eq!(rows[0], format!("{0}/{0}", usages().count()));
@@ -1250,10 +1250,10 @@ mod tests {
         arrow(&mut ui, Code::Down);
         // Tab fills in the choice and its space, without running it.
         assert_eq!(tab(&mut ui), Action::None);
-        assert_eq!(ui.prompt.text, ":name ");
+        assert_eq!(ui.prompt.text, "/name ");
         assert!(listed_closed(&ui));
         // Enter runs the choice.
-        ui.prompt.set(":".into());
+        ui.prompt.set("/".into());
         tab(&mut ui);
         press(&mut ui, "hel");
         assert_eq!(
@@ -1264,30 +1264,30 @@ mod tests {
             })
         );
         // Esc closes the list and keeps the text; it does not open the editor.
-        ui.prompt.set(":".into());
+        ui.prompt.set("/".into());
         tab(&mut ui);
         press(&mut ui, "re");
         assert_eq!(press(&mut ui, "\x1b"), Action::None);
-        assert_eq!(ui.prompt.text, ":re");
+        assert_eq!(ui.prompt.text, "/re");
         assert!(listed_closed(&ui));
         // A space ends the command name, and the list.
-        ui.prompt.set(":".into());
+        ui.prompt.set("/".into());
         tab(&mut ui);
         press(&mut ui, "new ");
         assert!(listed_closed(&ui));
         // An argument with choices asks the UI for them.
-        ui.prompt.set(":profile fa".into());
+        ui.prompt.set("/profile fa".into());
         assert_eq!(tab(&mut ui), Action::Pick("profile", "fa".into()));
-        ui.prompt.set(":rewind ".into());
+        ui.prompt.set("/rewind ".into());
         assert_eq!(tab(&mut ui), Action::Pick("rewind", String::new()));
-        ui.prompt.set(":new plan".into());
+        ui.prompt.set("/new plan".into());
         assert_eq!(tab(&mut ui), Action::None);
-        ui.prompt.set(":bogus".into());
+        ui.prompt.set("/bogus".into());
         tab(&mut ui);
-        assert_eq!(ui.prompt.text, ":bogus", "no match leaves the word");
+        assert_eq!(ui.prompt.text, "/bogus", "no match leaves the word");
         press(&mut ui, "\r");
         assert_eq!(ui.message, "UnknownCommand");
-        assert_eq!(ui.prompt.text, ":bogus", "a failed command stays to fix");
+        assert_eq!(ui.prompt.text, "/bogus", "a failed command stays to fix");
         ui.prompt.set(String::new());
         assert_eq!(
             press(&mut ui, " :not a command\r"),
@@ -1307,7 +1307,7 @@ mod tests {
             "MiMo V2.6 Pro [EXPENSIVE]",
         ];
         ui.offer("profile", "", items(&names, "MiMo V2.6 Flash"));
-        assert_eq!(ui.prompt.text, ":profile ");
+        assert_eq!(ui.prompt.text, "/profile ");
         assert_eq!(
             listed(&ui),
             [
@@ -1339,7 +1339,7 @@ mod tests {
         ui.offer("effort", "h", items(&["low", "high"], ""));
         assert_eq!(control(&mut ui, 'c'), Action::None);
         assert!(listed_closed(&ui));
-        assert_eq!(ui.prompt.text, ":effort h");
+        assert_eq!(ui.prompt.text, "/effort h");
         // A paste filters as typing does; no match picks nothing.
         ui.offer("effort", "", items(&["low", "high"], ""));
         ui.paste(Some("zz"));
@@ -1350,7 +1350,7 @@ mod tests {
         ui.offer("effort", "", items(&["low", "high"], ""));
         let (live, row, _) = ui.live(4);
         assert!(live.len() <= 4);
-        assert!(texts(&live)[row].starts_with("› :effort"));
+        assert!(texts(&live)[row].starts_with("› /effort"));
     }
 
     #[test]
@@ -1375,7 +1375,7 @@ mod tests {
         // Other keys and pastes do nothing; n, Esc, or Ctrl-C drop it.
         assert_eq!(press(&mut ui, "x"), Action::None);
         ui.paste(Some("y"));
-        assert_eq!(ui.prompt.text, ":profile ");
+        assert_eq!(ui.prompt.text, "/profile ");
         assert_eq!(press(&mut ui, "n"), Action::None);
         assert_eq!(ui.confirm, None);
         assert_eq!(press(&mut ui, "n"), Action::None, "the prompt again");
@@ -1440,7 +1440,7 @@ mod tests {
         };
         assert_eq!((start, path), (0, tmp.path().join("review.md")));
         // No match leaves the word, and that Tab takes no tab with it,
-        // as a `:` line with no match does; a Tab outside a `$` word is
+        // as a `/` line with no match does; a Tab outside a `$` word is
         // still a tab.
         ui.prompt.set(String::new());
         press(&mut ui, "$gone\t");

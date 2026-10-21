@@ -41,7 +41,7 @@ pub enum Record {
     },
     /// What the model sees from here on besides the messages.
     Frame(Frame),
-    /// What `:name`, `:profile`, or `:effort` changed.
+    /// What `/name`, `/profile`, or `/effort` changed.
     Settings(Settings),
     /// A turn begins, at a wall-clock time.
     Started {

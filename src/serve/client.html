@@ -272,19 +272,19 @@ const entry = (label, detail, act) => {
   div.onclick = act;
   return div;
 };
-// `:` opens the palette; typing filters it, and a tap fills the line in.
+// `/` opens the palette; typing filters it, and a tap fills the line in.
 const palette_for = (line) => {
-  if (!line.startsWith(":")) return palette.classList.add("hidden");
+  if (!line.startsWith("/")) return palette.classList.add("hidden");
   const typed = line.slice(1).trim().split(/\s+/)[0];
   const found = commands.filter((c) => c.name.startsWith(typed));
-  palette.replaceChildren(...found.map((c) => entry(":" + c.usage, c.what, () => {
-    text.value = ":" + c.name + (c.usage.includes("[") ? " " : "");
+  palette.replaceChildren(...found.map((c) => entry("/" + c.usage, c.what, () => {
+    text.value = "/" + c.name + (c.usage.includes("[") ? " " : "");
     text.focus();
     palette_for(text.value);
   })));
   palette.classList.toggle("hidden", found.length === 0);
 };
-// The sessions this server can open, newest first: a tap sends `:session`.
+// The sessions this server can open, newest first: a tap sends `/session`.
 const palette_sessions = () => {
   const rows = (sessions?.sessions ?? []).map((s) => entry(
     (s.name ? s.name + " · " : "") + s.id,
@@ -293,7 +293,7 @@ const palette_sessions = () => {
       palette.classList.add("hidden");
       if (s.current) return;
       try {
-        const answer = await post("/prompt", { text: ":session " + s.id });
+        const answer = await post("/prompt", { text: "/session " + s.id });
         if (answer.reload) location.reload();
       } catch (error) { row("bad", String(error.message)); }
     },

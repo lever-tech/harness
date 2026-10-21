@@ -77,21 +77,21 @@ it. Thinking itself is never shown; Esc shows it in the editor.
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
 | Esc | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
-| Tab | Complete a `:` command or `$name` snippet; several open a list |
+| Tab | Complete a `/` command or `$name` snippet; several open a list |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
 | Ctrl-D | Exit, on an empty prompt |
 
 | Command | Action |
 | --- | --- |
-| `:new [TEXT]` | Start a new session, named TEXT |
-| `:name [TEXT]` | Name this session, or clear the name |
-| `:profile [TEXT]` | Switch profile and apply the config, or pick one |
-| `:effort [VALUE]` | Set reasoning effort, or pick one |
-| `:session [TEXT]` | Open a session by id, name, directory, or profile, or pick one |
-| `:rewind [N]` | Drop the last N prompts and their replies, or pick N |
-| `:compact [TEXT]` | Summarize and drop the work so far |
-| `:help`, `:q` | Help, quit |
+| `/new [TEXT]` | Start a new session, named TEXT |
+| `/name [TEXT]` | Name this session, or clear the name |
+| `/profile [TEXT]` | Switch profile and apply the config, or pick one |
+| `/effort [VALUE]` | Set reasoning effort, or pick one |
+| `/session [TEXT]` | Open a session by id, name, directory, or profile, or pick one |
+| `/rewind [N]` | Drop the last N prompts and their replies, or pick N |
+| `/compact [TEXT]` | Summarize and drop the work so far |
+| `/help`, `/q` | Help, quit |
 
 In a list, typing filters it, Up and Down move, Enter picks, Tab fills the
 choice into the prompt, and Esc closes it. Text that matches one choice acts
@@ -114,7 +114,7 @@ lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--eff
 ```
 
 `lh serve` answers one session over HTTP for a browser on the same network:
-the same turn, the same log, and the same `:` commands as the terminal UI,
+the same turn, the same log, and the same `/` commands as the terminal UI,
 with each event streamed as the JSON line `lh run --json` already prints. It
 listens on `127.0.0.1` unless `--bind` says otherwise, and on port 8790 unless
 `--port` does. Bind the LAN address, never `0.0.0.0`, which would answer on
@@ -125,15 +125,15 @@ own session — a terminal, or a user service — since the configured
 `environment` may need `systemd-run --user`.
 
 The page it serves shows the transcript, an input line, a palette built from
-`:help`, and buttons for a call that asks; `POST /answer` answers it and
+`/help`, and buttons for a call that asks; `POST /answer` answers it and
 `POST /cancel` stops the turn. A call nobody answers is cancelled after five
 minutes, so a closed browser cannot hold a turn forever. A prompt sent while a
 turn runs waits for the turn's next pause, as one typed in the terminal does,
 and a turn another view of the session runs shows as running here, with its
 records arriving as they land.
 A call's output is at `/artifact/tool-N.bin`. One session is served at a time,
-and the profile cannot be chosen from the browser: `:profile` is refused,
-and `:session` only opens sessions with the current profile. Choose a different
+and the profile cannot be chosen from the browser: `/profile` is refused,
+and `/session` only opens sessions with the current profile. Choose a different
 profile by restarting `lh serve --profile NAME`. Profile changes made in
 another local view are followed. To apply config edits to an existing
 session, restart with `--session ID --profile NAME`.
@@ -208,7 +208,7 @@ The session name uses `accent` as its badge background, with text in the
 UI background color (including the terminal default). A `default` accent
 leaves the name plain.
 
-A session keeps its model, instructions, and tools until `:profile` (or
+A session keeps its model, instructions, and tools until `/profile` (or
 `lh run --profile`) applies a changed config; each turn warns until then.
 Rules, environment, and limits apply at once.
 
@@ -254,9 +254,9 @@ such as `["ssh", "-T", "host"]` or a sandbox wrapper (`sandbox-exec`,
 - The ChatGPT login is kept unencrypted, by default in
   `$XDG_STATE_HOME/lh/chatgpt`; keep it outside projects.
 - Switching to a profile at another provider sends the whole conversation,
-  reasoning and tool output included, to that provider. `:compact` first
+  reasoning and tool output included, to that provider. `/compact` first
   sends less. Earlier MCP results go too; to keep them from the new
-  provider, start a new session with `:new`.
+  provider, start a new session with `/new`.
 - An MCP server's stderr and any command's output can reach the model.
 
 ## Sessions
@@ -270,7 +270,7 @@ record, so `jq` reads it:
 jq -c 'select(.type=="attempt") | [.http_status, .usage.completion_tokens, .error]' DIR/conversation.jsonl
 ```
 
-On exit the UI prints the command that resumes the session; `:session` and
+On exit the UI prints the command that resumes the session; `/session` and
 `lh --session ID` open one. Several windows may open one session: each shows
 what the others write, and one turn runs at a time. Nothing is deleted
 automatically.
@@ -324,5 +324,5 @@ and `mk audit -- --help` for limits, accounting rules, and copying a dataset.
 When the context passes `compact_threshold` (by default four fifths of what
 `context_tokens` leaves beside `max_tokens`), lh asks the model for a summary
 and drops everything before it; the log keeps the full history. The status
-line shows the last response's tokens against that threshold. `:compact`
+line shows the last response's tokens against that threshold. `/compact`
 does it now. `compact` and `resume` replace its built-in prompts.

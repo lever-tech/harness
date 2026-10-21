@@ -1,7 +1,7 @@
-//! The `:` commands: their help, which is also their grammar, and parsing.
+//! The `/` commands: their help, which is also their grammar, and parsing.
 use crate::error::{Error, Result};
 
-/// The keys, then the `:` commands. Each command line is its grammar: the
+/// The keys, then the `/` commands. Each command line is its grammar: the
 /// name, then its argument, bracketed when optional: `N` a number, `TEXT`
 /// the rest of the line, `A|B` a word of either kind.
 pub const HELP: &str = "\
@@ -9,21 +9,21 @@ enter sends, or queues while a turn runs · shift-enter adds a line · esc edits
 ctrl-w ctrl-u delete a word, to the line start · ctrl-a ctrl-e jump to the line's start or end
 left, right, home, end, backspace and delete move and edit
 up and down move between lines, then step through sent prompts at the edges
-tab completes a : command or $ snippet, or lists them · in a list, typing filters, up and down move, enter picks, tab fills in, esc closes
-:new [TEXT]         start a new session, named TEXT
-:name [TEXT]        name this session, or clear the name
-:profile [TEXT]     switch profile, or pick one
-:effort [VALUE]     set reasoning effort, or pick one
-:session [TEXT]     open a session by id, name, directory, or profile, or pick one
-:rewind [N]         drop the last N prompts and edit the first, or pick how many
-:compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
-:help               show this
-:q                  quit";
+tab completes a / command or $ snippet, or lists them · in a list, typing filters, up and down move, enter picks, tab fills in, esc closes
+/new [TEXT]         start a new session, named TEXT
+/name [TEXT]        name this session, or clear the name
+/profile [TEXT]     switch profile, or pick one
+/effort [VALUE]     set reasoning effort, or pick one
+/session [TEXT]     open a session by id, name, directory, or profile, or pick one
+/rewind [N]         drop the last N prompts and edit the first, or pick how many
+/compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
+/help               show this
+/q                  quit";
 
 /// Each command's name and argument, from HELP.
 pub fn usages() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
     HELP.lines().filter_map(|line| {
-        let mut words = line.strip_prefix(':')?.split_whitespace();
+        let mut words = line.strip_prefix('/')?.split_whitespace();
         let argument = |word: &&str| {
             word.trim_matches(['[', ']'])
                 .bytes()
@@ -36,13 +36,13 @@ pub fn usages() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
 /// Each command's name, usage, and what it does, from HELP.
 pub fn entries() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
     HELP.lines().filter_map(|line| {
-        let (usage, what) = line.strip_prefix(':')?.split_once("  ")?;
+        let (usage, what) = line.strip_prefix('/')?.split_once("  ")?;
         let name = usage.split_whitespace().next()?;
         Some((name, usage, what.trim()))
     })
 }
 
-/// A `:` line that fits its usage.
+/// A `/` line that fits its usage.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command {
     pub name: &'static str,

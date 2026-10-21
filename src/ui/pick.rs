@@ -23,9 +23,9 @@ pub struct Item {
 /// What a pick does with its value once it is in the prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A `:` command name: Enter runs it, Tab leaves it to finish.
+    /// A `/` command name: Enter runs it, Tab leaves it to finish.
     Command,
-    /// A `:` command's argument, which may hold spaces.
+    /// A `/` command's argument, which may hold spaces.
     Argument,
     /// A `$` snippet name: Enter expands it.
     Snippet,
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn the_current_item_is_chosen_first_and_a_word_ranks_prefixes_first() {
-        let mut pick = Pick::new(Kind::Argument, ":profile ", list(), "");
+        let mut pick = Pick::new(Kind::Argument, "/profile ", list(), "");
         assert_eq!(pick.chosen().unwrap().label, "local");
         assert_eq!(
             texts(&pick),
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn moving_stops_at_the_ends_and_the_rows_follow_the_choice() {
         let items: Vec<Item> = (0..20).map(|n| item(&format!("s{n}"), "", false)).collect();
-        let mut pick = Pick::new(Kind::Argument, ":session ", items, "");
+        let mut pick = Pick::new(Kind::Argument, "/session ", items, "");
         pick.step(false);
         assert_eq!(pick.chosen().unwrap().label, "s0");
         for _ in 0..30 {

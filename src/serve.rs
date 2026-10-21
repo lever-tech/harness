@@ -1,6 +1,6 @@
 //! `lh serve`: one session over HTTP, for a browser on the same network.
 //! A subcommand, not a daemon: one turn at a time, like the terminal UI, and
-//! the same turn, log, and `:` grammar underneath. No TLS and no
+//! the same turn, log, and `/` grammar underneath. No TLS and no
 //! authentication — the network is the boundary — and the address it binds is
 //! the caller's to choose.
 mod http;
@@ -41,10 +41,10 @@ const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 /// The client: one file, no build step, served as it is.
 const CLIENT: &str = include_str!("serve/client.html");
 
-/// What one `:` command does here, and whether the client must read the
+/// What one `/` command does here, and whether the client must read the
 /// session again.
 type Run = fn(&mut Serve, Option<String>) -> Result<bool>;
-/// Every `:` command and what the web client does with it. The grammar is
+/// Every `/` command and what the web client does with it. The grammar is
 /// `command::HELP`; this is the other half, and a test holds the two
 /// together.
 const COMMANDS: &[(&str, Run)] = &[
@@ -435,7 +435,7 @@ impl Serve {
             .ok()
             .and_then(|history| history.settings);
     }
-    /// Run a `:` command; true when the client must read the session again.
+    /// Run a `/` command; true when the client must read the session again.
     fn command(&mut self, command: Command) -> Result<bool> {
         let (_, run) = COMMANDS
             .iter()
@@ -530,7 +530,7 @@ impl Serve {
             )),
         }
     }
-    /// Drop the last `count` prompts, as `:rewind` does. The terminal UI then
+    /// Drop the last `count` prompts, as `/rewind` does. The terminal UI then
     /// edits the first one in `$EDITOR`; the client sends it again instead.
     fn rewind(&mut self, count: usize) -> Result<()> {
         let nothing = || Error::new("NothingToRewind");
@@ -557,16 +557,16 @@ impl Serve {
         self.note(&format!("dropped {}: {first}", prompts(count)))
     }
 }
-/// `:help`: the grammar, as the terminal UI shows it.
+/// `/help`: the grammar, as the terminal UI shows it.
 fn help(serve: &mut Serve, _: Option<String>) -> Result<bool> {
     serve.note(command::HELP)?;
     Ok(false)
 }
-/// `:q` quits the terminal UI. The server stops with Ctrl-C in its terminal.
+/// `/q` quits the terminal UI. The server stops with Ctrl-C in its terminal.
 fn quit(_: &mut Serve, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
-/// `:new [TEXT]`: start a session, named TEXT.
+/// `/new [TEXT]`: start a session, named TEXT.
 fn new(serve: &mut Serve, name: Option<String>) -> Result<bool> {
     serve.idle()?;
     if name
@@ -585,7 +585,7 @@ fn new(serve: &mut Serve, name: Option<String>) -> Result<bool> {
     serve.note("new session")?;
     Ok(true)
 }
-/// `:name [TEXT]`: name this session, or clear the name.
+/// `/name [TEXT]`: name this session, or clear the name.
 fn name(serve: &mut Serve, name: Option<String>) -> Result<bool> {
     if name
         .as_deref()
@@ -606,7 +606,7 @@ fn name(serve: &mut Serve, name: Option<String>) -> Result<bool> {
 fn profile(_: &mut Serve, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
-/// `:effort [VALUE]`: set the reasoning effort.
+/// `/effort [VALUE]`: set the reasoning effort.
 fn effort(serve: &mut Serve, value: Option<String>) -> Result<bool> {
     serve.idle()?;
     let value = value.ok_or(Error::new("InvalidArgument"))?;
@@ -615,7 +615,7 @@ fn effort(serve: &mut Serve, value: Option<String>) -> Result<bool> {
     serve.adopt(next)?;
     Ok(true)
 }
-/// `:session [TEXT]`: open a session by id.
+/// `/session [TEXT]`: open a session by id.
 fn session(serve: &mut Serve, id: Option<String>) -> Result<bool> {
     serve.idle()?;
     let id = id.ok_or(Error::new("InvalidArgument"))?;
@@ -639,7 +639,7 @@ fn session(serve: &mut Serve, id: Option<String>) -> Result<bool> {
     serve.open(cfg, path)?;
     Ok(true)
 }
-/// `:rewind [N]`: drop the last N prompts.
+/// `/rewind [N]`: drop the last N prompts.
 fn rewind(serve: &mut Serve, count: Option<String>) -> Result<bool> {
     serve.idle()?;
     let count = match count {
@@ -649,7 +649,7 @@ fn rewind(serve: &mut Serve, count: Option<String>) -> Result<bool> {
     serve.rewind(count)?;
     Ok(true)
 }
-/// `:compact [TEXT]`: summarize and drop the work so far.
+/// `/compact [TEXT]`: summarize and drop the work so far.
 fn compact(serve: &mut Serve, text: Option<String>) -> Result<bool> {
     serve.idle()?;
     serve.start(Task::Compact(text))?;
@@ -877,7 +877,7 @@ fn events(serve: &Arc<Mutex<Serve>>, request: &http::Request, mut stream: TcpStr
     }
     Ok(())
 }
-/// `GET /commands`: the `:` grammar, for the client's palette.
+/// `GET /commands`: the `/` grammar, for the client's palette.
 fn commands(stream: &mut TcpStream) -> Result<()> {
     let list: Vec<Value> = (command::entries())
         .map(|(name, usage, what)| json!({"name": name, "usage": usage, "what": what}))
@@ -911,7 +911,7 @@ fn sessions(serve: &Arc<Mutex<Serve>>, stream: &mut TcpStream) -> Result<()> {
         &json!({"current": current, "sessions": list, "name": serve.name}),
     )
 }
-/// `POST /prompt`: a prompt, or a `:` command.
+/// `POST /prompt`: a prompt, or a `/` command.
 fn prompt(
     serve: &Arc<Mutex<Serve>>,
     request: &http::Request,
@@ -923,7 +923,7 @@ fn prompt(
     }
     let mut serve = serve.lock().unwrap_or_else(|e| e.into_inner());
     serve.applied();
-    let reload = match asked.text.strip_prefix(':') {
+    let reload = match asked.text.strip_prefix('/') {
         Some(line) => serve.command(command::parse(line)?)?,
         None => {
             serve.send(asked.text)?;
@@ -1678,7 +1678,7 @@ mod tests {
         assert_eq!(turn("hello").last().unwrap()["outcome"], "completed");
         // Changing effort records the settings and a new request frame.
         let before = server.log().len();
-        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":":effort low"}"#));
+        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"/effort low"}"#));
         assert_eq!(status, 200);
         assert_eq!(body["reload"], true);
         let log = server.log();
@@ -1721,11 +1721,11 @@ mod tests {
         let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         config["profiles"]["other"] = config["profiles"]["fixture"].clone();
         write(&path, config.clone());
-        for text in [":profile fixture", ":profile other", ":session other"] {
+        for text in ["/profile fixture", "/profile other", "/session other"] {
             let (status, body) =
                 server.request("POST", "/prompt", Some(&json!({"text": text}).to_string()));
             assert_eq!(status, 400, "{text}: {body}");
-            let expected = if text.starts_with(":session") {
+            let expected = if text.starts_with("/session") {
                 "SessionProfileMismatch"
             } else {
                 "UnsupportedCommand"
@@ -1736,7 +1736,7 @@ mod tests {
         config["profiles"].as_object_mut().unwrap().remove("other");
         write(&path, config);
         let (status, body) =
-            server.request("POST", "/prompt", Some(r#"{"text":":session other"}"#));
+            server.request("POST", "/prompt", Some(r#"{"text":"/session other"}"#));
         assert_eq!(status, 400);
         assert_eq!(body["error"], "SessionProfileMismatch");
         let (_, list) = server.request("GET", "/sessions", None);
@@ -1748,16 +1748,16 @@ mod tests {
         let tmp = tempdir();
         let peer = Peer::start(Vec::new());
         let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
-        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":":name plan"}"#));
+        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"/name plan"}"#));
         assert_eq!(status, 200);
         assert_eq!(body["reload"], true);
-        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":":help"}"#));
+        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"/help"}"#));
         assert_eq!(status, 200);
         assert_eq!(body["reload"], false);
         for (line, name) in [
-            (":bogus", "UnknownCommand"),
-            (":q", "UnsupportedCommand"),
-            (":profile fixture", "UnsupportedCommand"),
+            ("/bogus", "UnknownCommand"),
+            ("/q", "UnsupportedCommand"),
+            ("/profile fixture", "UnsupportedCommand"),
         ] {
             let (status, body) =
                 server.request("POST", "/prompt", Some(&json!({"text": line}).to_string()));
@@ -1765,7 +1765,7 @@ mod tests {
             assert_eq!(body["error"], name);
         }
         // A command that cannot work yet says which.
-        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":":rewind 1"}"#));
+        let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"/rewind 1"}"#));
         assert_eq!(status, 400);
         assert_eq!(body["error"], "NothingToRewind");
         // A session that does not exist yet keeps its name for its first turn.
