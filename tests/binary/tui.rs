@@ -377,6 +377,8 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.send(b"request\r");
+    let approval = "\x1b]777;notify;lh;approval waiting (";
+    tui.until(approval);
     tui.until("? mkdir once");
     tui.until("timeout 2s");
     tui.until("y runs it once");
@@ -387,9 +389,10 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     // that typing and pastes before then do not.
     support::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"y");
-    // Redraws repeat the first question until the call is done: match the
-    // second one only after the line of the finished call.
-    tui.until("$ mkdir once");
+    // Queued calls already show `$ mkdir once` beside the first question.
+    // Only a new notification distinguishes the second identical approval
+    // from redraws of the first.
+    tui.until(approval);
     tui.until("? mkdir once");
     assert!(tmp.path().join("once").is_dir());
     assert!(path.join("tool-0.bin").is_file());
