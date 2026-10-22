@@ -5,7 +5,7 @@ for the task.
 
 `plan/` is local and gitignored, one file per pending piece of work. When the
 work is done or rejected, move lasting rules into CONVENTIONS and behavior
-into README, then delete the file. Never commit plans.
+into its relevant tracked reference, then delete the file. Never commit plans.
 
 ## Commands
 
@@ -27,8 +27,8 @@ note says which of fmt, clippy, and test could not run and why.
 
 - Tests are offline: loopback peers, temporary `HOME`/`XDG_*` for every
   spawned binary, synthetic secrets. Never contact a real provider.
-- Change README with the behavior it describes. Write docs plainly and
-  briefly.
+- Keep behavior documentation current as CONVENTIONS directs. Write plainly
+  and briefly.
 - Never delete ignored user data in the repo root: `chatgpt.json*`,
   `session-*/`, `.lh-chatgpt/`, `.harness-chatgpt/`.
 - Search with `git ls-files`, or exclude `.cargo-home/` and `target/`.

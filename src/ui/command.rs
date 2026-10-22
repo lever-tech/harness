@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 /// name, then its argument, bracketed when optional: `N` a number, `TEXT`
 /// the rest of the line, `A|B` a word of either kind.
 pub const HELP: &str = "\
-enter sends, or queues while a turn runs · shift-enter adds a line · esc closes a list or cancels a turn · ctrl-g edits the conversation in $EDITOR · ctrl-c cancels, clears (up brings it back), or exits
+default keys: enter sends, or queues while a turn runs · shift-enter adds a line · esc closes a list; twice cancels a turn or clears the prompt · ctrl-g edits the conversation in $EDITOR · ctrl-c cancels, clears (up brings it back), or exits
 ctrl-w ctrl-u delete a word, to the line start · ctrl-a ctrl-e jump to the line's start or end
 left, right, home, end, backspace and delete move and edit
 up and down move between lines, then step through sent prompts at the edges
@@ -16,7 +16,7 @@ typing / lists the commands, filtered as you type · tab completes a / command o
 /effort [VALUE]     set reasoning effort, or pick one
 /session [TEXT]     open a session by id, name, directory, or profile, or pick one
 /rewind [N]         drop the last N prompts and edit the first, or pick how many
-/compact [TEXT]     summarize and drop the work so far, with TEXT or the compaction prompt
+/compact [TEXT]     summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
 /help               show this
 /q                  quit";
 

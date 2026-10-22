@@ -1,6 +1,28 @@
-//! Text checks shared by every boundary: config, records, wire, and terminal.
+//! Text validation and shell/terminal escaping shared by config, records,
+//! wire, and terminal boundaries.
 use std::{collections::VecDeque, fmt::Write};
 
+/// Quote a word for a POSIX shell unless it is plainly safe.
+pub fn shell_word(word: &str) -> String {
+    let plain = |ch: char| ch.is_ascii_alphanumeric() || "/._-+=:@,".contains(ch);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// A human-readable label shown as written. At most 64 characters, no
+/// control characters, no leading or trailing space, and never starting with
+/// a dot.
+pub fn valid_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && !name.starts_with('.')
+        && !name.starts_with(char::is_whitespace)
+        && !name.ends_with(char::is_whitespace)
+        && !name.chars().any(char::is_control)
+}
 /// Non-empty, at most `limit` bytes, no NUL.
 pub fn valid(text: &str, limit: usize) -> bool {
     !text.is_empty() && text.len() <= limit && !text.contains('\0')
@@ -135,6 +157,29 @@ impl<T: AsRef<str>, const COUNT: usize, const BYTES: usize> Texts<T, COUNT, BYTE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_words_are_quoted_for_the_shell() {
+        assert_eq!(shell_word("/tmp/s-1_a.b"), "/tmp/s-1_a.b");
+        assert_eq!(shell_word("my dir/it's"), r"'my dir/it'\''s'");
+        assert_eq!(shell_word(""), "''");
+    }
+    #[test]
+    fn readable_labels_bound_characters_without_becoming_path_names() {
+        assert!(valid_label("a label / with spaces 🦀"));
+        assert!(valid_label(&"🦀".repeat(64)));
+        assert!(!valid_label(&"🦀".repeat(65)));
+        for bad in [
+            "",
+            ".hidden",
+            " leading",
+            "trailing\u{2003}",
+            "two\nlines",
+            "nul\0byte",
+        ] {
+            assert!(!valid_label(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_text_list_keeps_its_bounds_and_its_cursor() {

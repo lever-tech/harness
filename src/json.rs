@@ -1,17 +1,46 @@
-//! Serde owns JSON syntax. This visitor adds duplicate-key and depth rejection.
+//! Serde owns JSON syntax. Visitors reject duplicate keys, excessive depth,
+//! and out-of-range whole numbers; encoding is bounded.
 use crate::{
     error::{Error, Fact, Result},
     text,
 };
 use serde::{
-    Serialize,
-    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Unexpected, Visitor},
 };
 use serde_json::{Map, Number, Value};
 use std::{
     fmt,
     io::{self, Write},
 };
+
+/// A whole number in `MIN..=MAX`. Out of range fails the parse, so the error
+/// quotes the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Int<const MIN: u32, const MAX: u32>(pub u32);
+impl<const MIN: u32, const MAX: u32> Int<MIN, MAX> {
+    /// Also check values constructed in Rust before writing them to a log.
+    pub(crate) fn valid(self) -> bool {
+        (MIN..=MAX).contains(&self.0)
+    }
+}
+impl<'de, const MIN: u32, const MAX: u32> Deserialize<'de> for Int<MIN, MAX> {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        decoder.deserialize_u64(Self(MIN))
+    }
+}
+/// Its own visitor: the error comes from inside the number, at its position.
+impl<const MIN: u32, const MAX: u32> Visitor<'_> for Int<MIN, MAX> {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a whole number in {MIN}..={MAX}")
+    }
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self, E> {
+        let fits = u32::try_from(n).ok().filter(|n| (MIN..=MAX).contains(n));
+        fits.map(Self)
+            .ok_or_else(|| E::invalid_value(Unexpected::Unsigned(n), &self))
+    }
+}
 
 pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(value(bytes)?)?)
@@ -158,6 +187,22 @@ pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_numbers_reject_bad_parses_and_constructed_values() {
+        for good in ["1", "2", "3"] {
+            let number: Int<1, 3> = document(good.as_bytes()).unwrap();
+            assert!(number.valid());
+            assert_eq!(serde_json::to_string(&number).unwrap(), good);
+        }
+        for bad in ["0", "4", "-1", "1.5", "4294967296", "\"2\"", "null"] {
+            assert!(document::<Int<1, 3>>(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert!(!Int::<1, 3>(0).valid());
+        assert!(!Int::<1, 3>(4).valid());
+        let error = document::<Int<1, 3>>(b"4").unwrap_err().report(false);
+        assert!(error.contains("a whole number in 1..=3"), "{error}");
+    }
+
     #[test]
     fn strict_json() {
         for input in [r#"{"a":1,"a":2}"#, r#"{"a":{"b":1,"b":2}}"#, "[] []"] {

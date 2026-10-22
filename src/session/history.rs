@@ -4,7 +4,7 @@
 use super::{Header, Trace};
 use crate::conversation::{artifact, artifact_index};
 use crate::{
-    config::{endpoint_url, valid_name},
+    config::endpoint_url,
     conversation::{
         self, AgentAction, CAPTURE_FAILED, CLEANUP_FAILED, Call, McpArguments, Message,
         PROMPT_LIMIT, REASON_LIMIT, Role, SERVER_FAILED, SPAWN_FAILED, Skip, Status, Tool,
@@ -13,7 +13,6 @@ use crate::{
     error::{Error, Result},
     policy::{self, Action, Approval},
     text,
-    turn::Outcome,
     usage::{Rate, Speed, Usage, UsageTotal},
     wire::{self, CacheTtl, Effort, Wire},
 };
@@ -25,6 +24,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 pub const REPLAY_LIMIT: usize = 64;
 /// A failure's facts in one line, cut to this many bytes.
 const DETAIL_LIMIT: usize = 4096;
+
+/// How a completed invocation ended, as recorded in the session log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    ApprovalRequired,
+}
 
 /// One log line after the session record. `--json` prints each one as it is
 /// written.
@@ -137,7 +144,7 @@ pub struct Settings {
 }
 impl Settings {
     fn valid(&self) -> bool {
-        self.name.as_deref().is_none_or(valid_name) && valid_name(&self.profile)
+        self.name.as_deref().is_none_or(text::valid_label) && text::valid_label(&self.profile)
     }
 }
 /// Where requests go, how, and everything they carry besides the messages,
@@ -415,7 +422,7 @@ impl History {
             }
             Record::Child { name, profile } => {
                 conversation::child_named(name)
-                    && valid_name(profile)
+                    && text::valid_label(profile)
                     && (self.children.get(name)).is_none_or(|child| child.profile == *profile)
             }
             _ => true,
@@ -713,6 +720,18 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_outcomes_keep_their_persisted_spellings() {
+        for (outcome, encoded) in [
+            (Outcome::Completed, "\"completed\""),
+            (Outcome::ApprovalRequired, "\"approval_required\""),
+        ] {
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), encoded);
+            assert_eq!(serde_json::from_str::<Outcome>(encoded).unwrap(), outcome);
+        }
+        assert!(serde_json::from_str::<Outcome>("\"unknown\"").is_err());
+    }
+
     #[test]
     fn canonical_attempt_usage_rejects_unknown_fields() {
         let usage = Usage::parse(&serde_json::json!({

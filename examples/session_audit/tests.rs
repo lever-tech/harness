@@ -76,7 +76,7 @@ fn encode(records: &[Value]) -> Vec<u8> {
 }
 fn base() -> Vec<Value> {
     vec![
-        json!({"type":"session","version":9,"cwd":"/synthetic","created_ms":1}),
+        json!({"type":"session","version":lh::session::VERSION,"cwd":"/synthetic","environment":["/bin/sh","-c"],"created_ms":1}),
         json!({"type":"frame","endpoint":format!("http://127.0.0.1:1/{SECRET}"),
             "wire":"chat_completions","model":SECRET,"effort":"high","max_tokens":null,
             "instructions":SECRET,"tools":[],"extra_body":null,"cache_ttl":null}),
@@ -270,7 +270,7 @@ fn default_reports_and_errors_contain_no_content_paths_commands_or_command_hashe
     assert_eq!(repeat.evidence.len(), 2);
     assert_eq!(report.totals_unique_logs.tool_failures, 2);
     let e = error_report(vec![
-        json!({"type":"session","version":9,"cwd":"/synthetic","created_ms":1}),
+        json!({"type":"session","version":lh::session::VERSION,"cwd":"/synthetic","environment":["/bin/sh","-c"],"created_ms":1}),
         json!({"type":SECRET,"command":SECRET}),
     ]);
     assert!(!e.to_string().contains(SECRET));
@@ -449,14 +449,14 @@ fn read_only_copy_with_relocated_locators_produces_identical_reports() {
 }
 #[test]
 fn invalid_versions_records_duplicate_keys_bad_numbers_and_unknown_fields_are_bounded_errors() {
-    for version in [8, 10, 11] {
+    for version in [8, lh::session::VERSION - 1, lh::session::VERSION + 1] {
         let mut r = one(None);
         r[0]["version"] = json!(version);
         assert_eq!(error_report(r).code, "UnsupportedVersion");
     }
-    let v9 = one(None);
+    let current = one(None);
     let t = Temp::new();
-    t.log("p", &v9);
+    t.log("p", &current);
     assert!(snapshot::report(&t.collect(&["p"], &[])).is_ok());
     for bad in [
         json!({"type":"unknown","secret":SECRET}),

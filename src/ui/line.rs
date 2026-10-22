@@ -48,9 +48,15 @@ impl Line {
     /// The longest prefix that fits in `width` columns.
     pub fn clip(mut self, width: usize) -> Self {
         let mut left = width;
-        for (_, text) in &mut self.0 {
+        for index in 0..self.0.len() {
+            let text = &mut self.0[index].1;
+            let before = text.len();
             *text = clip(text, left);
             left -= columns(text);
+            if text.len() < before {
+                self.0.truncate(index + 1);
+                break;
+            }
         }
         self.0.retain(|(_, text)| !text.is_empty());
         self
@@ -178,13 +184,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn characters_take_zero_one_or_two_columns() {
-        // Marks and joiners take none; wide letters and emoji take two.
-        assert_eq!(columns("ae\u{301}中😀\u{200d}\u{fe0f}"), 6);
-        assert_eq!(columns("\0\x1b\u{85}"), 0);
-        assert_eq!(char_columns('\u{1100}'), 2);
-        assert_eq!(char_columns('\u{1160}'), 0);
-        assert_eq!(char_columns('\u{10ffff}'), 1);
+    fn clipping_counts_scalars_and_keeps_styles() {
+        let line =
+            Line::raw(Style::Accent, "中".into()).and(Style::Plain, "e\u{301}\u{17d8}x".into());
+        assert_eq!(
+            line.clone().clip(3).0,
+            [
+                (Style::Accent, "中".into()),
+                (Style::Plain, "e\u{301}".into()),
+            ]
+        );
+        assert_eq!(
+            line.clip(6).0,
+            [
+                (Style::Accent, "中".into()),
+                (Style::Plain, "e\u{301}\u{17d8}".into()),
+            ]
+        );
+        assert_eq!(clip("中a", 1), "");
+        assert_eq!(clip("中a", 2), "中");
+    }
+
+    #[test]
+    fn scalar_clipping_can_split_sequences() {
+        // A trailing joiner can survive a cut; grapheme clipping is not promised.
+        assert_eq!(clip("👩\u{200d}💻", 2), "👩\u{200d}");
+        let line = Line::raw(Style::Plain, "♥\u{fe0f}x".into()).clip(1);
+        assert_eq!(line.text(), "♥\u{fe0f}");
+        assert_eq!(columns(&line.text()), 1);
+    }
+
+    #[test]
+    fn layout_cursors_count_escaped_controls_and_scalar_sequences() {
+        let text = "\0\x1b\t\u{202e}中e\u{301}👩\u{200d}💻♥\u{fe0f}⌚\u{fe0e}\u{17d8}";
+        let shown = safe(text);
+        assert_eq!(
+            shown,
+            "\\u{0}\\u{1b}    \\u{202e}中e\u{301}👩\u{200d}💻♥\u{fe0f}⌚\u{fe0e}\u{17d8}"
+        );
+        assert_eq!(columns(&shown), 36);
+        for at in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let (rows, row, column) = layout(text, "› ", "", 80, at);
+            assert_eq!(rows, [format!("› {shown}")]);
+            assert_eq!(row, 0);
+            assert_eq!(column, 2 + columns(&safe(&text[..at])), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn oversized_scalars_stay_atomic_on_narrow_rows_with_or_without_indent() {
+        let cell = "\u{17d8}";
+        let text = format!("{cell}a");
+        for width in [1, 2] {
+            assert_eq!(clip(cell, width), "");
+            for (prefix, hang) in [("", ""), ("$ ", "  ")] {
+                // Existing layout policy: one atomic cell may exceed the row,
+                // even after indentation. This does not emulate terminal wrap.
+                for (at, expected_row, expected_column) in [
+                    (0, 0, columns(prefix)),
+                    (cell.len(), 1, columns(hang)),
+                    (text.len(), 1, columns(hang) + 1),
+                ] {
+                    let (rows, row, column) = layout(&text, prefix, hang, width, at);
+                    assert_eq!(rows, [format!("{prefix}{cell}"), format!("{hang}a")]);
+                    assert_eq!(columns(&rows[0]), columns(prefix) + 3);
+                    assert!(columns(&rows[0]) > width);
+                    assert_eq!((row, column), (expected_row, expected_column));
+                }
+            }
+        }
+        assert_eq!(clip(&text, 3), cell);
+    }
+
+    #[test]
+    fn soft_hyphen_shares_a_cursor_column_with_the_following_scalar() {
+        let text = "a\u{ad}b";
+        for (at, expected) in [(1, 1), ("a\u{ad}".len(), 1), (text.len(), 2)] {
+            let (rows, row, column) = layout(text, "", "", 2, at);
+            assert_eq!(rows, [text]);
+            assert_eq!((row, column), (0, expected));
+        }
+        assert_eq!(clip(text, 1), "a\u{ad}");
     }
 
     #[test]
@@ -217,6 +297,26 @@ mod tests {
         );
         assert_eq!(line.clone().clip(1).0, [(Style::Accent, "$".into())]);
         assert_eq!(line.clip(20).text(), "$ ls -la");
+    }
+
+    #[test]
+    fn clipping_keeps_a_prefix_even_when_later_spans_would_fit() {
+        for spans in [
+            ["中", "a", "b"],
+            ["p中", "a", "\u{301}"],
+            ["\u{17d8}", "a", "b"],
+            ["p\u{17d8}", "a", "\u{301}"],
+        ] {
+            let line = Line::raw(Style::Accent, spans[0].into())
+                .and(Style::Plain, spans[1].into())
+                .and(Style::Secondary, spans[2].into());
+            let plain = spans.concat();
+            for width in 0..=8 {
+                let clipped = line.clone().clip(width);
+                assert_eq!(clipped.text(), clip(&plain, width), "{spans:?} at {width}");
+                assert!(columns(&clipped.text()) <= width);
+            }
+        }
     }
 
     #[test]

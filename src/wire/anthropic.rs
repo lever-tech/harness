@@ -293,7 +293,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
         }
     }
     conversation::validate_calls(&message.tool_calls)?;
-    // Blank text alone could not be sent back, so it is asked for again.
+    // A completed reply without an answer or calls is asked for again.
     if message
         .content
         .as_deref()
@@ -355,7 +355,7 @@ pub fn request(
                 let files = message.files.iter().map(|file| (String::new(), file));
                 Some(json!({"role":"user","content":blocks(text, files, urls)}))
             }
-            Role::Assistant => Some(assistant(message, &prefix, &mut unsent)?),
+            Role::Assistant => assistant(message, &prefix, &mut unsent)?,
             Role::Tool => {
                 let id = tool_id(message.tool_call_id.as_deref().unwrap_or_default());
                 let mut result = json!({"type":"tool_result","tool_use_id":id});
@@ -370,7 +370,7 @@ pub fn request(
         };
         let next = messages.get(index + 1);
         let value = match value {
-            None if next.is_none_or(|m| m.role != Role::Tool) => {
+            None if message.role == Role::Tool && next.is_none_or(|m| m.role != Role::Tool) => {
                 let mut content = std::mem::take(&mut results);
                 content.extend(blocks("", viewed.drain(..), urls));
                 Some(json!({"role":"user","content":content}))
@@ -405,7 +405,7 @@ pub fn request(
 /// A reply as sent after `prefix`: its own blocks, or its text and calls
 /// after the thinking an edit kept. Thinking goes only after the prefix it
 /// came after; once that changed, the API would refuse it.
-fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<Value> {
+fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<Option<Value>> {
     let state = message.provider_state.as_ref();
     let holds = state.is_some_and(|replay| prefix.holds(replay));
     let thought = state.is_some_and(|replay| replay.output.iter().any(thinking));
@@ -439,11 +439,10 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<V
             blocks.push(json!({"type":"tool_use","id":id,"name":call.function.name,"input":input}));
         }
     }
-    // An edit can leave a reply with nothing to send; the API refuses it.
-    if blocks.is_empty() {
-        return Err(Error::new("InvalidTranscript"));
-    }
-    Ok(json!({"role":"assistant","content":blocks}))
+    // A foreign thinking-only reply or an edit can leave nothing this wire
+    // can send. Omit only its empty projection, not the stored message or any
+    // eligible thinking. An omitted turn must not extend the replay prefix.
+    Ok((!blocks.is_empty()).then(|| json!({"role":"assistant","content":blocks})))
 }
 /// A call ID as Claude takes it (`^[a-zA-Z0-9_-]{1,64}$`). One that fits
 /// goes unchanged, unless it starts with `lh_`, the prefix of hashed IDs, so
@@ -849,16 +848,70 @@ mod tests {
         assert!(edited(&text).is_none());
     }
     #[test]
-    fn a_reply_with_no_text_or_call_is_refused_not_sent_empty() {
+    fn empty_assistant_projections_are_omitted_without_empty_result_batches() {
         for text in ["", " \n"] {
-            let history = [
-                Message::text(Role::User, "list".into()),
-                Message::text(Role::Assistant, text.into()),
-                Message::text(Role::User, "more".into()),
-            ];
-            let error = send(&history, CacheTtl::OneHour).unwrap_err();
-            assert_eq!(error.name(), "InvalidTranscript", "{text:?}");
+            let empty = Message::text(Role::Assistant, text.into());
+            for mut history in [
+                vec![Message::text(Role::User, "list".into())],
+                called(&["c".into()]),
+            ] {
+                let before = send(&history, CacheTtl::OneHour).unwrap().body;
+                history.push(empty.clone());
+                let sent = send(&history, CacheTtl::OneHour).unwrap();
+                assert_eq!(sent.body, before);
+                assert_eq!(sent.unsent, 0);
+                history.push(Message::text(Role::Assistant, "answer".into()));
+                history.push(Message::text(Role::User, "more".into()));
+                let sent = send(&history, CacheTtl::OneHour).unwrap().body;
+                let messages = sent["messages"].as_array().unwrap();
+                assert_eq!(messages.last().unwrap()["role"], "user");
+                assert!(
+                    messages
+                        .iter()
+                        .all(|m| !m["content"].as_array().unwrap().is_empty())
+                );
+                let results = messages
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().unwrap())
+                    .filter(|b| b["type"] == "tool_result")
+                    .count();
+                assert_eq!(
+                    results,
+                    usize::from(history.iter().any(|m| m.role == Role::Tool))
+                );
+            }
         }
+    }
+
+    #[test]
+    fn thinking_only_projection_is_kept_until_its_prefix_changes() {
+        let mut history = vec![Message::text(Role::User, "list".into())];
+        let mut reply = after(&history, decoded(&calling()).unwrap().message);
+        reply.provider_state = edited(reply.provider_state.as_ref().unwrap());
+        reply.content = Some(String::new());
+        reply.tool_calls.clear();
+        history.push(reply);
+        history.push(Message::text(Role::User, "more".into()));
+        let kept = send(&history, CacheTtl::OneHour).unwrap();
+        assert_eq!(kept.unsent, 0);
+        assert_eq!(
+            kept.body["messages"][1]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        history[0].content = Some("changed".into());
+        let omitted = send(&history, CacheTtl::OneHour).unwrap();
+        assert_eq!(omitted.unsent, 1);
+        assert_eq!(omitted.body["messages"].as_array().unwrap().len(), 2);
+        assert!(
+            omitted.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] == "user")
+        );
     }
     #[test]
     fn blank_text_is_not_sent_back() {

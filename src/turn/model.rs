@@ -134,9 +134,17 @@ impl Turn<'_, '_> {
             // keeps nothing: it carries no reply.
             // The next attempt then sends the conversation with that text.
             let cancelled = error.name() == "Cancelled";
-            let dropped =
-                self.frame().wire == Wire::AnthropicMessages && !cancelled && !content.is_empty();
-            if (retryable || cancelled) && self.keep_shown(content, reasoning, cancelled)? {
+            // A completed empty answer is retried unchanged, even if it
+            // streamed thinking. Only a broken stream/cancel keeps a prefix.
+            let empty = error.name() == "EmptyResponse";
+            let dropped = (empty && (!content.is_empty() || !reasoning.is_empty()))
+                || (self.frame().wire == Wire::AnthropicMessages
+                    && !cancelled
+                    && !content.is_empty());
+            if (retryable || cancelled)
+                && !empty
+                && self.keep_shown(content, reasoning, cancelled)?
+            {
                 body = self.body().inspect_err(|_| self.request_failed = true)?;
             }
             let Some(delay) = delay else {
@@ -437,17 +445,22 @@ pub fn unsent(cfg: &Config, history: &History, dir: &Directory, path: &Path) -> 
 }
 /// Replies whose thinking a request with `frame` would leave out, in the
 /// session at `path`: seals that do not go, and reasoning a changed prefix
-/// drops. `None` when its files cannot be read back.
-pub fn dropped(frame: &Frame, messages: &[Message], path: &Path) -> Option<usize> {
-    let dir = Directory::open(path).ok()?;
+/// drops. The target profile's media policy and files are checked too.
+pub fn dropped(
+    frame: &Frame,
+    messages: &[Message],
+    path: &Path,
+    taken: &[media::Kind],
+) -> Result<usize> {
+    let dir = Directory::open(path)?;
     // The frame's instructions are the system message, as recording it makes.
     let mut messages = messages.to_vec();
     match messages.first_mut() {
         Some(system) => *system = frame.system(),
         None => messages.push(frame.system()),
     }
-    let mut urls = urls(&media::KINDS, &messages, &dir).ok()?;
-    Some(body(frame, &messages, &mut urls, path).ok()?.unsent)
+    let mut urls = urls(taken, &messages, &dir)?;
+    Ok(body(frame, &messages, &mut urls, path)?.unsent)
 }
 
 /// The first 8 bytes of a request body's SHA-256, as 16 lowercase hex

@@ -286,9 +286,7 @@ impl Call {
             let name = child(name)?;
             let profile = match profile {
                 None => None,
-                Some(Value::String(profile)) if crate::config::valid_name(&profile) => {
-                    Some(profile)
-                }
+                Some(Value::String(profile)) if text::valid_label(&profile) => Some(profile),
                 Some(other) => {
                     return Err(format!(
                         "profile must be a profile's name, not {}",

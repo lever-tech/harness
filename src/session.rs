@@ -12,8 +12,8 @@ mod trace;
 pub use follow::{Appended, Follow, Tail};
 
 pub use history::{
-    Attempt, Child, Entry, Failure, Frame, History, McpRecord, PolicyRecord, REPLAY_LIMIT, Record,
-    Settings,
+    Attempt, Child, Entry, Failure, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT,
+    Record, Settings,
 };
 pub use id::{argument, find, id, new_id, valid_id};
 pub use list::{Inventory, Listing, inventory, recorded};
@@ -23,6 +23,7 @@ use crate::{
     cancel::{self, Flag},
     conversation::Message,
     error::{Error, Fact, Result},
+    executor::Argv,
     file::{self, Directory, Open},
     json,
 };
@@ -36,7 +37,8 @@ use std::{
 };
 
 const LOG: &str = "conversation.jsonl";
-const VERSION: u64 = 9;
+/// The only session format accepted by this build; older logs are never converted.
+pub const VERSION: u64 = 10;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
@@ -44,12 +46,15 @@ const RECORD_COUNT_LIMIT: usize = 16_384;
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
 
-/// What a session never changes: where its commands run. Where it sends,
-/// how, and what the model sees are in its frames.
+/// The host launch directory and command launcher, fixed for a loaded turn.
+/// lh never edits these; the owner may edit the source while no view or writer
+/// has it open. Target context belongs to the launcher, not the host path.
+/// Where requests go and what the model sees are in the frames.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub cwd: PathBuf,
+    pub environment: Argv,
     /// When the session began, unix milliseconds.
     pub created_ms: u64,
 }
@@ -58,6 +63,16 @@ impl Header {
         let cwd = &self.cwd;
         if !cwd.is_absolute() || file::resolve(Path::new("/"), cwd)? != *cwd {
             return Err(Error::new("InvalidSession"));
+        }
+        self.environment
+            .validate()
+            .map_err(|e| e.field("environment"))?;
+        let program = &self.environment.program;
+        if program.to_str().unwrap().contains('/')
+            && (!program.is_absolute()
+                || file::resolve(Path::new("/"), program)?.as_os_str() != program.as_os_str())
+        {
+            return Err(Error::new("InvalidArgv").field("environment"));
         }
         Ok(())
     }
@@ -273,7 +288,8 @@ fn replay(log: &mut File, keep: bool, flag: &Flag) -> Result<Scan> {
     }
     Ok(scan)
 }
-fn parse_header(line: &[u8]) -> Result<Header> {
+/// Decode and validate a session header without loading or changing a log.
+pub fn parse_header(line: &[u8]) -> Result<Header> {
     let mut value = json::value(line)?;
     let object = value.as_object_mut().ok_or(Error::new("InvalidSession"))?;
     if object.remove("type").as_ref().and_then(Value::as_str) != Some("session") {
@@ -461,6 +477,7 @@ mod tests {
     fn header() -> Header {
         Header {
             cwd: "/fixture".into(),
+            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             created_ms: 0,
         }
     }
@@ -680,6 +697,48 @@ mod tests {
         assert!(fs::read(path.join(LOG)).unwrap().starts_with(&original));
         let history = read(&path).unwrap();
         assert_eq!((prompts(&history), history.messages.len()), (2, 6));
+    }
+
+    #[test]
+    fn recorded_whitespace_responses_still_load_without_conversion() {
+        for content in [" ", " \t\n"] {
+            let tmp = crate::test_support::tempdir();
+            let path = tmp.path().join("session");
+            let (mut session, _) = Session::open(&path).unwrap();
+            let mut frame = frame();
+            frame.wire = Wire::OpenaiResponses;
+            session.start(header(), frame.clone()).unwrap();
+            text(&mut session, Role::User, "one");
+            let mut assistant = Message::text(Role::Assistant, content.into());
+            let mut replay = crate::conversation::Replay::new(
+                Wire::OpenaiResponses,
+                vec![json!({"type":"message","id":"m","role":"assistant",
+                    "status":"completed","content":[{"type":"output_text","text":content}]})],
+            );
+            replay.endpoint = frame.endpoint;
+            replay.model = frame.model;
+            assistant.provider_state = Some(replay);
+            // A response accepted before stricter fresh-reply checks.
+            // Write the old record directly, without invoking today's writer.
+            let record = Record::Message {
+                message: assistant.clone(),
+            };
+            writeln!(session.log, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+            drop(session);
+            let original = fs::read(path.join(LOG)).unwrap();
+            let checked = crate::wire::check(&assistant);
+            let (mut session, _) = Session::open(&path).unwrap();
+            let loaded = session.load(&flag());
+            assert_eq!(
+                (
+                    checked.err().map(|e| e.name()),
+                    loaded.err().map(|e| e.name())
+                ),
+                (None, None),
+            );
+            assert_eq!(session.history.messages.last(), Some(&assistant));
+            assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
+        }
     }
 
     #[test]
@@ -1063,7 +1122,7 @@ mod tests {
         drop(start(&path));
         let mut old = serde_json::to_value(header()).unwrap();
         old["type"] = "session".into();
-        for version in [1, 8] {
+        for version in [1, 8, 9] {
             old["version"] = version.into();
             fs::write(path.join(LOG), format!("{old}\n")).unwrap();
             let error = load_error(&path);
@@ -1071,6 +1130,79 @@ mod tests {
             let found = Fact::Detail("found", version.to_string());
             let expected = Fact::Detail("expected", VERSION.to_string());
             assert_eq!(error.facts(), [found, expected]);
+        }
+    }
+
+    #[test]
+    fn the_saved_launcher_is_required_and_has_unambiguous_program_paths() {
+        let mut value = serde_json::to_value(header()).unwrap();
+        value["type"] = "session".into();
+        value["version"] = VERSION.into();
+        for environment in [json!(["ssh", "-T", "box"]), json!(["/bin/sh", "-c"])] {
+            value["environment"] = environment.clone();
+            let parsed = parse_header(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed.environment).unwrap(),
+                environment
+            );
+        }
+        for invalid in [
+            json!([]),
+            json!([""]),
+            json!(["./shell"]),
+            json!(["bin/sh"]),
+            json!(["/bin/../bin/sh"]),
+            json!(["/bin/./sh"]),
+            json!(["/bin/sh", "bad\0arg"]),
+            json!(["bad\0program"]),
+            json!(null),
+            json!("sh"),
+            json!({"program":"sh","args":[]}),
+        ] {
+            value["environment"] = invalid.clone();
+            assert!(
+                parse_header(&serde_json::to_vec(&value).unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
+        value.as_object_mut().unwrap().remove("environment");
+        assert!(parse_header(&serde_json::to_vec(&value).unwrap()).is_err());
+
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = crate::test_support::tempdir();
+        let (mut session, _) = Session::open(&tmp.path().join("invalid")).unwrap();
+        let mut invalid = header();
+        invalid.environment.program = OsString::from_vec(b"/bad/\xff".to_vec()).into();
+        let error = session.start(invalid, frame()).unwrap_err();
+        assert_eq!(error.name(), "InvalidArgv");
+        assert_eq!(error.facts(), [Fact::Field("environment")]);
+        assert_eq!(session.log.metadata().unwrap().len(), 0);
+        assert!(session.history.header().is_none());
+    }
+
+    #[test]
+    fn the_saved_launcher_counts_toward_the_header_byte_limit() {
+        let mut saved = header();
+        saved.environment.args = vec![String::new()];
+        let mut value = serde_json::to_value(&saved).unwrap();
+        value["type"] = "session".into();
+        value["version"] = VERSION.into();
+        let overhead = serde_json::to_vec(&value).unwrap().len() + 1;
+        let tmp = crate::test_support::tempdir();
+        for bytes in [HEADER_LIMIT - 1, HEADER_LIMIT, HEADER_LIMIT + 1] {
+            let mut saved = saved.clone();
+            saved.environment.args[0] = "a".repeat(bytes - overhead);
+            let (mut session, _) = Session::open(&tmp.path().join(bytes.to_string())).unwrap();
+            let result = session.start(saved.clone(), frame());
+            if bytes <= HEADER_LIMIT {
+                result.unwrap();
+                assert_eq!(session.history.header(), Some(&saved));
+                assert_eq!(recorded(session.dir.path()).unwrap().0, saved);
+            } else {
+                assert_eq!(result.unwrap_err().name(), "JsonLimit");
+                assert_eq!(session.log.metadata().unwrap().len(), 0);
+            }
         }
     }
 
@@ -1168,8 +1300,8 @@ mod tests {
             reasoning_tokens: None,
             cost_usd: Some(0.5),
         };
-        let done = |result: Result<crate::turn::Outcome>| Record::done(&result, 5);
-        let completed = || done(Ok(crate::turn::Outcome::Completed));
+        let done = |result: Result<Outcome>| Record::done(&result, 5);
+        let completed = || done(Ok(Outcome::Completed));
         // Only a turn takes attempts and an end.
         assert!(session.append(attempt(None, Some(usage))).is_err());
         assert!(session.append(completed()).is_err());
@@ -1235,7 +1367,7 @@ mod tests {
         assert_eq!(session.bytes(), bytes, "invalid metadata changes nothing");
         let mut invalid = trace.clone();
         let above = invalid.cost.as_mut().unwrap().above.as_mut().unwrap();
-        above.tokens = crate::config::Int(0);
+        above.tokens = crate::json::Int(0);
         assert!(session.append(Record::Trace(invalid)).is_err());
         assert_eq!(session.bytes(), bytes, "invalid tier changes nothing");
         assert_eq!(fs::read(path.join(LOG)).unwrap(), source);
@@ -1260,7 +1392,7 @@ mod tests {
         assert_eq!(session.history.frame, frame);
         assert_eq!(session.history.usage.prompt, 0);
         session
-            .append(Record::done(&Ok(crate::turn::Outcome::Completed), 0))
+            .append(Record::done(&Ok(Outcome::Completed), 0))
             .unwrap();
         session.append(Record::Started { at_ms: 2 }).unwrap();
         session.append(record()).unwrap();

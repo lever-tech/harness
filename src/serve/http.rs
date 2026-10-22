@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     os::fd::AsRawFd,
     sync::{
@@ -23,7 +23,7 @@ const HEAD_LIMIT: usize = 8 * 1024;
 const HEADERS: usize = 32;
 /// Bytes of a request body: a prompt, and the JSON around it.
 pub const BODY_LIMIT: usize = crate::conversation::PROMPT_LIMIT + 4 * 1024;
-/// How long a connection may take to send its request, or to take a reply.
+/// Timeout of each blocking socket read or write, not the whole request.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections answered at once; further ones are refused. A browser holds
 /// one open for the event stream.
@@ -175,61 +175,99 @@ fn refuse(mut stream: TcpStream) -> Result<()> {
 }
 
 /// One request: its line, its headers, and its body.
-fn read(stream: &mut TcpStream) -> Result<Request> {
+fn read(stream: &mut impl Read) -> Result<Request> {
     let mut reader = BufReader::new(stream);
-    let mut total = 0;
-    let line = head_line(&mut reader, &mut total)?;
-    let mut words = line.split(' ');
-    let (Some(method), Some(target)) = (words.next(), words.next()) else {
-        return Err(Error::new("InvalidRequest"));
-    };
-    match words.next() {
-        Some(version) if version.starts_with("HTTP/1.") => {}
-        _ => return Err(Error::new("InvalidRequest")),
-    }
-    if words.next().is_some() || !text::valid(method, 16) || !text::valid(target, 2048) {
-        return Err(Error::new("InvalidRequest"));
-    }
-    let (method, target) = (method.to_owned(), target.to_owned());
-    let mut headers = Vec::new();
-    loop {
-        let line = head_line(&mut reader, &mut total)?;
+    let mut head = Vec::new();
+    let (method, target, headers) = loop {
+        let line = file::line(&mut reader, HEAD_LIMIT + 1 - head.len())?;
         if line.is_empty() {
-            break;
+            return Err(Error::new("InvalidRequest"));
         }
-        if headers.len() == HEADERS {
+        head.extend_from_slice(&line);
+        if head.len() > HEAD_LIMIT {
             return Err(Error::new("RequestTooLong"));
         }
-        let (name, value) = line.split_once(':').ok_or(Error::new("InvalidRequest"))?;
-        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
-    }
-    let length = match (headers.iter()).find(|(name, _)| name == "content-length") {
-        Some((_, value)) => value
-            .parse::<usize>()
-            .map_err(|_| Error::new("InvalidRequest"))?,
-        None => 0,
+        // httparse skips leading empty lines; this server rejects them.
+        if matches!(head.first(), Some(b'\r' | b'\n')) {
+            return Err(Error::new("InvalidRequest"));
+        }
+        let mut slots = [httparse::EMPTY_HEADER; HEADERS];
+        let mut parsed = httparse::Request::new(&mut slots);
+        let status = parsed.parse(&head).map_err(|error| {
+            Error::new(match error {
+                httparse::Error::TooManyHeaders => "RequestTooLong",
+                _ => "InvalidRequest",
+            })
+        })?;
+        if status.is_partial() {
+            if head.len() == HEAD_LIMIT {
+                return Err(Error::new("RequestTooLong"));
+            }
+            continue;
+        }
+        let method = parsed.method.ok_or(Error::new("InvalidRequest"))?;
+        let target = parsed.path.ok_or(Error::new("InvalidRequest"))?;
+        // Keep our byte limits and no-controls target policy local.
+        if !text::valid(method, 16)
+            || !text::valid(target, 2048)
+            || target.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(Error::new("InvalidRequest"));
+        }
+        let headers = parsed
+            .headers
+            .iter()
+            .map(|header| {
+                let value =
+                    std::str::from_utf8(header.value).map_err(|_| Error::new("InvalidRequest"))?;
+                Ok((
+                    header.name.to_ascii_lowercase(),
+                    value.trim_matches([' ', '\t']).to_owned(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        break (method.to_owned(), target.to_owned(), headers);
     };
+    // Release the raw head before allocating its body.
+    drop(head);
+    let mut length = None;
+    for (name, value) in &headers {
+        if name == "transfer-encoding" {
+            // No chunked/other transfer coding, even when CL is also present.
+            return Err(Error::new("InvalidRequest"));
+        }
+        if name == "content-length" {
+            // A single decimal field: no duplicate, sign, list or Unicode OWS.
+            if length.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(Error::new("InvalidRequest"));
+            }
+            length = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| Error::new("InvalidRequest"))?,
+            );
+        }
+    }
+    let length = length.unwrap_or(0);
     if length > BODY_LIMIT {
         return Err(Error::new("BodyTooLong"));
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    reader
+        .read_exact(&mut body)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => Error::new("InvalidRequest"),
+            _ => error.into(),
+        })?;
     Ok(Request {
         method,
         target,
         headers,
         body,
     })
-}
-/// One line of the head, without its ending; the head as a whole is bounded.
-fn head_line(reader: &mut impl BufRead, total: &mut usize) -> Result<String> {
-    let line = file::line(reader, HEAD_LIMIT + 1)?;
-    *total += line.len();
-    if *total > HEAD_LIMIT || line.last() != Some(&b'\n') {
-        return Err(Error::new("RequestTooLong"));
-    }
-    let line = std::str::from_utf8(&line).map_err(|_| Error::new("InvalidRequest"))?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// Write one response and flush it: the connection closes after it.
@@ -311,6 +349,201 @@ fn reason(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(bytes: &[u8]) -> Result<Request> {
+        read(&mut io::Cursor::new(bytes))
+    }
+
+    #[test]
+    fn malformed_request_heads_are_rejected_without_normalizing_them() {
+        for request in [
+            &b"G(ET / HTTP/1.1\r\n\r\n"[..],
+            b"GET / HTTP/1.9junk\r\n\r\n",
+            b"GET / HTTP/1.2\r\n\r\n",
+            b"\r\nGET / HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nhost : localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\n: empty\r\n\r\n",
+            b"GET / HTTP/1.1\r\n host: localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\thost: localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\nx: a\x01b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nx: a\x7fb\r\n\r\n",
+            b"GET / HTTP/1.1\r\r\n\r\n",
+            b"GET / HTTP/1.1\r\nx: a\r\r\n\r\n",
+            b"GET /\tpath HTTP/1.1\r\n\r\n",
+            b"GET /\x7fpath HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nx: \xff\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse(request).err().unwrap().name(),
+                "InvalidRequest",
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_unsupported_body_framing_is_rejected() {
+        for fields in [
+            "content-length: 0\r\ncontent-length: 0",
+            "content-length: 0\r\nContent-Length: 5",
+            "transfer-encoding: chunked",
+            "transfer-encoding:",
+            "transfer-encoding: identity",
+            "content-length: 0\r\ntransfer-encoding: chunked",
+            "content-length: +0",
+            "content-length: -1",
+            "content-length:",
+            "content-length: 0,0",
+            "content-length: \u{a0}0",
+            "content-length: 0\u{85}",
+            "content-length: 9999999999999999999999999999999999999999999999",
+        ] {
+            let request = format!("POST /cancel HTTP/1.1\r\n{fields}\r\n\r\n");
+            assert_eq!(
+                parse(request.as_bytes()).err().unwrap().name(),
+                "InvalidRequest",
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_destinations_duplicate_guards_and_supported_bodies_are_preserved() {
+        for target in [
+            "/cancel#ignored",
+            "/events?from=7#raw",
+            "http://localhost/cancel",
+            "/a/../%63ancel",
+            "/é",
+        ] {
+            let request = format!(
+                "POST {target} HTTP/1.1\r\nHost: localhost\r\nhost: duplicate\r\nx: \t é \t\r\ncontent-length: \t003 \t\r\n\r\nabc"
+            );
+            let parsed = parse(request.as_bytes()).unwrap();
+            assert_eq!(parsed.target, target);
+            assert_eq!(
+                parsed.header("host"),
+                None,
+                "duplicates stay visible to the guard"
+            );
+            assert_eq!(
+                parsed
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name == "host")
+                    .count(),
+                2
+            );
+            assert_eq!(parsed.header("x"), Some("é"));
+            assert_eq!(parsed.body, b"abc");
+        }
+        for request in [
+            &b"POST /cancel HTTP/1.1\r\n\r\n"[..],
+            b"GET / HTTP/1.0\r\n\r\n",
+            b"GET / HTTP/1.1\nx: yes\n\n",
+        ] {
+            assert!(parse(request).unwrap().body.is_empty());
+        }
+    }
+
+    #[test]
+    fn every_head_header_target_method_and_body_limit_is_enforced() {
+        let prefix = b"GET / HTTP/1.1\r\nx: ";
+        let suffix = b"\r\n\r\n";
+        for bytes in [HEAD_LIMIT - 1, HEAD_LIMIT, HEAD_LIMIT + 1] {
+            let request = [
+                prefix.as_slice(),
+                &vec![b'a'; bytes - prefix.len() - suffix.len()],
+                suffix.as_slice(),
+            ]
+            .concat();
+            let result = parse(&request);
+            if bytes <= HEAD_LIMIT {
+                assert!(result.is_ok(), "head {bytes}");
+            } else {
+                assert_eq!(result.err().unwrap().name(), "RequestTooLong");
+            }
+        }
+        for count in [HEADERS - 1, HEADERS, HEADERS + 1] {
+            let request = format!("GET / HTTP/1.1\r\n{}\r\n", "x: a\r\n".repeat(count));
+            let result = parse(request.as_bytes());
+            if count <= HEADERS {
+                assert_eq!(result.unwrap().headers.len(), count);
+            } else {
+                assert_eq!(result.err().unwrap().name(), "RequestTooLong");
+            }
+        }
+        for (method, target, valid) in [
+            ("A".repeat(16), "/".into(), true),
+            ("A".repeat(17), "/".into(), false),
+            ("GET".into(), "/".repeat(2048), true),
+            ("GET".into(), "/".repeat(2049), false),
+        ] {
+            let request = format!("{method} {target} HTTP/1.1\r\n\r\n");
+            assert_eq!(parse(request.as_bytes()).is_ok(), valid);
+        }
+        for size in [BODY_LIMIT - 1, BODY_LIMIT, BODY_LIMIT + 1] {
+            let mut request =
+                format!("POST /prompt HTTP/1.1\r\ncontent-length: {size}\r\n\r\n").into_bytes();
+            if size <= BODY_LIMIT {
+                request.resize(request.len() + size, b'a');
+                assert_eq!(parse(&request).unwrap().body.len(), size);
+            } else {
+                assert_eq!(parse(&request).err().unwrap().name(), "BodyTooLong");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_requests_are_client_errors_and_all_read_splits_work() {
+        let request = b"POST /prompt HTTP/1.1\r\ncontent-length: 6\r\n\r\nabcdef";
+        for length in 0..request.len() {
+            assert_eq!(
+                parse(&request[..length]).err().unwrap().name(),
+                "InvalidRequest",
+                "prefix {length}"
+            );
+        }
+        for split in 0..=request.len() {
+            let mut input =
+                io::Cursor::new(&request[..split]).chain(io::Cursor::new(&request[split..]));
+            let parsed = read(&mut input).unwrap();
+            assert_eq!(parsed.body, b"abcdef", "split {split}");
+        }
+    }
+
+    #[test]
+    fn invalid_framing_never_reaches_the_handler() {
+        for fields in [
+            "content-length: 0\r\ncontent-length: 5",
+            "transfer-encoding: chunked",
+            "host : localhost",
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            client
+                .write_all(format!("POST /cancel HTTP/1.1\r\n{fields}\r\n\r\n").as_bytes())
+                .unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let called = Arc::new(AtomicBool::new(false));
+            let handled = Arc::clone(&called);
+            let result = one(accepted, &move |_, mut stream| {
+                handled.store(true, Ordering::Relaxed);
+                reply(&mut stream, 200, "text/plain", b"called").unwrap();
+            });
+            assert!(!called.load(Ordering::Relaxed), "{fields}");
+            assert_eq!(result.unwrap_err().name(), "InvalidRequest");
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+            assert!(
+                response.ends_with(r#"{"error":"InvalidRequest"}"#),
+                "{response}"
+            );
+        }
+    }
 
     #[test]
     fn an_accepted_socket_is_blocking_before_the_handler_runs() {

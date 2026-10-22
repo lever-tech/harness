@@ -22,7 +22,7 @@ impl State {
                 let environment = &request.environment;
                 let argv: Vec<_> = (std::iter::once(environment.program.to_string_lossy()))
                     .chain(environment.args.iter().map(Into::into))
-                    .map(|word| crate::ui::quote(&safe(&word)))
+                    .map(|word| crate::text::shell_word(&safe(&word)))
                     .collect();
                 let details = format!(
                     "environment {} · timeout {}{}{}",

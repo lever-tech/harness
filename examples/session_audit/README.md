@@ -27,7 +27,8 @@ It reuses runtime strict JSON, record/attempt types, bounded line reading,
 file permission checks, ID rules and XDG discovery. Canonical metadata validators
 are shared; no new replay API is exposed.
 
-Version 9 (historical and flat traced records) is accepted; known record bodies use the current typed schema. Unknown records,
+Only the current session format (10) is accepted, with or without tracing;
+known record bodies use the current typed schema. Unknown records,
 unknown fields, duplicate keys, malformed known values and unsupported versions
 fail with numeric log/line evidence, never input contents or paths. This is
 structural/accounting validation, not full transcript replay validation.
@@ -170,7 +171,8 @@ artifacts still contain private prompts, code and outputs: tracing does not
 make them safe to share. Everything stays in the existing private log;
 there is no second log, retention cleanup, or background analysis.
 
-The log remains version 9: this reader still opens existing sessions without
-conversion. Older binaries cannot read a log containing `trace` records;
-use this version or newer for traced sessions. No existing log is rewritten.
+Tracing does not itself change the format. The current writer and auditor
+require version 10, including the session's saved command launcher. Earlier
+formats, including version 9, are rejected, never converted or rewritten.
+Older binaries cannot read version 10, with or without tracing.
 

@@ -112,6 +112,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ),
     ("src/error.rs", include_bytes!("../src/error.rs")),
     ("src/executor.rs", include_bytes!("../src/executor.rs")),
+    (
+        "src/executor/inherited.rs",
+        include_bytes!("../src/executor/inherited.rs"),
+    ),
     ("src/file.rs", include_bytes!("../src/file.rs")),
     ("src/http.rs", include_bytes!("../src/http.rs")),
     ("src/http/body.rs", include_bytes!("../src/http/body.rs")),

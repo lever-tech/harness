@@ -18,6 +18,10 @@ task("clippy", cargo("clippy", "--offline", "--locked", "--all-targets", "--", "
 task("test", cargo("test", "--offline", "--locked"))
 task("audit", cargo("run", "--offline", "--locked", "--example", "session-audit", "--", args()))
 task("test-audit", cargo("test", "--offline", "--locked", "--example", "session-audit"))
+-- Explicit live opt-in: fixed Luna/medium, synthetic data, at most 3 inference attempts.
+-- Nothing live runs in check/ci; the example refuses without --live.
+task("eval-compaction", cargo("run", "--offline", "--locked", "--example", "compaction-eval", "--", args()))
+task("test-compaction-eval", cargo("test", "--offline", "--locked", "--example", "compaction-eval"))
 task("measure-tracing", cargo("test", "--offline", "--locked", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
 task("test-release", cargo("test", "--offline", "--locked", "--release"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
@@ -28,7 +32,7 @@ task("build", cargo("build", "--offline", "--locked", "--release"))
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))
 
--- The binary tests against another build of lh, as the README
+-- The binary tests against another build of lh, as USAGE.md
 -- documents: `mk test-bin` checks target/debug/lh, and `LH_BIN=PATH mk test-bin`
 -- checks a build of your own.
 -- The path must be absolute: a binary test runs from a temporary directory.

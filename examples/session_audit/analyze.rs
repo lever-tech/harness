@@ -8,38 +8,18 @@ use lh::{
     session::{Attempt, Record},
     usage::Cost,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Header {
-    #[serde(rename = "type")]
-    kind: String,
-    version: u64,
-    cwd: PathBuf,
-    created_ms: u64,
-}
 pub fn header(bytes: &[u8]) -> Result<u64> {
-    let h: Header = lh::json::parse(bytes).map_err(|_| Error::new("InvalidHeader"))?;
-    if h.version != 9 {
-        return Err(Error::new("UnsupportedVersion"));
-    }
-    if h.kind != "session"
-        || !h.cwd.is_absolute()
-        || lh::file::resolve(std::path::Path::new("/"), &h.cwd)
-            .ok()
-            .as_ref()
-            != Some(&h.cwd)
-    {
-        return Err(Error::new("InvalidHeader"));
-    }
-    let _ = h.created_ms;
-    Ok(h.version)
+    lh::session::parse_header(bytes).map_err(|error| {
+        Error::new(match error.name() {
+            "UnsupportedVersion" => "UnsupportedVersion",
+            _ => "InvalidHeader",
+        })
+    })?;
+    Ok(lh::session::VERSION)
 }
 fn add(a: &mut u64, b: u64) -> Result<()> {
     *a = a.checked_add(b).ok_or(Error::new("NumericOverflow"))?;
@@ -597,8 +577,8 @@ impl Scan {
                 t.recorded_seconds = Some(ms as f64 / 1000.0);
                 t.done_at_ms = at_ms;
                 t.outcome = Some(match outcome {
-                    Some(lh::turn::Outcome::Completed) => "completed",
-                    Some(lh::turn::Outcome::ApprovalRequired) => "approval_required",
+                    Some(lh::session::Outcome::Completed) => "completed",
+                    Some(lh::session::Outcome::ApprovalRequired) => "approval_required",
                     None => "error",
                 });
                 self.request = None;

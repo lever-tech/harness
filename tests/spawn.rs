@@ -15,8 +15,10 @@ use lh::{
 use std::{
     ffi::OsString,
     fs::{self, File},
+    io::Read as _,
+    os::unix::net::UnixListener,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Output, Stdio},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
@@ -252,9 +254,11 @@ fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
     // 64 MiB of file and 8 MiB of text together, on the system's clock: a
     // slow capture times out, a stuck one never ends.
     let (mut text, mut file) = (Vec::new(), Vec::new());
+    // Worker discovery is fixture setup, not part of capture performance.
+    let command = command(&["large=64:8"]);
     let started = std::time::Instant::now();
     let run = supervise(
-        (command(&["large=64:8"]), None),
+        (command, None),
         Streams::Apart(&mut file, 64 << 20),
         &mut text,
         (16 << 20, 1024),
@@ -265,7 +269,11 @@ fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
     .unwrap();
     assert_eq!(run.status, Status::Exited);
     assert_eq!((file.len(), text.len()), (64 << 20, 8 << 20));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "capture took {elapsed:?}"
+    );
 }
 #[test]
 fn a_supervised_command_reads_its_input_or_nothing() {
@@ -329,9 +337,11 @@ fn a_command_that_closes_its_pipes_is_waited_for_not_spun_on() {
             true => Streams::Apart(&mut file, 1000),
             false => Streams::Merged,
         };
+        // Worker discovery scans the build directory once; measure only supervision.
+        let command = command(steps);
         let before = cpu_ms();
         let run = supervise(
-            (command(steps), None),
+            (command, None),
             streams,
             &mut Vec::new(),
             (1024, 1024),
@@ -483,4 +493,206 @@ fn saved_output_tells_its_size_not_its_content() {
         text,
         "exit 0\noutput saved as \"listing\": 6 bytes, 2 lines"
     );
+}
+
+/// Reuse the binary fixture's HOME/config/state isolation for the bootstrap
+/// too. Every descendant inherits these private directories, including the
+/// worker that execute/supervise starts with its scrubbed environment.
+fn fd_worker(dir: &Path) -> Command {
+    let fixture = support::lh(dir);
+    let mut command = Command::new(worker());
+    command.current_dir(dir);
+    for (name, value) in fixture.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    for name in [
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_DIRS",
+        "TMPDIR",
+    ] {
+        command.env(name, dir);
+    }
+    command
+}
+
+/// A panic or timeout still kills and reaps the bootstrap/exec'd binary.
+struct FdChild(Child);
+impl Drop for FdChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Files avoid pipe-reader threads or unbounded EOF waits on a leaked socket.
+/// Output and waits are bounded; RAII cleans up even on an assertion failure.
+fn fd_output(dir: &Path, command: &mut Command) -> Output {
+    fs::write(dir.join("stdin"), "fd-hygiene prompt\n").unwrap();
+    command
+        .stdin(Stdio::from(File::open(dir.join("stdin")).unwrap()))
+        .stdout(Stdio::from(File::create(dir.join("stdout")).unwrap()))
+        .stderr(Stdio::from(File::create(dir.join("stderr")).unwrap()));
+    let mut child = FdChild(command.spawn().unwrap());
+    assert!(
+        support::until(|| child.0.try_wait().unwrap().is_some()),
+        "FD fixture child timed out"
+    );
+    let status = child.0.wait().unwrap();
+    let read = |name| {
+        let mut bytes = Vec::new();
+        File::open(dir.join(name))
+            .unwrap()
+            .take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.len() <= 64 * 1024, "FD fixture output limit");
+        bytes
+    };
+    Output {
+        status,
+        stdout: read("stdout"),
+        stderr: read("stderr"),
+    }
+}
+
+/// The closed probe uses real inheritable descriptors through the actual
+/// built lh. Open is the unprotected positive control; marked also proves
+/// the helper leaves descriptors usable in-process. Clean supplies CLOEXEC.
+fn inherited_fd_case(mode: &str, probe: &str) {
+    let protected = probe == "closed";
+    let dir = tempdir();
+    let path = dir.path();
+    let socket = path.join("fd-socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = path.join("fd-source");
+    fs::write(&source, b"Synthetic inherited descriptor\n").unwrap();
+    let manifest = path.join("fd-manifest");
+    let mut command = fd_worker(path);
+    command
+        .arg(format!("fd-bootstrap={mode}"))
+        .arg(&source)
+        .arg(&socket)
+        .arg(&manifest);
+    let peer = if protected {
+        let peer = support::Peer::start(vec![
+            support::response(&support::chat(Some(serde_json::json!([support::call(
+                0, "fd-probe", "probe"
+            )])))),
+            support::response(&support::chat(None)),
+        ]);
+        support::write(
+            &path.join("config"),
+            support::config(serde_json::json!({
+                "endpoint": peer.url,
+                "model": "fixture",
+                "wire": "chat_completions",
+                "environment": [worker(), "fd-probe=closed"],
+                "cwd": path,
+                "policy": {"shell": "allow"},
+            })),
+        );
+        let launcher = support::lh(path);
+        command.arg(launcher.get_program()).args([
+            "run",
+            "--config",
+            "config",
+            "--session",
+            "./session",
+            "--prompt-file",
+            "-",
+        ]);
+        Some(peer)
+    } else {
+        command.arg(worker()).arg(format!("fd-probe={probe}"));
+        None
+    };
+    let output = fd_output(path, &mut command);
+    assert!(
+        output.status.success(),
+        "{mode}, protected={protected}: {output:?}"
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    let entries: Vec<(i32, i32)> = serde_json::from_value(manifest["fds"].clone()).unwrap();
+    assert_eq!(entries.len(), 3);
+    for ((fd, flags), minimum) in entries.iter().zip([8, 300, 400]) {
+        assert!(*fd >= minimum);
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            if mode == "clean" { libc::FD_CLOEXEC } else { 0 },
+            "fd {fd} flags before exec"
+        );
+    }
+    if mode == "limited" {
+        assert_eq!(manifest["soft_limit"], 64);
+        assert!(entries[2].0 >= 400);
+    }
+    // The bootstrap has already connected before it execs; after it exits,
+    // accept and read cannot wait for a late connection or a living writer.
+    let (stream, _) = listener.accept().expect("the bootstrap connected");
+    // The writer has exited. A retained writer is a fixture failure, not a
+    // reason to wait; this also avoids SO_RCVTIMEO on a disconnected Unix peer.
+    stream.set_nonblocking(true).unwrap();
+    let mut bytes = Vec::new();
+    stream.take(2).read_to_end(&mut bytes).unwrap();
+    if let Some(peer) = peer {
+        assert!(bytes.is_empty(), "inherited socket received {bytes:?}");
+        assert_eq!(output.stdout, b"finished\n");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            fs::read(path.join("session/tool-0.bin")).unwrap(),
+            b"fd-probe: closed\nfd-probe: stderr\n"
+        );
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(String::from_utf8_lossy(&requests[1].body).contains("fd-probe: closed"));
+    } else {
+        assert_eq!(bytes, b"X", "the in-process socket must remain writable");
+        assert_eq!(output.stdout, format!("fd-probe: {probe}\n").as_bytes());
+        assert_eq!(output.stderr, b"fd-probe: stderr\n");
+    }
+}
+
+#[test]
+fn inherited_files_and_connected_socket_are_usable_without_startup_protection() {
+    for mode in ["inherit", "limited"] {
+        inherited_fd_case(mode, "open");
+    }
+}
+
+#[test]
+fn binary_startup_protects_inherited_files_and_connected_socket() {
+    inherited_fd_case("inherit", "closed");
+}
+
+#[test]
+fn binary_startup_protects_descriptors_above_a_lowered_soft_limit() {
+    inherited_fd_case("limited", "closed");
+}
+
+#[test]
+fn binary_startup_also_works_with_a_clean_parent() {
+    inherited_fd_case("clean", "closed");
+}
+
+#[test]
+fn startup_protection_preserves_all_stdio_descriptor_flag_patterns() {
+    let dir = tempdir();
+    let output = fd_output(dir.path(), fd_worker(dir.path()).arg("fd-stdio"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"fd-stdio: unchanged\n");
+    assert_eq!(output.stderr, b"fd-stdio: stderr\n");
+}
+
+#[test]
+fn startup_protection_marks_but_does_not_close_inherited_descriptors() {
+    for mode in ["inherit", "limited"] {
+        inherited_fd_case(mode, "marked");
+    }
 }

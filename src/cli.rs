@@ -11,9 +11,9 @@ use crate::{
     mcp::{Failure as McpFailure, Launch, Servers},
     output,
     policy::{Action, Rules, Verdict},
-    session::{self, Attempt, PolicyRecord, Record},
+    session::{self, Attempt, Outcome, PolicyRecord, Record},
     text,
-    turn::{self, Event, Failure, Outcome, Sink, Task},
+    turn::{self, Event, Failure, Sink, Task},
     ui,
     wire::Effort,
 };
@@ -127,7 +127,7 @@ impl<'a> Invocation<'a> {
             && !(self.spec.0.is_empty() && self.get("prompt-file") == Some("-"))
             // A name is a label shown as written, like a profile name; an
             // empty one clears it, which `--name ""` cannot.
-            && (self.get("name")).is_none_or(config::valid_name)
+            && (self.get("name")).is_none_or(text::valid_label)
     }
 }
 /// The command whose words start `args`. Bare options open the UI.
@@ -203,8 +203,11 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage and stops at the first approval; --prompt-file - reads it from stdin. init writes the\ndefault config; config show prints what applies. serve answers one session over HTTP
-for a browser on the same network, at --bind and --port. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nRules are not a sandbox. See README.md."
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage and stops at the first approval; --prompt-file - reads it from stdin.\nrun checks that an explicit --profile, --model or --effort change can send the\nconversation before recording it. UI previews show omitted reasoning counts or\nwhy the target cannot send. init writes the\ndefault config; config show prints what applies. serve answers one session over HTTP
+for a browser on the same network, at --bind and --port. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nSessions keep their saved command launcher and host directory across config/profile
+changes. To edit those fields, finish all work, close its views, edit the session
+source, then reopen it. Session format 10 is required; older logs are not converted.
+Rules are not a sandbox. See USAGE.md."
     )?;
     out.flush()?;
     Ok(())
@@ -426,7 +429,7 @@ fn failure(error: Error, config: Option<&str>) -> u8 {
     let _ = writeln!(std::io::stderr(), "lh: {}", error.report(debug));
     for fact in error.facts() {
         if let Fact::Files(dir) = fact {
-            let quote = crate::ui::quote;
+            let quote = text::shell_word;
             let config = config.map(|c| format!("--config {} ", quote(c)));
             let dir = quote(&dir.to_string_lossy());
             let _ = writeln!(

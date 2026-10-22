@@ -4,13 +4,19 @@
 - Scope: inference, controlled execution, conversation continuity. Tools:
   `shell`, `mcp` (stdio, tools only), `agent`. All else is another program.
 - The key command, policy programs, MCP servers, and snippets run locally.
-- A session's directory is fixed when it starts.
-- One workflow over overlapping options. Minimal API, no implicit state.
+- A session records its execution environment and host launch context; only
+  explicit user action changes them, never a profile or config edit.
+  Host launch paths are not the target environment's context.
+- One workflow over overlapping options. Minimal API; no implicit state
+  beyond the shared runtime and documented config/session state.
 - User-facing times are in seconds. A setting nobody tunes is a constant.
 - The config picks the profile, for the UI and scripts alike; the UI
   remembers only the effort from the newest log.
-- Concrete types, owned resources; no registries, plugins, daemons, or
-  frameworks. A trait needs two real users.
+- Concrete types, owned resources; no registries, plugins, or frameworks.
+  One automatically started local runtime per state root, one owner per
+  canonical session. It exits without views, accepted work or explicitly
+  enabled persistent network entry. No internal service supervisor or
+  automatic service installation. A trait needs two real users.
 - Module edges point down. One concept per file. `lib.rs` is the module map.
 - Unit tests sit with their code; `tests/` runs the built binary.
 - Parse into types that reject bad values. Check a record before writing it.
@@ -43,8 +49,17 @@
   thinking is never shown, and what the turn does sits on its last line.
 - Nothing shown is a placeholder. Counts put the number first.
 - Validate external data with errors; assert only invariants.
-- Bound every buffer and operation; test each limit.
+- Bound every buffer, request, tool call, retry sequence and transport wait;
+  test each limit. Pending approval is a user-input boundary, never permission
+  to run a call without an answer.
+- Losing views does not cancel accepted work. Continue until a final answer,
+  user-input boundary, terminal failure or explicit cancellation. Do not invent
+  whole-task time or attempt caps.
 - Credentials never leak through errors, logs, argv, or child environments.
+- Do not enable new shared control without verified isolation of its
+  credentials and approval channels from model-controlled execution. Same-UID
+  checks or private sockets alone are not isolation. External login/TLS must
+  not be bypassable through direct backend access.
 - One `policy` decides every call: whole-text regexes, last match wins, none
   matches asks. Server hints never decide.
 - Never write your own TLS, DNS, JSON, crypto, or regex engine. Pick
@@ -59,5 +74,7 @@
 - Finish with diff review, fmt, Clippy, tests, and what was not verified.
 - Ask before fetching, installing, live account actions, publishing, or
   destructive changes.
-- The README says what a user needs to act, not every edge case; details
-  live in `--help`, the commented default config, and error names.
+- README is a tiny, stable introduction and links, not a reference manual;
+  change it only when its introduction or links become inaccurate.
+- Behavior changes update the relevant `--help`, commented default config,
+  or focused linked reference.

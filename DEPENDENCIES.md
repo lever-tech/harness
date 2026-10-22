@@ -10,8 +10,10 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 | `serde`, `serde_json` | JSON, with duplicate-key and depth checks |
 | `rustls` (ring), `rustls-native-certs` | TLS, system roots |
 | `ring` | SHA-256, random IDs |
+| `httparse` (std only) | Inbound HTTP/1 request-head grammar; raw targets and duplicate fields |
 | `libc` | Files, signals, process groups, the terminal |
 | `regex-lite` | Policy rules: linear-time regexes |
+| `unicode-width` (no default features) | Unicode 17 per-character terminal-column estimates |
 
 Written here instead:
 
@@ -21,6 +23,22 @@ Written here instead:
   decoding.
 - URL-safe base64 (`src/base64.rs`).
 - Test temporary directories (`tests/support`).
-- Character widths (`src/ui/width.rs`), from Unicode 16.0.
 - ChatGPT login (`src/auth/chatgpt.rs`), following OpenAI Codex
   [`f45115a`](https://github.com/openai/codex/tree/f45115a13746bca56274551136cb9bc6dbcbf203/codex-rs).
+
+Terminal layout sums per-character widths from `unicode-width`; it does not
+use whole-string/grapheme widths. Clipping and cursor accounting use that same
+estimate, including three-column characters. Joined emoji and script ligatures
+can differ from a terminal's rendering, and an atomic cell wider than its row
+still occupies that row. These are not claims of font-specific accuracy.
+Selected rules count soft hyphen and spacing marks such as Bengali U+09BE as
+zero columns, and Khmer U+17D8 as three. The crate has no transitive dependency;
+the default CJK alternate-width feature is disabled.
+
+The inbound server keeps its bounded raw-socket transport, fixed-length body
+policy, response writers and SSE. `httparse` parses the request head without
+normalizing the target or hiding duplicate fields; local checks enforce head,
+header and body limits, UTF-8 values, one decimal Content-Length and no
+Transfer-Encoding. It has no transitive dependencies, but includes a build
+script and optimized unsafe parsing internals. Adopting it is not isolation or
+authentication, nor a replacement for Host/Origin checks.

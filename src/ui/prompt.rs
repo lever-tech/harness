@@ -96,20 +96,21 @@ impl Prompt {
     }
 
     /// One editing key. Enter here is a newline, as is Ctrl-J; sending is
-    /// the caller's.
-    pub fn key(&mut self, key: Key) -> Result<()> {
+    /// the caller's. True when text, cursor, or history selection changed.
+    pub fn key(&mut self, key: Key) -> Result<bool> {
         let (control, alt) = (key.control, key.alt);
         let at = self.cursor;
+        let before = (self.text.len(), at);
         match key.code {
-            Code::Enter => return self.type_text("\n"),
-            Code::Char('j') if control => return self.type_text("\n"),
-            Code::Tab => return self.type_text("\t"),
+            Code::Enter => self.type_text("\n")?,
+            Code::Char('j') if control => self.type_text("\n")?,
+            Code::Tab => self.type_text("\t")?,
             Code::Char('w') if control => self.erase(self.word_back(at), at),
             Code::Char('u') if control => self.erase(self.start(at), at),
             Code::Char('a') if control => self.focus(self.start(at)),
             Code::Char('e') if control => self.focus(self.end(at)),
             Code::Char(ch) if !control && !alt => {
-                return self.type_text(ch.encode_utf8(&mut [0; 4]));
+                self.type_text(ch.encode_utf8(&mut [0; 4]))?;
             }
             Code::Backspace => self.erase(self.before(at), at),
             Code::Delete => self.erase(at, self.after(at)),
@@ -121,12 +122,12 @@ impl Prompt {
                 let down = key.code == Code::Down;
                 match self.vertical(at, down) {
                     Some(at) => self.focus(at),
-                    None => self.recall(!down),
+                    None => return Ok(self.recall(!down)),
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(before != (self.text.len(), self.cursor))
     }
 
     fn before(&self, at: usize) -> usize {
@@ -184,12 +185,12 @@ impl Prompt {
     }
     /// Show the sent prompt before or after the one shown; past the newest
     /// is the draft.
-    fn recall(&mut self, older: bool) {
+    fn recall(&mut self, older: bool) -> bool {
         let (at, len) = (self.history.cursor(), self.history.len());
         let next = match older {
             true if len > 0 => at.saturating_sub(1),
             false if at < len => at + 1,
-            _ => return,
+            _ => return false,
         };
         // The first step keeps the typed text for Down.
         if at == len {
@@ -199,8 +200,10 @@ impl Prompt {
             Some(text) => text.clone(),
             None => std::mem::take(&mut self.draft),
         };
+        let changed = self.text != text || self.cursor != text.len() || next != at;
         self.set(text);
         self.history.seek(next);
+        changed
     }
 }
 
@@ -231,6 +234,21 @@ mod tests {
                 ..Key::new(Code::Char(ch))
             })
             .unwrap();
+    }
+
+    #[test]
+    fn key_changes_include_same_length_history_restoration_but_not_no_ops() {
+        let mut prompt = Prompt::default();
+        prompt.remember("a");
+        prompt.set("a".into());
+        assert!(prompt.key(Key::new(Code::Up)).unwrap());
+        assert!(prompt.key(Key::new(Code::Backspace)).unwrap());
+        assert!(prompt.key(Key::new(Code::Char('b'))).unwrap());
+        assert!(prompt.key(Key::new(Code::Up)).unwrap());
+        assert_eq!(prompt.text, "a");
+        assert!(!prompt.key(Key::new(Code::Up)).unwrap());
+        assert!(!prompt.key(Key::new(Code::Right)).unwrap());
+        assert!(!prompt.key(Key::new(Code::Esc)).unwrap());
     }
 
     #[test]

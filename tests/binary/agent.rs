@@ -198,22 +198,25 @@ fn each_wire_executes_and_continues_with_recorded_output() {
         assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"xy");
     }
 }
-/// Each request repeats the one before it and only adds to its end, across
-/// process restarts too, so prefix caches keep hitting. Equal values encode to
-/// equal bytes: object keys are sorted.
-#[test]
-fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
-    // A synthetic PNG: 1x1, with chunks the reader skips.
+/// A synthetic 1x1 PNG, with chunks the reader skips.
+fn png() -> Vec<u8> {
     let chunk = |kind: &[u8], data: &[u8]| {
         [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
     };
-    let png = [
+    [
         &b"\x89PNG\r\n\x1a\n"[..],
         &chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]),
         &chunk(b"IDAT", b"x"),
         &chunk(b"IEND", b""),
     ]
-    .concat();
+    .concat()
+}
+/// Each request repeats the one before it and only adds to its end, across
+/// process restarts too, so prefix caches keep hitting. Equal values encode to
+/// equal bytes: object keys are sorted.
+#[test]
+fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
+    let png = png();
     for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
         let view =
             json!({"command":"sh -c 'cat shot.png; printf noise >&2'","view":true}).to_string();
@@ -274,6 +277,16 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success());
             assert!(stderr.contains(name) && stderr.contains(&fix), "{stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if name == "UnsupportedMedia" {
+                assert!(
+                    stdout.contains("changes tools; cannot send: UnsupportedMedia"),
+                    "{stdout}",
+                );
+            } else {
+                assert!(!stdout.contains("config changed:"), "{stdout}");
+                assert!(!stderr.contains("config changed:"), "{stderr}");
+            }
         };
         fs::write(&stored[0], b"changed").unwrap();
         fails("MediaChanged");
@@ -288,6 +301,222 @@ fn a_view_call_sends_its_file_and_a_later_turn_needs_it_unchanged() {
         fails("UnsupportedMedia");
     }
 }
+#[test]
+fn persisted_chat_calls_and_viewed_media_project_only_on_the_native_request() {
+    let ids = ["functions.shell:0", "lh_0e09fe379e5a69a5"];
+    let mapped = ["lh_0e09fe379e5a69a5", "lh_c5136db9eb11ec73"];
+    let mut view = call(0, ids[0], "sh -c 'cat shot.png; printf x >> counter'");
+    view["function"]["arguments"] = json!({
+        "command":"sh -c 'cat shot.png; printf x >> counter'","view":true
+    })
+    .to_string()
+    .into();
+    let calls = json!([
+        view,
+        call(1, ids[1], "sh -c 'printf prior-work; printf y >> counter'")
+    ]);
+    let signed = thought(
+        "source-signature",
+        json!({"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}),
+    );
+    let (tmp, source) = fixture(
+        vec![
+            response(&signed),
+            answer("chat_completions", "source answer"),
+        ],
+        json!({"media":["image/png"],"extra_body":{"cache_control":{"type":"ephemeral","ttl":"1h"}}}),
+    );
+    let native = Peer::start(vec![
+        response(&stream(
+            "anthropic_messages",
+            Some(json!([call(
+                0,
+                "native-work",
+                "sh -c 'printf native-result; printf z >> counter'"
+            )])),
+        )),
+        answer("anthropic_messages", "native answer"),
+        answer("anthropic_messages", "later answer"),
+    ]);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("config")).unwrap()).unwrap();
+    config["default"] = json!("fixture");
+    config["profiles"]["native"] = json!({"endpoint":native.url,"model":"native-fixture",
+        "wire":"anthropic_messages","max_tokens":1024,"media":["image/png"],"extra_body":{}});
+    write(&tmp.path().join("config"), config);
+    fs::write(tmp.path().join("shot.png"), png()).unwrap();
+    support::succeeded(&run(tmp.path(), "look at the source image"));
+    let source = source.stop();
+    assert_eq!(source.len(), 2);
+    assert_prefix_stable("chat_completions", &source);
+    let source_body = body(&source[1]);
+    let source_calls = source_body["messages"][2]["tool_calls"].as_array().unwrap();
+    assert_eq!(source_calls[0]["id"], ids[0]);
+    assert_eq!(source_calls[1]["id"], ids[1]);
+    let log = tmp.path().join("session/conversation.jsonl");
+    let before = fs::read(&log).unwrap();
+    let old = records(&log);
+    let media = old
+        .iter()
+        .find(|r| r["message"]["files"].is_array())
+        .unwrap();
+    let hash = media["message"]["files"][0]["sha256"].as_str().unwrap();
+    let artifact = tmp.path().join(format!("session/media-{hash}.png"));
+    assert_eq!(fs::read(&artifact).unwrap(), png());
+    let switched = support::output(
+        lh(tmp.path())
+            .args(turn("config", "./session", "continue natively"))
+            .args(["--profile", "native"]),
+    );
+    support::succeeded(&switched);
+    let stderr = String::from_utf8_lossy(&switched.stderr);
+    assert!(
+        stderr.contains("; leaves out reasoning from 1 reply"),
+        "{stderr}"
+    );
+    support::succeeded(&run(tmp.path(), "one more native turn"));
+    assert!(fs::read(&log).unwrap().starts_with(&before));
+    assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"xyz");
+    assert_eq!(fs::read(&artifact).unwrap(), png());
+    let requests = native.stop();
+    assert_eq!(requests.len(), 3, "the destination tool runs once");
+    let first = body(&requests[0]);
+    let messages = first["messages"].as_array().unwrap();
+    let calls = messages[1]["content"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (call, id) in calls.iter().zip(mapped) {
+        assert_eq!(call["type"], "tool_use");
+        assert_eq!(call["id"], id);
+    }
+    // The two results precede the file label and image, all in one user
+    // message, including after loading the original Chat log in a new process.
+    let results = messages[2]["content"].as_array().unwrap();
+    let kinds: Vec<_> = results
+        .iter()
+        .map(|b| b["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["tool_result", "tool_result", "text", "image"]);
+    assert_eq!(results[0]["tool_use_id"], mapped[0]);
+    assert_eq!(results[1]["tool_use_id"], mapped[1]);
+    assert!(
+        results[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("prior-work")
+    );
+    assert_eq!(
+        results[2]["text"],
+        format!("call {}: image/png 1x1, 58 bytes", mapped[0])
+    );
+    assert_eq!(results[3]["source"]["media_type"], "image/png");
+    assert!(
+        results[3]["source"]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo")
+    );
+    assert!(first.to_string().contains("look at the source image"));
+    assert!(first.to_string().contains("source answer"));
+    assert!(first.to_string().contains("continue natively"));
+    assert!(!first.to_string().contains("source-signature"));
+    assert!(tool_result(&requests[1], "native-work").contains("native-result"));
+    assert_prefix_stable("anthropic_messages", &requests);
+    let after = records(&log);
+    assert!(after.contains(media), "stored media metadata is unchanged");
+    let uses: Vec<_> = after
+        .iter()
+        .filter_map(|r| r["message"]["tool_calls"].as_array())
+        .flatten()
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
+    let results: Vec<_> = after
+        .iter()
+        .filter_map(|r| r["message"]["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(uses, [ids[0], ids[1], "native-work"]);
+    assert_eq!(
+        results, uses,
+        "native-only ID mapping never rewrites the log"
+    );
+    let attempts: Vec<_> = after.iter().filter(|r| r["type"] == "attempt").collect();
+    assert_eq!(attempts.len(), 5);
+    for attempt in &attempts[2..] {
+        assert_eq!(attempt["unsent_thinking"], 1, "{attempt}");
+    }
+}
+
+#[test]
+fn explicit_profile_media_preflight_refuses_before_any_log_write_or_request() {
+    let mut view = call(0, "view", "cat shot.png");
+    view["function"]["arguments"] = json!({"command":"cat shot.png","view":true})
+        .to_string()
+        .into();
+    let (tmp, source) = fixture(
+        vec![response(&chat(Some(json!([view])))), response(&chat(None))],
+        json!({"media":["image/png"]}),
+    );
+    // Surplus replies let a broken preflight finish rather than hang; neither
+    // destination request is permitted, and no response body belongs in a note.
+    let native = Peer::start(vec![
+        answer("anthropic_messages", "provider-body-sentinel"),
+        answer("anthropic_messages", "provider-body-sentinel"),
+    ]);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("config")).unwrap()).unwrap();
+    config["default"] = json!("fixture");
+    config["profiles"]["native"] = json!({"endpoint":native.url,"model":"native-fixture",
+        "wire":"anthropic_messages","max_tokens":1024,"media":["image/jpeg"]});
+    write(&tmp.path().join("config"), &config);
+    fs::write(tmp.path().join("shot.png"), png()).unwrap();
+    support::succeeded(&run(tmp.path(), "retain this image"));
+    assert_eq!(source.stop().len(), 2);
+    let log = tmp.path().join("session/conversation.jsonl");
+    let original = fs::read(&log).unwrap();
+    let records = records(&log);
+    let media = records
+        .iter()
+        .find(|r| r["message"]["files"].is_array())
+        .unwrap();
+    let hash = media["message"]["files"][0]["sha256"].as_str().unwrap();
+    let artifact = tmp.path().join(format!("session/media-{hash}.png"));
+    let mut outputs = Vec::new();
+    for error in ["UnsupportedMedia", "MissingMedia"] {
+        if error == "MissingMedia" {
+            config["profiles"]["native"]["media"] = json!(["image/png"]);
+            write(&tmp.path().join("config"), &config);
+            fs::remove_file(&artifact).unwrap();
+        }
+        let output = support::output(
+            lh(tmp.path())
+                .args(turn("config", "./session", "must not be appended"))
+                .args(["--profile", "native"]),
+        );
+        let unchanged = fs::read(&log).unwrap() == original;
+        if error == "UnsupportedMedia" {
+            assert_eq!(fs::read(&artifact).unwrap(), png());
+        } else {
+            assert!(!artifact.exists(), "preflight never repairs retained media");
+        }
+        outputs.push((error, output, unchanged));
+    }
+    assert!(
+        native.stop().is_empty(),
+        "preflight must send no destination request"
+    );
+    for (error, output, unchanged) in outputs {
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("profile native:"), "{stderr}");
+        assert!(!stderr.contains("provider-body-sentinel"), "{stderr}");
+        assert!(
+            unchanged,
+            "{error}: settings, frame and history must stay byte-exact"
+        );
+    }
+    assert_eq!(fs::read(&log).unwrap(), original);
+}
+
 /// A view call that gives no file says why, and how stdout starts.
 #[test]
 fn a_view_call_without_a_file_says_why() {
@@ -958,6 +1187,387 @@ fn the_environment_runs_commands_and_the_key_command_stays_local() {
         assert!(said.starts_with(expected), "{argv}: {said}");
     }
 }
+/// The launcher probes print their identity, cwd, fixed argument and literal
+/// command instead of executing model text. Only the named POSIX shell runs.
+fn probe_environment(name: &str) -> Value {
+    json!([
+        "/bin/sh",
+        "-c",
+        "printf '%s|' \"$0\"; pwd; printf '[%s]' \"$@\"",
+        name,
+        "fixed arg"
+    ])
+}
+fn probe_output(name: &str, cwd: &Path, command: &str) -> String {
+    format!("{name}|{}\n[fixed arg][{command}]", cwd.display())
+}
+fn has_probe_shell() -> bool {
+    let found = Path::new("/bin/sh").is_file();
+    if !found {
+        eprintln!("skipped: /bin/sh is unavailable");
+    }
+    found
+}
+/// An explicit source edit changes only the first JSON line; the existing
+/// frame, provider state and every later log byte are kept verbatim.
+fn edited_session_header(bytes: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let end = bytes.iter().position(|&b| b == b'\n').unwrap();
+    let mut header: Value = serde_json::from_slice(&bytes[..end]).unwrap();
+    edit(&mut header);
+    let mut changed = serde_json::to_vec(&header).unwrap();
+    changed.extend_from_slice(&bytes[end..]);
+    changed
+}
+
+fn assert_no_damaged_copy(session: &Path) {
+    assert!(fs::read_dir(session).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("damaged-")
+    }));
+}
+
+#[test]
+fn a_new_session_records_its_resolved_environment_and_cwd() {
+    if !has_probe_shell() {
+        return;
+    }
+    let tmp = support::tempdir();
+    for dir in ["settings", "bin", "work"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink("/bin/sh", tmp.path().join("bin/launcher")).unwrap();
+    let peer = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "probe", "literal; $HOME")])))),
+        response(&chat(None)),
+    ]);
+    let mut environment = probe_environment("relative");
+    environment[0] = json!("../bin/../bin/launcher");
+    configure(
+        &tmp.path().join("settings"),
+        json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
+            "api_key_command":"printf synthetic-key","policy":{"shell":"allow"},
+            "cwd":"../work/./","environment":environment}),
+    );
+    support::succeeded(&support::output(lh(tmp.path()).args(turn(
+        "settings/config",
+        "./session",
+        "inspect the launcher",
+    ))));
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    environment[0] = json!(tmp.path().join("bin/launcher"));
+    assert_eq!(log[0]["version"], 10);
+    assert_eq!(log[0]["environment"], environment);
+    assert_eq!(log[0]["cwd"], json!(tmp.path().join("work")));
+    assert!(log[0]["created_ms"].is_u64());
+    let expected = probe_output("relative", &tmp.path().join("work"), "literal; $HOME");
+    assert_eq!(
+        fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
+        expected.as_bytes()
+    );
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].head.contains("Bearer synthetic-key"));
+    assert_eq!(
+        tool_result(&requests[1], "probe"),
+        format!("exit 0\n\n{expected}")
+    );
+    assert_prefix_stable("chat_completions", &requests);
+}
+
+#[test]
+fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
+    if !has_probe_shell() {
+        return;
+    }
+    let mut environment = probe_environment("bare");
+    environment[0] = json!("fixture-launcher");
+    let (tmp, peer) = fixture(
+        vec![
+            response(&chat(Some(json!([call(0, "first", "probe")])))),
+            response(&chat(None)),
+            response(&chat(Some(json!([call(0, "second", "probe")])))),
+            response(&chat(None)),
+        ],
+        json!({"environment":environment,"policy":{"shell":"allow"},
+            "api_key_command":"printf synthetic-key"}),
+    );
+    for dir in ["first-bin", "second-bin"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", tmp.path().join(dir).join("fixture-launcher"))
+            .unwrap();
+    }
+    let launch = |bin: &str, prompt: &str| {
+        support::output(lh(tmp.path()).env("PATH", tmp.path().join(bin)).args(turn(
+            "config",
+            "./session",
+            prompt,
+        )))
+    };
+    support::succeeded(&launch("first-bin", "first"));
+    let path = tmp.path().join("session/conversation.jsonl");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(records(&path)[0]["environment"], environment);
+    // The first lookup result is gone. A saved absolute executable would
+    // fail now, whereas the saved bare name resolves in this run's PATH.
+    fs::remove_file(tmp.path().join("first-bin/fixture-launcher")).unwrap();
+    support::succeeded(&launch("second-bin", "second"));
+    assert!(fs::read(&path).unwrap().starts_with(&before));
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 4);
+    let expected = probe_output("bare", tmp.path(), "probe");
+    for (request, id) in [(&requests[1], "first"), (&requests[3], "second")] {
+        assert_eq!(tool_result(request, id), format!("exit 0\n\n{expected}"));
+        assert!(request.head.contains("Bearer synthetic-key"));
+    }
+    assert_prefix_stable("chat_completions", &requests);
+}
+
+#[test]
+fn config_and_profile_changes_never_replace_a_saved_environment() {
+    if !has_probe_shell() {
+        return;
+    }
+    let original = probe_environment("saved");
+    let (tmp, peer) = fixture(
+        ["first", "config", "profile"]
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    response(&chat(Some(json!([call(0, id, "probe")])))),
+                    response(&chat(None)),
+                ]
+            })
+            .collect(),
+        json!({"environment":original,"cwd":"work","policy":{"shell":"allow"},
+            "api_key_command":"printf synthetic-key"}),
+    );
+    for dir in ["work", "changed-work", "profile-work"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+    }
+    support::succeeded(&run(tmp.path(), "first"));
+    let path = tmp.path().join("session/conversation.jsonl");
+    let before = fs::read(&path).unwrap();
+    let header = records(&path)[0].clone();
+    let config_path = tmp.path().join("config");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["environment"] = probe_environment("changed-config");
+    config["cwd"] = json!("changed-work");
+    write(&config_path, &config);
+    support::succeeded(&run(tmp.path(), "config changed"));
+    config["default"] = json!("fixture");
+    config["profiles"]["replacement"] = config["profiles"]["fixture"].clone();
+    config["profiles"]["replacement"]["environment"] = probe_environment("changed-profile");
+    config["profiles"]["replacement"]["cwd"] = json!("profile-work");
+    write(&config_path, config);
+    support::succeeded(&support::output(
+        lh(tmp.path())
+            .args(turn("config", "./session", "profile changed"))
+            .args(["--profile", "replacement"]),
+    ));
+    assert!(fs::read(&path).unwrap().starts_with(&before));
+    let log = records(&path);
+    assert_eq!(log[0], header);
+    assert_eq!(log[0]["environment"], original);
+    assert_eq!(log.iter().filter(|r| r["type"] == "frame").count(), 1);
+    assert_eq!(
+        log.iter().rev().find(|r| r["type"] == "settings").unwrap()["profile"],
+        "replacement"
+    );
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 6);
+    let expected = probe_output("saved", &tmp.path().join("work"), "probe");
+    for (request, id) in [
+        (&requests[1], "first"),
+        (&requests[3], "config"),
+        (&requests[5], "profile"),
+    ] {
+        assert_eq!(tool_result(request, id), format!("exit 0\n\n{expected}"));
+    }
+    assert_prefix_stable("chat_completions", &requests);
+}
+
+#[test]
+fn a_saved_environment_controls_dash_validation_after_config_changes() {
+    if !has_probe_shell() {
+        return;
+    }
+    for allowed in [false, true] {
+        let mut saved = probe_environment("saved-dash");
+        if allowed {
+            saved.as_array_mut().unwrap().push(json!("--"));
+        }
+        let (tmp, peer) = fixture(
+            vec![
+                response(&chat(Some(json!([call(0, "first", "probe")])))),
+                response(&chat(None)),
+                response(&chat(Some(json!([call(0, "dash", "-n x")])))),
+                response(&chat(None)),
+            ],
+            json!({"environment":saved,"policy":{"shell":"allow"},
+                "api_key_command":"printf synthetic-key"}),
+        );
+        support::succeeded(&run(tmp.path(), "create"));
+        let path = tmp.path().join("session/conversation.jsonl");
+        let before = fs::read(&path).unwrap();
+        let config_path = tmp.path().join("config");
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let mut changed = probe_environment("changed-dash");
+        if !allowed {
+            changed.as_array_mut().unwrap().push(json!("--"));
+        }
+        config["environment"] = changed;
+        write(&config_path, config);
+        support::succeeded(&run(tmp.path(), "dash after config edit"));
+        assert!(fs::read(&path).unwrap().starts_with(&before));
+        assert_eq!(records(&path)[0]["environment"], saved);
+        let requests = peer.stop();
+        assert_eq!(requests.len(), 4);
+        let result = tool_result(&requests[3], "dash");
+        if allowed {
+            let expected = format!(
+                "exit 0\n\nsaved-dash|{}\n[fixed arg][--][-n x]",
+                tmp.path().display()
+            );
+            assert_eq!(result, expected);
+        } else {
+            assert!(
+                result.starts_with("not run: a command must not start with \"-\""),
+                "{result}"
+            );
+        }
+        assert_prefix_stable("chat_completions", &requests);
+    }
+}
+
+#[test]
+fn an_idle_source_header_edit_changes_the_next_turn_environment() {
+    if !has_probe_shell() {
+        return;
+    }
+    let (tmp, peer) = fixture(
+        vec![
+            response(&chat(Some(json!([call(0, "before", "probe")])))),
+            response(&chat(None)),
+            response(&chat(Some(json!([call(0, "after", "probe")])))),
+            response(&chat(None)),
+        ],
+        json!({"environment":probe_environment("configured"),"cwd":"before",
+            "policy":{"shell":"allow"},"api_key_command":"printf synthetic-key"}),
+    );
+    for dir in ["before", "after"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+    }
+    support::succeeded(&run(tmp.path(), "first"));
+    let path = tmp.path().join("session/conversation.jsonl");
+    let before = fs::read(&path).unwrap();
+    let original_header = records(&path)[0].clone();
+    let edited = edited_session_header(&before, |header| {
+        header["environment"] = probe_environment("owner-edited");
+        header["cwd"] = json!(tmp.path().join("after"));
+    });
+    fs::write(&path, &edited).unwrap();
+    support::succeeded(&run(tmp.path(), "after the idle source edit"));
+    assert!(fs::read(&path).unwrap().starts_with(&edited));
+    let header = &records(&path)[0];
+    assert_eq!(header["environment"], probe_environment("owner-edited"));
+    assert_eq!(header["cwd"], json!(tmp.path().join("after")));
+    assert_eq!(header["created_ms"], original_header["created_ms"]);
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 4);
+    for (index, id, name, cwd) in [
+        (1, "before", "configured", "before"),
+        (3, "after", "owner-edited", "after"),
+    ] {
+        let expected = probe_output(name, &tmp.path().join(cwd), "probe");
+        assert_eq!(
+            tool_result(&requests[index], id),
+            format!("exit 0\n\n{expected}")
+        );
+    }
+    assert_prefix_stable("chat_completions", &requests);
+}
+
+#[test]
+fn invalid_saved_environments_refuse_without_changing_session_bytes() {
+    if !has_probe_shell() {
+        return;
+    }
+    let (tmp, peer) = fixture(
+        vec![response(&chat(None)); 4],
+        json!({"api_key_command":"printf synthetic-key"}),
+    );
+    support::succeeded(&run(tmp.path(), "create"));
+    let session = tmp.path().join("session");
+    let path = session.join("conversation.jsonl");
+    let original = fs::read(&path).unwrap();
+    for (name, environment, error) in [
+        ("missing", None, "InvalidJson"),
+        ("empty", Some(json!([])), "InvalidJson"),
+        (
+            "relative",
+            Some(json!(["./launcher", "arg"])),
+            "InvalidArgv",
+        ),
+    ] {
+        let changed = edited_session_header(&original, |header| {
+            let object = header.as_object_mut().unwrap();
+            object.remove("environment");
+            if let Some(environment) = environment {
+                object.insert("environment".into(), environment);
+            }
+        });
+        fs::write(&path, &changed).unwrap();
+        let output = run(tmp.path(), "must not start");
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{name}: {stderr}");
+        assert_eq!(fs::read(&path).unwrap(), changed, "{name}");
+        assert_no_damaged_copy(&session);
+    }
+    assert_eq!(
+        peer.stop().len(),
+        1,
+        "invalid headers never reach the provider"
+    );
+}
+
+#[test]
+fn a_version_nine_session_with_a_torn_tail_is_not_repaired_or_started() {
+    if !has_probe_shell() {
+        return;
+    }
+    let (tmp, peer) = fixture(
+        vec![response(&chat(None)); 2],
+        json!({"api_key_command":"printf synthetic-key"}),
+    );
+    support::succeeded(&run(tmp.path(), "create"));
+    let session = tmp.path().join("session");
+    let path = session.join("conversation.jsonl");
+    let original = fs::read(&path).unwrap();
+    let mut legacy = edited_session_header(&original, |header| {
+        header["version"] = json!(9);
+        header.as_object_mut().unwrap().remove("environment");
+    });
+    legacy.extend_from_slice(b"{\"type\":\"message\"");
+    fs::write(&path, &legacy).unwrap();
+    let output = run(tmp.path(), "must not repair or start");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in ["UnsupportedVersion", "found: 9", "expected: 10"] {
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), legacy);
+    assert_no_damaged_copy(&session);
+    assert_eq!(
+        peer.stop().len(),
+        1,
+        "legacy sessions never reach the provider"
+    );
+}
+
 #[test]
 fn the_default_environment_rejects_a_leading_dash() {
     // No `environment` is set, so the default bash runs commands; a dash
@@ -1388,7 +1998,7 @@ fn another_model_drops_reasoning_only_where_the_wire_checks_the_model() {
         let drops = wire == "openai_responses";
         let stderr = String::from_utf8_lossy(&applied.stderr);
         assert_eq!(
-            stderr.contains("; drops reasoning"),
+            stderr.contains("; leaves out reasoning"),
             drops,
             "{wire}: {stderr}"
         );
@@ -1403,6 +2013,100 @@ fn another_model_drops_reasoning_only_where_the_wire_checks_the_model() {
             .collect();
         assert_eq!(unsent, [0, drops as u64], "{wire}");
     }
+}
+
+#[test]
+fn returning_to_a_responses_model_restores_only_its_own_persisted_state() {
+    let wire = "openai_responses";
+    let replies = ["a", "b", "returned", "later"]
+        .into_iter()
+        .map(|name| {
+            let reply = stream(wire, None)
+                .replace("reasoning-fixture", &format!("reasoning-{name}"))
+                .replace("message-fixture", &format!("message-{name}"))
+                .replace("opaque-synthetic-reasoning", &format!("sealed-{name}"))
+                .replace("\"finished\"", &json!(format!("answer-{name}")).to_string());
+            reported(wire, &reply, 100)
+        })
+        .collect();
+    let (tmp, peer) = fixture(
+        replies,
+        json!({"wire":wire,"model":"model-a","api_key_command":"printf synthetic-key"}),
+    );
+    support::succeeded(&run(tmp.path(), "first"));
+    let log = tmp.path().join("session/conversation.jsonl");
+    for (model, prompt) in [("model-b", "second"), ("model-a", "return")] {
+        let before = fs::read(&log).unwrap();
+        let output = support::output(
+            lh(tmp.path())
+                .args(turn("config", "./session", prompt))
+                .args(["--model", model]),
+        );
+        support::succeeded(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // B omits A's seal; returning A restores it but omits B's. The
+        // unchanged omitted-reply count must not suppress the second warning.
+        if model == "model-b" {
+            assert!(stderr.contains("reasoning"), "{model}: {stderr}");
+        } else {
+            assert!(
+                stderr.contains("; leaves out reasoning from 1 reply"),
+                "{model}: {stderr}"
+            );
+        }
+        assert!(stderr.contains("re-reads ~100 tokens"), "{stderr}");
+        assert!(!stderr.contains('$'), "no price is known: {stderr}");
+        assert!(fs::read(&log).unwrap().starts_with(&before));
+    }
+    let before = fs::read(&log).unwrap();
+    let later = support::output(
+        lh(tmp.path())
+            .args(turn("config", "./session", "later"))
+            .args(["--model", "model-a"]),
+    );
+    support::succeeded(&later);
+    assert!(fs::read(&log).unwrap().starts_with(&before));
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 4, "no fallback or extra inference");
+    for (request, model) in requests
+        .iter()
+        .zip(["model-a", "model-b", "model-a", "model-a"])
+    {
+        assert_eq!(body(request)["model"], model);
+        assert!(request.head.contains("Bearer synthetic-key"));
+    }
+    let b = body(&requests[1])["input"].to_string();
+    assert!(b.contains("answer-a") && !b.contains("sealed-a"), "{b}");
+    let a = body(&requests[2])["input"].clone();
+    assert!(a.to_string().contains("answer-b"));
+    assert!(a.to_string().contains("sealed-a"));
+    assert!(!a.to_string().contains("sealed-b"));
+    let log = records(&log);
+    let states: Vec<_> = log
+        .iter()
+        .filter_map(|r| r["message"]["provider_state"].as_object())
+        .collect();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[0]["model"], "model-a");
+    assert_eq!(states[1]["model"], "model-b");
+    assert_eq!(states[0]["output"][0]["encrypted_content"], "sealed-a");
+    assert_eq!(states[1]["output"][0]["encrypted_content"], "sealed-b");
+    for item in states[0]["output"].as_array().unwrap() {
+        assert!(a.as_array().unwrap().contains(item), "{a}");
+    }
+    let attempts: Vec<_> = log.iter().filter(|r| r["type"] == "attempt").collect();
+    assert_eq!(attempts.len(), 4);
+    let unsent: Vec<_> = attempts
+        .iter()
+        .map(|r| r["unsent_thinking"].as_u64().unwrap_or(0))
+        .collect();
+    assert_eq!(unsent, [0, 1, 1, 1]);
+    for attempt in attempts {
+        assert_eq!(attempt["usage"]["prompt_tokens"], 100);
+        assert!(attempt["usage"]["cost"].is_null());
+        assert!(attempt["cost_usd_estimate"].is_null(), "{attempt}");
+    }
+    assert_prefix_stable(wire, &requests[2..]);
 }
 
 #[test]
@@ -1427,7 +2131,7 @@ fn new_instructions_say_they_drop_claudes_thinking() {
     );
     support::succeeded(&applied);
     let stderr = String::from_utf8_lossy(&applied.stderr);
-    assert!(stderr.contains("; drops reasoning"), "{stderr}");
+    assert!(stderr.contains("; leaves out reasoning"), "{stderr}");
     peer.finish();
     let unsent: Vec<_> = (records(&tmp.path().join("session/conversation.jsonl")).iter())
         .filter(|r| r["type"] == "attempt")
@@ -1809,6 +2513,177 @@ fn reasoning_only_truncation_continues() {
     assert_eq!(last["reasoning"], "half a thought");
 }
 
+#[test]
+fn persisted_thought_only_chat_work_continues_with_a_native_tool_loop() {
+    let truncated = events(&[
+        json!({"choices":[{"index":0,"delta":{"reasoning":"half a thought"},"finish_reason":null}]}),
+    ]);
+    let (tmp, source) = fixture(
+        vec![
+            response(&chat(Some(json!([call(
+                0,
+                "old-work",
+                "sh -c 'printf prior-work; printf x >> counter'"
+            )])))),
+            response(&truncated),
+        ],
+        json!({"retry_max":0}),
+    );
+    let native = Peer::start(vec![
+        response(&stream(
+            "anthropic_messages",
+            Some(json!([call(
+                0,
+                "new-work",
+                "sh -c 'printf destination-work; printf y >> counter'"
+            )])),
+        )),
+        answer("anthropic_messages", "continued"),
+    ]);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("config")).unwrap()).unwrap();
+    config["default"] = json!("fixture");
+    config["profiles"]["native"] = json!({"endpoint":native.url,"model":"native-fixture",
+        "wire":"anthropic_messages","max_tokens":1024});
+    write(&tmp.path().join("config"), config);
+    let first = run(tmp.path(), "original task");
+    assert_eq!(first.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("IncompleteStream"));
+    assert_eq!(source.stop().len(), 2);
+    let log = tmp.path().join("session/conversation.jsonl");
+    let before = fs::read(&log).unwrap();
+    let old = records(&log);
+    let thought = old
+        .iter()
+        .find(|r| r["message"]["reasoning"] == "half a thought")
+        .unwrap();
+    assert_eq!(thought["message"]["content"], "");
+    let resumed = support::output(
+        lh(tmp.path())
+            .args(turn("config", "./session", "continue natively"))
+            .args(["--profile", "native"]),
+    );
+    support::succeeded(&resumed);
+    let stderr = String::from_utf8_lossy(&resumed.stderr);
+    assert!(
+        stderr.contains("; leaves out reasoning from 1 reply"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"xy");
+    assert!(fs::read(&log).unwrap().starts_with(&before));
+    let requests = native.stop();
+    assert_eq!(requests.len(), 2);
+    let sent = body(&requests[0]);
+    let text = sent.to_string();
+    for kept in [
+        "original task",
+        "prior-work",
+        "continue natively",
+        "old-work",
+    ] {
+        assert!(text.contains(kept), "{sent}");
+    }
+    assert!(!text.contains("half a thought"), "{sent}");
+    for request in &requests {
+        let sent = body(request);
+        for message in sent["messages"].as_array().unwrap() {
+            if message["role"] == "assistant" {
+                let blocks = message["content"].as_array().unwrap();
+                assert!(!blocks.is_empty(), "{sent}");
+                assert!(
+                    blocks.iter().all(|block| {
+                        block["type"] != "text"
+                            || !block["text"].as_str().unwrap().trim().is_empty()
+                    }),
+                    "{sent}"
+                );
+            }
+        }
+    }
+    assert!(tool_result(&requests[1], "new-work").contains("destination-work"));
+    assert_prefix_stable("anthropic_messages", &requests);
+    let after = records(&log);
+    assert!(
+        after.contains(thought),
+        "stored thinking is never projected away"
+    );
+    let attempts: Vec<_> = after.iter().filter(|r| r["type"] == "attempt").collect();
+    assert_eq!(attempts.len(), 4);
+    for attempt in &attempts[2..] {
+        assert_eq!(attempt["unsent_thinking"], 1, "{attempt}");
+    }
+}
+
+#[test]
+fn blank_final_replies_retry_without_changing_history_on_each_wire() {
+    for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
+        let (tmp, peer) = fixture(
+            vec![
+                answer(wire, ""),
+                answer(wire, " \t\n "),
+                answer(wire, "usable answer"),
+            ],
+            json!({"wire":wire,"retry_max":2}),
+        );
+        let output = run(tmp.path(), "answer");
+        support::succeeded(&output);
+        let requests = peer.stop();
+        assert_eq!(requests.len(), 3, "{wire}");
+        assert_eq!(requests[0].body, requests[1].body, "{wire}");
+        assert_eq!(requests[1].body, requests[2].body, "{wire}");
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        let attempts: Vec<_> = log.iter().filter(|r| r["type"] == "attempt").collect();
+        assert_eq!(attempts.len(), 3);
+        for (attempt, delay) in attempts[..2].iter().zip([500, 1000]) {
+            assert_eq!(attempt["error"], "EmptyResponse", "{wire}: {attempt}");
+            assert_eq!(attempt["retry_ms"], delay);
+        }
+        assert!(attempts[2]["error"].is_null());
+        let replies: Vec<_> = log
+            .iter()
+            .filter(|r| r["message"]["role"] == "assistant")
+            .collect();
+        assert_eq!(replies.len(), 1, "{wire}");
+        assert_eq!(replies[0]["message"]["content"], "usable answer");
+    }
+}
+
+#[test]
+fn a_completed_thought_only_chat_reply_retries_without_keeping_the_thought() {
+    let blank = events(&[
+        json!({"choices":[{"index":0,"delta":{"reasoning":"not a final answer","content":" \t"},"finish_reason":"stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let (tmp, peer) = fixture(
+        vec![
+            response(&blank),
+            answer("chat_completions", "usable answer"),
+        ],
+        json!({"retry_max":1}),
+    );
+    support::succeeded(&run(tmp.path(), "answer"));
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    let attempts: Vec<_> = log.iter().filter(|r| r["type"] == "attempt").collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["error"], "EmptyResponse");
+    assert_eq!(attempts[0]["retry_ms"], 500);
+    assert!(attempts[1]["error"].is_null());
+    let replies: Vec<_> = log
+        .iter()
+        .filter(|r| r["message"]["role"] == "assistant")
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["message"]["content"], "usable answer");
+    assert!(replies[0]["message"]["reasoning"].is_null());
+    assert!(
+        !serde_json::to_string(&log)
+            .unwrap()
+            .contains("not a final answer")
+    );
+}
+
 /// The log alone answers the questions an analysis asks of a past session:
 /// what answered, which turn each record belongs to, which request each reply
 /// came from, what each command did, and how the turn ended.
@@ -1837,7 +2712,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     // What answered: the header, what requests carry, then the settings.
     assert_eq!(
         (log[0]["type"].as_str(), log[0]["version"].as_u64()),
-        (Some("session"), Some(9))
+        (Some("session"), Some(10))
     );
     assert_eq!(
         (log[1]["type"].as_str(), log[1]["model"].as_str()),
@@ -2588,6 +3463,303 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
 }
 
 #[test]
+fn an_unusable_summary_restores_history_and_automatic_work_continues() {
+    for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
+        let empty = stream(wire, None).replace("\"finished\"", "\" \"");
+        let replies = vec![
+            reported(
+                wire,
+                &stream(wire, Some(json!([call(0, "work", "true")]))),
+                100,
+            ),
+            reported(wire, &empty, 100),
+            answer(wire, "continued"),
+        ];
+        let (tmp, peer) = fixture(
+            replies,
+            json!({"wire":wire,"compact_threshold":100,"retry_max":0}),
+        );
+        let output = run(tmp.path(), "work");
+        support::succeeded(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(r#""type":"compacted","removed":0,"error":"EmptyResponse""#),
+            "{wire}: {stdout}"
+        );
+        let mut requests = peer.finish();
+        assert_eq!(requests.len(), 3);
+        requests.remove(1);
+        assert_prefix_stable(wire, &requests);
+        assert!(!String::from_utf8_lossy(&requests[1].body).contains(COMPACT));
+    }
+}
+
+/// A real OS write error after the summary request must stop the turn,
+/// keep the performed work/accounting, and end the compaction activity.
+#[test]
+fn a_late_summary_log_failure_stops_without_repeating_effects() {
+    use std::{
+        io::Write,
+        os::unix::process::CommandExt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const CAP: libc::rlim_t = 128 * 1024;
+    let wire = "chat_completions";
+    // Keep each SSE event below its independent bound; the assembled
+    // summary is valid but too large for the child's regular-file limit.
+    let chunk = "summary-that-cannot-be-logged ".repeat(1024);
+    let mut summary: Vec<Value> = (0..16)
+        .map(|_| json!({"choices":[{"index":0,"delta":{"content":chunk}}]}))
+        .collect();
+    summary.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+    let replies = [
+        reported(
+            wire,
+            &stream(
+                wire,
+                Some(json!([call(0, "work", "sh -c 'printf x >> counter'")])),
+            ),
+            100,
+        ),
+        reported(wire, &events(&summary), 100),
+        // Surplus replies expose an unintended automatic continuation.
+        answer(wire, "recovered"),
+        answer(wire, "unintended second continuation"),
+    ];
+    let tmp = support::tempdir();
+    let count = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&count);
+    let peer = Peer::serve(replies.len(), move |n, stream| {
+        served.fetch_add(1, Ordering::SeqCst);
+        stream.write_all(&replies[n]).unwrap();
+    });
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture", "allow_http":true,"policy":allow(),"compact_threshold":100}),
+    );
+    let mut command = lh(tmp.path());
+    command.args(turn("config", "./session", "work"));
+    // SAFETY: only this child changes its limit/signal disposition. On the
+    // supported Darwin/Linux libcs these wrappers make nonallocating syscalls;
+    // no shared Rust state is accessed between fork and exec.
+    // Ignored SIGXFSZ survives exec, so exceeding the limit returns EFBIG
+    // instead of killing the child. Pipes/sockets are not regular files.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if limit.rlim_max < CAP {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            limit.rlim_cur = CAP;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == -1
+                || libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = support::output(&mut command);
+    assert_eq!(output.status.code(), Some(1), "{:?}", output);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "no inference after the write fails"
+    );
+    assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
+
+    let session = tmp.path().join("session");
+    let path = session.join("conversation.jsonl");
+    let persisted = fs::read(&path).unwrap();
+    assert!(persisted.len() < CAP as usize && persisted.ends_with(b"\n"));
+    let log = records(&path);
+    assert_eq!(log.last().unwrap()["type"], "attempt");
+    assert_eq!(log.iter().filter(|r| r["type"] == "attempt").count(), 2);
+    assert_eq!(log.last().unwrap()["usage"]["prompt_tokens"], 100);
+    assert!(log.iter().any(|r| r["message"]["prompt"] == "compact"));
+    assert!(log.iter().any(|r| r["message"]["role"] == "tool"));
+    assert!(
+        !log.iter()
+            .any(|r| r["type"] == "edit" || r["type"] == "done")
+    );
+    let history = ::lh::session::history(&session, &::lh::cancel::Flag::new(false)).unwrap();
+    assert!(
+        history.open && !history.torn,
+        "failed work is not persisted as Done"
+    );
+    assert_eq!(
+        history.messages.last().unwrap().prompt,
+        Some(::lh::conversation::Prompt::Compact)
+    );
+    assert!(!String::from_utf8_lossy(&persisted).contains("summary-that-cannot-be-logged"));
+
+    let output_events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compacted = output_events.iter().find(|e| e["type"] == "compacted");
+    assert!(
+        compacted.is_some(),
+        "a failed write must end compaction activity"
+    );
+    let compacted = compacted.unwrap();
+    assert_eq!(compacted["removed"], 0);
+    assert_eq!(compacted["error"], "IoError");
+    assert!(
+        compacted["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("os error {}", libc::EFBIG)),
+        "{compacted}"
+    );
+    let done = output_events.iter().find(|e| e["type"] == "done").unwrap();
+    assert_eq!(done["error"], "IoError");
+    assert_eq!(done["detail"], compacted["detail"]);
+
+    // Reopening is like an interrupted turn, not an automatic repair or
+    // replay: the written compaction prompt remains, followed by NEW work.
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture", "allow_http":true,"policy":allow()}),
+    );
+    support::succeeded(&run(tmp.path(), "new work"));
+    let requests = peer.stop();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(sent(wire, &requests[1]).last().unwrap().1, COMPACT);
+    let resumed = sent(wire, &requests[2]);
+    assert_eq!(
+        resumed[resumed.len() - 2..],
+        [
+            ("user".into(), COMPACT.into()),
+            ("user".into(), "new work".into())
+        ]
+    );
+    assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
+    let recovered = ::lh::session::history(&session, &::lh::cancel::Flag::new(false)).unwrap();
+    assert!(!recovered.open && !recovered.torn);
+}
+
+#[test]
+fn a_summary_retry_preserves_the_request_frame_and_attempt_accounting() {
+    for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
+        let replies = vec![
+            reported(
+                wire,
+                &stream(wire, Some(json!([call(0, "work", "true")]))),
+                100,
+            ),
+            error_reply("503 Service Unavailable"),
+            answer(wire, "summary after retry"),
+            answer(wire, "continued"),
+        ];
+        let (tmp, peer) = fixture(
+            replies,
+            json!({"wire":wire,"compact_threshold":100,"retry_max":1}),
+        );
+        let output = run(tmp.path(), "work");
+        support::succeeded(&output);
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].body, requests[2].body, "{wire}");
+        assert_prefix_stable(wire, &requests[..2]);
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        let attempts: Vec<_> = log.iter().filter(|r| r["type"] == "attempt").collect();
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|r| r["attempt"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 1, 2, 1]
+        );
+        assert_eq!(attempts[1]["error"], "HttpStatus");
+        assert_eq!(attempts[1]["retry_ms"], 500);
+        assert_eq!(attempts.iter().filter(|r| !r["usage"].is_null()).count(), 3);
+    }
+}
+
+/// A rejected summary must not execute even an allowed call, including one
+/// before an unanswerable approval whose rollback could hide its effects.
+fn rejected_summary_tools(asks: bool) {
+    for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
+        let mut calls = vec![call(
+            0,
+            "summary-effect",
+            "sh -c 'printf side-effect > summary-marker'",
+        )];
+        if asks {
+            calls.push(call(1, "summary-approval", "needs-approval"));
+        }
+        let replies = vec![
+            reported(
+                wire,
+                &stream(wire, Some(json!([call(0, "work", "true")]))),
+                100,
+            ),
+            reported(wire, &stream(wire, Some(json!(calls))), 100),
+            answer(wire, "after rejection"),
+            // A surplus reply lets unintended summary continuation finish,
+            // so execution is diagnosed without waiting for a missing reply.
+            answer(wire, "after old summary"),
+        ];
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+        let output = run(tmp.path(), "work");
+        support::succeeded(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !tmp.path().join("summary-marker").exists(),
+            "{wire}, asks={asks}: {stdout}"
+        );
+        assert!(
+            stdout.contains(r#""type":"compacted","removed":0,"error":"SummaryToolCall""#),
+            "{stdout}"
+        );
+        let log = records(&tmp.path().join("session/conversation.jsonl"));
+        assert_eq!(log.iter().filter(|r| r["type"] == "attempt").count(), 3);
+        assert!(
+            log.iter().any(|r| r["type"] == "edit"),
+            "the prompt is rolled back"
+        );
+        let logged = serde_json::to_string(&log).unwrap();
+        assert!(!logged.contains("summary-effect"));
+        assert!(!logged.contains("summary-approval"));
+        // Request accounting survives even though its unusable reply does not.
+        assert!(
+            log.iter()
+                .filter(|r| r["type"] == "attempt")
+                .all(|r| r["usage"]["prompt_tokens"] == 100)
+        );
+        let mut requests = peer.stop();
+        assert_eq!(requests.len(), 3, "{wire}");
+        let summary = requests.remove(1);
+        assert_eq!(sent(wire, &summary).last().unwrap().1, COMPACT);
+        // Both requests extend the original tool-bearing frame unchanged;
+        // rollback removes only the compaction prompt, not performed work.
+        assert_prefix_stable(wire, &requests);
+        assert!(!String::from_utf8_lossy(&requests[1].body).contains("summary-effect"));
+    }
+}
+
+#[test]
+fn a_compaction_never_executes_a_summary_tool_call() {
+    rejected_summary_tools(false);
+}
+
+#[test]
+fn a_compaction_cannot_hide_an_allowed_effect_before_an_unanswerable_approval() {
+    rejected_summary_tools(true);
+}
+
+#[test]
 fn a_scripted_run_names_its_session_like_the_ui_does() {
     let wire = "chat_completions";
     let (tmp, peer) = fixture(vec![answer(wire, "done")], json!({}));
@@ -3114,6 +4286,116 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
 }
 
 #[test]
+fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_own() {
+    if !has_probe_shell() {
+        return;
+    }
+    let tmp = support::tempdir();
+    for dir in ["parent-work", "changed-work", "child-work"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+    }
+    let send = |name: &str, prompt: &str, id: &str| {
+        json!([
+            agent(
+                0,
+                &format!("send-{id}"),
+                json!({"name":name,"profile":"worker","prompt":prompt})
+            ),
+            agent(1, &format!("wait-{id}"), json!({"wait":[name]})),
+        ])
+    };
+    let lead = Peer::start(vec![
+        response(&chat(Some(send("w", "first child turn", "first")))),
+        response(&chat(None)),
+        response(&chat(Some(send("w", "existing child turn", "existing")))),
+        response(&chat(Some(send("fresh", "new child turn", "fresh")))),
+        response(&chat(None)),
+    ]);
+    let worker = Peer::start(
+        ["first", "existing", "fresh"]
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    response(&chat(Some(json!([call(0, id, "probe")])))),
+                    response(&chat(None)),
+                ]
+            })
+            .collect(),
+    );
+    team(
+        tmp.path(),
+        (&lead, &worker),
+        (
+            json!({"api_key_command":"printf synthetic-lead"}),
+            json!({"api_key_command":"printf synthetic-worker"}),
+        ),
+    );
+    let config_path = tmp.path().join("config");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let inherited = probe_environment("parent-saved");
+    config["environment"] = inherited.clone();
+    config["cwd"] = json!("parent-work");
+    write(&config_path, &config);
+    support::succeeded(&run(tmp.path(), "delegate first"));
+    let parent_path = tmp.path().join("session/conversation.jsonl");
+    let parent_before = fs::read(&parent_path).unwrap();
+    let child_path = tmp.path().join("session/agents/w/conversation.jsonl");
+    let first_child = records(&child_path)[0].clone();
+    assert_eq!(first_child["environment"], inherited);
+    assert_eq!(first_child["cwd"], json!(tmp.path().join("parent-work")));
+    let edited = edited_session_header(&fs::read(&child_path).unwrap(), |header| {
+        header["environment"] = probe_environment("child-saved");
+        header["cwd"] = json!(tmp.path().join("child-work"));
+    });
+    fs::write(&child_path, &edited).unwrap();
+    config["environment"] = probe_environment("changed-config");
+    config["cwd"] = json!("changed-work");
+    for profile in ["lead", "worker"] {
+        config["profiles"][profile]["environment"] = probe_environment(profile);
+        config["profiles"][profile]["cwd"] = json!("changed-work");
+    }
+    write(&config_path, config);
+    support::succeeded(&support::output(
+        lh(tmp.path())
+            .args(turn(
+                "config",
+                "./session",
+                "delegate after config and profile edits",
+            ))
+            .args(["--profile", "lead"]),
+    ));
+    assert!(fs::read(&parent_path).unwrap().starts_with(&parent_before));
+    assert!(fs::read(&child_path).unwrap().starts_with(&edited));
+    let existing = records(&child_path)[0].clone();
+    assert_eq!(existing["environment"], probe_environment("child-saved"));
+    assert_eq!(existing["cwd"], json!(tmp.path().join("child-work")));
+    let fresh = records(&tmp.path().join("session/agents/fresh/conversation.jsonl"));
+    assert_eq!(fresh[0]["environment"], inherited);
+    assert_eq!(fresh[0]["cwd"], json!(tmp.path().join("parent-work")));
+    let lead = lead.stop();
+    let worker = worker.stop();
+    assert_eq!(lead.len(), 5);
+    assert_eq!(worker.len(), 6);
+    for (index, id, name, cwd) in [
+        (1, "first", "parent-saved", "parent-work"),
+        (3, "existing", "child-saved", "child-work"),
+        (5, "fresh", "parent-saved", "parent-work"),
+    ] {
+        let expected = probe_output(name, &tmp.path().join(cwd), "probe");
+        assert_eq!(
+            tool_result(&worker[index], id),
+            format!("exit 0\n\n{expected}")
+        );
+        assert!(worker[index].head.contains("Bearer synthetic-worker"));
+    }
+    assert!(tool_result(&lead[3], "wait-existing").contains("w (worker): done"));
+    assert!(tool_result(&lead[4], "wait-fresh").contains("fresh (worker): done"));
+    assert_prefix_stable("chat_completions", &lead);
+    assert_prefix_stable("chat_completions", &worker[..4]);
+    assert_prefix_stable("chat_completions", &worker[4..]);
+}
+
+#[test]
 fn a_child_whose_endpoint_changed_does_not_start_until_applied() {
     let tmp = support::tempdir();
     let start = json!({"name":"w","profile":"worker","prompt":"look"});
@@ -3178,6 +4460,63 @@ fn a_final_answer_while_children_run_becomes_a_recorded_wait() {
     let lead = lead.finish();
     let answer = tool_result(&lead[2], "lh-wait-1");
     assert!(answer.contains("w (worker): done"), "{answer}");
+    assert_eq!(worker.finish().len(), 2);
+}
+
+#[test]
+fn automatic_compaction_keeps_a_live_child_outside_the_summary() {
+    let tmp = support::tempdir();
+    let start = json!({"name":"w","profile":"worker","prompt":"look"});
+    let lead = Peer::start(vec![
+        reported(
+            "chat_completions",
+            &chat(Some(json!([agent(0, "send", start)]))),
+            100,
+        ),
+        answer("chat_completions", "the summary"),
+        reported("chat_completions", &chat(None), 1),
+        reported("chat_completions", &chat(None), 1),
+    ]);
+    let worker = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "hold", &hold(tmp.path()))])))),
+        response(&chat(None)),
+    ]);
+    team(
+        tmp.path(),
+        (&lead, &worker),
+        (json!({"compact_threshold":100}), json!({})),
+    );
+    let mut parent = spawned(tmp.path(), "delegate");
+    let log = tmp.path().join("session/conversation.jsonl");
+    // Inspect when the parent needs its child's result, before releasing it.
+    // Always release/reap it before asserting the compaction's ordering.
+    let waiting =
+        support::until(|| fs::read_to_string(&log).is_ok_and(|s| s.contains("lh-wait-1")));
+    let before = fs::read_to_string(&log).unwrap_or_default();
+    fs::write(tmp.path().join("go"), "").unwrap();
+    let exit = exited(&mut parent);
+    assert!(waiting, "the parent never waited");
+    assert_eq!(exit, Some(0));
+    let before: Vec<Value> = before
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let edit = before
+        .iter()
+        .position(|r| r["type"] == "edit")
+        .expect("summary finished without waiting for the child");
+    let resume = before
+        .iter()
+        .position(|r| r["message"]["prompt"] == "resume")
+        .unwrap();
+    let wait = before
+        .iter()
+        .position(|r| r["message"]["tool_calls"][0]["id"] == "lh-wait-1")
+        .unwrap();
+    assert!(edit < resume && resume < wait);
+    let lead = lead.finish();
+    assert_eq!(lead.len(), 4);
+    assert!(tool_result(&lead[3], "lh-wait-1").contains("w (worker): done"));
     assert_eq!(worker.finish().len(), 2);
 }
 

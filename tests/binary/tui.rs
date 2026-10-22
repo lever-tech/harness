@@ -459,12 +459,8 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
         let path = session_path(tmp.path());
         match action {
             "ctrl-c" | "esc" => {
-                // Cancelling needs no guard delay; Esc takes two presses.
-                tui.send(if action == "esc" {
-                    b"\x1b\x1b"
-                } else {
-                    b"\x03"
-                });
+                // Cancelling an approval needs no guard delay; one Esc suffices.
+                tui.send(if action == "esc" { b"\x1b" } else { b"\x03" });
                 tui.until("cancelled · ");
                 tui.idle();
                 tui.quit();

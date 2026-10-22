@@ -1,7 +1,7 @@
 //! Token counts as providers report them, their totals, and a local cost
 //! estimate. Never a bill.
-use crate::config::Int;
 use crate::error::{Error, Result};
+use crate::json::Int;
 use crate::wire::CacheTtl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

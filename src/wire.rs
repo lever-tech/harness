@@ -1261,6 +1261,193 @@ mod tests {
         });
     }
     #[test]
+    fn tool_history_with_viewed_media_projects_across_all_wires() {
+        fuzz(50, |rng| {
+            let mut reply = reply(rng);
+            if reply.calls.is_empty() {
+                reply
+                    .calls
+                    .push(("call_0".into(), vec![r#"{"command":"true"}"#.into()]));
+            }
+            let reasoning = reply.reasoning.concat();
+            for origin in [
+                Wire::ChatCompletions,
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages,
+            ] {
+                let stream = match origin {
+                    Wire::ChatCompletions => chat(rng, &reply),
+                    Wire::OpenaiResponses => responses(rng, &reply),
+                    Wire::AnthropicMessages => anthropic(rng, &reply),
+                };
+                let mut history = vec![
+                    Message::text(Role::System, "rules".into()),
+                    Message::text(Role::User, "go".into()),
+                ];
+                let first = send_a(origin, &history);
+                let mut message = decoded(origin, &stream);
+                if message.provider_state.is_some() {
+                    record(&mut message, &first);
+                }
+                history.push(message);
+                for (index, (id, _)) in reply.calls.iter().enumerate() {
+                    let mut result =
+                        Message::tool(id.clone(), ToolResult::new(Status::Exited), "out".into());
+                    if index == 0 {
+                        result.files.push(crate::media::Media {
+                            kind: crate::media::Kind::Png,
+                            bytes: 3,
+                            width: 1,
+                            height: 1,
+                            sha256: "b".repeat(64),
+                            name: None,
+                        });
+                    }
+                    history.push(result);
+                }
+                history.push(Message::text(Role::User, "more".into()));
+                for target in [
+                    Wire::ChatCompletions,
+                    Wire::OpenaiResponses,
+                    Wire::AnthropicMessages,
+                ] {
+                    let mut urls = Urls::default();
+                    urls.insert("b".repeat(64), "data:image/png;base64,AAAA".into());
+                    let sent = target
+                        .request(
+                            &Target {
+                                endpoint: "https://a",
+                                model: "m",
+                                max_tokens: Some(64),
+                                effort: None,
+                                cache_key: "key",
+                                cache_ttl: CacheTtl::OneHour,
+                                reasoning: Reasoning::Text,
+                            },
+                            Vec::new(),
+                            &history,
+                            &mut urls,
+                        )
+                        .unwrap();
+                    let body = &sent.body;
+                    let (uses, results): (Vec<&str>, Vec<&str>) = match target {
+                        Wire::ChatCompletions => {
+                            let messages = body["messages"].as_array().unwrap();
+                            (
+                                messages
+                                    .iter()
+                                    .filter_map(|m| m["tool_calls"].as_array())
+                                    .flatten()
+                                    .map(|call| call["id"].as_str().unwrap())
+                                    .collect(),
+                                messages
+                                    .iter()
+                                    .filter_map(|m| m["tool_call_id"].as_str())
+                                    .collect(),
+                            )
+                        }
+                        Wire::OpenaiResponses => {
+                            let input = body["input"].as_array().unwrap();
+                            (
+                                input
+                                    .iter()
+                                    .filter(|item| item["type"] == "function_call")
+                                    .map(|item| item["call_id"].as_str().unwrap())
+                                    .collect(),
+                                input
+                                    .iter()
+                                    .filter(|item| item["type"] == "function_call_output")
+                                    .map(|item| item["call_id"].as_str().unwrap())
+                                    .collect(),
+                            )
+                        }
+                        Wire::AnthropicMessages => {
+                            let blocks: Vec<_> = body["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .flat_map(|m| m["content"].as_array().unwrap())
+                                .collect();
+                            (
+                                blocks
+                                    .iter()
+                                    .filter(|block| block["type"] == "tool_use")
+                                    .map(|block| block["id"].as_str().unwrap())
+                                    .collect(),
+                                blocks
+                                    .iter()
+                                    .filter(|block| block["type"] == "tool_result")
+                                    .map(|block| block["tool_use_id"].as_str().unwrap())
+                                    .collect(),
+                            )
+                        }
+                    };
+                    assert_eq!(uses, results, "{origin:?} -> {target:?}");
+                    assert_eq!(uses.len(), reply.calls.len());
+                    match target {
+                        Wire::ChatCompletions => {
+                            let messages = body["messages"].as_array().unwrap();
+                            let last_result =
+                                messages.iter().rposition(|m| m["role"] == "tool").unwrap();
+                            let viewed = &messages[last_result + 1];
+                            assert_eq!(viewed["role"], "user");
+                            let parts = viewed["content"].as_array().unwrap();
+                            assert_eq!(parts.len(), 2);
+                            assert_eq!(parts[0]["type"], "text");
+                            assert!(parts[0]["text"].as_str().unwrap().contains(uses[0]));
+                            assert_eq!(parts[1]["type"], "image_url");
+                            assert_eq!(messages[last_result + 2]["content"], "more");
+                        }
+                        Wire::OpenaiResponses => {
+                            let output = body["input"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|item| item["type"] == "function_call_output")
+                                .unwrap();
+                            assert_eq!(output["call_id"], uses[0]);
+                            let parts = output["output"].as_array().unwrap();
+                            assert_eq!(parts.len(), 2);
+                            assert_eq!(parts[0], json!({"type":"input_text","text":"out"}));
+                            assert_eq!(parts[1]["type"], "input_image");
+                        }
+                        Wire::AnthropicMessages => {
+                            let blocks = body["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|m| m["content"].as_array())
+                                .find(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+                                .unwrap();
+                            let count = uses.len();
+                            assert_eq!(blocks.len(), count + 2);
+                            assert!(blocks[..count].iter().all(|b| b["type"] == "tool_result"));
+                            assert_eq!(blocks[count]["type"], "text");
+                            assert!(blocks[count]["text"].as_str().unwrap().contains(uses[0]));
+                            assert_eq!(blocks[count + 1]["type"], "image");
+                        }
+                    }
+                    let encoded = body.to_string();
+                    assert!(
+                        encoded.contains("image/png") && encoded.contains("AAAA"),
+                        "{origin:?} -> {target:?}"
+                    );
+                    let omitted = origin != target
+                        && match target {
+                            Wire::ChatCompletions => reply.hidden && reasoning.is_empty(),
+                            _ => reply.hidden || !reasoning.is_empty(),
+                        };
+                    assert_eq!(
+                        sent.unsent,
+                        usize::from(omitted),
+                        "{origin:?} -> {target:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
     fn random_chat_replies_decode_whole_from_any_pieces() {
         fuzz(500, |rng| {
             let reply = reply(rng);
