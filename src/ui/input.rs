@@ -78,17 +78,24 @@ impl Decoder {
         // A mark may start in the last bytes searched.
         let from = self.searched.saturating_sub(PASTE_END.len() - 1);
         let Some(at) = find(&self.bytes[from..], PASTE_END).map(|at| from + at) else {
-            if self.bytes.len() > PASTE_LIMIT {
+            // Trailing bytes may start the end mark or be payload; defer
+            // counting them until more arrives.
+            let pending = (1..PASTE_END.len())
+                .rev()
+                .find(|&len| self.bytes.ends_with(&PASTE_END[..len]))
+                .unwrap_or(0);
+            if self.dropping || self.bytes.len() - pending > PASTE_LIMIT {
                 self.dropping = true;
-                self.bytes.drain(..self.bytes.len() - (PASTE_END.len() - 1));
+                let discard = self.bytes.len().saturating_sub(PASTE_END.len() - 1);
+                self.bytes.drain(..discard);
             }
-            debug_assert!(self.bytes.len() <= PASTE_LIMIT);
+            debug_assert!(self.bytes.len() < PASTE_LIMIT + PASTE_END.len());
             self.searched = self.bytes.len();
             return None;
         };
         self.searched = 0;
         self.pasting = false;
-        let text = (!std::mem::take(&mut self.dropping))
+        let text = (!std::mem::take(&mut self.dropping) && at <= PASTE_LIMIT)
             .then(|| String::from_utf8_lossy(&self.bytes[..at]).into_owned());
         self.bytes.drain(..at + PASTE_END.len());
         Some(Input::Paste(text))
@@ -425,6 +432,84 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_paste_completed_in_one_read_is_dropped() {
+        let bytes = [
+            &b"\x1b[200~"[..],
+            &vec![b'x'; PASTE_LIMIT + 1],
+            PASTE_END,
+            b"a\x1b[200~b\x1b[201~",
+        ]
+        .concat();
+        let mut decoder = Decoder::default();
+        let mut got = Vec::new();
+        // The last read contains the payload overflow and its terminator,
+        // regardless of the limit's alignment with the read size.
+        let final_read = b"\x1b[200~".len() + PASTE_LIMIT;
+        for piece in bytes[..final_read]
+            .chunks(4096)
+            .chain([&bytes[final_read..]])
+        {
+            decoder.push(piece);
+            got.extend(std::iter::from_fn(|| decoder.next(false)));
+        }
+        assert!(matches!(got.first(), Some(Input::Paste(None))));
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1], Input::Key(Key::new(Code::Char('a'))));
+        assert_eq!(got[2], Input::Paste(Some("b".into())));
+    }
+
+    #[test]
+    fn the_paste_limit_counts_payload_not_a_split_terminator() {
+        for length in [PASTE_LIMIT - 1, PASTE_LIMIT, PASTE_LIMIT + 1] {
+            let bytes = [&b"\x1b[200~"[..], &vec![b'x'; length], PASTE_END].concat();
+            for split in 0..=PASTE_END.len() {
+                let mut decoder = Decoder::default();
+                let mut got = Vec::new();
+                let cut = bytes.len() - (PASTE_END.len() - split);
+                for piece in bytes[..cut].chunks(4096).chain([&bytes[cut..]]) {
+                    decoder.push(piece);
+                    got.extend(std::iter::from_fn(|| decoder.next(false)));
+                    assert!(decoder.bytes.len() < PASTE_LIMIT + PASTE_END.len());
+                }
+                assert_eq!(got.len(), 1, "payload {length}, terminator split {split}");
+                match &got[0] {
+                    Input::Paste(Some(text)) if length <= PASTE_LIMIT => {
+                        assert_eq!(text.len(), length);
+                        assert!(text.bytes().all(|ch| ch == b'x'));
+                    }
+                    Input::Paste(None) if length > PASTE_LIMIT => {}
+                    _ => panic!("wrong paste result: payload {length}, terminator split {split}"),
+                }
+                assert!(!decoder.pasting);
+                assert!(decoder.bytes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_disproved_terminator_prefix_counts_as_payload() {
+        let mut decoder = Decoder::default();
+        decoder.push(b"\x1b[200~");
+        decoder.push(&vec![b'x'; PASTE_LIMIT]);
+        assert_eq!(decoder.next(false), None);
+        decoder.push(&PASTE_END[..PASTE_END.len() - 1]);
+        assert_eq!(decoder.next(false), None);
+        assert!(!decoder.dropping, "the suffix could still be framing");
+        assert_eq!(decoder.bytes.len(), PASTE_LIMIT + PASTE_END.len() - 1);
+        decoder.push(b"x");
+        assert_eq!(decoder.next(false), None);
+        assert!(decoder.dropping, "the suffix was actually payload");
+        assert!(decoder.bytes.len() < PASTE_END.len());
+        decoder.push(PASTE_END);
+        decoder.push(b"q");
+        assert_eq!(decoder.next(false), Some(Input::Paste(None)));
+        assert_eq!(
+            decoder.next(false),
+            Some(Input::Key(Key::new(Code::Char('q'))))
+        );
+    }
+
+    #[test]
     fn a_paste_over_the_limit_is_dropped_whole() {
         let mut decoder = Decoder::default();
         decoder.push(b"\x1b[200~");
@@ -536,7 +621,7 @@ mod tests {
             let end = rng.chance(5);
             inputs.extend(std::iter::from_fn(|| decoder.next(end)));
             let limit = if decoder.pasting {
-                PASTE_LIMIT
+                PASTE_LIMIT + PASTE_END.len() - 1
             } else {
                 SEQUENCE_LIMIT
             };

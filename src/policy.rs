@@ -423,7 +423,7 @@ mod tests {
         let decided = policy.shell.decide(command);
         (Rules::verdict(decided).to_string(), decided.map(|(n, _)| n))
     }
-    /// The README's safe argument class, as a regex.
+    /// USAGE.md's safe argument class, as a regex.
     const SAFE: &str = r"( [^;&|<>$`()\n]*)?";
     /// `regex` as a JSON key.
     fn key(regex: &str) -> String {
@@ -561,7 +561,7 @@ mod tests {
         let big = |_| "a{1000}{1000}".to_owned();
         let error = rules(1, &big).unwrap_err();
         assert!(error.to_string().contains("InvalidRule"), "{error}");
-        // The README's safe argument class fits, many times over.
+        // USAGE.md's safe argument class fits, many times over.
         let safe = |n| format!("(git|ls|rg|cat|head|tail|wc|grep|x{n}){SAFE}");
         assert!(rules(RULES, &safe).is_ok());
     }

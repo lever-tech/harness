@@ -153,10 +153,11 @@ impl Fault {
                 };
                 bytes[..stop].to_vec()
             }
-            // Chat has no empty reply: one that ends before any output.
-            Empty if chat => response(&events(&[
-                json!({"choices":[{"index":0,"delta":{"role":"assistant"}}]}),
-            ])),
+            Empty if chat => response(
+                &(events(&[
+                    json!({"choices":[{"index":0,"delta":{"role":"assistant","content":" ","reasoning":"not an answer"},"finish_reason":"stop"}]}),
+                ]) + "data: [DONE]\n\n"),
+            ),
             Empty if claude => response(&named(&[
                 started,
                 stop("end_turn"),
@@ -222,7 +223,7 @@ struct Expected<'a> {
 /// 500 ms doubling to at most 8 s, or the provider's longer wait if that is
 /// within 8 s; the first 401 repeats it at once with a new key, and a
 /// call starts a new request with its own retries.
-fn predict(faults: &[Fault], wire: &str, retry_max: u64) -> (Vec<Expected<'static>>, i32) {
+fn predict(faults: &[Fault], retry_max: u64) -> (Vec<Expected<'static>>, i32) {
     let (base, ceiling) = (500, 8_000);
     let (mut retries, mut renewed, mut key) = (0, false, 0);
     let mut attempts = Vec::new();
@@ -242,9 +243,6 @@ fn predict(faults: &[Fault], wire: &str, retry_max: u64) -> (Vec<Expected<'stati
                 (Some(status), Some(Some(error)), retryable)
             }
             Drop | Cut | Stall => (None, None, true),
-            Empty if wire == "chat_completions" => {
-                (Some(200), Some(Some("IncompleteStream")), true)
-            }
             Empty => (Some(200), Some(Some("EmptyResponse")), true),
             BadCalls => (Some(200), None, true),
             Streamed => (Some(200), Some(Some("ProviderError")), true),
@@ -320,7 +318,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 }
             })
             .collect();
-        let (expected, code) = predict(&faults, wire, retry_max);
+        let (expected, code) = predict(&faults, retry_max);
         let count = expected.len();
         // One more request: the next run, which continues the session.
         faults[count] = Answer;

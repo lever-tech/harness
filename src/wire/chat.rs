@@ -73,6 +73,9 @@ impl Decode for Decoder {
             return Err(Error::new("InvalidToolCall"));
         }
         conversation::validate_calls(&message.tool_calls)?;
+        if self.content.trim().is_empty() && message.tool_calls.is_empty() {
+            return Err(Error::new("EmptyResponse"));
+        }
         Ok(ModelResult {
             message,
             usage: self.usage,
@@ -313,7 +316,19 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
     let Some(delta) = value.get("delta").filter(|v| v.is_object()) else {
         return Ok(false);
     };
-    if present(delta, "tool_calls").is_some()
+    let reasoning = ["reasoning", "reasoning_content", "reasoning_details"]
+        .iter()
+        .any(|key| {
+            present(delta, key).is_some_and(|value| match value {
+                Value::String(text) => !text.is_empty(),
+                Value::Array(items) => !items.is_empty(),
+                _ => true,
+            })
+        });
+    if reasoning
+        || present(delta, "refusal").is_some()
+        || present(delta, "function_call").is_some()
+        || present(delta, "tool_calls").is_some()
         || delta
             .get("content")
             .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
@@ -845,12 +860,12 @@ mod tests {
         let history = [
             Message::text(Role::User, "look".into()),
             thought,
+            calls,
             Message::tool(
                 "c".into(),
                 conversation::ToolResult::new(conversation::Status::Exited),
                 "out".into(),
             ),
-            calls,
             Message::text(Role::User, "go on".into()),
         ];
         let body = |reasoning: Reasoning| {
@@ -870,14 +885,14 @@ mod tests {
         let messages = content["messages"].as_array().unwrap();
         assert_eq!(messages[1]["reasoning_content"], "half");
         assert!(messages[1].get("reasoning").is_none());
-        assert_eq!(messages[3]["reasoning_content"], "");
+        assert_eq!(messages[2]["reasoning_content"], "");
         // Every other backend gets the field it streams, and only when there
         // is thinking to replay.
         let text = body(Reasoning::Text);
         let messages = text["messages"].as_array().unwrap();
         assert_eq!(messages[1]["reasoning"], "half");
         assert!(messages[1].get("reasoning_content").is_none());
-        assert!(messages[3].get("reasoning").is_none());
+        assert!(messages[2].get("reasoning").is_none());
         // Nothing else in the request moves: only the reasoning field differs.
         let (mut before, mut after) = (content.clone(), text.clone());
         for body in [&mut before, &mut after] {
@@ -1213,13 +1228,61 @@ mod tests {
         );
     }
     #[test]
-    fn content_after_terminal_event_is_rejected() {
-        let stream = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let mut d = Decoder::default();
-        assert!(feed(&mut d, stream.as_bytes(), 64).is_err());
+    fn output_after_terminal_event_is_rejected_but_empty_accounting_is_kept() {
+        let cases = [
+            (json!({"content":"b"}), false),
+            (json!({"tool_calls":[]}), false),
+            (json!({"reasoning":"late thought"}), false),
+            (json!({"reasoning_content":"late thought"}), false),
+            (
+                json!({"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque","index":0}]}),
+                false,
+            ),
+            (json!({"refusal":"no"}), false),
+            (
+                json!({"function_call":{"name":"shell","arguments":"{}"}}),
+                false,
+            ),
+            (json!({"content":"","role":"assistant"}), true),
+            (json!({"content":null}), true),
+            (json!({"refusal":null,"function_call":null}), true),
+            (
+                json!({"reasoning":null,"reasoning_content":null,"reasoning_details":null}),
+                true,
+            ),
+            (
+                json!({"reasoning":"","reasoning_content":"","reasoning_details":[]}),
+                true,
+            ),
+        ];
+        for (delta, accepted) in cases {
+            let terminal =
+                json!({"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]});
+            let accounting = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"stop","native_finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}});
+            let stream = format!("data: {terminal}\n\ndata: {accounting}\n\ndata: [DONE]\n\n");
+            let mut decoder = Decoder::default();
+            let result = feed(&mut decoder, stream.as_bytes(), 64);
+            if accepted {
+                result.unwrap();
+                let result = decoder.result().unwrap();
+                assert_eq!(result.message.content.as_deref(), Some("a"));
+                assert_eq!(result.usage.unwrap().prompt_tokens, 5);
+            } else {
+                assert_eq!(result.unwrap_err().name(), "InvalidStream", "{delta}");
+            }
+        }
+    }
+
+    #[test]
+    fn blank_completed_replies_are_empty_even_with_reasoning() {
+        for text in ["", " \n"] {
+            for reasoning in ["", "only thinking"] {
+                let chunk = json!({"choices":[{"index":0,"delta":{"content":text,"reasoning":reasoning},"finish_reason":"stop"}]});
+                let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let mut decoder = Decoder::default();
+                feed(&mut decoder, stream.as_bytes(), 64).unwrap();
+                assert_eq!(decoder.result().unwrap_err().name(), "EmptyResponse");
+            }
+        }
     }
 }

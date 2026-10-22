@@ -406,7 +406,7 @@ fn validate(m: &Manifest) -> Result<()> {
     let mut paths = BTreeSet::new();
     for (id, log) in m.logs.iter().enumerate() {
         if id != log.id
-            || log.version != 9
+            || log.version != lh::session::VERSION
             || log.sources.is_empty()
             || log.sources.len() > crate::ENTRIES
             || log.cutoff_bytes == 0

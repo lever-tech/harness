@@ -59,6 +59,16 @@ impl Decode for Decoder {
         // unlike a semantically incomplete response, so a retry before any
         // output is safe.
         let (message, replaced) = self.reply.clone().ok_or(Error::new("IncompleteStream"))?;
+        // Fresh replies must answer or call a tool. Replay assembly keeps the
+        // historical rule so already-recorded whitespace answers still load.
+        if message
+            .content
+            .as_deref()
+            .is_some_and(|text| text.trim().is_empty())
+            && message.tool_calls.is_empty()
+        {
+            return Err(Error::new("EmptyResponse"));
+        }
         Ok(ModelResult {
             message,
             usage: self.usage,
@@ -722,6 +732,15 @@ mod tests {
                 created.clone(),
                 json!({"type":"response.completed","response":{"id":"r","output":[]}}),
             ]))
+            .unwrap_err()
+            .name(),
+            "EmptyResponse"
+        );
+        assert_eq!(
+            reply(&complete(
+                "completed",
+                json!([{"type":"output_text","text":" \n"}])
+            ))
             .unwrap_err()
             .name(),
             "EmptyResponse"

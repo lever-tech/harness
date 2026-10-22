@@ -331,7 +331,10 @@ mod tests {
             chain("enter"),
             [once(Bound::ListPick), once(Bound::PromptSend)]
         );
-        assert!(chain("shift+enter").is_empty(), "a newline stays fixed");
+        assert!(
+            chain("shift+enter").is_empty(),
+            "shift+enter has no default binding"
+        );
     }
 
     #[test]

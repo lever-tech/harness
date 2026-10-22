@@ -259,7 +259,7 @@ impl State {
                         self.note(&format!("compacted: {messages} removed"));
                     }
                     Some(error) => {
-                        self.alert(&format!("compaction failed: {error}; nothing changed"));
+                        self.alert(&format!("compaction failed: {error}"));
                         if let Some(detail) = &failure.detail {
                             self.note(detail);
                         }

@@ -3,7 +3,7 @@
 //! profile's model, policy and MCP servers, in the parent's directory. A
 //! message returns at once; `wait` reads how they stand from their logs, so
 //! a child the user drives from another window reads the same.
-use super::{AgentCall, Approve, Ask, Outcome, Request, Sink, Task, Turn};
+use super::{AgentCall, Approve, Ask, Request, Sink, Task, Turn};
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
@@ -15,7 +15,7 @@ use crate::{
     executor::Run,
     file::Open,
     mcp::Servers,
-    session::{self, History, Record},
+    session::{self, History, Outcome, Record},
 };
 use std::{
     collections::HashMap,
@@ -371,6 +371,7 @@ impl Turn<'_, '_> {
             Ok(Some(cfg)) => same_endpoint(&path, cfg),
             Ok(None) => crate::config::Config::load(config, Some(profile)).map(|mut cfg| {
                 cfg.cwd.clone_from(&self.cwd);
+                cfg.file.environment.clone_from(&self.environment);
                 cfg
             }),
             Err(error) => Err(error),
@@ -480,7 +481,7 @@ impl Turn<'_, '_> {
             Err(error) => return Ok(format!("{head}: unreadable: {error}")),
         };
         let busy = here || session::busy(&path);
-        let reopen = crate::ui::quote(&session::argument(self.sink.sessions, &path));
+        let reopen = crate::text::shell_word(&session::argument(self.sink.sessions, &path));
         let state = match (&history.ended, self.agents.failed.get(name)) {
             _ if here => "running".into(),
             _ if busy => "running in another window".into(),

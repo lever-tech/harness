@@ -77,7 +77,7 @@ impl Turn<'_, '_> {
         let (mcp, agent) = (offered("mcp").is_some(), offered("agent").is_some());
         match call.tool(view, mcp, agent)? {
             Tool::Shell(args) => {
-                let environment = &cfg.file.environment;
+                let environment = &self.environment;
                 // A leading dash would be an option of the environment's own,
                 // unless its argv ends in `--`.
                 if args.command.starts_with('-') && !environment.takes_dash() {

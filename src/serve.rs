@@ -9,7 +9,7 @@ mod hub;
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
-    config::{self, Config},
+    config::Config,
     conversation::{self, AgentAction, PROMPT_LIMIT},
     error::{Error, Result},
     file, json,
@@ -571,7 +571,7 @@ fn new(serve: &mut Serve, name: Option<String>) -> Result<bool> {
     serve.idle()?;
     if name
         .as_deref()
-        .is_some_and(|name| !config::valid_name(name))
+        .is_some_and(|name| !crate::text::valid_label(name))
     {
         return Err(Error::new("InvalidName"));
     }
@@ -589,7 +589,7 @@ fn new(serve: &mut Serve, name: Option<String>) -> Result<bool> {
 fn name(serve: &mut Serve, name: Option<String>) -> Result<bool> {
     if name
         .as_deref()
-        .is_some_and(|name| !config::valid_name(name))
+        .is_some_and(|name| !crate::text::valid_label(name))
     {
         return Err(Error::new("InvalidName"));
     }
@@ -1168,6 +1168,7 @@ mod tests {
         log.start(
             session::Header {
                 cwd: tmp.path().into(),
+                environment: cfg.file.environment.clone(),
                 created_ms: 0,
             },
             turn::frame(&cfg, &[]),
@@ -1234,7 +1235,7 @@ mod tests {
         serve.busy = true;
         serve.hub.finish(
             Finished {
-                result: Ok(turn::Outcome::Completed),
+                result: Ok(session::Outcome::Completed),
                 seen: None,
             },
             Some(br#"{"type":"done"}"#),

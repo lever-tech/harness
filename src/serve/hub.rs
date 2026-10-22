@@ -6,8 +6,8 @@ use crate::{
     clock::Clock,
     error::Result,
     policy::Approval,
-    session::Record,
-    turn::{Event, Outcome},
+    session::{Outcome, Record},
+    turn::Event,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-/// Payload bytes kept for a client that reconnects; older frames fall out, so
+/// SSE frame bytes kept for a client that reconnects; older frames fall out, so
 /// a client that was away a long time reads the rest and misses the first.
 const KEEP: usize = 4 * 1024 * 1024;
 /// How long a reader waits for the next event before it looks again.
@@ -49,6 +49,8 @@ struct Frame {
 #[derive(Default)]
 struct State {
     frames: VecDeque<Frame>,
+    /// Bytes of the retained SSE frames, including their framing.
+    kept: usize,
     /// The payload offset the last frame ends at: what a client resumes from.
     end: u64,
     /// The log length the newest record a client read ended at: the view
@@ -213,6 +215,7 @@ impl Hub {
     pub fn clear(&self) {
         let mut state = self.lock();
         state.frames.clear();
+        state.kept = 0;
         // What a client read was the log left behind.
         state.delivered = None;
         // The turn that ended belongs to the session left behind.
@@ -232,17 +235,15 @@ impl State {
         let mut bytes = format!("id: {}\ndata: ", self.end).into_bytes();
         bytes.extend_from_slice(json);
         bytes.extend_from_slice(b"\n\n");
+        self.kept += bytes.len();
         self.frames.push_back(Frame {
             end: self.end,
             bytes,
             log,
         });
-        let mut kept = (self.frames.iter())
-            .map(|frame| frame.bytes.len())
-            .sum::<usize>();
-        while kept > KEEP && self.frames.len() > 1 {
+        while self.kept > KEEP && self.frames.len() > 1 {
             let gone = self.frames.pop_front().expect("one frame");
-            kept -= gone.bytes.len();
+            self.kept -= gone.bytes.len();
         }
     }
 }
@@ -251,6 +252,60 @@ impl State {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn retained_bytes_include_framing_at_the_exact_limit() {
+        let mut state = State::default();
+        // Seven offset digits plus "id: ", "\ndata: " and "\n\n".
+        let payload = vec![b'x'; KEEP - 20];
+        state.push(&payload, None);
+        assert_eq!(state.kept, KEEP);
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.kept, state.frames[0].bytes.len());
+        state.push(b"{}", None);
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.kept, state.frames[0].bytes.len());
+        assert_eq!(state.kept, 22);
+    }
+
+    #[test]
+    fn eviction_keeps_one_oversized_frame_and_accounts_for_every_removal() {
+        let mut state = State::default();
+        for _ in 0..3 {
+            state.push(b"{}", None);
+        }
+        state.push(&vec![b'x'; KEEP + 1], None);
+        assert_eq!(state.frames.len(), 1);
+        assert!(state.kept > KEEP);
+        assert_eq!(state.kept, state.frames[0].bytes.len());
+        state.push(b"{}", None);
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.kept, state.frames[0].bytes.len());
+        assert!(state.kept < KEEP);
+    }
+
+    #[test]
+    fn clearing_frames_resets_retained_bytes_but_not_offsets() {
+        let hub = Hub::new(Clock::test(None));
+        hub.push(&Event::Note {
+            content: "before".into(),
+        })
+        .unwrap();
+        let before = hub.lock().end;
+        assert!(hub.lock().kept > 0);
+        hub.clear();
+        assert_eq!(hub.lock().kept, 0);
+        assert!(hub.lock().frames.is_empty());
+        assert_eq!(hub.lock().end, before);
+        hub.push(&Event::Note {
+            content: "after".into(),
+        })
+        .unwrap();
+        let state = hub.lock();
+        assert_eq!(state.frames.len(), 1);
+        assert_eq!(state.kept, state.frames[0].bytes.len());
+        assert!(state.end > before);
+    }
 
     #[test]
     fn a_cancelled_approval_leaves_no_waiter() {

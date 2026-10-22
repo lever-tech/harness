@@ -18,7 +18,7 @@ pub use terminal::require_terminal;
 use crate::{
     cancel,
     clock::Clock,
-    config::{self, Colors, Config, Paths},
+    config::{Colors, Config, Paths},
     error::{Error, Result, home},
     executor,
     file::{self, Directory},
@@ -254,15 +254,6 @@ fn noted(note: String, cache: Option<String>) -> String {
         None => note,
     }
 }
-/// Quote a word for a POSIX shell unless it is plainly safe.
-pub(crate) fn quote(word: &str) -> String {
-    let plain = |ch: char| ch.is_ascii_alphanumeric() || "/._-+=:@,".contains(ch);
-    if !word.is_empty() && word.chars().all(plain) {
-        word.into()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
 
 impl<'a> Ui<'a> {
     fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
@@ -300,10 +291,10 @@ impl<'a> Ui<'a> {
         let mut words = vec!["lh".to_owned()];
         if self.config_path != default_config {
             let config = self.config_path.to_string_lossy();
-            words.push(format!("--config {}", quote(&config)));
+            words.push(format!("--config {}", crate::text::shell_word(&config)));
         }
         let session = session::argument(Some(self.sessions), &self.path);
-        words.push(format!("--session {}", quote(&session)));
+        words.push(format!("--session {}", crate::text::shell_word(&session)));
         words.join(" ")
     }
     /// The config's colors as this terminal draws them.
@@ -693,7 +684,7 @@ impl<'a> Ui<'a> {
     /// conversation. Before the session exists it waits for the first turn.
     fn set_name(&mut self, name: Option<&str>) -> Result<()> {
         if let Some(name) = name
-            && !config::valid_name(name)
+            && !crate::text::valid_label(name)
         {
             return Err(Error::new("InvalidName"));
         }
@@ -756,6 +747,7 @@ impl<'a> Ui<'a> {
             &frame,
             turn::rates(&self.cfg, &frame.model),
             &self.path,
+            &self.cfg.profile.media,
         )
     }
     /// This view wrote `range` of the log: following does not show it again.
@@ -1087,7 +1079,7 @@ impl<'a> Ui<'a> {
     fn new_session(&mut self, name: Option<String>) -> Result<()> {
         if name
             .as_deref()
-            .is_some_and(|name| !config::valid_name(name))
+            .is_some_and(|name| !crate::text::valid_label(name))
         {
             return Err(Error::new("InvalidName"));
         }
@@ -1249,12 +1241,6 @@ impl<'a> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn resume_words_are_quoted_for_the_shell() {
-        assert_eq!(super::quote("/tmp/s-1_a.b"), "/tmp/s-1_a.b");
-        assert_eq!(super::quote("my dir/it's"), r"'my dir/it'\''s'");
-        assert_eq!(super::quote(""), "''");
-    }
     /// A PNG of 2x1 pixels, as far as lh checks one.
     fn png() -> Vec<u8> {
         let chunk = |kind: &[u8], data: &[u8]| {
@@ -1595,7 +1581,7 @@ mod tests {
         b.shown();
         // Claude takes reasoning only with its own seal: the chat one is left out.
         let note = "changes endpoint, wire, model, effort, max_tokens, cache_ttl; \
-                    re-reads ~1000 tokens; drops reasoning";
+                    re-reads ~1000 tokens; leaves out reasoning from 1 reply";
         let listed = a.list("/profile");
         assert_eq!(listed[1], format!("    claude   claude · {note}"));
         assert_eq!(a.state.question(), None);
@@ -2189,6 +2175,142 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_compaction_rejects_tools_and_returns_to_idle() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("first"), calls("true"), text("later")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("first");
+        let shown = ui.enter("/compact");
+        assert!(shown.contains("SummaryToolCall"), "{shown}");
+        assert!(ui.state.activity.is_none());
+        let records = log(&ui.path);
+        assert!(!records.iter().any(|r| r["type"] == "policy"));
+        assert!(records.iter().all(|r| {
+            r["message"]["tool_calls"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        }));
+        ui.enter("new work");
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 3);
+        assert!(body(&requests[2]).contains("new work"));
+        assert!(!body(&requests[2]).contains("Replace the conversation above"));
+    }
+
+    #[test]
+    fn an_explicit_compaction_delivers_queued_work_only_after_the_summary() {
+        let tmp = tempdir();
+        let (arrived, arrivals) = mpsc::channel();
+        let (go, gate) = mpsc::channel();
+        let replies = [text("first"), text("summary"), text("continued")];
+        let peer = Peer::serve(3, move |n, stream| {
+            if n == 1 {
+                arrived.send(()).unwrap();
+                gate.recv_timeout(HANG).unwrap();
+            }
+            let _ = std::io::Write::write_all(stream, &replies[n]);
+        });
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("first");
+        ui.key("/compact");
+        ui.pump(|_| arrivals.try_recv().ok());
+        ui.key("continue explicitly\nkeep the second line");
+        go.send(()).unwrap();
+        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        assert!(ui.state.activity.is_none());
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 3);
+        assert!(!body(&requests[1]).contains("continue explicitly"));
+        assert!(body(&requests[2]).contains("continue explicitly\\nkeep the second line"));
+        assert!(!body(&requests[2]).contains("\"content\":\"first\""));
+        let records = log(&ui.path);
+        let edit = records.iter().position(|r| r["type"] == "edit").unwrap();
+        let queued = records
+            .iter()
+            .position(|r| r["message"]["content"] == "continue explicitly\nkeep the second line")
+            .unwrap();
+        assert!(edit < queued);
+        assert!(!records.iter().any(|r| r["message"]["prompt"] == "resume"));
+    }
+
+    #[test]
+    fn automatic_midturn_compaction_resumes_before_delivering_queued_work() {
+        let tmp = tempdir();
+        let (arrived, arrivals) = mpsc::channel();
+        let (go, gate) = mpsc::channel();
+        let replies = [calls("true"), text("summary"), text("continued")];
+        let peer = Peer::serve(3, move |n, stream| {
+            if n == 1 {
+                arrived.send(()).unwrap();
+                gate.recv_timeout(HANG).unwrap();
+            }
+            let _ = std::io::Write::write_all(stream, &replies[n]);
+        });
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({"compact_threshold":2}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.key("first");
+        ui.pump(|_| arrivals.try_recv().ok());
+        ui.key("queued work\nsecond line");
+        go.send(()).unwrap();
+        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        assert!(ui.state.activity.is_none());
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 3);
+        assert!(!body(&requests[1]).contains("queued work"));
+        let sent: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        let messages = sent["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2]["content"], "summary");
+        assert_eq!(messages[3]["content"], include_str!("prompts/resume.md"));
+        assert_eq!(messages[4]["content"], "queued work\nsecond line");
+        let records = log(&ui.path);
+        let edit = records.iter().position(|r| r["type"] == "edit").unwrap();
+        let resume = records
+            .iter()
+            .position(|r| r["message"]["prompt"] == "resume")
+            .unwrap();
+        let queued = records
+            .iter()
+            .position(|r| r["message"]["content"] == "queued work\nsecond line")
+            .unwrap();
+        assert!(edit < resume && resume < queued);
+    }
+
+    #[test]
+    fn cancelling_a_summary_restores_history_and_returns_full_queued_input() {
+        let tmp = tempdir();
+        let (arrived, arrivals) = mpsc::channel();
+        let peer = Peer::serve(3, move |n, stream| {
+            if n == 1 {
+                arrived.send(()).unwrap();
+                crate::test_support::until_closed(stream, || {});
+            } else {
+                let _ = std::io::Write::write_all(stream, &text("answer"));
+            }
+        });
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("first");
+        ui.key("/compact");
+        ui.pump(|_| arrivals.try_recv().ok());
+        ui.key("undelivered\nfull text");
+        ui.act(Action::Cancel, &mut terminal::tests::quiet())
+            .unwrap();
+        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        assert_eq!(ui.state.prompt.text, "undelivered\nfull text");
+        assert!(ui.state.activity.is_none());
+        assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
+        ui.enter("recovered");
+        let requests = peer.finish();
+        assert!(body(&requests[2]).contains("first"));
+        assert!(body(&requests[2]).contains("recovered"));
+        assert!(!body(&requests[2]).contains("undelivered"));
+        assert!(!body(&requests[2]).contains("Replace the conversation above"));
+    }
+
+    #[test]
     fn every_view_follows_the_log_and_a_prompt_answers_only_what_it_saw() {
         let tmp = tempdir();
         let replies = ["first", "second", "third", "fourth"].map(text);
@@ -2422,6 +2544,56 @@ mod tests {
         assert_eq!(shown.matches("› hi").count(), 1, "{shown}");
         assert!(shown.contains("two"), "{shown}");
         assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn profile_previews_check_target_media_without_writes_or_requests() {
+        use crate::conversation::{Message, Role};
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({"media":["image/png"]}));
+        let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        file["profiles"]["other"]["media"] = json!(["image/jpeg"]);
+        crate::test_support::write(&config, file);
+        fs::write(tmp.path().join("shot.png"), png()).unwrap();
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("hi");
+        let history = session::history(&ui.path, &cancel::CANCELLED).unwrap();
+        let media = attach("shot.png", &ui.cfg.cwd, &ui.cfg.profile.media, &ui.path).unwrap();
+        let mut look = Message::text(Role::User, "look".into());
+        look.files = vec![media.clone()];
+        let mut entries: Vec<_> = (0..history.messages.len()).map(Entry::Keep).collect();
+        entries.push(Entry::New(Box::new(look)));
+        session::edit(&ui.path, &history.messages, entries, &cancel::CANCELLED).unwrap();
+        assert!(ui.follow());
+        ui.shown();
+        let log = ui.path.join("conversation.jsonl");
+        let before = fs::read(&log).unwrap();
+        let profiles = ui.list("/profile");
+        let other = profiles.iter().find(|line| line.contains("other")).unwrap();
+        assert!(
+            other.contains("cannot send: UnsupportedMedia"),
+            "{profiles:?}"
+        );
+        assert!(!other.contains(&tmp.path().display().to_string()));
+        assert_eq!(fs::read(&log).unwrap(), before);
+        assert_eq!(ui.enter("/profile other"), "");
+        assert!(ui.state.question().is_some());
+        ui.press(Code::Esc);
+        assert_eq!(fs::read(&log).unwrap(), before);
+        fs::remove_file(ui.path.join(media.file())).unwrap();
+        let profiles = ui.list("/profile");
+        let current = profiles
+            .iter()
+            .find(|line| line.contains("fixture"))
+            .unwrap();
+        assert!(
+            current.contains("cannot send: MissingMedia"),
+            "{profiles:?}"
+        );
+        assert!(!current.contains(&tmp.path().display().to_string()));
+        assert_eq!(fs::read(&log).unwrap(), before);
+        assert_eq!(peer.finish().len(), 1);
     }
 
     #[test]

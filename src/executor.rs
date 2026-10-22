@@ -1,12 +1,16 @@
 //! Supervised children: an own process group, bounded capture, and group
-//! cleanup. The leader is not reaped until group cleanup.
+//! cleanup. The leader is not reaped until group cleanup. Startup protection
+//! keeps inherited descriptors out of these children.
+mod inherited;
+pub use inherited::protect_inherited_fds;
+
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
     conversation::{self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -39,17 +43,37 @@ pub struct Argv {
 impl TryFrom<Vec<String>> for Argv {
     type Error = Error;
     fn try_from(mut argv: Vec<String>) -> Result<Self> {
-        if argv.first().is_none_or(String::is_empty) || argv.iter().any(|arg| arg.contains('\0')) {
+        if argv.is_empty() {
             return Err(Error::new("InvalidArgv"));
         }
         let program = argv.remove(0).into();
-        Ok(Self {
+        let argv = Self {
             program,
             args: argv,
-        })
+        };
+        argv.validate()?;
+        Ok(argv)
+    }
+}
+impl Serialize for Argv {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        let program = self.program.to_str().unwrap();
+        serializer.collect_seq(std::iter::once(program).chain(self.args.iter().map(String::as_str)))
     }
 }
 impl Argv {
+    /// Check Rust-constructed values too, without losing a program's bytes.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let program = self.program.to_str().ok_or(Error::new("InvalidArgv"))?;
+        if program.is_empty()
+            || program.contains('\0')
+            || self.args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(Error::new("InvalidArgv"));
+        }
+        Ok(())
+    }
     /// The program and its arguments, as a config writes them.
     pub fn words(&self) -> Vec<String> {
         let program = self.program.to_string_lossy().into_owned();
@@ -124,12 +148,12 @@ pub fn execute(
     };
     let mut run = supervise(command, streams, sink, (limit, keep), timeout, flag, clock)?;
     // The system's reason names no program, so a shell it could not start is
-    // named here, with the field that sets it: the config is where to fix it.
+    // named here, with the saved session field that sets it.
     if run.error == Some(SPAWN_FAILED) {
         let program = &call.environment.program;
         let environment = |reason: String| {
             Some(format!(
-                "{}: {reason} (set by the `environment` field)",
+                "{}: {reason} (set by the session's saved `environment`)",
                 program.display()
             ))
         };
@@ -797,6 +821,48 @@ mod tests {
     }
 
     #[test]
+    fn persisted_argv_is_an_array_and_never_changes_program_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        for words in [vec!["ssh", "-T", "box", "--"], vec!["/bin/sh", "-c", ""]] {
+            let argv: Argv = words
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let encoded = serde_json::to_value(&argv).unwrap();
+            assert_eq!(encoded, serde_json::json!(words));
+            assert_eq!(serde_json::from_value::<Argv>(encoded).unwrap(), argv);
+        }
+        for argv in [
+            Argv {
+                program: PathBuf::new(),
+                args: vec![],
+            },
+            Argv {
+                program: "bad\0program".into(),
+                args: vec![],
+            },
+            Argv {
+                program: "sh".into(),
+                args: vec!["bad\0arg".into()],
+            },
+            Argv {
+                program: OsString::from_vec(b"/bad/\xff".to_vec()).into(),
+                args: vec![],
+            },
+        ] {
+            assert_eq!(argv.validate().unwrap_err().name(), "InvalidArgv");
+            assert!(
+                serde_json::to_value(&argv)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("InvalidArgv")
+            );
+        }
+    }
+
+    #[test]
     fn output_keeps_its_start_and_end_and_stops_at_the_limit() {
         fuzz(1000, |rng| {
             let damaged = rng.chance(30);
@@ -861,7 +927,7 @@ mod tests {
         let (result, text) = missing.report((None, 1), 0, None);
         assert_eq!(result.status, Status::Failed);
         assert!(text.contains("/nonexistent/bash"), "{text}");
-        assert!(text.contains("environment"), "{text}");
+        assert!(text.contains("session's saved `environment`"), "{text}");
         // A shell that is there runs.
         let there = run(&call("/bin/sh"));
         assert_eq!(there.error, None);

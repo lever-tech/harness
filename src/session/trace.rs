@@ -1,9 +1,5 @@
 //! Allowlisted local provenance. These records never enter a provider request.
-use crate::{
-    config::{Config, Int},
-    conversation, text,
-    usage::Cost,
-};
+use crate::{config::Config, conversation, json::Int, text, usage::Cost};
 use serde::{Deserialize, Serialize};
 
 /// Build-time facts, not the current checkout or the task repository.
@@ -96,7 +92,7 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{session::Record, turn::Outcome};
+    use crate::session::{Outcome, Record};
     /// Explicit local measurement, never a timing-sensitive pass/fail test.
     #[test]
     #[ignore = "run mk measure-tracing to measure capture and encoding overhead"]

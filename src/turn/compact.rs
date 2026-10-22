@@ -1,9 +1,8 @@
-//! Compaction: a turn whose prompt asks for a summary, then an edit that only
-//! deletes. It keeps the system prompt, the prompt, and its summary. The
-//! turn then sends the resume prompt, unless the compaction answered a reply
-//! that ended the turn, where the summary is the last word. The harness
-//! writes no text of its own.
-use super::{Event, Failure, Outcome, Turn};
+//! Compaction: one summary response without tool execution, then an edit
+//! that only deletes. It keeps the system prompt, the compaction prompt, and
+//! the summary. Automatic mid-turn compaction sends the resume prompt; an
+//! explicit compaction stops unless the user submitted more work.
+use super::{Event, Failure, Turn};
 use crate::{
     conversation::{Message, Prompt, Role},
     error::{Error, Result},
@@ -24,7 +23,7 @@ impl Turn<'_, '_> {
     pub(super) fn auto_compact(&mut self, resume: bool) -> Result<()> {
         // Nothing new since the last summary is nothing to compact: a no-op,
         // not the failure the explicit `/compact` reports.
-        if self.compacting || !self.full() || !fresh(&self.session.history.messages) {
+        if !self.full() || !fresh(&self.session.history.messages) {
             return Ok(());
         }
         // A compaction that failed on its own was reported and changed
@@ -48,7 +47,7 @@ impl Turn<'_, '_> {
         last.is_some_and(|last| tokens(last) >= u64::from(limit.0))
     }
     /// Sends `prompt` as a user message and keeps its summary. On failure
-    /// nothing changes.
+    /// the active conversation is restored; request accounting stays logged.
     pub(super) fn compact(&mut self, prompt: String) -> Result<()> {
         if !fresh(&self.session.history.messages) {
             return Err(Error::new("NothingToCompact"));
@@ -56,24 +55,24 @@ impl Turn<'_, '_> {
         self.summarize(prompt)?
     }
     /// The inner error is a compaction that failed on its own: by its
-    /// request, with an empty summary, or on a call that needs approval. The
-    /// outer one stops the turn: a cancel, or a log that cannot be written.
-    /// Either way it was reported and changed nothing.
+    /// request, with an empty summary, or a reply that asks to run tools. The
+    /// outer one stops the turn: a cancellation, or failure to write or report
+    /// the history.
+    /// The active conversation is restored when the log remains writable.
     fn summarize(&mut self, prompt: String) -> Result<Result<()>> {
-        (self.compacting, self.request_failed) = (true, false);
-        let result = self.summary(prompt);
-        self.compacting = false;
-        result
-    }
-    fn summary(&mut self, prompt: String) -> Result<Result<()>> {
+        self.request_failed = false;
         let before = self.session.history.messages.len();
         let mut message = Message::text(Role::User, prompt);
         message.prompt = Some(Prompt::Compact);
         self.emit(Event::Compacting)?;
-        let result = self.record(message).and_then(|()| match self.steps()? {
-            Outcome::Completed => Ok(()),
-            // A call that waits for approval leaves no summary behind it.
-            Outcome::ApprovalRequired => Err(Error::new("ApprovalRequired")),
+        let result = self.record(message).and_then(|()| {
+            let response = self.respond()?;
+            // Keep the request frame and declared tools unchanged, but never
+            // execute summary calls or record them as possibly performed.
+            if !response.message.tool_calls.is_empty() {
+                return Err(Error::new("SummaryToolCall"));
+            }
+            self.record(response.message)
         });
         let result = result.and_then(|()| {
             let messages = &self.session.history.messages;
@@ -85,7 +84,7 @@ impl Turn<'_, '_> {
             self.session.append(edit.clone())?;
             Ok((removed, edit))
         });
-        let error = match result {
+        let mut error = match result {
             Ok((removed, edit)) => {
                 self.emit(Event::Record(edit))?;
                 self.emit(Event::Compacted {
@@ -96,16 +95,21 @@ impl Turn<'_, '_> {
             }
             Err(error) => error,
         };
-        let own = !self.session.failed
+        let mut own = !self.session.failed
             && match error.name() {
                 "Cancelled" => false,
-                "EmptySummary" | "ApprovalRequired" => true,
+                "EmptySummary" | "SummaryToolCall" => true,
                 _ => self.request_failed,
             };
-        // Back to the conversation before the prompt.
-        let messages = (0..before).map(Entry::Keep).collect();
-        if self.session.history.messages.len() > before {
-            self.log(Record::Edit { messages })?;
+        // A failed write admits no rollback: preserve its original error.
+        // Otherwise restore the conversation before the prompt. A restore
+        // failure is fatal too, but still ends the compaction activity.
+        if !self.session.failed && self.session.history.messages.len() > before {
+            let messages = (0..before).map(Entry::Keep).collect();
+            if let Err(restore) = self.log(Record::Edit { messages }) {
+                error = restore;
+                own = false;
+            }
         }
         let result = Err(error);
         self.emit(Event::Compacted {
@@ -154,6 +158,142 @@ mod tests {
             prompt: Some(Prompt::Compact),
             ..text(Role::User, "summarize")
         }
+    }
+
+    #[test]
+    fn a_failed_log_stops_compaction_without_a_request_or_history_change() {
+        use crate::test_support::{config, tempdir, write};
+        use crate::{
+            cancel::Flag,
+            clock::Clock,
+            config::Config,
+            mcp::Servers,
+            turn::{Sink, Task},
+        };
+        use serde_json::json;
+        let tmp = tempdir();
+        let path = tmp.path().join("config");
+        write(
+            &path,
+            config(
+                json!({"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true,"cwd":tmp.path()}),
+            ),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let flag = Flag::new(false);
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let mut events = Vec::new();
+        let mut emit = |event| {
+            events.push(serde_json::to_value(event).unwrap());
+            Ok(())
+        };
+        let mut sink = Sink {
+            origin: None,
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            ask: None,
+            queued: None,
+            seen: None,
+        };
+        let session = tmp.path().join("session");
+        let task = Task::Prompt("work".into());
+        let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
+        turn.record(text(Role::User, "work")).unwrap();
+        turn.record(text(Role::Assistant, "answer")).unwrap();
+        let before = serde_json::to_value(&turn.session.history.messages).unwrap();
+        turn.session.failed = true;
+        assert_eq!(
+            turn.compact("summarize".into()).unwrap_err().name(),
+            "LogFailed"
+        );
+        assert_eq!(
+            serde_json::to_value(&turn.session.history.messages).unwrap(),
+            before
+        );
+        drop(turn);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "compacted" && e["error"] == "LogFailed")
+        );
+        assert!(!events.iter().any(|e| e["type"] == "attempt"));
+    }
+
+    #[test]
+    fn a_rollback_reporting_failure_is_fatal_and_ends_compaction() {
+        use crate::test_support::{Peer, config, tempdir, write};
+        use crate::{
+            cancel::Flag,
+            clock::Clock,
+            config::Config,
+            mcp::Servers,
+            turn::{Sink, Task},
+        };
+        use serde_json::json;
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let path = tmp.path().join("config");
+        write(
+            &path,
+            config(
+                json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"cwd":tmp.path(),"retry_max":0}),
+            ),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let flag = Flag::new(false);
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let mut events = Vec::new();
+        let mut emit = |event| {
+            let restoring = matches!(&event, Event::Record(Record::Edit { .. }));
+            events.push(serde_json::to_value(event).unwrap());
+            if restoring {
+                Err(Error::new("RestoreReportingFailed"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut sink = Sink {
+            origin: None,
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            ask: None,
+            queued: None,
+            seen: None,
+        };
+        let session = tmp.path().join("session");
+        let task = Task::Prompt("work".into());
+        let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
+        turn.log(Record::Started { at_ms: 1 }).unwrap();
+        turn.record(text(Role::User, "work")).unwrap();
+        let before = serde_json::to_value(&turn.session.history.messages).unwrap();
+        // A request failure would normally be recoverable. Failure to report
+        // its rollback must instead be fatal, even though the log is writable.
+        assert_eq!(
+            turn.summarize("summarize".into()).unwrap_err().name(),
+            "RestoreReportingFailed"
+        );
+        assert!(!turn.session.failed);
+        assert_eq!(
+            serde_json::to_value(&turn.session.history.messages).unwrap(),
+            before
+        );
+        drop(turn);
+        let persisted = crate::session::history(&session, &flag).unwrap();
+        assert_eq!(serde_json::to_value(&persisted.messages).unwrap(), before);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "compacted" && e["error"] == "RestoreReportingFailed")
+        );
+        assert_eq!(peer.finish().len(), 1);
     }
 
     #[test]

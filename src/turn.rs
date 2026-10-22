@@ -16,18 +16,18 @@ use crate::{
     config::Config,
     conversation::{self, AgentAction, Message, Role, Status, ToolResult},
     error::{Error, Fact, Result},
-    executor::ShellCall,
+    executor::{Argv, ShellCall},
     file,
     http::Client,
     mcp::Servers,
     policy::Approval,
     queue::Queue,
-    session::{Frame, Header, History, Origin, Record, Session, Settings, Trace},
+    session::{Frame, Header, History, Origin, Outcome, Record, Session, Settings, Trace},
     usage::Cost,
     wire::Effort,
 };
 pub use model::unsent;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},
@@ -62,8 +62,8 @@ pub enum Event {
     Dropped,
     /// A compaction prompt was sent; the reply that follows is its summary.
     Compacting,
-    /// The end of a compaction: the messages it removed, or why it failed and
-    /// changed nothing.
+    /// The end of compaction: the messages removed, or its failure. A failed
+    /// log can leave already-written messages active instead of restoring history.
     Compacted {
         removed: usize,
         #[serde(flatten)]
@@ -88,13 +88,6 @@ pub enum Event {
     },
     #[serde(untagged)]
     Record(Record),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Completed,
-    ApprovalRequired,
 }
 
 /// A call the user may be asked about.
@@ -295,7 +288,24 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 /// such as "changes model, tools; re-reads ~N tokens, ~$X": the frame's
 /// fields, then what `change` says.
 pub fn note(cfg: &Config, history: &History, session: &Path) -> Option<String> {
-    let (old, new) = (history.frame.as_ref()?, frame(cfg, &history.messages));
+    match check(cfg, history, session) {
+        Ok(note) => note,
+        Err(error) => {
+            let new = frame(cfg, &history.messages);
+            let changed = history
+                .frame
+                .as_ref()
+                .map(|old| changed(old, &new))
+                .unwrap_or_default();
+            let prefix = match changed.is_empty() {
+                true => String::new(),
+                false => format!("changes {}; ", changed.join(", ")),
+            };
+            Some(format!("{prefix}cannot send: {}", error.name()))
+        }
+    }
+}
+fn changed(old: &Frame, new: &Frame) -> Vec<&'static str> {
     let fields = [
         ("endpoint", old.endpoint != new.endpoint),
         ("wire", old.wire != new.wire),
@@ -307,26 +317,70 @@ pub fn note(cfg: &Config, history: &History, session: &Path) -> Option<String> {
         ("extra_body", old.extra_body != new.extra_body),
         ("cache_ttl", old.cache_ttl != new.cache_ttl),
     ];
-    let changed: Vec<&str> = (fields.iter())
+    fields
+        .into_iter()
         .filter(|(_, changed)| *changed)
-        .map(|(name, _)| *name)
-        .collect();
-    let cache = change(history, &new, rates(cfg, &new.model), session)?;
-    Some(format!("changes {}; {cache}", changed.join(", ")))
+        .map(|(name, _)| name)
+        .collect()
+}
+/// A headless profile application must validate before it writes settings or
+/// a frame. Interactive previews show the same failure without changing it.
+fn check(cfg: &Config, history: &History, session: &Path) -> Result<Option<String>> {
+    let Some(old) = history.frame.as_ref() else {
+        return Ok(None);
+    };
+    let new = frame(cfg, &history.messages);
+    let changed = changed(old, &new);
+    let Some(cache) = project(
+        history,
+        &new,
+        rates(cfg, &new.model),
+        session,
+        &cfg.profile.media,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!("changes {}; {cache}", changed.join(", "))))
 }
 /// What recording `new` over the newest frame in `history` does to the
 /// provider's cache, in words, such as "re-reads ~N tokens, ~$X": `None`
 /// when it changes nothing. N is the last request's prompt, unknown after an
 /// edit; $X its price as a cache write, else as input, at `cost`'s rates
-/// for a prompt of N. It also says when the next request, in the session at
-/// `session`, would leave out more reasoning than now.
+/// for a prompt of N. It also says how many replies' reasoning the target
+/// request leaves out, or why it cannot send the conversation.
 pub fn change(
     history: &History,
     new: &Frame,
     cost: Option<Cost>,
     session: &Path,
+    taken: &[crate::media::Kind],
 ) -> Option<String> {
-    let old = history.frame.as_ref().filter(|old| *old != new)?;
+    preview(project(history, new, cost, session, taken))
+}
+fn preview(result: Result<Option<String>>) -> Option<String> {
+    match result {
+        Ok(note) => note,
+        Err(error) => Some(format!("cannot send: {}", error.name())),
+    }
+}
+fn project(
+    history: &History,
+    new: &Frame,
+    cost: Option<Cost>,
+    session: &Path,
+    taken: &[crate::media::Kind],
+) -> Result<Option<String>> {
+    let Some(old) = history.frame.as_ref() else {
+        return Ok(None);
+    };
+    // Validate even an unchanged frame: its profile's media policy or files
+    // may have changed. Only project the target, not two aggregate counts
+    // whose equality can hide different replies becoming unavailable.
+    let unsent = model::dropped(new, &history.messages, session, taken)?;
+    if old == new {
+        return Ok(None);
+    }
     // The model reads the prefix anew, or the provider may: effort and
     // extra fields can be part of the cache key. Another endpoint or wire
     // has no cache of this conversation.
@@ -351,16 +405,11 @@ pub fn change(
             format!("{verb} ~{n} tokens, ~{price}")
         }
     };
-    // Reasoning that goes back now but not with the new frame: a seal for
-    // another model, or a prefix the new tools or instructions change.
-    let unsent = |frame: &Frame| model::dropped(frame, &history.messages, session);
-    if unsent(new)
-        .zip(unsent(old))
-        .is_some_and(|(new, old)| new > old)
-    {
-        note += "; drops reasoning";
+    if unsent > 0 {
+        let noun = if unsent == 1 { "reply" } else { "replies" };
+        note += &format!("; leaves out reasoning from {unsent} {noun}");
     }
-    Some(note)
+    Ok(Some(note))
 }
 /// The rates of `cfg`'s profile, when they price `model`: a price belongs to
 /// the model the request goes to, not to a profile edited or picked since.
@@ -374,7 +423,7 @@ pub fn rates(cfg: &Config, model: &str) -> Option<Cost> {
 pub fn apply(cfg: &Config, path: &Path, flag: &Flag) -> Result<Option<String>> {
     let mut session = Session::existing(path)?;
     session.load(flag)?;
-    let note = note(cfg, &session.history, path);
+    let note = check(cfg, &session.history, path)?;
     settle(&mut session, cfg, None)?;
     session.frame(frame(cfg, &session.history.messages))?;
     Ok(note)
@@ -420,8 +469,9 @@ pub fn resume(
     let effort = settings.and_then(|settings| settings.effort);
     continued(cfg, &cwd, effort).map(Some)
 }
-/// `cfg` continuing a session in its directory `cwd`, at `effort` when its
-/// profile offers it.
+/// `cfg` continuing a session in its host directory `cwd`, at `effort` when
+/// its profile offers it. `cfg.file.environment` stays a new-session default;
+/// an existing turn always takes its actual launcher from the loaded header.
 pub fn continued(mut cfg: Config, cwd: &Path, effort: Option<Effort>) -> Result<Config> {
     if let Some(effort) = effort
         && cfg.efforts().contains(&effort)
@@ -447,12 +497,11 @@ struct Turn<'a, 'b> {
     client: Client,
     session: Session,
     path: PathBuf,
-    /// Where commands run: the session's directory.
+    /// Host launch context, frozen from the loaded session header.
     cwd: PathBuf,
+    environment: Argv,
     key: Option<String>,
     agents: agents::Agents,
-    /// A compaction is running: its own requests never start another.
-    compacting: bool,
     /// The last model call failed by its request: the network, the provider,
     /// or what the provider sent; not lh, its log, or a cancel.
     request_failed: bool,
@@ -509,6 +558,7 @@ impl<'a, 'b> Turn<'a, 'b> {
         if created {
             let header = Header {
                 cwd: cfg.cwd.clone(),
+                environment: cfg.file.environment.clone(),
                 created_ms: clock.wall_ms(),
             };
             session.start(header, frame(cfg, &[]))?;
@@ -516,7 +566,11 @@ impl<'a, 'b> Turn<'a, 'b> {
             // Cut short before its frame: nothing else can follow the header.
             session.frame(frame(cfg, &[]))?;
         }
-        let cwd = (session.history.header()).map_or(cfg.cwd.clone(), |h| h.cwd.clone());
+        let header = session
+            .history
+            .header()
+            .expect("a started session has a header");
+        let (cwd, environment) = (header.cwd.clone(), header.environment.clone());
         cancel::check(flag)?;
         Ok(Turn {
             cfg,
@@ -524,9 +578,9 @@ impl<'a, 'b> Turn<'a, 'b> {
             session,
             path,
             cwd,
+            environment,
             key,
             agents: agents::Agents::default(),
-            compacting: false,
             request_failed: false,
             sink,
             flag,
@@ -542,8 +596,11 @@ impl Turn<'_, '_> {
                     .into(),
             })?;
         }
-        // The frame changes only when the user applies it.
-        if let Some(note) = note(self.cfg, &self.session.history, self.session.dir.path()) {
+        // The frame changes only when the user applies it. An unchanged
+        // frame needs no advisory projection; sending still validates media.
+        if self.frame() != &frame(self.cfg, &self.session.history.messages)
+            && let Some(note) = note(self.cfg, &self.session.history, self.session.dir.path())
+        {
             let apply = match self.sink.queued {
                 Some(_) => "/profile",
                 None => "--profile",
@@ -652,11 +709,8 @@ impl Turn<'_, '_> {
     }
     /// Record the prompts the user sent while the turn ran, in the order they
     /// were sent, so the next request carries them. False when none waited.
-    /// A compaction takes none: its edit would delete them again.
+    /// Only the normal turn calls this: a summary never delivers queued input.
     fn deliver(&mut self) -> Result<bool> {
-        if self.compacting {
-            return Ok(false);
-        }
         let Some(queue) = self.sink.queued else {
             return Ok(false);
         };

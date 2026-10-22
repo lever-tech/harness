@@ -1,6 +1,10 @@
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("lh currently targets Linux and macOS");
 
 fn main() -> std::process::ExitCode {
+    if let Err(error) = lh::executor::protect_inherited_fds() {
+        eprintln!("lh: cannot protect inherited file descriptors: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     std::process::ExitCode::from(lh::cli::main())
 }

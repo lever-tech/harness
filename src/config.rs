@@ -6,7 +6,7 @@ use crate::{
     executor::Argv,
     file::{self, absolute, directory, read, resolve},
     http::Url,
-    json,
+    json::{self, Int},
     keys::Bindings,
     media::Kind,
     policy::Policy,
@@ -15,7 +15,7 @@ use crate::{
     wire::{CacheTtl, Effort, Wire},
 };
 use serde::{
-    Deserialize, Serialize,
+    Deserialize,
     de::{self, Unexpected, Visitor},
 };
 use serde_json::{Map, Value};
@@ -38,34 +38,6 @@ pub const RESUME: &str = include_str!("prompts/resume.md");
 pub const SHELL: &str = include_str!("prompts/shell.md");
 pub const MCP: &str = include_str!("prompts/mcp.md");
 pub const AGENT: &str = include_str!("prompts/agent.md");
-
-/// A whole number in `MIN..=MAX`. Out of range fails the parse, so the error
-/// quotes the line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Int<const MIN: u32, const MAX: u32>(pub u32);
-impl<const MIN: u32, const MAX: u32> Int<MIN, MAX> {
-    /// Also check values constructed in Rust before writing them to a log.
-    pub(crate) fn valid(self) -> bool {
-        (MIN..=MAX).contains(&self.0)
-    }
-}
-impl<'de, const MIN: u32, const MAX: u32> Deserialize<'de> for Int<MIN, MAX> {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        decoder.deserialize_u64(Self(MIN))
-    }
-}
-/// Its own visitor: the error comes from inside the number, at its position.
-impl<const MIN: u32, const MAX: u32> Visitor<'_> for Int<MIN, MAX> {
-    type Value = Self;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "a whole number in {MIN}..={MAX}")
-    }
-    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self, E> {
-        let fits = u32::try_from(n).ok().filter(|n| (MIN..=MAX).contains(n));
-        fits.map(Self)
-            .ok_or_else(|| E::invalid_value(Unexpected::Unsigned(n), &self))
-    }
-}
 
 /// A terminal color: `"default"`, the terminal's own; a palette index 0–255,
 /// which follows the terminal's theme; or `"#rrggbb"`.
@@ -219,8 +191,8 @@ layer! {
     /// Where a new session's commands run. Unset means the directory lh
     /// starts in.
     cwd: PathBuf,
-    /// What commands run through: a program and its first arguments; the
-    /// command is the last.
+    /// Launcher saved by a new session: a program and its first arguments;
+    /// the command is the last. Existing sessions use their saved launcher.
     environment: Argv,
     ca_file: PathBuf,
     /// Plain HTTP to any host, keys included; to a loopback host it is
@@ -1063,17 +1035,6 @@ fn base(path: &Path) -> Result<&Path> {
 fn loopback(url: &Url) -> bool {
     matches!(url.host.as_str(), "127.0.0.1" | "[::1]" | "localhost")
 }
-/// A profile name: a label shown as written. At most 64 characters, no
-/// control characters, no leading or trailing space, and never starting with
-/// a dot.
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().count() <= 64
-        && !name.starts_with('.')
-        && !name.starts_with(char::is_whitespace)
-        && !name.ends_with(char::is_whitespace)
-        && !name.chars().any(char::is_control)
-}
 /// The profile named by `--profile`, else the file default, else the only
 /// profile that is not hidden. Several leave the choice to the user.
 fn select(
@@ -1081,11 +1042,11 @@ fn select(
     default: Option<&str>,
     requested: Option<&str>,
 ) -> Result<String> {
-    if profiles.keys().any(|name| !valid_name(name)) {
+    if profiles.keys().any(|name| !text::valid_label(name)) {
         return Err(Error::new("InvalidProfile"));
     }
     if let Some(name) = requested.or(default) {
-        if !valid_name(name) {
+        if !text::valid_label(name) {
             return Err(Error::new("InvalidProfile"));
         }
         return (profiles.contains_key(name))

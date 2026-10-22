@@ -9,6 +9,10 @@ description = "Lever Harness: a small native agent — streaming inference, rule
 name = "session-audit"
 test = true
 
+[[example]]
+name = "compaction-eval"
+test = true
+
 # The child the spawn tests run: a program of its own, with `main`, so a
 # test's child needs no shell on the machine.
 [[test]]
@@ -17,6 +21,7 @@ path = "tests/worker.rs"
 harness = false
 
 [dependencies]
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
 libc = "0.2"
 regex-lite = "0.1.9"
 ring = { version = "0.17", default-features = false }
@@ -24,6 +29,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-width = { version = "0.2.2", default-features = false }
 
 [profile.release]
 lto = "thin"

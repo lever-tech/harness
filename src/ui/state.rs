@@ -18,8 +18,8 @@ use crate::{
     error::{Error, Fact, Result},
     keys::{Bindings, Bound},
     policy::Approval,
-    session::{History, Record},
-    turn::{Event, Outcome, Request},
+    session::{History, Outcome, Record},
+    turn::{Event, Request},
     usage::{Rate, UsageTotal},
 };
 use serde_json::Value;
@@ -318,6 +318,7 @@ impl State {
         if self.confirm.is_some() {
             return;
         }
+        self.armed = None;
         let inserted = text.map_or(Err(Error::new("InputLimit")), |text| {
             self.prompt.insert(text)
         });
@@ -369,16 +370,13 @@ impl State {
                 return action;
             }
         }
-        // Nothing acts: the key edits the prompt as it always has, and this
-        // press arms the key for a second one.
-        self.armed = Some((key, self.clock.now()));
-        if let Err(error) = self.prompt.key(key) {
-            self.fail(&error);
-        }
-        if self.pick.is_some() {
-            self.refilter();
-        } else {
-            self.open_commands();
+        // Only a successful no-op arms a second press. Edits and history
+        // navigation update lists; an ignored key must not reopen one.
+        match self.prompt.key(key) {
+            Ok(false) => self.armed = Some((key, self.clock.now())),
+            Ok(true) if self.pick.is_some() => self.refilter(),
+            Ok(true) => self.open_commands(),
+            Err(error) => self.fail(&error),
         }
         Action::None
     }
@@ -1161,6 +1159,105 @@ mod tests {
         assert_eq!(ui.prompt.text, "draft");
         assert_eq!(press(&mut ui, "\x1b"), Action::None);
         assert_eq!(ui.prompt.text, "");
+    }
+
+    #[test]
+    fn no_op_esc_after_closing_commands_keeps_the_list_closed() {
+        for busy in [false, true] {
+            let mut ui = state();
+            press(&mut ui, "/r");
+            assert!(!listed_closed(&ui));
+            ui.activity = busy.then_some("working");
+            assert_eq!(press(&mut ui, "\x1b"), Action::None);
+            assert!(listed_closed(&ui));
+            assert_eq!(press(&mut ui, "\x1b"), Action::None);
+            assert!(listed_closed(&ui), "a no-op must not reopen commands");
+            assert_eq!(ui.prompt.text, "/r");
+            assert_eq!(
+                press(&mut ui, "\x1b"),
+                if busy { Action::Cancel } else { Action::None }
+            );
+            assert_eq!(ui.prompt.text, if busy { "/r" } else { "" });
+        }
+    }
+
+    #[test]
+    fn twice_bindings_do_not_arm_when_fallback_edits_or_moves() {
+        let mut ui = state();
+        ui.keys = Bindings::parse(&std::collections::BTreeMap::from([
+            ("right".to_owned(), vec!["twice:editor.open".to_owned()]),
+            ("backspace".to_owned(), vec!["twice:editor.open".to_owned()]),
+        ]))
+        .unwrap();
+        ui.prompt.set("ab".into());
+        ui.prompt.cursor = 0;
+        assert_eq!(ui.key(Key::new(Code::Right)), Action::None);
+        assert_eq!(ui.key(Key::new(Code::Right)), Action::None);
+        assert_eq!(ui.prompt.cursor, 2);
+        assert_eq!(
+            ui.key(Key::new(Code::Right)),
+            Action::None,
+            "first no-op arms"
+        );
+        assert_eq!(ui.key(Key::new(Code::Right)), Action::Edit);
+        assert_eq!(ui.key(Key::new(Code::Backspace)), Action::None);
+        assert_eq!(ui.key(Key::new(Code::Backspace)), Action::None);
+        assert_eq!(ui.prompt.text, "");
+    }
+
+    #[test]
+    fn recalling_same_length_prompts_does_not_arm_a_twice_binding() {
+        let mut ui = state();
+        ui.keys = Bindings::parse(&std::collections::BTreeMap::from([(
+            "up".to_owned(),
+            vec!["twice:editor.open".to_owned()],
+        )]))
+        .unwrap();
+        ui.prompt.remember("a");
+        ui.prompt.remember("b");
+        ui.prompt.set("c".into());
+        assert_eq!(ui.key(Key::new(Code::Up)), Action::None);
+        assert_eq!(ui.prompt.text, "b");
+        assert_eq!(ui.key(Key::new(Code::Up)), Action::None);
+        assert_eq!(ui.prompt.text, "a");
+    }
+
+    #[test]
+    fn editing_keys_can_be_rebound_without_changing_unbound_editing() {
+        let mut ui = state();
+        ui.keys = Bindings::parse(&std::collections::BTreeMap::from([(
+            "shift+enter".to_owned(),
+            vec!["editor.open".to_owned()],
+        )]))
+        .unwrap();
+        assert_eq!(ui.key(Key::parse("shift+enter").unwrap()), Action::Edit);
+        assert_eq!(ui.key(Key::parse("alt+enter").unwrap()), Action::None);
+        assert_eq!(ui.prompt.text, "\n");
+    }
+
+    #[test]
+    fn a_paste_between_esc_presses_disarms_cancel_and_clear() {
+        for busy in [false, true] {
+            let mut ui = state();
+            press(&mut ui, "draft");
+            ui.activity = busy.then_some("working");
+            assert_eq!(press(&mut ui, "\x1b"), Action::None);
+            ui.paste(Some(" pasted\nsecond line"));
+            assert_eq!(press(&mut ui, "\x1b"), Action::None);
+            assert_eq!(ui.prompt.text, "draft pasted\nsecond line");
+            assert_eq!(
+                press(&mut ui, "\x1b"),
+                if busy { Action::Cancel } else { Action::None }
+            );
+            assert_eq!(
+                ui.prompt.text,
+                if busy {
+                    "draft pasted\nsecond line"
+                } else {
+                    ""
+                }
+            );
+        }
     }
 
     #[test]
@@ -2550,6 +2647,27 @@ no output is printed"
                 "compacted: 1 message removed"
             ]
         );
+    }
+
+    #[test]
+    fn failed_compaction_ends_activity_without_promising_rollback() {
+        let mut ui = state();
+        ui.begin();
+        ui.update(Event::Compacting);
+        ui.update(Event::Compacted {
+            removed: 0,
+            failure: crate::session::Failure {
+                error: Some("IoError".into()),
+                detail: Some("File too large".into()),
+                at: None,
+            },
+        });
+        assert!(!ui.compacting);
+        assert_eq!(ui.activity, Some("working"));
+        let rows = texts(&ui.take());
+        assert!(rows.iter().any(|row| row == "compaction failed: IoError"));
+        assert!(rows.iter().any(|row| row == "File too large"));
+        assert!(!rows.iter().any(|row| row.contains("nothing changed")));
     }
 
     #[test]
