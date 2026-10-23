@@ -451,7 +451,9 @@ file, else the [default config](src/config.json), which explains its fields.
 
 The session name uses `accent` as its badge background, with text in the UI
 background color (including the terminal default). A `default` accent leaves
-the name plain.
+the name plain. Your prompts use a `secondary` background through their
+last character, without filling the rest of the row; a `default` secondary
+leaves them on the background.
 
 A session keeps its model, instructions, and tools until `/profile` (or `lh
 run --profile`) applies a changed config; each turn warns until then. Rules

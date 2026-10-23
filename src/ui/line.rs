@@ -3,13 +3,14 @@ use super::width::{char_columns, columns};
 use crate::text;
 
 /// What a span is, which picks its color: the text to read, the user's own
-/// words, what surrounds them, what needs attention, and the session's name,
-/// which fills its own background.
+/// words, with a secondary background through their last character, what
+/// surrounds them, what needs attention, and the session's name, which fills
+/// its own background.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
     #[default]
     Plain,
-    Bold,
+    User,
     Secondary,
     Accent,
     Name,

@@ -678,7 +678,7 @@ impl State {
                 0 => Line::raw(Style::Accent, "› ".into()),
                 _ => Line(Vec::new()),
             };
-            self.block_row(Row::User, prefix.and(Style::Bold, safe(line)));
+            self.block_row(Row::User, prefix.and(Style::User, safe(line)));
         }
     }
     /// A prompt sent while the turn runs: it waits above the prompt until
