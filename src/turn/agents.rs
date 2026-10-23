@@ -1,12 +1,11 @@
 //! The children a turn starts with `agent`: sessions of their own in the
-//! parent's `agents` directory, each run on a thread of its own with its
-//! profile's model, policy and MCP servers, in the parent's directory. A
+//! parent's `agents` directory, admitted through the host's same session
+//! authority as directly opened views, with each child's profile and policy. A
 //! message returns at once; `wait` reads how they stand from their logs, so
 //! a child the user drives from another window reads the same.
-use super::{AgentCall, Approve, Ask, Request, Sink, Task, Turn};
+use super::{AgentCall, ChildStart, Task, Turn, Work};
 use crate::{
     cancel::{self, Flag},
-    clock::Clock,
     conversation::{
         AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message,
         OUTPUT_LIMIT, PROMPT_LIMIT, Role, Status, Tool,
@@ -14,12 +13,11 @@ use crate::{
     error::{Error, Fact, Result},
     executor::Run,
     file::Open,
-    mcp::Servers,
     session::{self, History, Outcome, Record},
 };
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -28,7 +26,6 @@ use std::{
         atomic::Ordering,
         mpsc::{self, Receiver, Sender},
     },
-    thread::JoinHandle,
     time::Duration,
 };
 
@@ -38,31 +35,27 @@ const TICK: Duration = Duration::from_millis(100);
 /// many looks: every few seconds.
 const POLL: u32 = 20;
 
-/// The children of one turn that run in this process.
+/// The turn retains work handles, not engines or MCP sets. The authority
+/// publishes an outcome at session idle; no parent join is needed to publish it.
 pub(super) struct Agents {
     running: HashMap<String, Running>,
-    /// Each child's MCP servers, kept between its turns until the parent's
-    /// turn ends.
-    servers: HashMap<String, Arc<Servers>>,
-    /// Why a child's last turn here failed, where its log may not say.
     failed: HashMap<String, String>,
-    /// A child's thread sends its name as its turn ends, to wake a wait.
+    link: Arc<Flag>,
     sender: Sender<String>,
     ended: Receiver<String>,
-    /// A child needed an approval no one could give.
     pub(super) stuck: bool,
 }
 struct Running {
-    flag: Arc<Flag>,
-    thread: JoinHandle<Result<Outcome>>,
+    work: Work,
+    reported: bool,
 }
 impl Default for Agents {
     fn default() -> Self {
         let (sender, ended) = mpsc::channel();
         Self {
             running: HashMap::new(),
-            servers: HashMap::new(),
             failed: HashMap::new(),
+            link: Arc::new(Flag::new(false)),
             sender,
             ended,
             stuck: false,
@@ -70,53 +63,50 @@ impl Default for Agents {
     }
 }
 impl Agents {
-    /// Joins the children whose turns ended.
     fn reap(&mut self) {
         while self.ended.try_recv().is_ok() {}
-        let ended: Vec<String> = (self.running.iter())
-            .filter(|(_, running)| running.thread.is_finished())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in ended {
-            self.join(&name);
+        for (name, running) in &mut self.running {
+            if running.reported {
+                continue;
+            }
+            let Some(result) = running.work.outcome() else {
+                continue;
+            };
+            running.reported = true;
+            match result {
+                Ok(Outcome::ApprovalRequired) => self.stuck = true,
+                Err(error) if error.name() != "Cancelled" => {
+                    self.failed.insert(name.clone(), error.to_string());
+                }
+                _ => {}
+            }
         }
     }
-    /// The children that still run here.
     fn live(&self) -> impl Iterator<Item = &String> {
-        (self.running.iter())
-            .filter(|(_, running)| !running.thread.is_finished())
+        self.running
+            .iter()
+            .filter(|(_, running)| running.work.running())
             .map(|(name, _)| name)
     }
-    fn join(&mut self, name: &str) {
-        let Some(running) = self.running.remove(name) else {
-            return;
-        };
-        let result = (running.thread.join()).unwrap_or_else(|_| Err(Error::new("ChildPanicked")));
-        match result {
-            Ok(Outcome::ApprovalRequired) => self.stuck = true,
-            Err(error) if error.name() != "Cancelled" => {
-                self.failed.insert(name.into(), error.to_string());
-            }
-            _ => {}
-        }
-    }
-    /// Waits for every child here to end, unless `flag` stops the wait.
     pub(super) fn finish(&mut self, flag: &Flag) {
         while self.live().next().is_some() && cancel::check(flag).is_ok() {
             let _ = self.ended.recv_timeout(TICK);
+            self.reap();
         }
+        self.reap();
     }
-    /// Stops every child, waits for each to end, and stops their servers.
     pub(super) fn stop(&mut self) {
+        self.link.store(true, Ordering::Release);
         for running in self.running.values() {
-            running.flag.store(true, Ordering::Relaxed);
+            running.work.stop();
         }
-        let names: Vec<String> = self.running.keys().cloned().collect();
-        for name in names {
-            self.join(&name);
+        // Only the host reconciles sessions. No registry/machine lock is
+        // held by this wait, and maintenance never joins an unfinished parent.
+        while self.live().next().is_some() {
+            let _ = self.ended.recv_timeout(TICK);
+            self.reap();
         }
-        while self.ended.try_recv().is_ok() {}
-        self.servers.clear();
+        self.reap();
     }
 }
 impl Drop for Agents {
@@ -364,18 +354,7 @@ impl Turn<'_, '_> {
         call: &str,
     ) -> Result<(String, bool)> {
         let path = self.child(name);
-        let config = &self.cfg.path;
-        // A child goes on as its session began; a new one starts where its
-        // parent's commands run.
-        let cfg = match super::resume(config, &path, Some(profile), true) {
-            Ok(Some(cfg)) => same_endpoint(&path, cfg),
-            Ok(None) => crate::config::Config::load(config, Some(profile)).map(|mut cfg| {
-                cfg.cwd.clone_from(&self.cwd);
-                cfg.file.environment.clone_from(&self.environment);
-                cfg
-            }),
-            Err(error) => Err(error),
-        };
+        let cfg = configuration(self.cfg, &path, profile, &self.cwd, &self.environment);
         let cfg = match cfg {
             Ok(cfg) => cfg,
             Err(error) => return Ok((format!("{name} could not start: {error}\n"), true)),
@@ -389,38 +368,32 @@ impl Turn<'_, '_> {
         self.agents.failed.remove(name);
         // The parent's session holds its children's.
         crate::file::create_dir(&self.path.join("agents"))?;
-        let clock = self.client.clock().clone();
-        let servers = (self.agents.servers.entry(name.into()))
-            .or_insert_with(|| Arc::new(Servers::new(clock.clone())))
-            .clone();
-        let flag = Arc::new(Flag::new(false));
-        let ask = self.sink.ask.clone();
-        let (sender, label, prompt) = (
-            self.agents.sender.clone(),
-            name.to_owned(),
-            prompt.to_owned(),
+        let sender = self.agents.sender.clone();
+        let label = name.to_owned();
+        let on_end = Arc::new(move || {
+            let _ = sender.send(label.clone());
+        });
+        let work = match (self.sink.spawn)(ChildStart {
+            cfg,
+            interactive: self.sink.approve.is_some(),
+            path,
+            task: Task::Prompt(prompt.into()),
+            origin,
+            label: name.into(),
+            link: self.agents.link.clone(),
+            on_end,
+        }) {
+            Ok(work) => work,
+            Err(error) => return Ok((format!("{name} could not start: {error}\n"), true)),
+        };
+        self.agents.running.insert(
+            name.into(),
+            Running {
+                work,
+                reported: false,
+            },
         );
-        let child = flag.clone();
-        let sessions = self.sink.sessions.map(Path::to_owned);
-        let thread = std::thread::Builder::new()
-            .name(format!("agent {name}"))
-            .spawn(move || {
-                let result = run(
-                    &cfg,
-                    &path,
-                    sessions.as_deref(),
-                    &prompt,
-                    (&label, ask, origin),
-                    &servers,
-                    &child,
-                    &clock,
-                );
-                let _ = sender.send(label);
-                result
-            })?;
-        let running = Running { flag, thread };
-        self.agents.running.insert(name.into(), running);
-        // Logged once the thread runs: a child that never started has no record.
+        // Logged only after authority admission; a refused child has no record.
         self.log(Record::Child {
             name: name.into(),
             profile: profile.into(),
@@ -442,12 +415,20 @@ impl Turn<'_, '_> {
             // A child another window drives is read from its log, now and then.
             if looks % POLL == 0 {
                 external = (names.iter()).any(|name| {
-                    !self.agents.running.contains_key(name) && session::busy(&self.child(name))
+                    !self
+                        .agents
+                        .running
+                        .get(name)
+                        .is_some_and(|running| running.work.running())
+                        && session::busy(&self.child(name))
                 });
             }
-            let here = names
-                .iter()
-                .any(|name| self.agents.running.contains_key(name));
+            let here = names.iter().any(|name| {
+                self.agents
+                    .running
+                    .get(name)
+                    .is_some_and(|running| running.work.running())
+            });
             if !here && !external {
                 break;
             }
@@ -470,7 +451,11 @@ impl Turn<'_, '_> {
             return Err(Error::new("UnknownChild").with(Fact::Detail("child", name.into())));
         };
         let head = format!("{name} ({})", child.profile);
-        let here = self.agents.running.contains_key(name);
+        let here = self
+            .agents
+            .running
+            .get(name)
+            .is_some_and(|running| running.work.running());
         // A child that just started may not have written its log yet.
         let history = match session::history(&path, &Flag::new(false)) {
             Ok(history) => history,
@@ -502,9 +487,13 @@ impl Turn<'_, '_> {
         if busy && let Some(command) = current(&history) {
             parts.push(format!("now: {}", crate::text::prefix(&command, 200)));
         }
-        let typed = history.turns.saturating_sub(child.sent);
-        if typed > 0 {
-            parts.push(format!("the user sent it {}", plural(typed, "message")));
+        if let Some(running) = self.agents.running.get(name)
+            && let Some(since) = running.work.parent_end()
+        {
+            let typed = typed_since(&path, since)?;
+            if typed > 0 {
+                parts.push(format!("the user sent it {}", plural(typed, "message")));
+            }
         }
         let mut section = format!("{head}: {}", parts.join(" · "));
         let reply = (history.messages.last())
@@ -519,9 +508,23 @@ impl Turn<'_, '_> {
     /// failed.
     fn halt(&mut self, name: &str) -> (String, bool) {
         self.agents.reap();
-        if let Some(running) = self.agents.running.get(name) {
-            running.flag.store(true, Ordering::Relaxed);
-            self.agents.join(name);
+        if let Some(running) = self
+            .agents
+            .running
+            .get(name)
+            .filter(|running| running.work.running())
+        {
+            running.work.stop();
+            while self
+                .agents
+                .running
+                .get(name)
+                .is_some_and(|running| running.work.running())
+            {
+                let _ = self.agents.ended.recv_timeout(TICK);
+                self.agents.reap();
+            }
+            self.agents.reap();
             return (format!("{name} stopped\n"), false);
         }
         match session::busy(&self.child(name)) {
@@ -532,6 +535,29 @@ impl Turn<'_, '_> {
             false => (format!("{name} is idle: nothing to stop\n"), false),
         }
     }
+}
+
+/// A child keeps its saved launch context, or starts in its parent's.
+/// Reloading its profile must not replace the parent's submitting variables
+/// with the shared runtime's startup environment.
+fn configuration(
+    parent: &crate::config::Config,
+    path: &Path,
+    profile: &str,
+    cwd: &Path,
+    environment: &crate::executor::Argv,
+) -> Result<crate::config::Config> {
+    let mut cfg = match super::resume(&parent.path, path, Some(profile), true)? {
+        Some(cfg) => same_endpoint(path, cfg)?,
+        None => {
+            let mut cfg = crate::config::Config::load(&parent.path, Some(profile))?;
+            cwd.clone_into(&mut cfg.cwd);
+            cfg.file.environment.clone_from(environment);
+            cfg
+        }
+    };
+    cfg.variables = parent.variables.clone();
+    Ok(cfg)
 }
 
 /// `cfg`, if the child at `path` still has its newest frame's endpoint. A
@@ -566,40 +592,336 @@ fn plural(count: u64, word: &str) -> String {
     format!("{count} {word}{s}")
 }
 
-/// One turn of a child, on its own thread: nothing to show, and its
-/// approvals, and its children's, go to the user labeled with its name.
-#[allow(clippy::too_many_arguments)]
-fn run(
-    cfg: &crate::config::Config,
-    path: &Path,
-    sessions: Option<&Path>,
-    prompt: &str,
-    (label, ask, origin): (&str, Option<Arc<Ask>>, Option<crate::session::Origin>),
-    servers: &Servers,
-    flag: &Flag,
-    clock: &Clock,
-) -> Result<Outcome> {
-    let mut emit = |_| Ok(());
-    let mut approve =
-        (ask.clone()).map(|ask| move |request: &Request, why: &str| ask(label, request, why, flag));
-    let nested = ask.map(|ask| {
-        let label = label.to_owned();
-        Arc::new(
-            move |sub: &str, request: &Request, why: &str, flag: &Flag| {
-                ask(&format!("{label}/{sub}"), request, why, flag)
-            },
-        ) as Arc<Ask>
-    });
-    let mut sink = Sink {
-        origin,
-        emit: &mut emit,
-        approve: approve.as_mut().map(|approve| approve as &mut Approve),
-        servers,
-        sessions,
-        ask: nested,
-        queued: None,
-        seen: None,
+/// Count durable typed messages, not turns or the compacted active history.
+/// The caller first loaded this same log through the strict session reader.
+fn typed_since(path: &Path, since: u64) -> Result<u64> {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path.join("conversation.jsonl"))?;
+    file.seek(SeekFrom::Start(since))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err(Error::new("HistoryLimit"));
+    }
+    let mut typed = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        if let Record::Message { message } = crate::json::parse(line)?
+            && message.role == Role::User
+            && message.prompt.is_none()
+        {
+            typed += 1;
+        }
+    }
+    Ok(typed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        clock::Clock,
+        config::Config,
+        executor::{Argv, Variables},
+        session::{Header, Session, Settings},
+        test_support::{tempdir, write},
     };
-    let task = Task::Prompt(prompt.into());
-    super::run(cfg, &task, path, None, &mut sink, flag, clock)
+    use serde_json::json;
+
+    #[test]
+    fn typed_message_count_uses_durable_records_after_the_parent_prompt() {
+        let tmp = tempdir();
+        let mut bytes = Vec::new();
+        let append = |bytes: &mut Vec<u8>, record: Record| {
+            bytes.extend(serde_json::to_vec(&record).unwrap());
+            bytes.push(b'\n');
+        };
+        for text in ["an older user message", "the parent's prompt"] {
+            append(
+                &mut bytes,
+                Record::Message {
+                    message: Message::text(Role::User, text.into()),
+                },
+            );
+        }
+        let since = bytes.len() as u64;
+        append(&mut bytes, Record::Started { at_ms: 0 });
+        for text in ["queued in the same turn", "queued\nmultiline input"] {
+            append(
+                &mut bytes,
+                Record::Message {
+                    message: Message::text(Role::User, text.into()),
+                },
+            );
+        }
+        for prompt in [
+            crate::conversation::Prompt::Compact,
+            crate::conversation::Prompt::Resume,
+        ] {
+            let mut message = Message::text(Role::User, "not typed input".into());
+            message.prompt = Some(prompt);
+            append(&mut bytes, Record::Message { message });
+        }
+        append(
+            &mut bytes,
+            Record::Edit {
+                messages: vec![session::Entry::New(Box::new(Message::text(
+                    Role::User,
+                    "history edit, not a Message record".into(),
+                )))],
+            },
+        );
+        append(
+            &mut bytes,
+            Record::Message {
+                message: Message::text(Role::Assistant, "reply".into()),
+            },
+        );
+        append(&mut bytes, Record::done(&Ok(Outcome::Completed), 0));
+        // A concurrent append is not durable until its complete line exists.
+        bytes.extend(br#"{"type":"message","message":{"role":"user","content":"partial"#);
+        std::fs::write(tmp.path().join("conversation.jsonl"), bytes).unwrap();
+        assert_eq!(typed_since(tmp.path(), since).unwrap(), 2);
+    }
+
+    #[test]
+    fn parent_and_child_fetches_are_scrubbed_from_both_tools_after_child_reload() {
+        use crate::{
+            mcp::Servers,
+            test_support::{Peer, call, chat, mcp_command, response},
+            turn::{Event, Sink},
+        };
+        use std::ffi::OsStr;
+
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let shell = r#"[ -z "${PARENT_HOLDER+x}${PARENT_ALIAS+x}${CHILD_HOLDER+x}${CHILD_ALIAS+x}" ] &&
+            [ "$ORDINARY" = kept ] && printf bounded-context-ok"#;
+        let replies = (0..3)
+            .flat_map(|n| {
+                let calls = json!([
+                    call(0, &format!("shell-{n}"), shell),
+                    {"index":1,"id":format!("mcp-{n}"),"type":"function","function":{
+                        "name":"mcp","arguments":r#"{"server":"fake","tool":"env","arguments":{}}"#}}
+                ]);
+                [response(&chat(Some(calls))), response(&chat(None))]
+            })
+            .collect();
+        let peer = Peer::start(replies);
+        let command = mcp_command(
+            "turn::tools::tests::environment_server",
+            &tmp.path().join("received"),
+            &tmp.path().join("clock"),
+            "2025-06-18",
+        );
+        let path = tmp.path().join("config.json");
+        let mut file = json!({
+            "default":"parent", "endpoint":format!("{}/model", peer.url),
+            "cwd":tmp.path(), "environment":["/bin/sh","-c"], "proxy_env":false,
+            "policy":{"shell":"allow","mcp":"allow"}, "mcp":["fake"],
+            "mcp_servers":{"fake":{"command":command,
+                "env":["PARENT_HOLDER","PARENT_ALIAS","CHILD_HOLDER","CHILD_ALIAS"]}},
+            "profiles":{
+                "parent":{"model":"parent","agents":["child"],
+                    "api_key_command":"printf '%s' \"$PARENT_HOLDER\""},
+                "child":{"model":"child","api_key_command":"printf '%s' \"$CHILD_HOLDER\""}
+            }
+        });
+        write(&path, file.clone());
+        let mut parent = Config::load(&path, None).unwrap();
+        parent.variables = Arc::new(Variables::new(vec![
+            ("HOME".into(), tmp.path().into()),
+            ("XDG_CONFIG_HOME".into(), tmp.path().into()),
+            ("XDG_STATE_HOME".into(), tmp.path().into()),
+            ("XDG_CACHE_HOME".into(), tmp.path().into()),
+            ("PATH".into(), "/bin:/usr/bin".into()),
+            (
+                "PARENT_HOLDER".into(),
+                "synthetic-parent-context-key".into(),
+            ),
+            ("PARENT_ALIAS".into(), "synthetic-parent-context-key".into()),
+            ("CHILD_HOLDER".into(), "synthetic-child-context-key".into()),
+            ("CHILD_ALIAS".into(), "synthetic-child-context-key".into()),
+            ("ORDINARY".into(), "kept".into()),
+        ]));
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let servers = Servers::new(clock.clone());
+        let check_tools = |cfg: &Config, session: &Path| {
+            let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
+            let mut results = Vec::new();
+            {
+                let mut emit = |event| {
+                    if let Event::Record(Record::Message { message }) = event
+                        && message.role == Role::Tool
+                    {
+                        results.push(message);
+                    }
+                    Ok(())
+                };
+                let mut sink = Sink {
+                    origin: None,
+                    spawn: host.spawn(),
+                    emit: &mut emit,
+                    approve: None,
+                    servers: &servers,
+                    sessions: Some(tmp.path()),
+
+                    queued: None,
+                    seen: None,
+                };
+                let outcome = crate::turn::run(
+                    cfg,
+                    &Task::Prompt("go".into()),
+                    session,
+                    None,
+                    &mut sink,
+                    &flag,
+                    &clock,
+                )
+                .unwrap();
+                assert_eq!(outcome, Outcome::Completed);
+            }
+            assert_eq!(results.len(), 2);
+            for result in &results {
+                assert_eq!(result.result.as_ref().unwrap().exit_code, Some(0));
+            }
+            assert!(
+                results[0]
+                    .content
+                    .as_ref()
+                    .unwrap()
+                    .contains("bounded-context-ok")
+            );
+            let content = results[1].content.as_ref().unwrap();
+            let (_, text) = content.split_once("\n\n").unwrap();
+            let environment: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(environment["ORDINARY"], "kept");
+            for name in [
+                "PARENT_HOLDER",
+                "PARENT_ALIAS",
+                "CHILD_HOLDER",
+                "CHILD_ALIAS",
+            ] {
+                assert!(environment.get(name).is_none(), "{name} survived in MCP");
+            }
+        };
+        let parent_key = parent.profile.api_key_command.as_deref().unwrap();
+        crate::turn::api_key(&parent, parent_key, &flag, &clock).unwrap();
+        let child_path = tmp.path().join("child");
+        let child = configuration(
+            &parent,
+            &child_path,
+            "child",
+            &parent.cwd,
+            &parent.file.environment,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&parent.variables, &child.variables));
+        assert!(
+            child
+                .variables
+                .fetched(OsStr::new("synthetic-parent-context-key"))
+        );
+        // The child's turn fetches a different key; its tools must also hide
+        // the parent's key under ordinary, explicitly passed names.
+        check_tools(&child, &child_path);
+        assert!(
+            parent
+                .variables
+                .fetched(OsStr::new("synthetic-child-context-key"))
+        );
+        check_tools(&parent, &tmp.path().join("parent"));
+
+        // Reloading with no own key must still hide both remembered values.
+        file["profiles"]["child"]["api_key_command"] = serde_json::Value::Null;
+        write(&path, file);
+        let reloaded = configuration(
+            &parent,
+            &child_path,
+            "child",
+            &parent.cwd,
+            &parent.file.environment,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&parent.variables, &reloaded.variables));
+        assert!(reloaded.profile.api_key_command.is_none());
+        check_tools(&reloaded, &child_path);
+        assert_eq!(peer.finish().len(), 6);
+    }
+
+    #[test]
+    fn new_and_reloaded_children_inherit_the_parent_variables_not_the_runtime_environment() {
+        let tmp = tempdir();
+        let path = tmp.path().join("config.json");
+        let mut file = json!({
+            "default": "parent", "cwd": tmp.path(),
+            "environment": ["/unused/config-launcher"],
+            "profiles": {
+                "parent": {"endpoint":"http://127.0.0.1:1/model", "model":"parent", "agents":["child"]},
+                "child": {"endpoint":"http://127.0.0.1:1/model", "model":"child"}
+            }
+        });
+        write(&path, file.clone());
+        let mut parent = Config::load(&path, None).unwrap();
+        parent.variables = Arc::new(Variables::new(vec![
+            ("PATH".into(), "/parent/bin".into()),
+            ("SSH_AUTH_SOCK".into(), "/parent/agent".into()),
+        ]));
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let environment = Argv::try_from(vec!["/saved/launcher".into(), "-c".into()]).unwrap();
+        let child_path = tmp.path().join("child");
+        let child = configuration(&parent, &child_path, "child", &cwd, &environment).unwrap();
+        assert_eq!(child.cwd, cwd);
+        assert_eq!(child.file.environment, environment);
+        assert!(Arc::ptr_eq(&child.variables, &parent.variables));
+
+        let (mut session, _) = Session::open(&child_path).unwrap();
+        session
+            .start(
+                Header {
+                    cwd: cwd.clone(),
+                    environment: environment.clone(),
+                    created_ms: 42,
+                },
+                crate::turn::frame(&child, &[]),
+            )
+            .unwrap();
+        session
+            .append(Record::Settings(Settings {
+                name: None,
+                profile: "child".into(),
+                effort: None,
+            }))
+            .unwrap();
+        drop(session);
+
+        // A changed profile really reloads, but neither its default launcher
+        // nor the runtime's ambient variables may replace inherited context.
+        file["profiles"]["child"]["model"] = json!("reloaded-child");
+        write(&path, file);
+        parent.variables = Arc::new(Variables::new(vec![
+            ("PATH".into(), "/next-parent/bin".into()),
+            ("VIRTUAL_ENV".into(), "/next-parent/venv".into()),
+        ]));
+        let changed_default = Argv::try_from(vec!["/different/launcher".into()]).unwrap();
+        let resumed =
+            configuration(&parent, &child_path, "child", tmp.path(), &changed_default).unwrap();
+        assert_eq!(resumed.profile.model, "reloaded-child");
+        assert_eq!(resumed.cwd, cwd);
+        assert_eq!(
+            resumed.file.environment.program,
+            Path::new("/unused/config-launcher")
+        );
+        let (header, _) = session::recorded(&child_path).unwrap();
+        assert_eq!(header.environment, environment);
+        assert!(Arc::ptr_eq(&resumed.variables, &parent.variables));
+        assert!(!Arc::ptr_eq(&resumed.variables, &child.variables));
+    }
 }

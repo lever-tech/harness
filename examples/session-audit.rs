@@ -106,6 +106,7 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/clock.rs", include_bytes!("../src/clock.rs")),
     ("src/config.json", include_bytes!("../src/config.json")),
     ("src/config.rs", include_bytes!("../src/config.rs")),
+    ("src/control.rs", include_bytes!("../src/control.rs")),
     (
         "src/conversation.rs",
         include_bytes!("../src/conversation.rs"),
@@ -174,6 +175,23 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../src/prompts/shell.md"),
     ),
     ("src/queue.rs", include_bytes!("../src/queue.rs")),
+    ("src/runtime.rs", include_bytes!("../src/runtime.rs")),
+    (
+        "src/runtime/owner.rs",
+        include_bytes!("../src/runtime/owner.rs"),
+    ),
+    (
+        "src/runtime/registry.rs",
+        include_bytes!("../src/runtime/registry.rs"),
+    ),
+    (
+        "src/runtime/reaper.rs",
+        include_bytes!("../src/runtime/reaper.rs"),
+    ),
+    (
+        "src/runtime/transport.rs",
+        include_bytes!("../src/runtime/transport.rs"),
+    ),
     ("src/serve.rs", include_bytes!("../src/serve.rs")),
     (
         "src/serve/client.html",
@@ -184,11 +202,27 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../src/serve/client.test.cjs"),
     ),
     ("src/serve/http.rs", include_bytes!("../src/serve/http.rs")),
+    (
+        "src/serve/local.rs",
+        include_bytes!("../src/serve/local.rs"),
+    ),
+    (
+        "src/serve/socket.rs",
+        include_bytes!("../src/serve/socket.rs"),
+    ),
     ("src/serve/hub.rs", include_bytes!("../src/serve/hub.rs")),
+    (
+        "src/serve/startup.html",
+        include_bytes!("../src/serve/startup.html"),
+    ),
     ("src/session.rs", include_bytes!("../src/session.rs")),
     (
         "src/session/follow.rs",
         include_bytes!("../src/session/follow.rs"),
+    ),
+    (
+        "src/session/spending.rs",
+        include_bytes!("../src/session/spending.rs"),
     ),
     (
         "src/session/history.rs",

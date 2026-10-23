@@ -1,35 +1,37 @@
-//! `lh serve`: one session over HTTP, for a browser on the same network.
-//! A subcommand, not a daemon: one turn at a time, like the terminal UI, and
-//! the same turn, log, and `/` grammar underneath. No TLS and no
-//! authentication — the network is the boundary — and the address it binds is
-//! the caller's to choose.
+//! `lh serve`: session-qualified browser views over local HTTP or a private
+//! Unix backend for a same-host authenticated TLS proxy.
+//! A persistent browser entry and view of the same local authority as the
+//! terminal. Loopback TCP requires a per-start private-file capability;
+//! external authenticated HTTPS ingress uses the private Unix backend.
 mod http;
 mod hub;
+mod local;
+mod socket;
 
 use crate::{
-    cancel::{self, Flag},
+    cancel,
     clock::Clock,
     config::Config,
-    conversation::{self, AgentAction, PROMPT_LIMIT},
+    conversation::PROMPT_LIMIT,
     error::{Error, Result},
     file, json,
-    mcp::Servers,
     policy::Approval,
-    queue::Queue,
+    runtime::{Client, Question, Receipt, Returned},
     session::{self, Appended, Entry, Record, Settings},
-    turn::{self, Event, Request as Call, Sink, Task},
+    turn::{self, Event, Task},
     ui::command::{self, Command},
     wire::Effort,
 };
-use hub::{ASK, Finished, Hub};
+use http::Stream;
+use hub::Hub;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::Write,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 /// The port `serve` listens on without `--port`.
@@ -43,25 +45,398 @@ const CLIENT: &str = include_str!("serve/client.html");
 
 /// What one `/` command does here, and whether the client must read the
 /// session again.
-type Run = fn(&mut Serve, Option<String>) -> Result<bool>;
+type Run = fn(&mut View, Option<String>) -> Result<bool>;
+enum CommandAction {
+    New,
+    Session,
+    Compact,
+    Apply(Run),
+}
 /// Every `/` command and what the web client does with it. The grammar is
 /// `command::HELP`; this is the other half, and a test holds the two
 /// together.
-const COMMANDS: &[(&str, Run)] = &[
-    ("new", new),
-    ("name", name),
-    ("profile", profile),
-    ("effort", effort),
-    ("session", session),
-    ("rewind", rewind),
-    ("compact", compact),
-    ("help", help),
-    ("q", quit),
+const COMMANDS: &[(&str, CommandAction)] = &[
+    ("new", CommandAction::New),
+    ("name", CommandAction::Apply(name)),
+    ("profile", CommandAction::Apply(profile)),
+    ("effort", CommandAction::Apply(effort)),
+    ("session", CommandAction::Session),
+    ("rewind", CommandAction::Apply(rewind)),
+    ("compact", CommandAction::Compact),
+    ("help", CommandAction::Apply(help)),
+    ("q", CommandAction::Apply(quit)),
 ];
 
+/// At most eight HTTP session adapters, below the runtime's 32 sessions / 64
+/// clients. Fresh, uncreated session reservations occupy the same slots.
+const VIEW_LIMIT: usize = 8;
+type SharedView = Arc<Mutex<View>>;
+#[derive(Default)]
+struct Views {
+    entries: BTreeMap<String, (SharedView, u64)>,
+    used: u64,
+}
+impl Views {
+    fn get(&mut self, id: &str) -> Option<SharedView> {
+        let (view, used) = self.entries.get_mut(id)?;
+        self.used += 1;
+        *used = self.used;
+        Some(view.clone())
+    }
+    /// Return the evicted adapter so its connection closes after unlocking
+    /// the map. Requests and event streams pin their Arc until they end.
+    fn insert(&mut self, id: String, view: SharedView) -> Result<Option<SharedView>> {
+        let evicted = if self.entries.len() >= VIEW_LIMIT {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, (view, _))| Arc::strong_count(view) == 1)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(id, _)| id.clone())
+                .ok_or(Error::new("ViewLimit"))?;
+            self.entries.remove(&victim).map(|(view, _)| view)
+        } else {
+            None
+        };
+        self.used += 1;
+        self.entries.insert(id, (view, self.used));
+        Ok(evicted)
+    }
+}
+
+/// A prepared loopback endpoint. Acquire before applying explicit session
+/// settings, just like Private::bind. Either standard loopback address selects
+/// the port; both families are held before minting an unpredictable origin.
+/// The owned private startup link is removed on drop.
+pub struct Local {
+    bound: local::Bound,
+    host: String,
+    capability: Arc<local::Capability>,
+    link: local::Link,
+}
+impl Local {
+    pub fn bind(state_root: &Path, address: SocketAddr) -> Result<Self> {
+        local_bind(address)?;
+        let bound = local::Bound::bind(address.port())?;
+        let port = bound.ipv4.local_addr()?.port();
+        // Origin and Bearer entropy are independent, and minted only after
+        // every available localhost resolver destination is exclusively held.
+        let host = local::host(port)?;
+        let capability = Arc::new(local::Capability::new()?);
+        let link = capability.link(state_root, port, &host)?;
+        Ok(Self {
+            bound,
+            host,
+            capability,
+            link,
+        })
+    }
+    fn announce(&self, out: &mut impl Write) -> Result<()> {
+        writeln!(out, "lh: {}", self.link.path().display())?;
+        Ok(())
+    }
+}
+
+/// A checked and acquired private ingress backend. Construct it before
+/// applying explicit session changes, so invalid ingress has no log effects.
+pub struct Private {
+    backend: socket::Bound,
+    access: Access,
+}
+impl Private {
+    pub fn bind(path: &Path, origin: &str) -> Result<Self> {
+        let access = Access::proxy(origin)?;
+        Ok(Self {
+            backend: socket::Bound::bind(path)?,
+            access,
+        })
+    }
+}
+
+/// A persistent listener, not a persistent session execution owner. Selection
+/// belongs to /s/ID/ pages; the bounded map contains only transport adapters.
+pub struct Serve {
+    cfg: Config,
+    config_path: PathBuf,
+    sessions: PathBuf,
+    initial: String,
+    initial_path: PathBuf,
+    clock: Clock,
+    views: Mutex<Views>,
+}
+impl Serve {
+    pub fn new(
+        cfg: Config,
+        config_path: &Path,
+        sessions: &Path,
+        selected: Option<&Path>,
+        name: Option<String>,
+        clock: Clock,
+    ) -> Result<Self> {
+        let view = View::new(
+            cfg.clone(),
+            config_path,
+            sessions,
+            selected,
+            name,
+            clock.clone(),
+        )?;
+        let initial = view.id();
+        if !web_id(&initial) {
+            return Err(Error::new("InvalidArgument"));
+        }
+        let initial_path = view.path.clone();
+        let mut views = Views::default();
+        views.insert(initial.clone(), Arc::new(Mutex::new(view)))?;
+        Ok(Self {
+            cfg,
+            config_path: config_path.into(),
+            sessions: sessions.into(),
+            initial,
+            initial_path,
+            clock,
+            views: Mutex::new(views),
+        })
+    }
+    fn view(&self, id: &str) -> Result<SharedView> {
+        if !web_id(id) {
+            return Err(Error::new("InvalidArgument"));
+        }
+        if let Some(view) = self.views.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            return Ok(view);
+        }
+        // Resolve and load outside the map lock. Fresh IDs are admitted only
+        // by reserve(), never invented by a request for a nonexistent path.
+        let path = if id == self.initial && self.initial_path.exists() {
+            self.initial_path.clone()
+        } else {
+            session::find(&self.sessions, id).ok_or(Error::new("UnknownSession"))?
+        };
+        if session::id(&self.sessions, &path) != id {
+            return Err(Error::new("UnknownSession"));
+        }
+        let (_, settings) = session::recorded(&path)?;
+        if settings
+            .as_ref()
+            .is_some_and(|settings| settings.profile != self.cfg.name)
+        {
+            return Err(Error::new("SessionProfileMismatch"));
+        }
+        let cfg = turn::resume(&self.config_path, &path, None, true)?
+            .ok_or(Error::new("UnknownSession"))?;
+        if cfg.name != self.cfg.name {
+            return Err(Error::new("SessionProfileMismatch"));
+        }
+        let view = Arc::new(Mutex::new(View::new(
+            cfg,
+            &self.config_path,
+            &self.sessions,
+            Some(&path),
+            None,
+            self.clock.clone(),
+        )?));
+        let (selected, evicted) = {
+            let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = views.get(id) {
+                return Ok(existing);
+            }
+            let evicted = views.insert(id.into(), view.clone())?;
+            (view, evicted)
+        };
+        drop(evicted);
+        Ok(selected)
+    }
+    fn reserve(&self, name: Option<String>) -> Result<String> {
+        if name
+            .as_deref()
+            .is_some_and(|name| !crate::text::valid_label(name))
+        {
+            return Err(Error::new("InvalidName"));
+        }
+        loop {
+            let view = View::new(
+                self.cfg.clone(),
+                &self.config_path,
+                &self.sessions,
+                None,
+                name.clone(),
+                self.clock.clone(),
+            )?;
+            let id = view.id();
+            let view = Arc::new(Mutex::new(view));
+            let evicted = {
+                let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+                // session::fresh checks disk, not other uncreated reservations.
+                if views.entries.contains_key(&id) {
+                    continue;
+                }
+                views.insert(id.clone(), view)?
+            };
+            drop(evicted);
+            return Ok(id);
+        }
+    }
+    fn navigation(&self, command: Command) -> Result<String> {
+        match command.name {
+            "new" => self.reserve(command.arg),
+            "session" => {
+                let id = command.arg.ok_or(Error::new("InvalidArgument"))?;
+                let view = self.view(&id)?;
+                let id = view.lock().unwrap_or_else(|e| e.into_inner()).id();
+                Ok(id)
+            }
+            _ => Err(Error::new("UnknownCommand")),
+        }
+    }
+    fn landing(&self) -> Result<String> {
+        match self.view(&self.initial) {
+            Ok(_) => Ok(page(&self.initial)),
+            Err(error) if error.name() == "UnknownSession" => Ok(page(&self.reserve(None)?)),
+            Err(error) => Err(error),
+        }
+    }
+    fn tick(&self) {
+        let ids: Vec<_> = self
+            .views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            // Pin only the adapter being polled, never the entire cache.
+            let view = self
+                .views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .get(&id)
+                .map(|(view, _)| view.clone());
+            let Some(view) = view else {
+                continue;
+            };
+            // Never wait for another session's HTTP operation while ticking.
+            let Ok(mut state) = view.try_lock() else {
+                continue;
+            };
+            state.applied();
+            state.follow();
+            if !state.busy && Arc::strong_count(&view) == 2 {
+                // Map + this tick only: neither a browser stream/request nor
+                // accepted work needs an attachment. The listener stays up;
+                // a later request opens/autostarts the authority lazily.
+                state.detach();
+            }
+        }
+    }
+    /// Consume the endpoint acquired before any session-setting mutations.
+    /// Print only the private link's pathname, never its secret or URL.
+    pub fn run(self, local: Local) -> Result<()> {
+        let _signals = cancel::Signals::install()?;
+        local.announce(&mut std::io::stderr())?;
+        self.listen(local, &cancel::CANCELLED)
+    }
+    /// Private same-user backend for a same-host authenticated TLS proxy.
+    /// CLI must require --socket and --origin together, excluding --bind/port.
+    /// Host and Origin must be forwarded unchanged by the proxy.
+    pub fn run_socket(self, private: Private) -> Result<()> {
+        let Private { backend, access } = private;
+        let listener = http::Listener::Unix(backend.listener.try_clone()?);
+        let _signals = cancel::Signals::install()?;
+        writeln!(std::io::stderr(), "lh: private HTTP backend")?;
+        self.listen_backend(listener, access, &cancel::CANCELLED)
+    }
+    fn listen(self, local: Local, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+        let Local {
+            bound,
+            host,
+            capability,
+            link: _link,
+        } = local;
+        let listener = http::Listener::Local {
+            ipv4: bound.ipv4,
+            ipv6: bound.ipv6,
+            ipv6_first: false,
+        };
+        self.listen_backend(listener, Access::Local { capability, host }, stop)
+    }
+    fn listen_backend(
+        self,
+        listener: http::Listener,
+        access: Access,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let server = Arc::new(self);
+        let answering = server.clone();
+        let access = Arc::new(access);
+        let checking = access.clone();
+        let gate: Arc<http::Gate> = Arc::new(move |request| authorize(&checking, request));
+        let handle: Arc<http::Handler> = Arc::new(move |request, stream| {
+            let _ = route(&answering, &access, request, stream);
+        });
+        http::listen(listener, stop, handle, gate, &|| server.tick())
+    }
+}
+fn local_bind(bind: SocketAddr) -> Result<()> {
+    if bind.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        && bind.ip() != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    {
+        return Err(Error::new("NonLoopbackBind"));
+    }
+    // Browsers erase HTTP's default :80 from Host. The required explicit
+    // port must not become an exception to exact authority validation.
+    if bind.port() == 80 {
+        return Err(Error::new("InvalidArgument"));
+    }
+    Ok(())
+}
+fn web_id(id: &str) -> bool {
+    session::valid_id(id)
+        && id.split('/').all(|part| {
+            part.len() <= 64
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+fn page(id: &str) -> String {
+    format!("/s/{id}/")
+}
+/// No decoding or normalization: IDs are plain path components, including
+/// PARENT/CHILD IDs. Page paths end in /; actions split from the right.
+fn selected(path: &str) -> Result<(&str, &str)> {
+    let rest = path.strip_prefix("/s/").ok_or(Error::new("NotFound"))?;
+    let last = rest.rsplit_once('/').ok_or(Error::new("NotFound"))?;
+    let (id, action) = if let Some(id) = rest.strip_suffix('/') {
+        (id, "")
+    } else if matches!(
+        last.1,
+        "events" | "sessions" | "prompt" | "answer" | "cancel"
+    ) {
+        last
+    } else if let Some((id, _)) = rest
+        .rsplit_once("/artifact/")
+        .filter(|(_, file)| !file.contains('/'))
+    {
+        (id, &rest[id.len() + 1..])
+    } else {
+        last
+    };
+    if !web_id(id) {
+        return Err(Error::new("InvalidArgument"));
+    }
+    Ok((id, action))
+}
+
+struct Recovery {
+    returned: Returned,
+    at: u64,
+}
 /// Everything the routes share. One lock: a turn is one at a time, and what
 /// it leaves behind is small.
-pub struct Serve {
+struct View {
     cfg: Config,
     config_path: PathBuf,
     sessions: PathBuf,
@@ -77,18 +452,22 @@ pub struct Serve {
     /// The log, as far as this server has read it: what another view of the
     /// session appends is published from here.
     tail: Option<session::Tail>,
-    /// The log could not be read. Noted once; reads go on each second.
+    /// The log could not be read. Noted once; listener ticks retry it.
     lost: bool,
-    /// The events, and the calls waiting for an answer.
+    /// Transport replay only; the owner controls execution and approvals.
     hub: Arc<Hub>,
-    /// How long a call waits for an answer; the tests shorten it.
-    ask: Duration,
+    /// Attached lazily and released when idle without pinned HTTP requests
+    /// or streams. Detaching never owns/stops accepted execution.
+    client: Option<Client>,
+    pending: BTreeMap<u64, Question>,
+    /// Runtime-owned until its exact SSE frame is successfully written.
+    /// Retain text independently of bounded replay, including on reload.
+    returned: BTreeMap<u64, Recovery>,
+    run: Option<u64>,
     busy: bool,
-    queue: Arc<Queue>,
-    servers: Arc<Servers>,
     clock: Clock,
 }
-impl Serve {
+impl View {
     /// The session at `session`, or a new one under `sessions`; `name` names
     /// it, else it keeps the one it was given.
     pub fn new(
@@ -99,7 +478,7 @@ impl Serve {
         name: Option<String>,
         clock: Clock,
     ) -> Result<Self> {
-        let hub = Arc::new(Hub::new(clock.clone()));
+        let hub = Arc::new(Hub::new()?);
         let mut server = Self {
             cfg,
             config_path: config_path.to_owned(),
@@ -113,10 +492,11 @@ impl Serve {
             tail: None,
             lost: false,
             hub,
-            ask: ASK,
+            client: None,
+            pending: BTreeMap::new(),
+            returned: BTreeMap::new(),
+            run: None,
             busy: false,
-            queue: Arc::new(Queue::default()),
-            servers: Arc::new(Servers::new(clock.clone())),
             clock,
         };
         match session {
@@ -130,7 +510,9 @@ impl Serve {
                 server.seen = Some(tail.bytes());
                 server.tail = Some(tail);
                 server.path = path.to_owned();
-                server.hub.seed(&records)?;
+                server
+                    .hub
+                    .seed(&records, history.skipped, server.seen.unwrap_or(0))?;
                 if history.skipped > 0 {
                     let count = history.skipped;
                     server.note(&format!("{count} earlier messages are not shown"))?;
@@ -147,31 +529,94 @@ impl Serve {
         }
         Ok(server)
     }
-    /// Answer connections on `bind` until Ctrl-C.
-    pub fn run(self, bind: SocketAddr) -> Result<()> {
-        let listener = TcpListener::bind(bind)?;
-        let _signals = cancel::Signals::install()?;
-        writeln!(std::io::stderr(), "lh: http://{bind}/")?;
-        self.listen(listener, &cancel::CANCELLED)
+    fn detach(&mut self) {
+        // Drop without ACK: the runtime re-orphans anything not delivered.
+        self.client = None;
+        self.returned.clear();
+        self.hub.acknowledged(u64::MAX);
     }
-    /// Answer connections on `listener` until `stop`: the signal handler's
-    /// flag, or a test's own.
-    fn listen(self, listener: TcpListener, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
-        let serve = Arc::new(Mutex::new(self));
-        let answering = Arc::clone(&serve);
-        let handle: Arc<http::Handler> = Arc::new(move |request, stream| {
-            let _ = route(&answering, request, stream);
-        });
-        // Another view's records are published by the loop that answers
-        // connections: one look a second, no thread and no timer of its own.
-        let tick = move || {
-            let mut serve = serve.lock().unwrap_or_else(|error| error.into_inner());
-            // A turn that ended is taken first: its records are not read
-            // again, and its `busy` is not what follows.
-            serve.applied();
-            serve.follow();
+    fn republish_returned(&mut self) {
+        let Some(client) = &self.client else {
+            return;
         };
-        http::listen(listener, stop, handle, &tick)
+        for recovery in self.returned.values_mut() {
+            recovery.at = self
+                .hub
+                .recover(
+                    &client.incarnation,
+                    recovery.returned.sequence,
+                    &recovery.returned.text,
+                )
+                .unwrap_or(u64::MAX);
+        }
+    }
+    fn acknowledge_returned(&mut self) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        let delivered = self.hub.delivered_frame();
+        let through = self
+            .returned
+            .iter()
+            .take_while(|(_, recovery)| recovery.at <= delivered)
+            .map(|(sequence, _)| *sequence)
+            .last();
+        if let Some(through) = through
+            && client.acknowledge(through).is_ok()
+        {
+            self.returned.retain(|sequence, _| *sequence > through);
+            self.hub.acknowledged(through);
+        }
+    }
+    fn connected(&mut self) -> Result<()> {
+        if self.client.is_none() {
+            self.attach()?;
+        }
+        Ok(())
+    }
+    fn attach(&mut self) -> Result<()> {
+        let client = Client::open(
+            &self.cfg,
+            &self.path,
+            &self.sessions,
+            self.seen,
+            self.name.as_deref(),
+            self.clock.clone(),
+        )?;
+        self.client = Some(client);
+        self.pending.clear();
+        self.run = None;
+        self.busy = false;
+        self.applied();
+        self.settle()?;
+        self.control()?;
+        Ok(())
+    }
+    fn control(&self) -> Result<()> {
+        if let Some(client) = &self.client {
+            self.hub.push(&Event::Control {
+                incarnation: client.incarnation.clone(),
+                run: self.run,
+                // This follows the corresponding records in the stream. It
+                // is not an observation until that browser receives it.
+                seen: self.hub.log(),
+            })?;
+        }
+        Ok(())
+    }
+    fn approval(&self, question: &Question) -> Result<()> {
+        if let Some(client) = &self.client {
+            self.hub.push(&Event::Approval {
+                incarnation: client.incarnation.clone(),
+                run: question.run,
+                id: question.id,
+                tool_call_id: question.tool_call_id.clone(),
+                call: question.call.clone(),
+                why: question.why.clone(),
+                child: question.child.clone(),
+            })?;
+        }
+        Ok(())
     }
     /// The id of the session it serves.
     fn id(&self) -> String {
@@ -197,11 +642,15 @@ impl Serve {
         if let Some(tail) = &mut self.tail {
             tail.wrote(range);
         }
+        let _ = self.control();
     }
-    /// Show what another view of the session appended to the log, and take
-    /// the settings it recorded. A turn of this server's own holds the log,
-    /// so nothing else appends while it runs.
+    /// Follow idle edits/records outside runtime event delivery and take
+    /// their settings. While busy, the runtime's ordered frames are the
+    /// source of truth; reading ahead would duplicate final messages.
     fn follow(&mut self) {
+        if self.seen == Some(0) && !self.path.exists() {
+            return;
+        }
         if self.busy {
             return;
         }
@@ -212,8 +661,8 @@ impl Serve {
             Ok(Some(appended)) => appended,
             // The log no longer goes on from what was read: read it whole.
             Ok(None) => return self.reload(),
-            // A failed read is read whole once, then again each second until
-            // it reads.
+            // A failed read is read whole once, then retried on listener
+            // ticks until it reads.
             Err(_) if self.lost => return,
             Err(_) => return self.reload(),
         };
@@ -233,6 +682,7 @@ impl Serve {
         if let Some(settings) = settings {
             self.take_settings(settings);
         }
+        let _ = self.control();
     }
     /// Read the log whole again: it no longer goes on from what was read, or
     /// it began elsewhere. A client reads the session again from the start,
@@ -252,13 +702,23 @@ impl Serve {
             let _ = self.note("the log changed; shown again");
         }
         self.lost = false;
-        // Read whole, so this server is current with it: what a client reads
-        // next is the log as it is now.
-        self.seen = Some(tail.bytes());
+        // Following ahead is not delivery. Keep the browser's admission
+        // guard until the complete snapshot is sent; a shortened log has
+        // no valid old boundary at all.
+        if self.seen.is_some_and(|seen| seen > tail.bytes()) {
+            self.seen = Some(0);
+        }
+        let log = tail.bytes();
         let records: Vec<Record> = history.tail.iter().cloned().collect();
         self.tail = Some(tail);
         self.hub.clear();
-        let _ = self.hub.seed(&records);
+        let _ = self.hub.push(&Event::Reset);
+        let _ = self.hub.seed(&records, history.skipped, log);
+        self.republish_returned();
+        let _ = self.control();
+        for question in self.pending.values() {
+            let _ = self.approval(question);
+        }
         if let Some(settings) = history.settings {
             self.take_settings(settings);
         }
@@ -313,127 +773,183 @@ impl Serve {
     }
     /// Answer `text` in a turn; while one runs it waits for the turn's next
     /// pause, as a prompt typed in the terminal UI does.
-    fn send(&mut self, text: String) -> Result<()> {
-        if self.busy {
-            self.queue.push(&text)?;
-            let first = text.lines().next().unwrap_or("").to_owned();
-            return self.note(&format!("queued: {first}"));
-        }
-        self.start(Task::Prompt(text))
-    }
-    /// Run `task` on its own thread, reporting into the hub.
-    fn start(&mut self, task: Task) -> Result<()> {
-        // Report what another view appended first: the turn's own records
-        // are then the only thing beyond the cursor, and following skips
-        // them as the turn reports them itself.
+    fn send(&mut self, text: String, target: &Observed) -> Result<Receipt> {
+        self.connected()?;
+        self.applied();
         self.follow();
-        let flag = Arc::new(Flag::new(false));
-        self.hub.start(Arc::clone(&flag));
-        let (cfg, path) = (self.cfg.clone(), self.path.clone());
-        let (sessions, name, seen) = (self.sessions.clone(), self.name.clone(), self.seen);
-        let (hub, queue, servers, clock) = (
-            Arc::clone(&self.hub),
-            Arc::clone(&self.queue),
-            Arc::clone(&self.servers),
-            self.clock.clone(),
-        );
-        let ask = self.ask;
-        let turn_flag = Arc::clone(&flag);
-        let spawned = std::thread::Builder::new()
-            .name("turn".into())
-            .spawn(move || {
-                let asked = Arc::clone(&hub);
-                let asking: Arc<turn::Ask> = Arc::new(move |label, request, why, flag| {
-                    asked.ask(|id| approval(id, request, Some(label), why), ask, flag)
-                });
-                let mut seen = seen;
-                // The done record is written while the turn still owns its
-                // log. Publish it only after run releases that lock and the
-                // hub has the result: a client can send its next turn as
-                // soon as it reads done.
-                let mut done = None;
-                let mut emit = |event| {
-                    if matches!(&event, Event::Record(Record::Done { .. })) {
-                        done = Some(serde_json::to_vec(&event)?);
-                        Ok(())
-                    } else {
-                        hub.push(&event)
-                    }
-                };
-                let mut approve = |request: &Call, why: &str| {
-                    hub.ask(|id| approval(id, request, None, why), ask, &turn_flag)
-                };
-                let mut sink = Sink {
-                    origin: None,
-                    emit: &mut emit,
-                    approve: Some(&mut approve),
-                    ask: Some(asking),
-                    queued: Some(&queue),
-                    servers: &servers,
-                    sessions: Some(&sessions),
-                    seen: seen.as_mut(),
-                };
-                let result = turn::run(
-                    &cfg,
-                    &task,
-                    &path,
-                    name.as_deref(),
-                    &mut sink,
-                    &flag,
-                    &clock,
-                );
-                hub.finish(Finished { result, seen }, done.as_deref());
-            });
-        match spawned {
-            Ok(_) => {
-                self.busy = true;
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
+        let client = self
+            .client
+            .as_mut()
+            .ok_or(Error::new("RuntimeUnavailable"))?;
+        client.configure(&self.cfg)?;
+        let receipt =
+            client.submit_target(&text, Some(target.seen), &target.incarnation, target.run)?;
+        let changed = self.run != Some(receipt.run);
+        self.run = Some(receipt.run);
+        self.busy = true;
+        if changed {
+            self.control()?;
         }
+        if receipt.queued {
+            let first = text.lines().next().unwrap_or("");
+            self.note(&format!("queued: {first}"))?;
+        }
+        Ok(receipt)
     }
-    /// Take what the turn left, once it is done: the state that owns it reads
-    /// this before it does anything else.
+    fn check_target(&self, target: &Observed) -> Result<()> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(Error::new("RuntimeUnavailable"))?;
+        if client.incarnation != target.incarnation {
+            return Err(Error::new("RuntimeIncarnation"));
+        }
+        if client.current_run() != target.run {
+            return Err(Error::new("RuntimeChanged"));
+        }
+        Ok(())
+    }
+    fn start(&mut self, task: Task, target: &Observed) -> Result<()> {
+        self.connected()?;
+        self.applied();
+        self.follow();
+        // This View's mutex excludes all other polls of its Client. Check
+        // the caller's observation after polling, then start without another
+        // poll. Non-queuing owner admission atomically rejects a racing run.
+        self.check_target(target)?;
+        let client = self
+            .client
+            .as_mut()
+            .ok_or(Error::new("RuntimeUnavailable"))?;
+        client.configure(&self.cfg)?;
+        let receipt = client.start(task, Some(target.seen))?;
+        self.run = Some(receipt.run);
+        self.busy = true;
+        self.control()?;
+        Ok(())
+    }
+    /// Poll the common authority without retaining an execution owner. Its
+    /// callbacks never wait on HTTP clients; SSE keeps this view's replay.
     fn applied(&mut self) {
-        // What a client read is what this server has seen: another view's
-        // records are published as they come, and only delivery makes them
-        // seen here. A prompt sent before the client read them answers
-        // `SessionChanged`, which is the guard working.
+        self.acknowledge_returned();
         if let Some(delivered) = self.hub.delivered() {
             self.seen = Some(self.seen.unwrap_or(0).max(delivered));
         }
-        let Some(finished) = self.hub.take_finished() else {
+        let Some(client) = self.client.as_ref() else {
             return;
         };
-        // Sending and this final drain share the Serve lock. A prompt
-        // accepted after the worker stopped taking input is returned here,
-        // never stranded in the queue or carried into another session.
-        for text in self.queue.take() {
-            let first = text.lines().next().unwrap_or("");
-            let _ = self.note(&format!("not sent: {first}"));
-        }
-        self.busy = false;
-        if let Err(error) = &finished.result {
-            // The client reads the `done` record; this is for the terminal
-            // lh was started from.
-            let _ = writeln!(std::io::stderr(), "lh: turn failed: {}", error.name());
-        }
-        if let Some(seen) = finished.seen {
-            // The turn reported its own records as it wrote them: following
-            // goes on from where it left the log. It wrote from where this
-            // server had read, which is what it was given as `seen`.
-            let start = self.seen.unwrap_or(0);
-            if let Some(tail) = &mut self.tail {
-                tail.wrote(start..seen);
+        let update = match client.poll_claim(self.hub.subscribed()) {
+            Ok(update) => update,
+            Err(error) if error.name() == "RuntimeQuestionLimit" => {
+                // Keep exact pending targets until a complete read snapshot
+                // fits. This is not transport loss or an action retry.
+                return;
             }
-            // What is seen never goes back: the log may have grown past the
-            // turn before this was taken.
-            self.seen = Some(start.max(seen));
+            Err(_) => {
+                let _ = self.note("RuntimeDisconnected; accepted work may still be running");
+                for id in self.pending.keys() {
+                    let _ = self.hub.push(&Event::Resolved { id: *id });
+                }
+                self.pending.clear();
+                self.busy = false;
+                self.run = None;
+                // Transport loss is not an observed idle authority. Keep
+                // the last actual target until a successful attach/poll.
+                self.detach();
+                return;
+            }
+        };
+        if update.resync && self.path.exists() {
+            self.reload();
         }
-        // The turn may have recorded settings of its own.
-        self.settled = session::history(&self.path, &cancel::CANCELLED)
-            .ok()
-            .and_then(|history| history.settings);
+        for frame in update.events {
+            let read = self.tail.as_ref().map_or(0, session::Tail::bytes);
+            let record = matches!(&frame.event, Event::Record(_));
+            if frame
+                .log_end
+                .is_some_and(|end| if record { end <= read } else { end < read })
+            {
+                continue;
+            }
+            match frame.event {
+                Event::Record(record) => {
+                    if let Record::Settings(settings) = &record {
+                        self.take_settings(settings.clone());
+                    }
+                    let _ = match frame.log_end {
+                        Some(end) => self.hub.push_record(&record, end),
+                        None => self.hub.push(&Event::Record(record)),
+                    };
+                    if let (Some(tail), Some(end)) = (&mut self.tail, frame.log_end) {
+                        tail.wrote(tail.bytes()..end);
+                    }
+                }
+                event => {
+                    let _ = self.hub.push(&event);
+                }
+            }
+        }
+        let next: BTreeMap<_, _> = update.questions.into_iter().map(|q| (q.id, q)).collect();
+        for id in self.pending.keys().filter(|id| !next.contains_key(*id)) {
+            let _ = self.hub.push(&Event::Resolved { id: *id });
+        }
+        for (id, question) in &next {
+            if self
+                .pending
+                .get(id)
+                .is_none_or(|old| old.run != question.run)
+            {
+                let _ = self.approval(question);
+            }
+        }
+        self.pending = next;
+        for returned in update.returned {
+            if self.returned.contains_key(&returned.sequence) {
+                continue;
+            }
+            let incarnation = &self.client.as_ref().expect("successful poll").incarnation;
+            if let Ok(at) = self
+                .hub
+                .recover(incarnation, returned.sequence, &returned.text)
+            {
+                self.returned
+                    .insert(returned.sequence, Recovery { returned, at });
+            }
+        }
+        self.run = update.busy;
+        self.busy = self.run.is_some();
+        for finished in update.finished {
+            if !finished.recorded {
+                // A preflight refusal has no durable Done. Follow the unseen
+                // records first, then report this completion separately
+                // from durable history, including across a replay gap.
+                self.follow();
+                let record = finished.done.clone().unwrap_or_else(|| Record::Done {
+                    outcome: finished.outcome,
+                    error: finished.error.clone(),
+                    detail: None,
+                    at: None,
+                    ms: 0,
+                    at_ms: None,
+                });
+                let _ = self.hub.finish(&record);
+            }
+            if let Some(error) = finished.error {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "lh: turn failed: {}",
+                    crate::text::escape(&error, &[])
+                );
+            }
+        }
+        // The run may be unchanged while its log grows. Every batch of
+        // delivered records must carry the exact revision it accounts for.
+        let _ = self.control();
+        if !self.busy
+            && let Err(error) = self.settle()
+        {
+            let _ = self.note(&format!("{} not recorded", error.name()));
+        }
     }
     /// Run a `/` command; true when the client must read the session again.
     fn command(&mut self, command: Command) -> Result<bool> {
@@ -441,37 +957,74 @@ impl Serve {
             .iter()
             .find(|(name, _)| *name == command.name)
             .ok_or(Error::new("UnknownCommand"))?;
-        run(self, command.arg)
+        match run {
+            CommandAction::Apply(run) => run(self, command.arg),
+            CommandAction::New | CommandAction::Session | CommandAction::Compact => {
+                Err(Error::new("UnsupportedCommand"))
+            }
+        }
     }
     /// Record the settings the client changed, where they differ from the
     /// ones this server last read or wrote. A session that does not exist yet
     /// keeps them for its first turn.
-    fn settle(&mut self) {
+    fn settle(&mut self) -> Result<()> {
         let settings = self.settings();
-        if self.busy || !self.path.exists() || self.settled.as_ref() == Some(&settings) {
-            return;
+        if self.settled.as_ref() == Some(&settings) {
+            return Ok(());
         }
-        match session::settle(
+        if self.busy {
+            // The authority, not this HTTP adapter, must retain accepted
+            // changes after a page, cache entry, or listener disappears.
+            let client = self
+                .client
+                .as_ref()
+                .ok_or(Error::new("RuntimeUnavailable"))?;
+            client.settle(self.settled.as_ref(), &settings, None)?;
+            self.settled = Some(settings);
+            return Ok(());
+        }
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let written = session::settle(
             &self.path,
             self.settled.as_ref(),
             &settings,
             None,
             &cancel::CANCELLED,
-        ) {
-            Ok(written) => {
-                self.settled = Some(settings);
-                self.wrote(written);
-            }
-            // The command stands; only its record failed.
-            Err(error) => {
-                let _ = self.note(&format!("{} not recorded", error.name()));
-            }
+        )?;
+        if !written.is_empty() {
+            let _ = self
+                .hub
+                .push_record(&Record::Settings(settings.clone()), written.end);
         }
+        self.settled = Some(settings);
+        self.wrote(written);
+        Ok(())
     }
     /// Send from `cfg` from now on. What the model sees is recorded when the
     /// session exists, so the next request carries it.
     fn adopt(&mut self, cfg: Config) -> Result<()> {
         self.follow();
+        if self.busy {
+            let settings = Settings {
+                name: self.name.clone(),
+                profile: cfg.name.clone(),
+                effort: cfg.effort,
+            };
+            let client = self
+                .client
+                .as_ref()
+                .ok_or(Error::new("RuntimeUnavailable"))?;
+            client.settle(self.settled.as_ref(), &settings, cfg.effort)?;
+            self.settled = Some(settings);
+            self.cfg = cfg;
+            let effort = self.cfg.effort.unwrap_or(Effort::Default);
+            return self.note(&format!(
+                "effort {}; applies after accepted work",
+                effort.label()
+            ));
+        }
         let change = if self.path.exists() {
             let mut session = session::Session::existing(&self.path)?;
             session.load(&cancel::CANCELLED)?;
@@ -488,11 +1041,12 @@ impl Serve {
             if session.history.settings.as_ref() != Some(&settings) {
                 let record = Record::Settings(settings);
                 session.append(record.clone())?;
-                self.hub.push(&Event::Record(record))?;
+                self.hub.push_record(&record, session.bytes())?;
             }
             let frame = turn::frame(&cfg, &session.history.messages);
             if session.frame(frame.clone())? {
-                self.hub.push(&Event::Record(Record::Frame(frame)))?;
+                self.hub
+                    .push_record(&Record::Frame(frame), session.bytes())?;
             }
             self.wrote(start..session.bytes());
             self.settled = session.history.settings.clone();
@@ -506,28 +1060,6 @@ impl Serve {
         match change {
             Some(change) => self.note(&format!("{label}; {change}")),
             None => self.note(&label),
-        }
-    }
-    /// Use the session at `path` with `cfg`, as a new one starts.
-    fn open(&mut self, cfg: Config, path: PathBuf) -> Result<()> {
-        let (history, tail) = session::follow(&path, &cancel::CANCELLED)?;
-        let records: Vec<Record> = history.tail.iter().cloned().collect();
-        let (skipped, settled) = (history.skipped, history.settings.clone());
-        let name = settled.as_ref().and_then(|settings| settings.name.clone());
-        self.cfg = cfg;
-        self.path = path;
-        self.name = name;
-        self.settled = settled;
-        self.seen = Some(tail.bytes());
-        self.tail = Some(tail);
-        self.hub.clear();
-        self.hub.seed(&records)?;
-        match skipped {
-            0 => self.note(&format!("session {}", self.id())),
-            count => self.note(&format!(
-                "session {}; {count} earlier messages are not shown",
-                self.id()
-            )),
         }
     }
     /// Drop the last `count` prompts, as `/rewind` does. The terminal UI then
@@ -558,35 +1090,16 @@ impl Serve {
     }
 }
 /// `/help`: the grammar, as the terminal UI shows it.
-fn help(serve: &mut Serve, _: Option<String>) -> Result<bool> {
+fn help(serve: &mut View, _: Option<String>) -> Result<bool> {
     serve.note(command::HELP)?;
     Ok(false)
 }
 /// `/q` quits the terminal UI. The server stops with Ctrl-C in its terminal.
-fn quit(_: &mut Serve, _: Option<String>) -> Result<bool> {
+fn quit(_: &mut View, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
-/// `/new [TEXT]`: start a session, named TEXT.
-fn new(serve: &mut Serve, name: Option<String>) -> Result<bool> {
-    serve.idle()?;
-    if name
-        .as_deref()
-        .is_some_and(|name| !crate::text::valid_label(name))
-    {
-        return Err(Error::new("InvalidName"));
-    }
-    serve.hub.clear();
-    serve.path = session::fresh(&serve.sessions)?;
-    serve.name = name;
-    serve.settled = None;
-    serve.seen = Some(0);
-    serve.tail = Some(session::Tail::new(&serve.path, 0));
-    serve.lost = false;
-    serve.note("new session")?;
-    Ok(true)
-}
 /// `/name [TEXT]`: name this session, or clear the name.
-fn name(serve: &mut Serve, name: Option<String>) -> Result<bool> {
+fn name(serve: &mut View, name: Option<String>) -> Result<bool> {
     if name
         .as_deref()
         .is_some_and(|name| !crate::text::valid_label(name))
@@ -597,50 +1110,31 @@ fn name(serve: &mut Serve, name: Option<String>) -> Result<bool> {
         Some(name) => format!("name {name}"),
         None => "name cleared".into(),
     };
-    serve.name = name;
-    serve.settle();
+    let previous = std::mem::replace(&mut serve.name, name);
+    if let Err(error) = serve.settle() {
+        serve.name = previous;
+        return Err(error);
+    }
+    if !serve.busy && !serve.path.exists() {
+        serve.detach();
+    }
     serve.note(&note)?;
     Ok(true)
 }
 /// The browser cannot select a profile; choose it when starting the server.
-fn profile(_: &mut Serve, _: Option<String>) -> Result<bool> {
+fn profile(_: &mut View, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
 /// `/effort [VALUE]`: set the reasoning effort.
-fn effort(serve: &mut Serve, value: Option<String>) -> Result<bool> {
-    serve.idle()?;
+fn effort(serve: &mut View, value: Option<String>) -> Result<bool> {
     let value = value.ok_or(Error::new("InvalidArgument"))?;
     let mut next = serve.cfg.clone();
     next.set_effort(Effort::parse(&value).ok_or(Error::new("InvalidEffort"))?)?;
     serve.adopt(next)?;
     Ok(true)
 }
-/// `/session [TEXT]`: open a session by id.
-fn session(serve: &mut Serve, id: Option<String>) -> Result<bool> {
-    serve.idle()?;
-    let id = id.ok_or(Error::new("InvalidArgument"))?;
-    if !session::valid_id(&id) {
-        return Err(Error::new("InvalidArgument"));
-    }
-    let path = session::find(&serve.sessions, &id)
-        .ok_or_else(|| Error::new("UnknownSession").path(&serve.sessions.join(&id)))?;
-    let (_, recorded) = session::recorded(&path)?;
-    if recorded
-        .as_ref()
-        .is_some_and(|settings| settings.profile != serve.cfg.name)
-    {
-        return Err(Error::new("SessionProfileMismatch"));
-    }
-    let cfg = turn::resume(&serve.config_path, &path, None, true)?
-        .ok_or_else(|| Error::new("UnknownSession").path(&path))?;
-    if cfg.name != serve.cfg.name {
-        return Err(Error::new("SessionProfileMismatch"));
-    }
-    serve.open(cfg, path)?;
-    Ok(true)
-}
 /// `/rewind [N]`: drop the last N prompts.
-fn rewind(serve: &mut Serve, count: Option<String>) -> Result<bool> {
+fn rewind(serve: &mut View, count: Option<String>) -> Result<bool> {
     serve.idle()?;
     let count = match count {
         Some(count) => count.parse().map_err(|_| Error::new("InvalidArgument"))?,
@@ -648,58 +1142,6 @@ fn rewind(serve: &mut Serve, count: Option<String>) -> Result<bool> {
     };
     serve.rewind(count)?;
     Ok(true)
-}
-/// `/compact [TEXT]`: summarize and drop the work so far.
-fn compact(serve: &mut Serve, text: Option<String>) -> Result<bool> {
-    serve.idle()?;
-    serve.start(Task::Compact(text))?;
-    Ok(false)
-}
-
-/// The call as the client reads it: the command, the MCP call, or the message
-/// to a child. The terminal UI builds the same text for its own prompt.
-fn approval(id: u64, request: &Call, child: Option<&str>, why: &str) -> Event {
-    let call = match request {
-        Call::Shell(call) => call.command.clone(),
-        Call::Mcp(call) => {
-            let mut text = format!(
-                "{} {}",
-                call.server,
-                call.tool.as_deref().unwrap_or_default()
-            );
-            let arguments = Value::Object(call.arguments.clone().unwrap_or_default());
-            for line in serde_json::to_string_pretty(&arguments)
-                .unwrap_or_default()
-                .lines()
-            {
-                text = text + "\n" + line;
-            }
-            text
-        }
-        Call::Agent(call) => {
-            let mut text = conversation::agent_text(&call.action);
-            if let AgentAction::Send {
-                name,
-                profile,
-                prompt,
-                ..
-            } = &call.action
-            {
-                text = format!("agent {name} ({})", profile.as_deref().unwrap_or_default());
-                for line in prompt.lines() {
-                    text = text + "\n" + line;
-                }
-            }
-            text
-        }
-    };
-    Event::Approval {
-        id,
-        tool_call_id: request.tool_call_id().to_owned(),
-        call,
-        why: why.to_owned(),
-        child: child.map(str::to_owned),
-    }
 }
 /// `N prompts`, or one.
 fn prompts(count: usize) -> String {
@@ -709,11 +1151,99 @@ fn prompts(count: usize) -> String {
     }
 }
 
-/// Only IP literals and localhost can name this server: a DNS name could
-/// rebind to it after serving an attacker's page. Ports may differ through
-/// a tunnel. All browser actions must come from this page, never a form or
-/// another origin. Non-browser clients may omit Origin and Sec-Fetch-Site.
+#[derive(Clone)]
+enum Access {
+    Local {
+        capability: Arc<local::Capability>,
+        host: String,
+    },
+    Proxy {
+        origin: String,
+        host: String,
+    },
+}
+impl Access {
+    #[cfg(test)]
+    fn local() -> Self {
+        Self::Local {
+            capability: Arc::new(local::Capability::new().unwrap()),
+            host: "lh-fixture.localhost:8790".into(),
+        }
+    }
+    fn host(&self) -> &str {
+        match self {
+            Self::Local { host, .. } | Self::Proxy { host, .. } => host,
+        }
+    }
+    fn proxy(origin: &str) -> Result<Self> {
+        let url = crate::http::Url::parse(origin).map_err(|_| Error::new("InvalidOrigin"))?;
+        if url.scheme != "https"
+            || url.path != "/"
+            || url.query.is_some()
+            || origin != format!("https://{}", url.authority())
+        {
+            return Err(Error::new("InvalidOrigin"));
+        }
+        Ok(Self::Proxy {
+            origin: origin.into(),
+            host: url.authority(),
+        })
+    }
+}
+
+/// Only static shells are public. A header-bearing root request is the
+/// authenticated bootstrap, not a second login endpoint. No view lookup,
+/// body decoding, or cache admission precedes this default-protected gate.
+fn public_page(request: &http::Request) -> bool {
+    request.method == "GET"
+        && (request.path() == "/"
+            || selected(request.path()).is_ok_and(|(_, action)| action.is_empty()))
+}
+fn authorize(access: &Access, request: &http::Request) -> Result<()> {
+    guard_authority(access, request)?;
+    if let Access::Local { capability, .. } = access {
+        let has_authorization = request
+            .headers
+            .iter()
+            .any(|(key, _)| key == "authorization");
+        if (!public_page(request) || has_authorization)
+            && !capability.accepts(request.header("authorization"))
+        {
+            return Err(Error::new("Unauthorized"));
+        }
+    }
+    content_type(request)
+}
+fn client(stream: &mut Stream, access: &Access) -> Result<()> {
+    let script = CLIENT
+        .split_once("<script>")
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .expect("the static client has one inline script")
+        .0;
+    let html = match access {
+        Access::Local { .. } => CLIENT.to_owned(),
+        Access::Proxy { .. } => CLIENT.replace(
+            "name=\"lh-access\" content=\"capability\"",
+            "name=\"lh-access\" content=\"proxy\"",
+        ),
+    };
+    http::html(stream, &html, script)
+}
+
+/// Navigation omits Origin, but every supplied Origin is exact on every
+/// route. Mutations require it. Fresh local hosts and configured proxy hosts
+/// are never interchangeable; no alias or old-origin redirect is accepted.
+#[cfg(test)]
 fn guard(request: &http::Request) -> Result<()> {
+    let access = Access::local();
+    guard_for(&access, request)
+}
+#[cfg(test)]
+fn guard_for(access: &Access, request: &http::Request) -> Result<()> {
+    guard_authority(access, request)?;
+    content_type(request)
+}
+fn guard_authority(access: &Access, request: &http::Request) -> Result<()> {
     for name in ["host", "origin", "sec-fetch-site", "content-type"] {
         if request
             .headers
@@ -726,22 +1256,26 @@ fn guard(request: &http::Request) -> Result<()> {
         }
     }
     let host = request.header("host").ok_or(Error::new("InvalidHost"))?;
-    if host.contains(['/', '?', '#']) {
+    if host != access.host() {
         return Err(Error::new("InvalidHost"));
     }
-    let url = crate::http::Url::parse(&format!("http://{host}"))
-        .map_err(|_| Error::new("InvalidHost"))?;
-    if url.name() != "localhost" && url.name().parse::<std::net::IpAddr>().is_err() {
-        return Err(Error::new("InvalidHost"));
-    }
-    if request
-        .header("origin")
-        .is_some_and(|origin| origin != format!("http://{host}"))
-    {
-        return Err(Error::new("InvalidOrigin"));
+    let expected_origin = match access {
+        Access::Local { host: expected, .. } => {
+            format!("http://{expected}")
+        }
+        Access::Proxy { origin, .. } => origin.clone(),
+    };
+    match request.header("origin") {
+        Some(origin) if origin != expected_origin => return Err(Error::new("InvalidOrigin")),
+        None if request.method == "POST" => {
+            return Err(Error::new("InvalidOrigin"));
+        }
+        _ => {}
     }
     if let Some(site) = request.header("sec-fetch-site") {
-        let landing = request.method == "GET" && request.path() == "/";
+        let landing = request.method == "GET"
+            && (request.path() == "/"
+                || (request.path().starts_with("/s/") && request.path().ends_with('/')));
         let navigation = request.method == "GET" && site == "none";
         if site != "same-origin"
             && !navigation
@@ -750,6 +1284,9 @@ fn guard(request: &http::Request) -> Result<()> {
             return Err(Error::new("InvalidOrigin"));
         }
     }
+    Ok(())
+}
+fn content_type(request: &http::Request) -> Result<()> {
     if request.method == "POST" {
         let kind = request
             .header("content-type")
@@ -769,13 +1306,95 @@ fn body<T: serde::de::DeserializeOwned>(request: &http::Request) -> Result<T> {
 #[serde(deny_unknown_fields)]
 struct Asked {
     text: String,
+    target: Option<Observed>,
+}
+impl Asked {
+    /// Validate before looking up/admitting a cached adapter. Local commands
+    /// stay lazy; requests that accept work require an actual observation.
+    fn command(&self) -> Result<Option<Command>> {
+        if !crate::text::valid(&self.text, PROMPT_LIMIT) {
+            return Err(Error::new("InvalidPrompt"));
+        }
+        if let Some(target) = &self.target {
+            target.validate()?;
+        }
+        let command = self
+            .text
+            .strip_prefix('/')
+            .map(command::parse)
+            .transpose()?;
+        if (command.is_none()
+            || command
+                .as_ref()
+                .is_some_and(|command| matches!(command.name, "compact" | "rewind")))
+            && self.target.is_none()
+        {
+            return Err(Error::new("InvalidArgument"));
+        }
+        Ok(command)
+    }
+}
+/// An observed idle runtime is distinct from an unknown/missing target.
+/// Required `run` is null for idle; required `seen` is the log boundary
+/// that browser observed, never replaced with this adapter's newer cutoff.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observed {
+    incarnation: String,
+    #[serde(deserialize_with = "observed_run")]
+    run: Option<u64>,
+    seen: u64,
+}
+fn observed_run<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(input)
+}
+impl Observed {
+    fn validate(&self) -> Result<()> {
+        if !crate::text::valid(&self.incarnation, 128) || self.run == Some(0) {
+            return Err(Error::new("InvalidArgument"));
+        }
+        Ok(())
+    }
 }
 /// What `POST /answer` carries.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
+    incarnation: String,
+    run: u64,
     id: u64,
     choice: Choice,
+}
+impl Answer {
+    fn validate(&self) -> Result<()> {
+        Target {
+            incarnation: self.incarnation.clone(),
+            run: self.run,
+        }
+        .validate()?;
+        if self.id == 0 {
+            return Err(Error::new("InvalidArgument"));
+        }
+        Ok(())
+    }
+}
+/// What `POST /cancel` carries. Neither endpoint ever substitutes the
+/// currently running turn for a missing or stale target.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    incarnation: String,
+    run: u64,
+}
+impl Target {
+    fn validate(&self) -> Result<()> {
+        if !crate::text::valid(&self.incarnation, 128) || self.run == 0 {
+            return Err(Error::new("InvalidArgument"));
+        }
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -787,36 +1406,71 @@ enum Choice {
 
 /// One request, routed. A failure is answered as JSON, never as a connection
 /// that ends without a word.
-fn route(serve: &Arc<Mutex<Serve>>, request: http::Request, mut stream: TcpStream) -> Result<()> {
-    if let Err(error) = guard(&request) {
-        return http::json(
-            &mut stream,
-            http::status(&error),
-            &json!({"error": error.name()}),
-        );
-    }
-    let (method, path) = (request.method.clone(), request.path().to_owned());
-    let result = match (method.as_str(), path.as_str()) {
-        ("GET", "/") => http::reply(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            CLIENT.as_bytes(),
-        ),
-        ("GET", "/events") => return events(serve, &request, stream),
-        ("GET", "/commands") => commands(&mut stream),
-        ("GET", "/sessions") => sessions(serve, &mut stream),
-        ("POST", "/prompt") => prompt(serve, &request, &mut stream),
-        ("POST", "/answer") => answer(serve, &request, &mut stream),
-        ("POST", "/cancel") => cancel(serve, &mut stream),
-        (_, "/" | "/events" | "/commands" | "/sessions" | "/prompt" | "/answer" | "/cancel") => {
-            Err(Error::new("MethodNotAllowed"))
+fn route(
+    server: &Serve,
+    access: &Access,
+    request: http::Request,
+    mut stream: Stream,
+) -> Result<()> {
+    let result = (|| -> Result<()> {
+        authorize(access, &request)?;
+        let (method, path) = (request.method.as_str(), request.path());
+        match (method, path) {
+            ("GET", "/") => {
+                return match access {
+                    Access::Proxy { .. } => http::redirect(&mut stream, &server.landing()?),
+                    Access::Local { .. } if request.header("authorization").is_some() => {
+                        http::json(&mut stream, 200, &json!({"navigate": server.landing()?}))
+                    }
+                    Access::Local { .. } => client(&mut stream, access),
+                };
+            }
+            ("GET", "/commands") => return commands(&mut stream),
+            (_, "/" | "/commands") => return Err(Error::new("MethodNotAllowed")),
+            _ => {}
         }
-        ("GET", name) if name.starts_with("/artifact/") => {
-            artifact(serve, &name["/artifact/".len()..], &mut stream)
+        let (id, action) = selected(path)?;
+        if method == "GET" && action.is_empty() {
+            return client(&mut stream, access);
         }
-        _ => Err(Error::new("NotFound")),
-    };
+        // Parse every mutation before cache admission/eviction or runtime
+        // attachment. Missing or malformed exact targets have no effects.
+        match (method, action) {
+            ("POST", "prompt") => {
+                let asked: Asked = body(&request)?;
+                let command = asked.command()?;
+                let view = server.view(id)?;
+                prompt(server, &view, asked, command, &mut stream)
+            }
+            ("POST", "answer") => {
+                let answer: Answer = body(&request)?;
+                answer.validate()?;
+                let view = server.view(id)?;
+                answer_request(&view, answer, &mut stream)
+            }
+            ("POST", "cancel") => {
+                let target: Target = body(&request)?;
+                target.validate()?;
+                let view = server.view(id)?;
+                cancel(&view, target, &mut stream)
+            }
+            (_, "" | "events" | "sessions") if method != "GET" => {
+                Err(Error::new("MethodNotAllowed"))
+            }
+            (_, "prompt" | "answer" | "cancel") => Err(Error::new("MethodNotAllowed")),
+            _ => {
+                let view = server.view(id)?;
+                match (method, action) {
+                    ("GET", "events") => events(&view, &request, &mut stream),
+                    ("GET", "sessions") => sessions(&view, &mut stream),
+                    ("GET", name) if name.starts_with("artifact/") => {
+                        artifact(&view, &name["artifact/".len()..], &mut stream)
+                    }
+                    _ => Err(Error::new("NotFound")),
+                }
+            }
+        }
+    })();
     match result {
         Ok(()) => Ok(()),
         Err(error) => http::json(
@@ -829,26 +1483,30 @@ fn route(serve: &Arc<Mutex<Serve>>, request: http::Request, mut stream: TcpStrea
 /// `GET /events`: the events after `from`, then the ones that come. The
 /// stream ends with the connection; a client that reconnects sends the id of
 /// the last event it read.
-fn events(serve: &Arc<Mutex<Serve>>, request: &http::Request, mut stream: TcpStream) -> Result<()> {
+fn events(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream) -> Result<()> {
     // A client that reconnects itself sends the id of the last event it
     // read; one that opens the stream afresh says where from.
+    let (hub, _subscription) = {
+        let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
+        let subscription = view.hub.subscribe();
+        view.connected()?;
+        view.applied();
+        (view.hub.clone(), subscription)
+    };
     let from = match request
         .header("last-event-id")
         .or_else(|| request.query("from"))
     {
-        Some(value) => value
-            .parse::<u64>()
-            .map_err(|_| Error::new("InvalidArgument"))?,
+        Some(value) => hub.cursor(value)?,
         None => 0,
     };
-    let hub = serve.lock().unwrap_or_else(|e| e.into_inner()).hub.clone();
-    http::events(&mut stream)?;
+    http::events(stream)?;
     let mut at = from;
     let mut idle = 0;
     while cancel::check(&cancel::CANCELLED).is_ok() {
         // A client that went away holds no connection and has seen nothing
         // of what comes next.
-        if http::gone(&stream) {
+        if http::gone(stream) {
             break;
         }
         let frames = hub.read(at, hub::WAIT);
@@ -870,6 +1528,7 @@ fn events(serve: &Arc<Mutex<Serve>>, request: &http::Request, mut stream: TcpStr
                 }
                 // Sent, so a client that reads its stream has read the log
                 // that far; one that never reads it has not.
+                stream.flush()?;
                 hub.sent(at);
             }
         }
@@ -878,19 +1537,28 @@ fn events(serve: &Arc<Mutex<Serve>>, request: &http::Request, mut stream: TcpStr
     Ok(())
 }
 /// `GET /commands`: the `/` grammar, for the client's palette.
-fn commands(stream: &mut TcpStream) -> Result<()> {
+fn commands(stream: &mut Stream) -> Result<()> {
     let list: Vec<Value> = (command::entries())
         .map(|(name, usage, what)| json!({"name": name, "usage": usage, "what": what}))
         .collect();
     http::json(stream, 200, &list)
 }
 /// `GET /sessions`: the newest sessions, and which one this is.
-fn sessions(serve: &Arc<Mutex<Serve>>, stream: &mut TcpStream) -> Result<()> {
-    let serve = serve.lock().unwrap_or_else(|e| e.into_inner());
+fn sessions(serve: &Arc<Mutex<View>>, stream: &mut Stream) -> Result<()> {
+    let mut serve = serve.lock().unwrap_or_else(|e| e.into_inner());
+    serve.connected()?;
+    serve.applied();
     let inventory = file::missing(session::inventory(&serve.sessions, SESSION_LIMIT))?;
     let current = serve.id();
-    let list: Vec<Value> = match &inventory {
+    let mut list: Vec<Value> = match &inventory {
         Some(inventory) => (inventory.entries.iter())
+            .filter(|entry| {
+                web_id(&entry.id)
+                    && entry
+                        .settings
+                        .as_ref()
+                        .is_none_or(|settings| settings.profile == serve.cfg.name)
+            })
             .map(|entry| {
                 json!({
                     "id": entry.id,
@@ -905,57 +1573,145 @@ fn sessions(serve: &Arc<Mutex<Serve>>, stream: &mut TcpStream) -> Result<()> {
             .collect(),
         None => Vec::new(),
     };
+    if !list.iter().any(|entry| entry["id"] == current) {
+        list.insert(
+            0,
+            json!({"id": current, "name": serve.name, "profile": serve.cfg.name,
+            "cwd": serve.cfg.cwd.to_string_lossy(), "current": true, "busy": serve.busy}),
+        );
+        list.truncate(SESSION_LIMIT);
+    }
     http::json(
         stream,
         200,
-        &json!({"current": current, "sessions": list, "name": serve.name}),
+        &json!({"current": current, "sessions": list, "name": serve.name,
+            "incarnation": serve.client.as_ref().map(|client| &client.incarnation), "run": serve.run,
+            "seen": serve.seen.unwrap_or(0)}),
     )
 }
 /// `POST /prompt`: a prompt, or a `/` command.
 fn prompt(
-    serve: &Arc<Mutex<Serve>>,
-    request: &http::Request,
-    stream: &mut TcpStream,
+    server: &Serve,
+    serve: &Arc<Mutex<View>>,
+    asked: Asked,
+    parsed: Option<Command>,
+    stream: &mut Stream,
 ) -> Result<()> {
-    let asked: Asked = body(request)?;
-    if !crate::text::valid(&asked.text, PROMPT_LIMIT) {
-        return Err(Error::new("InvalidPrompt"));
+    if let Some(command) = parsed
+        .as_ref()
+        .filter(|command| matches!(command.name, "new" | "session"))
+    {
+        let id = server.navigation(Command {
+            name: command.name,
+            arg: command.arg.clone(),
+        })?;
+        return http::json(
+            stream,
+            200,
+            &json!({"ok": true, "reload": false, "navigate": page(&id)}),
+        );
     }
     let mut serve = serve.lock().unwrap_or_else(|e| e.into_inner());
+    // Help and a fresh name need no attachment. Commands with execution/log
+    // preconditions must observe the authority even if this adapter was idle.
+    if parsed.as_ref().is_some_and(|command| {
+        !matches!(command.name, "help" | "q" | "profile")
+            && (command.name != "name" || serve.path.exists() || serve.busy)
+    }) {
+        serve.connected()?;
+    }
     serve.applied();
-    let reload = match asked.text.strip_prefix('/') {
-        Some(line) => serve.command(command::parse(line)?)?,
-        None => {
-            serve.send(asked.text)?;
-            false
+    let (reload, receipt) = match parsed {
+        Some(command) if command.name == "rewind" => {
+            serve.follow();
+            let target = asked.target.as_ref().ok_or(Error::new("InvalidArgument"))?;
+            serve.check_target(target)?;
+            serve.idle()?;
+            // A different browser may have advanced this adapter. Require
+            // equality with the caller's observation, then retain rewind's
+            // own writer/log checks rather than substituting that newer seen.
+            if serve.seen != Some(target.seen) {
+                return Err(Error::new("SessionChanged"));
+            }
+            (serve.command(command)?, None)
         }
+        Some(command) if command.name == "compact" => {
+            serve.idle()?;
+            serve.start(
+                Task::Compact(command.arg),
+                asked.target.as_ref().ok_or(Error::new("InvalidArgument"))?,
+            )?;
+            (false, None)
+        }
+        Some(command) => (serve.command(command)?, None),
+        None => (
+            false,
+            Some(serve.send(
+                asked.text,
+                asked.target.as_ref().ok_or(Error::new("InvalidArgument"))?,
+            )?),
+        ),
     };
-    http::json(stream, 200, &json!({"ok": true, "reload": reload}))
+    http::json(
+        stream,
+        200,
+        &json!({"ok": true, "reload": reload, "receipt": receipt,
+        "incarnation": serve.client.as_ref().map(|client| &client.incarnation), "run": serve.run,
+            "seen": serve.seen.unwrap_or(0)}),
+    )
 }
 /// `POST /answer`: the answer to a call that waits.
-fn answer(
-    serve: &Arc<Mutex<Serve>>,
-    request: &http::Request,
-    stream: &mut TcpStream,
-) -> Result<()> {
-    let answer: Answer = body(request)?;
+fn answer_request(serve: &Arc<Mutex<View>>, answer: Answer, stream: &mut Stream) -> Result<()> {
     let choice = match answer.choice {
         Choice::Allow => Approval::AllowOnce,
         Choice::Deny => Approval::Deny,
         Choice::Cancel => Approval::Cancelled,
     };
-    let hub = serve.lock().unwrap_or_else(|e| e.into_inner()).hub.clone();
-    http::json(stream, 200, &json!({"ok": hub.answer(answer.id, choice)}))
+    let client = {
+        let mut serve = serve.lock().unwrap_or_else(|e| e.into_inner());
+        serve.connected()?;
+        serve.applied();
+        serve
+            .client
+            .as_ref()
+            .filter(|client| client.incarnation == answer.incarnation)
+            .filter(|_| {
+                serve
+                    .pending
+                    .get(&answer.id)
+                    .is_some_and(|q| q.run == answer.run)
+            })
+            .cloned()
+    };
+    let answered = match client {
+        Some(client) => client.answer(answer.run, answer.id, choice)?,
+        None => false,
+    };
+    http::json(stream, 200, &json!({"ok": answered}))
 }
-/// `POST /cancel`: stop the turn that runs.
-fn cancel(serve: &Arc<Mutex<Serve>>, stream: &mut TcpStream) -> Result<()> {
-    let hub = serve.lock().unwrap_or_else(|e| e.into_inner()).hub.clone();
-    http::json(stream, 200, &json!({"ok": hub.cancel()}))
+/// `POST /cancel`: stop only the observed incarnation and running turn.
+fn cancel(serve: &Arc<Mutex<View>>, target: Target, stream: &mut Stream) -> Result<()> {
+    let client = {
+        let mut serve = serve.lock().unwrap_or_else(|e| e.into_inner());
+        serve.connected()?;
+        serve.applied();
+        serve
+            .client
+            .as_ref()
+            .filter(|client| client.incarnation == target.incarnation)
+            .filter(|_| serve.run == Some(target.run))
+            .cloned()
+    };
+    let running = match client {
+        Some(client) => client.stop(target.run)?,
+        None => false,
+    };
+    http::json(stream, 200, &json!({"ok": running}))
 }
 /// `GET /artifact/NAME`: what a call's output was saved as, in this session.
 /// Only the names lh gives its own files are served, so no request can reach
 /// another file.
-fn artifact(serve: &Arc<Mutex<Serve>>, name: &str, stream: &mut TcpStream) -> Result<()> {
+fn artifact(serve: &Arc<Mutex<View>>, name: &str, stream: &mut Stream) -> Result<()> {
     let number = name
         .strip_prefix("tool-")
         .and_then(|rest| rest.strip_suffix(".bin"))
@@ -979,40 +1735,83 @@ mod tests {
     };
     use serde_json::Value;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         io::{BufRead, BufReader, Read, Write},
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
         sync::atomic::{AtomicBool, Ordering},
         thread,
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     /// A server on a loopback port, and the flag that stops it.
     struct Server {
         port: u16,
+        authorization: String,
+        host: String,
+        id: String,
         stop: Arc<AtomicBool>,
         dir: PathBuf,
         /// The clock the server and its turn share: a test moves it.
         clock: Clock,
         /// The offset the last event stream ended at: the next one resumes
         /// there, as the client does with the id of the last event it read.
-        at: Cell<u64>,
+        at: RefCell<String>,
+        /// Observe idle detachment without pinning the cached adapter.
+        view: std::sync::Weak<Mutex<View>>,
     }
     impl Server {
         /// One request: its status, and its body.
         fn request(&self, method: &str, path: &str, body: Option<&str>) -> (u16, Value) {
-            let body = body.unwrap_or("");
+            let mut body = body.unwrap_or("").to_owned();
+            let path = self.scoped(path);
+            // Legacy happy-path helpers explicitly observe before submitting.
+            // Race/validation tests use exchange/raw with a fixed payload.
+            if method == "POST"
+                && path.ends_with("/prompt")
+                && let Ok(mut value) = serde_json::from_str::<Value>(&body)
+                && value.get("target").is_none()
+                && value
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| {
+                        !text.starts_with('/')
+                            || text
+                                .strip_prefix('/')
+                                .and_then(|line| command::parse(line).ok())
+                                .is_some_and(|command| matches!(command.name, "compact" | "rewind"))
+                    })
+            {
+                let observed = path.strip_suffix("prompt").unwrap().to_owned() + "sessions";
+                let (status, state) = self.request("GET", &observed, None);
+                assert_eq!(status, 200);
+                value["target"] = json!({"incarnation": state["incarnation"], "run": state["run"], "seen": state["seen"]});
+                body = value.to_string();
+            }
             self.raw(&format!(
-                "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1\r\n\
+                "{method} {path} HTTP/1.1\r\nhost: {}\r\norigin: http://{}\r\n\
                  content-type: application/json\r\ncontent-length: {}\r\n\
                  connection: close\r\n\r\n{body}",
+                self.host,
+                self.host,
                 body.len()
             ))
+        }
+        fn scoped(&self, path: &str) -> String {
+            if path == "/commands" || path.starts_with("/s/") {
+                path.into()
+            } else {
+                format!("/s/{}{path}", self.id)
+            }
         }
         /// A request as written: the client's content type is part of it.
         fn raw(&self, request: &str) -> (u16, Value) {
             let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
             stream.set_read_timeout(Some(HANG)).unwrap();
+            let request = request.replacen(
+                "\r\n",
+                &format!("\r\nauthorization: {}\r\n", self.authorization),
+                1,
+            );
             stream.write_all(request.as_bytes()).unwrap();
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).unwrap();
@@ -1031,8 +1830,10 @@ mod tests {
             until: impl Fn(&[Value]) -> bool,
         ) -> Vec<Value> {
             let request = format!(
-                "GET /events?from={} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n",
-                self.at.get()
+                "GET /s/{}/events?from={} HTTP/1.1\r\nhost: {}\r\n\r\n",
+                self.id,
+                self.at.borrow().as_str(),
+                self.host
             );
             self.stream(&request, open, act, until)
         }
@@ -1040,12 +1841,14 @@ mod tests {
         /// last event it read, not a query.
         fn resumed(
             &self,
-            last: u64,
+            last: &str,
             act: impl FnMut(&[Value]),
             until: impl Fn(&[Value]) -> bool,
         ) -> Vec<Value> {
-            let request =
-                format!("GET /events HTTP/1.1\r\nhost: 127.0.0.1\r\nlast-event-id: {last}\r\n\r\n");
+            let request = format!(
+                "GET /s/{}/events HTTP/1.1\r\nhost: {}\r\nlast-event-id: {last}\r\n\r\n",
+                self.id, self.host
+            );
             self.stream(&request, || {}, act, until)
         }
         fn stream(
@@ -1059,6 +1862,11 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_millis(50)))
                 .unwrap();
+            let request = request.replacen(
+                "\r\n",
+                &format!("\r\nauthorization: {}\r\n", self.authorization),
+                1,
+            );
             stream.write_all(request.as_bytes()).unwrap();
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
@@ -1089,7 +1897,9 @@ mod tests {
                 let line = line.trim_end_matches(['\r', '\n']);
                 match (line.strip_prefix("data: "), line.strip_prefix("id: ")) {
                     (Some(json), _) => data = json.to_owned(),
-                    (None, Some(id)) => self.at.set(id.parse().unwrap()),
+                    (None, Some(id)) => {
+                        self.at.replace(id.to_owned());
+                    }
                     (None, None) if line.is_empty() && !data.is_empty() => {
                         events.push(serde_json::from_str(&data).unwrap());
                         data.clear();
@@ -1106,6 +1916,25 @@ mod tests {
             self.dir
                 .join("sessions")
                 .join(list["current"].as_str().unwrap())
+        }
+        /// Control identity, observed before an action, never inside an
+        /// endpoint as a fallback for omitted target fields.
+        fn target(&self) -> Value {
+            let (status, list) = self.request("GET", "/sessions", None);
+            assert_eq!(status, 200);
+            json!({"incarnation": list["incarnation"], "run": list["run"]})
+        }
+        fn other_view(&self) -> Client {
+            let cfg = Config::load(&self.dir.join("config.json"), None).unwrap();
+            Client::open(
+                &cfg,
+                &self.session(),
+                &self.dir.join("sessions"),
+                None,
+                None,
+                self.clock.clone(),
+            )
+            .unwrap()
         }
         /// The records of that session.
         fn log(&self) -> Vec<Value> {
@@ -1130,29 +1959,1392 @@ mod tests {
         write(&dir.join("config.json"), config);
     }
     /// `dir/config.json` sending to `url`, and a server over `dir`.
-    fn start(dir: &Path, url: &str, policy: Value, ask: Duration) -> Server {
+    fn start(dir: &Path, url: &str, policy: Value) -> Server {
         remade(dir, url, policy.clone(), "fixture");
         let path = dir.join("config.json");
         let cfg = Config::load(&path, None).unwrap();
         let sessions = dir.join("sessions");
         let clock = Clock::test(None);
-        let mut serve = Serve::new(cfg, &path, &sessions, None, None, clock.clone()).unwrap();
-        serve.ask = ask;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let serve = Serve::new(cfg, &path, &sessions, None, None, clock.clone()).unwrap();
+        let id = serve.initial.clone();
+        let view = Arc::downgrade(&serve.view(&id).unwrap());
+        let local = Local::bind(dir, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = local.bound.ipv4.local_addr().unwrap().port();
+        let authorization = local.capability.header();
+        let host = local.host.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        thread::spawn(move || serve.listen(listener, &flag).unwrap());
+        thread::spawn(move || serve.listen(local, &flag).unwrap());
         Server {
             port,
+            authorization,
+            host,
+            id,
             stop,
             dir: dir.to_owned(),
             clock,
-            at: Cell::new(0),
+            at: RefCell::new("0".into()),
+            view,
         }
     }
     fn server(dir: &Path, url: &str, policy: Value) -> Server {
-        start(dir, url, policy, ASK)
+        start(dir, url, policy)
+    }
+
+    fn answer_body(event: &Value, choice: &str) -> String {
+        json!({"incarnation": event["incarnation"], "run": event["run"], "id": event["id"], "choice": choice}).to_string()
+    }
+
+    fn entry(dir: &Path, url: &str) -> Serve {
+        remade(dir, url, json!({}), "fixture");
+        let path = dir.join("config.json");
+        Serve::new(
+            Config::load(&path, None).unwrap(),
+            &path,
+            &dir.join("sessions"),
+            None,
+            None,
+            Clock::test(None),
+        )
+        .unwrap()
+    }
+    fn exchange(
+        server: &Serve,
+        access: &Access,
+        method: &str,
+        path: &str,
+        payload: Option<Value>,
+    ) -> (u16, Value, String) {
+        let host = access.host();
+        let mut headers = vec![
+            ("host".into(), host.into()),
+            ("content-type".into(), "application/json".into()),
+        ];
+        match access {
+            Access::Proxy { origin, .. } => headers.push(("origin".into(), origin.clone())),
+            Access::Local { capability, host } => {
+                headers.push(("authorization".into(), capability.header()));
+                headers.push(("origin".into(), format!("http://{host}")));
+            }
+        }
+        let request = http::Request {
+            method: method.into(),
+            target: path.into(),
+            headers,
+            body: payload
+                .map(|value| value.to_string().into_bytes())
+                .unwrap_or_default(),
+        };
+        let (status, bytes, head) = exchange_request(server, access, request);
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            head,
+        )
+    }
+    fn exchange_request(
+        server: &Serve,
+        access: &Access,
+        request: http::Request,
+    ) -> (u16, Vec<u8>, String) {
+        use std::os::unix::net::UnixStream;
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let mut text = Vec::new();
+        thread::scope(|scope| {
+            let worker =
+                scope.spawn(move || route(server, access, request, Stream::Unix(stream)).unwrap());
+            client.read_to_end(&mut text).unwrap();
+            worker.join().unwrap();
+        });
+        let end = text
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let head = String::from_utf8(text[..end].to_vec()).unwrap();
+        (
+            head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            text[end + 4..].to_vec(),
+            head,
+        )
+    }
+    fn observed(view: &mut View) -> Observed {
+        view.connected().unwrap();
+        view.applied();
+        Observed {
+            incarnation: view.client.as_ref().unwrap().incarnation.clone(),
+            run: view.run,
+            seen: view.seen.unwrap_or(0),
+        }
+    }
+    fn start_view(view: &mut View, task: Task) {
+        let target = observed(view);
+        view.start(task, &target).unwrap();
+    }
+    fn wait_question(view: &SharedView) -> Value {
+        let deadline = Instant::now() + HANG;
+        loop {
+            let mut view = view.lock().unwrap();
+            view.applied();
+            if let Some(question) = view.pending.values().next() {
+                return json!({"incarnation": view.client.as_ref().unwrap().incarnation,
+                    "run": question.run, "id": question.id});
+            }
+            assert!(Instant::now() < deadline, "no shared approval");
+            drop(view);
+            thread::yield_now();
+        }
+    }
+
+    fn wait_idle(view: &SharedView) {
+        let deadline = Instant::now() + HANG;
+        loop {
+            let mut state = view.lock().unwrap();
+            state.applied();
+            if !state.busy {
+                break;
+            }
+            assert!(Instant::now() < deadline, "browser work did not finish");
+            drop(state);
+            thread::yield_now();
+        }
+    }
+    fn wait_finished(client: &Client, run: u64) -> crate::runtime::Finished {
+        let deadline = Instant::now() + HANG;
+        loop {
+            if let Some(done) = client
+                .poll()
+                .unwrap()
+                .finished
+                .into_iter()
+                .find(|done| done.run == run)
+            {
+                return done;
+            }
+            assert!(Instant::now() < deadline, "run {run} did not finish");
+            thread::yield_now();
+        }
+    }
+    fn wait_recovery(view: &SharedView) {
+        let deadline = Instant::now() + HANG;
+        loop {
+            let mut state = view.lock().unwrap();
+            state.applied();
+            if !state.returned.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "browser did not recover orphaned input"
+            );
+            drop(state);
+            thread::yield_now();
+        }
+    }
+    fn wait_returned(client: &Client) -> Returned {
+        let deadline = Instant::now() + HANG;
+        loop {
+            let mut returned = client.poll().unwrap().returned;
+            if !returned.is_empty() {
+                assert_eq!(returned.len(), 1);
+                return returned.remove(0);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached input was not re-orphaned"
+            );
+            thread::yield_now();
+        }
+    }
+    fn hub_events(hub: &Hub, from: u64) -> Vec<Value> {
+        hub.read(from, Duration::ZERO)
+            .iter()
+            .map(|(_, bytes)| {
+                let frame = std::str::from_utf8(bytes).unwrap();
+                serde_json::from_str(
+                    frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+    /// An origin loses an input to the strict log guard, then detaches.
+    /// The passive browser stays attached but has no receiving SSE stream.
+    fn orphan_input(view: &SharedView, text: &str) -> Client {
+        let mut state = view.lock().unwrap();
+        let (mut log, _) = session::Session::open(&state.path).unwrap();
+        log.start(
+            session::Header {
+                cwd: state.cfg.cwd.clone(),
+                environment: state.cfg.file.environment.clone(),
+                created_ms: 0,
+            },
+            turn::frame(&state.cfg, &[]),
+        )
+        .unwrap();
+        log.append(Record::Settings(state.settings())).unwrap();
+        drop(log);
+        state.connected().unwrap();
+        let origin = Client::open(
+            &state.cfg,
+            &state.path,
+            &state.sessions,
+            Some(0),
+            None,
+            state.clock.clone(),
+        )
+        .unwrap();
+        let receipt = origin
+            .submit_target(text, Some(0), &origin.incarnation, None)
+            .unwrap();
+        drop(state);
+        let finished = wait_finished(&origin, receipt.run);
+        assert_eq!(finished.error.as_deref(), Some("SessionChanged"));
+        assert!(!finished.recorded);
+        // Keep an independent view alive across cache eviction, without
+        // claiming the origin's input before its detach.
+        let state = view.lock().unwrap();
+        let observer = Client::open(
+            &state.cfg,
+            &state.path,
+            &state.sessions,
+            None,
+            None,
+            state.clock.clone(),
+        )
+        .unwrap();
+        drop(state);
+        drop(origin);
+        observer
+    }
+
+    fn local_request(method: &str, target: &str, authorization: Vec<String>) -> http::Request {
+        let mut headers = vec![
+            ("host".into(), "lh-fixture.localhost:8790".into()),
+            ("origin".into(), "http://lh-fixture.localhost:8790".into()),
+            ("content-type".into(), "application/json".into()),
+        ];
+        headers.extend(
+            authorization
+                .into_iter()
+                .map(|value| ("authorization".into(), value)),
+        );
+        http::Request {
+            method: method.into(),
+            target: target.into(),
+            headers,
+            body: b"not json".to_vec(),
+        }
+    }
+
+    #[test]
+    fn all_nonstatic_routes_require_this_start_capability_before_lookup_or_effects() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let access = Access::local();
+        let Access::Local { capability, .. } = &access else {
+            unreachable!()
+        };
+        let other = local::Capability::new().unwrap();
+        let used = server.views.lock().unwrap().used;
+        for (method, path) in [
+            ("GET", "/commands".to_owned()),
+            ("GET", format!("/s/{}/sessions", server.initial)),
+            ("GET", format!("/s/{}/events", server.initial)),
+            ("GET", format!("/s/{}/artifact/tool-1.bin", server.initial)),
+            ("POST", format!("/s/{}/prompt", server.initial)),
+            ("POST", format!("/s/{}/answer", server.initial)),
+            ("POST", format!("/s/{}/cancel", server.initial)),
+            ("GET", "/s/nonexistent/sessions".to_owned()),
+            ("POST", "/s/nonexistent/prompt".to_owned()),
+            ("GET", "/future-route".to_owned()),
+            ("POST", "/".to_owned()),
+            ("POST", format!("/s/{}/", server.initial)),
+        ] {
+            for (headers, query) in [
+                (vec![], false),
+                (vec!["Bearer wrong".into()], false),
+                (vec![other.header()], false),
+                (vec![capability.header(), capability.header()], false),
+                (vec![capability.header(), "Bearer wrong".into()], false),
+                (vec![], true),
+            ] {
+                let target = if query {
+                    format!(
+                        "{path}?cap={}",
+                        capability.header().strip_prefix("Bearer ").unwrap()
+                    )
+                } else {
+                    path.clone()
+                };
+                let request = local_request(method, &target, headers);
+                assert_eq!(
+                    authorize(&access, &request).unwrap_err().name(),
+                    "Unauthorized"
+                );
+                let (status, body, _) = exchange_request(&server, &access, request);
+                assert_eq!(status, 401, "{method} {path}");
+                assert_eq!(body, br#"{"error":"Unauthorized"}"#);
+                let views = server.views.lock().unwrap();
+                assert_eq!(views.used, used);
+                assert_eq!(views.entries.len(), 1);
+                assert!(
+                    views
+                        .entries
+                        .values()
+                        .all(|(view, _)| view.lock().unwrap().client.is_none())
+                );
+                assert!(!tmp.path().join("runtime.sock").exists());
+                assert_eq!(
+                    std::fs::read_dir(tmp.path().join("sessions"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            }
+        }
+        assert_eq!(exchange(&server, &access, "GET", "/commands", None).0, 200);
+    }
+
+    #[test]
+    fn public_shells_are_identical_for_real_and_invented_ids_without_cache_admission() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        for access in [
+            Access::local(),
+            Access::proxy("https://phone.example").unwrap(),
+        ] {
+            let used = server.views.lock().unwrap().used;
+            let mut bodies = Vec::new();
+            for path in [
+                page(&server.initial),
+                "/s/nonexistent/".into(),
+                "/s/parent/child/".into(),
+            ] {
+                let mut request = local_request("GET", &path, vec![]);
+                if let Access::Proxy { host, origin } = &access {
+                    request.headers[0].1 = host.clone();
+                    request.headers[1].1 = origin.clone();
+                }
+                let (status, body, head) = exchange_request(&server, &access, request);
+                assert_eq!(status, 200);
+                assert!(head.contains("cache-control: no-store"));
+                assert!(head.contains("referrer-policy: no-referrer"));
+                assert!(head.contains("script-src 'sha256-"));
+                assert!(head.contains("frame-ancestors 'none'"));
+                assert!(head.contains("worker-src 'none'"));
+                assert!(head.contains("x-content-type-options: nosniff"));
+                bodies.push(body);
+            }
+            assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
+            assert_eq!(server.views.lock().unwrap().used, used);
+            if matches!(access, Access::Local { .. }) {
+                let (_, root, _) =
+                    exchange_request(&server, &access, local_request("GET", "/", vec![]));
+                assert_eq!(root, bodies[0]);
+            } else {
+                let (status, _, head) = exchange(&server, &access, "GET", "/", None);
+                assert_eq!(status, 303);
+                assert!(head.contains(&format!("location: /s/{}/", server.initial)));
+            }
+        }
+        assert!(
+            server
+                .views
+                .lock()
+                .unwrap()
+                .entries
+                .values()
+                .all(|(view, _)| view.lock().unwrap().client.is_none())
+        );
+        assert!(!tmp.path().join("runtime.sock").exists());
+    }
+
+    #[test]
+    fn prepared_local_endpoint_uses_actual_port_and_cleans_up_when_not_run() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempdir();
+        let endpoint = Local::bind(tmp.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = endpoint.bound.ipv4.local_addr().unwrap();
+        assert_ne!(address.port(), 0);
+        let path = endpoint.link.path();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        let html = std::fs::read_to_string(&path).unwrap();
+        assert!(html.contains(&format!("http://{}/#cap=", endpoint.host)));
+        let secret = endpoint.capability.header();
+        let secret = secret.strip_prefix("Bearer ").unwrap();
+        assert!(!path.to_string_lossy().contains(secret));
+        let mut stderr = Vec::new();
+        endpoint.announce(&mut stderr).unwrap();
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(stderr, format!("lh: {}\n", path.display()));
+        assert!(!stderr.contains(secret));
+        assert!(!stderr.contains("http://"));
+        drop(endpoint);
+        assert!(!path.exists());
+        let _released = TcpListener::bind(address).unwrap();
+    }
+
+    #[test]
+    fn ipv6_port_squat_refuses_before_creating_the_private_state_root() {
+        let tmp = tempdir();
+        let squatter = match TcpListener::bind(("::1", 0)) {
+            Ok(listener) => listener,
+            Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {
+                eprintln!("IPv6 port-squat regression unavailable: loopback EADDRNOTAVAIL");
+                return;
+            }
+            Err(error) => panic!("IPv6 port-squat setup: {error}"),
+        };
+        let port = squatter.local_addr().unwrap().port();
+        let state = tmp.path().join("not-created");
+        assert!(Local::bind(&state, ([127, 0, 0, 1], port).into()).is_err());
+        assert!(
+            !state.exists(),
+            "no private file or root before both binds succeed"
+        );
+        let _released = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+
+    #[test]
+    fn restart_rotates_origin_and_all_routes_reject_old_or_alias_authorities() {
+        let tmp = tempdir();
+        let previous = Local::bind(tmp.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = previous.bound.ipv4.local_addr().unwrap().port();
+        let old_host = previous.host.clone();
+        let old_key = previous.capability.header();
+        drop(previous);
+        let current = Local::bind(tmp.path(), ([127, 0, 0, 1], port).into()).unwrap();
+        assert_ne!(current.host, old_host);
+        assert!(!current.capability.accepts(Some(&old_key)));
+        let name = current
+            .host
+            .strip_prefix("lh-")
+            .unwrap()
+            .split_once(".localhost:")
+            .unwrap()
+            .0;
+        assert_eq!(name.len(), 40);
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        let access = Access::Local {
+            capability: current.capability.clone(),
+            host: current.host.clone(),
+        };
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let used = server.views.lock().unwrap().used;
+        for (method, path) in [
+            ("GET", "/".into()),
+            ("GET", page(&server.initial)),
+            ("GET", "/commands".into()),
+            ("GET", format!("/s/{}/sessions", server.initial)),
+            ("GET", format!("/s/{}/events", server.initial)),
+            ("GET", format!("/s/{}/artifact/tool-0.bin", server.initial)),
+            ("POST", format!("/s/{}/prompt", server.initial)),
+            ("POST", format!("/s/{}/answer", server.initial)),
+            ("POST", format!("/s/{}/cancel", server.initial)),
+        ] {
+            for host in [
+                old_host.clone(),
+                format!("127.0.0.1:{port}"),
+                format!("localhost:{port}"),
+                format!("[::1]:{port}"),
+                format!("lh-other.localhost:{port}"),
+                current.host.rsplit_once(':').unwrap().0.into(),
+            ] {
+                let mut request = local_request(method, &path, vec![current.capability.header()]);
+                request.headers[0].1 = host;
+                request.headers[1].1 = format!("http://{}", current.host);
+                let (status, body, _) = exchange_request(&server, &access, request);
+                assert_eq!(status, 403);
+                assert_eq!(body, br#"{"error":"InvalidHost"}"#);
+            }
+            let mut request = local_request(method, &path, vec![current.capability.header()]);
+            request.headers[0].1 = current.host.clone();
+            request.headers[1].1 = format!("http://{old_host}");
+            assert_eq!(exchange_request(&server, &access, request).0, 403);
+        }
+        assert_eq!(server.views.lock().unwrap().used, used);
+        assert!(!tmp.path().join("runtime.sock").exists());
+    }
+
+    #[test]
+    fn navigation_is_page_local_and_fresh_ids_are_reserved_without_runtime_attachments() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let first = server.initial.clone();
+        let first_view = server.view(&first).unwrap();
+        let (status, answer, _) = exchange(
+            &server,
+            &Access::local(),
+            "POST",
+            &format!("/s/{first}/prompt"),
+            Some(json!({"text": "/new second"})),
+        );
+        assert_eq!(status, 200);
+        let destination = answer["navigate"].as_str().unwrap();
+        let (second, action) = selected(destination).unwrap();
+        assert_eq!(action, "");
+        assert_ne!(first, second);
+        assert_eq!(first_view.lock().unwrap().id(), first);
+        let second_view = server.view(second).unwrap();
+        assert_eq!(second_view.lock().unwrap().name.as_deref(), Some("second"));
+        assert!(first_view.lock().unwrap().client.is_none());
+        assert!(second_view.lock().unwrap().client.is_none());
+        assert!(!tmp.path().join("runtime.sock").exists());
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("sessions"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let (_, back, _) = exchange(
+            &server,
+            &Access::local(),
+            "POST",
+            &format!("/s/{second}/prompt"),
+            Some(json!({"text": format!("/session {first}")})),
+        );
+        assert_eq!(back["navigate"], page(&first));
+        assert_eq!(second_view.lock().unwrap().id(), second);
+        let (status, body, _) = exchange(&server, &Access::local(), "GET", "/", None);
+        assert_eq!(status, 200);
+        assert_eq!(body["navigate"], page(&first));
+        assert_eq!(
+            exchange(&server, &Access::local(), "GET", "/sessions", None).0,
+            404
+        );
+    }
+
+    #[test]
+    fn cache_bounds_reservations_and_returns_503_when_every_view_is_pinned() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let mut pinned = vec![server.view(&server.initial).unwrap()];
+        for _ in 1..VIEW_LIMIT {
+            let id = server.reserve(None).unwrap();
+            pinned.push(server.view(&id).unwrap());
+        }
+        assert_eq!(server.views.lock().unwrap().entries.len(), VIEW_LIMIT);
+        let (status, body, _) = exchange(
+            &server,
+            &Access::local(),
+            "POST",
+            &format!("/s/{}/prompt", server.initial),
+            Some(json!({"text": "/new refused"})),
+        );
+        assert_eq!(status, 503);
+        assert_eq!(body["error"], "ViewLimit");
+        pinned.pop();
+        for _ in 0..VIEW_LIMIT * 2 {
+            server.reserve(None).unwrap();
+        }
+        assert_eq!(server.views.lock().unwrap().entries.len(), VIEW_LIMIT);
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("sessions"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(!tmp.path().join("runtime.sock").exists());
+    }
+
+    #[test]
+    fn session_locks_are_independent_and_arbitrary_urls_cannot_create_sessions() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let first = server.view(&server.initial).unwrap();
+        let second = server.reserve(None).unwrap();
+        let _held = first.lock().unwrap();
+        assert!(server.views.try_lock().is_ok());
+        assert_eq!(
+            exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{second}/prompt"),
+                Some(json!({"text": "/help"}))
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            exchange(&server, &Access::local(), "GET", "/s/unreserved/", None).0,
+            200
+        );
+        for path in [
+            "/s/../",
+            "/s/%2e%2e/",
+            "/s/one//two/",
+            "/s/.hidden/",
+            "/s/name%2fchild/events",
+        ] {
+            assert_eq!(
+                exchange(&server, &Access::local(), "GET", path, None).0,
+                400,
+                "{path}"
+            );
+        }
+        assert!(!tmp.path().join("sessions/unreserved").exists());
+        assert_eq!(
+            selected("/s/parent/child/events").unwrap(),
+            ("parent/child", "events")
+        );
+        assert_eq!(
+            selected("/s/parent/artifact/events").unwrap(),
+            ("parent/artifact", "events")
+        );
+        assert_eq!(
+            selected("/s/parent/child/artifact/tool-0.bin").unwrap(),
+            ("parent/child", "artifact/tool-0.bin")
+        );
+    }
+
+    #[test]
+    fn evicting_an_adapter_preserves_work_and_reopening_resets_its_replay_generation() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "pending", "touch never")])))),
+            response(&chat(None)),
+        ]);
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let view = server.view(&id).unwrap();
+        start_view(
+            &mut view.lock().unwrap(),
+            Task::Prompt("survive eviction".into()),
+        );
+        let question = wait_question(&view);
+        let (path, old_cursor) = {
+            let view = view.lock().unwrap();
+            let frames = view.hub.read(0, Duration::ZERO);
+            let frame = std::str::from_utf8(&frames.last().unwrap().1).unwrap();
+            (
+                view.path.clone(),
+                frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("id: "))
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        drop(view);
+        for _ in 0..VIEW_LIMIT {
+            server.reserve(None).unwrap();
+        }
+        assert!(!server.views.lock().unwrap().entries.contains_key(&id));
+        assert!(session::busy(&path), "eviction cancelled accepted work");
+        let reopened = server.view(&id).unwrap();
+        {
+            let mut view = reopened.lock().unwrap();
+            view.connected().unwrap();
+            view.applied();
+            assert_eq!(view.pending.len(), 1);
+            let reset = view
+                .hub
+                .read(view.hub.cursor(&old_cursor).unwrap(), Duration::ZERO);
+            assert!(String::from_utf8_lossy(&reset[0].1).contains("\"type\":\"reset\""));
+        }
+        assert_eq!(
+            exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{id}/answer"),
+                Some(serde_json::from_str(&answer_body(&question, "deny")).unwrap())
+            )
+            .1["ok"],
+            true
+        );
+        let deadline = Instant::now() + HANG;
+        loop {
+            let mut view = reopened.lock().unwrap();
+            view.applied();
+            if !view.busy {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            drop(view);
+            thread::yield_now();
+        }
+        assert!(!tmp.path().join("never").exists());
+        assert_eq!(
+            records(&path.join("conversation.jsonl")).last().unwrap()["outcome"],
+            "completed"
+        );
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn cross_session_answer_and_cancel_targets_are_never_retargeted() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "first", "touch never-first")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "second",
+                "touch never-second"
+            )])))),
+        ]);
+        let server = entry(tmp.path(), &peer.url);
+        let first = server.view(&server.initial).unwrap();
+        start_view(&mut first.lock().unwrap(), Task::Prompt("first".into()));
+        let target = wait_question(&first);
+        let second_id = server.reserve(None).unwrap();
+        let second = server.view(&second_id).unwrap();
+        start_view(&mut second.lock().unwrap(), Task::Prompt("second".into()));
+        let second_target = wait_question(&second);
+        assert_ne!(target["run"], second_target["run"]);
+        let answer = serde_json::from_str(&answer_body(&target, "allow")).unwrap();
+        assert_eq!(
+            exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{second_id}/answer"),
+                Some(answer)
+            )
+            .1["ok"],
+            false
+        );
+        let cancel = json!({"incarnation": target["incarnation"], "run": target["run"]});
+        assert_eq!(
+            exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{second_id}/cancel"),
+                Some(cancel)
+            )
+            .1["ok"],
+            false
+        );
+        assert_eq!(second.lock().unwrap().run, second_target["run"].as_u64());
+        for (id, target) in [(&server.initial, target), (&second_id, second_target)] {
+            let target = json!({"incarnation": target["incarnation"], "run": target["run"]});
+            assert_eq!(
+                exchange(
+                    &server,
+                    &Access::local(),
+                    "POST",
+                    &format!("/s/{id}/cancel"),
+                    Some(target)
+                )
+                .1["ok"],
+                true
+            );
+        }
+        let deadline = Instant::now() + HANG;
+        for view in [&first, &second] {
+            loop {
+                let mut state = view.lock().unwrap();
+                state.applied();
+                if !state.busy {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                drop(state);
+                thread::yield_now();
+            }
+        }
+        assert!(!tmp.path().join("never-first").exists());
+        assert!(!tmp.path().join("never-second").exists());
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn a_delayed_browser_prompt_cannot_join_a_successor_run() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "first", "touch never-first")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "second",
+                "touch never-second"
+            )])))),
+        ]);
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let view = server.view(&id).unwrap();
+        start_view(&mut view.lock().unwrap(), Task::Prompt("first".into()));
+        let first = wait_question(&view);
+        let stale = json!({"incarnation": first["incarnation"], "run": first["run"]});
+        assert_eq!(
+            exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{id}/cancel"),
+                Some(stale.clone())
+            )
+            .1["ok"],
+            true
+        );
+        let deadline = Instant::now() + HANG;
+        loop {
+            let mut state = view.lock().unwrap();
+            state.applied();
+            if !state.busy {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            drop(state);
+            thread::yield_now();
+        }
+        let terminal = {
+            let state = view.lock().unwrap();
+            Client::open(
+                &state.cfg,
+                &state.path,
+                &state.sessions,
+                None,
+                None,
+                state.clock.clone(),
+            )
+            .unwrap()
+        };
+        let second = terminal
+            .start(Task::Prompt("successor".into()), None)
+            .unwrap();
+        let question = wait_question(&view);
+        assert_ne!(second.run, first["run"].as_u64().unwrap());
+        assert_eq!(question["run"], second.run);
+        let (status, failure, _) = exchange(
+            &server,
+            &Access::local(),
+            "POST",
+            &format!("/s/{id}/prompt"),
+            Some(json!({"text": "late browser input", "target": {
+                "incarnation": stale["incarnation"], "run": stale["run"], "seen": 0,
+            }})),
+        );
+        assert_eq!(status, 409);
+        assert_eq!(failure["error"], "RuntimeChanged");
+        let update = terminal.poll().unwrap();
+        assert_eq!(update.busy, Some(second.run));
+        assert_eq!(update.questions.len(), 1);
+        assert!(terminal.stop(second.run).unwrap());
+        loop {
+            if terminal.poll().unwrap().busy.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let state = view.lock().unwrap();
+        assert!(
+            !records(&state.path.join("conversation.jsonl"))
+                .iter()
+                .any(|record| record["message"]["content"] == "late browser input")
+        );
+        assert!(!tmp.path().join("never-first").exists());
+        assert!(!tmp.path().join("never-second").exists());
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn an_observed_idle_prompt_cannot_join_work_started_by_another_view() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(Some(json!([call(
+            0,
+            "busy",
+            "touch never"
+        )]))))]);
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let (_, idle, _) = exchange(
+            &server,
+            &Access::local(),
+            "GET",
+            &format!("/s/{id}/sessions"),
+            None,
+        );
+        assert!(idle["incarnation"].is_string());
+        assert!(idle["run"].is_null());
+        let view = server.view(&id).unwrap();
+        let terminal = {
+            let state = view.lock().unwrap();
+            Client::open(
+                &state.cfg,
+                &state.path,
+                &state.sessions,
+                None,
+                None,
+                state.clock.clone(),
+            )
+            .unwrap()
+        };
+        let active = terminal
+            .start(Task::Prompt("someone else's work".into()), Some(0))
+            .unwrap();
+        wait_question(&view);
+        for (incarnation, error) in [
+            (idle["incarnation"].clone(), "RuntimeChanged"),
+            (json!("previous-runtime"), "RuntimeIncarnation"),
+        ] {
+            let (status, failure, _) = exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{id}/prompt"),
+                Some(
+                    json!({"text": "observed idle", "target": {"incarnation": incarnation, "run": null, "seen": idle["seen"]}}),
+                ),
+            );
+            assert_eq!(status, 409);
+            assert_eq!(failure["error"], error);
+        }
+        assert_eq!(exchange(&server, &Access::local(), "POST", &format!("/s/{id}/prompt"),
+            Some(json!({"text": "/compact", "target": {"incarnation": idle["incarnation"], "run": null, "seen": idle["seen"]}}))).0, 409);
+        assert_eq!(terminal.poll().unwrap().busy, Some(active.run));
+        assert!(terminal.stop(active.run).unwrap());
+        let deadline = Instant::now() + HANG;
+        loop {
+            if terminal.poll().unwrap().busy.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let state = view.lock().unwrap();
+        assert!(
+            !records(&state.path.join("conversation.jsonl"))
+                .iter()
+                .any(|record| record["message"]["content"] == "observed idle")
+        );
+        assert!(!tmp.path().join("never").exists());
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
+    fn a_delayed_idle_target_cannot_answer_later_idle_history_even_after_adapter_delivery() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let (_, idle, _) = exchange(
+            &server,
+            &Access::local(),
+            "GET",
+            &format!("/s/{id}/sessions"),
+            None,
+        );
+        assert!(idle["run"].is_null());
+        assert_eq!(idle["seen"], 0);
+        let stale = json!({"incarnation": idle["incarnation"], "run": null, "seen": idle["seen"]});
+        let view = server.view(&id).unwrap();
+        let terminal = {
+            let state = view.lock().unwrap();
+            Client::open(
+                &state.cfg,
+                &state.path,
+                &state.sessions,
+                None,
+                None,
+                state.clock.clone(),
+            )
+            .unwrap()
+        };
+        let other = terminal
+            .start(Task::Prompt("another view's complete turn".into()), Some(0))
+            .unwrap();
+        assert_eq!(
+            wait_finished(&terminal, other.run).outcome,
+            Some(session::Outcome::Completed)
+        );
+        wait_idle(&view);
+        for edited in [false, true] {
+            let path = view.lock().unwrap().path.clone();
+            if edited {
+                let (history, _) = session::follow(&path, &cancel::CANCELLED).unwrap();
+                session::edit(
+                    &path,
+                    &history.messages,
+                    vec![session::Entry::Keep(0)],
+                    &cancel::CANCELLED,
+                )
+                .unwrap();
+                view.lock().unwrap().follow();
+            }
+            // Another browser can advance this shared adapter. A delayed
+            // request must still carry its own older, explicitly idle cutoff.
+            {
+                let mut state = view.lock().unwrap();
+                let frames = state.hub.read(0, Duration::ZERO);
+                state.hub.sent(frames.last().unwrap().0);
+                state.applied();
+                assert!(state.seen.unwrap() > idle["seen"].as_u64().unwrap());
+            }
+            let (_, current, _) = exchange(
+                &server,
+                &Access::local(),
+                "GET",
+                &format!("/s/{id}/sessions"),
+                None,
+            );
+            assert_eq!(current["incarnation"], idle["incarnation"]);
+            assert!(current["run"].is_null());
+            assert!(current["seen"].as_u64().unwrap() > 0);
+            let before = std::fs::read(path.join("conversation.jsonl")).unwrap();
+            for text in [
+                "delayed browser inference",
+                "/compact retain decisions",
+                "/rewind",
+            ] {
+                let (status, accepted, _) = exchange(
+                    &server,
+                    &Access::local(),
+                    "POST",
+                    &format!("/s/{id}/prompt"),
+                    Some(json!({"text": text, "target": stale.clone()})),
+                );
+                if text == "/rewind" {
+                    assert_eq!(status, 409, "{accepted}");
+                    assert_eq!(accepted["error"], "SessionChanged");
+                } else {
+                    assert_eq!(status, 200, "{accepted}");
+                    let run = accepted["run"].as_u64().unwrap();
+                    assert_ne!(run, other.run);
+                    let finished = wait_finished(&terminal, run);
+                    assert_eq!(finished.error.as_deref(), Some("SessionChanged"));
+                    assert!(!finished.recorded);
+                    wait_idle(&view);
+                }
+                assert_eq!(
+                    std::fs::read(path.join("conversation.jsonl")).unwrap(),
+                    before,
+                    "stale {text:?} changed idle history (rewound={edited})"
+                );
+            }
+        }
+        assert_eq!(
+            peer.finish().len(),
+            1,
+            "stale work must never reach inference"
+        );
+    }
+
+    #[test]
+    fn zero_subscriber_polling_never_claims_or_acknowledges_orphaned_input() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let view = server.view(&server.initial).unwrap();
+        let text = "not sent\nkeep every line";
+        let observer = orphan_input(&view, text);
+        for _ in 0..3 {
+            view.lock().unwrap().applied();
+        }
+        assert!(!view.lock().unwrap().hub.subscribed());
+        assert!(view.lock().unwrap().returned.is_empty());
+        assert_eq!(wait_returned(&observer).text, text);
+    }
+
+    #[test]
+    fn cache_eviction_without_sse_delivery_reorphans_the_complete_returned_input() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let id = server.initial.clone();
+        let view = server.view(&id).unwrap();
+        let text = "returned first line\nreturned second line";
+        let observer = orphan_input(&view, text);
+        let subscription = view.lock().unwrap().hub.subscribe();
+        wait_recovery(&view);
+        assert_eq!(
+            view.lock()
+                .unwrap()
+                .returned
+                .values()
+                .next()
+                .unwrap()
+                .returned
+                .text,
+            text
+        );
+        assert_eq!(view.lock().unwrap().hub.delivered_frame(), 0);
+        drop(subscription);
+        drop(view);
+        for _ in 0..VIEW_LIMIT {
+            server.reserve(None).unwrap();
+        }
+        assert!(!server.views.lock().unwrap().entries.contains_key(&id));
+        assert_eq!(wait_returned(&observer).text, text);
+    }
+
+    #[test]
+    fn a_pre_delivery_reload_republishes_returns_and_only_a_complete_write_acknowledges_them() {
+        use std::os::unix::net::UnixStream;
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let view = server.view(&server.initial).unwrap();
+        let text = "all returned text\nincluding the next line";
+        let observer = orphan_input(&view, text);
+        let subscription = view.lock().unwrap().hub.subscribe();
+        wait_recovery(&view);
+        let mut state = view.lock().unwrap();
+        let old = state.returned.values().next().unwrap().at;
+        state.reload();
+        let new = state.returned.values().next().unwrap().at;
+        assert!(new > old);
+        let snapshot = hub_events(&state.hub, u64::MAX);
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|event| event["type"] == "returned")
+                .unwrap()["text"],
+            text
+        );
+        // A write completing an obsolete pre-clear batch cannot acknowledge
+        // the newly published frame. Neither can writing only its prefix.
+        state.hub.sent(old);
+        state.applied();
+        assert_eq!(state.returned.len(), 1);
+        state.hub.sent(new - 1);
+        state.applied();
+        assert_eq!(state.returned.len(), 1);
+        assert!(
+            observer.poll().unwrap().returned.is_empty(),
+            "the adapter still owns recovery"
+        );
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        let frames = state.hub.read(u64::MAX, Duration::ZERO);
+        let mut written = Vec::new();
+        let end = frames.last().unwrap().0;
+        for (_, bytes) in frames {
+            sender.write_all(&bytes).unwrap();
+            written.extend(bytes);
+        }
+        sender.flush().unwrap();
+        state.hub.sent(end);
+        let mut received = vec![0; written.len()];
+        receiver.read_exact(&mut received).unwrap();
+        assert_eq!(received, written);
+        assert!(
+            String::from_utf8(received)
+                .unwrap()
+                .contains("including the next line")
+        );
+        state.applied();
+        assert!(state.returned.is_empty());
+        drop(state);
+        drop(subscription);
+        view.lock().unwrap().detach();
+        assert!(
+            observer.poll().unwrap().returned.is_empty(),
+            "successful delivery was explicitly ACKed"
+        );
+    }
+
+    #[test]
+    fn execution_requires_an_explicit_valid_observation_before_cache_or_runtime_work() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let id = server.initial.clone();
+        for payload in [
+            json!({"text": "missing"}),
+            json!({"text": "missing", "target": null}),
+            json!({"text": "missing", "target": {}}),
+            json!({"text": "missing run", "target": {"incarnation": "runtime", "seen": 0}}),
+            json!({"text": "missing incarnation", "target": {"run": null, "seen": 0}}),
+            json!({"text": "missing seen", "target": {"incarnation": "runtime", "run": null}}),
+            json!({"text": "invalid", "target": {"incarnation": "", "run": null, "seen": 0}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": 0, "seen": 0}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": -1, "seen": 0}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": "null", "seen": 0}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": null, "seen": null}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": null, "seen": -1}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": null, "seen": "0"}}),
+            json!({"text": "invalid", "target": {"incarnation": "runtime", "run": null, "seen": 0, "extra": 1}}),
+            json!({"text": "/compact"}),
+            json!({"text": "/compact", "target": {"incarnation": "runtime", "run": null}}),
+            json!({"text": "/rewind"}),
+            json!({"text": "/rewind", "target": {"incarnation": "runtime", "run": null}}),
+        ] {
+            assert_eq!(
+                exchange(
+                    &server,
+                    &Access::local(),
+                    "POST",
+                    &format!("/s/{id}/prompt"),
+                    Some(payload.clone())
+                )
+                .0,
+                400,
+                "{payload}"
+            );
+            assert_eq!(
+                exchange(
+                    &server,
+                    &Access::local(),
+                    "POST",
+                    "/s/unreserved/prompt",
+                    Some(payload.clone())
+                )
+                .0,
+                400,
+                "{payload}"
+            );
+        }
+        assert_eq!(server.views.lock().unwrap().entries.len(), 1);
+        assert!(server.view(&id).unwrap().lock().unwrap().client.is_none());
+        assert!(!tmp.path().join("runtime.sock").exists());
+    }
+
+    #[test]
+    fn busy_browser_settings_survive_eviction_and_listener_shutdown() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "pending", "touch never")])))),
+            response(&chat(None)),
+        ]);
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let view = server.view(&id).unwrap();
+        start_view(
+            &mut view.lock().unwrap(),
+            Task::Prompt("keep working".into()),
+        );
+        let target = wait_question(&view);
+        let (path, terminal) = {
+            let state = view.lock().unwrap();
+            (
+                state.path.clone(),
+                Client::open(
+                    &state.cfg,
+                    &state.path,
+                    &state.sessions,
+                    None,
+                    None,
+                    state.clock.clone(),
+                )
+                .unwrap(),
+            )
+        };
+        drop(view);
+        for _ in 0..VIEW_LIMIT {
+            server.reserve(None).unwrap();
+        }
+        let view = server.view(&id).unwrap();
+        assert!(
+            view.lock().unwrap().client.is_none(),
+            "reopened adapters attach lazily"
+        );
+        for text in ["/name survives the HTTP adapter", "/effort low"] {
+            let (status, answer, _) = exchange(
+                &server,
+                &Access::local(),
+                "POST",
+                &format!("/s/{id}/prompt"),
+                Some(json!({"text": text})),
+            );
+            assert_eq!(status, 200, "{answer}");
+        }
+        assert_ne!(
+            session::recorded(&path).unwrap().1.unwrap().name.as_deref(),
+            Some("survives the HTTP adapter")
+        );
+        drop(view);
+        for _ in 0..VIEW_LIMIT {
+            server.reserve(None).unwrap();
+        }
+        assert!(!server.views.lock().unwrap().entries.contains_key(&id));
+        drop(server);
+        assert!(
+            terminal
+                .answer(
+                    target["run"].as_u64().unwrap(),
+                    target["id"].as_u64().unwrap(),
+                    Approval::Deny
+                )
+                .unwrap()
+        );
+        let deadline = Instant::now() + HANG;
+        loop {
+            let update = terminal.poll().unwrap();
+            let settings = session::recorded(&path).unwrap().1.unwrap();
+            if update.busy.is_none()
+                && settings.name.as_deref() == Some("survives the HTTP adapter")
+                && settings.effort == Some(Effort::Low)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "accepted browser settings were lost"
+            );
+            thread::yield_now();
+        }
+        let log = records(&path.join("conversation.jsonl"));
+        assert_eq!(
+            log.iter()
+                .rev()
+                .find(|record| record["type"] == "frame")
+                .unwrap()["effort"],
+            "low"
+        );
+        assert!(!tmp.path().join("never").exists());
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn persistent_listener_autostarts_fresh_phone_work_after_all_runtime_views_and_jobs_exit() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let first = turn_of(&server, "before runtime exit");
+        let old = first
+            .iter()
+            .find(|event| event["type"] == "control")
+            .unwrap()["incarnation"]
+            .clone();
+        let deadline = Instant::now() + HANG;
+        while tmp.path().join("runtime.sock").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "idle HTTP cache kept the runtime attached"
+            );
+            thread::yield_now();
+        }
+        let (status, next) =
+            server.request("POST", "/prompt", Some(r#"{"text":"/new after exit"}"#));
+        assert_eq!(status, 200);
+        let destination = next["navigate"].as_str().unwrap();
+        let (id, _) = selected(destination).unwrap();
+        let receipt = RefCell::new(Value::Null);
+        let events = server.stream(
+            &format!(
+                "GET /s/{id}/events?from=0 HTTP/1.1\r\nhost: {}\r\n\r\n",
+                server.host
+            ),
+            || {
+                let (status, accepted) = server.request(
+                    "POST",
+                    &format!("/s/{id}/prompt"),
+                    Some(r#"{"text":"fresh phone task"}"#),
+                );
+                assert_eq!(status, 200);
+                receipt.replace(accepted);
+            },
+            |_| {},
+            |events| count(events, "done") == 1,
+        );
+        assert_ne!(receipt.borrow()["incarnation"], old);
+        assert_eq!(events.last().unwrap()["outcome"], "completed");
+        let log = records(
+            &tmp.path()
+                .join("sessions")
+                .join(id)
+                .join("conversation.jsonl"),
+        );
+        assert!(
+            log.iter()
+                .any(|record| record["message"]["content"] == "fresh phone task")
+        );
+        assert_eq!(log.last().unwrap()["outcome"], "completed");
+        assert_eq!(peer.finish().len(), 2);
     }
 
     #[test]
@@ -1181,7 +3373,7 @@ mod tests {
         }))
         .unwrap();
         drop(log);
-        let mut serve = Serve::new(
+        let mut serve = View::new(
             cfg,
             &config_path,
             &tmp.path().join("sessions"),
@@ -1217,76 +3409,418 @@ mod tests {
     }
 
     #[test]
-    fn completion_returns_even_a_prompt_queued_after_the_worker_finished() {
+    fn detaching_the_browser_preserves_work_for_a_new_view_to_answer() {
         let tmp = tempdir();
-        let peer = Peer::start(Vec::new());
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "pending", "touch never")])))),
+            response(&chat(None)),
+        ]);
         remade(tmp.path(), &peer.url, json!({}), "fixture");
-        let config_path = tmp.path().join("config.json");
-        let cfg = Config::load(&config_path, None).unwrap();
-        let mut serve = Serve::new(
+        let config = tmp.path().join("config.json");
+        let cfg = Config::load(&config, None).unwrap();
+        let sessions = tmp.path().join("sessions");
+        let mut serve = View::new(
+            cfg.clone(),
+            &config,
+            &sessions,
+            None,
+            None,
+            Clock::test(None),
+        )
+        .unwrap();
+        let path = serve.path.clone();
+        start_view(&mut serve, Task::Prompt("wait for approval".into()));
+        let deadline = Instant::now() + HANG;
+        loop {
+            serve.applied();
+            if !serve.pending.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no approval published");
+            thread::yield_now();
+        }
+        drop(serve);
+        assert!(session::busy(&path), "detaching cancelled accepted work");
+        let observer = Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
+        let question = observer
+            .poll()
+            .unwrap()
+            .questions
+            .pop()
+            .expect("pending request survived detach");
+        assert!(
+            observer
+                .answer(question.run, question.id, Approval::Deny)
+                .unwrap()
+        );
+        loop {
+            let update = observer.poll().unwrap();
+            if update.busy.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "denied turn did not finish");
+            thread::yield_now();
+        }
+        let log = records(&path.join("conversation.jsonl"));
+        assert_eq!(log.last().unwrap()["outcome"], "completed");
+        assert!(!tmp.path().join("never").exists());
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn a_completed_runtime_accepts_the_full_next_prompt_without_a_local_queue() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        remade(tmp.path(), &peer.url, json!({}), "fixture");
+        let config = tmp.path().join("config.json");
+        let cfg = Config::load(&config, None).unwrap();
+        let mut serve = View::new(
             cfg,
-            &config_path,
+            &config,
             &tmp.path().join("sessions"),
             None,
             None,
             Clock::test(None),
         )
         .unwrap();
-        serve.busy = true;
-        serve.hub.finish(
-            Finished {
-                result: Ok(session::Outcome::Completed),
-                seen: None,
-            },
-            Some(br#"{"type":"done"}"#),
-        );
-        serve.send("late prompt".into()).unwrap();
-        serve.applied();
-        assert!(!serve.busy);
-        assert!(serve.queue.take().is_empty());
+        let path = serve.path.clone();
+        let target = observed(&mut serve);
+        serve.send("first".into(), &target).unwrap();
+        let deadline = Instant::now() + HANG;
+        while serve.busy {
+            serve.applied();
+            assert!(Instant::now() < deadline, "first turn did not finish");
+            thread::yield_now();
+        }
         let frames = serve.hub.read(0, Duration::ZERO);
-        assert!(
-            frames
-                .iter()
-                .any(|(_, frame)| String::from_utf8_lossy(frame).contains("not sent: late prompt"))
+        serve.hub.sent(frames.last().unwrap().0);
+        serve.applied();
+        let target = observed(&mut serve);
+        serve
+            .send("next prompt\nkeep the entire second line".into(), &target)
+            .unwrap();
+        while serve.busy {
+            serve.applied();
+            assert!(Instant::now() < deadline, "next turn did not finish");
+            thread::yield_now();
+        }
+        let log = records(&path.join("conversation.jsonl"));
+        let prompts: Vec<_> = log
+            .iter()
+            .filter(|r| r["type"] == "message" && r["message"]["role"] == "user")
+            .map(|r| r["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            prompts,
+            ["first", "next prompt\nkeep the entire second line"]
         );
-        new(&mut serve, None).unwrap();
-        assert!(serve.queue.first().is_none());
+        assert!(!serve.busy);
+        assert!(serve.pending.is_empty());
+        let entry = Serve::new(
+            serve.cfg.clone(),
+            &config,
+            &tmp.path().join("sessions"),
+            None,
+            None,
+            Clock::test(None),
+        )
+        .unwrap();
+        let fresh = entry.reserve(None).unwrap();
+        let fresh = entry.view(&fresh).unwrap();
+        let fresh = fresh.lock().unwrap();
+        assert!(fresh.client.is_none());
+        assert!(!fresh.path.exists());
+        assert_eq!(peer.finish().len(), 2);
     }
 
     #[test]
-    fn only_literal_hosts_and_same_origin_actions_are_accepted() {
+    fn tcp_binds_acquire_only_the_two_standard_loopback_addresses() {
+        for address in ["127.0.0.1:0", "[::1]:8790"] {
+            local_bind(address.parse().unwrap()).unwrap();
+        }
+        for address in [
+            "127.2.3.4:8790",
+            "[::ffff:127.0.0.1]:8790",
+            "0.0.0.0:0",
+            "192.0.2.1:8790",
+            "[::]:8790",
+        ] {
+            assert_eq!(
+                local_bind(address.parse().unwrap()).unwrap_err().name(),
+                "NonLoopbackBind"
+            );
+        }
+        assert_eq!(
+            local_bind("127.0.0.1:80".parse().unwrap())
+                .unwrap_err()
+                .name(),
+            "InvalidArgument"
+        );
+    }
+
+    #[test]
+    fn protected_backend_requires_the_exact_configured_https_host_and_origin() {
+        let access = Access::proxy("https://phone.example:8443").unwrap();
+        let request = |host: &str, origin: Option<&str>| {
+            let mut headers = vec![
+                ("host".into(), host.into()),
+                ("content-type".into(), "application/json".into()),
+            ];
+            if let Some(origin) = origin {
+                headers.push(("origin".into(), origin.into()));
+            }
+            http::Request {
+                method: "POST".into(),
+                target: "/s/fixture/cancel".into(),
+                headers,
+                body: b"{}".to_vec(),
+            }
+        };
+        guard_for(
+            &access,
+            &request("phone.example:8443", Some("https://phone.example:8443")),
+        )
+        .unwrap();
+        assert_eq!(
+            guard_for(&access, &request("phone.example:8443", None))
+                .unwrap_err()
+                .name(),
+            "InvalidOrigin"
+        );
+        let mut navigation = request("phone.example:8443", None);
+        navigation.method = "GET".into();
+        navigation.target = "/s/fixture/".into();
+        guard_for(&access, &navigation).unwrap();
+        navigation
+            .headers
+            .push(("origin".into(), "https://evil.example".into()));
+        assert_eq!(
+            guard_for(&access, &navigation).unwrap_err().name(),
+            "InvalidOrigin"
+        );
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "phone.example",
+            "phone.example:443",
+            "PHONE.example:8443",
+            "phone.example:8443.evil",
+        ] {
+            assert_eq!(
+                guard_for(&access, &request(host, None)).unwrap_err().name(),
+                "InvalidHost"
+            );
+        }
+        for origin in [
+            "http://phone.example:8443",
+            "https://phone.example",
+            "https://evil.example",
+            "null",
+            "https://phone.example:8443/",
+        ] {
+            assert_eq!(
+                guard_for(&access, &request("phone.example:8443", Some(origin)))
+                    .unwrap_err()
+                    .name(),
+                "InvalidOrigin"
+            );
+        }
+        for header in ["host", "origin", "content-type", "sec-fetch-site"] {
+            let mut duplicate = request("phone.example:8443", Some("https://phone.example:8443"));
+            duplicate
+                .headers
+                .push((header.into(), "same-origin".into()));
+            if header == "sec-fetch-site" {
+                duplicate
+                    .headers
+                    .push((header.into(), "same-origin".into()));
+            }
+            assert_eq!(
+                guard_for(&access, &duplicate).unwrap_err().name(),
+                "InvalidRequest"
+            );
+        }
+        let mut cross_site = request("phone.example:8443", Some("https://phone.example:8443"));
+        cross_site
+            .headers
+            .push(("sec-fetch-site".into(), "cross-site".into()));
+        assert_eq!(
+            guard_for(&access, &cross_site).unwrap_err().name(),
+            "InvalidOrigin"
+        );
+        let mut plain = request("phone.example:8443", Some("https://phone.example:8443"));
+        plain.headers[1].1 = "text/plain".into();
+        assert_eq!(
+            guard_for(&access, &plain).unwrap_err().name(),
+            "InvalidContentType"
+        );
+        for origin in [
+            "http://phone.example",
+            "https://user:pass@phone.example",
+            "https://phone.example/path",
+            "https://phone.example?x=1",
+            "https://phone.example#fragment",
+            "https://phone.example/",
+            "https://phone.example:443",
+        ] {
+            assert!(Access::proxy(origin).is_err(), "{origin}");
+        }
+    }
+
+    #[test]
+    fn private_unix_backend_roundtrip_preserves_public_authority_and_finishes_work() {
+        use std::os::unix::{fs::MetadataExt, net::UnixStream};
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let path = tmp.path().join("http.sock");
+        let backend = socket::Bound::bind(&path).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        let listener = http::Listener::Unix(backend.listener.try_clone().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::spawn(move || {
+            server
+                .listen_backend(
+                    listener,
+                    Access::proxy("https://phone.example").unwrap(),
+                    &flag,
+                )
+                .unwrap()
+        });
+        let request = |method: &str, endpoint: &str, host: &str, origin: &str, body: &str| {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            stream.set_read_timeout(Some(HANG)).unwrap();
+            let origin = if origin.is_empty() {
+                String::new()
+            } else {
+                format!("origin: {origin}\r\n")
+            };
+            stream.write_all(format!("{method} /s/{id}/{endpoint} HTTP/1.1\r\nhost: {host}\r\n{origin}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(head.contains("x-frame-options: DENY"));
+            assert!(head.contains("x-content-type-options: nosniff"));
+            (
+                status,
+                serde_json::from_str::<Value>(body).unwrap_or(Value::Null),
+            )
+        };
+        assert_eq!(
+            request("GET", "sessions", "localhost", "https://phone.example", "").0,
+            403
+        );
+        assert_eq!(
+            request(
+                "GET",
+                "sessions",
+                "phone.example",
+                "https://evil.example",
+                ""
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            request(
+                "POST",
+                "prompt",
+                "phone.example",
+                "",
+                r#"{"text":"missing origin"}"#
+            )
+            .0,
+            403
+        );
+        assert_eq!(request("GET", "", "phone.example", "", "").0, 200);
+        assert!(
+            !tmp.path().join("runtime.sock").exists(),
+            "rejected ingress or navigation attached to the runtime"
+        );
+        let (status, state) = request(
+            "GET",
+            "sessions",
+            "phone.example",
+            "https://phone.example",
+            "",
+        );
+        assert_eq!(status, 200);
+        let payload = json!({"text": "through protected backend", "target": {
+            "incarnation": state["incarnation"], "run": state["run"], "seen": state["seen"] }})
+        .to_string();
+        let (status, accepted) = request(
+            "POST",
+            "prompt",
+            "phone.example",
+            "https://phone.example",
+            &payload,
+        );
+        assert_eq!(status, 200);
+        assert!(accepted["receipt"]["run"].is_u64());
+        let deadline = Instant::now() + HANG;
+        loop {
+            let (status, state) = request(
+                "GET",
+                "sessions",
+                "phone.example",
+                "https://phone.example",
+                "",
+            );
+            assert_eq!(status, 200);
+            if state["run"].is_null() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let log = records(
+            &tmp.path()
+                .join("sessions")
+                .join(&id)
+                .join("conversation.jsonl"),
+        );
+        assert!(
+            log.iter()
+                .any(|record| record["message"]["content"] == "through protected backend")
+        );
+        assert_eq!(log.last().unwrap()["outcome"], "completed");
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+        drop(backend);
+        assert!(!path.exists());
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
+    fn only_the_exact_nonce_host_and_same_origin_actions_are_accepted() {
+        let expected = "lh-fixture.localhost:8790";
         let request = |host: &str| http::Request {
             method: "POST".into(),
             target: "/cancel".into(),
             headers: vec![
                 ("host".into(), host.into()),
+                ("origin".into(), format!("http://{expected}")),
                 ("content-type".into(), "application/json".into()),
             ],
             body: Vec::new(),
         };
-        for host in [
-            "127.0.0.1",
-            "127.0.0.1:9000",
-            "localhost",
-            "LOCALHOST:8790",
-            "[::1]:8790",
-            "[::ffff:127.0.0.1]:9000",
-            "192.168.1.2:8790",
-        ] {
-            assert!(guard(&request(host)).is_ok(), "{host}");
-        }
+        assert!(guard(&request(expected)).is_ok());
         for host in [
             "",
+            "127.0.0.1:8790",
+            "localhost:8790",
+            "[::1]:8790",
+            "lh-other.localhost:8790",
+            "lh-fixture.localhost",
+            "lh-fixture.localhost:8791",
+            "lh-fixture.localhost.:8790",
             "evil.test",
-            "localhost.evil.test:8790",
-            "127.0.0.1.nip.io",
-            "localhost/",
-            "localhost?x",
-            "localhost#x",
-            "localhost:bad",
-            "localhost:0",
-            "user@localhost",
         ] {
             assert_eq!(
                 guard(&request(host)).unwrap_err().name(),
@@ -1294,36 +3828,47 @@ mod tests {
                 "{host}"
             );
         }
-        let mut missing = request("localhost");
+        let mut missing = request(expected);
         missing.headers.remove(0);
         assert_eq!(guard(&missing).unwrap_err().name(), "InvalidHost");
+        let mut missing = request(expected);
+        missing.headers.remove(1);
+        assert_eq!(guard(&missing).unwrap_err().name(), "InvalidOrigin");
         for (key, value, accepted) in [
-            ("origin", "http://localhost:9000", true),
+            ("origin", "http://lh-fixture.localhost:8790", true),
             ("origin", "http://localhost:8790", false),
-            ("origin", "https://localhost:9000", false),
-            ("origin", "http://evil.test", false),
+            ("origin", "http://127.0.0.1:8790", false),
+            ("origin", "https://lh-fixture.localhost:8790", false),
             ("origin", "null", false),
             ("sec-fetch-site", "same-origin", true),
             ("sec-fetch-site", "same-site", false),
             ("sec-fetch-site", "cross-site", false),
             ("sec-fetch-site", "none", false),
         ] {
-            let mut req = request("localhost:9000");
-            req.headers.push((key.into(), value.into()));
+            let mut req = request(expected);
+            if key == "origin" {
+                req.headers[1].1 = value.into();
+            } else {
+                req.headers.push((key.into(), value.into()));
+            }
             assert_eq!(guard(&req).is_ok(), accepted, "{key}: {value}");
         }
         for key in ["host", "origin", "sec-fetch-site", "content-type"] {
-            let mut req = request("localhost");
+            let mut req = request(expected);
             req.headers.push((key.into(), "one".into()));
             req.headers.push((key.into(), "two".into()));
             assert_eq!(guard(&req).unwrap_err().name(), "InvalidRequest", "{key}");
         }
-        let mut req = request("localhost");
+        let mut req = request(expected);
         req.method = "GET".into();
         req.target = "/".into();
+        req.headers.remove(1);
         req.headers
             .push(("sec-fetch-site".into(), "cross-site".into()));
-        assert!(guard(&req).is_ok(), "navigation may open the page");
+        assert!(
+            guard(&req).is_ok(),
+            "navigation may omit Origin, never exact Host"
+        );
         for path in ["/events", "/sessions", "/artifact/tool-0.bin"] {
             req.target = path.into();
             assert_eq!(guard(&req).unwrap_err().name(), "InvalidOrigin", "{path}");
@@ -1355,16 +3900,16 @@ mod tests {
                 "application/x-www-form-urlencoded",
                 "multipart/form-data",
             ] {
-                let (status, body) = server.raw(&format!("POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: {kind}\r\ncontent-length: 0\r\n\r\n"));
+                let (status, body) = server.raw(&format!("POST {path} HTTP/1.1\r\nhost: {}\r\norigin: http://{}\r\ncontent-type: {kind}\r\ncontent-length: 0\r\n\r\n", server.host, server.host));
                 assert_eq!(status, 400, "{path}: {kind}");
                 assert_eq!(body["error"], "InvalidContentType");
             }
-            let (status, body) = server.raw(&format!("POST {path} HTTP/1.1\r\nhost: localhost\r\norigin: http://evil.test\r\ncontent-type: application/json\r\ncontent-length: 0\r\n\r\n"));
+            let (status, body) = server.raw(&format!("POST {path} HTTP/1.1\r\nhost: {}\r\norigin: http://evil.test\r\ncontent-type: application/json\r\ncontent-length: 0\r\n\r\n", server.host));
             assert_eq!(status, 403, "{path}: {body}");
         }
         let (status, body) = server.request("POST", "/cancel", None);
-        assert_eq!(status, 200);
-        assert_eq!(body["ok"], false);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "InvalidJson");
     }
 
     #[test]
@@ -1383,13 +3928,19 @@ mod tests {
         assert_eq!(status, 200);
         let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
+            .write_all(
+                format!(
+                    "GET /s/{}/ HTTP/1.1\r\nhost: {}\r\n\r\n",
+                    server.id, server.host
+                )
+                .as_bytes(),
+            )
             .unwrap();
         let mut page = String::new();
         stream.read_to_string(&mut page).unwrap();
         assert!(
-            page.contains("EventSource"),
-            "the client, not something else"
+            page.contains("new TextDecoder") && !page.contains("new EventSource"),
+            "the authenticated streaming client, not something else"
         );
         assert!(page.contains("/events"), "{page}");
         assert!(page.contains("content-security-policy: frame-ancestors 'none'"));
@@ -1410,9 +3961,6 @@ mod tests {
             server.request("GET", "/nope", None).0,
             server.request("POST", "/", None).0,
             server.request("GET", "/artifact/tool-0.bin", None).0,
-            server
-                .request("GET", "/artifact/../conversation.jsonl", None)
-                .0,
             server.request("GET", "/artifact/tool-.bin", None).0,
         ] {
             assert!(
@@ -1420,11 +3968,19 @@ mod tests {
                 "a request lh does not answer: {status}"
             );
         }
-        // A body another origin could send without a preflight is refused.
-        let (status, body) = server.raw(
-            "POST /prompt HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: text/plain\r\n\
-             content-length: 16\r\nconnection: close\r\n\r\n{\"text\":\"hello\"}",
+        assert_eq!(
+            server
+                .request("GET", "/artifact/../conversation.jsonl", None)
+                .0,
+            400,
+            "session paths reject traversal before artifact lookup"
         );
+        // A body another origin could send without a preflight is refused.
+        let (status, body) = server.raw(&format!(
+            "POST /prompt HTTP/1.1\r\nhost: {}\r\norigin: http://{}\r\ncontent-type: text/plain\r\n\
+             content-length: 16\r\nconnection: close\r\n\r\n{{\"text\":\"hello\"}}",
+            server.host, server.host,
+        ));
         assert_eq!(status, 400);
         assert_eq!(body["error"], "InvalidContentType");
         let (status, body) = server.request("POST", "/prompt", Some("{}"));
@@ -1491,7 +4047,7 @@ mod tests {
             |events| {
                 for event in events.iter().filter(|event| event["type"] == "approval") {
                     if !flag.swap(true, Ordering::Relaxed) {
-                        let body = json!({"id": event["id"], "choice": "allow"}).to_string();
+                        let body = answer_body(event, "allow");
                         let (status, answer) = server.request("POST", "/answer", Some(&body));
                         assert_eq!(status, 200);
                         assert_eq!(answer["ok"], true);
@@ -1514,18 +4070,357 @@ mod tests {
         assert_eq!(policy["approval"], "allow_once");
         assert_eq!(policy["command"], "echo asked");
         // The call ran, and its output is served by name.
-        let (status, output) =
-            server.raw("GET /artifact/tool-0.bin HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+        let (status, output) = server.raw(&format!(
+            "GET /s/{}/artifact/tool-0.bin HTTP/1.1\r\nhost: {}\r\n\r\n",
+            server.id, server.host
+        ));
         assert_eq!(status, 200);
         assert_eq!(output, Value::Null, "the output is text, not JSON");
     }
 
     #[test]
-    fn a_call_nobody_answers_cancels_the_turn() {
+    fn answers_are_once_only_and_never_apply_to_the_next_turn() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "first", "touch first")])))),
+            response(&chat(None)),
+            response(&chat(Some(json!([call(0, "second", "touch never")])))),
+            response(&chat(None)),
+        ]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let first = RefCell::new(Value::Null);
+        server.events(
+            || {
+                assert_eq!(
+                    server
+                        .request("POST", "/prompt", Some(r#"{"text":"first"}"#))
+                        .0,
+                    200
+                );
+            },
+            |events| {
+                if let Some(event) = events.last().filter(|event| event["type"] == "approval") {
+                    first.replace(event.clone());
+                    let body = answer_body(event, "allow");
+                    assert_eq!(server.request("POST", "/answer", Some(&body)).1["ok"], true);
+                    assert_eq!(
+                        server.request("POST", "/answer", Some(&body)).1["ok"],
+                        false
+                    );
+                }
+            },
+            |events| events.iter().any(|event| event["type"] == "done"),
+        );
+        assert!(tmp.path().join("first").is_file());
+        let first = first.into_inner();
+        assert!(first["id"].is_u64());
+        let second = Cell::new(None);
+        server.events(
+            || {
+                assert_eq!(
+                    server
+                        .request("POST", "/prompt", Some(r#"{"text":"second"}"#))
+                        .0,
+                    200
+                );
+            },
+            |events| {
+                if let Some(event) = events.last().filter(|event| event["type"] == "approval") {
+                    let id = event["id"].as_u64().unwrap();
+                    second.set(Some(id));
+                    assert_ne!(id, first["id"].as_u64().unwrap());
+                    let stale = answer_body(&first, "allow");
+                    assert_eq!(
+                        server.request("POST", "/answer", Some(&stale)).1["ok"],
+                        false
+                    );
+                    assert!(!tmp.path().join("never").exists());
+                    let deny = answer_body(event, "deny");
+                    assert_eq!(server.request("POST", "/answer", Some(&deny)).1["ok"], true);
+                }
+            },
+            |events| events.iter().any(|event| event["type"] == "done"),
+        );
+        assert!(second.get().is_some());
+        assert!(!tmp.path().join("never").exists());
+        assert_eq!(peer.finish().len(), 4);
+    }
+
+    #[test]
+    fn the_browser_answers_a_terminal_started_turn_and_queues_in_the_same_runtime() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "shared", "touch approved")])))),
+            response(&chat(None)),
+        ]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        // No browser views or jobs exist: foreground serve still holds a
+        // reachable runtime view, and this independently opened terminal
+        // client can start work in its selected session.
+        let terminal = server.other_view();
+        let receipt = terminal
+            .start(Task::Prompt("from terminal".into()), Some(0))
+            .unwrap();
+        let acted = Cell::new(false);
+        let queued = "from browser\nkeep the full queued prompt";
+        let events = server.events(
+            || {},
+            |events| {
+                let Some(event) = events.last().filter(|event| event["type"] == "approval") else { return; };
+                if acted.replace(true) { return; }
+                assert_eq!(event["incarnation"], terminal.incarnation);
+                assert_eq!(event["run"], receipt.run);
+                let id = event["id"].as_u64().unwrap();
+                let run = event["run"].as_u64().unwrap();
+                let incarnation = event["incarnation"].as_str().unwrap();
+                // Missing/malformed fields are rejected before permission
+                // or cancellation, even with a live matching question.
+                for payload in [
+                    json!({"id": id, "choice": "allow"}),
+                    json!({"incarnation": incarnation, "id": id, "choice": "allow"}),
+                    json!({"incarnation": incarnation, "run": run, "choice": "allow"}),
+                    json!({"incarnation": incarnation, "run": run, "id": id}),
+                    json!({"incarnation": incarnation, "run": run, "id": id, "choice": "always"}),
+                    json!({"incarnation": incarnation, "run": "wrong", "id": id, "choice": "allow"}),
+                ] {
+                    assert_eq!(server.request("POST", "/answer", Some(&payload.to_string())).0, 400);
+                }
+                for payload in [
+                    json!({}), json!({"incarnation": incarnation}), json!({"run": run}),
+                    json!({"incarnation": incarnation, "run": null}),
+                    json!({"incarnation": incarnation, "run": 0}),
+                ] {
+                    assert_eq!(server.request("POST", "/cancel", Some(&payload.to_string())).0, 400);
+                }
+                let still_waiting = terminal.poll().unwrap();
+                assert_eq!(still_waiting.busy, Some(run));
+                assert_eq!(still_waiting.questions.len(), 1);
+                assert!(!tmp.path().join("approved").exists());
+                let target = server.target();
+                assert_eq!(target["run"], run);
+                assert_eq!(target["incarnation"], incarnation);
+                let (status, accepted) = server.request("POST", "/prompt", Some(&json!({"text": queued}).to_string()));
+                assert_eq!(status, 200);
+                assert_eq!(accepted["receipt"]["queued"], true);
+                assert_eq!(accepted["receipt"]["run"], run);
+                assert_eq!(accepted["incarnation"], incarnation);
+                // Reused approval ids are harmless across incarnations,
+                // and a right id with the wrong run is never retargeted.
+                for payload in [
+                    json!({"incarnation": "previous-runtime", "run": run, "id": id, "choice": "allow"}),
+                    json!({"incarnation": incarnation, "run": run + 1, "id": id, "choice": "allow"}),
+                ] {
+                    let (status, answer) = server.request("POST", "/answer", Some(&payload.to_string()));
+                    assert_eq!(status, 200);
+                    assert_eq!(answer["ok"], false);
+                }
+                assert!(!tmp.path().join("approved").exists());
+                assert_eq!(server.request("POST", "/answer", Some(&answer_body(event, "allow"))).1["ok"], true);
+            },
+            |events| events.iter().any(|event| event["type"] == "done"),
+        );
+        assert!(acted.get());
+        assert!(tmp.path().join("approved").is_file());
+        let log = server.log();
+        let prompts: Vec<_> = log
+            .iter()
+            .filter(|record| record["type"] == "message" && record["message"]["role"] == "user")
+            .map(|record| record["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, ["from terminal", queued]);
+        assert!(
+            log.iter()
+                .any(|record| record["type"] == "policy" && record["approval"] == "allow_once")
+        );
+        assert_eq!(count(&events, "started"), 1);
+        assert_eq!(count(&events, "done"), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "message"
+                    && event["message"]["role"] == "assistant"
+                    && event["message"]["content"] == "finished")
+                .count(),
+            1
+        );
+        assert_eq!(events.last().unwrap()["outcome"], "completed");
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn an_approval_answered_in_another_runtime_view_is_resolved_live() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "shared", "touch never")])))),
+            response(&chat(None)),
+        ]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let terminal = server.other_view();
+        let receipt = terminal
+            .start(Task::Prompt("terminal approval".into()), Some(0))
+            .unwrap();
+        let answered = Cell::new(None);
+        let events = server.events(
+            || {},
+            |events| {
+                if let Some(event) = events.last().filter(|event| event["type"] == "approval") {
+                    if answered.get().is_some() {
+                        return;
+                    }
+                    let id = event["id"].as_u64().unwrap();
+                    let question = terminal
+                        .poll()
+                        .unwrap()
+                        .questions
+                        .pop()
+                        .expect("same shared request");
+                    assert_eq!((question.run, question.id), (receipt.run, id));
+                    assert!(terminal.answer(question.run, id, Approval::Deny).unwrap());
+                    answered.set(Some(id));
+                }
+            },
+            |events| {
+                events.iter().any(|event| event["type"] == "done")
+                    && events.iter().any(|event| event["type"] == "resolved")
+            },
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "resolved" && event["id"].as_u64() == answered.get())
+        );
+        assert!(!tmp.path().join("never").exists());
+        assert!(
+            server
+                .log()
+                .iter()
+                .any(|record| record["type"] == "policy" && record["approval"] == "deny")
+        );
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn browser_cancellation_targets_the_terminal_run_and_cannot_stop_its_successor() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(0, "first", "touch never-first")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "second",
+                "touch never-second"
+            )])))),
+        ]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let terminal = server.other_view();
+        let first = terminal
+            .start(Task::Prompt("first terminal turn".into()), Some(0))
+            .unwrap();
+        let stale = json!({"incarnation": terminal.incarnation, "run": first.run});
+        let cancelled = Cell::new(false);
+        let events = server.events(
+            || {},
+            |events| {
+                if !cancelled.get()
+                    && events
+                        .last()
+                        .is_some_and(|event| event["type"] == "approval")
+                {
+                    assert_eq!(
+                        server
+                            .request("POST", "/cancel", Some(&stale.to_string()))
+                            .1["ok"],
+                        true
+                    );
+                    cancelled.set(true);
+                }
+            },
+            |events| {
+                events.iter().any(|event| event["type"] == "done")
+                    && events.iter().any(|event| event["type"] == "resolved")
+            },
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "done" && event["error"] == "Cancelled")
+        );
+        assert_eq!(terminal.poll().unwrap().busy, None);
+        let second = terminal
+            .start(Task::Prompt("second terminal turn".into()), None)
+            .unwrap();
+        assert_ne!(first.run, second.run);
+        let cancelled = Cell::new(false);
+        let events = server.events(
+            || {},
+            |events| {
+                let Some(event) = events.last().filter(|event| event["type"] == "approval") else {
+                    return;
+                };
+                if cancelled.replace(true) {
+                    return;
+                }
+                assert_eq!(event["run"], second.run);
+                assert_eq!(
+                    server
+                        .request("POST", "/cancel", Some(&stale.to_string()))
+                        .1["ok"],
+                    false
+                );
+                let wrong_runtime = json!({"incarnation": "previous-runtime", "run": second.run});
+                assert_eq!(
+                    server
+                        .request("POST", "/cancel", Some(&wrong_runtime.to_string()))
+                        .1["ok"],
+                    false
+                );
+                assert_eq!(terminal.poll().unwrap().busy, Some(second.run));
+                let target = json!({"incarnation": event["incarnation"], "run": event["run"]});
+                assert_eq!(
+                    server
+                        .request("POST", "/cancel", Some(&target.to_string()))
+                        .1["ok"],
+                    true
+                );
+            },
+            |events| {
+                events.iter().any(|event| event["type"] == "done")
+                    && events.iter().any(|event| event["type"] == "resolved")
+            },
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "done" && event["error"] == "Cancelled")
+        );
+        assert!(!tmp.path().join("never-first").exists());
+        assert!(!tmp.path().join("never-second").exists());
+        let log = server.log();
+        assert_eq!(
+            log.iter()
+                .filter(|record| record["type"] == "done" && record["error"] == "Cancelled")
+                .count(),
+            2
+        );
+        let tools: Vec<_> = log
+            .iter()
+            .filter(|record| record["type"] == "message" && record["message"]["role"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert!(
+            tools
+                .iter()
+                .all(|record| record["message"]["result"]["status"] == "skipped")
+        );
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn an_unanswered_shared_approval_waits_for_explicit_cancellation() {
         let tmp = tempdir();
         let calls = json!([call(0, "call-1", "echo never")]);
         let peer = Peer::start(vec![response(&chat(Some(calls)))]);
-        let server = start(tmp.path(), &peer.url, json!({}), Duration::from_millis(50));
+        let server = start(tmp.path(), &peer.url, json!({}));
+        let cancelled = Cell::new(false);
         let events = server.events(
             || {
                 assert_eq!(
@@ -1536,10 +4431,12 @@ mod tests {
                 );
             },
             |events| {
-                // Nobody watches: the call waits, and the clock is the only
-                // thing that moves on.
-                if events.iter().any(|event| event["type"] == "approval") {
-                    server.clock.advance(Duration::from_millis(60));
+                if !cancelled.get() && events.iter().any(|event| event["type"] == "approval") {
+                    server.clock.advance(Duration::from_secs(3600));
+                    let target = server.target().to_string();
+                    let (_, body) = server.request("POST", "/cancel", Some(&target));
+                    assert_eq!(body["ok"], true, "a browser deadline cancelled shared work");
+                    cancelled.set(true);
                 }
             },
             |events| events.iter().any(|event| event["type"] == "done"),
@@ -1561,12 +4458,13 @@ mod tests {
     #[test]
     fn a_second_prompt_waits_for_the_turn_to_pause() {
         let tmp = tempdir();
+        let (release, waiting) = std::sync::mpsc::channel();
         let mut first = true;
         let peer = Peer::serve(2, move |_, stream| {
-            // The first reply is slow enough that the second prompt arrives
-            // while the turn holds the session.
+            // Hold the first request until the observed-run follow-up is
+            // accepted; timing cannot turn this into an idle submission.
             if std::mem::replace(&mut first, false) {
-                thread::sleep(Duration::from_millis(300));
+                waiting.recv_timeout(HANG).unwrap();
             }
             let _ = stream.write_all(&response(&chat(None)));
         });
@@ -1585,6 +4483,7 @@ mod tests {
                         .0,
                     200
                 );
+                release.send(()).unwrap();
             },
             |_| {},
             |events| events.iter().any(|event| event["type"] == "done"),
@@ -1611,8 +4510,11 @@ mod tests {
     #[test]
     fn a_cancel_stops_the_turn_and_gives_back_a_queued_prompt() {
         let tmp = tempdir();
-        let peer = Peer::serve(1, |_, stream| {
-            thread::sleep(Duration::from_secs(1));
+        let (ready, received) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            ready.send(()).unwrap();
+            waiting.recv_timeout(HANG).unwrap();
             let _ = stream.write_all(&response(&chat(None)));
         });
         let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
@@ -1629,14 +4531,17 @@ mod tests {
             |events| {
                 if !stopped && events.iter().any(|event| event["type"] == "message") {
                     stopped = true;
+                    received.recv_timeout(HANG).unwrap();
                     assert_eq!(
                         server
                             .request("POST", "/prompt", Some(r#"{"text":"second"}"#))
                             .0,
                         200
                     );
-                    let (_, body) = server.request("POST", "/cancel", None);
+                    let target = server.target().to_string();
+                    let (_, body) = server.request("POST", "/cancel", Some(&target));
                     assert_eq!(body["ok"], true);
+                    release.send(()).unwrap();
                 }
             },
             |events| {
@@ -1647,7 +4552,7 @@ mod tests {
                 // vanishing, with the turn's own report.
                 let returned = events
                     .iter()
-                    .any(|event| event["type"] == "note" && event["content"] == "not sent: second");
+                    .any(|event| event["type"] == "returned" && event["text"] == "second");
                 ended && returned
             },
         );
@@ -1868,29 +4773,100 @@ mod tests {
     fn a_prompt_the_client_has_not_read_the_log_for_is_refused() {
         let tmp = tempdir();
         let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
-        let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
-        turn_of(&server, "hello");
-        // The stream the turn read is closed, and nothing reads the log
-        // again: the prompt would answer what no client saw, so the turn
-        // refuses, and the log is left alone.
-        thread::sleep(Duration::from_millis(1200));
-        let mut view = viewer(&server);
-        view.append(said("from the terminal")).unwrap();
-        drop(view);
-        let (status, _) = server.request("POST", "/prompt", Some(r#"{"text":"mine"}"#));
-        assert_eq!(status, 200);
-        let refused = server.events(
-            || {},
-            |_| {},
-            |events| events.iter().any(|event| event["type"] == "done"),
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let view = server.view(&id).unwrap();
+        let terminal = {
+            let mut state = view.lock().unwrap();
+            state.connected().unwrap();
+            Client::open(
+                &state.cfg,
+                &state.path,
+                &state.sessions,
+                None,
+                None,
+                state.clock.clone(),
+            )
+            .unwrap()
+        };
+        let first = {
+            let mut state = view.lock().unwrap();
+            let target = observed(&mut state);
+            state.send("hello".into(), &target).unwrap()
+        };
+        assert_eq!(
+            wait_finished(&terminal, first.run).outcome,
+            Some(session::Outcome::Completed)
         );
-        let done = refused.last().expect("a done record");
-        assert_eq!(done["error"], "SessionChanged", "{refused:?}");
-        assert_eq!(asked(&refused), ["from the terminal"]);
-        // Once a client has read the log, the same prompt runs.
-        let events = turn_of(&server, "mine");
-        let done = events.last().expect("a done record");
-        assert_eq!(done["outcome"], "completed", "{events:?}");
+        wait_idle(&view);
+        let (target, path) = {
+            let mut state = view.lock().unwrap();
+            let frames = state.hub.read(0, Duration::ZERO);
+            state.hub.sent(frames.last().unwrap().0);
+            let target = observed(&mut state);
+            (
+                json!({"incarnation": target.incarnation, "run": target.run, "seen": target.seen}),
+                state.path.clone(),
+            )
+        };
+        let (mut log, _) = session::Session::open(&path).unwrap();
+        log.load(&cancel::CANCELLED).unwrap();
+        log.append(said("from the terminal")).unwrap();
+        drop(log);
+        let before = std::fs::read(path.join("conversation.jsonl")).unwrap();
+        // Deterministically reproduce the resync that replayed an old Done
+        // in the first mandatory mk failure, without waiting for idle expiry.
+        view.lock().unwrap().reload();
+        let (status, accepted, _) = exchange(
+            &server,
+            &Access::local(),
+            "POST",
+            &format!("/s/{id}/prompt"),
+            Some(json!({"text": "mine", "target": target})),
+        );
+        assert_eq!(status, 200, "{accepted}");
+        let failed_run = accepted["receipt"]["run"].as_u64().unwrap();
+        assert_ne!(failed_run, first.run);
+        let finished = wait_finished(&terminal, failed_run);
+        assert_eq!(finished.error.as_deref(), Some("SessionChanged"));
+        assert!(!finished.recorded);
+        wait_idle(&view);
+        let mut state = view.lock().unwrap();
+        let refused = hub_events(&state.hub, 0);
+        assert_eq!(refused[0]["type"], "reset");
+        assert_eq!(asked(&refused), ["hello", "from the terminal"]);
+        let failed = refused
+            .iter()
+            .position(|event| event["type"] == "done" && event["error"] == "SessionChanged")
+            .unwrap();
+        let unseen = refused
+            .iter()
+            .position(|event| event["message"]["content"] == "from the terminal")
+            .unwrap();
+        assert!(failed > unseen, "{refused:?}");
+        assert_eq!(
+            refused
+                .iter()
+                .filter(|event| event["error"] == "SessionChanged")
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(path.join("conversation.jsonl")).unwrap(),
+            before
+        );
+        // Only an explicit observation of the delivered log permits retry.
+        let frames = state.hub.read(0, Duration::ZERO);
+        state.hub.sent(frames.last().unwrap().0);
+        let target = observed(&mut state);
+        let receipt = state.send("mine".into(), &target).unwrap();
+        drop(state);
+        assert_eq!(
+            wait_finished(&terminal, receipt.run).outcome,
+            Some(session::Outcome::Completed)
+        );
+        wait_idle(&view);
+        assert_eq!(peer.finish().len(), 2);
     }
 
     #[test]
@@ -1902,13 +4878,110 @@ mod tests {
         assert_eq!(count(&events, "started"), 1, "{events:?}");
         assert_eq!(count(&events, "done"), 1, "{events:?}");
         assert_eq!(asked(&events), ["hello"]);
-        // The turn reported its own records as it wrote them: the reader
-        // that follows the log has nothing to add, a second later or ever.
-        thread::sleep(Duration::from_millis(1500));
-        let second = turn_of(&server, "again");
-        assert_eq!(count(&second, "started"), 1, "{second:?}");
-        assert_eq!(count(&second, "done"), 1, "{second:?}");
-        assert_eq!(asked(&second), ["again"], "{second:?}");
+        // Observe authority exit without upgrading the adapter's weak Arc:
+        // even a short-lived upgrade can repeatedly coincide with the idle
+        // tick and itself prevent the detach this assertion is waiting for.
+        let deadline = Instant::now() + HANG;
+        while tmp.path().join("runtime.sock").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "idle browser kept the authority attached"
+            );
+            thread::yield_now();
+        }
+        {
+            let view = server.view.upgrade().unwrap();
+            let state = view.lock().unwrap();
+            assert!(state.client.is_none() && !state.busy && !state.hub.subscribed());
+        }
+        let admission = RefCell::new(Value::Null);
+        let snapshot = Cell::new(0);
+        let second = server.events(
+            || {},
+            |events| {
+                let control = events.last().unwrap();
+                if !admission.borrow().is_null() || control["type"] != "control" || !control["run"].is_null() {
+                    return;
+                }
+                // A new runtime Client requires resync. Consume the complete
+                // Reset/history/idle-Control snapshot before admitting again,
+                // so these old records are distinct from the live next run.
+                assert_eq!(events[0]["type"], "reset");
+                assert_eq!(count(events, "reset"), 1, "{events:?}");
+                assert_eq!(count(events, "started"), 1, "{events:?}");
+                assert_eq!(count(events, "done"), 1, "{events:?}");
+                assert_eq!(asked(events), ["hello"]);
+                {
+                    let view = server.view.upgrade().unwrap();
+                    let state = view.lock().unwrap();
+                    assert!(state.client.is_some(), "SSE did not reattach");
+                    assert!(state.hub.subscribed());
+                }
+                snapshot.set(events.len());
+                let (status, accepted) = server.request("POST", "/prompt", Some(&json!({
+                    "text": "again",
+                    "target": {"incarnation": control["incarnation"], "run": null, "seen": control["seen"]},
+                }).to_string()));
+                assert_eq!(status, 200, "{accepted}");
+                assert_eq!(accepted["receipt"]["queued"], false);
+                admission.replace(accepted);
+            },
+            |events| {
+                let accepted = admission.borrow();
+                let Some(run) = accepted["receipt"]["run"].as_u64() else { return false; };
+                let live = &events[snapshot.get()..];
+                let targeted = live.iter().position(|event| event["type"] == "control"
+                    && event["incarnation"] == accepted["incarnation"] && event["run"] == run);
+                let prompt = live.iter().position(|event| event["type"] == "message"
+                    && event["message"]["role"] == "user" && event["message"]["content"] == "again");
+                targeted.zip(prompt).is_some_and(|(targeted, prompt)| targeted < prompt
+                    && live[prompt + 1..].iter().any(|event| event["type"] == "done")
+                    && live.last().is_some_and(|event| event["type"] == "control"
+                        && event["incarnation"] == accepted["incarnation"] && event["run"].is_null()))
+            },
+        );
+        assert_eq!(count(&second, "reset"), 1, "{second:?}");
+        assert_eq!(count(&second, "started"), 2, "{second:?}");
+        assert_eq!(count(&second, "done"), 2, "{second:?}");
+        assert_eq!(asked(&second), ["hello", "again"], "{second:?}");
+        let live = &second[snapshot.get()..];
+        assert_eq!(count(live, "started"), 1, "{live:?}");
+        assert_eq!(count(live, "done"), 1, "{live:?}");
+        assert_eq!(asked(live), ["again"], "{live:?}");
+        assert_eq!(
+            live.iter()
+                .filter(|event| event["type"] == "message"
+                    && event["message"]["role"] == "assistant"
+                    && event["message"]["content"] == "finished")
+                .count(),
+            1
+        );
+        assert_eq!(
+            live.iter().find(|event| event["type"] == "done").unwrap()["outcome"],
+            "completed"
+        );
+        // Idle follow must not append the already-published current records
+        // a second time. Poll/follow explicitly instead of waiting on a clock.
+        {
+            let view = server.view.upgrade().unwrap();
+            let mut state = view.lock().unwrap();
+            let from = state.hub.cursor(&server.at.borrow()).unwrap();
+            state.applied();
+            state.follow();
+            let extra = hub_events(&state.hub, from);
+            assert!(
+                extra.iter().all(|event| !matches!(
+                    serde_json::from_value::<Event>(event.clone()).unwrap(),
+                    Event::Record(_)
+                )),
+                "records repeated after completion: {extra:?}"
+            );
+        }
+        let log = server.log();
+        assert_eq!(count(&log, "started"), 2);
+        assert_eq!(count(&log, "done"), 2);
+        assert_eq!(asked(&log), ["hello", "again"]);
+        assert_eq!(peer.finish().len(), 2);
     }
 
     #[test]
@@ -1916,6 +4989,10 @@ mod tests {
         let tmp = tempdir();
         let peer = Peer::start(vec![response(&chat(None))]);
         let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
+        // Exercise transport reconnect within a retained adapter. Idle
+        // eviction/reattachment legitimately resets history and is covered
+        // separately; keep it out of this exact-cursor assertion.
+        let _adapter = server.view.upgrade().unwrap();
         turn_of(&server, "hello");
         let mut view = viewer(&server);
         let first = server.events(
@@ -1923,13 +5000,15 @@ mod tests {
             |_| {},
             |events| count(events, "message") == 1,
         );
+        assert_eq!(count(&first, "reset"), 0, "{first:?}");
         assert_eq!(asked(&first), ["one"]);
-        let last = server.at.get();
+        let last = server.at.borrow().clone();
         // Another view appends while nothing reads; the client comes back
         // with the id of the last event it read, and reads only what came
         // after it.
         view.append(said("two")).unwrap();
-        let second = server.resumed(last, |_| {}, |events| count(events, "message") == 1);
+        let second = server.resumed(&last, |_| {}, |events| count(events, "message") == 1);
+        assert_eq!(count(&second, "reset"), 0, "{second:?}");
         assert_eq!(asked(&second), ["two"], "{second:?}");
     }
 }

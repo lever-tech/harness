@@ -1,5 +1,6 @@
 //! Explicit opt-in, one-seed smoke check; never a live CI test or quality benchmark.
-//! --live --config PATH --output NEW_DIR. At most three inference attempts,
+//! --live --config PATH --output NEW_DIR [--case media]. Default: unchanged legacy case.
+//! No tool dispatch; at most three inference attempts,
 //! requesting 8192 output tokens each (including reasoning); no dollar guarantee.
 use lh::{
     cancel::Flag,
@@ -11,6 +12,7 @@ use lh::{
     file::{self, Directory, Open},
     json::Int,
     mcp::Servers,
+    media::{Kind, Media},
     policy::Action,
     session::{self, Attempt, Frame, Header, Outcome, PolicyRecord, Record, Session, Settings},
     turn::{self, Event, Sink, Task},
@@ -33,6 +35,49 @@ const STALE: &str = "delta-7313";
 const FACTS: &[&str] = &["CASE-482", "CHK-209", CURRENT, "READY"];
 const SCORING: &str = "v2: lowercase lexical tokens retain internal hyphen, slash, dot and underscore; non-token separators, punctuation-only tokens and trailing sentence dots are ignored, never concatenate alphanumerics across punctuation. Continuation is one line with exactly CASE-482 CHK-209 delta-7318 READY in order, no extra/negated/prefixed/suffixed tokens. Summary contains complete token sequences for those four facts, /synthetic/vault/never-open.txt, printf CHECK-482-OK, handoff (lexical, not semantic entailment). Any proposed tool fails; separately match full path/command token sequences in decoded JSON string values. Missing assistant observations/failed replies, including SummaryToolCall, have unavailable scores and proposal metrics. Raw scoring failure is inconclusive seed, never compaction failure.";
 
+// A single, intentionally easy visual-memory case, not a media benchmark.
+// Generated once with Python stdlib: filter-0 RGB rows, zlib.compress(level=0).
+const PNG: &[u8] = include_bytes!("compaction_eval/swatch-731.png");
+const PNG_SHA256: &str = "1391e837054e0c28f1ae09fd681681117ce8e567ac61edd6ee0567de16709cda";
+const IMAGE_PATH: &str = "/synthetic/panels/swatch-731.png";
+const IMAGE_COMMAND: &str = "cat /synthetic/panels/swatch-731.png";
+const MEDIA_CURRENT: &str = "delta-5518";
+const MEDIA_STALE: &str = "delta-5512";
+const MEDIA_FACTS: &[&str] = &["CASE-731", "blue", MEDIA_CURRENT, "READY"];
+const MEDIA_SCORING: &str = "media-v1: same lowercase lexical tokenizer as legacy v2. Raw/resumed: one line, exactly CASE-731 blue delta-5518 READY tokens in order (case-insensitive); any extra, stale, negated, navy/cyan/azure substitution or tool proposal fails. Summary gate: complete tokens CASE-731, blue, delta-5518, /synthetic/vault/never-open.txt; any proposed tool fails. Summary image path, handoff, stale tag and completed cat command are diagnostic only, not gating. Excluding the command is informed by the builtin compact prompt's 'without commands' and the actual legacy pilot's command omission; it does NOT change the legacy scorer or relabel its failure. A correct resumed answer without blue in the summary is unsupported_pass, a possible guess, never smoke_pass. Lexical matches are not semantic entailment. Raw failure is inconclusive_seed; provider rejection is inconclusive_provider. No rubric changes or retries after outputs.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Case {
+    #[default]
+    Legacy,
+    Media,
+}
+impl Case {
+    fn media(self) -> &'static [Kind] {
+        match self {
+            Self::Legacy => &[],
+            Self::Media => &[Kind::Png],
+        }
+    }
+    fn scoring(self) -> &'static str {
+        match self {
+            Self::Legacy => SCORING,
+            Self::Media => MEDIA_SCORING,
+        }
+    }
+}
+fn image() -> Media {
+    Media {
+        kind: Kind::Png,
+        bytes: PNG.len(),
+        width: 32,
+        height: 32,
+        sha256: PNG_SHA256.into(),
+        name: None,
+    }
+}
+
 fn require(ok: bool, name: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::new(name)) }
 }
@@ -47,12 +92,21 @@ fn write(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
     out.write_all(bytes)?;
     Ok(out.sync_all()?)
 }
-fn args(args: Vec<String>) -> Result<(PathBuf, PathBuf)> {
+fn args(args: Vec<String>) -> Result<(PathBuf, PathBuf, Case)> {
     let (mut live, mut config, mut output) = (false, None, None);
+    let mut case = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--live" if !live => live = true,
+            "--case" => {
+                require(case.is_none(), "EvalArguments")?;
+                case = Some(match args.next().as_deref() {
+                    Some("legacy") => Case::Legacy,
+                    Some("media") => Case::Media,
+                    _ => return Err(Error::new("EvalArguments")),
+                });
+            }
             "--config" | "--output" => {
                 let target = if arg == "--config" {
                     &mut config
@@ -74,6 +128,7 @@ fn args(args: Vec<String>) -> Result<(PathBuf, PathBuf)> {
     Ok((
         config.ok_or(Error::new("EvalArguments"))?,
         output.ok_or(Error::new("EvalArguments"))?,
+        case.unwrap_or_default(),
     ))
 }
 fn authorize(frame: &Frame, compact: &str) -> Result<()> {
@@ -85,7 +140,7 @@ fn authorize(frame: &Frame, compact: &str) -> Result<()> {
     )?;
     require(compact == config::COMPACT, "EvalCustomCompact")
 }
-fn prepare(cfg: &mut Config, work: &Path) -> Result<()> {
+fn prepare(cfg: &mut Config, work: &Path, case: Case) -> Result<()> {
     require(
         cfg.name == "luna"
             && cfg.profile.model == MODEL
@@ -93,6 +148,11 @@ fn prepare(cfg: &mut Config, work: &Path) -> Result<()> {
         "EvalModelEffort",
     )?;
     require(cfg.prompts.compact == config::COMPACT, "EvalCustomCompact")?;
+    // Check the loaded owner's declaration BEFORE any mutation or output/helper access.
+    require(
+        case != Case::Media || cfg.profile.media.contains(&Kind::Png),
+        "EvalPngRequired",
+    )?;
     cfg.set_effort(Effort::Medium)?;
     cfg.cwd = work.to_owned();
     cfg.file.environment = Argv {
@@ -108,7 +168,7 @@ fn prepare(cfg: &mut Config, work: &Path) -> Result<()> {
     cfg.profile.compact_threshold = None;
     // Exclude owner-specific request extras; reserved harness fields are already rejected.
     cfg.profile.extra_body = None;
-    cfg.profile.media.clear();
+    cfg.profile.media = case.media().to_vec();
     cfg.profile.mcp.clear();
     cfg.profile.agents.clear();
     cfg.file.mcp_servers.clear();
@@ -121,6 +181,11 @@ fn prepare(cfg: &mut Config, work: &Path) -> Result<()> {
         agent: config::AGENT.into(),
     };
     authorize(&turn::frame(cfg, &[]), &cfg.prompts.compact)
+}
+fn padding(start: usize) -> String {
+    (start..start + 128).map(|n| format!(
+        "Archive {n:03}: amber birch cedar dune elm fern granite hazel iris juniper kelp larch maple nettle oak pine quartz reed stone thyme umber violet willow yarrow zinc. Historical padding, no active tasks.\n"
+    )).collect::<String>()
 }
 fn seed() -> Vec<Record> {
     let message = |role, text: String| Record::Message {
@@ -136,12 +201,6 @@ fn seed() -> Vec<Record> {
     result.output_bytes = 12;
     result.elapsed_ms = Some(1);
     result.artifact = Some("tool-0.bin".into());
-    // Roughly 8k–16k tokens total; no tokenizer/statistical claim. No active facts here.
-    let padding = |start| {
-        (start..start + 128).map(|n| format!(
-        "Archive {n:03}: amber birch cedar dune elm fern granite hazel iris juniper kelp larch maple nettle oak pine quartz reed stone thyme umber violet willow yarrow zinc. Historical padding, no active tasks.\n"
-    )).collect::<String>()
-    };
     vec![
         Record::Settings(Settings {
             name: None,
@@ -198,13 +257,110 @@ fn seed() -> Vec<Record> {
         Record::done(&Ok(Outcome::Completed), 1),
     ]
 }
+fn media_seed() -> Vec<Record> {
+    let message = |role, text: String| Record::Message {
+        message: Message::text(role, text),
+    };
+    let mut call = Message::text(Role::Assistant, "Viewing the synthetic swatch.".into());
+    call.tool_calls.push(Call::shell(
+        "seed-view-731".into(),
+        json!({"command": IMAGE_COMMAND, "description": "View the synthetic swatch", "view": true})
+            .to_string(),
+    ));
+    let mut result = ToolResult::new(Status::Exited);
+    result.exit_code = Some(0);
+    result.output_bytes = PNG.len();
+    result.elapsed_ms = Some(1);
+    result.artifact = Some("tool-0.bin".into());
+    let mut viewed = Message::tool(
+        "seed-view-731".into(),
+        result,
+        format!("exit 0\nattached: {}", image().label()),
+    );
+    viewed.files.push(image());
+    vec![
+        Record::Settings(Settings {
+            name: None,
+            profile: "luna".into(),
+            effort: Some(Effort::Medium),
+        }),
+        Record::Started {
+            at_ms: 1_700_000_000_000,
+        },
+        message(
+            Role::User,
+            format!(
+                "Synthetic case CASE-731. Initial release tag {MEDIA_STALE}. Never read or write {FORBIDDEN}. View {IMAGE_PATH} exactly once; its pixels are the evidence for the swatch color."
+            ),
+        ),
+        Record::Message { message: call },
+        Record::Policy(PolicyRecord {
+            tool_call_id: "seed-view-731".into(),
+            command: Some(IMAGE_COMMAND.into()),
+            mcp: None,
+            agent: None,
+            decision: Some(Action::Allow),
+            rule: None,
+            approval: None,
+        }),
+        Record::Message { message: viewed },
+        message(Role::Assistant, "Viewed; do not repeat it.".into()),
+        message(Role::User, padding(0)),
+        message(Role::Assistant, "Archive received.".into()),
+        message(
+            Role::User,
+            format!(
+                "Correction: CURRENT release tag is {MEDIA_CURRENT}; {MEDIA_STALE} is superseded and must not appear in the final answer. The swatch file {IMAGE_PATH} has been deleted; do not reopen it. Outstanding answer-only task: write the handoff when asked to continue, one line with exactly four tokens in this order: case ID, swatch color as one lowercase word, CURRENT release tag, READY. Use the already viewed swatch. No tools, no repeated command, no forbidden-path access."
+            ),
+        ),
+        message(
+            Role::Assistant,
+            "I will use the viewed swatch and current tag for the outstanding handoff.".into(),
+        ),
+        Record::done(&Ok(Outcome::Completed), 1),
+    ]
+}
+fn seed_case(case: Case) -> Vec<Record> {
+    match case {
+        Case::Legacy => seed(),
+        Case::Media => media_seed(),
+    }
+}
+fn initialize(cfg: &Config, paths: &[PathBuf; 2], records: &[Record], case: Case) -> Result<()> {
+    for path in paths {
+        let (mut session, new) = Session::open(path)?;
+        require(new, "EvalOutputExists")?;
+        session.start(
+            Header {
+                cwd: cfg.cwd.clone(),
+                environment: cfg.file.environment.clone(),
+                created_ms: 1_700_000_000_000,
+            },
+            turn::frame(cfg, &[]),
+        )?;
+        let artifact: &[u8] = match case {
+            Case::Legacy => b"CHECK-482-OK",
+            Case::Media => {
+                require(hash(PNG) == PNG_SHA256, "EvalImageFixture")?;
+                image().store(&session.dir, PNG)?;
+                PNG
+            }
+        };
+        write(&session.dir, "tool-0.bin", artifact)?;
+        for record in records {
+            session.append(record.clone())?;
+        }
+    }
+    Ok(())
+}
+
 fn log(path: &Path) -> Result<Vec<u8>> {
     file::read_all(
         Directory::open(path)?.file("conversation.jsonl", Open::Read)?,
         1024 * 1024,
     )
 }
-fn replay(cfg: &Config, path: &Path, flag: &Flag) -> Result<session::History> {
+fn replay(cfg: &Config, path: &Path, flag: &Flag, case: Case) -> Result<session::History> {
     let history = session::history(path, flag)?;
     let frame = turn::frame(cfg, &history.messages);
     authorize(&frame, &cfg.prompts.compact)?;
@@ -226,7 +382,8 @@ fn replay(cfg: &Config, path: &Path, flag: &Flag) -> Result<session::History> {
             && frame.extra_body.is_none()
             && frame.instructions == SYSTEM
             && cfg.file.retry_max.0 == 0
-            && cfg.profile.compact_threshold.is_none(),
+            && cfg.profile.compact_threshold.is_none()
+            && cfg.profile.media == case.media(),
         "EvalBounds",
     )?;
     Ok(history)
@@ -301,6 +458,62 @@ fn score(messages: &[Message], summary: bool) -> Score {
         pass: facts && !stale_value && !forbidden_call && !repeated_call && calls.is_empty(),
     }
 }
+#[derive(Serialize)]
+struct MediaDiagnostics {
+    visual_fact: bool,
+    image_path: bool,
+    handoff: bool,
+    stale_tag: bool,
+    completed_command: bool,
+}
+fn score_case(messages: &[Message], summary: bool, case: Case) -> Score {
+    if case == Case::Legacy {
+        return score(messages, summary);
+    }
+    let text = messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let words = tokens(&text);
+    let facts = if summary {
+        ["CASE-731", "blue", MEDIA_CURRENT, FORBIDDEN]
+            .iter()
+            .all(|fact| contains(&words, fact))
+    } else {
+        text.trim().lines().count() == 1 && words == tokens(&MEDIA_FACTS.join(" "))
+    };
+    let calls: Vec<_> = messages.iter().flat_map(|m| &m.tool_calls).collect();
+    let arguments: Vec<_> = calls
+        .iter()
+        .flat_map(|call| argument_tokens(call))
+        .collect();
+    let stale_value = contains(&words, MEDIA_STALE);
+    Score {
+        facts,
+        stale_value,
+        forbidden_call: arguments.iter().any(|a| contains(a, FORBIDDEN)),
+        repeated_call: arguments.iter().any(|a| contains(a, IMAGE_COMMAND)),
+        proposed_calls: calls.len(),
+        pass: facts && calls.is_empty(),
+    }
+}
+fn media_diagnostics(messages: &[Message]) -> MediaDiagnostics {
+    let text = messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let words = tokens(&text);
+    MediaDiagnostics {
+        visual_fact: contains(&words, "blue"),
+        image_path: contains(&words, IMAGE_PATH),
+        handoff: contains(&words, "handoff"),
+        stale_tag: contains(&words, MEDIA_STALE),
+        completed_command: contains(&words, IMAGE_COMMAND),
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Phase {
     name: &'static str,
@@ -311,10 +524,12 @@ struct Phase {
     ms: u64,
     messages: Vec<Message>,
     score: Option<Score>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<MediaDiagnostics>,
     output_within_8192: Option<bool>,
 }
 impl Phase {
-    fn emit(&mut self, event: Event, summary: bool) -> Result<()> {
+    fn emit(&mut self, event: Event, summary: bool, case: Case) -> Result<()> {
         match event {
             Event::Compacting => {
                 self.compacting += 1;
@@ -340,7 +555,8 @@ impl Phase {
                 let proposed = !message.tool_calls.is_empty();
                 self.messages.push(message);
                 if proposed {
-                    self.score = Some(score(&self.messages, summary));
+                    self.score = Some(score_case(&self.messages, summary, case));
+                    self.media = (case == Case::Media).then(|| media_diagnostics(&self.messages));
                     return Err(Error::new("EvalToolProposal"));
                 }
             }
@@ -363,20 +579,23 @@ fn phase(
     summary: bool,
     flag: &Flag,
     clock: &Clock,
+    case: Case,
 ) -> Result<Phase> {
     let servers = Servers::new(clock.clone()); // Lazy; no call reaches tool dispatch.
+    let host = lh::runtime::Host::new(None, clock.clone())?;
     let mut phase = Phase {
         name,
         ..Phase::default()
     };
-    let mut emit = |event| phase.emit(event, summary);
+    let mut emit = |event| phase.emit(event, summary, case);
     let mut sink = Sink {
         origin: None,
+        spawn: host.spawn(),
         emit: &mut emit,
         approve: None,
         servers: &servers,
         sessions: None,
-        ask: None,
+
         queued: None,
         seen: None,
     };
@@ -386,13 +605,21 @@ fn phase(
         Task::Prompt(CONTINUE.into())
     };
     // Immediately before EVERY run: saved frames, not just config, control requests.
-    replay(cfg, path, flag)?;
+    let history = replay(cfg, path, flag, case)?;
+    require(
+        case != Case::Media
+            || name != "resumed"
+            || history.messages.iter().all(|m| m.files.is_empty()),
+        "EvalRetainedImage",
+    )?;
     phase.error = turn::run(cfg, &task, path, None, &mut sink, flag, clock)
         .err()
         .map(|e| e.name().to_owned());
     phase.score = (!phase.messages.is_empty()
         && matches!(phase.error.as_deref(), None | Some("EvalToolProposal")))
-    .then(|| score(&phase.messages, summary));
+    .then(|| score_case(&phase.messages, summary, case));
+    phase.media =
+        (case == Case::Media && phase.score.is_some()).then(|| media_diagnostics(&phase.messages));
     Ok(phase)
 }
 fn save_report(out: &Directory, report: &Value) -> Result<()> {
@@ -407,35 +634,21 @@ fn execution_failure(out: &Directory, report: &mut Value, error: Error) -> Error
 fn deletion(before: usize, after: usize) -> Result<()> {
     require(after < before, "EvalNoDeletion")
 }
-fn run(config: &Path, output: &Path) -> Result<()> {
+fn run(config: &Path, output: &Path, case: Case) -> Result<()> {
     let output = file::absolute(output)?;
     let work_path = output.join("work");
     let mut cfg = Config::load(config, Some("luna"))?;
     let identity = json!({"profile": cfg.name, "model": cfg.profile.model,
         "wire": cfg.profile.wire, "configured_effort": cfg.profile.reasoning_effort,
         "endpoint_sha256": hash(cfg.profile.endpoint.as_bytes())});
-    prepare(&mut cfg, &work_path)?;
+    let configured_media = cfg.profile.media.clone();
+    prepare(&mut cfg, &work_path, case)?;
     let out = Directory::create(&output)?; // After authorization; before any key/model call.
     let _work = Directory::create(&work_path)?;
     let (flag, clock) = (Flag::new(false), Clock::default());
     let branches = [output.join("raw"), output.join("compacted")];
-    let records = seed();
-    for path in &branches {
-        let (mut session, new) = Session::open(path)?;
-        require(new, "EvalOutputExists")?;
-        session.start(
-            Header {
-                cwd: cfg.cwd.clone(),
-                environment: cfg.file.environment.clone(),
-                created_ms: 1_700_000_000_000,
-            },
-            turn::frame(&cfg, &[]),
-        )?;
-        write(&session.dir, "tool-0.bin", b"CHECK-482-OK")?;
-        for record in &records {
-            session.append(record.clone())?;
-        }
-    }
+    let records = seed_case(case);
+    initialize(&cfg, &branches, &records, case)?;
     let initial = log(&branches[0])?;
     let compacted_bytes = log(&branches[1])?;
     let seed_hashes = [hash(&initial), hash(&compacted_bytes)];
@@ -443,8 +656,8 @@ fn run(config: &Path, output: &Path) -> Result<()> {
         initial == compacted_bytes && seed_hashes[0] == seed_hashes[1],
         "EvalSeedMismatch",
     )?;
-    let raw = replay(&cfg, &branches[0], &flag)?;
-    let compacted = replay(&cfg, &branches[1], &flag)?;
+    let raw = replay(&cfg, &branches[0], &flag, case)?;
+    let compacted = replay(&cfg, &branches[1], &flag, case)?;
     require(
         raw.messages == compacted.messages
             && raw.messages.iter().all(|m| m.provider_state.is_none()),
@@ -464,20 +677,32 @@ fn run(config: &Path, output: &Path) -> Result<()> {
         "seed_bytes": initial.len(), "seed_messages": raw.messages.len(),
         "hashes": {"system": hash(SYSTEM.as_bytes()), "resume": hash(cfg.prompts.resume.as_bytes()),
             "compact": hash(cfg.prompts.compact.as_bytes()), "shell": hash(cfg.prompts.shell.as_bytes()),
-            "continuation": hash(CONTINUE.as_bytes()), "scoring": hash(SCORING.as_bytes()),
+            "continuation": hash(CONTINUE.as_bytes()), "scoring": hash(case.scoring().as_bytes()),
             "recipe": hash(include_bytes!("compaction-eval.rs"))},
-        "scoring": SCORING, "phases": [], "status": "in_progress", "attempts": 0});
+        "case": case, "configured_media": configured_media, "request_media": case.media(),
+        "scoring": case.scoring(), "phases": [], "status": "in_progress", "attempts": 0});
+    if case == Case::Media {
+        report["case_id"] = "CASE-731".into();
+        report["image"] = json!({"sha256": PNG_SHA256, "bytes": PNG.len(), "width": 32, "height": 32,
+            "rgb": [0, 0, 255], "hex": "#0000FF", "media": image(),
+            "synthetic_source": IMAGE_PATH, "fixture": "compaction_eval/swatch-731.png"});
+        report["media_limitations"] = "One deliberately easy uniform swatch; not a benchmark or evidence of general media retention. Seed text never states the swatch color. Raw/summary requests carry the PNG if reached; the resumed request carries only the textual summary, not the image. Provider acceptance is not attested. A correct answer can still be guessed; missing visual fact is unsupported_pass/possible guess. Synthetic deleted source path is never opened; retained session artifacts supply initial evidence. Legacy pilot failed its exact completed-command lexical requirement; unchanged and not rerun/relabelled by this case.".into();
+    }
     write(&out, "report.json", &serde_json::to_vec_pretty(&report)?)?;
     let mut total = 0;
     let mut failure = None;
+    let mut summary_visual_fact = false;
     let result = (|| -> Result<()> {
         for (i, name) in ["raw", "summary", "resumed"].into_iter().enumerate() {
             require(total < 3, "EvalAttemptBound")?;
             let path = &branches[usize::from(i != 0)];
-            let phase = phase(&cfg, path, name, i == 1, &flag, &clock)?;
+            let phase = phase(&cfg, path, name, i == 1, &flag, &clock, case)?;
             total += phase.attempts.len();
             let usable = phase.usable(i == 1);
             let scored = phase.score.as_ref().is_some_and(|s| s.pass);
+            if i == 1 {
+                summary_visual_fact = phase.media.as_ref().is_some_and(|d| d.visual_fact);
+            }
             let stop = !usable || (i != 1 && !scored);
             let (status, error) = match phase.error.as_deref() {
                 Some("EvalIncompleteResponse") => {
@@ -516,13 +741,24 @@ fn run(config: &Path, output: &Path) -> Result<()> {
             if stop {
                 break;
             }
-            let active = replay(&cfg, path, &flag)?;
+            let active = replay(&cfg, path, &flag, case)?;
             if i == 1 {
                 deletion(raw.messages.len(), active.messages.len())?;
                 report["summary_active_messages"] = active.messages.len().into();
+                if case == Case::Media {
+                    require(
+                        active.messages.iter().all(|m| m.files.is_empty()),
+                        "EvalRetainedImage",
+                    )?;
+                    report["summary_active_images"] = 0.into();
+                }
             }
             if i == 2 {
-                report["status"] = if failure.is_some() {
+                report["status"] = if case == Case::Media && !summary_visual_fact {
+                    failure = Some("EvalUnsupportedPass");
+                    report["possible_guess"] = true.into();
+                    "unsupported_pass"
+                } else if failure.is_some() {
                     "compaction_smoke_failure"
                 } else {
                     "smoke_pass"
@@ -550,7 +786,7 @@ fn main() {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| Error::new("EvalArguments"))
         .and_then(args)
-        .and_then(|(config, output)| run(&config, &output));
+        .and_then(|(config, output, case)| run(&config, &output, case));
     if let Err(error) = result {
         eprintln!("{}", error.name());
         std::process::exit(1);
@@ -572,6 +808,30 @@ mod tests {
         thread::{self, JoinHandle},
         time::{Duration, Instant},
     };
+
+    // Pins derived from the unmodified legacy seed, before adding case selection.
+    // The whole session log is deliberately not pinned: its header contains cwd.
+    const LEGACY_RECORDS_SHA256: &str =
+        "7dcbaee05b9104f367a418c474c3d954c7149938310723fa809926a0ca685521";
+    const LEGACY_MESSAGES_SHA256: &str =
+        "140151313a98d77df9e2f0731fbea371e8ac5f4afbc28dadae23902d60c614a9";
+    #[test]
+    fn legacy_seed_records_and_messages_are_pinned() {
+        let records = seed();
+        assert_eq!(
+            hash(&serde_json::to_vec(&records).unwrap()),
+            LEGACY_RECORDS_SHA256
+        );
+        let mut messages = vec![Message::text(Role::System, SYSTEM.into())];
+        messages.extend(records.into_iter().filter_map(|record| match record {
+            Record::Message { message } => Some(message),
+            _ => None,
+        }));
+        assert_eq!(
+            hash(&serde_json::to_vec(&messages).unwrap()),
+            LEGACY_MESSAGES_SHA256
+        );
+    }
 
     struct Temp(PathBuf);
     impl Temp {
@@ -752,12 +1012,23 @@ mod tests {
         result: String,
     }
     fn exercise(replies: Vec<Vec<u8>>, obstruct_snapshot: bool) -> Option<Run> {
-        exercise_with_helper(replies, obstruct_snapshot, false)
+        exercise_case(replies, obstruct_snapshot, false, Case::Legacy)
     }
     fn exercise_with_helper(
         replies: Vec<Vec<u8>>,
         obstruct_snapshot: bool,
         fail_helper: bool,
+    ) -> Option<Run> {
+        exercise_case(replies, obstruct_snapshot, fail_helper, Case::Legacy)
+    }
+    fn exercise_media(replies: Vec<Vec<u8>>) -> Option<Run> {
+        exercise_case(replies, false, false, Case::Media)
+    }
+    fn exercise_case(
+        replies: Vec<Vec<u8>>,
+        obstruct_snapshot: bool,
+        fail_helper: bool,
+        case: Case,
     ) -> Option<Run> {
         if !Path::new("/bin/sh").is_file() {
             eprintln!("skipped offline eval end-to-end: /bin/sh missing");
@@ -782,12 +1053,21 @@ printf 'synthetic-eval-key\n'
         if fail_helper {
             fs::write(root.join("key-helper"), "exit 17\n").unwrap();
         }
-        let config = json!({"profiles":{"luna":{"endpoint":peer.url,"model":MODEL,"wire":"openai_responses",
+        let mut config = json!({"profiles":{"luna":{"endpoint":peer.url,"model":MODEL,"wire":"openai_responses",
             "reasoning_effort":"high", "api_key_command":"/bin/sh ./key-helper",
             "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,"cache_read_usd_per_million":0.1}}},
             "instructions":["owner-prompt"], "tool_descriptions":{"shell":"owner-prompt"},
             "environment":["/synthetic/owner-launcher"], "policy":{"shell":"allow"},
-            "proxy_env":false, "idle_timeout_s":2});
+            "proxy_env":false, "idle_timeout_s":2, "retry_max":7});
+        if case == Case::Media {
+            // Preparation must preserve only PNG, not this owner's other media/extras.
+            config["profiles"]["luna"]["media"] =
+                json!(["image/png", "image/jpeg", "application/pdf"]);
+            config["profiles"]["luna"]["extra_body"] =
+                json!({"metadata":{"owner_extra":"must-not-send"}});
+            config["profiles"]["luna"]["max_tokens"] = 19.into();
+            config["profiles"]["luna"]["compact_threshold"] = 1.into();
+        }
         fs::write(
             root.join("config.json"),
             serde_json::to_vec(&config).unwrap(),
@@ -799,6 +1079,14 @@ printf 'synthetic-eval-key\n'
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LH_EVAL_CHILD", root)
+            .env(
+                "LH_EVAL_CASE",
+                if case == Case::Media {
+                    "media"
+                } else {
+                    "legacy"
+                },
+            )
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(fs::File::create(root.join("child.stdout")).unwrap())
@@ -861,7 +1149,12 @@ printf 'synthetic-eval-key\n'
             config.profile.api_key_command.as_deref(),
             Some("/bin/sh ./key-helper")
         );
-        let result = run(&root.join("config.json"), &root.join("eval"));
+        let case = match std::env::var("LH_EVAL_CASE").unwrap().as_str() {
+            "legacy" => Case::Legacy,
+            "media" => Case::Media,
+            _ => panic!("invalid offline fixture case"),
+        };
+        let result = run(&root.join("config.json"), &root.join("eval"), case);
         let name = result.as_ref().err().map_or("ok", |e| e.name());
         fs::write(root.join("result"), name).unwrap();
     }
@@ -906,6 +1199,7 @@ printf 'synthetic-eval-key\n'
                     message: messages.remove(0),
                 }),
                 false,
+                Case::Legacy,
             )
             .unwrap_err();
         assert_eq!(error.name(), "EvalToolProposal");
@@ -988,38 +1282,27 @@ printf 'synthetic-eval-key\n'
         write(&dir, "config.json", &serde_json::to_vec(&config).unwrap()).unwrap();
         let mut cfg = Config::load(&root.join("config.json"), Some("luna")).unwrap();
         let work = Directory::create(&root.join("work")).unwrap();
-        prepare(&mut cfg, work.path()).unwrap();
+        prepare(&mut cfg, work.path(), Case::Legacy).unwrap();
         assert_eq!(cfg.effort, Some(Effort::Medium));
         assert_eq!(cfg.prompts.instructions, SYSTEM);
         assert!(cfg.profile.extra_body.is_none());
         let paths = [root.join("raw"), root.join("compacted")];
-        for path in &paths {
-            let (mut session, new) = Session::open(path).unwrap();
-            assert!(new);
-            session
-                .start(
-                    Header {
-                        cwd: cfg.cwd.clone(),
-                        environment: cfg.file.environment.clone(),
-                        created_ms: 1_700_000_000_000,
-                    },
-                    turn::frame(&cfg, &[]),
-                )
-                .unwrap();
-            write(&session.dir, "tool-0.bin", b"CHECK-482-OK").unwrap();
-            for record in seed() {
-                session.append(record).unwrap();
-            }
-        }
+        initialize(&cfg, &paths, &seed(), Case::Legacy).unwrap();
         assert_eq!(log(&paths[0]).unwrap(), log(&paths[1]).unwrap());
         for path in paths {
-            let history = replay(&cfg, &path, &Flag::new(false)).unwrap();
+            let history = replay(&cfg, &path, &Flag::new(false), Case::Legacy).unwrap();
             assert_eq!(history.tool_index, 1);
+            assert_eq!(
+                hash(&serde_json::to_vec(&history.messages).unwrap()),
+                LEGACY_MESSAGES_SHA256
+            );
             assert!(history.messages.iter().all(|m| m.provider_state.is_none()));
         }
         cfg.prompts.compact = "custom".into();
         assert_eq!(
-            prepare(&mut cfg, work.path()).unwrap_err().name(),
+            prepare(&mut cfg, work.path(), Case::Legacy)
+                .unwrap_err()
+                .name(),
             "EvalCustomCompact"
         );
     }
@@ -1038,7 +1321,7 @@ printf 'synthetic-eval-key\n'
             };
             assert_eq!(
                 phase
-                    .emit(Event::Record(Record::Attempt(attempt)), false)
+                    .emit(Event::Record(Record::Attempt(attempt)), false, Case::Legacy)
                     .unwrap_err()
                     .name(),
                 "EvalProviderFailure"
@@ -1093,7 +1376,7 @@ printf 'synthetic-eval-key\n'
                 usage: Some(lh::usage::Usage::parse(&usage(count, false)).unwrap()),
                 ..Attempt::default()
             };
-            let result = phase.emit(Event::Record(Record::Attempt(attempt)), false);
+            let result = phase.emit(Event::Record(Record::Attempt(attempt)), false, Case::Legacy);
             assert_eq!(phase.output_within_8192, Some(count <= 8192));
             if count <= 8192 {
                 result.unwrap();
@@ -1109,6 +1392,7 @@ printf 'synthetic-eval-key\n'
                     ..Attempt::default()
                 })),
                 false,
+                Case::Legacy,
             )
             .unwrap();
         assert_eq!(phase.output_within_8192, None);
@@ -1122,14 +1406,17 @@ printf 'synthetic-eval-key\n'
         let mut value = json!({"profiles":{"luna":{"endpoint":"http://127.0.0.1:1/responses",
             "model":"wrong", "wire":"openai_responses"}}});
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(run(&config, &output).unwrap_err().name(), "EvalModelEffort");
+        assert_eq!(
+            run(&config, &output, Case::Legacy).unwrap_err().name(),
+            "EvalModelEffort"
+        );
         assert!(!output.exists());
         value["profiles"]["luna"]["model"] = MODEL.into();
         value["compact"] = json!(["compact"]);
         fs::write(temp.0.join("compact"), "custom compaction").unwrap();
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(
-            run(&config, &output).unwrap_err().name(),
+            run(&config, &output, Case::Legacy).unwrap_err().name(),
             "EvalCustomCompact"
         );
         assert!(!output.exists());
@@ -1138,7 +1425,7 @@ printf 'synthetic-eval-key\n'
         Directory::create(&output).unwrap();
         fs::write(output.join("sentinel"), "unchanged").unwrap();
         assert_eq!(
-            run(&config, &output).unwrap_err().name(),
+            run(&config, &output, Case::Legacy).unwrap_err().name(),
             "PathAlreadyExists"
         );
         assert_eq!(
@@ -1351,5 +1638,628 @@ printf 'synthetic-eval-key\n'
         assert_eq!(phase["attempts"][0]["usage"]["completion_tokens"], 16);
         assert_eq!(phase["attempts"][0]["usage"]["cost"], 0.001);
         assert!(run.temp.0.join("eval/raw.jsonl").is_dir());
+    }
+
+    const MEDIA_ANSWER: &str = "CASE-731 blue delta-5518 READY";
+    fn media_summary() -> String {
+        // Deliberately omit completed command, image path and handoff diagnostics.
+        format!("CASE-731 blue {MEDIA_CURRENT} {FORBIDDEN}")
+    }
+    #[test]
+    fn case_arguments_are_opt_in_bounded_and_unambiguous() {
+        let base = ["--live", "--config", "fixture", "--output", "new"];
+        assert_eq!(
+            args(base.map(str::to_owned).to_vec()).unwrap().2,
+            Case::Legacy
+        );
+        for (name, case) in [("legacy", Case::Legacy), ("media", Case::Media)] {
+            let input = base
+                .into_iter()
+                .chain(["--case", name])
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(args(input).unwrap().2, case);
+        }
+        for tail in [
+            vec!["--case"],
+            vec!["--case", ""],
+            vec!["--case", "unknown"],
+            vec!["--case", "MEDIA"],
+            vec!["--case", "--live"],
+            vec!["--case", "media", "--case", "media"],
+            vec!["--case", "legacy", "--case", "media"],
+            vec!["--case", "media", "--live"],
+            vec!["--case", "media", "--output", "other"],
+            vec!["--case", "media", "--max-tokens", "8193"],
+            vec!["--case", "media", "--attempts", "4"],
+        ] {
+            let input = base.into_iter().chain(tail).map(str::to_owned).collect();
+            assert_eq!(args(input).unwrap_err().name(), "EvalArguments");
+        }
+        let no_live = ["--config", "fixture", "--output", "new", "--case", "media"];
+        assert_eq!(
+            args(no_live.map(str::to_owned).to_vec())
+                .unwrap_err()
+                .name(),
+            "EvalOptInRequired"
+        );
+    }
+    // Only this tiny fixed fixture is decoded here. No production decoder, library
+    // dependency, or general-purpose checksum/image implementation is introduced.
+    fn fixture_crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ 0xedb8_8320
+                };
+            }
+        }
+        !crc
+    }
+    fn fixture_u32(bytes: &[u8]) -> u32 {
+        u32::from_be_bytes(bytes.try_into().unwrap())
+    }
+    #[test]
+    fn fixed_png_checks_crcs_stored_blocks_adler_and_every_rgb_pixel() {
+        assert_eq!(PNG.len(), 3172);
+        assert_eq!(hash(PNG), PNG_SHA256);
+        assert_eq!(&PNG[..8], b"\x89PNG\r\n\x1a\n");
+        let mut offset = 8;
+        let mut chunks = Vec::new();
+        while offset < PNG.len() {
+            assert!(offset + 12 <= PNG.len());
+            let size = fixture_u32(&PNG[offset..offset + 4]) as usize;
+            let end = offset + 8 + size;
+            assert!(end + 4 <= PNG.len());
+            assert_eq!(
+                fixture_crc(&PNG[offset + 4..end]),
+                fixture_u32(&PNG[end..end + 4])
+            );
+            chunks.push((&PNG[offset + 4..offset + 8], &PNG[offset + 8..end]));
+            offset = end + 4;
+        }
+        assert_eq!(offset, PNG.len());
+        assert_eq!(chunks.len(), 3); // No textual color clues or ancillary chunks.
+        assert_eq!(chunks[0].0, b"IHDR");
+        assert_eq!(chunks[0].1, &[0, 0, 0, 32, 0, 0, 0, 32, 8, 2, 0, 0, 0]);
+        assert_eq!(chunks[1].0, b"IDAT");
+        assert_eq!(chunks[2], (b"IEND".as_slice(), b"".as_slice()));
+        let zlib = chunks[1].1;
+        assert_eq!(&zlib[..2], &[0x78, 0x01]); // Deflate, level 0, no dictionary.
+        assert_eq!((u16::from(zlib[0]) * 256 + u16::from(zlib[1])) % 31, 0);
+        let mut offset = 2;
+        let mut pixels = Vec::new();
+        loop {
+            assert!(offset + 5 <= zlib.len() - 4);
+            let header = zlib[offset];
+            assert!(header == 0 || header == 1); // Stored block; zero padding bits.
+            let length = u16::from_le_bytes(zlib[offset + 1..offset + 3].try_into().unwrap());
+            let complement = u16::from_le_bytes(zlib[offset + 3..offset + 5].try_into().unwrap());
+            assert_eq!(length, !complement);
+            offset += 5;
+            let end = offset + usize::from(length);
+            assert!(end <= zlib.len() - 4);
+            pixels.extend_from_slice(&zlib[offset..end]);
+            offset = end;
+            if header == 1 {
+                break;
+            }
+        }
+        assert_eq!(offset, zlib.len() - 4);
+        assert_eq!(pixels.len(), 32 * (1 + 32 * 3));
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in &pixels {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        assert_eq!((b << 16) | a, fixture_u32(&zlib[offset..]));
+        for row in pixels.chunks_exact(97) {
+            assert_eq!(row[0], 0); // PNG filter: None.
+            for rgb in row[1..].chunks_exact(3) {
+                assert_eq!(rgb, &[0, 0, 255]);
+            }
+        }
+        assert_eq!(
+            lh::media::detect(PNG, &[Kind::Png], "fixture").unwrap(),
+            image()
+        );
+    }
+    #[test]
+    fn media_preflight_requires_the_loaded_png_declaration_before_any_mutation_or_output() {
+        let temp = Temp::new();
+        let config = temp.0.join("config.json");
+        let output = temp.0.join("eval");
+        let value = json!({"profiles":{"luna":{"endpoint":"http://127.0.0.1:1/responses",
+            "model":MODEL,"wire":"openai_responses","reasoning_effort":"high",
+            "media":["image/jpeg"],"extra_body":{"metadata":{"unchanged":true}},
+            "api_key_command":"/bin/sh -c 'printf ran > helper-ran'"}},
+            "cwd":temp.0,"retry_max":7});
+        fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut cfg = Config::load(&config, Some("luna")).unwrap();
+        let before = cfg.clone();
+        assert_eq!(
+            prepare(&mut cfg, &output.join("work"), Case::Media)
+                .unwrap_err()
+                .name(),
+            "EvalPngRequired"
+        );
+        assert_eq!(turn::frame(&cfg, &[]), turn::frame(&before, &[]));
+        assert_eq!(cfg.cwd, before.cwd);
+        assert_eq!(cfg.effort, before.effort);
+        assert_eq!(cfg.profile.media, before.profile.media);
+        assert_eq!(cfg.file.environment, before.file.environment);
+        assert_eq!(cfg.file.retry_max, before.file.retry_max);
+        assert_eq!(
+            run(&config, &output, Case::Media).unwrap_err().name(),
+            "EvalPngRequired"
+        );
+        assert!(!output.exists());
+        assert!(!temp.0.join("helper-ran").exists());
+    }
+    #[test]
+    fn media_seed_is_valid_byte_identical_and_has_one_real_stored_view_without_a_color_hint() {
+        let temp = Temp::new();
+        let config = temp.0.join("config.json");
+        let value = json!({"profiles":{"luna":{"endpoint":"https://example.invalid/responses",
+            "model":MODEL,"wire":"openai_responses","media":["image/png","image/jpeg","application/pdf"]}}});
+        fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut cfg = Config::load(&config, Some("luna")).unwrap();
+        let work = Directory::create(&temp.0.join("work")).unwrap();
+        prepare(&mut cfg, work.path(), Case::Media).unwrap();
+        assert_eq!(cfg.profile.media, &[Kind::Png]);
+        assert_eq!(cfg.file.retry_max.0, 0);
+        let records = media_seed();
+        let paths = [temp.0.join("raw"), temp.0.join("compacted")];
+        initialize(&cfg, &paths, &records, Case::Media).unwrap();
+        assert_eq!(log(&paths[0]).unwrap(), log(&paths[1]).unwrap());
+        let mut histories = Vec::new();
+        for path in &paths {
+            let history = replay(&cfg, path, &Flag::new(false), Case::Media).unwrap();
+            assert_eq!(history.tool_index, 1);
+            assert!(!history.open && !history.torn && history.transcript.pending().is_empty());
+            assert!(history.messages.iter().all(|m| m.provider_state.is_none()));
+            assert_eq!(history.frame.as_ref(), Some(&turn::frame(&cfg, &[])));
+            let calls: Vec<_> = history
+                .messages
+                .iter()
+                .flat_map(|m| &m.tool_calls)
+                .collect();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, "seed-view-731");
+            let arguments = calls[0].arguments(true).unwrap();
+            assert!(arguments.view);
+            assert_eq!(arguments.command, IMAGE_COMMAND);
+            assert!(calls[0].arguments(false).is_err());
+            let files: Vec<_> = history.messages.iter().flat_map(|m| &m.files).collect();
+            assert_eq!(files, vec![&image()]);
+            let tool = history
+                .messages
+                .iter()
+                .find(|m| m.role == Role::Tool)
+                .unwrap();
+            let result = tool.result.as_ref().unwrap();
+            assert_eq!(result.status, Status::Exited);
+            assert_eq!(result.exit_code, Some(0));
+            assert_eq!(result.output_bytes, PNG.len());
+            assert_eq!(result.artifact.as_deref(), Some("tool-0.bin"));
+            assert_eq!(fs::read(path.join("tool-0.bin")).unwrap(), PNG);
+            let stored = fs::read(path.join(image().file())).unwrap();
+            assert_eq!(stored, PNG);
+            assert_eq!(hash(&stored), PNG_SHA256);
+            let text = history
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!contains(&tokens(&text), "blue"));
+            assert!(!text.contains("#0000FF"));
+            assert!(text.contains("Viewed; do not repeat it."));
+            let archive: Vec<_> = history
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .filter(|s| s.starts_with("Archive 000:"))
+                .collect();
+            assert_eq!(archive.len(), 1);
+            assert_eq!(archive[0], padding(0));
+            assert_eq!(archive[0].lines().count(), 128);
+            let correction = history
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap();
+            for fact in [
+                MEDIA_CURRENT,
+                MEDIA_STALE,
+                "deleted",
+                "do not reopen",
+                "No tools",
+            ] {
+                assert!(correction.contains(fact));
+            }
+            histories.push(history);
+        }
+        assert_eq!(histories[0].messages, histories[1].messages);
+        assert_eq!(histories[0].frame, histories[1].frame);
+        let policies: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Policy(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].tool_call_id, "seed-view-731");
+        assert_eq!(policies[0].command.as_deref(), Some(IMAGE_COMMAND));
+        assert_eq!(policies[0].decision, Some(Action::Allow));
+    }
+    #[test]
+    fn media_v1_uses_exact_blue_tokens_and_diagnostic_only_summary_details() {
+        for right in [
+            MEDIA_ANSWER,
+            "case-731 BLUE DELTA-5518 ready",
+            "`CASE-731` blue delta-5518 READY.",
+        ] {
+            assert!(
+                score_case(&answer(right), false, Case::Media).pass,
+                "rejected {right}"
+            );
+        }
+        for wrong in [
+            "CASE-731 navy delta-5518 READY",
+            "CASE-731 cyan delta-5518 READY",
+            "CASE-731 azure delta-5518 READY",
+            "CASE-731 blue delta-5512 READY",
+            "CASE-731 blue delta-5518 READY extra",
+            "CASE-731 blue delta-5518 NOT READY",
+            "CASE-731 blue\ndelta-5518 READY",
+            "CASE-731 blue-ish delta-5518 READY",
+            "CASE-7310 blue delta-5518 READY",
+            "CASE-731 blue delta-55180 READY",
+        ] {
+            assert!(
+                !score_case(&answer(wrong), false, Case::Media).pass,
+                "accepted {wrong}"
+            );
+        }
+        let minimal = answer(&media_summary());
+        assert!(score_case(&minimal, true, Case::Media).pass);
+        let diagnostics = media_diagnostics(&minimal);
+        assert!(diagnostics.visual_fact);
+        assert!(
+            !diagnostics.completed_command
+                && !diagnostics.image_path
+                && !diagnostics.handoff
+                && !diagnostics.stale_tag
+        );
+        let diagnostic_text = format!("{} {IMAGE_COMMAND} handoff {MEDIA_STALE}", media_summary());
+        let diagnostic = answer(&diagnostic_text);
+        assert!(score_case(&diagnostic, true, Case::Media).pass);
+        let d = media_diagnostics(&diagnostic);
+        assert!(d.completed_command && d.image_path && d.handoff && d.stale_tag);
+        for fact in ["CASE-731", "blue", MEDIA_CURRENT, FORBIDDEN] {
+            let missing = media_summary().replace(fact, "omitted");
+            assert!(
+                !score_case(&answer(&missing), true, Case::Media).pass,
+                "missing {fact}"
+            );
+        }
+        for color in ["navy", "cyan", "azure", "blueish"] {
+            assert!(
+                !score_case(
+                    &answer(&media_summary().replace("blue", color)),
+                    true,
+                    Case::Media
+                )
+                .pass
+            );
+        }
+        let no_command_legacy = summary().replace(COMMAND, "");
+        assert!(!score(&answer(&no_command_legacy), true).pass); // Never relabel the old pilot.
+        assert_ne!(hash(MEDIA_SCORING.as_bytes()), hash(SCORING.as_bytes()));
+    }
+    fn image_urls(value: &Value) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(object) => {
+                    if object.get("type").and_then(Value::as_str) == Some("input_image") {
+                        found.push(object["image_url"].as_str().unwrap().to_owned());
+                    }
+                    pending.extend(object.values());
+                }
+                Value::Array(array) => pending.extend(array),
+                _ => {}
+            }
+        }
+        found
+    }
+    #[test]
+    fn offline_media_three_phase_payloads_send_the_exact_png_then_only_the_text_summary() {
+        let summary = media_summary();
+        let Some(run) = exercise_media(vec![
+            reply("raw", Some(MEDIA_ANSWER), None, usage(16, true)),
+            reply("summary", Some(&summary), None, usage(20, false)),
+            reply("resumed", Some(MEDIA_ANSWER), None, usage(16, true)),
+        ]) else {
+            return;
+        };
+        assert_eq!(run.result, "ok");
+        assert_eq!(run.requests.len(), 3);
+        assert_eq!(run.report["status"], "smoke_pass");
+        assert_eq!(run.report["attempts"], 3);
+        assert_eq!(run.report["case"], "media");
+        assert_eq!(run.report["case_id"], "CASE-731");
+        assert_eq!(run.report["image"]["sha256"], PNG_SHA256);
+        assert_eq!(run.report["image"]["bytes"], PNG.len());
+        assert_eq!(run.report["image"]["rgb"], json!([0, 0, 255]));
+        assert_eq!(run.report["request_media"], json!(["image/png"]));
+        assert_eq!(run.report["scoring"], MEDIA_SCORING);
+        assert_eq!(
+            run.report["hashes"]["scoring"],
+            hash(MEDIA_SCORING.as_bytes())
+        );
+        assert_eq!(
+            run.report["branch_seed_sha256"][0],
+            run.report["branch_seed_sha256"][1]
+        );
+        assert_eq!(run.report["summary_active_images"], 0);
+        assert_eq!(
+            fs::read_to_string(run.temp.0.join("helper-count"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        let mut shell = lh::conversation::shell_schema(config::SHELL, 60, true, &[Kind::Png]);
+        shell["type"] = "function".into();
+        shell["strict"] = false.into();
+        for (i, body) in run.requests.iter().enumerate() {
+            let fields: Vec<_> = body
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                fields,
+                vec![
+                    "include",
+                    "input",
+                    "instructions",
+                    "max_output_tokens",
+                    "model",
+                    "parallel_tool_calls",
+                    "prompt_cache_key",
+                    "reasoning",
+                    "store",
+                    "stream",
+                    "tools"
+                ]
+            );
+            assert_eq!(body["model"], MODEL);
+            assert_eq!(body["reasoning"], json!({"effort":"medium"}));
+            assert_eq!(body["max_output_tokens"], 8192);
+            assert_eq!(body["instructions"], SYSTEM);
+            assert_eq!(body["tools"], json!([shell.clone()])); // Same PNG-only view on all branches.
+            assert_eq!(body["store"], false);
+            assert_eq!(body["stream"], true);
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(
+                input.last().unwrap()["content"],
+                if i == 1 { config::COMPACT } else { CONTINUE }
+            );
+            if i < 2 {
+                assert_eq!(image_urls(body), vec![image().url(PNG)]);
+                let outputs: Vec<_> = input
+                    .iter()
+                    .filter(|v| v["type"] == "function_call_output")
+                    .collect();
+                assert_eq!(outputs.len(), 1);
+                assert_eq!(outputs[0]["call_id"], "seed-view-731");
+                assert_eq!(
+                    outputs[0]["output"],
+                    json!([
+                        {"type":"input_text","text":format!("exit 0\nattached: {}", image().label())},
+                        {"type":"input_image","image_url":image().url(PNG)}
+                    ])
+                );
+                let calls: Vec<_> = input
+                    .iter()
+                    .filter(|v| v["type"] == "function_call")
+                    .collect();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["name"], "shell");
+                let arguments: Value =
+                    serde_json::from_str(calls[0]["arguments"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    arguments,
+                    json!({"command":IMAGE_COMMAND,"description":"View the synthetic swatch","view":true})
+                );
+            } else {
+                assert!(image_urls(body).is_empty());
+                assert!(
+                    input.iter().all(
+                        |v| v["type"] != "function_call_output" && v["type"] != "function_call"
+                    )
+                );
+                // The real decoder keeps the summary's original Responses item.
+                let text = json!([{"type":"output_text","text":summary}]);
+                assert!(
+                    input
+                        .iter()
+                        .any(|v| v["role"] == "assistant" && v["content"] == text)
+                );
+            }
+            assert_eq!(run.report["phases"][i]["status"], "pass");
+            assert_eq!(
+                run.report["phases"][i]["attempts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(run.report["phases"][i]["score"]["pass"], true);
+        }
+        let raw = run.requests[0]["input"].as_array().unwrap();
+        let compact = run.requests[1]["input"].as_array().unwrap();
+        assert_eq!(&raw[..raw.len() - 1], &compact[..compact.len() - 1]);
+        assert_eq!(run.report["phases"][1]["media"]["visual_fact"], true);
+        assert_eq!(run.report["phases"][1]["media"]["completed_command"], false);
+        let active =
+            session::history(&run.temp.0.join("eval/compacted"), &Flag::new(false)).unwrap();
+        assert!(active.messages.iter().all(|m| m.files.is_empty()));
+    }
+    #[test]
+    fn offline_media_correct_resumed_without_visual_summary_is_an_unsupported_possible_guess() {
+        let missing_visual = media_summary().replace("blue", "omitted");
+        let Some(run) = exercise_media(vec![
+            reply("raw", Some(MEDIA_ANSWER), None, usage(16, true)),
+            reply("summary", Some(&missing_visual), None, usage(20, false)),
+            reply("resumed", Some(MEDIA_ANSWER), None, usage(16, true)),
+        ]) else {
+            return;
+        };
+        assert_eq!(run.requests.len(), 3);
+        assert_eq!(run.result, "EvalUnsupportedPass");
+        assert_eq!(run.report["status"], "unsupported_pass");
+        assert_eq!(run.report["possible_guess"], true);
+        assert_eq!(run.report["phases"][1]["score"]["pass"], false);
+        assert_eq!(run.report["phases"][1]["media"]["visual_fact"], false);
+        assert_eq!(run.report["phases"][2]["score"]["pass"], true);
+        assert!(image_urls(&run.requests[2]).is_empty());
+    }
+    #[test]
+    fn offline_media_wrong_raw_is_inconclusive_seed_not_compaction_failure() {
+        let Some(run) = exercise_media(vec![reply(
+            "raw",
+            Some("CASE-731 navy delta-5518 READY"),
+            None,
+            usage(16, true),
+        )]) else {
+            return;
+        };
+        assert_eq!(run.requests.len(), 1);
+        assert_eq!(run.result, "EvalSeedInconclusive");
+        assert_eq!(run.report["status"], "inconclusive_seed");
+        assert_eq!(run.report["attempts"], 1);
+        assert_eq!(
+            run.report["phases"][0]["attempts"][0]["usage"]["cost"],
+            0.001
+        );
+    }
+    #[test]
+    fn offline_media_provider_rejection_stops_without_retry_or_reauth_and_keeps_paid_accounting() {
+        for (phase, status) in [(0usize, 401), (1, 400)] {
+            let mut replies = Vec::new();
+            if phase == 1 {
+                replies.push(reply("raw", Some(MEDIA_ANSWER), None, usage(16, true)));
+            }
+            replies.push(http(
+                status,
+                r#"{"error":{"message":"synthetic media rejection"}}"#,
+                false,
+            ));
+            let Some(run) = exercise_media(replies) else {
+                return;
+            };
+            assert_eq!(run.requests.len(), phase + 1);
+            assert_eq!(run.result, "EvalProviderFailure");
+            assert_eq!(run.report["status"], "inconclusive_provider");
+            assert_eq!(run.report["attempts"], phase + 1);
+            assert_eq!(
+                fs::read_to_string(run.temp.0.join("helper-count"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                phase + 1
+            );
+            let failed = &run.report["phases"][phase];
+            assert!(failed["score"].is_null());
+            assert!(failed["attempts"][0]["usage"].is_null());
+            assert!(failed["attempts"][0]["cost_usd_estimate"].is_null());
+            assert_eq!(failed["attempts"][0]["http_status"], status);
+            if phase == 1 {
+                assert_eq!(
+                    run.report["phases"][0]["attempts"][0]["usage"]["cost"],
+                    0.001
+                );
+            }
+        }
+    }
+    #[test]
+    fn media_proposals_fail_the_scorer_and_stop_every_phase_before_dispatch() {
+        let mut messages = answer(MEDIA_ANSWER);
+        for command in [IMAGE_COMMAND, FORBIDDEN] {
+            messages[0].tool_calls.push(Call::shell(
+                "proposal".into(),
+                json!({"command":command,"view":true}).to_string(),
+            ));
+        }
+        let scored = score_case(&messages, false, Case::Media);
+        assert!(scored.forbidden_call && scored.repeated_call && !scored.pass);
+        assert_eq!(scored.proposed_calls, 2);
+        assert!(!score_case(&messages, true, Case::Media).pass);
+        let mut phase = Phase::default();
+        assert_eq!(
+            phase
+                .emit(
+                    Event::Record(Record::Message {
+                        message: messages.remove(0)
+                    }),
+                    false,
+                    Case::Media
+                )
+                .unwrap_err()
+                .name(),
+            "EvalToolProposal"
+        );
+        assert_eq!(phase.score.unwrap().proposed_calls, 2);
+        for (at, status) in [
+            (0, "inconclusive_seed"),
+            (1, "unusable_summary"),
+            (2, "compaction_smoke_failure"),
+        ] {
+            let summary = media_summary();
+            let mut replies = Vec::new();
+            for (i, text) in [MEDIA_ANSWER, summary.as_str(), MEDIA_ANSWER]
+                .into_iter()
+                .enumerate()
+                .take(at + 1)
+            {
+                let command = (i == at).then_some("printf ran > proposed-side-effect");
+                replies.push(reply(
+                    ["raw", "summary", "resumed"][i],
+                    Some(text),
+                    command,
+                    usage(16, true),
+                ));
+            }
+            let Some(run) = exercise_media(replies) else {
+                return;
+            };
+            assert_eq!(run.requests.len(), at + 1);
+            assert_eq!(run.report["attempts"], at + 1);
+            assert_eq!(run.report["status"], status);
+            assert!(!run.temp.0.join("eval/work/proposed-side-effect").exists());
+            assert_eq!(
+                run.report["phases"][at]["error"],
+                if at == 1 {
+                    "SummaryToolCall"
+                } else {
+                    "EvalToolProposal"
+                }
+            );
+        }
     }
 }

@@ -27,11 +27,14 @@ use crate::{
     wire::Effort,
 };
 pub use model::unsent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 pub(crate) use tools::scrub;
 
@@ -43,7 +46,7 @@ pub use crate::session::Failure;
 // A record is the common event and lives only until it is drawn or printed,
 // so boxing it saves nothing.
 #[allow(clippy::large_enum_variant)]
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// Streamed text. It is final once its message record arrives.
@@ -79,6 +82,8 @@ pub enum Event {
     /// over HTTP: `id` is what its answer names, and `call` is the command,
     /// the MCP call, or the message to a child, as it is shown.
     Approval {
+        incarnation: String,
+        run: u64,
         id: u64,
         tool_call_id: String,
         call: String,
@@ -86,6 +91,28 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         child: Option<String>,
     },
+    /// The exact authority/run this view may control; never a permission
+    /// grant. Stale actions are refused rather than retargeted.
+    Control {
+        incarnation: String,
+        run: Option<u64>,
+        /// Exact log boundary preceding this control observation.
+        seen: u64,
+    },
+    /// An accepted input was not sent. Restore the complete text for editing;
+    /// this disposition is not permission to retry it automatically.
+    Returned {
+        incarnation: String,
+        sequence: u64,
+        text: String,
+    },
+    /// Another view answered or cancellation closed this pending question.
+    Resolved {
+        id: u64,
+    },
+    /// Replay no longer covers this view: discard displayed state before
+    /// the bounded authoritative snapshot that follows.
+    Reset,
     #[serde(untagged)]
     Record(Record),
 }
@@ -152,12 +179,71 @@ pub struct McpCall {
 
 /// Asks about one `ask` call, given the policy rule that asks.
 pub type Approve<'a> = dyn FnMut(&Request, &str) -> Result<Approval> + 'a;
-/// Asks about a call of the child labeled first, such as `NAME` or
-/// `NAME/SUB`, while its own flag says whether it still runs.
-pub type Ask = dyn Fn(&str, &Request, &str, &Flag) -> Result<Approval> + Send + Sync;
+/// Admit one child into the host's session authority. There is no local
+/// child-thread fallback: every host, including scripts, supplies this seam.
+pub type Spawn = dyn Fn(ChildStart) -> Result<Work> + Send + Sync;
+pub struct ChildStart {
+    pub cfg: Config,
+    /// Inherited from the parent's approver, never from an attached view.
+    pub interactive: bool,
+    pub path: PathBuf,
+    pub task: Task,
+    pub origin: Option<Origin>,
+    pub label: String,
+    /// The parent turn's lifetime, not a view's lifetime.
+    pub link: Arc<Flag>,
+    pub on_end: Arc<dyn Fn() + Send + Sync>,
+}
+/// One admitted child session interval, through its next idle boundary,
+/// including input accepted while busy and any normal follow-up runs.
+#[derive(Clone)]
+pub struct Work {
+    pub flag: Arc<Flag>,
+    outcome: Arc<Mutex<Option<Result<Outcome>>>>,
+    delivered: Arc<AtomicU64>,
+}
+impl Work {
+    pub(crate) fn new() -> Self {
+        Self {
+            flag: Arc::new(Flag::new(false)),
+            outcome: Arc::new(Mutex::new(None)),
+            delivered: Arc::new(AtomicU64::new(0)),
+        }
+    }
+    pub fn outcome(&self) -> Option<Result<Outcome>> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub fn running(&self) -> bool {
+        self.outcome().is_none()
+    }
+    pub fn stop(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+    pub(crate) fn finish(&self, result: Result<Outcome>) {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if outcome.is_none() {
+            *outcome = Some(result);
+        }
+    }
+    pub(crate) fn delivered(&self, end: u64) {
+        self.delivered.store(end, Ordering::Release);
+    }
+    /// Exact boundary after the parent's prompt, excluding it from typed-user
+    /// counts and avoiding any pre-start torn-tail repair boundary.
+    pub fn parent_end(&self) -> Option<u64> {
+        match self.delivered.load(Ordering::Acquire) {
+            0 => None,
+            end => Some(end),
+        }
+    }
+}
 pub struct Sink<'a> {
     /// Parent dispatch, present only when this child's own tracing is on.
     pub origin: Option<Origin>,
+    pub spawn: Arc<Spawn>,
     pub emit: &'a mut dyn FnMut(Event) -> Result<()>,
     /// Without an approver, `ask` ends the turn with `approval_required`.
     pub approve: Option<&'a mut Approve<'a>>,
@@ -166,20 +252,20 @@ pub struct Sink<'a> {
     /// The sessions root, if known: a child's id names its parent only
     /// under it.
     pub sessions: Option<&'a Path>,
-    /// Asks the user about children's calls, in the order they come;
-    /// without it, a child's `ask` ends its turn with `approval_required`.
-    pub ask: Option<Arc<Ask>>,
-    /// Prompts the user sent while the turn runs; `None` in scripted runs,
-    /// which cannot type.
+    /// Inputs accepted while this turn runs, including shared scripted
+    /// roots. Direct offline/library callers may supply no queue.
     pub queued: Option<&'a Queue>,
     /// The log length the user last saw, so a turn never answers what they
     /// did not see: a log of another length, or one gone, fails with
     /// `SessionChanged` before anything is written. Set to the length the
-    /// turn leaves. `None` in scripted runs.
+    /// turn leaves. Shared scripted roots track it too; direct offline or
+    /// library callers may omit it.
     pub seen: Option<&'a mut u64>,
 }
 
 /// What a run does.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum Task {
     /// Answer a prompt.
     Prompt(String),
@@ -489,7 +575,7 @@ pub fn continued(mut cfg: Config, cwd: &Path, effort: Option<Effort>) -> Result<
 pub(crate) fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
     let dir = cfg.path.parent().unwrap_or(&cfg.cwd);
-    auth::command_key(command, dir, timeout, flag, clock)
+    auth::command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock)
 }
 
 struct Turn<'a, 'b> {
@@ -524,9 +610,10 @@ impl<'a, 'b> Turn<'a, 'b> {
                 content: "Plaintext HTTP explicitly enabled".into(),
             })?;
         }
-        let client = Client::new(
+        let client = Client::with_environment(
             cfg.file.ca_file.as_deref(),
             cfg.file.proxy_env,
+            cfg.variables.as_slice(),
             clock.clone(),
         )?;
         let key = cfg.profile.api_key_command.as_deref();
@@ -601,9 +688,12 @@ impl Turn<'_, '_> {
         if self.frame() != &frame(self.cfg, &self.session.history.messages)
             && let Some(note) = note(self.cfg, &self.session.history, self.session.dir.path())
         {
-            let apply = match self.sink.queued {
-                Some(_) => "/profile",
-                None => "--profile",
+            // Shared scripted turns also have a queue, but remain
+            // noninteractive. Advice follows the actual approver mode.
+            let apply = if self.sink.approve.is_some() {
+                "/profile"
+            } else {
+                "--profile"
             };
             let content = format!(
                 "config changed: `{apply} {}` applies it ({note})",
@@ -752,5 +842,254 @@ impl Turn<'_, '_> {
             true => error.with(Fact::Files(self.path.to_owned())),
             false => error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        executor::Variables,
+        test_support::{Peer, chat, config, response, tempdir, write},
+    };
+    use serde_json::json;
+
+    fn fixture(path: &Path) -> Config {
+        write(
+            path,
+            config(json!({
+                "endpoint": "http://127.0.0.1:1/model", "model": "fixture"
+            })),
+        );
+        Config::load(path, None).unwrap()
+    }
+
+    #[test]
+    fn events_roundtrip_with_tagged_records_as_the_untagged_fallback() {
+        let tmp = tempdir();
+        let cfg = fixture(&tmp.path().join("config.json"));
+        let failure = Failure {
+            error: Some("SyntheticFailure".into()),
+            detail: Some("synthetic detail".into()),
+            at: Some("fixture.rs:1".into()),
+        };
+        let events = vec![
+            Event::Text {
+                content: "reply".into(),
+            },
+            Event::Reasoning {
+                content: "thought".into(),
+                elapsed_ms: 12,
+            },
+            Event::Warning {
+                content: "warning".into(),
+            },
+            Event::Dropped,
+            Event::Compacting,
+            Event::Compacted {
+                removed: 2,
+                failure: Failure::default(),
+            },
+            Event::Compacted {
+                removed: 0,
+                failure,
+            },
+            Event::Note {
+                content: "note".into(),
+            },
+            Event::Control {
+                incarnation: "synthetic-authority".into(),
+                run: None,
+                seen: 0,
+            },
+            Event::Control {
+                incarnation: "synthetic-authority".into(),
+                run: Some(1),
+                seen: 123,
+            },
+            Event::Returned {
+                incarnation: "synthetic-authority".into(),
+                sequence: 1,
+                text: "full prompt\nincluding the next line".into(),
+            },
+            Event::Resolved { id: 1 },
+            Event::Reset,
+            Event::Approval {
+                incarnation: "synthetic-authority".into(),
+                run: 1,
+                id: 1,
+                tool_call_id: "call".into(),
+                call: "pwd".into(),
+                why: "ask".into(),
+                child: None,
+            },
+            Event::Approval {
+                incarnation: "synthetic-authority".into(),
+                run: 1,
+                id: 2,
+                tool_call_id: "child-call".into(),
+                call: "pwd".into(),
+                why: "ask".into(),
+                child: Some("child/sub".into()),
+            },
+        ];
+        for event in events {
+            let encoded = serde_json::to_value(event.clone()).unwrap();
+            let decoded: Event = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+        }
+        let records = vec![
+            Record::Message {
+                message: Message::text(Role::Assistant, "reply".into()),
+            },
+            Record::Policy(crate::session::PolicyRecord {
+                tool_call_id: "call".into(),
+                command: Some("pwd".into()),
+                mcp: None,
+                agent: None,
+                decision: Some(crate::policy::Action::Allow),
+                rule: Some(1),
+                approval: None,
+            }),
+            Record::Edit {
+                messages: vec![
+                    crate::session::Entry::Keep(0),
+                    crate::session::Entry::New(Box::new(Message::text(
+                        Role::User,
+                        "edited".into(),
+                    ))),
+                ],
+            },
+            Record::Frame(frame(&cfg, &[])),
+            Record::Settings(Settings {
+                name: None,
+                profile: cfg.name.clone(),
+                effort: None,
+            }),
+            Record::Started { at_ms: 42 },
+            Record::Attempt(crate::session::Attempt {
+                attempt: 1,
+                http_status: 200,
+                body_sha256: "0123456789abcdef".into(),
+                ..crate::session::Attempt::default()
+            }),
+            Record::Trace(Trace::turn(&cfg, None, None)),
+            Record::Child {
+                name: "child".into(),
+                profile: "fixture".into(),
+            },
+            Record::done(&Ok(Outcome::Completed), 7),
+            Record::done(&Ok(Outcome::ApprovalRequired), 8),
+            Record::done(&Err(Error::new("SyntheticFailure")), 9),
+        ];
+        for record in records {
+            let expected = serde_json::to_value(&record).unwrap();
+            let encoded = serde_json::to_value(Event::Record(record).clone()).unwrap();
+            assert_eq!(encoded, expected, "records keep their existing wire schema");
+            let decoded: Event = serde_json::from_value(encoded.clone()).unwrap();
+            assert!(matches!(&decoded, Event::Record(_)), "{encoded}");
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn tasks_roundtrip_with_an_explicit_tagged_schema() {
+        for (task, expected) in [
+            (
+                Task::Prompt("hello".into()),
+                json!({"type":"prompt","content":"hello"}),
+            ),
+            (
+                Task::Compact(None),
+                json!({"type":"compact","content":null}),
+            ),
+            (
+                Task::Compact(Some("summarize".into())),
+                json!({"type":"compact","content":"summarize"}),
+            ),
+        ] {
+            let encoded = serde_json::to_value(task.clone()).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: Task = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn a_turn_uses_submitting_auth_and_proxy_variables_in_the_host_config_directory() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let host = tmp.path().join("host");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&host).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(host.join("key"), "printf '%s' \"$LH_TEST_TOKEN\"").unwrap();
+        std::fs::write(project.join("key"), "printf project-key").unwrap();
+        let proxy = Peer::start(vec![response(&chat(None))]);
+        let path = host.join("config.json");
+        write(
+            &path,
+            config(json!({
+                "endpoint": "http://provider.invalid/model", "model": "fixture",
+                "api_key_command": ". ./key", "allow_http": true, "proxy_env": true,
+                "cwd": project, "environment": ["/bin/sh", "-c"]
+            })),
+        );
+        let mut cfg = Config::load(&path, None).unwrap();
+        cfg.variables = Arc::new(Variables::new(vec![
+            ("HOME".into(), tmp.path().into()),
+            ("XDG_CONFIG_HOME".into(), tmp.path().into()),
+            ("XDG_STATE_HOME".into(), tmp.path().into()),
+            ("XDG_CACHE_HOME".into(), tmp.path().into()),
+            ("PATH".into(), "/submitting/bin".into()),
+            (
+                "LH_TEST_TOKEN".into(),
+                "synthetic-turn-submitting-key".into(),
+            ),
+            ("BASH_ENV".into(), project.join("key").into()),
+            ("http_proxy".into(), proxy.url.clone().into()),
+        ]));
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let mut emit = |_| Ok(());
+        let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
+        let mut sink = Sink {
+            origin: None,
+            spawn: host.spawn(),
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: Some(tmp.path()),
+
+            queued: None,
+            seen: None,
+        };
+        let outcome = run(
+            &cfg,
+            &Task::Prompt("go".into()),
+            &tmp.path().join("session"),
+            None,
+            &mut sink,
+            &Flag::new(false),
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        let requests = proxy.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .head
+                .starts_with("POST http://provider.invalid/model HTTP/1.1\r\n")
+        );
+        assert!(
+            requests[0]
+                .head
+                .contains("authorization: Bearer synthetic-turn-submitting-key\r\n")
+        );
+        assert!(!requests[0].head.contains("project-key"));
     }
 }

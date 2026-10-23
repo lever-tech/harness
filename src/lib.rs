@@ -84,6 +84,11 @@ pub mod auth;
 // One turn: model calls and tool calls.
 pub mod turn;
 
+// The in-process turn owner shared by frontend adapters.
+pub mod control;
+
+pub mod runtime;
+
 // The terminal UI.
 pub mod ui;
 

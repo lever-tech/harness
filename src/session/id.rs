@@ -1,5 +1,5 @@
 //! Session ids: new ones, and the session an id names.
-use crate::error::Result;
+use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 
 /// Crockford's base32, lowercase: digits and letters but i, l, o, and u.
@@ -51,6 +51,30 @@ pub fn find(sessions: &Path, id: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// A UI or CLI argument: explicit host path, else a strict session id.
+/// Resolving a path does not create it or claim that it is a valid session.
+pub fn locate(sessions: &Path, argument: &str) -> Result<PathBuf> {
+    if ["/", "./", "../", "~/"]
+        .iter()
+        .any(|prefix| argument.starts_with(prefix))
+    {
+        let path = match argument.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .ok_or(Error::new("HomeUnavailable"))?
+                .join(rest),
+            None => argument.into(),
+        };
+        return crate::file::absolute(&path);
+    }
+    if !valid_id(argument) {
+        return Err(Error::new("InvalidArgument"));
+    }
+    find(sessions, argument)
+        .ok_or_else(|| Error::new("UnknownSession").path(&sessions.join(argument)))
+}
+
 /// The id of the session at `path` under `sessions`: its directory's name,
 /// after its parents' for a child in `PARENT/agents/NAME`. Outside
 /// `sessions`, `agents` is an ordinary name and the id is the name alone.
@@ -94,6 +118,31 @@ fn real_dir(path: PathBuf) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    #[test]
+    fn navigation_and_cli_arguments_share_path_and_nested_id_rules() {
+        let tmp = crate::test_support::tempdir();
+        let child = tmp.path().join("parent/agents/review");
+        std::fs::create_dir_all(&child).unwrap();
+        assert_eq!(locate(tmp.path(), "parent/review").unwrap(), child);
+        assert_eq!(locate(tmp.path(), child.to_str().unwrap()).unwrap(), child);
+        assert_eq!(
+            locate(tmp.path(), "parent/unknown").unwrap_err().name(),
+            "UnknownSession"
+        );
+        for invalid in ["..", "parent/../review", "parent//review"] {
+            assert_eq!(
+                locate(tmp.path(), invalid).unwrap_err().name(),
+                "InvalidArgument"
+            );
+        }
+        let missing = tmp.path().join("missing");
+        assert_eq!(
+            locate(tmp.path(), missing.to_str().unwrap()).unwrap(),
+            missing
+        );
+        assert!(!missing.exists());
+    }
+
     #[test]
     fn new_ids_are_short_and_plain() {
         for _ in 0..256 {

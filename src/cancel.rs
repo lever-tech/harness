@@ -1,9 +1,10 @@
 //! Cooperative cancellation while the process owns work. Prompts use OS defaults.
 use crate::error::{Error, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub type Flag = AtomicBool;
 pub static CANCELLED: Flag = Flag::new(false);
+static RECEIVED: AtomicU8 = AtomicU8::new(0);
 
 pub fn check(flag: &Flag) -> Result<()> {
     if flag.load(Ordering::Relaxed) {
@@ -42,18 +43,29 @@ impl Drop for Swap {
     }
 }
 
-/// Ctrl-C, SIGTERM, and SIGHUP set [`CANCELLED`]. A closed terminal or a
-/// killed tmux pane hangs up: the turn stops its command and ends its log.
+/// Ctrl-C, SIGTERM, and SIGHUP set [`CANCELLED`]. Frontends distinguish an
+/// explicit command cancellation from a terminal hangup, which only detaches
+/// a shared view. The authority's own signal handler still stops its owners.
 pub struct Signals {
     _interrupt: Swap,
     _terminate: Swap,
     _hangup: Swap,
 }
-extern "C" fn on_signal(_: libc::c_int) {
-    CANCELLED.store(true, Ordering::Relaxed);
+extern "C" fn on_signal(signal: libc::c_int) {
+    RECEIVED.fetch_or(
+        if signal == libc::SIGHUP { 2 } else { 1 },
+        Ordering::Release,
+    );
+    CANCELLED.store(true, Ordering::Release);
+}
+/// A one-shot caller can request cancellation on INT/TERM, but a HUP alone
+/// means its terminal disappeared. Remember both if signals interleave.
+pub fn requested() -> bool {
+    CANCELLED.load(Ordering::Acquire) && RECEIVED.load(Ordering::Acquire) & 1 != 0
 }
 impl Signals {
     pub fn install() -> Result<Self> {
+        RECEIVED.store(0, Ordering::Relaxed);
         CANCELLED.store(false, Ordering::Relaxed);
         Ok(Self {
             _interrupt: Swap::install(libc::SIGINT, on_signal)?,

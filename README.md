@@ -9,7 +9,7 @@ state checked before replay. Media read through shell commands, MCP results and
 delegated child results feed back into session history and accounting. Policies
 control calls; they are not a sandbox.
 
-Experimental; Linux and macOS.
+Experimental. See [tested platforms and deployment limits](USAGE.md#deployment).
 
 - [Usage, setup and safety](USAGE.md)
 - [Default configuration](src/config.json)

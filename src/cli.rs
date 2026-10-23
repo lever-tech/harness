@@ -13,7 +13,7 @@ use crate::{
     policy::{Action, Rules, Verdict},
     session::{self, Attempt, Outcome, PolicyRecord, Record},
     text,
-    turn::{self, Event, Failure, Sink, Task},
+    turn::{self, Event, Failure, Task},
     ui,
     wire::Effort,
 };
@@ -46,7 +46,7 @@ const SPECS: &[(&str, &str, Handler)] = &[
     ),
     (
         "serve",
-        "[--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N]",
+        "[--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N] [--socket PATH] [--origin URL]",
         serve,
     ),
     (
@@ -121,6 +121,8 @@ impl<'a> Invocation<'a> {
             // Where `serve` listens: an address, and a port.
             && (self.get("bind")).is_none_or(|bind| bind.parse::<IpAddr>().is_ok())
             && (self.get("port")).is_none_or(|port| port.parse::<u16>().is_ok())
+            && (self.has("socket") == self.has("origin"))
+            && !(self.has("socket") && (self.has("bind") || self.has("port")))
             // A session that is not a path is an id under the sessions root.
             && (self.get("session")).is_none_or(|s| is_path(s) || session::valid_id(s))
             // The UI's stdin is its keyboard.
@@ -203,8 +205,14 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage and stops at the first approval; --prompt-file - reads it from stdin.\nrun checks that an explicit --profile, --model or --effort change can send the\nconversation before recording it. UI previews show omitted reasoning counts or\nwhy the target cannot send. init writes the\ndefault config; config show prints what applies. serve answers one session over HTTP
-for a browser on the same network, at --bind and --port. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nSessions keep their saved command launcher and host directory across config/profile
+        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage through the shared authority and stops at the first approval; a busy\nsession is refused. --prompt-file - reads stdin. Other views can watch/cancel run;\nSIGINT/TERM request cancellation, while HUP or lost output detach without cancelling.\nAn uncertain shared status is not a task-done claim and is never retried.\nrun checks that an explicit --profile, --model or --effort change can send the\nconversation before recording it. UI previews show omitted reasoning counts or\nwhy the target cannot send. init writes the\ndefault config; config show prints what applies. Terminal views of one session
+share its execution, queued input, approvals and cancellation through an automatically
+started private local runtime. Closing a view does not cancel accepted work.
+serve keeps browser entry available: loopback --bind/--port writes a private
+startup-link file: open it in desktop Chrome or Brave; a new tab needs the link.
+Local --bind accepts only 127.0.0.1 or ::1 and owns both; --port 80 is refused.
+It prints only that path, never a credential. Phone entry uses
+--socket PATH --origin https://HOST behind authenticated TLS ingress. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nSessions keep their saved command launcher and host directory across config/profile
 changes. To edit those fields, finish all work, close its views, edit the session
 source, then reopen it. Session format 10 is required; older logs are not converted.
 Rules are not a sandbox. See USAGE.md."
@@ -216,7 +224,18 @@ pub fn main() -> u8 {
     // The config named, for a hint that reopens the session.
     let mut config = None;
     let result = (|| {
-        let args = (std::env::args_os().skip(1))
+        let raw: Vec<_> = std::env::args_os().skip(1).collect();
+        // Private host paths are Unix bytes; do not force a state root through
+        // the ordinary user-facing UTF-8 command grammar.
+        if let [command, option, root] = raw.as_slice()
+            && command == "__runtime"
+            && option == "--root"
+        {
+            crate::runtime::main(Path::new(root))?;
+            return Ok(0);
+        }
+        let args = raw
+            .into_iter()
             .map(|a| a.into_string().map_err(|_| Error::new("InvalidInvocation")))
             .collect::<Result<Vec<_>>>()?;
         let mut out = output::Stdout::new()?;
@@ -254,30 +273,38 @@ fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
     Ok(Some(text))
 }
 /// One turn, and whether its `done` record was printed.
-fn run(invocation: &Invocation<'_>, out: &mut dyn Write, json: bool) -> (Result<Outcome>, bool) {
-    let mut done = false;
-    let result = turn_once(invocation, out, json, &mut done);
-    (result, done)
+fn run(
+    invocation: &Invocation<'_>,
+    out: &mut dyn Write,
+    json: bool,
+) -> (Result<Record>, bool, bool) {
+    let (mut done, mut may_run) = (false, false);
+    let result = turn_once(invocation, out, json, &mut done, &mut may_run);
+    (result, done, may_run)
 }
 fn turn_once(
     invocation: &Invocation<'_>,
     out: &mut dyn Write,
     json: bool,
     done: &mut bool,
-) -> Result<Outcome> {
+    may_run: &mut bool,
+) -> Result<Record> {
     // Stdin remains under ordinary signal behavior until we own actual work.
     let prompt = prompt(invocation)?.expect("required by grammar");
     let _signals = Signals::install()?;
     let path = session(invocation)?.expect("required by grammar");
-    // A session given by path runs without a sessions root.
-    let sessions = Paths::discover().ok().map(|paths| paths.sessions);
+    let sessions = Paths::discover()?.sessions;
     let cfg = load(&config_path(invocation)?, &path, invocation)?;
     // Text mode: the final reply on stdout once the turn ends, anything the
     // caller must act on as JSON lines on stderr. A reply that calls tools is
     // progress, and a compaction's summary is not the answer.
     let (mut compacting, mut answer) = (false, String::new());
+    let mut completed = None;
     let mut emit = |event: Event| -> Result<()> {
-        *done |= matches!(event, Event::Record(Record::Done { .. }));
+        if let Event::Record(record @ Record::Done { .. }) = &event {
+            *done = true;
+            completed = Some(record.clone());
+        }
         if json {
             return output::json(out, &event);
         }
@@ -309,28 +336,44 @@ fn turn_once(
             _ => Ok(()),
         }
     };
-    let clock = Clock::from_env();
-    // Dropped when the turn ends, they stop the servers it started.
-    let servers = Servers::new(clock.clone());
-    let outcome = turn::run(
-        &cfg,
-        &Task::Prompt(prompt),
-        &path,
-        invocation.get("name"),
-        &mut Sink {
-            origin: None,
-            emit: &mut emit,
-            approve: None,
-            ask: None,
-            queued: None,
-            servers: &servers,
-            sessions: sessions.as_deref(),
-            seen: None,
-        },
-        &cancel::CANCELLED,
-        &clock,
-    )?;
-    if !json {
+    let seen = match session::follow(&path, &cancel::CANCELLED) {
+        Ok((_, tail)) => tail.bytes(),
+        Err(error) if error.name() == "FileNotFound" => 0,
+        Err(error) => return Err(error),
+    };
+    let client =
+        crate::runtime::Client::open(&cfg, &path, &sessions, Some(seen), None, Clock::from_env())?;
+    let admission =
+        match client.start_scripted(Task::Prompt(prompt), Some(seen), invocation.get("name")) {
+            Ok(admission) => {
+                *may_run = true;
+                admission
+            }
+            Err(error) => {
+                *may_run = matches!(error.name(), "RuntimeAmbiguous" | "RuntimeProtocol");
+                return Err(error);
+            }
+        };
+    let (finished, own_returned) = follow_scripted(&client, &path, &admission, &mut emit)?;
+    let diagnostic = finished.diagnostic;
+    if !finished.recorded {
+        emit(Event::Record(finished.done.unwrap_or(Record::Done {
+            outcome: finished.outcome,
+            error: finished.error,
+            detail: None,
+            at: None,
+            ms: 0,
+            at_ms: None,
+        })))?;
+    }
+    let completed = completed.ok_or(Error::new("RuntimeProtocol"))?;
+    let Record::Done { outcome, error, .. } = &completed else {
+        return Err(Error::new("RuntimeProtocol"));
+    };
+    if error.is_some() {
+        remote_failure(&completed, diagnostic.as_ref(), invocation.get("config"))?;
+    }
+    if !json && error.is_none() {
         // Escaped only for a terminal: a pipe or file gets the reply's
         // bytes, which no escape sequence can reach a screen through.
         match std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -339,11 +382,136 @@ fn turn_once(
         }
         writeln!(out)?;
         out.flush()?;
-        if outcome == Outcome::ApprovalRequired {
+        if *outcome == Some(Outcome::ApprovalRequired) {
             writeln!(std::io::stderr(), "lh: approval_required")?;
         }
     }
-    Ok(outcome)
+    if let Some(through) = own_returned {
+        // The one-shot caller owns its prompt and has received its definite
+        // outcome/error. Uncertain transport/output detach never gets here.
+        client.acknowledge(through)?;
+    }
+    Ok(completed)
+}
+/// Durable records use their exact published interval, not lossy replay.
+/// Only transient events from this admission's run are replayed. A closed
+/// output detaches; an explicit INT/TERM requests this exact run's cancel.
+fn follow_scripted(
+    client: &crate::runtime::Client,
+    path: &Path,
+    admission: &crate::runtime::Admission,
+    emit: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<(crate::runtime::Finished, Option<u64>)> {
+    let mut tail = session::Tail::scripted(path, admission.log_end.unwrap_or(0));
+    let mut bootstrap = admission.log_end.unwrap_or(0) == 0;
+    let run = admission.receipt.run;
+    let clock = Clock::default();
+    let waiting = cancel::Flag::new(false);
+    let mut stopping = None;
+    let mut own_returned = None;
+    let result = (|| loop {
+        if cancel::check(&cancel::CANCELLED).is_err() {
+            if !cancel::requested() {
+                return Err(Error::new("Detached"));
+            }
+            if stopping.is_none() {
+                let _ = client.stop(run);
+                stopping = Some(clock.now() + Duration::from_secs(5));
+            }
+            if stopping.is_some_and(|end| clock.now() >= end) {
+                return Err(Error::new("Cancelled"));
+            }
+        }
+        let update = client.poll_claim(false)?;
+        for returned in &update.returned {
+            if returned.receipt == admission.receipt {
+                own_returned = Some(returned.sequence);
+            }
+        }
+        let finished = update
+            .finished
+            .into_iter()
+            .find(|finished| finished.run == run);
+        let cutoff = finished.as_ref().and_then(|finished| finished.log_end);
+        if update.resync {
+            emit(Event::Warning { content: "runtime replay gap: transient events were dropped; durable records remain in the log".into() })?;
+        }
+        for frame in update
+            .events
+            .into_iter()
+            .filter(|frame| frame.run == Some(run))
+        {
+            if frame
+                .log_end
+                .is_some_and(|end| cutoff.is_some_and(|cutoff| end > cutoff))
+            {
+                continue;
+            }
+            if let Some(end) = frame.log_end {
+                scripted_records(&mut tail, end, &mut bootstrap, emit)?;
+            }
+            if !matches!(frame.event, Event::Record(_)) {
+                emit(frame.event)?;
+            }
+        }
+        if let Some(finished) = finished {
+            if let Some(end) = finished.log_end {
+                scripted_records(&mut tail, end, &mut bootstrap, emit)?;
+            }
+            return Ok((finished, own_returned));
+        }
+        if update.resync && update.busy != Some(run) {
+            return Err(Error::new("RuntimeResultLost"));
+        }
+        if let Some(end) = update.log_end {
+            scripted_records(&mut tail, end, &mut bootstrap, emit)?;
+        }
+        clock.sleep(&waiting, Duration::from_millis(16))?;
+    })();
+    if result.is_err() && cancel::requested() {
+        // Output backpressure can notice the signal before the polling loop.
+        // Do not retry input; cancel only the accepted run, then boundedly
+        // wait without writing to a slow or closed output.
+        let _ = client.stop(run);
+        let end = clock.now() + Duration::from_secs(5);
+        while clock.now() < end {
+            match client.poll_claim(false) {
+                Ok(update) if update.finished.iter().any(|finished| finished.run == run) => break,
+                Ok(_) => clock.sleep(&waiting, Duration::from_millis(16))?,
+                Err(_) => break,
+            }
+        }
+    }
+    result
+}
+fn scripted_records(
+    tail: &mut session::Tail,
+    end: u64,
+    bootstrap: &mut bool,
+    emit: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    while tail.bytes() < end {
+        let before = tail.bytes();
+        let records = tail
+            .read_through(end)?
+            .ok_or(Error::new("SessionChanged"))?;
+        for (_, record) in records.records {
+            if *bootstrap {
+                *bootstrap = false;
+                // Session::start stores its initial frame without emitting
+                // it. Keep the public JSON stream byte-compatible with that
+                // contract; later recorded frame changes remain visible.
+                if matches!(record, Record::Frame(_)) {
+                    continue;
+                }
+            }
+            emit(Event::Record(record))?;
+        }
+        if tail.bytes() == before {
+            return Err(Error::new("SessionChanged"));
+        }
+    }
+    Ok(())
 }
 /// The configuration for a turn in `session`, with the invocation's profile,
 /// model, and effort. A new session takes the strict selection: scripts need
@@ -366,9 +534,15 @@ fn applied(cfg: Config, session: &Path, invocation: &Invocation<'_>) -> Result<C
     if ["profile", "model", "effort"]
         .iter()
         .any(|option| invocation.has(option))
-        && let Some(note) = turn::apply(&cfg, session, &cancel::CANCELLED)?
     {
-        let _ = writeln!(std::io::stderr(), "lh: profile {}: {note}", cfg.name);
+        // An incompatible authority must refuse before this client appends
+        // an explicit frame change, not only when the turn is submitted.
+        let sessions = Paths::discover()?.sessions;
+        let _authority =
+            crate::runtime::Client::open(&cfg, session, &sessions, None, None, Clock::from_env())?;
+        if let Some(note) = turn::apply(&cfg, session, &cancel::CANCELLED)? {
+            let _ = writeln!(std::io::stderr(), "lh: profile {}: {note}", cfg.name);
+        }
     }
     Ok(cfg)
 }
@@ -429,14 +603,7 @@ fn failure(error: Error, config: Option<&str>) -> u8 {
     let _ = writeln!(std::io::stderr(), "lh: {}", error.report(debug));
     for fact in error.facts() {
         if let Fact::Files(dir) = fact {
-            let quote = text::shell_word;
-            let config = config.map(|c| format!("--config {} ", quote(c)));
-            let dir = quote(&dir.to_string_lossy());
-            let _ = writeln!(
-                std::io::stderr(),
-                "lh: the conversation holds files: open it with `lh {}--session {dir}` and remove them with Esc",
-                config.unwrap_or_default()
-            );
+            let _ = files_hint(dir, config);
         }
     }
     if cancel::check(&cancel::CANCELLED).is_err() {
@@ -447,6 +614,53 @@ fn failure(error: Error, config: Option<&str>) -> u8 {
         "Cancelled" => 130,
         _ => 1,
     }
+}
+fn files_hint(dir: &Path, config: Option<&str>) -> Result<()> {
+    let quote = text::shell_word;
+    let config = config
+        .map(|path| format!("--config {} ", quote(path)))
+        .unwrap_or_default();
+    let dir = quote(&dir.to_string_lossy());
+    output::text(
+        &mut std::io::stderr(),
+        &format!(
+            "lh: the conversation holds files: open it with `lh {config}--session {dir}` and remove them with Esc\n"
+        ),
+    )
+}
+fn remote_failure(
+    record: &Record,
+    diagnostic: Option<&crate::runtime::Diagnostic>,
+    config: Option<&str>,
+) -> Result<()> {
+    let Record::Done {
+        error: Some(error),
+        detail,
+        at,
+        ..
+    } = record
+    else {
+        return Ok(());
+    };
+    let report = diagnostic
+        .map(|value| value.report.as_str())
+        .or(detail.as_deref())
+        .unwrap_or(error);
+    let mut report = format!("lh: {report}");
+    if std::env::var_os("LH_DEBUG").is_some()
+        && let Some(at) = at
+    {
+        report.push_str(&format!("\n  at: {at}"));
+    }
+    output::text(&mut std::io::stderr(), &(report + "\n"))?;
+    if let Some(files) = diagnostic.and_then(|value| value.files.as_ref()) {
+        use std::os::unix::ffi::OsStringExt;
+        files_hint(
+            &PathBuf::from(std::ffi::OsString::from_vec(files.clone())),
+            config,
+        )?;
+    }
+    Ok(())
 }
 fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     ui::require_terminal()?;
@@ -476,26 +690,14 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
 /// The session `--session` names, if any: a directory when the value is a
 /// path, else the id of one under the sessions root.
 fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
-    match invocation.get("session") {
-        Some(dir) if is_path(dir) => {
-            // A `~/` the shell left, as when quoted.
-            let dir = match dir.strip_prefix("~/") {
-                Some(rest) => (std::env::var_os("HOME").map(PathBuf::from))
-                    .filter(|home| home.is_absolute())
-                    .ok_or(Error::new("HomeUnavailable"))?
-                    .join(rest),
-                None => dir.into(),
-            };
-            Ok(Some(file::absolute(&dir)?))
-        }
-        Some(id) => {
-            let sessions = Paths::discover()?.sessions;
-            let found = session::find(&sessions, id);
-            let unknown = || Error::new("UnknownSession").path(&sessions.join(id));
-            Ok(Some(found.ok_or_else(unknown)?))
-        }
-        None => Ok(None),
-    }
+    let Some(argument) = invocation.get("session") else {
+        return Ok(None);
+    };
+    let sessions = match is_path(argument) {
+        true => PathBuf::new(),
+        false => Paths::discover()?.sessions,
+    };
+    session::locate(&sessions, argument).map(Some)
 }
 /// Whether a `--session` value is a directory: it starts with `/`, `./`,
 /// `../` or `~/`. Anything else, even `PARENT/NAME`, is an id.
@@ -547,21 +749,60 @@ fn login(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 /// `run`: exit 0 when done, 4 when a call awaits approval.
 fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let json = invocation.has("json");
-    let (result, done) = run(invocation, out, json);
-    // Exactly one `done` ends every JSON run, even one that never started.
-    if json && !done {
-        output::json(out, &Event::Record(Record::done(&result, 0)))?;
+    let (result, done, may_run) = run(invocation, out, json);
+    if json
+        && !done
+        && let Err(error) = &result
+    {
+        if may_run {
+            output::json(
+                out,
+                &Event::Warning {
+                    content: format!(
+                        "{}: view detached; shared work may still run. Inspect the session before retrying.",
+                        error.name()
+                    ),
+                },
+            )?;
+        } else {
+            output::json(out, &Event::Record(Record::done(&Err(error.clone()), 0)))?;
+        }
     }
-    Ok(match result? {
+    let Record::Done { outcome, error, .. } = result? else {
+        return Err(Error::new("RuntimeProtocol"));
+    };
+    if let Some(error) = error {
+        return Ok(
+            if error == "Cancelled" || cancel::check(&cancel::CANCELLED).is_err() {
+                130
+            } else {
+                1
+            },
+        );
+    }
+    Ok(match outcome.ok_or(Error::new("RuntimeProtocol"))? {
         Outcome::ApprovalRequired => 4,
         Outcome::Completed => 0,
     })
 }
-/// `serve`: the session over HTTP, for a browser on the same network. One
-/// turn at a time, and the address it binds is the caller's to choose:
-/// `0.0.0.0` would expose the session on every interface, a VPN among them.
+/// `serve`: persistent browser entry. TCP stays loopback-only; protected
+/// ingress uses a private Unix socket and an explicit HTTPS origin.
 fn serve(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
+    // Validate/acquire either ingress before any persistent session change.
+    enum Ingress {
+        Local(crate::serve::Local),
+        Private(crate::serve::Private),
+    }
     let paths = Paths::discover()?;
+    let ingress = match (invocation.get("socket"), invocation.get("origin")) {
+        (Some(socket), Some(origin)) => {
+            Ingress::Private(crate::serve::Private::bind(Path::new(socket), origin)?)
+        }
+        _ => Ingress::Local(crate::serve::Local::bind(
+            paths.sessions.parent().ok_or(Error::new("InvalidPath"))?,
+            bind(invocation)?,
+        )?),
+    };
     let path = config_path(invocation)?;
     let session = session(invocation)?;
     let resumed = match &session {
@@ -580,7 +821,10 @@ fn serve(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     let clock = Clock::from_env();
     let server =
         crate::serve::Serve::new(cfg, &path, &paths.sessions, session.as_deref(), name, clock)?;
-    server.run(bind(invocation)?)?;
+    match ingress {
+        Ingress::Private(private) => server.run_socket(private)?,
+        Ingress::Local(local) => server.run(local)?,
+    }
     Ok(0)
 }
 /// Where `serve` listens: `--bind` and `--port`, loopback without them.
@@ -590,10 +834,20 @@ fn bind(invocation: &Invocation<'_>) -> Result<SocketAddr> {
         .unwrap_or("127.0.0.1")
         .parse()
         .map_err(|_| Error::new("InvalidArgument"))?;
+    let standard = match host {
+        IpAddr::V4(ip) => ip == std::net::Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip == std::net::Ipv6Addr::LOCALHOST,
+    };
+    if !standard {
+        return Err(Error::new("UnsafeBind"));
+    }
     let port = match invocation.get("port") {
         Some(port) => port.parse().map_err(|_| Error::new("InvalidArgument"))?,
         None => crate::serve::PORT,
     };
+    if port == 80 {
+        return Err(Error::new("InvalidArgument"));
+    }
     Ok(SocketAddr::new(host, port))
 }
 /// `policy check`: which rule decides `TEXT` for `TOOL`, `shell`, `mcp` or
@@ -686,7 +940,7 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     for (name, server) in servers {
         let cfg = offering(name).expect("offered");
         let env: Vec<String> = server.env.iter().map(|name| name.to_string()).collect();
-        let mut environment = turn::scrub(std::env::vars_os(), &env, None);
+        let mut environment = turn::scrub(&cfg.variables, &env, None);
         environment.retain(|(_, value)| !keys.iter().any(|key| *value == **key));
         let launch = Launch {
             program: &server.command.program,
@@ -761,6 +1015,52 @@ mod tests {
         assert_eq!(invocation.get("session"), Some("./existing"));
         assert!(parse(&["--json".into()]).is_err());
     }
+    #[test]
+    fn protected_browser_entry_options_are_paired_and_tcp_stays_local() {
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        for line in [
+            "serve --socket /private/http.sock",
+            "serve --origin https://phone.example",
+            "serve --socket /private/http.sock --origin https://phone.example --bind 127.0.0.1",
+            "serve --socket /private/http.sock --origin https://phone.example --port 8790",
+        ] {
+            assert!(parse(&args(line)).is_err(), "{line}");
+        }
+        assert!(
+            parse(&args(
+                "serve --socket /private/http.sock --origin https://phone.example"
+            ))
+            .is_ok()
+        );
+        for address in [
+            "0.0.0.0",
+            "::",
+            "192.168.1.1",
+            "::ffff:192.168.1.1",
+            "127.0.0.2",
+            "::ffff:127.0.0.1",
+        ] {
+            let args = args(&format!("serve --bind {address}"));
+            assert_eq!(
+                bind(&parse(&args).unwrap()).unwrap_err().name(),
+                "UnsafeBind"
+            );
+        }
+        for address in ["127.0.0.1", "::1"] {
+            let args = args(&format!("serve --bind {address}"));
+            assert!(bind(&parse(&args).unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn browser_default_port_normalization_cannot_strip_the_required_authority_port() {
+        let args = ["serve", "--port", "80"].map(String::from);
+        assert_eq!(
+            bind(&parse(&args).unwrap()).unwrap_err().name(),
+            "InvalidArgument"
+        );
+    }
+
     #[test]
     fn usage_lines_are_the_grammar() {
         let one = |name, valued| vec![(name, valued)];

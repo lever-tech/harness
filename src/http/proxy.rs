@@ -3,6 +3,7 @@
 //! so the proxy sees the host but not the request.
 use super::url::Url;
 use crate::error::{Error, Result};
+use std::ffi::OsString;
 
 #[derive(Debug, Default)]
 pub(super) struct Proxies {
@@ -15,8 +16,13 @@ pub(super) struct Proxies {
 impl Proxies {
     /// `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy`, each in
     /// lowercase or uppercase, lowercase first.
-    pub(super) fn from_env() -> Result<Self> {
-        Self::parse(|name| std::env::var(name).ok())
+    pub(super) fn from_environment(variables: &[(OsString, OsString)]) -> Result<Self> {
+        Self::parse(|name| {
+            variables
+                .iter()
+                .find(|(key, _)| key == name)
+                .and_then(|(_, value)| value.to_str().map(str::to_owned))
+        })
     }
     pub(super) fn parse(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |name: &str| {
@@ -135,6 +141,31 @@ mod tests {
             Some("every:1")
         );
         assert!(via(&proxies(&[]).unwrap(), "https://api.example/").is_none());
+    }
+
+    #[test]
+    fn supplied_variables_preserve_case_precedence_and_ignore_non_utf8_values() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let variables = vec![
+            ("http_proxy".into(), "lower:81".into()),
+            ("HTTP_PROXY".into(), "upper:82".into()),
+            ("https_proxy".into(), OsString::from_vec(vec![0xff])),
+            ("HTTPS_PROXY".into(), "secure:83".into()),
+            ("NO_PROXY".into(), "local.invalid".into()),
+        ];
+        let proxies = Proxies::from_environment(&variables).unwrap();
+        assert_eq!(
+            via(&proxies, "http://origin.invalid/").as_deref(),
+            Some("lower:81")
+        );
+        assert_eq!(
+            via(&proxies, "https://origin.invalid/").as_deref(),
+            Some("secure:83")
+        );
+        assert_eq!(via(&proxies, "https://local.invalid/"), None);
+        let empty = Proxies::from_environment(&[]).unwrap();
+        assert_eq!(via(&empty, "https://origin.invalid/"), None);
     }
 
     #[test]

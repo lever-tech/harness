@@ -5,5 +5,7 @@ mod support;
 
 mod agent;
 mod faults;
+mod local;
+mod phone;
 mod setup;
 mod tui;

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::{
     borrow::Cow,
     collections::VecDeque,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{Read, Write},
     os::{
@@ -26,9 +26,58 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+/// One immutable host environment and the held key values fetched with it.
+/// Parent and delegated child configs share an `Arc<Variables>`, so either
+/// one's fetched keys are scrubbed from both. This is process-local state:
+/// another process capturing the same values has no remembered keys.
+///
+/// Retention is bounded by the distinct values already in this environment;
+/// dropping the last Arc releases it. Equality compares only launch values,
+/// never the mutable redaction state. Deliberately not Debug: values are secret.
+pub struct Variables {
+    values: Vec<(OsString, OsString)>,
+    fetched: Mutex<Vec<String>>,
+}
+impl Variables {
+    pub fn new(values: Vec<(OsString, OsString)>) -> Self {
+        Self {
+            values,
+            fetched: Mutex::new(Vec::new()),
+        }
+    }
+    pub fn as_slice(&self) -> &[(OsString, OsString)] {
+        &self.values
+    }
+    pub fn iter(&self) -> std::slice::Iter<'_, (OsString, OsString)> {
+        self.values.iter()
+    }
+    /// Whether this environment remembers `value` as a fetched key.
+    pub fn fetched(&self, value: &OsStr) -> bool {
+        let keys = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.iter().any(|key| value == key.as_str())
+    }
+    /// Remember a key only when some supplied variable holds its exact value.
+    /// Repeated fetches and multiple holders do not add entries.
+    pub fn remember(&self, key: &str) {
+        if !self.values.iter().any(|(_, value)| value == key) {
+            return;
+        }
+        let mut keys = self.fetched.lock().unwrap_or_else(PoisonError::into_inner);
+        if !keys.iter().any(|known| known == key) {
+            keys.push(key.to_owned());
+        }
+    }
+}
+impl PartialEq for Variables {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+impl Eq for Variables {}
 
 /// A program and its arguments, as a config names an MCP server or the
 /// `environment` commands run through, such as `["bash", "-c"]` or
@@ -781,6 +830,74 @@ fn failed(error: &Error) -> End {
 mod tests {
     use super::*;
     use crate::test_support::{Rng, fuzz};
+
+    #[test]
+    fn remembered_keys_are_held_exact_values_deduplicated_and_bounded() {
+        let values = vec![
+            ("FIRST".into(), "synthetic-held-a".into()),
+            ("ALIAS".into(), "synthetic-held-a".into()),
+            ("SECOND".into(), "synthetic-held-b".into()),
+        ];
+        let variables = Variables::new(values.clone());
+        for n in 0..1024 {
+            variables.remember("synthetic-held-a");
+            variables.remember(&format!("synthetic-unheld-{n}"));
+        }
+        assert!(variables.fetched(OsStr::new("synthetic-held-a")));
+        assert!(!variables.fetched(OsStr::new("synthetic-held")));
+        assert!(!variables.fetched(OsStr::new("synthetic-held-a-extra")));
+        assert_eq!(variables.fetched.lock().unwrap().len(), 1);
+        // Concurrent fetches share the same deduplication boundary.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    variables.remember("synthetic-held-a");
+                    variables.remember("synthetic-held-b");
+                });
+            }
+        });
+        let keys = variables.fetched.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        let retained: usize = keys.iter().map(String::len).sum();
+        let held: usize = values.iter().map(|(_, value)| value.len()).sum();
+        assert!(retained <= held);
+        assert_eq!(variables.as_slice(), values);
+    }
+
+    #[test]
+    fn equal_environment_values_have_independent_redaction_state() {
+        let values = vec![("HOLDER".into(), "synthetic-context-key".into())];
+        let first = Variables::new(values.clone());
+        let unrelated = Variables::new(values);
+        first.remember("synthetic-context-key");
+        assert!(first == unrelated);
+        assert!(first.fetched(OsStr::new("synthetic-context-key")));
+        assert!(!unrelated.fetched(OsStr::new("synthetic-context-key")));
+        let different = Variables::new(vec![("HOLDER".into(), "different".into())]);
+        assert!(first != different);
+    }
+
+    #[test]
+    fn rotating_contexts_release_remembered_keys_with_the_last_shared_arc() {
+        let mut expired = Vec::new();
+        for n in 0..512 {
+            let key = format!("synthetic-rotation-{n}");
+            let parent = Arc::new(Variables::new(vec![("HOLDER".into(), key.clone().into())]));
+            let weak = Arc::downgrade(&parent);
+            let child = parent.clone();
+            let reloaded = child.clone();
+            parent.remember(&key);
+            assert!(child.fetched(OsStr::new(&key)));
+            drop(parent);
+            drop(child);
+            assert!(weak.upgrade().is_some());
+            assert!(reloaded.fetched(OsStr::new(&key)));
+            drop(reloaded);
+            assert!(weak.upgrade().is_none());
+            expired.push(weak);
+        }
+        assert!(expired.iter().all(|weak| weak.upgrade().is_none()));
+    }
 
     /// Random output: lines of text in several scripts, some long, and with
     /// `damaged`, stray bytes.

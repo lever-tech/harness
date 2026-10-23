@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="lh-access" content="capability">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>lh</title>
 <style>
@@ -46,9 +47,10 @@ button:active { background:#2a2f38; }
 </header>
 <main id="log"></main>
 <div id="asks"></div>
+<div id="returns"></div>
 <div class="palette hidden" id="palette"></div>
 <form id="compose">
-  <textarea id="text" rows="1" placeholder="message, or : for a command" autocomplete="off"></textarea>
+  <textarea id="text" rows="1" placeholder="message, or / for a command" autocomplete="off"></textarea>
   <button id="send">send</button>
 </form>
 <script>
@@ -56,14 +58,34 @@ button:active { background:#2a2f38; }
 // The transcript is the event stream: one event per frame, as lh reports it,
 // and nothing is kept here that the log does not hold. An event this client
 // does not know is shown as it came.
+// The server validates this session-qualified page URL. It is immutable for
+// this document: another page's navigation never retargets these actions.
+const base = location.pathname;
+const api = (path) => base + path.replace(/^\//, "");
 const log = document.getElementById("log");
 const asks = document.getElementById("asks");
 const palette = document.getElementById("palette");
 const text = document.getElementById("text");
-let at = 0, streaming = null, commands = [], pending = new Map(), sessions = null;
+let at = "0", streaming = null, commands = [], pending = new Map(), sessions = null;
 // The turn the log says is running: `started` shows it, `done` ends it, and
 // `busy` says whether one a `started` left open still runs.
-let running = null, busy = false;
+let running = null, busy = false, control = null, controlVersion = 0;
+// Only this page's ordered stream, or its own accepted idle admission,
+// supplies actionable identity/history. Shared inventory is not observation
+// of its records. An old page can only act on its exact target.
+const observe = (target) => {
+  controlVersion++;
+  control = typeof target.incarnation === "string" && target.incarnation
+    && (target.run === null || (Number.isSafeInteger(target.run) && target.run > 0))
+    && Number.isSafeInteger(target.seen) && target.seen >= 0
+    ? { incarnation: target.incarnation, run: target.run, seen: target.seen } : null;
+  busy = control !== null && control.run !== null;
+  if (!busy) stop_running();
+};
+const resolved = (id) => {
+  pending.get(id)?.remove();
+  pending.delete(id);
+};
 
 const row = (kind, content) => {
   const div = document.createElement("div");
@@ -98,12 +120,12 @@ const message = (m) => {
     const state = result.status === "ok" ? "ok" : result.status + (result.error ? ": " + result.error : "");
     const seconds = result.elapsed_ms ? " · " + (result.elapsed_ms / 1000).toFixed(1) + "s" : "";
     const div = pre(result.status === "ok" ? "dim tool" : "bad tool", (m.content ?? "") + "\n" + state + seconds);
-    if (result.artifact) {
-      const link = document.createElement("a");
-      link.href = "/artifact/" + result.artifact;
-      link.className = "dim";
-      link.textContent = "the output as a file";
-      div.append(link);
+    if (typeof result.artifact === "string" && /^tool-[0-9]+\.bin$/.test(result.artifact)) {
+      const save = document.createElement("button");
+      save.className = "dim";
+      save.textContent = "save output as a file";
+      save.onclick = () => artifact(result.artifact, save);
+      div.append(save);
     }
     return;
   }
@@ -147,9 +169,11 @@ const stop_running = () => {
 // Whether the session this page shows holds a turn, now.
 const check_busy = async () => {
   try {
-    const list = await (await fetch("/sessions")).json();
-    busy = (list.sessions ?? []).find((s) => s.current)?.busy ?? false;
-    if (!busy) stop_running();
+    const version = controlVersion;
+    const list = await (await request(api("/sessions"))).json();
+    // Metadata may stop an obsolete timer, never authorize a target or
+    // advance history while this page's stream is stalled.
+    if (version === controlVersion && list.run === null) stop_running();
   } catch (error) { /* the connection says so itself */ }
 };
 const show = (event) => {
@@ -168,6 +192,17 @@ const show = (event) => {
         ? "compaction failed: " + event.error
         : "compacted: " + event.removed + " messages dropped");
       break;
+    case "control": observe(event); break;
+    case "resolved": resolved(event.id); break;
+    case "returned": recover(event); break;
+    case "reset":
+      stop_running();
+      streaming = null;
+      log.textContent = "";
+      asks.textContent = "";
+      pending.clear();
+      observe({});
+      break;
     case "approval": ask(event); break;
     case "settings":
       document.getElementById("who").textContent = event.name ?? "(unnamed session)";
@@ -177,7 +212,6 @@ const show = (event) => {
       if (streaming) streaming.remove();
       streaming = null;
       stop_running();
-      for (const [id, div] of pending) { div.remove(); pending.delete(id); }
       if (event.error) row("bad", "the turn failed: " + event.error + (event.detail ? ": " + event.detail : ""));
       break;
     case "message": message(event.message); break;
@@ -192,6 +226,7 @@ const show = (event) => {
 };
 // A call that waits: the command, the rule, and two answers.
 const ask = (event) => {
+  resolved(event.id);
   const div = document.createElement("div");
   div.className = "ask";
   const label = document.createElement("pre");
@@ -204,59 +239,274 @@ const ask = (event) => {
   yes.textContent = "run once";
   const no = document.createElement("button");
   no.textContent = "no";
-  yes.onclick = () => reply(event.id, "allow", div);
-  no.onclick = () => reply(event.id, "deny", div);
+  yes.onclick = () => reply(event, "allow", div);
+  no.onclick = () => reply(event, "deny", div);
   div.append(label, why, yes, no);
   asks.append(div);
   pending.set(event.id, div);
   window.scrollTo(0, document.body.scrollHeight);
 };
-const reply = async (id, choice, div) => {
-  div.remove();
-  pending.delete(id);
-  await post("/answer", { id, choice });
+const reply = async (event, choice, div) => {
+  try {
+    await post("/answer", { incarnation: event.incarnation, run: event.run, id: event.id, choice });
+    if (pending.get(event.id) === div) resolved(event.id);
+  } catch (error) { row("bad", String(error.message)); }
+};
+// A successful SSE write is not proof someone read it. Keep complete
+// returned inputs separately from transcript Reset, also across page reload.
+// Bound recoverable history to 128 inputs / 512 Ki characters; never retry.
+const recovered = new Map(), recoveryKey = "lh:returned:" + base;
+const recover = (event, save = true) => {
+  if (typeof event.incarnation !== "string" || !event.incarnation
+      || !Number.isSafeInteger(event.sequence) || event.sequence <= 0
+      || typeof event.text !== "string" || event.text.length > 256 * 1024) return;
+  const key = event.incarnation + ":" + event.sequence;
+  if (recovered.has(key)) return;
+  const div = document.createElement("div");
+  div.className = "ask";
+  const full = document.createElement("pre");
+  full.textContent = "not sent:\n" + event.text;
+  const edit = document.createElement("button");
+  edit.textContent = "edit returned input";
+  edit.onclick = () => {
+    if (text.value && text.value !== event.text) {
+      row("warn", "keep or send the current draft before restoring this input");
+      return;
+    }
+    text.value = event.text;
+    text.focus();
+  };
+  div.append(full, edit);
+  document.getElementById("returns").append(div);
+  recovered.set(key, { event: { incarnation: event.incarnation, sequence: event.sequence, text: event.text }, div });
+  let size = [...recovered.values()].reduce((sum, item) => sum + item.event.text.length, 0);
+  while (recovered.size > 128 || size > 512 * 1024) {
+    const [oldest, item] = recovered.entries().next().value;
+    size -= item.event.text.length;
+    item.div.remove();
+    recovered.delete(oldest);
+  }
+  if (!text.value) text.value = event.text;
+  if (save) {
+    try { sessionStorage.setItem(recoveryKey, JSON.stringify([...recovered.values()].map((item) => item.event))); }
+    catch (error) { row("warn", "returned inputs could not be saved; keep this page open"); }
+  }
+};
+const restore_returned = () => {
+  try {
+    const saved = sessionStorage.getItem(recoveryKey);
+    if (!saved || saved.length > 4 * 1024 * 1024) return;
+    const entries = JSON.parse(saved);
+    if (Array.isArray(entries)) for (const event of entries.slice(-128)) recover(event, false);
+  } catch (error) { /* storage unavailable; live returns remain editable */ }
 };
 const post = async (path, payload) => {
-  const answer = await fetch(path, {
+  const version = controlVersion;
+  if (path === "/prompt" && (!payload.text.startsWith("/") || /^\/\s*(?:compact|rewind)(?:\s|$)/.test(payload.text))) {
+    if (!control) throw new Error("runtime identity not yet observed; wait for the connection");
+    // Snapshot before awaiting HTTP. A later Control event must not retarget
+    // an in-flight request, and run:null explicitly means observed idle.
+    payload = { ...payload, target: { ...control } };
+  }
+  const answer = await request(api(path), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   });
   const body = await answer.json().catch(() => ({}));
   if (!answer.ok) throw new Error(body.error ?? answer.status);
+  // An accepted new inference run can be cancelled before its first live
+  // event. Preserve the exact history sent by this page: response.seen may
+  // include another browser's delivery. Commands and queued receipts never
+  // confer a different target, nor may a receipt overwrite intervening SSE.
+  if (path === "/prompt" && !payload.text.startsWith("/")
+      && payload.target?.run === null && version === controlVersion
+      && body.ok === true && body.incarnation === payload.target.incarnation
+      && body.receipt?.queued === false
+      && Number.isSafeInteger(body.receipt.run) && body.receipt.run > 0) {
+    observe({ ...payload.target, run: body.receipt.run });
+  }
   return body;
 };
-// The stream resumes where it stopped: `at` is the id of the last event
-// this page read, and the server sends everything after it.
-let dropped = false;
-const open = () => {
-  const source = new EventSource("/events?from=" + at);
-  source.onmessage = (frame) => {
-    if (frame.lastEventId) at = Number(frame.lastEventId);
-    dropped = false;
-    let event;
-    try { event = JSON.parse(frame.data); } catch (e) { return; }
-    show(event);
-  };
-  source.onerror = () => {
-    source.close();
-    if (!dropped) {
-      dropped = true;
-      row("warn", "the connection dropped; reconnecting");
+// The capability belongs to this origin (including its port), not to a
+// cookie shared with other listeners. Strip the fragment before any request
+// or navigation. Storage failures never put a secret into a URL or error.
+const local = document.querySelector('meta[name="lh-access"]').content === "capability";
+const capabilityKey = "lh:capability";
+let capability = null;
+const bootstrap = () => {
+  if (!local) return true;
+  const fragment = location.hash;
+  try {
+    if (/^#cap=[A-Za-z0-9_-]{43}$/.test(fragment)) {
+      sessionStorage.setItem(capabilityKey, fragment.slice(5));
     }
-    setTimeout(open, 2000);
+    capability = sessionStorage.getItem(capabilityKey);
+  } catch (error) {
+    row("bad", "browser session storage is unavailable; enable it and reopen the private startup link");
+    return false;
+  } finally {
+    if (fragment) history.replaceState(null, "", location.pathname + location.search);
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(capability ?? "")) {
+    capability = null;
+    row("warn", "open the private startup link printed by lh to authorize this tab");
+    return false;
+  }
+  return true;
+};
+const request = (path, options = {}) => {
+  if (local && !capability) throw new Error("open the private startup link to authorize this tab");
+  return fetch(path, {
+    ...options,
+    headers: { ...options.headers, ...(local ? { authorization: "Bearer " + capability } : {}) },
+    credentials: local ? "omit" : "same-origin",
+    cache: "no-store",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+  });
+};
+// Artifact bytes need the same header as every other protected request.
+// Download a bounded blob, never a credential-bearing URL or naked link.
+const artifact = async (name, button) => {
+  if (button.disabled) return;
+  button.disabled = true;
+  let reader;
+  try {
+    const response = await request(api("/artifact/" + name));
+    if (!response.ok) throw new Error("output could not be downloaded");
+    reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      // src/serve.rs::ARTIFACT_LIMIT, not an unbounded response.blob().
+      if (size > 16 * 1024 * 1024) throw new Error("output exceeds the download limit");
+      chunks.push(value);
+    }
+    const url = URL.createObjectURL(new Blob(chunks, { type: "application/octet-stream" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    row("bad", "output could not be downloaded");
+  } finally {
+    if (reader) await reader.cancel().catch(() => {});
+    button.disabled = false;
+  }
+};
+// Fetch streaming can carry Authorization; native EventSource cannot. Each
+// complete frame advances the opaque generation cursor only after rendering.
+// One session record is <=16 MiB (session.rs::RECORD_LIMIT); its SSE envelope
+// and cursor fit within 4 KiB. The 4 MiB replay budget is NOT a frame limit.
+const FRAME_LIMIT = 16 * 1024 * 1024 + 4 * 1024;
+const frames = () => {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let parts = [], size = 0, data = [], id = "";
+  const line = () => {
+    const value = (parts.join("") + decoder.decode()).replace(/\r$/, "");
+    parts = [];
+    if (value === "") {
+      if (data.length) {
+        const event = JSON.parse(data.join("\n"));
+        show(event);
+        if (id) at = id;
+        dropped = false;
+      }
+      data = [];
+      id = "";
+      size = 0;
+    } else if (value.startsWith("data:")) {
+      data.push(value.slice(5).replace(/^ /, ""));
+    } else if (value.startsWith("id:")) {
+      id = value.slice(3).replace(/^ /, "");
+      if (!/^[A-Za-z0-9_-]{43}:[0-9]{1,20}$/.test(id)) throw new Error("invalid stream cursor");
+    }
+  };
+  return (bytes) => {
+    // Decode bounded pieces even when a transport coalesces many frames.
+    for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+      const chunk = bytes.subarray(offset, offset + 64 * 1024);
+      let start = 0;
+      while (start < chunk.byteLength) {
+        const end = chunk.indexOf(10, start);
+        const through = end < 0 ? chunk.byteLength : end + 1;
+        size += through - start;
+        if (size > FRAME_LIMIT) throw new Error("stream frame exceeds the limit");
+        parts.push(decoder.decode(chunk.subarray(start, end < 0 ? through : end), { stream: true }));
+        if (end >= 0) line();
+        start = through;
+      }
+    }
   };
 };
+let dropped = false, closed = false, retry = null, connection = null, generation = 0, streamStarted = false;
+const open = async () => {
+  if (closed || connection) return;
+  streamStarted = true;
+  const epoch = ++generation;
+  const controller = new AbortController();
+  connection = controller;
+  let reader;
+  try {
+    const response = await request(api("/events") + "?from=" + at, { signal: controller.signal });
+    if (closed || epoch !== generation) return;
+    if (response.status === 401) {
+      row("warn", "authorization expired; reopen the private startup link");
+      return;
+    }
+    if (!response.ok || response.headers.get("content-type")?.split(";")[0] !== "text/event-stream") {
+      throw new Error("stream unavailable");
+    }
+    reader = response.body.getReader();
+    const consume = frames();
+    while (!closed && epoch === generation) {
+      const { value, done } = await reader.read();
+      // An aborted reader can settle after BFCache restoration has opened
+      // its successor. It must neither render nor advance the shared cursor.
+      if (done || closed || epoch !== generation) break;
+      consume(value);
+    }
+  } catch (error) { /* never display network details or request credentials */ }
+  finally {
+    if (reader) await reader.cancel().catch(() => {});
+    if (connection === controller) connection = null;
+  }
+  if (closed || epoch !== generation) return;
+  if (!dropped) {
+    dropped = true;
+    row("warn", "the connection dropped; reconnecting");
+  }
+  retry = setTimeout(() => {
+    if (closed || epoch !== generation) return;
+    retry = null;
+    open();
+  }, 2000);
+};
+window.addEventListener("pagehide", () => {
+  closed = true;
+  generation++;
+  clearTimeout(retry);
+  retry = null;
+  const previous = connection;
+  connection = null;
+  previous?.abort();
+});
+window.addEventListener("pageshow", (event) => {
+  if (!event.persisted || !closed || !streamStarted) return;
+  closed = false;
+  open();
+});
 const load = async () => {
-  const [grammar, list] = await Promise.all([
-    fetch("/commands").then((r) => r.json()),
-    fetch("/sessions").then((r) => r.json()),
-  ]);
+  const responses = await Promise.all([request("/commands"), request(api("/sessions"))]);
+  if (responses.some((response) => !response.ok)) throw new Error("browser view unavailable; reopen the private startup link");
+  const [grammar, list] = await Promise.all(responses.map((response) => response.json()));
   commands = grammar;
   sessions = list;
-  busy = (list.sessions ?? []).find((s) => s.current)?.busy ?? false;
-  // A `started` the stream replayed whose writer is gone: nothing runs.
-  if (!busy) stop_running();
   document.getElementById("who").textContent = list.name ?? list.current;
   document.getElementById("meta").textContent =
     (list.current ? list.current + " · " : "") + (list.sessions.find((s) => s.current)?.profile ?? "");
@@ -294,7 +544,8 @@ const palette_sessions = () => {
       if (s.current) return;
       try {
         const answer = await post("/prompt", { text: "/session " + s.id });
-        if (answer.reload) location.reload();
+        if (answer.navigate) location.assign(answer.navigate);
+        else if (answer.reload) location.reload();
       } catch (error) { row("bad", String(error.message)); }
     },
   ));
@@ -309,6 +560,7 @@ document.getElementById("compose").onsubmit = async (event) => {
   palette.classList.add("hidden");
   try {
     const answer = await post("/prompt", { text: line });
+    if (answer.navigate) { location.assign(answer.navigate); return; }
     if (answer.reload) location.reload();
   } catch (error) {
     row("bad", String(error.message));
@@ -322,10 +574,32 @@ text.onkeydown = (event) => {
     document.getElementById("compose").requestSubmit();
   }
 };
-document.getElementById("cancel").onclick = () => post("/cancel", {}).catch(() => {});
-document.getElementById("sessions").onclick = () => palette_sessions();
-load().catch(() => {});
-open();
+document.getElementById("cancel").onclick = () => {
+  if (!control || control.run === null) return;
+  return post("/cancel", { incarnation: control.incarnation, run: control.run }).catch((error) => row("bad", String(error.message)));
+};
+document.getElementById("sessions").onclick = async () => {
+  try { await load(); palette_sessions(); } catch (error) { row("bad", String(error.message)); }
+};
+const start = async () => {
+  if (!bootstrap()) return;
+  if (base === "/") {
+    try {
+      const response = await request("/");
+      if (!response.ok) throw new Error("authorization refused");
+      const body = await response.json();
+      if (typeof body.navigate !== "string" || !/^\/s\/[A-Za-z0-9_./-]+\/$/.test(body.navigate)) {
+        throw new Error("invalid destination");
+      }
+      location.assign(body.navigate);
+    } catch (error) { row("bad", "browser entry unavailable; reopen the private startup link"); }
+    return;
+  }
+  restore_returned();
+  load().catch(() => {});
+  open();
+};
+start();
 </script>
 </body>
 </html>

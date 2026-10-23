@@ -7,6 +7,7 @@ mod follow;
 mod history;
 mod id;
 mod list;
+mod spending;
 mod trace;
 
 pub use follow::{Appended, Follow, Tail};
@@ -15,8 +16,9 @@ pub use history::{
     Attempt, Child, Entry, Failure, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT,
     Record, Settings,
 };
-pub use id::{argument, find, id, new_id, valid_id};
+pub use id::{argument, find, id, locate, new_id, valid_id};
 pub use list::{Inventory, Listing, inventory, recorded};
+pub use spending::{Agent, Snapshot, Spending};
 pub use trace::{Build, Origin, Trace};
 
 use crate::{
@@ -216,6 +218,41 @@ impl Drop for Session {
     fn drop(&mut self) {
         file::unlock(&self.log);
     }
+}
+
+/// The current log's last whole-line boundary, before a new writer starts.
+/// Ignore only an unterminated suffix; do not load history, repair the log,
+/// or validate records here. The writer retains the sole header/version and
+/// history validation path, so unsupported logs are never repaired.
+/// Read at most one record plus its preceding newline into an 8 KiB buffer.
+pub(crate) fn complete_end(path: &Path) -> Result<Option<u64>> {
+    let Some(dir) = file::missing(Directory::open(path))? else {
+        return Ok(None);
+    };
+    let Some(mut log) = file::missing(dir.file(LOG, Open::Read))? else {
+        return Ok(None);
+    };
+    let len = log.metadata()?.len();
+    if len > HISTORY_LIMIT as u64 {
+        return Err(full());
+    }
+    let first = len.saturating_sub(RECORD_LIMIT as u64 + 1);
+    let mut end = len;
+    let mut bytes = [0; 8192];
+    while end > first {
+        let count = (end - first).min(bytes.len() as u64) as usize;
+        let start = end - count as u64;
+        log.seek(SeekFrom::Start(start))?;
+        log.read_exact(&mut bytes[..count])?;
+        if let Some(index) = bytes[..count].iter().rposition(|byte| *byte == b'\n') {
+            return Ok(Some(start + index as u64 + 1));
+        }
+        end = start;
+    }
+    if end != 0 {
+        return Err(Error::new("RecordLimit"));
+    }
+    Ok(Some(0))
 }
 
 /// A log at its limit takes no more. Compaction cannot help: it only hides
@@ -469,7 +506,7 @@ fn save(dir: &Directory, log: &mut File) -> Result<String> {
 mod tests {
     use super::*;
     use crate::conversation::{Call, Role, artifact, artifact_index};
-    use crate::test_support::{Rng, fuzz};
+    use crate::test_support::{Rng, fuzz, tempdir};
     use crate::wire::Wire;
     use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool};
@@ -502,6 +539,45 @@ mod tests {
         assert!(created);
         session.start(header(), frame()).unwrap();
         session
+    }
+    #[test]
+    fn complete_end_ignores_only_the_unterminated_suffix_without_changing_the_log() {
+        let tmp = tempdir();
+        let path = tmp.path().join("session");
+        assert_eq!(complete_end(&path).unwrap(), None);
+        crate::file::create_dir(&path).unwrap();
+        crate::file::create_file(&path.join(LOG), b"").unwrap();
+        assert_eq!(complete_end(&path).unwrap(), Some(0));
+        fs::write(path.join(LOG), b"unterminated header").unwrap();
+        assert_eq!(complete_end(&path).unwrap(), Some(0));
+        let path = tmp.path().join("valid");
+        let session = start(&path);
+        let end = session.bytes();
+        drop(session);
+        assert_eq!(complete_end(&path).unwrap(), Some(end));
+        let mut bytes = fs::read(path.join(LOG)).unwrap();
+        bytes.extend_from_slice(br#"{"type":"message","message":"#);
+        fs::write(path.join(LOG), &bytes).unwrap();
+        assert_eq!(complete_end(&path).unwrap(), Some(end));
+        assert_eq!(fs::read(path.join(LOG)).unwrap(), bytes);
+    }
+    #[test]
+    fn complete_end_bounds_the_torn_suffix_and_total_log_size() {
+        let tmp = tempdir();
+        let path = tmp.path().join("session");
+        let session = start(&path);
+        let end = session.bytes();
+        drop(session);
+        let log = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join(LOG))
+            .unwrap();
+        log.set_len(end + RECORD_LIMIT as u64).unwrap();
+        assert_eq!(complete_end(&path).unwrap(), Some(end));
+        log.set_len(end + RECORD_LIMIT as u64 + 1).unwrap();
+        assert_eq!(complete_end(&path).unwrap_err().name(), "RecordLimit");
+        log.set_len(HISTORY_LIMIT as u64 + 1).unwrap();
+        assert_eq!(complete_end(&path).unwrap_err().name(), "HistoryLimit");
     }
     fn message(session: &mut Session, message: Message) {
         session.append(Record::Message { message }).unwrap();

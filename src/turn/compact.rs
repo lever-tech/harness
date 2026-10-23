@@ -183,6 +183,7 @@ mod tests {
         let flag = Flag::new(false);
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
+        let host = crate::runtime::Host::new(None, clock.clone()).unwrap();
         let mut events = Vec::new();
         let mut emit = |event| {
             events.push(serde_json::to_value(event).unwrap());
@@ -190,11 +191,11 @@ mod tests {
         };
         let mut sink = Sink {
             origin: None,
+            spawn: host.spawn(),
             emit: &mut emit,
             approve: None,
             servers: &servers,
             sessions: None,
-            ask: None,
             queued: None,
             seen: None,
         };
@@ -248,6 +249,7 @@ mod tests {
         let flag = Flag::new(false);
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
+        let host = crate::runtime::Host::new(None, clock.clone()).unwrap();
         let mut events = Vec::new();
         let mut emit = |event| {
             let restoring = matches!(&event, Event::Record(Record::Edit { .. }));
@@ -260,11 +262,11 @@ mod tests {
         };
         let mut sink = Sink {
             origin: None,
+            spawn: host.spawn(),
             emit: &mut emit,
             approve: None,
             servers: &servers,
             sessions: None,
-            ask: None,
             queued: None,
             seen: None,
         };

@@ -12,7 +12,7 @@
 - User-facing times are in seconds. A setting nobody tunes is a constant.
 - The config picks the profile, for the UI and scripts alike; the UI
   remembers only the effort from the newest log.
-- Concrete types, owned resources; no registries, plugins, or frameworks.
+- Concrete types, owned resources; no generic registries, plugins, or frameworks.
   One automatically started local runtime per state root, one owner per
   canonical session. It exits without views, accepted work or explicitly
   enabled persistent network entry. No internal service supervisor or
@@ -56,10 +56,12 @@
   user-input boundary, terminal failure or explicit cancellation. Do not invent
   whole-task time or attempt caps.
 - Credentials never leak through errors, logs, argv, or child environments.
-- Do not enable new shared control without verified isolation of its
-  credentials and approval channels from model-controlled execution. Same-UID
-  checks or private sockets alone are not isolation. External login/TLS must
-  not be bypassable through direct backend access.
+- Shared sessions support ordinary host execution; isolation is optional.
+  Host-executed commands are trusted with the user's access, including local
+  credentials and control channels. Policy is not a tamper-proof barrier
+  against that code; private sockets separate OS users, not same-user tools.
+  Keep local control private. External login/TLS must not be bypassable by
+  untrusted network clients through direct backend access.
 - One `policy` decides every call: whole-text regexes, last match wins, none
   matches asks. Server hints never decide.
 - Never write your own TLS, DNS, JSON, crypto, or regex engine. Pick
