@@ -256,34 +256,36 @@ impl Drop for Terminal {
         restore();
     }
 }
-/// Each span in its style's color. A set background fills the row; a
-/// `Style::Name` span carries its own background instead, the accent, with
-/// the text in the background color: the badge is set on top of it, so it
-/// keeps the row's shade of the accent. With a `default` background,
+/// Each span in its style's color. The user's text has a secondary
+/// background only through its last character; the UI background fills the
+/// row. A `Style::Name` span carries its own background instead, the accent, with
+/// the text in the row's background color: the badge is set on top of it, so
+/// it keeps the row's shade of the accent. With a `default` background,
 /// reverse video puts the terminal's own background into the text and the
 /// accent behind it. A `default` accent leaves the name plain.
 fn print(frame: &mut String, line: &Line, colors: &Colors) {
-    let background = colors.background != Color::Default;
+    let row = match line.0.iter().any(|(style, _)| *style == Style::User) {
+        true if colors.secondary != Color::Default => colors.secondary,
+        _ => colors.background,
+    };
+    let background = row != Color::Default;
     if background {
-        color(frame, 48, colors.background);
+        color(frame, 48, row);
     }
     for (style, text) in &line.0 {
         let foreground = match style {
-            Style::Plain | Style::Bold | Style::Name => colors.foreground,
+            Style::Plain | Style::User | Style::Name => colors.foreground,
             Style::Secondary => colors.secondary,
             Style::Accent => colors.accent,
         };
         color(frame, 38, foreground);
         match style {
-            Style::Bold => {
-                let _ = write!(frame, "\x1b[1m{text}\x1b[22m");
-            }
             Style::Name if colors.accent != Color::Default => {
                 if background {
-                    color(frame, 38, colors.background);
+                    color(frame, 38, row);
                     color(frame, 48, colors.accent);
                     frame.push_str(text);
-                    color(frame, 48, colors.background);
+                    color(frame, 48, row);
                 } else {
                     color(frame, 38, colors.accent);
                     let _ = write!(frame, "\x1b[7m{text}\x1b[27m");
@@ -292,7 +294,10 @@ fn print(frame: &mut String, line: &Line, colors: &Colors) {
             _ => frame.push_str(text),
         }
     }
-    if background {
+    if colors.background != Color::Default {
+        if row != colors.background {
+            color(frame, 48, colors.background);
+        }
         frame.push_str(CLEAR_LINE);
     }
     frame.push_str(RESET);
@@ -423,6 +428,44 @@ pub(super) mod tests {
             frame,
             "\x1b[39m\x1b[38;5;3m\x1b[7m parser \x1b[27m\x1b[38;5;8m rest\x1b[0m"
         );
+    }
+
+    #[test]
+    fn the_users_background_stops_at_the_last_character() {
+        let line = Line::raw(Style::Accent, "› ".into()).and(Style::User, "hi".into());
+        let mut frame = String::new();
+        print(&mut frame, &line, &Colors::default());
+        assert_eq!(frame, "\x1b[48;5;8m\x1b[38;5;3m› \x1b[39mhi\x1b[0m");
+        // A `default` secondary leaves the row on the background.
+        let colors = Colors {
+            secondary: Color::Default,
+            ..Colors::default()
+        };
+        let mut frame = String::new();
+        print(&mut frame, &line, &colors);
+        assert_eq!(frame, "\x1b[38;5;3m› \x1b[39mhi\x1b[0m");
+    }
+
+    #[test]
+    fn the_users_background_ends_before_clearing_the_rest_of_the_row() {
+        let line = Line::raw(Style::User, "hi".into());
+        let colors = Colors {
+            background: Color::Rgb(10, 20, 30),
+            ..Colors::default()
+        };
+        let mut frame = String::new();
+        print(&mut frame, &line, &colors);
+        assert_eq!(
+            frame,
+            "\x1b[48;5;8m\x1b[39mhi\x1b[48;2;10;20;30m\x1b[K\x1b[0m"
+        );
+        let colors = Colors {
+            secondary: Color::Default,
+            ..colors
+        };
+        let mut frame = String::new();
+        print(&mut frame, &line, &colors);
+        assert_eq!(frame, "\x1b[48;2;10;20;30m\x1b[39mhi\x1b[K\x1b[0m");
     }
 
     #[test]
