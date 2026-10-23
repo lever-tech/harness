@@ -478,11 +478,18 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
                     attempts += 1;
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(startup_error(error)),
         }
         thread::park_timeout(POLL);
     }
     Err(Error::new("RuntimeStartup"))
+}
+fn startup_error(error: Error) -> Error {
+    if matches!(error.name(), "RuntimeProtocol" | "RuntimeIdentity") {
+        error.with(Fact::Detail("next", "a runtime from another lh build may still be running; use its still-open views to finish or cancel work (or wait), then close those views and any persistent lh serve entry and retry; do not delete sockets or locks".into()))
+    } else {
+        error
+    }
 }
 fn retry_startup(error: &Error) -> bool {
     matches!(
@@ -1391,6 +1398,22 @@ mod tests {
         );
         receipts.newest = u64::MAX;
         assert!(receipts.previous(u64::MAX, &digest).is_err());
+    }
+    #[test]
+    fn startup_mismatches_explain_safe_recovery_without_retrying_actions() {
+        for name in ["RuntimeProtocol", "RuntimeIdentity"] {
+            let error = startup_error(Error::new(name));
+            assert_eq!(error.name(), name);
+            assert!(!retry_startup(&error));
+            let report = error.report(false);
+            assert!(report.contains("runtime from another lh build may still be running"));
+            assert!(report.contains("do not delete sockets or locks"));
+        }
+        assert!(
+            startup_error(Error::new("RuntimeClientLimit"))
+                .facts()
+                .is_empty()
+        );
     }
     #[test]
     fn handshake_refuses_protocol_or_executable_mismatch_before_open() {

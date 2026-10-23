@@ -50,8 +50,11 @@ Before upgrading, retain the old executable. Finish accepted work, or cancel it
 explicitly, then close the old terminal views and stop any persistent `lh serve`
 entry. After the old runtime exits, back up session data privately. Do not open
 backups as live sessions: a copy becomes a separate execution. A runtime from
-another executable is refused with `RuntimeIdentity`; it is never killed or
-replaced automatically.
+another executable is refused with `RuntimeIdentity`, or `RuntimeProtocol`
+when its protocol differs; it is never killed or replaced automatically.
+The same applies to `mk run` after rebuilding while an older runtime remains
+active: finish or cancel its work and close its views and persistent entry
+before retrying.
 If the old executable is missing, restore a byte-identical copy to reattach.
 Existing views can still finish or cancel their work. Do not delete runtime
 sockets or locks to bypass refusal. Forced termination can leave uncertain
