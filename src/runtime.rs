@@ -489,6 +489,15 @@ impl Client {
             _ => Err(Error::new("RuntimeProtocol")),
         }
     }
+    /// Interrupt exactly this run and restart with all waiting input, FIFO.
+    /// False leaves the run unchanged, including input already being delivered.
+    pub fn send_now(&self, run: u64) -> Result<bool> {
+        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        match connection.call(Action::SendNow { run })? {
+            Reply::Changed(changed) => Ok(changed),
+            _ => Err(Error::new("RuntimeProtocol")),
+        }
+    }
     pub fn stop(&self, run: u64) -> Result<bool> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         match connection.call(Action::Stop { run })? {
@@ -697,6 +706,9 @@ enum Action {
         approval: Approval,
     },
     Stop {
+        run: u64,
+    },
+    SendNow {
         run: u64,
     },
 }

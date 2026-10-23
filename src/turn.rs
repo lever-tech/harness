@@ -751,7 +751,12 @@ impl Turn<'_, '_> {
                 // chat-only session then compacts just like one that calls
                 // tools. The resume prompt would only ask for what the user
                 // is already asking, so the turn goes on without it.
-                self.auto_compact(false)?;
+                // Explicit force-send defers this check once, even if it
+                // would have been a no-op. Later compaction is unchanged.
+                let deferred = self.sink.queued.is_some_and(Queue::take_deferred);
+                if !deferred {
+                    self.auto_compact(false)?;
+                }
                 self.record(Message::text(Role::User, prompt.clone()))?;
                 self.steps()
             }
@@ -807,7 +812,8 @@ impl Turn<'_, '_> {
         let mut delivered = false;
         // A prompt leaves the queue once it is recorded, so a failure to
         // record gives it back to the prompt instead of losing it.
-        while let Some(text) = queue.first() {
+        while let Some(text) = queue.claim() {
+            cancel::check(self.flag)?;
             self.record(Message::text(Role::User, text))?;
             queue.pop();
             delivered = true;
@@ -862,6 +868,134 @@ mod tests {
             })),
         );
         Config::load(path, None).unwrap()
+    }
+
+    #[test]
+    fn queued_delivery_checks_cancellation_before_each_record_and_keeps_the_suffix() {
+        let tmp = tempdir();
+        let mut cfg = fixture(&tmp.path().join("config.json"));
+        cfg.variables = Arc::new(Variables::new(Vec::new()));
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let queue = Queue::default();
+        queue.push("queued one").unwrap();
+        queue.push("queued two").unwrap();
+        let flag = Flag::new(false);
+        let mut delivered = Vec::new();
+        let mut emit = |event| {
+            if let Event::Record(Record::Message { message }) = event
+                && message.role == Role::User
+            {
+                let text = message.content.unwrap();
+                if text == "queued one" {
+                    flag.store(true, Ordering::Release);
+                }
+                delivered.push(text);
+            }
+            Ok(())
+        };
+        let result = run(
+            &cfg,
+            &Task::Prompt("initial".into()),
+            &tmp.path().join("session"),
+            None,
+            &mut Sink {
+                origin: None,
+                spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+                emit: &mut emit,
+                approve: None,
+                servers: &servers,
+                sessions: None,
+                queued: Some(&queue),
+                seen: None,
+            },
+            &flag,
+            &clock,
+        );
+        assert_eq!(result.unwrap_err().name(), "Cancelled");
+        assert_eq!(delivered, ["initial", "queued one"]);
+        assert_eq!(queue.take(), ["queued two"]);
+        queue.push("next turn").unwrap();
+        assert_eq!(queue.claim().as_deref(), Some("next turn"));
+    }
+
+    #[test]
+    fn deferred_compaction_is_prompt_only_one_shot_and_does_not_disable_later_compaction() {
+        for (deferred, prompt, full) in [
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let tmp = tempdir();
+            let mut cfg = fixture(&tmp.path().join("config.json"));
+            cfg.variables = Arc::new(Variables::new(Vec::new()));
+            cfg.profile.compact_threshold = Some(crate::json::Int(1));
+            let clock = Clock::test(None);
+            let servers = Servers::new(clock.clone());
+            let queue = Queue::default();
+            if deferred {
+                queue.defer_compaction();
+            }
+            let flag = Flag::new(false);
+            // Stop at either boundary, before any provider request. An old
+            // message plus synthetic usage makes automatic compaction due.
+            let mut emit = |event| match event {
+                Event::Compacting => Err(Error::new("SyntheticCompacting")),
+                Event::Record(Record::Message { message })
+                    if message.role == Role::User
+                        && message.content.as_deref() == Some("initial") =>
+                {
+                    Err(Error::new("SyntheticInitial"))
+                }
+                _ => Ok(()),
+            };
+            let mut sink = Sink {
+                origin: None,
+                spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+                emit: &mut emit,
+                approve: None,
+                servers: &servers,
+                sessions: None,
+                queued: Some(&queue),
+                seen: None,
+            };
+            let path = tmp.path().join("session");
+            let seed = Task::Prompt("seed".into());
+            let mut turn = Turn::open(&cfg, &seed, &path, &mut sink, &flag, &clock).unwrap();
+            turn.record(Message::text(Role::User, "older input".into()))
+                .unwrap();
+            turn.session.history.usage.last = Some(
+                crate::usage::Usage::parse(&json!({
+                    "prompt_tokens": u64::from(full), "completion_tokens": 0,
+                }))
+                .unwrap(),
+            );
+            let task = if prompt {
+                Task::Prompt("initial".into())
+            } else {
+                Task::Compact(None)
+            };
+            let expected = if prompt && (deferred || !full) {
+                "SyntheticInitial"
+            } else {
+                "SyntheticCompacting"
+            };
+            assert_eq!(turn.start(&task, None).unwrap_err().name(), expected);
+            assert_eq!(
+                queue.take_deferred(),
+                deferred && !prompt,
+                "only a prompt consumes the mark, even when not full"
+            );
+            if deferred && prompt && full {
+                assert_eq!(
+                    turn.auto_compact(true).unwrap_err().name(),
+                    "SyntheticCompacting",
+                    "a later mid-turn automatic compaction is not deferred"
+                );
+            }
+            assert!(!queue.take_deferred());
+        }
     }
 
     #[test]

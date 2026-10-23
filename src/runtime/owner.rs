@@ -181,6 +181,9 @@ struct Run {
 #[derive(Default)]
 struct State {
     busy: Option<u64>,
+    send_now: Option<u64>,
+    // Protect a fast-tracked run until its initial prompt is recorded.
+    restarted: Option<u64>,
     log_end: Option<u64>,
     initial: Option<Prompt>,
     queued: VecDeque<Prompt>,
@@ -800,6 +803,7 @@ impl Session {
             let fence = (state.sequence, log_end, state.finish_sequence);
             state.log_end = log_end;
             state.busy = Some(run);
+            state.restarted = None;
             state.initial = initial;
             state.handle = Some(target.handle.clone());
             fence
@@ -964,10 +968,12 @@ impl Session {
     ) -> Option<String> {
         let machine = lock(&self.machine);
         let mut notify = None;
-        let stopped = run.handle.stopped() || machine.pin.as_ref().is_some_and(Pin::cancelled);
+        let parent_cancelled = machine.pin.as_ref().is_some_and(Pin::cancelled);
+        let stopped = run.handle.stopped() || parent_cancelled;
         let remaining = machine.queue.take();
         let mut state = lock(&self.state);
         assert_eq!(state.busy, Some(run.id));
+        let send_now = state.send_now.take() == Some(run.id);
         if end.recorded
             && let Some(done) = end.done.take()
         {
@@ -983,9 +989,14 @@ impl Session {
             end.outcome = None;
             end.error = Some("RuntimeInterrupted".into());
         }
+        let forced = send_now
+            && end.recorded
+            && !parent_cancelled
+            && (end.error.as_deref() == Some("Cancelled")
+                || (end.error.is_none() && end.outcome == Some(Outcome::Completed)));
         let mut prompts = VecDeque::new();
         if let Some(initial) = state.initial.take()
-            && !initial.parent
+            && (forced || !initial.parent)
         {
             prompts.push_back(initial);
         }
@@ -997,11 +1008,15 @@ impl Session {
             remaining.ends_with(&queued.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
         );
         prompts.extend(queued);
-        let next = (end.outcome == Some(Outcome::Completed) && !stopped && !prompts.is_empty())
-            .then(|| {
-                next_run().and_then(|id| session::complete_end(&self.path).map(|tail| (id, tail)))
-            })
-            .and_then(Result::ok);
+        debug_assert!(
+            !send_now || !prompts.is_empty(),
+            "fenced input must remain queued"
+        );
+        let next = (!state.shutting_down
+            && (forced || (end.outcome == Some(Outcome::Completed) && !stopped))
+            && !prompts.is_empty())
+        .then(|| next_run().and_then(|id| session::complete_end(&self.path).map(|tail| (id, tail))))
+        .and_then(Result::ok);
         let guard = state.log_end.or(end.log_end);
         end.log_end = state.log_end;
         state.finish_sequence += 1;
@@ -1030,6 +1045,10 @@ impl Session {
             }
             state.queued = prompts;
             state.initial = Some(first);
+            if forced {
+                machine.queue.defer_compaction();
+            }
+            state.restarted = forced.then_some(id);
             *run = self.target(id, guard.or(Some(tail.unwrap_or(0))));
             state.busy = Some(id);
             state.log_end = tail;
@@ -1039,8 +1058,12 @@ impl Session {
             // Release the worker's set reference before advertising idle, so
             // shutdown can retire it without waiting for this thread to exit.
             drop(servers.take());
+            // A failed follow-up setup must never offer a parent's prompt
+            // as recoverable view input, even after forced eligibility.
+            prompts.retain(|prompt| !prompt.parent);
             state.give_back(prompts);
             state.busy = None;
+            state.restarted = None;
             state.handle = None;
             state.work = None;
             state.link = None;
@@ -1072,18 +1095,42 @@ impl Session {
         let handle = lock(&self.state).handle.clone();
         handle.is_some_and(|handle| handle.answer(id, approval))
     }
+    pub fn send_now(&self, run: u64) -> bool {
+        let machine = lock(&self.machine);
+        let mut state = lock(&self.state);
+        if state.busy != Some(run)
+            || state.shutting_down
+            || machine.pin.as_ref().is_some_and(Pin::cancelled)
+            || state.handle.as_ref().is_none_or(control::Handle::stopped)
+            || state.send_now.is_some()
+            || (state.initial.is_some() && state.restarted == Some(run))
+            || state.queued.is_empty()
+            || !machine.queue.close_for_send()
+        {
+            return false;
+        }
+        state.send_now = Some(run);
+        let handle = state.handle.clone().expect("running handle");
+        // stop synchronously publishes Resolved, which takes state again.
+        drop(state);
+        handle.stop();
+        true
+    }
     pub fn stop(&self, run: u64) -> bool {
         let _machine = lock(&self.machine);
-        let handle = {
-            let state = lock(&self.state);
+        let (handle, override_send) = {
+            let mut state = lock(&self.state);
             if state.busy != Some(run) {
                 return false;
             }
-            state.handle.clone()
+            let override_send = state.send_now.take() == Some(run);
+            (state.handle.clone(), override_send)
         };
-        let Some(handle) = handle.filter(|handle| !handle.stopped()) else {
+        let Some(handle) = handle.filter(|handle| override_send || !handle.stopped()) else {
             return false;
         };
+        // Ordinary stop overrides send-now even if that intent stopped the
+        // same handle already. Never carry restart authorization past Ctrl-C.
         handle.stop();
         true
     }
@@ -1462,6 +1509,49 @@ mod tests {
             });
         }
     }
+    // Synthetic busy runs have no worker to publish idle if an assertion
+    // unwinds. Keep these regressions bounded rather than hanging in Drop.
+    struct SyntheticIdleOnPanic<'a>(&'a Session);
+    impl Drop for SyntheticIdleOnPanic<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                lock(&self.0.state).busy = None;
+            }
+        }
+    }
+    fn queued_run(session: &Session, texts: &[&str]) -> Run {
+        let run = session.target(next_run().unwrap(), Some(0));
+        let machine = lock(&session.machine);
+        let mut state = lock(&session.state);
+        state.busy = Some(run.id);
+        state.handle = Some(run.handle.clone());
+        for (index, text) in texts.iter().enumerate() {
+            machine.queue.push(text).unwrap();
+            let mut pending = prompt(index as u64 + 1, text);
+            pending.receipt.run = run.id;
+            state.queued.push_back(pending);
+        }
+        run
+    }
+    fn finish_run(
+        session: &Session,
+        run: &mut Run,
+        recorded: bool,
+        outcome: Option<Outcome>,
+        error: Option<&str>,
+    ) -> Option<String> {
+        let end = Finished {
+            run: run.id,
+            recorded,
+            done: None,
+            diagnostic: None,
+            outcome,
+            error: error.map(str::to_owned),
+            log_end: Some(0),
+            sequence: 0,
+        };
+        session.finish(run, end, &mut None)
+    }
     fn config_at(path: &std::path::Path, endpoint: &str) -> Config {
         let config_path = path.join("config.json");
         test_support::write(
@@ -1559,6 +1649,585 @@ mod tests {
             thread::yield_now();
         }
     }
+    #[test]
+    fn send_now_restarts_all_input_fifo_with_fresh_control_and_live_parent_work() {
+        for outcome in [None, Some(Outcome::Completed)] {
+            let tmp = tempdir();
+            let session = Session::new(
+                tmp.path().join("session"),
+                tmp.path().join("sessions"),
+                Clock::test(None),
+            );
+            let mut run = queued_run(&session, &["one", "two", "three"]);
+            let old = run.id;
+            let stale = run.handle.clone();
+            let receipts: Vec<_> = lock(&session.state)
+                .queued
+                .iter()
+                .map(|p| p.receipt.clone())
+                .collect();
+            let work = Work::new();
+            let ended = Arc::new(AtomicU64::new(0));
+            let notify = ended.clone();
+            let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
+            lock(&session.machine).pin = Some(Pin {
+                work: work.clone(),
+                link: Link {
+                    parent: None,
+                    label: "child".into(),
+                    flag: Arc::new(crate::cancel::Flag::new(false)),
+                },
+                on_end: Arc::new(move || {
+                    notify.fetch_add(1, Ordering::Relaxed);
+                }),
+            });
+            assert!(session.send_now(old));
+            assert!(!session.send_now(old), "intent cannot be accepted twice");
+            assert!(stale.stopped());
+            assert_eq!(lock(&session.machine).queue.claim(), None);
+            let error = outcome.is_none().then_some("Cancelled");
+            let next = finish_run(&session, &mut run, true, outcome, error);
+            assert_eq!(next.as_deref(), Some("one"));
+            assert_ne!(run.id, old);
+            assert!(
+                work.running(),
+                "interruption must not finish the parent's work"
+            );
+            assert_eq!(ended.load(Ordering::Relaxed), 0);
+            assert!(!session.send_now(old));
+            assert!(!session.stop(old));
+            stale.stop();
+            assert!(
+                !run.handle.stopped(),
+                "old controls cannot cancel the successor"
+            );
+            {
+                let machine = lock(&session.machine);
+                assert!(Arc::ptr_eq(machine.servers.as_ref().unwrap(), &servers));
+                assert_eq!(machine.queue.claim().as_deref(), Some("two"));
+                // take/reset is also exercised on the next finish after an
+                // unfinished claim; admission metadata owns recovery.
+                let state = lock(&session.state);
+                assert_eq!(state.send_now, None);
+                let pending: Vec<_> = state
+                    .initial
+                    .iter()
+                    .chain(state.queued.iter())
+                    .map(|p| p.receipt.clone())
+                    .collect();
+                assert_eq!(pending, receipts);
+            }
+            assert_eq!(
+                finish_run(&session, &mut run, true, None, Some("Cancelled")),
+                None
+            );
+            assert_eq!(ended.load(Ordering::Relaxed), 1);
+            assert!(!work.running());
+            let state = lock(&session.state);
+            assert_eq!(
+                state
+                    .returned
+                    .iter()
+                    .map(|p| p.prompt.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["one", "two", "three"]
+            );
+        }
+    }
+
+    #[test]
+    fn send_now_preserves_pending_initial_fifo_identity_and_parent_delivery_cutoff() {
+        for (parent, outcome) in [
+            (false, None),
+            (true, None),
+            (false, Some(Outcome::Completed)),
+            (true, Some(Outcome::Completed)),
+        ] {
+            let tmp = tempdir();
+            let session = Session::new(
+                tmp.path().join("session"),
+                tmp.path().join("sessions"),
+                Clock::test(None),
+            );
+            let mut run = queued_run(&session, &["original initial", "queued two"]);
+            let _idle_on_panic = SyntheticIdleOnPanic(&session);
+            let mut initial = prompt(run.id, "original initial");
+            initial.receipt.run = run.id;
+            initial.receipt.queued = false;
+            initial.parent = parent;
+            initial.receipt.client = if parent { "parent" } else { "view" }.into();
+            let receipt = initial.receipt.clone();
+            let queued: Vec<_> = lock(&session.state)
+                .queued
+                .iter()
+                .map(|prompt| prompt.receipt.clone())
+                .collect();
+            let work = Work::new();
+            let ended = Arc::new(AtomicU64::new(0));
+            let notify = ended.clone();
+            let link = Link {
+                parent: None,
+                label: "child".into(),
+                flag: Arc::new(crate::cancel::Flag::new(false)),
+            };
+            lock(&session.machine).pin = Some(Pin {
+                work: work.clone(),
+                link: link.clone(),
+                on_end: Arc::new(move || {
+                    notify.fetch_add(1, Ordering::Relaxed);
+                }),
+            });
+            {
+                let mut state = lock(&session.state);
+                state.initial = Some(initial);
+                state.work = Some(work.clone());
+                state.link = Some(link);
+                state.pinned = true;
+            }
+            assert!(
+                session.send_now(run.id),
+                "an ordinary pending initial is eligible"
+            );
+            let previous = run.id;
+            let next = finish_run(
+                &session,
+                &mut run,
+                true,
+                outcome,
+                outcome.is_none().then_some("Cancelled"),
+            );
+            assert_eq!(next.as_deref(), Some("original initial"));
+            assert_ne!(run.id, previous);
+            assert!(work.running());
+            assert_eq!(work.parent_end(), None);
+            assert_eq!(ended.load(Ordering::Relaxed), 0);
+            {
+                let state = lock(&session.state);
+                let initial = state.initial.as_ref().unwrap();
+                assert_eq!(initial.receipt, receipt);
+                assert_eq!(initial.parent, parent);
+                assert_eq!(
+                    state
+                        .queued
+                        .iter()
+                        .map(|prompt| prompt.receipt.clone())
+                        .collect::<Vec<_>>(),
+                    queued
+                );
+                assert_eq!(state.restarted, Some(run.id));
+            }
+            assert!(
+                !session.send_now(run.id),
+                "double Enter must not cancel undelivered initial"
+            );
+            assert!(!run.handle.stopped());
+            let queue = lock(&session.machine).queue.clone();
+            assert!(
+                queue.take_deferred(),
+                "forced follow-up skips pre-prompt compaction once"
+            );
+            assert!(!queue.take_deferred());
+            fs::create_dir(&session.path).unwrap();
+            for (index, text) in ["original initial", "original initial", "queued two"]
+                .into_iter()
+                .enumerate()
+            {
+                if index != 0 {
+                    assert_eq!(queue.claim().as_deref(), Some(text));
+                }
+                let bytes = 13 * (index + 1);
+                fs::write(session.path.join(LOG), vec![b'x'; bytes]).unwrap();
+                lock(&session.state)
+                    .event(
+                        Event::Record(Record::Message {
+                            message: Message::text(Role::User, text.into()),
+                        }),
+                        &session.path,
+                    )
+                    .unwrap();
+                if index != 0 {
+                    queue.pop();
+                }
+                assert_eq!(
+                    work.parent_end(),
+                    parent.then_some(13),
+                    "only the preserved parent's first delivery publishes its exact cutoff"
+                );
+            }
+            assert_eq!(
+                finish_run(&session, &mut run, true, Some(Outcome::Completed), None),
+                None
+            );
+            assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
+            assert_eq!(ended.load(Ordering::Relaxed), 1);
+            let state = lock(&session.state);
+            assert!(state.initial.is_none());
+            assert!(state.queued.is_empty());
+            assert!(state.returned.is_empty());
+            assert_eq!(state.restarted, None);
+            assert!(!queue.take_deferred());
+        }
+    }
+
+    #[test]
+    fn failed_forced_followup_setup_returns_only_view_input_not_parent_initial() {
+        for parent in [false, true] {
+            let tmp = tempdir();
+            let session = Session::new(
+                tmp.path().join("session"),
+                tmp.path().join("sessions"),
+                Clock::test(None),
+            );
+            session.attach("view", None).unwrap();
+            let mut run = queued_run(&session, &["queued one", "queued two"]);
+            let _idle_on_panic = SyntheticIdleOnPanic(&session);
+            let mut initial = prompt(run.id, "original initial");
+            initial.receipt.run = run.id;
+            initial.receipt.queued = false;
+            initial.parent = parent;
+            initial.receipt.client = if parent { "parent" } else { "view" }.into();
+            lock(&session.state).initial = Some(initial);
+            assert!(session.send_now(run.id));
+            // Fail next-run tail preparation without touching the shared
+            // run counter or introducing a global test fault hook.
+            fs::write(&session.path, b"not a session directory").unwrap();
+            assert!(session::complete_end(&session.path).is_err());
+            let next = finish_run(&session, &mut run, true, None, Some("Cancelled"));
+            if next.is_some() {
+                session.stop(run.id);
+                assert_eq!(
+                    finish_run(&session, &mut run, false, None, Some("Cancelled")),
+                    None
+                );
+            }
+            assert_eq!(next, None);
+            let update = session.poll("view", None, 0, 0).unwrap();
+            let texts: Vec<_> = update
+                .returned
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect();
+            let expected = if parent {
+                vec!["queued one", "queued two"]
+            } else {
+                vec!["original initial", "queued one", "queued two"]
+            };
+            assert_eq!(texts, expected);
+            assert!(
+                update
+                    .returned
+                    .iter()
+                    .all(|prompt| prompt.receipt.client != "parent")
+            );
+            assert_eq!(update.busy, None);
+            assert_eq!(lock(&session.state).restarted, None);
+            assert!(!lock(&session.machine).queue.take_deferred());
+        }
+    }
+
+    #[test]
+    fn ordinary_completed_followup_never_retries_parent_initial_or_defers_compaction() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        let mut run = queued_run(&session, &["queued input"]);
+        let _idle_on_panic = SyntheticIdleOnPanic(&session);
+        let mut initial = prompt(run.id, "undelivered parent initial");
+        initial.receipt.client = "parent".into();
+        initial.receipt.run = run.id;
+        initial.receipt.queued = false;
+        initial.parent = true;
+        {
+            let mut state = lock(&session.state);
+            state.initial = Some(initial);
+            state.restarted = Some(run.id);
+        }
+        let queue = lock(&session.machine).queue.clone();
+        queue.defer_compaction();
+        let next = finish_run(&session, &mut run, true, Some(Outcome::Completed), None);
+        assert_eq!(next.as_deref(), Some("queued input"));
+        assert_eq!(lock(&session.state).restarted, None);
+        assert!(!queue.take_deferred());
+        assert!(!lock(&session.state).initial.as_ref().unwrap().parent);
+        assert_eq!(
+            finish_run(&session, &mut run, false, None, Some("Cancelled")),
+            None
+        );
+        let state = lock(&session.state);
+        assert_eq!(state.returned.len(), 1);
+        assert_eq!(state.returned[0].prompt.text, "queued input");
+    }
+
+    #[test]
+    fn send_now_refuses_empty_restarted_initial_stale_and_already_delivering_runs() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        let mut run = queued_run(&session, &[]);
+        assert!(!session.send_now(run.id));
+        {
+            let machine = lock(&session.machine);
+            machine.queue.push("waiting").unwrap();
+            lock(&session.state).queued.push_back(prompt(1, "waiting"));
+        }
+        assert!(!session.send_now(run.id + 1));
+        for parent in [false, true] {
+            let mut initial = prompt(2, "initial still undelivered");
+            initial.parent = parent;
+            {
+                let mut state = lock(&session.state);
+                state.initial = Some(initial);
+                state.restarted = Some(run.id);
+            }
+            assert!(!session.send_now(run.id));
+            let mut state = lock(&session.state);
+            state.initial = None;
+            state.restarted = None;
+        }
+        let queue = lock(&session.machine).queue.clone();
+        assert_eq!(queue.claim().as_deref(), Some("waiting"));
+        assert!(!session.send_now(run.id));
+        assert!(
+            !run.handle.stopped(),
+            "already delivering is a harmless no-op"
+        );
+        assert_eq!(lock(&session.state).send_now, None);
+        assert_eq!(
+            finish_run(&session, &mut run, false, None, Some("Cancelled")),
+            None
+        );
+        assert!(!session.send_now(run.id), "idle is not a force-send target");
+        queue.push("next run").unwrap();
+        assert!(
+            queue.close_for_send(),
+            "finish must reopen an unfinished claim"
+        );
+        assert_eq!(queue.take(), ["next run"]);
+    }
+
+    #[test]
+    fn send_now_refuses_stopped_shutdown_cancelled_parent_or_existing_intent() {
+        for reason in [
+            "stopped",
+            "shutdown",
+            "parent-link",
+            "parent-work",
+            "intent",
+            "no-handle",
+        ] {
+            let tmp = tempdir();
+            let session = Session::new(
+                tmp.path().join("session"),
+                tmp.path().join("sessions"),
+                Clock::test(None),
+            );
+            let mut run = queued_run(&session, &["waiting"]);
+            let work = Work::new();
+            let parent = Arc::new(crate::cancel::Flag::new(false));
+            lock(&session.machine).pin = Some(Pin {
+                work: work.clone(),
+                link: Link {
+                    parent: None,
+                    label: "child".into(),
+                    flag: parent.clone(),
+                },
+                on_end: Arc::new(|| {}),
+            });
+            match reason {
+                "stopped" => run.handle.stop(),
+                "shutdown" => session.interrupt(),
+                "parent-link" => parent.store(true, Ordering::Release),
+                "parent-work" => work.stop(),
+                "intent" => lock(&session.state).send_now = Some(run.id),
+                "no-handle" => lock(&session.state).handle = None,
+                _ => unreachable!(),
+            }
+            assert!(!session.send_now(run.id), "{reason}");
+            assert_eq!(
+                lock(&session.machine).queue.claim().as_deref(),
+                Some("waiting"),
+                "a refusal must not close the queue: {reason}"
+            );
+            assert_eq!(
+                run.handle.stopped(),
+                matches!(reason, "stopped" | "shutdown")
+            );
+            assert_eq!(
+                finish_run(&session, &mut run, false, None, Some("Cancelled")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn registry_send_now_is_session_local_and_cancels_only_captured_descendant_work() {
+        let tmp = tempdir();
+        let registry = Registry::new(None, Clock::test(None), true).unwrap();
+        let root = registry.session(&tmp.path().join("root")).unwrap();
+        let child = registry.session(&tmp.path().join("child")).unwrap();
+        let grand = registry.session(&tmp.path().join("grand")).unwrap();
+        let other = registry.session(&tmp.path().join("other")).unwrap();
+        let mut root_run = queued_run(&root, &["root waiting"]);
+        let mut child_run = queued_run(&child, &["child waiting"]);
+        let mut grand_run = queued_run(&grand, &["grand waiting"]);
+        let mut other_run = queued_run(&other, &["independent waiting"]);
+        let mut works = Vec::new();
+        for (owner, parent, parent_run) in
+            [(&child, &root, root_run.id), (&grand, &child, child_run.id)]
+        {
+            let work = Work::new();
+            let link = Link {
+                parent: Some(Parent {
+                    path: parent.path.clone(),
+                    run: parent_run,
+                }),
+                label: "linked".into(),
+                flag: Arc::new(crate::cancel::Flag::new(false)),
+            };
+            lock(&owner.machine).pin = Some(Pin {
+                work: work.clone(),
+                link: link.clone(),
+                on_end: Arc::new(|| {}),
+            });
+            let mut state = lock(&owner.state);
+            state.work = Some(work.clone());
+            state.link = Some(link);
+            works.push(work);
+        }
+        assert!(
+            !registry.send_now(&root, child_run.id),
+            "must not use child target routing"
+        );
+        assert!(!child_run.handle.stopped());
+        assert!(works.iter().all(|work| !work.flag.load(Ordering::Acquire)));
+        assert!(registry.send_now(&root, root_run.id));
+        assert!(works.iter().all(|work| work.flag.load(Ordering::Acquire)));
+        registry.maintain();
+        assert!(child_run.handle.stopped());
+        assert!(grand_run.handle.stopped());
+        assert!(!other_run.handle.stopped());
+        for (owner, run) in [
+            (&root, &mut root_run),
+            (&child, &mut child_run),
+            (&grand, &mut grand_run),
+            (&other, &mut other_run),
+        ] {
+            assert_eq!(finish_run(owner, run, false, None, Some("Cancelled")), None);
+        }
+    }
+
+    #[test]
+    fn send_now_never_restarts_after_stop_shutdown_parent_cancel_failure_or_panic() {
+        for reason in [
+            "stop",
+            "stop-completed",
+            "shutdown",
+            "shutdown-completed",
+            "parent-link",
+            "parent-work",
+            "failure",
+            "panic",
+            "unrecorded",
+            "approval",
+        ] {
+            let tmp = tempdir();
+            let session = Session::new(
+                tmp.path().join("session"),
+                tmp.path().join("sessions"),
+                Clock::test(None),
+            );
+            let mut run = queued_run(&session, &["one", "two"]);
+            let work = Work::new();
+            let parent = Arc::new(crate::cancel::Flag::new(false));
+            lock(&session.machine).pin = Some(Pin {
+                work: work.clone(),
+                link: Link {
+                    parent: None,
+                    label: "child".into(),
+                    flag: parent.clone(),
+                },
+                on_end: Arc::new(|| {}),
+            });
+            assert!(session.send_now(run.id), "{reason}");
+            let mut recorded = true;
+            let mut outcome = None;
+            let mut error = Some("Cancelled");
+            match reason {
+                "stop" | "stop-completed" => {
+                    assert!(
+                        session.stop(run.id),
+                        "Ctrl-C overrides an already stopped handle"
+                    );
+                    assert_eq!(lock(&session.state).send_now, None);
+                    assert!(
+                        !session.stop(run.id),
+                        "repeated ordinary stop remains a no-op"
+                    );
+                }
+                "shutdown" | "shutdown-completed" => session.interrupt(),
+                "parent-link" => parent.store(true, Ordering::Release),
+                "parent-work" => work.stop(),
+                "failure" => error = Some("SyntheticFailure"),
+                "panic" => {
+                    recorded = false;
+                    error = Some("RuntimeEngineFailed");
+                }
+                "unrecorded" => recorded = false,
+                "approval" => {
+                    outcome = Some(Outcome::ApprovalRequired);
+                    error = None;
+                }
+                _ => unreachable!(),
+            }
+            if reason.ends_with("-completed") {
+                outcome = Some(Outcome::Completed);
+                error = None;
+            }
+            lock(&session.machine).queue.defer_compaction();
+            let next = finish_run(&session, &mut run, recorded, outcome, error);
+            // Keep a regression bounded even if it accidentally starts a
+            // synthetic follow-up which has no worker to finish it.
+            if next.is_some() {
+                session.stop(run.id);
+                assert_eq!(
+                    finish_run(&session, &mut run, false, None, Some("Cancelled")),
+                    None
+                );
+            }
+            assert_eq!(next, None, "{reason}");
+            let state = lock(&session.state);
+            assert_eq!(state.busy, None, "{reason}");
+            assert_eq!(state.send_now, None, "{reason}");
+            assert_eq!(
+                state
+                    .returned
+                    .iter()
+                    .map(|p| p.prompt.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["one", "two"],
+                "{reason}"
+            );
+            if reason == "failure" || reason == "panic" {
+                assert_eq!(state.finished[0].error.as_deref(), error);
+            }
+            drop(state);
+            let queue = lock(&session.machine).queue.clone();
+            assert!(
+                !queue.take_deferred(),
+                "finish must clear deferral: {reason}"
+            );
+            queue.push("reopened").unwrap();
+            assert!(queue.close_for_send(), "{reason}");
+            assert_eq!(queue.take(), ["reopened"]);
+        }
+    }
+
     #[test]
     fn contended_admission_does_not_block_maintenance_retirement_or_published_poll() {
         let tmp = tempdir();
