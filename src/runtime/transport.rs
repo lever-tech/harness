@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const SOCKET: &str = "runtime.sock";
 const LOCK: &str = "runtime.lock";
 const FRAME: usize = 8 * 1024 * 1024;
@@ -1061,6 +1061,9 @@ fn handle(
                         Action::Stop { run } => {
                             Ok(Reply::Changed(shared.registry.stop(&view.session, run)))
                         }
+                        Action::SendNow { run } => {
+                            Ok(Reply::Changed(shared.registry.send_now(&view.session, run)))
+                        }
                         Action::Open { .. } => unreachable!("handled above"),
                     },
                 },
@@ -1885,6 +1888,147 @@ mod tests {
         }
         join.join().unwrap().unwrap();
     }
+    #[test]
+    fn send_now_interrupts_responses_and_approvals_and_restarts_fifo_over_transport() {
+        for approval in [false, true] {
+            let tmp = tempdir();
+            let (arrived, arrival) = mpsc::sync_channel(2);
+            let (release, released) = mpsc::sync_channel(1);
+            let peer = Peer::serve(2, move |index, stream| {
+                if index == 0 {
+                    if approval {
+                        stream
+                            .write_all(&response(&chat(Some(json!([call(
+                                0,
+                                "cancelled-ask",
+                                "printf never-executed"
+                            )])))))
+                            .unwrap();
+                    } else {
+                        // No final event, EOF, or natural completion: only
+                        // cancellation permits the next request.
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\n\r\n").unwrap();
+                    }
+                    arrived.send(index).unwrap();
+                    test_support::until_closed(stream, || {});
+                } else {
+                    arrived.send(index).unwrap();
+                    released.recv_timeout(HANG).unwrap();
+                    stream.write_all(&response(&chat(None))).unwrap();
+                }
+            });
+            let config_path = tmp.path().join("config.json");
+            test_support::write(
+                &config_path,
+                test_support::config(json!({
+                    "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
+                    "cwd":tmp.path(), "command_descriptions":false,
+                })),
+            );
+            let mut cfg = Config::load(&config_path, None).unwrap();
+            cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+            let sessions = tmp.path().join("sessions");
+            file::create_dir(&sessions).unwrap();
+            let path = sessions.join("one");
+            let root = tmp.path().to_owned();
+            let (ready, receive) = mpsc::sync_channel(1);
+            let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
+            receive.recv_timeout(HANG).unwrap();
+            let mut client =
+                Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+            assert!(!client.send_now(0).unwrap());
+            let first = client.submit("initial", Some(0)).unwrap();
+            assert_eq!(arrival.recv_timeout(HANG).unwrap(), 0);
+            assert!(
+                !client.send_now(first.run).unwrap(),
+                "empty queue must not interrupt"
+            );
+            if approval {
+                let clock = Clock::default();
+                let end = clock.now() + HANG;
+                loop {
+                    if !client.poll().unwrap().questions.is_empty() {
+                        break;
+                    }
+                    assert!(clock.now() < end, "approval was not published");
+                    thread::yield_now();
+                }
+            }
+            cfg.profile.model = "next-idle-only".into();
+            client.configure(&cfg).unwrap();
+            let one = client.submit("queued one\nfull text", None).unwrap();
+            let two = client.submit("queued two", None).unwrap();
+            assert!(one.queued && two.queued);
+            assert!(!client.send_now(first.run + 1).unwrap());
+            // Accepted follow-up work must not reload the mutable config or use
+            // the queueing view's next launch instead of the original one.
+            fs::write(config_path, b"invalid configuration").unwrap();
+            assert!(client.send_now(first.run).unwrap());
+            assert_eq!(arrival.recv_timeout(HANG).unwrap(), 1);
+            let restarted = client.poll().unwrap();
+            let next = restarted
+                .busy
+                .expect("follow-up is waiting for its response");
+            assert_ne!(next, first.run);
+            assert!(restarted.returned.is_empty());
+            assert!(
+                restarted.questions.is_empty(),
+                "stop must resolve pending approvals"
+            );
+            assert!(
+                restarted.pending.is_empty(),
+                "all queued input enters the next request"
+            );
+            assert_eq!(restarted.finished.len(), 1);
+            assert_eq!(restarted.finished[0].error.as_deref(), Some("Cancelled"));
+            assert!(restarted.finished[0].recorded);
+            assert!(
+                !client.send_now(first.run).unwrap(),
+                "stale force-send cannot retarget"
+            );
+            assert!(
+                !client.stop(first.run).unwrap(),
+                "stale stop cannot retarget"
+            );
+            release.send(()).unwrap();
+            let clock = Clock::default();
+            let end = clock.now() + HANG;
+            loop {
+                let update = client.poll().unwrap();
+                if update.busy.is_none() {
+                    // The preceding poll already advanced past the cancelled
+                    // run; only the fresh completion is delivered here.
+                    assert_eq!(update.finished.len(), 1);
+                    assert_eq!(update.finished[0].run, next);
+                    assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
+                    assert!(update.finished[0].recorded);
+                    assert!(update.returned.is_empty());
+                    break;
+                }
+                assert!(clock.now() < end, "forced follow-up did not finish");
+                thread::yield_now();
+            }
+            drop(client);
+            while tmp.path().join(SOCKET).exists() {
+                assert!(clock.now() < end, "send-now authority did not exit");
+                thread::yield_now();
+            }
+            join.join().unwrap().unwrap();
+            let requests = peer.finish();
+            assert_eq!(requests.len(), 2);
+            let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(body["model"], "synthetic");
+            let users: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .map(|message| message["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(users, ["initial", "queued one\nfull text", "queued two"]);
+        }
+    }
+
     #[test]
     fn two_independent_views_share_approval_queue_disconnect_and_first_answer() {
         let tmp = tempdir();

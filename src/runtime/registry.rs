@@ -345,6 +345,25 @@ impl Registry {
         self.target(session, run)
             .is_some_and(|target| self.accepting(&target, run) && target.answer(run, id, approval))
     }
+    pub fn send_now(&self, session: &Arc<Session>, run: u64) -> bool {
+        // Unlike approval/stop routing, this action belongs only to the
+        // attached session, never a descendant whose run happened to match.
+        if session.busy() != Some(run) {
+            return false;
+        }
+        let linked: Vec<_> = self
+            .descendants(session, run)
+            .into_iter()
+            .filter_map(|(child, _)| child.active_work())
+            .collect();
+        if !session.send_now(run) {
+            return false;
+        }
+        for work in linked {
+            work.stop();
+        }
+        true
+    }
     pub fn stop(&self, session: &Arc<Session>, run: u64) -> bool {
         let Some(target) = self.target(session, run) else {
             return false;
