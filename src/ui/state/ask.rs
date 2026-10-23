@@ -107,6 +107,22 @@ impl State {
     /// pasted text included, restarts the guard. After `Answer`, the caller
     /// must `show` the next question once the authority call returns.
     pub fn answer(&mut self, input: &Input, now: Instant) -> Action {
+        // Empty send cancels this approval along with the run; it never
+        // answers yes or skips the approval gate for the next request.
+        if let Input::Key(key) = input
+            && !self.asking.is_empty()
+            && self.confirm.is_none()
+            && self.pick.is_none()
+            && self.prompt.text.trim().is_empty()
+            && !self.pending.is_empty()
+            && self
+                .keys
+                .chain(*key)
+                .iter()
+                .any(|entry| !entry.twice && entry.bound == Bound::PromptSend)
+        {
+            return Action::SendNow;
+        }
         let Some(ask) = self.asking.front_mut() else {
             return Action::None;
         };

@@ -272,6 +272,24 @@ impl Worker {
         }
         Ok(())
     }
+    /// Force delivery only to the run rendered by the foreground. Unlike a
+    /// plain stop, this permits the authority's explicitly requested follow-up.
+    pub(super) fn send_now(&self) -> Result<bool> {
+        let Some(run) = self.observed else {
+            return Ok(false);
+        };
+        let accepted = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send_now(run)?;
+        if accepted {
+            // Ignore buffered approvals from the interrupted run. Observing
+            // the successor clears this before its approvals are published.
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+        Ok(accepted)
+    }
     pub(super) fn stop(&self) {
         let client = self.client.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = self.run()

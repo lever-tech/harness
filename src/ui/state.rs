@@ -40,6 +40,8 @@ const RESUMING: &str = "resumed after the compaction";
 pub enum Action {
     None,
     Send(String),
+    /// Interrupt this run and immediately send its queued prompts.
+    SendNow,
     Run(Command),
     /// List the choices for `:NAME`'s argument, filtered by the text.
     Pick(&'static str, String),
@@ -414,8 +416,14 @@ impl State {
             }
             Bound::ListFill if listed => self.take_pick(false),
             Bound::PromptSend => {
+                let send_now =
+                    !listed && self.prompt.text.trim().is_empty() && !self.pending.is_empty();
                 self.pick = None;
-                self.submit()
+                if send_now {
+                    Action::SendNow
+                } else {
+                    self.submit()
+                }
             }
             Bound::PromptComplete if !listed && command => self.complete(),
             Bound::PromptComplete
@@ -928,6 +936,13 @@ impl State {
         }
         if self.meta.http {
             parts.push((1, Style::Accent, "HTTP allowed".into()));
+        }
+        if !self.pending.is_empty() && self.prompt.text.trim().is_empty() && self.pick.is_none() {
+            parts.push((
+                2,
+                Style::Secondary,
+                "enter interrupts and sends queued".into(),
+            ));
         }
         loop {
             let used: usize = parts.iter().map(|(_, _, part)| columns(part) + 3).sum();
@@ -1461,6 +1476,60 @@ mod tests {
         assert_eq!(ui.prompt.text, "");
         assert_eq!(control(&mut ui, 'c'), Action::Quit);
         assert_eq!(control(&mut ui, 'd'), Action::Quit);
+    }
+
+    #[test]
+    fn empty_send_interrupts_only_when_input_is_queued() {
+        let mut ui = state();
+        assert_eq!(press(&mut ui, "\r"), Action::None);
+        ui.queued("one");
+        ui.queued("two");
+        assert_eq!(press(&mut ui, "\r"), Action::SendNow);
+        assert_eq!(ui.pending, ["one", "two"], "the authority owns delivery");
+        ui.prompt.set(" \t".into());
+        assert_eq!(press(&mut ui, "\r"), Action::SendNow);
+        assert_eq!(ui.prompt.text, " \t", "keep an unsent whitespace draft");
+        ui.prompt.set("another".into());
+        assert_eq!(press(&mut ui, "\r"), Action::Send("another".into()));
+        ui.pending(Vec::new());
+        assert_eq!(press(&mut ui, "\r"), Action::None);
+    }
+
+    #[test]
+    fn empty_send_interrupts_an_approval_without_answering_it() {
+        let mut ui = state();
+        let now = Instant::now();
+        ui.ask(
+            &Request::Shell(ShellCall {
+                tool_call_id: "one".into(),
+                command: "true".into(),
+                description: String::new(),
+                cwd: "/fixture".into(),
+                environment: environment(&["/bin/sh", "-c"]),
+                timeout_s: 1,
+                input: None,
+                output: None,
+                view: false,
+            }),
+            None,
+            WHY,
+            now,
+        );
+        ui.queued("follow-up");
+        assert_eq!(
+            ui.answer(&Input::Key(Key::new(Code::Enter)), now),
+            Action::SendNow
+        );
+        assert!(
+            ui.asking(),
+            "only the authority closes the unanswered approval"
+        );
+        assert_eq!(ui.pending, ["follow-up"]);
+        ui.pending(Vec::new());
+        assert_eq!(
+            ui.answer(&Input::Key(Key::new(Code::Enter)), now),
+            Action::None
+        );
     }
 
     #[test]
