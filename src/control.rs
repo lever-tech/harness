@@ -1,27 +1,20 @@
-//! One in-process turn owner beneath the shared session authority. Output
-//! callbacks publish to that authority without waiting for a view. This module
-//! neither discovers owners nor exposes a control transport or approval deadline.
+//! Run-specific cancellation and approval waiting beneath the session worker.
+//! Callbacks publish without waiting for a view; no thread or transport lives here.
 use crate::{
     cancel::{self, Flag},
-    clock::Clock,
-    config::Config,
     error::{Error, Result},
-    mcp, policy,
-    queue::Queue,
-    session,
-    turn::{self, Event, Request, Sink},
+    policy,
+    turn::Request,
 };
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Per-owner pending-waiter cap. Runtime owners additionally share one
@@ -35,57 +28,22 @@ static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(0);
 // Each notice is transferred once; keep the concrete adapter payloads inline.
 #[allow(clippy::large_enum_variant)]
 pub enum Notice {
-    Event(Event),
     Approval {
         id: u64,
         request: Request,
         child: Option<String>,
         why: String,
-        reply: SyncSender<policy::Approval>,
     },
     /// An approval is no longer answerable. Best effort, after its question
     /// callback returns, even if cancellation raced with publishing it.
-    Resolved {
-        id: u64,
-    },
-    Finished(Finished),
+    Resolved { id: u64 },
 }
 
-/// Reported only after `turn::run` releases the session writer lock.
-pub struct Finished {
-    pub result: Result<session::Outcome>,
-    pub seen: Option<u64>,
-    /// The captured `Record::Done`, never sent as an earlier Event notice.
-    pub done: Option<Event>,
-}
-
-/// Called without control locks. The adapter owns delivery and backpressure;
-/// dropping its receiver before dropping Owned must release blocked callbacks.
-/// Resolved can run synchronously from handle operations, owner drop or unwind
-/// cleanup. It must allow reentrancy and never block on its caller's consumer
-/// or acquire a lock the caller holds. Other notices run on engine threads.
+/// Called without control locks. The adapter owns delivery and backpressure.
+/// Resolved can run synchronously from handle operations or unwind cleanup.
+/// It must allow reentrancy and never wait on its caller's consumer or acquire
+/// a lock the caller holds. Other notices run on the session worker.
 pub type Output = dyn Fn(Notice) -> Result<()> + Send + Sync;
-
-pub struct Start {
-    pub cfg: Config,
-    pub path: PathBuf,
-    pub sessions: Option<PathBuf>,
-    pub origin: Option<session::Origin>,
-    pub spawn: Arc<turn::Spawn>,
-    pub interactive: bool,
-    pub seen: Option<u64>,
-    pub name: Option<String>,
-    pub task: turn::Task,
-    pub queue: Arc<Queue>,
-    pub servers: Arc<mcp::Servers>,
-    pub clock: Clock,
-}
-
-pub struct Owned {
-    pub started: Instant,
-    handle: Handle,
-    thread: Option<JoinHandle<()>>,
-}
 
 /// A handle belongs to exactly one run. Keeping it cannot retarget a later run.
 #[derive(Clone)]
@@ -103,9 +61,6 @@ struct Waiting {
     entries: BTreeMap<u64, Pending>,
 }
 struct Pending {
-    // Retain the receiver, not a sender: dropping the authority's reply
-    // closes the request. Handle answers are arbitrated against that channel.
-    reply: Receiver<policy::Approval>,
     result: SyncSender<Result<policy::Approval>>,
     publication: Arc<Publication>,
 }
@@ -121,96 +76,17 @@ struct ApprovalWait {
     publication: Arc<Publication>,
     result: Receiver<Result<policy::Approval>>,
 }
-/// Close pending approvals even if the engine or adapter unwinds.
-struct Cleanup(Handle);
-
-impl Owned {
-    pub fn start(start: Start, output: Arc<Output>) -> Result<Self> {
-        let started = start.clock.now();
-        let handle = Handle::new(&output);
-        let running = handle.clone();
-        let thread = thread::Builder::new().name("turn".into()).spawn(move || {
-            let cleanup = Cleanup(running.clone());
-            let Start {
-                cfg,
-                path,
-                sessions,
-                origin,
-                spawn,
-                interactive,
-                mut seen,
-                name,
-                task,
-                queue,
-                servers,
-                clock,
-            } = start;
-            let mut done = None;
-            let mut emit = |event| {
-                if matches!(&event, Event::Record(session::Record::Done { .. })) {
-                    done = Some(event);
-                    Ok(())
-                } else {
-                    output(Notice::Event(event))
-                }
-            };
-            let mut approve = |request: &Request, why: &str| {
-                running.approve(&output, request, None, why, &running.0.flag)
-            };
-            let result = turn::run(
-                &cfg,
-                &task,
-                &path,
-                name.as_deref(),
-                &mut Sink {
-                    origin,
-                    spawn,
-                    emit: &mut emit,
-                    approve: interactive.then_some(&mut approve as &mut turn::Approve),
-
-                    queued: Some(&queue),
-                    servers: &servers,
-                    sessions: sessions.as_deref(),
-                    seen: seen.as_mut(),
-                },
-                &running.0.flag,
-                &clock,
-            );
-            cleanup.0.close();
-            let _ = output(Notice::Finished(Finished { result, seen, done }));
-        })?;
-        Ok(Self {
-            started,
-            handle,
-            thread: Some(thread),
-        })
-    }
-
-    /// Maintenance may join only after this says the worker has returned.
-    pub fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
-    pub fn handle(&self) -> Handle {
-        self.handle.clone()
-    }
-}
-impl Drop for Owned {
-    fn drop(&mut self) {
-        self.handle.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 impl Handle {
-    fn new(output: &Arc<Output>) -> Self {
+    pub(crate) fn new(output: &Arc<Output>) -> Self {
         Self(Arc::new(Shared {
             flag: Flag::new(false),
             waiting: Mutex::new(Waiting::default()),
             output: Arc::downgrade(output),
         }))
+    }
+
+    pub(crate) fn flag(&self) -> &Flag {
+        &self.0.flag
     }
 
     pub fn stop(&self) {
@@ -222,30 +98,24 @@ impl Handle {
         self.0.flag.load(Ordering::Relaxed)
     }
 
-    /// First answer wins, including a UI answer already in its reply channel.
-    /// A disconnected UI reply is cancellation, not permission to answer later.
+    /// First answer wins unless the run has already been cancelled.
     pub fn answer(&self, id: u64, choice: policy::Approval) -> bool {
-        let (pending, result, accepted) = {
+        let (pending, accepted) = {
             let mut waiting = self.lock();
             let Some(pending) = waiting.entries.remove(&id) else {
                 return false;
             };
-            let (result, accepted) = if self.stopped() {
-                (Err(Error::new("Cancelled")), false)
-            } else {
-                match pending.reply.try_recv() {
-                    Ok(first) => (Ok(first), false),
-                    Err(TryRecvError::Empty) => (Ok(choice), true),
-                    Err(TryRecvError::Disconnected) => (Err(Error::new("Cancelled")), false),
-                }
-            };
-            (pending, result, accepted)
+            (pending, !self.stopped())
         };
-        pending.finish(result);
+        pending.finish(if accepted {
+            Ok(choice)
+        } else {
+            Err(Error::new("Cancelled"))
+        });
         accepted
     }
 
-    fn approve(
+    pub(crate) fn approve(
         &self,
         output: &Arc<Output>,
         request: &Request,
@@ -254,20 +124,19 @@ impl Handle {
         flag: &Flag,
     ) -> Result<policy::Approval> {
         cancel::check(flag)?;
-        let (wait, reply) = self.register()?;
+        let wait = self.register()?;
         let posted = output(Notice::Approval {
             id: wait.publication.id,
             request: request.clone(),
             child: child.map(str::to_owned),
             why: why.into(),
-            reply,
         });
         wait.publication.mark(1);
         posted?;
         loop {
             cancel::check(&self.0.flag)?;
             cancel::check(flag)?;
-            self.poll(wait.publication.id);
+            // An external flag can change without closing the result channel.
             match wait.result.recv_timeout(POLL) {
                 Ok(result) => {
                     cancel::check(&self.0.flag)?;
@@ -280,7 +149,7 @@ impl Handle {
         }
     }
 
-    fn register(&self) -> Result<(ApprovalWait, SyncSender<policy::Approval>)> {
+    fn register(&self) -> Result<ApprovalWait> {
         let mut waiting = self.lock();
         cancel::check(&self.0.flag)?;
         if waiting.closed {
@@ -295,45 +164,19 @@ impl Handle {
             state: AtomicU8::new(0),
             output: self.0.output.clone(),
         });
-        let (reply, receiver) = mpsc::sync_channel(1);
         let (result, received) = mpsc::sync_channel(1);
         waiting.entries.insert(
             id,
             Pending {
-                reply: receiver,
                 result,
                 publication: Arc::clone(&publication),
             },
         );
-        Ok((
-            ApprovalWait {
-                handle: self.clone(),
-                publication,
-                result: received,
-            },
-            reply,
-        ))
-    }
-
-    /// Poll the UI channel without waiting under the control lock. Handle
-    /// answers and cancellation wake the separate, single-use result channel.
-    fn poll(&self, id: u64) {
-        let ready = {
-            let mut waiting = self.lock();
-            let result = match waiting
-                .entries
-                .get(&id)
-                .map(|pending| pending.reply.try_recv())
-            {
-                Some(Ok(choice)) => Ok(choice),
-                Some(Err(TryRecvError::Disconnected)) => Err(Error::new("Cancelled")),
-                _ => return,
-            };
-            waiting.entries.remove(&id).map(|pending| (pending, result))
-        };
-        if let Some((pending, result)) = ready {
-            pending.finish(result);
-        }
+        Ok(ApprovalWait {
+            handle: self.clone(),
+            publication,
+            result: received,
+        })
     }
 
     fn remove(&self, id: u64) {
@@ -343,7 +186,7 @@ impl Handle {
         }
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let pending = {
             let mut waiting = self.lock();
             waiting.closed = true;
@@ -395,16 +238,11 @@ impl Drop for ApprovalWait {
         self.publication.mark(1);
     }
 }
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{conversation::AgentAction, policy::Approval, test_support::HANG};
+    use crate::{conversation::AgentAction, policy::Approval, test_support::HANG, turn};
+    use std::{sync::mpsc::TryRecvError, thread};
 
     fn request(id: &str) -> Request {
         Request::Agent(turn::AgentCall {
@@ -432,9 +270,9 @@ mod tests {
         let (output, _) = channel();
         let first = Handle::new(&output);
         let second = Handle::new(&output);
-        let (a, _reply_a) = first.register().unwrap();
-        let (b, _reply_b) = first.register().unwrap();
-        let (c, _reply_c) = second.register().unwrap();
+        let a = first.register().unwrap();
+        let b = first.register().unwrap();
+        let c = second.register().unwrap();
         assert!(a.publication.id < b.publication.id);
         assert!(b.publication.id < c.publication.id);
         let next = AtomicU64::new(u64::MAX - 1);
@@ -451,9 +289,9 @@ mod tests {
         let handle = Handle::new(&output);
         let mut pending = Vec::new();
         for count in 1..=PENDING {
-            let (wait, reply) = handle.register().unwrap();
+            let wait = handle.register().unwrap();
             wait.publication.mark(1);
-            pending.push((wait, reply));
+            pending.push(wait);
             assert_eq!(handle.lock().entries.len(), count);
             if count == PENDING - 1 {
                 assert_eq!(count, 64);
@@ -487,7 +325,7 @@ mod tests {
     fn reentrant_answers_are_request_bound_first_only_and_callbacks_hold_no_lock() {
         let slot = Arc::new(Mutex::new(None::<Handle>));
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let previous = Arc::new(Mutex::new(None::<(u64, SyncSender<Approval>)>));
+        let previous = Arc::new(Mutex::new(None::<u64>));
         let (owner, ids, prior) = (
             Arc::clone(&slot),
             Arc::clone(&captured),
@@ -502,7 +340,6 @@ mod tests {
                     request: Request::Agent(call),
                     child,
                     why,
-                    reply,
                 } => {
                     assert_eq!(child.as_deref(), Some("child/nested"));
                     assert_eq!(why, "fixture rule");
@@ -517,15 +354,13 @@ mod tests {
                             input: Some("saved".into()),
                         }
                     );
-                    if let Some((old, stale)) = prior.lock().unwrap().take() {
+                    if let Some(old) = prior.lock().unwrap().take() {
                         assert!(old < id);
                         assert!(!handle.answer(old, Approval::AllowOnce));
-                        assert!(stale.try_send(Approval::AllowOnce).is_err());
                     }
                     assert!(handle.answer(id, Approval::Deny));
                     assert!(!handle.answer(id, Approval::AllowOnce));
-                    assert!(reply.try_send(Approval::AllowOnce).is_err());
-                    *prior.lock().unwrap() = Some((id, reply));
+                    *prior.lock().unwrap() = Some(id);
                     ids.lock().unwrap().push((id, false));
                 }
                 Notice::Resolved { id } => {
@@ -562,21 +397,60 @@ mod tests {
     }
 
     #[test]
-    fn an_already_sent_ui_answer_beats_a_handle_answer() {
+    fn cancellation_after_an_answer_still_refuses_permission() {
+        for child_only in [false, true] {
+            let slot = Arc::new(Mutex::new(None::<Handle>));
+            let flag = Arc::new(Flag::new(false));
+            let (owner, child) = (Arc::clone(&slot), Arc::clone(&flag));
+            let output: Arc<Output> = Arc::new(move |notice| {
+                if let Notice::Approval { id, .. } = notice {
+                    let handle = owner.lock().unwrap().as_ref().unwrap().clone();
+                    assert!(handle.answer(id, Approval::AllowOnce));
+                    if child_only {
+                        child.store(true, Ordering::Relaxed);
+                    } else {
+                        handle.stop();
+                    }
+                    assert!(!handle.answer(id, Approval::AllowOnce));
+                }
+                Ok(())
+            });
+            let handle = Handle::new(&output);
+            *slot.lock().unwrap() = Some(handle.clone());
+            assert_eq!(
+                handle
+                    .approve(&output, &request("answered"), None, "ask", &flag)
+                    .unwrap_err()
+                    .name(),
+                "Cancelled"
+            );
+            assert!(handle.lock().entries.is_empty());
+            assert_eq!(handle.stopped(), !child_only);
+        }
+    }
+
+    #[test]
+    fn handle_answer_survives_resolution_errors() {
         let slot = Arc::new(Mutex::new(None::<Handle>));
         let owner = Arc::clone(&slot);
+        let resolved = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&resolved);
         let output: Arc<Output> = Arc::new(move |notice| {
-            if let Notice::Approval { id, reply, .. } = notice {
-                reply.send(Approval::Deny).unwrap();
-                assert!(
-                    !owner
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .unwrap()
-                        .answer(id, Approval::AllowOnce)
-                );
-                assert!(reply.try_send(Approval::AllowOnce).is_err());
+            match notice {
+                Notice::Approval { id, .. } => {
+                    assert!(
+                        owner
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .answer(id, Approval::Deny)
+                    );
+                }
+                Notice::Resolved { .. } => {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    return Err(Error::new("ResolutionFailed"));
+                }
             }
             Ok(())
         });
@@ -584,32 +458,13 @@ mod tests {
         *slot.lock().unwrap() = Some(handle.clone());
         assert_eq!(
             handle
-                .approve(&output, &request("ui"), None, "ask", &Flag::new(false))
-                .unwrap(),
-            Approval::Deny
-        );
-        assert!(handle.lock().entries.is_empty());
-    }
-
-    #[test]
-    fn the_waiter_takes_a_ui_answer_and_resolution_errors_do_not_mask_it() {
-        let resolved = Arc::new(AtomicU64::new(0));
-        let seen = Arc::clone(&resolved);
-        let output: Arc<Output> = Arc::new(move |notice| {
-            match notice {
-                Notice::Approval { reply, .. } => reply.send(Approval::Deny).unwrap(),
-                Notice::Resolved { .. } => {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                    return Err(Error::new("ResolutionFailed"));
-                }
-                _ => panic!("unexpected notice"),
-            }
-            Ok(())
-        });
-        let handle = Handle::new(&output);
-        assert_eq!(
-            handle
-                .approve(&output, &request("ui-only"), None, "ask", &Flag::new(false))
+                .approve(
+                    &output,
+                    &request("answered"),
+                    None,
+                    "ask",
+                    &Flag::new(false)
+                )
                 .unwrap(),
             Approval::Deny
         );
@@ -621,7 +476,7 @@ mod tests {
     fn concurrent_handle_answers_have_exactly_one_winner() {
         let (output, notices) = channel();
         let handle = Handle::new(&output);
-        let (wait, _reply) = handle.register().unwrap();
+        let wait = handle.register().unwrap();
         wait.publication.mark(1);
         let id = wait.publication.id;
         let ready = Arc::new(std::sync::Barrier::new(8));
@@ -651,35 +506,37 @@ mod tests {
     }
 
     #[test]
-    fn callback_errors_and_ui_disconnect_remove_and_resolve_the_waiter() {
-        for failed in [false, true] {
+    fn callback_errors_remove_and_resolve_even_an_answered_waiter() {
+        for answered in [false, true] {
+            let slot = Arc::new(Mutex::new(None::<Handle>));
             let events = Arc::new(Mutex::new(Vec::new()));
-            let seen = Arc::clone(&events);
-            let output: Arc<Output> = Arc::new(move |notice| {
-                match notice {
-                    Notice::Approval { id, .. } => {
-                        seen.lock().unwrap().push((id, false));
-                        if failed {
-                            return Err(Error::new("OutputFailed"));
-                        }
-                        // Drop the UI sender without answering.
+            let (owner, seen) = (Arc::clone(&slot), Arc::clone(&events));
+            let output: Arc<Output> = Arc::new(move |notice| match notice {
+                Notice::Approval { id, .. } => {
+                    seen.lock().unwrap().push((id, false));
+                    if answered {
+                        assert!(
+                            owner
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .answer(id, Approval::AllowOnce)
+                        );
                     }
-                    Notice::Resolved { id } => {
-                        seen.lock().unwrap().push((id, true));
-                        return Err(Error::new("ResolutionFailed"));
-                    }
-                    _ => panic!("unexpected notice"),
+                    Err(Error::new("OutputFailed"))
                 }
-                Ok(())
+                Notice::Resolved { id } => {
+                    seen.lock().unwrap().push((id, true));
+                    Err(Error::new("ResolutionFailed"))
+                }
             });
             let handle = Handle::new(&output);
+            *slot.lock().unwrap() = Some(handle.clone());
             let error = handle
                 .approve(&output, &request("gone"), None, "ask", &Flag::new(false))
                 .unwrap_err();
-            assert_eq!(
-                error.name(),
-                if failed { "OutputFailed" } else { "Cancelled" }
-            );
+            assert_eq!(error.name(), "OutputFailed");
             assert!(handle.lock().entries.is_empty());
             let events = events.lock().unwrap();
             assert_eq!(
@@ -697,16 +554,14 @@ mod tests {
         let (owner, seen) = (Arc::clone(&slot), Arc::clone(&events));
         let output: Arc<Output> = Arc::new(move |notice| {
             match notice {
-                Notice::Approval { id, reply, .. } => {
+                Notice::Approval { id, .. } => {
                     seen.lock().unwrap().push((id, false));
                     let handle = owner.lock().unwrap().as_ref().unwrap().clone();
                     handle.stop();
                     assert_eq!(seen.lock().unwrap().len(), 1);
                     assert!(!handle.answer(id, Approval::AllowOnce));
-                    assert!(reply.try_send(Approval::AllowOnce).is_err());
                 }
                 Notice::Resolved { id } => seen.lock().unwrap().push((id, true)),
-                _ => panic!("unexpected notice"),
             }
             Ok(())
         });
@@ -746,7 +601,7 @@ mod tests {
                     worker.approve(&output, &request("waiting"), Some("child"), "ask", &child);
                 ended.send(result).unwrap();
             });
-            let Notice::Approval { id, reply, .. } = notices.recv_timeout(HANG).unwrap() else {
+            let Notice::Approval { id, .. } = notices.recv_timeout(HANG).unwrap() else {
                 panic!("expected question");
             };
             assert!(handle.lock().entries.contains_key(&id));
@@ -765,7 +620,6 @@ mod tests {
             );
             assert!(handle.lock().entries.is_empty());
             assert!(!handle.answer(id, Approval::AllowOnce));
-            assert!(reply.try_send(Approval::AllowOnce).is_err());
             assert_eq!(handle.stopped(), !child_only);
         }
     }
@@ -780,7 +634,6 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
                 panic!("resolution panic");
             }
-            _ => panic!("unexpected notice"),
         });
         let handle = Handle::new(&output);
         let panic = catch_unwind(AssertUnwindSafe(|| {
@@ -797,18 +650,26 @@ mod tests {
     fn completion_clears_pending_and_a_stale_handle_cannot_stop_or_answer_the_next_run() {
         let (output, notices) = channel();
         let old = Handle::new(&output);
-        let (pending, reply) = old.register().unwrap();
+        let pending = old.register().unwrap();
         pending.publication.mark(1);
         let old_id = pending.publication.id;
         old.close();
+        assert_eq!(
+            pending
+                .result
+                .recv_timeout(HANG)
+                .unwrap()
+                .unwrap_err()
+                .name(),
+            "Cancelled"
+        );
         assert!(old.lock().entries.is_empty());
         assert!(old.register().is_err());
         assert!(
             matches!(notices.recv_timeout(HANG).unwrap(), Notice::Resolved { id } if id == old_id)
         );
-        assert!(reply.try_send(Approval::AllowOnce).is_err());
         let next = Handle::new(&output);
-        let (fresh, _reply) = next.register().unwrap();
+        let fresh = next.register().unwrap();
         assert!(fresh.publication.id > old_id);
         old.stop();
         assert!(!next.stopped());
@@ -821,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_drop_cancels_approvals_and_joins_without_holding_the_control_lock() {
+    fn stopping_a_run_cancels_approvals_and_allows_join_without_the_control_lock() {
         let (output, notices) = channel();
         let handle = Handle::new(&output);
         let worker = handle.clone();
@@ -831,22 +692,18 @@ mod tests {
             assert!(worker.0.waiting.try_lock().is_ok());
             ended.send(result).unwrap();
         });
-        let owned = Owned {
-            started: Clock::test(None).now(),
-            handle: handle.clone(),
-            thread: Some(thread),
-        };
-        let Notice::Approval { reply, .. } = notices.recv_timeout(HANG).unwrap() else {
+        let Notice::Approval { id, .. } = notices.recv_timeout(HANG).unwrap() else {
             panic!("expected question");
         };
-        drop(owned);
+        handle.stop();
+        thread.join().unwrap();
         assert!(handle.stopped());
+        assert!(!handle.answer(id, Approval::AllowOnce));
         assert!(handle.lock().entries.is_empty());
         assert_eq!(
             result.recv_timeout(HANG).unwrap().unwrap_err().name(),
             "Cancelled"
         );
-        assert!(reply.try_send(Approval::AllowOnce).is_err());
     }
 
     #[test]

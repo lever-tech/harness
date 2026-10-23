@@ -29,9 +29,9 @@ use std::{
 };
 
 pub(super) enum Message {
-    Event(Option<u64>, Event),
-    Approval(Question, SyncSender<Approval>),
-    Resolved(String, Option<String>),
+    Event(runtime::Frame),
+    Approval(Question),
+    Resolved(u64, u64),
     Resync(Option<u64>),
     Returned(Vec<runtime::Returned>),
     Pending(Vec<runtime::Receipt>, u64),
@@ -39,10 +39,6 @@ pub(super) enum Message {
     Finished(u64, Result<Outcome>, Option<u64>),
     Spending(session::Snapshot),
     Failed(Error),
-}
-struct Waiting {
-    question: Question,
-    reply: Receiver<Approval>,
 }
 pub(super) struct Worker {
     pub(super) started: Instant,
@@ -87,7 +83,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("session-view".into())
             .spawn(move || {
-                let mut waiting = BTreeMap::<(u64, u64), Waiting>::new();
+                let mut questions = BTreeMap::new();
                 let mut spending = session::Spending::new(&accounting);
                 let mut accounted = None;
                 let mut pending = None;
@@ -96,13 +92,6 @@ impl Worker {
                         // Admission and observed busy state change together. No
                         // old poll can erase the receipt of a newer admission.
                         let client = remote.lock().unwrap_or_else(|e| e.into_inner());
-                        for ((run, id), pending) in &waiting {
-                            if let Ok(choice) = pending.reply.try_recv() {
-                                let _ = client.answer(*run, *id, choice);
-                            }
-                            // Dropped view replies are not execution permission
-                            // and do not cancel the authority's pending request.
-                        }
                         client.poll().map(|update| {
                             busy.store(update.busy.unwrap_or(0), Ordering::Relaxed);
                             (update, admission.load(Ordering::Relaxed))
@@ -124,7 +113,7 @@ impl Worker {
                             break;
                         }
                     };
-                    if publish(&sender, &mut waiting, &mut pending, update, through).is_err() {
+                    if publish(&sender, &mut questions, &mut pending, update, through).is_err() {
                         break;
                     }
                     let now = polling.now();
@@ -252,24 +241,16 @@ impl Worker {
             .unwrap()
             .recv_timeout(Duration::from_millis(16))
         {
-            Ok(Message::Event(end, event)) => {
-                let record = matches!(event, Event::Record(_));
-                if end.is_none_or(|end| {
+            Ok(Message::Event(frame)) => {
+                if frame.after(self.seen()) {
+                    let record = matches!(frame.event, Event::Record(_));
+                    state.update(frame.event);
                     if record {
-                        end > self.seen()
-                    } else {
-                        end >= self.seen()
-                    }
-                }) {
-                    state.update(event);
-                    if record {
-                        self.rendered(end);
+                        self.rendered(frame.log_end);
                     }
                 }
             }
-            Ok(Message::Resolved(id, child)) => {
-                state.resolved(&id, child.as_deref(), self.clock.now())
-            }
+            Ok(Message::Resolved(run, id)) => state.resolved(run, id, self.clock.now()),
             Ok(message) => {
                 self.held = Some(message);
                 return false;
@@ -278,6 +259,18 @@ impl Worker {
             Err(RecvTimeoutError::Disconnected) => return false,
         }
         true
+    }
+    /// One exact question, never a newer run or an automatically retried answer.
+    pub(super) fn answer(&self, run: u64, id: u64, choice: Approval) -> Result<()> {
+        let accepted = self
+            .client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .answer(run, id, choice)?;
+        if !accepted {
+            return Err(Error::new("ApprovalClosed"));
+        }
+        Ok(())
     }
     pub(super) fn stop(&self) {
         let client = self.client.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,7 +314,7 @@ fn post(sender: &SyncSender<Message>, message: Message) -> Result<()> {
 }
 fn publish(
     sender: &SyncSender<Message>,
-    waiting: &mut BTreeMap<(u64, u64), Waiting>,
+    questions: &mut BTreeMap<(u64, u64), Question>,
     pending: &mut Option<(Vec<runtime::Receipt>, u64)>,
     update: runtime::Update,
     through: u64,
@@ -336,37 +329,15 @@ fn publish(
         if update.resync && update.busy.is_none() && matches!(frame.event, Event::Warning { .. }) {
             continue;
         }
-        post(sender, Message::Event(frame.log_end, frame.event))?;
+        post(sender, Message::Event(frame))?;
     }
     post(sender, Message::Observed(update.busy, through))?;
-    let current: std::collections::BTreeSet<_> =
-        update.questions.iter().map(|q| (q.run, q.id)).collect();
-    let resolved: Vec<_> = waiting
-        .keys()
-        .filter(|id| !current.contains(id))
-        .copied()
-        .collect();
-    for id in resolved {
-        if let Some(old) = waiting.remove(&id) {
-            post(
-                sender,
-                Message::Resolved(old.question.tool_call_id, old.question.child),
-            )?;
-        }
+    let (resolved, added) = Question::replace(questions, update.questions);
+    for question in resolved {
+        post(sender, Message::Resolved(question.run, question.id))?;
     }
-    for question in update.questions {
-        if waiting.contains_key(&(question.run, question.id)) {
-            continue;
-        }
-        let (reply, receiver) = mpsc::sync_channel(1);
-        waiting.insert(
-            (question.run, question.id),
-            Waiting {
-                question: question.clone(),
-                reply: receiver,
-            },
-        );
-        post(sender, Message::Approval(question, reply))?;
+    for id in added {
+        post(sender, Message::Approval(questions[&id].clone()))?;
     }
     if !update.returned.is_empty() {
         post(sender, Message::Returned(update.returned))?;
@@ -379,22 +350,14 @@ fn publish(
             Some("SessionBusy") => Err(Error::new("SessionBusy")),
             Some(_) => Err(Error::new("RemoteTurnFailed")),
         };
-        if !finished.recorded {
-            // Opening/validating can fail before there is a writable log.
-            // Show the terminal disposition without inventing a durable row.
+        if let Some(record) = finished.done_record() {
             post(
                 sender,
-                Message::Event(
-                    None,
-                    Event::Record(finished.done.unwrap_or_else(|| session::Record::Done {
-                        outcome: finished.outcome,
-                        error: finished.error.clone(),
-                        detail: None,
-                        at: None,
-                        ms: 0,
-                        at_ms: None,
-                    })),
-                ),
+                Message::Event(runtime::Frame {
+                    run: Some(finished.run),
+                    log_end: None,
+                    event: Event::Record(record),
+                }),
             )?;
         }
         post(
@@ -448,10 +411,123 @@ mod tests {
         }))
         .unwrap();
         let (sender, receiver) = mpsc::sync_channel(8);
-        publish(&sender, &mut BTreeMap::new(), &mut None, update, 0).unwrap();
-        let messages: Vec<_> = receiver.try_iter().collect();
-        assert!(matches!(messages[0], Message::Observed(Some(2), 0)));
-        assert!(matches!(messages[1], Message::Approval(_, _)));
+        let replay = serde_json::to_value(&update).unwrap();
+        let mut questions = BTreeMap::new();
+        let mut pending = None;
+        publish(&sender, &mut questions, &mut pending, update, 0).unwrap();
+        let mut messages = receiver.try_iter();
+        assert!(matches!(
+            messages.next(),
+            Some(Message::Observed(Some(2), 0))
+        ));
+        let Some(Message::Approval(question)) = messages.next() else {
+            panic!("missing question");
+        };
+        let now = Instant::now();
+        let mut state = State::new(super::super::state::Meta::default(), Clock::test(None));
+        state.ask_display(question, now);
+        assert!(matches!(
+            state.answer(
+                &Input::Key(crate::keys::Key::new(Code::Char('y'))),
+                now + Duration::from_secs(1)
+            ),
+            super::super::state::Action::Answer { run: 2, id: 1, .. }
+        ));
+        publish(
+            &sender,
+            &mut questions,
+            &mut pending,
+            serde_json::from_value(replay).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert!(
+            !receiver
+                .try_iter()
+                .any(|message| matches!(message, Message::Approval(_))),
+            "a pre-answer snapshot must not resurrect the dismissed question"
+        );
+    }
+
+    #[test]
+    fn a_delayed_answer_rearms_the_next_question_after_the_authority_call() {
+        use super::super::{Ui, state::Action, terminal};
+        use crate::test_support::{self, config, tempdir};
+        let tmp = tempdir();
+        let path = tmp.path().join("config.json");
+        test_support::write(
+            &path,
+            config(serde_json::json!({
+                "endpoint": "http://127.0.0.1:1", "model": "fixture",
+                "allow_http": true, "cwd": tmp.path(),
+            })),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let sessions = tmp.path().join("sessions");
+        crate::file::create_dir(&sessions).unwrap();
+        let clock = Clock::test(None);
+        let mut ui = Ui::new(cfg.clone(), &path, &sessions, clock.clone());
+        ui.worker = Some(
+            Worker::connect(
+                &cfg,
+                &sessions.join("shared"),
+                &sessions,
+                Some(0),
+                None,
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        for id in 1..=2 {
+            ui.state.ask_display(
+                Question {
+                    id,
+                    run: 1,
+                    tool_call_id: format!("call-{id}"),
+                    call: "true".into(),
+                    description: String::new(),
+                    details: String::new(),
+                    child: None,
+                    why: "ask".into(),
+                },
+                clock.now(),
+            );
+        }
+        clock.advance(Duration::from_millis(400));
+        let yes = Input::Key(crate::keys::Key::new(Code::Char('y')));
+        let action = ui.state.answer(&yes, clock.now());
+        assert!(matches!(action, Action::Answer { run: 1, id: 1, .. }));
+        let client = Arc::clone(&ui.worker.as_ref().unwrap().client);
+        let mut ui = thread::scope(|scope| {
+            let held = client.lock().unwrap();
+            let (entered, waiting) = mpsc::channel();
+            let answered = scope.spawn(move || {
+                entered.send(()).unwrap();
+                assert!(!ui.act(action, &mut terminal::tests::quiet()).unwrap());
+                ui
+            });
+            waiting.recv().unwrap();
+            // The foreground cannot finish its answer while this lock is held.
+            // More than a full guard elapses before the next presentation.
+            clock.advance(Duration::from_millis(600));
+            drop(held);
+            answered.join().unwrap()
+        });
+        assert_eq!(ui.state.message, "ApprovalClosed");
+        assert_eq!(
+            ui.state.answer(&yes, clock.now()),
+            Action::None,
+            "input buffered during the blocked answer cannot approve its successor"
+        );
+        clock.advance(Duration::from_millis(400));
+        assert!(matches!(
+            ui.state.answer(&yes, clock.now()),
+            Action::Answer {
+                run: 1,
+                id: 2,
+                choice: Approval::AllowOnce
+            }
+        ));
     }
 
     #[test]
@@ -538,6 +614,13 @@ mod tests {
             thread::yield_now();
         }
         assert_eq!(
+            worker
+                .answer(first, first_question.id, Approval::AllowOnce)
+                .unwrap_err()
+                .name(),
+            "ApprovalClosed"
+        );
+        assert_eq!(
             worker.run(),
             Some(first),
             "transport progress is not display authority"
@@ -600,7 +683,15 @@ mod tests {
             publish(&sender, &mut BTreeMap::new(), &mut None, update, 0).unwrap();
             let warnings = receiver
                 .try_iter()
-                .filter(|message| matches!(message, Message::Event(_, Event::Warning { .. })))
+                .filter(|message| {
+                    matches!(
+                        message,
+                        Message::Event(runtime::Frame {
+                            event: Event::Warning { .. },
+                            ..
+                        })
+                    )
+                })
                 .count();
             assert_eq!(warnings, usize::from(!resync));
         }

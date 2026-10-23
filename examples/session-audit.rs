@@ -177,6 +177,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/queue.rs", include_bytes!("../src/queue.rs")),
     ("src/runtime.rs", include_bytes!("../src/runtime.rs")),
     (
+        "src/runtime/follow.rs",
+        include_bytes!("../src/runtime/follow.rs"),
+    ),
+    (
         "src/runtime/owner.rs",
         include_bytes!("../src/runtime/owner.rs"),
     ),

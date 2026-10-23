@@ -323,7 +323,7 @@ impl<'a> Ui<'a> {
             };
             dirty = true;
             let action = match input {
-                _ if self.state.asking() => self.state.answer(&input, self.clock.now())?,
+                _ if self.state.asking() => self.state.answer(&input, self.clock.now()),
                 Input::Paste(text) => {
                     self.state.paste(text.as_deref());
                     Action::None
@@ -375,6 +375,17 @@ impl<'a> Ui<'a> {
             Action::Snippet(start, path, room, runs) => {
                 let text = snippet::text(&path, room, runs, || self.output(&path, room, term));
                 self.state.insert(start, text);
+            }
+            Action::Answer { run, id, choice } => {
+                let result = self
+                    .worker
+                    .as_ref()
+                    .ok_or(Error::new("RuntimeUnavailable"))
+                    .and_then(|worker| worker.answer(run, id, choice));
+                if let Err(error) = result {
+                    self.state.fail(&error);
+                }
+                self.state.show(self.clock.now());
             }
             Action::Cancel => self.cancel(),
             Action::Quit => return Ok(true),
@@ -471,15 +482,13 @@ impl<'a> Ui<'a> {
                         self.reload();
                     }
                 }
-                Message::Event(end, event) => {
+                Message::Event(frame) => {
                     let read = self.follow.as_ref().map_or(0, |tail| tail.bytes());
-                    let record = matches!(event, turn::Event::Record(_));
-                    if end.is_some_and(|end| if record { end <= read } else { end < read }) {
+                    if !frame.after(read) {
                         continue;
                     }
-                    // Durable records at the read cutoff are already shown;
-                    // transient deltas at equality belong to the live reply
-                    // after that record and must keep streaming after attach.
+                    let (end, event) = (frame.log_end, frame.event);
+                    let record = matches!(event, turn::Event::Record(_));
                     if let turn::Event::Record(Record::Settings(settings)) = &event {
                         self.settled = Some(settings.clone());
                     }
@@ -496,7 +505,7 @@ impl<'a> Ui<'a> {
                         }
                     }
                 }
-                Message::Approval(question, reply) => {
+                Message::Approval(question) => {
                     let Some(active) = self.worker.as_ref() else {
                         break;
                     };
@@ -510,19 +519,9 @@ impl<'a> Ui<'a> {
                         self.state.activity = Some("cancelling");
                         continue;
                     }
-                    self.state.ask_display(
-                        &question.tool_call_id,
-                        question.call,
-                        question.details,
-                        question.child.as_deref(),
-                        &question.why,
-                        reply,
-                        self.clock.now(),
-                    );
+                    self.state.ask_display(question, self.clock.now());
                 }
-                Message::Resolved(id, child) => {
-                    self.state.resolved(&id, child.as_deref(), self.clock.now())
-                }
+                Message::Resolved(run, id) => self.state.resolved(run, id, self.clock.now()),
                 Message::Returned(returned) => {
                     let through = returned.iter().map(|entry| entry.sequence).max();
                     self.state

@@ -459,7 +459,7 @@ struct View {
     /// Attached lazily and released when idle without pinned HTTP requests
     /// or streams. Detaching never owns/stops accepted execution.
     client: Option<Client>,
-    pending: BTreeMap<u64, Question>,
+    pending: BTreeMap<(u64, u64), Question>,
     /// Runtime-owned until its exact SSE frame is successfully written.
     /// Retain text independently of bounded replay, including on reload.
     returned: BTreeMap<u64, Recovery>,
@@ -847,8 +847,8 @@ impl View {
             }
             Err(_) => {
                 let _ = self.note("RuntimeDisconnected; accepted work may still be running");
-                for id in self.pending.keys() {
-                    let _ = self.hub.push(&Event::Resolved { id: *id });
+                for question in self.pending.values() {
+                    let _ = self.hub.push(&Event::Resolved { id: question.id });
                 }
                 self.pending.clear();
                 self.busy = false;
@@ -864,11 +864,7 @@ impl View {
         }
         for frame in update.events {
             let read = self.tail.as_ref().map_or(0, session::Tail::bytes);
-            let record = matches!(&frame.event, Event::Record(_));
-            if frame
-                .log_end
-                .is_some_and(|end| if record { end <= read } else { end < read })
-            {
+            if !frame.after(read) {
                 continue;
             }
             match frame.event {
@@ -889,20 +885,13 @@ impl View {
                 }
             }
         }
-        let next: BTreeMap<_, _> = update.questions.into_iter().map(|q| (q.id, q)).collect();
-        for id in self.pending.keys().filter(|id| !next.contains_key(*id)) {
-            let _ = self.hub.push(&Event::Resolved { id: *id });
+        let (resolved, added) = Question::replace(&mut self.pending, update.questions);
+        for question in resolved {
+            let _ = self.hub.push(&Event::Resolved { id: question.id });
         }
-        for (id, question) in &next {
-            if self
-                .pending
-                .get(id)
-                .is_none_or(|old| old.run != question.run)
-            {
-                let _ = self.approval(question);
-            }
+        for id in added {
+            let _ = self.approval(&self.pending[&id]);
         }
-        self.pending = next;
         for returned in update.returned {
             if self.returned.contains_key(&returned.sequence) {
                 continue;
@@ -919,19 +908,9 @@ impl View {
         self.run = update.busy;
         self.busy = self.run.is_some();
         for finished in update.finished {
-            if !finished.recorded {
-                // A preflight refusal has no durable Done. Follow the unseen
-                // records first, then report this completion separately
-                // from durable history, including across a replay gap.
+            if let Some(record) = finished.done_record() {
+                // Follow unseen records before this transient disposition.
                 self.follow();
-                let record = finished.done.clone().unwrap_or_else(|| Record::Done {
-                    outcome: finished.outcome,
-                    error: finished.error.clone(),
-                    detail: None,
-                    at: None,
-                    ms: 0,
-                    at_ms: None,
-                });
                 let _ = self.hub.finish(&record);
             }
             if let Some(error) = finished.error {
@@ -1675,12 +1654,7 @@ fn answer_request(serve: &Arc<Mutex<View>>, answer: Answer, stream: &mut Stream)
             .client
             .as_ref()
             .filter(|client| client.incarnation == answer.incarnation)
-            .filter(|_| {
-                serve
-                    .pending
-                    .get(&answer.id)
-                    .is_some_and(|q| q.run == answer.run)
-            })
+            .filter(|_| serve.pending.contains_key(&(answer.id, answer.run)))
             .cloned()
     };
     let answered = match client {
