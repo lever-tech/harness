@@ -364,6 +364,22 @@ impl<'a> Ui<'a> {
                     }
                 }
             }
+            Action::SendNow => {
+                let result = self
+                    .worker
+                    .as_ref()
+                    .ok_or(Error::new("RuntimeUnavailable"))
+                    .and_then(Worker::send_now);
+                match result {
+                    Ok(true) => {
+                        self.state.model_stopped();
+                        self.state.activity = Some("interrupting");
+                        self.state.answered();
+                    }
+                    Ok(false) => self.state.message = "nothing to interrupt now".into(),
+                    Err(error) => self.state.fail(&error),
+                }
+            }
             Action::Run(command) => return Ok(self.run(command, false, term)),
             Action::Confirmed(command) => return Ok(self.run(command, true, term)),
             Action::Pick(name, text) => {
@@ -1389,7 +1405,11 @@ mod tests {
     use super::*;
     use crate::test_support::{Captured, HANG, Peer, call, events, records, response, tempdir};
     use serde_json::{Value, json};
-    use std::{fs, sync::mpsc, time::Instant};
+    use std::{
+        fs,
+        sync::{Arc, mpsc},
+        time::Instant,
+    };
 
     /// A reply with `text`, and a call to `command` if given.
     fn reply(text: &str, command: Option<&str>, usage: Value) -> Vec<u8> {
@@ -2253,6 +2273,148 @@ mod tests {
     }
 
     #[test]
+    fn empty_enter_interrupts_a_response_and_sends_every_queued_prompt_once() {
+        let tmp = tempdir();
+        let (arrived, arrivals) = mpsc::channel();
+        let peer = Peer::serve(2, move |n, stream| {
+            arrived.send(n).unwrap();
+            if n == 0 {
+                // No reply or timer releases this request: only cancellation.
+                crate::test_support::until_closed(stream, || {});
+            } else {
+                std::io::Write::write_all(stream, &text("done")).unwrap();
+            }
+        });
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.key("first");
+        assert_eq!(ui.pump(|_| arrivals.try_recv().ok()), 0);
+        ui.pump(|ui| {
+            ui.state
+                .live(20)
+                .0
+                .iter()
+                .any(|line| line.text().contains("requested"))
+                .then_some(())
+        });
+        assert!(
+            !ui.state
+                .live(20)
+                .0
+                .iter()
+                .any(|line| line.text().contains("generating"))
+        );
+        ui.key("second\nwhole message");
+        ui.key("third");
+        ui.press(Code::Enter);
+        assert_eq!(ui.state.activity, Some("interrupting"));
+        assert!(
+            !ui.state
+                .live(20)
+                .0
+                .iter()
+                .any(|line| line.text().contains("ctrl-c cancels"))
+        );
+        assert!(
+            ui.worker.as_ref().unwrap().stopped(),
+            "ignore buffered old approvals until the successor is observed"
+        );
+        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
+        assert!(
+            !ui.state
+                .live(20)
+                .0
+                .iter()
+                .any(|line| line.text().starts_with("» "))
+        );
+        assert!(!ui.shown().contains("returned"));
+        assert!(!ui.worker.as_ref().unwrap().stopped());
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        let request: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let users: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "second\nwhole message", "third"]);
+        let records = log(&ui.path);
+        let users: Vec<_> = records
+            .iter()
+            .filter(|r| r["message"]["role"] == "user")
+            .map(|r| r["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "second\nwhole message", "third"]);
+        assert_eq!(records.iter().filter(|r| r["type"] == "started").count(), 2);
+    }
+
+    #[test]
+    fn empty_enter_cancels_a_running_command_before_sending_the_queue() {
+        let Some(shell) = crate::test_support::bash() else {
+            eprintln!("skip: bash is unavailable for the command-cancellation fixture");
+            return;
+        };
+        let tmp = tempdir();
+        let fifo =
+            std::ffi::CString::new(tmp.path().join("wait").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: fifo is a NUL-terminated path in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let command = "printf ready > started; read value < wait; printf wrong > completed";
+        let peer = Peer::start(vec![calls(command), text("done")]);
+        let (config, sessions) = setup(
+            tmp.path(),
+            &peer.url,
+            json!({
+                "environment": [shell, "-c"], "policy": {"shell": "allow"}
+            }),
+        );
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.cfg.variables = Arc::new(executor::Variables::new(vec![
+            ("HOME".into(), tmp.path().into()),
+            ("XDG_CONFIG_HOME".into(), tmp.path().join("config").into()),
+            ("XDG_STATE_HOME".into(), tmp.path().join("state").into()),
+            ("XDG_CACHE_HOME".into(), tmp.path().join("cache").into()),
+        ]));
+        let seen = ui.follow.as_ref().map(|tail| tail.bytes());
+        let worker = ui.worker.as_mut().unwrap();
+        worker
+            .start(&ui.cfg, Task::Prompt("first".into()), seen)
+            .unwrap();
+        ui.state.activity = Some("working");
+        ui.state.since = Some(worker.started);
+        ui.pump(|_| tmp.path().join("started").is_file().then_some(()));
+        ui.key("second");
+        ui.key("third");
+        ui.press(Code::Enter);
+        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
+        assert!(!tmp.path().join("completed").exists());
+        assert!(
+            !ui.state
+                .live(20)
+                .0
+                .iter()
+                .any(|line| line.text().starts_with("» "))
+        );
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        let request: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let users: Vec<_> = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "second", "third"]);
+        assert!(
+            log(&ui.path)
+                .iter()
+                .any(|r| r["message"]["result"]["status"] == "cancelled")
+        );
+    }
+
+    #[test]
     fn rewind_and_compact_edit_the_conversation() {
         let tmp = tempdir();
         let replies = [
@@ -2338,6 +2500,89 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert!(body(&requests[2]).contains("new work"));
         assert!(!body(&requests[2]).contains("Replace the conversation above"));
+    }
+
+    #[test]
+    fn empty_enter_interrupts_startup_compaction_and_preserves_the_initial_prompt() {
+        let tmp = tempdir();
+        let (arrived, arrivals) = mpsc::channel();
+        let peer = Peer::serve(3, move |n, stream| {
+            if n == 1 {
+                arrived.send(()).unwrap();
+                // The startup summary never ends naturally.
+                crate::test_support::until_closed(stream, || {});
+            } else {
+                std::io::Write::write_all(
+                    stream,
+                    &text(if n == 0 { "seed answer" } else { "done" }),
+                )
+                .unwrap();
+            }
+        });
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({"compact_threshold": 100}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("seed");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ui.key("initial waiting for compaction");
+            ui.pump(|_| arrivals.try_recv().ok());
+            // Provider arrival can precede the foreground applying its event.
+            ui.pump(|ui| (ui.state.activity == Some("compacting")).then_some(()));
+            ui.key("queued one");
+            ui.key("queued two");
+            ui.press(Code::Enter);
+            assert_eq!(ui.state.activity, Some("interrupting"));
+            assert!(
+                !ui.state
+                    .live(20)
+                    .0
+                    .iter()
+                    .any(|line| line.text().contains("ctrl-c cancels"))
+            );
+            ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
+        }));
+        if let Err(panic) = result {
+            // Only this fixture's blocked summary can hold peer teardown.
+            ui.cancel();
+            std::panic::resume_unwind(panic);
+        }
+        let requests = peer.finish();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the forced restart must not request another summary"
+        );
+        let request: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        let users: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            users,
+            [
+                "seed",
+                "initial waiting for compaction",
+                "queued one",
+                "queued two"
+            ]
+        );
+        let records = log(&ui.path);
+        let users: Vec<_> = records
+            .iter()
+            .filter(|r| r["message"]["role"] == "user" && r["message"]["prompt"].is_null())
+            .map(|r| r["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            users,
+            [
+                "seed",
+                "initial waiting for compaction",
+                "queued one",
+                "queued two"
+            ]
+        );
     }
 
     #[test]

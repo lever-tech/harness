@@ -126,7 +126,8 @@ pub enum Bound {
     ListPick,
     /// Put the list's choice in the prompt without sending it.
     ListFill,
-    /// Send the prompt, or queue it while a turn runs. Closes a list.
+    /// Send or queue the prompt; empty input interrupts and sends queued
+    /// prompts immediately. Closes a list.
     PromptSend,
     /// Complete a `/` command or `$` snippet, or list them.
     PromptComplete,
