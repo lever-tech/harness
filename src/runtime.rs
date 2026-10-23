@@ -1,6 +1,7 @@
 //! Private same-user session authority. The socket separates OS users, not
 //! trusted host commands running with this user's access. Admission, replies
 //! and queued input are memory-only; a lost response is never resubmitted.
+mod follow;
 mod owner;
 mod reaper;
 mod registry;
@@ -25,7 +26,7 @@ use std::{
 };
 
 /// A concrete presentation of an unchanged execution request. No opened stdin
-/// file, permission grant, or approval reply channel ever crosses the socket.
+/// file or permission grant ever crosses the socket.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Question {
     pub id: u64,

@@ -355,17 +355,10 @@ fn turn_once(
             }
         };
     let (finished, own_returned) = follow_scripted(&client, &path, &admission, &mut emit)?;
-    let diagnostic = finished.diagnostic;
-    if !finished.recorded {
-        emit(Event::Record(finished.done.unwrap_or(Record::Done {
-            outcome: finished.outcome,
-            error: finished.error,
-            detail: None,
-            at: None,
-            ms: 0,
-            at_ms: None,
-        })))?;
+    if let Some(record) = finished.done_record() {
+        emit(Event::Record(record))?;
     }
+    let diagnostic = finished.diagnostic;
     let completed = completed.ok_or(Error::new("RuntimeProtocol"))?;
     let Record::Done { outcome, error, .. } = &completed else {
         return Err(Error::new("RuntimeProtocol"));

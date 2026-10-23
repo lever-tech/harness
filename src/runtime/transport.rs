@@ -766,8 +766,8 @@ fn serve_with_registry(
             stopping = Some(startup.now() + SHUTDOWN);
             shared.registry.interrupt();
             let sessions = shared.registry.snapshot();
-            // Joining an owner or reaping an MCP process can wait on trusted
-            // host/kernel code. Keep that work off the bounded authority loop.
+            // Waiting for work to stop or reaping MCP can wait on trusted
+            // host/kernel code. Keep it off the bounded authority loop.
             // At most SESSIONS cleanup workers exist, and authority stays held.
             for session in sessions {
                 match thread::Builder::new()

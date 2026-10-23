@@ -132,14 +132,14 @@ impl Registry {
         if entries.len() >= SESSIONS {
             return Err(Error::new("RuntimeSessionLimit"));
         }
-        let session = Arc::new(Session::registered(
+        let session = Session::registered(
             path.clone(),
             self.sessions.clone(),
             self.clock.clone(),
             Arc::downgrade(self),
             self.approvals,
             self.reaper.clone(),
-        ));
+        );
         entries.insert(path, session.clone());
         Ok(session)
     }

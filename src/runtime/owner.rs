@@ -1,5 +1,5 @@
-//! Session resources and serial admission. Callbacks own only bounded output
-//! state; command/reaper threads alone own, drop and join control::Owned.
+//! Serial admission and one worker for a session’s accepted work. The worker
+//! runs follow-ups directly, releasing the writer between turns and at idle.
 use super::{
     Admission, Diagnostic, Finished, Frame, Launch, Question, Receipt, Returned, Update,
     reaper::Reaper,
@@ -8,7 +8,7 @@ use super::{
 use crate::{
     clock::Clock,
     config::Config,
-    control::{self, Notice, Owned},
+    control::{self, Notice},
     conversation::{PROMPT_LIMIT, Role},
     error::{Error, Result},
     executor::Variables,
@@ -17,17 +17,17 @@ use crate::{
     policy::Approval,
     queue::Queue,
     session::{self, Outcome, Record, Settings},
-    turn::{ChildStart, Event, Task, Work},
+    turn::{self, ChildStart, Event, Sink, Task, Work},
     wire::Effort,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{Read, Seek, SeekFrom},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::SyncSender,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -60,21 +60,18 @@ pub(super) struct Session {
     state: Arc<Mutex<State>>,
     #[cfg(test)]
     after_finish_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 struct Machine {
-    owner: Option<Owned>,
     cfg: Option<Config>,
-    interactive: bool,
     queue: Arc<Queue>,
     servers: Option<Arc<Servers>>,
     variables: Option<Arc<Variables>>,
     pending: SettingsChange,
-    pending_error: Option<&'static str>,
+    pending_error: Option<(&'static str, u64)>,
     clock: Clock,
-    next_run: u64,
     pin: Option<Pin>,
-    origin: Option<session::Origin>,
-    ended: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 struct Pin {
     work: Work,
@@ -168,47 +165,18 @@ struct Prompt {
 struct Pending {
     question: Question,
     bytes: usize,
-    // Keep the sender even while no views exist. A lost transport must not
-    // implicitly refuse or approve an execution request.
-    _reply: SyncSender<Approval>,
     _charge: Option<Charge>,
 }
 struct Kept {
     sequence: u64,
     bytes: Vec<u8>,
 }
-// The engine may unwind without publishing Finished. The last output owner
-// then reports a terminal failure; it never joins/drops Owned from a callback.
-struct OutputEnd {
-    state: Arc<Mutex<State>>,
-    run: u64,
-    finished: AtomicBool,
-}
-impl Drop for OutputEnd {
-    fn drop(&mut self) {
-        if self.finished.load(Ordering::Acquire) {
-            return;
-        }
-        let mut state = lock(&self.state);
-        if state.busy == Some(self.run) && state.completion.is_none() {
-            state.completion = Some(Completion {
-                done: None,
-                diagnostic: None,
-                recorded: false,
-                outcome: None,
-                error: Some("RuntimeEngineFailed".into()),
-                seen: state.log_end,
-            });
-        }
-    }
-}
-struct Completion {
-    recorded: bool,
-    done: Option<Record>,
-    diagnostic: Option<Diagnostic>,
-    outcome: Option<Outcome>,
-    error: Option<String>,
+// A fresh target for each turn, even when the same worker continues it.
+struct Run {
+    id: u64,
     seen: Option<u64>,
+    handle: control::Handle,
+    output: Arc<control::Output>,
 }
 #[derive(Default)]
 struct State {
@@ -227,7 +195,6 @@ struct State {
     returned: VecDeque<Recovery>,
     return_sequence: u64,
     returned_bytes: usize,
-    completion: Option<Completion>,
     settings_pending: bool,
     shutting_down: bool,
     handle: Option<control::Handle>,
@@ -248,7 +215,7 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 impl Session {
     #[cfg(test)]
-    pub fn new(path: PathBuf, sessions: PathBuf, clock: Clock) -> Self {
+    pub fn new(path: PathBuf, sessions: PathBuf, clock: Clock) -> Arc<Self> {
         Self::registered(
             path,
             Some(sessions),
@@ -265,38 +232,35 @@ impl Session {
         registry: Weak<Registry>,
         approvals: bool,
         reaper: Arc<Reaper>,
-    ) -> Self {
+    ) -> Arc<Self> {
         let log_end = std::fs::metadata(path.join(LOG)).ok().map(|m| m.len());
         let budget = registry.upgrade().map(|registry| registry.budget.clone());
-        Self {
+        Arc::new(Self {
             path,
             sessions,
             registry,
             reaper,
             approvals,
             machine: Mutex::new(Machine {
-                owner: None,
                 cfg: None,
-                interactive: true,
                 queue: Arc::new(Queue::default()),
                 servers: Some(Arc::new(Servers::new(clock.clone()))),
                 variables: None,
                 clock,
-                next_run: 0,
                 pending: SettingsChange::default(),
                 pending_error: None,
                 pin: None,
-                origin: None,
-                ended: Vec::new(),
             }),
             #[cfg(test)]
             after_finish_publish: Mutex::new(None),
+            #[cfg(test)]
+            before_finish: Mutex::new(None),
             state: Arc::new(Mutex::new(State {
                 log_end,
                 budget,
                 ..State::default()
             })),
-        }
+        })
     }
     pub fn attached(&self) -> bool {
         !lock(&self.state).views.is_empty()
@@ -334,23 +298,19 @@ impl Session {
             .map(|pending| pending.question.clone())
             .collect()
     }
-    pub fn child(&self, start: ChildStart, parent: Option<Parent>) -> Result<Work> {
+    pub fn child(self: &Arc<Self>, start: ChildStart, parent: Option<Parent>) -> Result<Work> {
         valid_task(&start.task)?;
         start.cfg.validate()?;
         if !crate::text::valid_label(&start.label) {
             return Err(Error::new("InvalidSettings"));
         }
         let mut machine = lock(&self.machine);
-        self.reconcile(&mut machine, true);
         let mut state = lock(&self.state);
         if state.shutting_down || start.link.load(Ordering::Acquire) {
             return Err(Error::new("RuntimeStopping"));
         }
         if state.busy.is_some() {
             return Err(Error::new("SessionBusy"));
-        }
-        if machine.ended.len() >= 32 {
-            return Err(Error::new("RuntimeResourceLimit"));
         }
         state.reserve(&start.task)?;
         let run = next_run()?;
@@ -369,7 +329,6 @@ impl Session {
             link,
             on_end: start.on_end,
         });
-        machine.origin = start.origin;
         let initial = match &start.task {
             Task::Prompt(text) => Some(Prompt {
                 receipt: Receipt {
@@ -392,9 +351,9 @@ impl Session {
             run,
             None,
             start.interactive,
+            start.origin,
         ) {
             machine.pin = previous;
-            machine.origin = None;
             let mut state = lock(&self.state);
             state.link = None;
             state.work = None;
@@ -470,10 +429,9 @@ impl Session {
         let Some(mut machine) = try_lock(&self.machine) else {
             return false;
         };
-        // Owned is the actual engine lifetime. Normal eviction separately
-        // checks the public idle state; shutdown may also dispose a fixture
-        // or failed-start state which has no engine at all.
-        if machine.owner.is_some() {
+        // The worker publishes idle only after releasing the writer and all
+        // approval callbacks. It never joins a parent waiting on a child.
+        if lock(&self.state).busy.is_some() {
             return false;
         }
         if let Some(servers) = &machine.servers {
@@ -484,50 +442,47 @@ impl Session {
         }
         true
     }
-    fn busy_log_end(&self) -> Option<u64> {
-        lock(&self.state).log_end
-    }
     pub fn retained(&self) -> bool {
         let state = lock(&self.state);
         state.busy.is_some() || !state.returned.is_empty() || state.settings_pending || state.pinned
     }
-    /// Only callers outside engine callbacks enter this lock. Reaping first
-    /// serializes a last-deliver/Finished race with a new submission.
+    /// Maintenance never owns inference or completion: it only propagates
+    /// linked cancellation, retries idle settings, and releases finished pins.
     pub fn maintain(&self) {
         self.maintain_settings(true);
     }
     pub fn maintain_settings(&self, settings: bool) {
-        let ended = {
-            // A command may be loading a log. Never stall maintenance of all
-            // other sessions behind that session's serial admission lock.
-            let Some(mut machine) = try_lock(&self.machine) else {
-                return;
-            };
-            if machine.pin.as_ref().is_some_and(Pin::cancelled)
-                && let Some(owner) = &machine.owner
-            {
-                owner.handle().stop();
-            }
-            let attempted = self.reconcile(&mut machine, settings);
-            if settings
-                && !attempted
-                && machine.owner.is_none()
-                && machine.pending_error.is_none()
-                && let Err(error) = self.apply_settings(&mut machine)
-            {
-                self.settings_failed(&mut machine, &error);
-            }
-            if machine.pin.as_ref().is_some_and(|pin| {
-                !pin.work.running()
-                    && (pin.link.flag.load(Ordering::Acquire) || lock(&self.state).shutting_down)
-            }) {
-                machine.pin = None;
-                lock(&self.state).pinned = false;
-            }
-            std::mem::take(&mut machine.ended)
+        let Some(mut machine) = try_lock(&self.machine) else {
+            return;
         };
-        for notify in ended {
-            notify();
+        if machine.pin.as_ref().is_some_and(Pin::cancelled) {
+            let handle = lock(&self.state).handle.clone();
+            if let Some(handle) = handle {
+                handle.stop();
+            }
+        }
+        if settings {
+            self.idle_settings(&mut machine);
+        }
+        if machine.pin.as_ref().is_some_and(|pin| {
+            !pin.work.running()
+                && (pin.link.flag.load(Ordering::Acquire) || lock(&self.state).shutting_down)
+        }) {
+            machine.pin = None;
+            lock(&self.state).pinned = false;
+        }
+    }
+    // Persist during idle maintenance, not admission: an admission must not
+    // invalidate its caller's observed log boundary with a settings write.
+    fn idle_settings(&self, machine: &mut Machine) {
+        let state = lock(&self.state);
+        let ready = state.busy.is_none()
+            && machine
+                .pending_error
+                .is_none_or(|(_, sequence)| sequence != state.finish_sequence);
+        drop(state);
+        if ready && let Err(error) = self.apply_settings(machine) {
+            self.settings_failed(machine, &error);
         }
     }
     pub fn settle(
@@ -539,14 +494,14 @@ impl Session {
     ) -> Result<()> {
         let change = SettingsChange::new(base, now, effort)?;
         let mut machine = lock(&self.machine);
-        self.reconcile(&mut machine, true);
         let state = lock(&self.state);
         if state.shutting_down {
             return Err(Error::new("RuntimeStopping"));
         }
         let busy = state.busy;
+        let last_run = state.finished.back().map_or(0, |end| end.run);
         drop(state);
-        if busy != expected && !(busy.is_none() && expected == Some(machine.next_run)) {
+        if busy != expected && !(busy.is_none() && expected == Some(last_run)) {
             return Err(Error::new("RuntimeChanged"));
         }
         machine.pending.merge(change);
@@ -567,11 +522,14 @@ impl Session {
         }
     }
     fn settings_failed(&self, machine: &mut Machine, error: &Error) {
-        if machine.pending_error == Some(error.name()) {
+        let mut state = lock(&self.state);
+        let previous = machine
+            .pending_error
+            .replace((error.name(), state.finish_sequence));
+        if previous.is_some_and(|(name, _)| name == error.name()) {
             return;
         }
-        machine.pending_error = Some(error.name());
-        let _ = lock(&self.state).push(Event::Warning {
+        let _ = state.push(Event::Warning {
             content: format!("settings not saved: {}", error.name()),
         });
     }
@@ -637,7 +595,7 @@ impl Session {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn admit(
-        &self,
+        self: &Arc<Self>,
         client: &str,
         id: u64,
         task: Task,
@@ -650,7 +608,7 @@ impl Session {
             .map(|admission| admission.receipt)
     }
     pub fn start_scripted(
-        &self,
+        self: &Arc<Self>,
         client: &str,
         id: u64,
         task: Task,
@@ -661,7 +619,7 @@ impl Session {
         self.admit_bound(client, id, task, seen, false, None, launch, true, name)
     }
     pub fn submit_target(
-        &self,
+        self: &Arc<Self>,
         client: &str,
         id: u64,
         text: String,
@@ -684,7 +642,7 @@ impl Session {
     }
     #[allow(clippy::too_many_arguments)]
     fn admit_bound(
-        &self,
+        self: &Arc<Self>,
         client: &str,
         id: u64,
         task: Task,
@@ -703,7 +661,6 @@ impl Session {
             return Err(Error::new("InvalidSettings"));
         }
         let mut machine = lock(&self.machine);
-        self.reconcile(&mut machine, true);
         let mut state = lock(&self.state);
         if state.shutting_down {
             return Err(Error::new("RuntimeStopping"));
@@ -727,10 +684,7 @@ impl Session {
                 return Err(Error::new("SessionBusy"));
             };
             if machine.pin.as_ref().is_some_and(Pin::cancelled)
-                || machine
-                    .owner
-                    .as_ref()
-                    .is_none_or(|owner| owner.handle().stopped())
+                || state.handle.as_ref().is_none_or(control::Handle::stopped)
             {
                 return Err(Error::new("RuntimeStopping"));
             }
@@ -782,8 +736,17 @@ impl Session {
         } else {
             None
         };
-        let (sequence, log_end, finished_cursor) =
-            self.begin(&mut machine, cfg, task, seen, initial, run, name, !scripted)?;
+        let (sequence, log_end, finished_cursor) = self.begin(
+            &mut machine,
+            cfg,
+            task,
+            seen,
+            initial,
+            run,
+            name,
+            !scripted,
+            None,
+        )?;
         Ok(Admission {
             receipt,
             sequence,
@@ -793,7 +756,7 @@ impl Session {
     }
     #[allow(clippy::too_many_arguments)]
     fn begin(
-        &self,
+        self: &Arc<Self>,
         machine: &mut Machine,
         cfg: Config,
         task: Task,
@@ -802,6 +765,7 @@ impl Session {
         run: u64,
         name: Option<String>,
         interactive: bool,
+        origin: Option<session::Origin>,
     ) -> Result<(u64, Option<u64>, u64)> {
         // Torn-tail repair can shorten the physical log before the first
         // append. Fence at its current complete boundary, never at raw length
@@ -823,83 +787,11 @@ impl Session {
             }
         }
         let clock = machine.clock.clone();
-        let servers = machine
+        machine
             .servers
-            .get_or_insert_with(|| Arc::new(Servers::new(clock)))
-            .clone();
+            .get_or_insert_with(|| Arc::new(Servers::new(clock)));
         machine.variables = Some(cfg.variables.clone());
-        let state = Arc::clone(&self.state);
-        let path = self.path.clone();
-        let end = OutputEnd {
-            state: state.clone(),
-            run,
-            finished: AtomicBool::new(false),
-        };
-        let output: Arc<control::Output> = Arc::new(move |notice| {
-            let _keep_until_last_output = &end;
-            let mut state = lock(&state);
-            // No transport operation and no owner access here. Serialization
-            // and metadata reads are bounded independently of view speed.
-            match notice {
-                Notice::Event(event) => state.event(event, &path),
-                Notice::Approval {
-                    id,
-                    request,
-                    child,
-                    why,
-                    reply,
-                } => {
-                    let question = Question::new(id, run, &request, child, why);
-                    state.question(question, reply)
-                }
-                Notice::Resolved { id } => {
-                    if let Some(pending) = state.questions.remove(&id) {
-                        state.question_bytes -= pending.bytes;
-                    }
-                    Ok(())
-                }
-                Notice::Finished(finished) => {
-                    let recorded = finished
-                        .done
-                        .as_ref()
-                        .is_some_and(|done| recorded_done(&path, seen, finished.seen, done));
-                    let transient_done = if recorded {
-                        None
-                    } else {
-                        match finished.done.as_ref() {
-                            Some(Event::Record(record @ Record::Done { .. })) => {
-                                Some(record.clone())
-                            }
-                            _ => None,
-                        }
-                    };
-                    if let Some(done) = finished.done.filter(|_| recorded) {
-                        // Unlike ordinary Record callbacks this occurs after
-                        // turn::run released the writer: use its exact result,
-                        // never a fresh metadata read that can include an edit.
-                        state.log_end = finished.seen;
-                        state.push(done)?;
-                    }
-                    let diagnostic = finished.result.as_ref().err().map(Diagnostic::new);
-                    let (outcome, error) = match finished.result {
-                        Ok(outcome) => (Some(outcome), None),
-                        Err(error) => (None, Some(error.name().to_owned())),
-                    };
-                    state.completion = Some(Completion {
-                        recorded,
-                        done: transient_done,
-                        diagnostic,
-                        outcome,
-                        error,
-                        seen: finished.seen,
-                    });
-                    // Reaping may take completion before output teardown. A
-                    // separate bit prevents teardown inventing a second one.
-                    end.finished.store(true, Ordering::Release);
-                    Ok(())
-                }
-            }
-        });
+        let target = self.target(run, seen);
         let fence = {
             let mut state = lock(&self.state);
             if state.shutting_down {
@@ -909,249 +801,290 @@ impl Session {
             state.log_end = log_end;
             state.busy = Some(run);
             state.initial = initial;
+            state.handle = Some(target.handle.clone());
             fence
         };
-        let started = Owned::start(
-            control::Start {
-                cfg: cfg.clone(),
-                path: self.path.clone(),
-                sessions: self.sessions.clone(),
-                seen,
-                name,
-                task,
-                queue: machine.queue.clone(),
-                servers,
-                origin: machine.origin.take(),
-                interactive: interactive && self.approvals,
-                spawn: self.registry.upgrade().map_or_else(
-                    || {
-                        Arc::new(|_: ChildStart| Err(Error::new("RuntimeUnavailable")))
-                            as Arc<crate::turn::Spawn>
-                    },
-                    |registry| {
-                        registry.spawn(Some(Parent {
-                            path: self.path.clone(),
-                            run,
-                        }))
-                    },
-                ),
-                clock: machine.clock.clone(),
-            },
-            output,
-        );
-        match started {
-            Ok(owner) => {
-                let interrupted = {
-                    let mut state = lock(&self.state);
-                    state.handle = Some(owner.handle());
-                    state.shutting_down
-                };
-                if interrupted {
-                    owner.handle().stop();
+        let session = self.clone();
+        let interactive = interactive && self.approvals;
+        let worker_cfg = cfg.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("session".into())
+            .spawn(move || session.work(worker_cfg, task, name, target, interactive, origin))
+        {
+            let mut state = lock(&self.state);
+            state.busy = None;
+            state.initial = None;
+            state.handle = None;
+            return Err(error.into());
+        }
+        machine.cfg = Some(cfg);
+        Ok(fence)
+    }
+    fn target(&self, id: u64, seen: Option<u64>) -> Run {
+        let state = self.state.clone();
+        let output: Arc<control::Output> = Arc::new(move |notice| {
+            let mut state = lock(&state);
+            // No transport or machine access from these bounded callbacks.
+            match notice {
+                Notice::Approval {
+                    id: question,
+                    request,
+                    child,
+                    why,
+                } => state.question(Question::new(question, id, &request, child, why)),
+                Notice::Resolved { id } => {
+                    if let Some(pending) = state.questions.remove(&id) {
+                        state.question_bytes -= pending.bytes;
+                    }
+                    Ok(())
                 }
-                machine.next_run = run;
-                machine.cfg = Some(cfg);
-                machine.interactive = interactive && self.approvals;
-                machine.owner = Some(owner);
-                Ok(fence)
             }
-            Err(error) => {
-                let mut state = lock(&self.state);
-                state.busy = None;
-                state.initial = None;
-                state.completion = None;
-                Err(error)
-            }
+        });
+        Run {
+            id,
+            seen,
+            handle: control::Handle::new(&output),
+            output,
         }
     }
-    /// Returns whether this completion consumed the settings attempt, even
-    /// if its write failed. Maintenance must not try a second time this pass.
-    fn reconcile(&self, machine: &mut Machine, settings: bool) -> bool {
-        // A Finished callback precedes worker teardown. Joining only completed
-        // workers prevents maintenance -> parent join -> child wait deadlock.
-        if machine
-            .owner
-            .as_ref()
-            .is_some_and(|owner| !owner.is_finished())
-        {
-            return false;
-        }
-        let (completion, interrupted) = {
-            let mut state = lock(&self.state);
-            (state.completion.take(), state.shutting_down)
+    fn work(
+        self: Arc<Self>,
+        cfg: Config,
+        mut task: Task,
+        mut name: Option<String>,
+        mut run: Run,
+        interactive: bool,
+        mut origin: Option<session::Origin>,
+    ) {
+        let (mut servers, queue, clock) = {
+            let machine = lock(&self.machine);
+            (
+                Some(machine.servers.as_ref().expect("admitted MCP set").clone()),
+                machine.queue.clone(),
+                machine.clock.clone(),
+            )
         };
-        let Some(mut completion) = completion else {
-            return false;
-        };
-        if interrupted {
-            completion.outcome = None;
-            completion.error = Some("RuntimeInterrupted".into());
-        }
-        let stopped = machine.pin.as_ref().is_some_and(Pin::cancelled)
-            || machine
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.handle().stopped());
-        // The callback has released its state lock. It may still be returning;
-        // joining it here cannot self-join or deadlock on an output lock.
-        drop(machine.owner.take());
-        let remaining = machine.queue.take();
-        let (mut prompts, again) = {
-            let mut state = lock(&self.state);
-            let run = state.busy.take().expect("completion belongs to a run");
-            state.handle = None;
-            let mut prompts = VecDeque::new();
-            if let Some(initial) = state.initial.take()
-                && !initial.parent
-            {
-                prompts.push_back(initial);
-            }
-            let queued = std::mem::take(&mut state.queued);
-            // Record callbacks remove admitted queue entries as they become
-            // durable. No callback can still race the queue after the join.
-            // A panic/output error after a durable Record but before
-            // Queue.pop can leave that recorded head in the engine queue.
-            // Only still-unrecorded admission metadata is recoverable input.
-            debug_assert!(remaining.len() >= queued.len());
-            debug_assert!(
-                remaining.ends_with(&queued.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+        loop {
+            let mut seen = run.seen;
+            let mut done = None;
+            let mut emit = |event| {
+                if let Event::Record(record @ Record::Done { .. }) = event {
+                    done = Some(record);
+                    Ok(())
+                } else {
+                    lock(&self.state).event(event, &self.path)
+                }
+            };
+            let mut approve = |request: &turn::Request, why: &str| {
+                run.handle
+                    .approve(&run.output, request, None, why, run.handle.flag())
+            };
+            let spawn = self.registry.upgrade().map_or_else(
+                || {
+                    Arc::new(|_: ChildStart| Err(Error::new("RuntimeUnavailable")))
+                        as Arc<turn::Spawn>
+                },
+                |registry| {
+                    registry.spawn(Some(Parent {
+                        path: self.path.clone(),
+                        run: run.id,
+                    }))
+                },
             );
-            prompts.extend(queued);
-            let again = completion.outcome == Some(Outcome::Completed)
-                && !stopped
-                && !interrupted
-                && !prompts.is_empty();
-            // A poll may read published state while admission holds machine.
-            // Publish undelivered input atomically with Finished so a caller
-            // cannot exit before its own recovery receipt becomes visible.
-            if !again {
-                state.give_back(std::mem::take(&mut prompts));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                turn::run(
+                    &cfg,
+                    &task,
+                    &self.path,
+                    name.as_deref(),
+                    &mut Sink {
+                        origin: origin.take(),
+                        spawn,
+                        emit: &mut emit,
+                        approve: interactive.then_some(&mut approve as &mut turn::Approve),
+                        queued: Some(&queue),
+                        servers: servers.as_deref().expect("active MCP set"),
+                        sessions: self.sessions.as_deref(),
+                        seen: seen.as_mut(),
+                    },
+                    run.handle.flag(),
+                    &clock,
+                )
+            }));
+            // Approval publication and resolution finish before completion,
+            // including engine/output unwinds. No session lock is held.
+            run.handle.close();
+            let failed = result.is_err();
+            let result = result.unwrap_or_else(|_| Err(Error::new("RuntimeEngineFailed")));
+            let recorded = !failed
+                && done
+                    .as_ref()
+                    .is_some_and(|done| recorded_done(&self.path, run.seen, seen, done));
+            let diagnostic = if failed {
+                None
+            } else {
+                result.as_ref().err().map(Diagnostic::new)
+            };
+            let (outcome, error) = match result {
+                Ok(outcome) => (Some(outcome), None),
+                Err(error) => (None, Some(error.name().to_owned())),
+            };
+            let end = Finished {
+                run: run.id,
+                recorded,
+                done: if failed { None } else { done },
+                diagnostic,
+                outcome,
+                error,
+                log_end: seen,
+                sequence: 0,
+            };
+            #[cfg(test)]
+            {
+                let before = lock(&self.before_finish).take();
+                if let Some(before) = before {
+                    before();
+                }
             }
-            state.questions.clear();
-            state.question_bytes = 0;
-            state.finish_sequence += 1;
-            let sequence = state.finish_sequence;
-            let log_end = state.log_end;
-            state.finished.push_back(Finished {
-                run,
-                recorded: completion.recorded,
-                done: completion.done.take(),
-                diagnostic: completion.diagnostic.take(),
-                outcome: completion.outcome,
-                error: completion.error.clone(),
-                log_end,
-                sequence,
-            });
-            while state.finished.len() > FINISHED {
-                state.finished.pop_front();
-            }
-            (prompts, again)
-        };
-        #[cfg(test)]
-        if let Some(after) = lock(&self.after_finish_publish).take() {
-            after();
+            let next = self.finish(&mut run, end, &mut servers);
+            let Some(text) = next else {
+                return;
+            };
+            task = Task::Prompt(text);
+            name = None;
         }
-        if again {
+    }
+    /// Publish this run and recover input in one transaction. A follow-up
+    /// keeps the worker's full configuration, environment and MCP set.
+    fn finish(
+        &self,
+        run: &mut Run,
+        mut end: Finished,
+        servers: &mut Option<Arc<Servers>>,
+    ) -> Option<String> {
+        let machine = lock(&self.machine);
+        let mut notify = None;
+        let stopped = run.handle.stopped() || machine.pin.as_ref().is_some_and(Pin::cancelled);
+        let remaining = machine.queue.take();
+        let mut state = lock(&self.state);
+        assert_eq!(state.busy, Some(run.id));
+        if end.recorded
+            && let Some(done) = end.done.take()
+        {
+            state.log_end = end.log_end;
+            if state.push(Event::Record(done)).is_err() {
+                end.recorded = false;
+                end.outcome = None;
+                end.error = Some("RuntimeEngineFailed".into());
+                end.diagnostic = None;
+            }
+        }
+        if state.shutting_down {
+            end.outcome = None;
+            end.error = Some("RuntimeInterrupted".into());
+        }
+        let mut prompts = VecDeque::new();
+        if let Some(initial) = state.initial.take()
+            && !initial.parent
+        {
+            prompts.push_back(initial);
+        }
+        let queued = std::mem::take(&mut state.queued);
+        // A durable callback may precede Queue.pop even on an unwind. Only
+        // the unrecorded suffix in admission metadata is recoverable.
+        debug_assert!(remaining.len() >= queued.len());
+        debug_assert!(
+            remaining.ends_with(&queued.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+        );
+        prompts.extend(queued);
+        let next = (end.outcome == Some(Outcome::Completed) && !stopped && !prompts.is_empty())
+            .then(|| {
+                next_run().and_then(|id| session::complete_end(&self.path).map(|tail| (id, tail)))
+            })
+            .and_then(Result::ok);
+        let guard = state.log_end.or(end.log_end);
+        end.log_end = state.log_end;
+        state.finish_sequence += 1;
+        end.sequence = state.finish_sequence;
+        let result = if stopped {
+            Err(Error::new("Cancelled"))
+        } else if let Some(error) = &end.error {
+            Err(Error::new("ChildFailed").with(crate::error::Fact::Reason(error.clone())))
+        } else {
+            Ok(end.outcome.unwrap_or(Outcome::Completed))
+        };
+        state.finished.push_back(end);
+        while state.finished.len() > FINISHED {
+            state.finished.pop_front();
+        }
+        state.questions.clear();
+        state.question_bytes = 0;
+        let text = if let Some((id, tail)) = next {
             let first = prompts.pop_front().expect("nonempty follow-up");
             let text = first.text.clone();
-            // Restored queued inputs use the running environment, never the
-            // next submitter's environment. The first becomes a normal turn.
             for prompt in &prompts {
                 machine
                     .queue
                     .push(&prompt.text)
                     .expect("previously bounded queue");
             }
-            lock(&self.state).queued = prompts;
-            let next = next_run();
-            let cfg = machine
-                .cfg
-                .clone()
-                .expect("a finished run has configuration");
-            let interactive = machine.interactive;
-            if let Ok(next) = next {
-                // Keep originals until start succeeds, so a thread-start
-                // failure returns the complete accepted input, not a prefix.
-                let copy = Prompt {
-                    receipt: first.receipt.clone(),
-                    text: first.text.clone(),
-                    parent: first.parent,
-                };
-                // Accepted follow-ups keep the old launch/frame. Persisting
-                // a deferred effort/profile before this start would either
-                // change that work or be overwritten by its old settings.
-                if self
-                    .begin(
-                        machine,
-                        cfg,
-                        Task::Prompt(text),
-                        self.busy_log_end().or(completion.seen),
-                        Some(copy),
-                        next,
-                        None,
-                        interactive,
-                    )
-                    .is_ok()
-                {
-                    return false;
-                }
-            }
-            let mut state = lock(&self.state);
-            let mut returned = VecDeque::from([first]);
-            returned.append(&mut state.queued);
-            machine.queue.take();
-            state.give_back(returned);
-        }
-        if let Some(pin) = &machine.pin
-            && pin.work.running()
-        {
-            let result = if stopped {
-                Err(Error::new("Cancelled"))
-            } else if let Some(error) = &completion.error {
-                Err(Error::new("ChildFailed").with(crate::error::Fact::Reason(error.clone())))
-            } else {
-                Ok(completion.outcome.unwrap_or(Outcome::Completed))
-            };
-            pin.work.finish(result);
-            machine.ended.push(pin.on_end.clone());
-        }
-        {
-            let mut state = lock(&self.state);
+            state.queued = prompts;
+            state.initial = Some(first);
+            *run = self.target(id, guard.or(Some(tail.unwrap_or(0))));
+            state.busy = Some(id);
+            state.log_end = tail;
+            state.handle = Some(run.handle.clone());
+            Some(text)
+        } else {
+            // Release the worker's set reference before advertising idle, so
+            // shutdown can retire it without waiting for this thread to exit.
+            drop(servers.take());
+            state.give_back(prompts);
+            state.busy = None;
+            state.handle = None;
             state.work = None;
             state.link = None;
+            if let Some(pin) = &machine.pin
+                && pin.work.running()
+            {
+                pin.work.finish(result);
+                notify = Some(pin.on_end.clone());
+            }
+            None
+        };
+        drop(state);
+        #[cfg(test)]
+        if let Some(after) = lock(&self.after_finish_publish).take() {
+            after();
         }
-        if settings && let Err(error) = self.apply_settings(machine) {
-            self.settings_failed(machine, &error);
+        drop(machine);
+        // Never call into a parent under machine/state locks.
+        if let Some(notify) = notify {
+            notify();
         }
-        settings
+        text
     }
     pub fn answer(&self, run: u64, id: u64, approval: Approval) -> bool {
-        let mut machine = lock(&self.machine);
-        self.reconcile(&mut machine, true);
-        // Registry routing checked before acquiring this machine lock.
-        // Cancellation can close the linked work gate while that lock waits.
+        let _machine = lock(&self.machine);
         if !self.accepting(run) {
             return false;
         }
-        // Handle.answer synchronously publishes Resolved: never hold state.
-        machine
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.handle().answer(id, approval))
+        let handle = lock(&self.state).handle.clone();
+        handle.is_some_and(|handle| handle.answer(id, approval))
     }
     pub fn stop(&self, run: u64) -> bool {
-        let mut machine = lock(&self.machine);
-        self.reconcile(&mut machine, true);
-        if lock(&self.state).busy != Some(run) {
-            return false;
-        }
-        let Some(owner) = &machine.owner else {
+        let _machine = lock(&self.machine);
+        let handle = {
+            let state = lock(&self.state);
+            if state.busy != Some(run) {
+                return false;
+            }
+            state.handle.clone()
+        };
+        let Some(handle) = handle.filter(|handle| !handle.stopped()) else {
             return false;
         };
-        if owner.handle().stopped() {
-            return false;
-        }
-        owner.handle().stop();
+        handle.stop();
         true
     }
     #[cfg(test)]
@@ -1175,9 +1108,7 @@ impl Session {
         // Read-only polling can use the last published state while another
         // command owns admission. It must not time out a healthy view merely
         // because a different thread is loading this session's log.
-        if let Some(mut machine) = try_lock(&self.machine) {
-            self.reconcile(&mut machine, true);
-        }
+        self.maintain();
         let mut state = lock(&self.state);
         if cursor.is_some_and(|cursor| cursor > state.sequence)
             || finished > state.finish_sequence
@@ -1242,12 +1173,12 @@ impl Drop for Session {
             .machine
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        if machine.owner.is_none() && machine.servers.is_none() {
+        if machine.servers.is_none() {
             return;
         }
         // Registry removal first retires idle owners; Registry destruction
         // transfers remaining owners to its one cleanup worker. Standalone
-        // unit owners use this cooperative fallback, never a callback join.
+        // unit owners use this cooperative fallback; no worker is joined.
         self.shutdown();
     }
 }
@@ -1332,7 +1263,7 @@ impl State {
         }
         Ok(returned)
     }
-    fn question(&mut self, question: Question, reply: SyncSender<Approval>) -> Result<()> {
+    fn question(&mut self, question: Question) -> Result<()> {
         let bytes = json::encode(&question, QUESTION_BYTES)
             .map_err(|_| Error::new("RuntimeQuestionLimit"))?
             .len();
@@ -1350,7 +1281,6 @@ impl State {
             Pending {
                 question,
                 bytes,
-                _reply: reply,
                 _charge: charge,
             },
         );
@@ -1447,11 +1377,11 @@ impl State {
         }
     }
 }
-/// Control also captures transient Done events from preflight failures and
+/// The worker also captures transient Done records from preflight failures and
 /// failed appends. Verify only the bounded expected record at the engine's
 /// exact cutoff, never a later metadata length or a preceding run's Done.
-fn recorded_done(path: &Path, start: Option<u64>, end: Option<u64>, done: &Event) -> bool {
-    let Event::Record(record @ Record::Done { .. }) = done else {
+fn recorded_done(path: &Path, start: Option<u64>, end: Option<u64>, record: &Record) -> bool {
+    let Record::Done { .. } = record else {
         return false;
     };
     let Some(end) = end.filter(|end| *end > start.unwrap_or(0)) else {
@@ -1492,8 +1422,46 @@ mod tests {
         test_support::{self, HANG, Peer, chat, response, tempdir},
     };
     use serde_json::json;
-    use std::{fs, thread, time::Instant};
+    use std::{fs, sync::atomic::AtomicBool, thread, time::Instant};
 
+    // Synthetic post-turn boundaries exercise the production finish step;
+    // only a real follow-up needs a worker, since no preceding turn ran here.
+    struct Completion {
+        recorded: bool,
+        done: Option<Record>,
+        diagnostic: Option<Diagnostic>,
+        outcome: Option<Outcome>,
+        error: Option<String>,
+        seen: Option<u64>,
+    }
+    fn finish_fixture(session: &Arc<Session>, end: Completion, interactive: bool) {
+        let id = lock(&session.state).busy.expect("fixture run");
+        let mut run = session.target(id, end.seen);
+        let next = session.finish(
+            &mut run,
+            Finished {
+                run: id,
+                recorded: end.recorded,
+                done: end.done,
+                diagnostic: end.diagnostic,
+                outcome: end.outcome,
+                error: end.error,
+                log_end: end.seen,
+                sequence: 0,
+            },
+            &mut None,
+        );
+        if let Some(text) = next {
+            let cfg = lock(&session.machine)
+                .cfg
+                .clone()
+                .expect("fixture configuration");
+            let session = session.clone();
+            thread::spawn(move || {
+                session.work(cfg, Task::Prompt(text), None, run, interactive, None)
+            });
+        }
+    }
     fn config_at(path: &std::path::Path, endpoint: &str) -> Config {
         let config_path = path.join("config.json");
         test_support::write(
@@ -1511,7 +1479,10 @@ mod tests {
         loop {
             let update = session.poll(client, None, 0, 0).unwrap();
             if update.busy.is_none() {
-                return update;
+                // Idle publication precedes the worker releasing machine.
+                // Drive maintenance only after that critical section ends.
+                drop(lock(&session.machine));
+                return session.poll(client, None, 0, 0).unwrap();
             }
             assert!(Instant::now() < end, "turn did not finish");
             thread::yield_now();
@@ -1591,11 +1562,11 @@ mod tests {
     #[test]
     fn contended_admission_does_not_block_maintenance_retirement_or_published_poll() {
         let tmp = tempdir();
-        let session = Arc::new(Session::new(
+        let session = Session::new(
             tmp.path().join("session"),
             tmp.path().join("sessions"),
             Clock::test(None),
-        ));
+        );
         session.attach("view", None).unwrap();
         lock(&session.state)
             .push(Event::Warning {
@@ -1817,7 +1788,21 @@ mod tests {
             thread::yield_now();
         }
         for session in [&root, &child, &grand] {
-            assert!(!lock(&session.machine).interactive);
+            let records = test_support::records(&session.path.join(LOG));
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record["type"] != "policy" || record["approval"].is_null()),
+                "scripted descendants must never record a manual approval"
+            );
+            if !Arc::ptr_eq(session, &child) {
+                assert!(
+                    records
+                        .iter()
+                        .any(|record| record["type"] == "policy" && record["decision"] == "ask"),
+                    "direct scripted asks must still be recorded"
+                );
+            }
             let state = lock(&session.state);
             assert!(state.questions.is_empty());
             assert_eq!(
@@ -1841,7 +1826,13 @@ mod tests {
         let asked = question(&registry, &child, "child-view");
         assert_eq!(asked.run, independent.run);
         assert_eq!(asked.tool_call_id, "child-independent");
-        assert!(lock(&child.machine).interactive);
+        assert!(
+            child
+                .questions()
+                .iter()
+                .any(|question| question.run == independent.run && question.id == asked.id),
+            "independent child work must publish an answerable question"
+        );
         assert!(!registry.stop(&root, admission.receipt.run));
         assert!(registry.answer(&child, asked.run, asked.id, Approval::Deny));
         let ended = tree_finished(&registry, &child, "child-view");
@@ -2011,18 +2002,20 @@ mod tests {
             Clock::test(None),
         );
         session.attach("view", None).unwrap();
-        lock(&session.machine).next_run = 7;
+
         {
             let mut state = lock(&session.state);
             state.busy = Some(7);
-            state.completion = Some(Completion {
+            let end = Completion {
                 done: None,
                 diagnostic: None,
                 recorded: false,
                 outcome: Some(Outcome::Completed),
                 error: None,
                 seen: None,
-            });
+            };
+            drop(state);
+            finish_fixture(&session, end, true);
         }
         assert_eq!(
             session
@@ -2172,14 +2165,7 @@ mod tests {
         work.stop();
         registry.maintain();
         assert_eq!(child.busy(), Some(independent.run));
-        assert!(
-            !lock(&child.machine)
-                .owner
-                .as_ref()
-                .unwrap()
-                .handle()
-                .stopped()
-        );
+        assert!(!lock(&child.state).handle.as_ref().unwrap().stopped());
         assert!(!child.stop(independent.run - 1));
         assert!(!child.answer(independent.run - 1, asked.id, Approval::AllowOnce));
         assert!(child.answer(independent.run, asked.id, Approval::Deny));
@@ -2209,7 +2195,7 @@ mod tests {
         {
             let mut machine = lock(&child.machine);
             machine.cfg = Some(cfg);
-            machine.next_run = next_run().unwrap();
+            let run = next_run().unwrap();
             machine.queue.push("late typed message").unwrap();
             machine.pin = Some(Pin {
                 work: work.clone(),
@@ -2219,19 +2205,22 @@ mod tests {
                 }),
             });
             let mut state = lock(&child.state);
-            state.busy = Some(machine.next_run);
+            state.busy = Some(run);
             state.pinned = true;
             state.work = Some(work.clone());
             state.link = Some(link);
             state.queued.push_back(prompt(1, "late typed message"));
-            state.completion = Some(Completion {
+            let end = Completion {
                 done: None,
                 diagnostic: None,
                 recorded: true,
                 outcome: Some(Outcome::Completed),
                 error: None,
                 seen: Some(0),
-            });
+            };
+            drop(state);
+            drop(machine);
+            finish_fixture(&child, end, true);
         }
         registry.maintain();
         assert!(
@@ -2243,7 +2232,8 @@ mod tests {
         tree_finished(&registry, &child, "view");
         registry.maintain();
         assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
-        assert_eq!(received.try_iter().count(), 1);
+        received.recv_timeout(HANG).unwrap();
+        assert_eq!(received.try_iter().count(), 0, "exactly one end callback");
         child.detach("view");
         drop(child);
         registry.maintain();
@@ -2252,8 +2242,16 @@ mod tests {
             "idle linked MCP ownership survives losing every child view"
         );
         flag.store(true, Ordering::Release);
-        registry.maintain();
-        registry.reaper.drain();
+        let end = Instant::now() + HANG;
+        while servers.upgrade().is_some() {
+            registry.maintain();
+            registry.reaper.drain();
+            assert!(
+                Instant::now() < end,
+                "idle worker did not release linked MCP ownership"
+            );
+            thread::yield_now();
+        }
         assert!(
             servers.upgrade().is_none(),
             "parent end releases the idle pin and MCP ownership"
@@ -2687,36 +2685,36 @@ mod tests {
     #[test]
     fn finished_and_undelivered_scripted_input_are_published_atomically() {
         let tmp = tempdir();
-        let session = Arc::new(Session::new(
+        let session = Session::new(
             tmp.path().join("session"),
             tmp.path().join("sessions"),
             Clock::test(None),
-        ));
+        );
         session.attach("script", None).unwrap();
         let run = next_run().unwrap();
         let mut input = prompt(1, "full\nundelivered scripted prompt");
         input.receipt.client = "script".into();
         input.receipt.run = run;
         let receipt = input.receipt.clone();
-        {
+        let end = {
             let mut state = lock(&session.state);
             state.busy = Some(run);
             state.initial = Some(input);
-            state.completion = Some(Completion {
+            Completion {
                 done: None,
                 diagnostic: None,
                 recorded: false,
                 outcome: None,
                 error: Some("SyntheticPreflight".into()),
                 seen: Some(0),
-            });
-        }
+            }
+        };
         let observed = Arc::new(AtomicBool::new(false));
         let checked = observed.clone();
         let reader = Arc::downgrade(&session);
         *lock(&session.after_finish_publish) = Some(Box::new(move || {
             // Deterministically poll just after the publication lock drops,
-            // while reconciliation still holds machine: the old race window.
+            // while the worker still holds machine: the old race window.
             let reader = reader.upgrade().unwrap();
             let update = reader.poll_claim("script", None, 0, 0, false).unwrap();
             assert_eq!(update.finished.len(), 1);
@@ -2729,7 +2727,7 @@ mod tests {
                 .unwrap();
             checked.store(true, Ordering::Release);
         }));
-        session.reconcile(&mut lock(&session.machine), false);
+        finish_fixture(&session, end, true);
         assert!(observed.load(Ordering::Acquire));
         assert!(lock(&session.state).returned.is_empty());
         assert_eq!(lock(&session.state).returned_bytes, 0);
@@ -2815,23 +2813,22 @@ mod tests {
         bytes.push(b'\n');
         let first = bytes.len() as u64;
         fs::write(tmp.path().join(LOG), &bytes).unwrap();
-        let event = Event::Record(done);
-        assert!(!recorded_done(tmp.path(), Some(first), Some(first), &event));
-        assert!(recorded_done(tmp.path(), Some(0), Some(first), &event));
+        assert!(!recorded_done(tmp.path(), Some(first), Some(first), &done));
+        assert!(recorded_done(tmp.path(), Some(0), Some(first), &done));
         bytes.extend_from_slice(b"a later edit must not change this run's cutoff\n");
         fs::write(tmp.path().join(LOG), &bytes).unwrap();
-        assert!(recorded_done(tmp.path(), Some(0), Some(first), &event));
+        assert!(recorded_done(tmp.path(), Some(0), Some(first), &done));
         assert!(!recorded_done(
             tmp.path(),
             Some(0),
             Some(bytes.len() as u64),
-            &event
+            &done
         ));
         assert!(!recorded_done(
             tmp.path(),
             Some(0),
             Some(first),
-            &Event::Record(Record::done(&Err(Error::new("Cancelled")), 0))
+            &Record::done(&Err(Error::new("Cancelled")), 0)
         ));
     }
     #[test]
@@ -2939,22 +2936,25 @@ mod tests {
         session.attach("reader", None).unwrap();
         let texts = ["first\nsecond\n", "another\nfull prompt"];
         {
-            let mut machine = lock(&session.machine);
-            machine.next_run = 1;
+            let machine = lock(&session.machine);
+
             let mut state = lock(&session.state);
             state.busy = Some(1);
             for (index, text) in texts.iter().enumerate() {
                 machine.queue.push(text).unwrap();
                 state.queued.push_back(prompt(index as u64 + 1, text));
             }
-            state.completion = Some(Completion {
+            let end = Completion {
                 done: None,
                 diagnostic: None,
                 recorded: false,
                 outcome: None,
                 error: Some("Cancelled".into()),
                 seen: Some(0),
-            });
+            };
+            drop(state);
+            drop(machine);
+            finish_fixture(&session, end, true);
         }
         let update = session.poll("reader", None, 0, 0).unwrap();
         assert_eq!(update.busy, None);
@@ -3022,8 +3022,8 @@ mod tests {
         ];
         let remaining = second.receipt.clone();
         {
-            let mut machine = lock(&session.machine);
-            machine.next_run = 7;
+            let machine = lock(&session.machine);
+
             machine.queue.push(&first.text).unwrap();
             machine.queue.push(&second.text).unwrap();
             let mut state = lock(&session.state);
@@ -3064,7 +3064,7 @@ mod tests {
             expected[1..]
         );
         {
-            let mut machine = lock(&session.machine);
+            let machine = lock(&session.machine);
             let mut state = lock(&session.state);
             state
                 .event(
@@ -3079,7 +3079,7 @@ mod tests {
             // becomes initial, retaining its old admission identity/run.
             assert_eq!(machine.queue.take(), ["PRIVATE-QUEUED-TEXT"]);
             state.initial = state.queued.pop_front();
-            machine.next_run = 8;
+
             state.busy = Some(8);
             for _ in 0..=REPLAY_COUNT {
                 state.push(Event::Dropped).unwrap();
@@ -3112,14 +3112,16 @@ mod tests {
                     0,
                 )))
                 .unwrap();
-            state.completion = Some(Completion {
+            let end = Completion {
                 done: None,
                 diagnostic: None,
                 recorded: true,
                 outcome: None,
                 error: Some("Cancelled".into()),
                 seen: state.log_end,
-            });
+            };
+            drop(state);
+            finish_fixture(&session, end, true);
         }
         session.maintain();
         for _ in 0..=REPLAY_COUNT {
@@ -3171,7 +3173,6 @@ mod tests {
             queued: false,
         };
         {
-            lock(&session.machine).next_run = 9;
             let mut state = lock(&session.state);
             state.busy = Some(9);
             state.initial = Some(Prompt {
@@ -3181,14 +3182,18 @@ mod tests {
             });
         }
         assert_eq!(session.poll("view", None, 0, 0).unwrap().pending, [parent]);
-        lock(&session.state).completion = Some(Completion {
-            done: None,
-            diagnostic: None,
-            recorded: false,
-            outcome: None,
-            error: Some("Cancelled".into()),
-            seen: None,
-        });
+        finish_fixture(
+            &session,
+            Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("Cancelled".into()),
+                seen: None,
+            },
+            true,
+        );
         let ended = session.poll("view", None, 0, 0).unwrap();
         assert!(ended.pending.is_empty());
         assert!(ended.returned.is_empty());
@@ -3435,8 +3440,8 @@ mod tests {
         session.attach("client-1", None).unwrap();
         session.attach("other", None).unwrap();
         {
-            let mut machine = lock(&session.machine);
-            machine.next_run = 1;
+            let machine = lock(&session.machine);
+
             let mut state = lock(&session.state);
             state.busy = Some(1);
             state.initial = Some(prompt(1, &"i".repeat(PROMPT_LIMIT)));
@@ -3459,14 +3464,18 @@ mod tests {
             json::encode(&pending, 64 * 1024).is_ok(),
             "maximum prompts do not duplicate their bodies in pending"
         );
-        lock(&session.state).completion = Some(Completion {
-            done: None,
-            diagnostic: None,
-            recorded: false,
-            outcome: None,
-            error: Some("Cancelled".into()),
-            seen: Some(0),
-        });
+        finish_fixture(
+            &session,
+            Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("Cancelled".into()),
+                seen: Some(0),
+            },
+            true,
+        );
         assert!(
             session
                 .poll("other", None, 0, 0)
@@ -3564,14 +3573,7 @@ mod tests {
             .settle(Some(accepted.run), Some(&base), &now, None)
             .unwrap();
         assert_eq!(fs::metadata(session.path.join(LOG)).unwrap().len(), before);
-        assert!(
-            !lock(&session.machine)
-                .owner
-                .as_ref()
-                .unwrap()
-                .handle()
-                .stopped()
-        );
+        assert!(!lock(&session.state).handle.as_ref().unwrap().stopped());
         session.detach("origin");
         assert!(session.answer(accepted.run, question.id, Approval::Deny));
         let update = finished(&session, "reader");
@@ -3653,16 +3655,20 @@ mod tests {
             owner
                 .settle(Some(index + 1), Some(&base), &now, None)
                 .unwrap();
-            // Every owner completes on the first pass: reconcile must not
-            // bypass the budget, nor apply twice for the selected owner.
-            lock(&owner.state).completion = Some(Completion {
-                done: None,
-                diagnostic: None,
-                recorded: false,
-                outcome: None,
-                error: Some("Cancelled".into()),
-                seen: None,
-            });
+            // Finish every worker before maintenance: publication must not
+            // bypass the settings budget or apply twice for its selected owner.
+            finish_fixture(
+                &owner,
+                Completion {
+                    done: None,
+                    diagnostic: None,
+                    recorded: false,
+                    outcome: None,
+                    error: Some("Cancelled".into()),
+                    seen: None,
+                },
+                true,
+            );
             owners.push(owner);
         }
         for (pass, selected) in owners.iter().enumerate() {
@@ -3681,6 +3687,165 @@ mod tests {
             assert_eq!(history.settings.as_ref(), Some(&now));
         }
         assert!(!registry.active());
+    }
+    #[test]
+    fn idle_admission_does_not_write_deferred_settings_over_its_seen_boundary() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", Some("before".into())).unwrap();
+        let weak = Arc::downgrade(&session);
+        *lock(&session.before_finish) = Some(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            let base = session::history(&session.path, &crate::cancel::Flag::new(false))
+                .unwrap()
+                .settings
+                .unwrap();
+            session
+                .settle(
+                    session.busy(),
+                    Some(&base),
+                    &Settings {
+                        name: Some("after".into()),
+                        ..base.clone()
+                    },
+                    None,
+                )
+                .unwrap();
+        }));
+        let (published, observed) = std::sync::mpsc::channel();
+        let weak = Arc::downgrade(&session);
+        *lock(&session.after_finish_publish) = Some(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            // machine is still held, so this poll cannot persist settings.
+            let update = session.poll("view", None, 0, 0).unwrap();
+            assert!(update.busy.is_none());
+            assert!(lock(&session.state).settings_pending);
+            published.send(update).unwrap();
+        }));
+        let first = session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("first".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let idle = observed.recv_timeout(HANG).unwrap();
+        assert_eq!(idle.finished[0].run, first.run);
+        assert_eq!(idle.finished[0].outcome, Some(Outcome::Completed));
+        let second = session
+            .admit(
+                "view",
+                2,
+                Task::Prompt("second".into()),
+                idle.log_end,
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let ended = finished(&session, "view");
+        assert_eq!(ended.finished.len(), 2);
+        assert_eq!(ended.finished[1].run, second.run);
+        assert!(
+            ended
+                .finished
+                .iter()
+                .all(|end| end.recorded && end.outcome == Some(Outcome::Completed))
+        );
+        assert!(ended.returned.is_empty());
+        assert!(!lock(&session.state).settings_pending);
+        assert_eq!(
+            session::history(&session.path, &crate::cancel::Flag::new(false))
+                .unwrap()
+                .settings
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("after")
+        );
+        assert_eq!(peer.finish().len(), 2);
+    }
+    #[test]
+    fn a_new_completion_retries_previously_failed_deferred_settings() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", Some("before".into())).unwrap();
+        session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("first".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        finished(&session, "view");
+        let base = session::history(&session.path, &crate::cancel::Flag::new(false))
+            .unwrap()
+            .settings
+            .unwrap();
+        let now = Settings {
+            name: Some("deferred rename".into()),
+            ..base.clone()
+        };
+        let writer = session::Session::existing(&session.path).unwrap();
+        assert_eq!(
+            session
+                .settle(None, Some(&base), &now, None)
+                .unwrap_err()
+                .name(),
+            "SessionBusy"
+        );
+        assert!(lock(&session.state).settings_pending);
+        drop(writer);
+        session
+            .admit(
+                "view",
+                2,
+                Task::Prompt("second".into()),
+                None,
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let ended = finished(&session, "view");
+        assert_eq!(ended.finished.len(), 2);
+        assert!(
+            ended
+                .finished
+                .iter()
+                .all(|end| end.outcome == Some(Outcome::Completed))
+        );
+        assert!(!lock(&session.state).settings_pending);
+        assert_eq!(
+            session::history(&session.path, &crate::cancel::Flag::new(false))
+                .unwrap()
+                .settings,
+            Some(now)
+        );
+        assert_eq!(ended.events.iter().filter(|frame| matches!(&frame.event, Event::Warning { content } if content == "settings not saved: SessionBusy")).count(), 1);
+        assert_eq!(peer.finish().len(), 2);
     }
     #[test]
     fn pending_settings_merge_only_changed_fields_and_effort_preserves_the_frame() {
@@ -3738,14 +3903,18 @@ mod tests {
                 .name(),
             "RuntimeChanged"
         );
-        lock(&session.state).completion = Some(Completion {
-            done: None,
-            diagnostic: None,
-            recorded: false,
-            outcome: None,
-            error: Some("Cancelled".into()),
-            seen: None,
-        });
+        finish_fixture(
+            &session,
+            Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("Cancelled".into()),
+                seen: None,
+            },
+            true,
+        );
         session.maintain();
         let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
         assert_eq!(
@@ -3833,16 +4002,20 @@ mod tests {
             let mut state = lock(&session.state);
             state.busy = Some(7);
             state.queued.push_back(prompt(1, "late\ncomplete prompt"));
-            state.completion = Some(Completion {
+            let end = Completion {
                 done: None,
                 diagnostic: None,
                 recorded: true,
                 outcome: Some(Outcome::Completed),
                 error: None,
                 seen: Some(0),
-            });
+            };
+            drop(state);
+            drop(machine);
+            session.interrupt();
+            finish_fixture(&session, end, true);
         }
-        // This would try to start another real turn without the interrupt.
+        // Interrupt returns the queued input instead of starting a follow-up.
         session.shutdown();
         session.reaper.drain();
         assert!(
@@ -4003,48 +4176,197 @@ mod tests {
         assert_eq!(work.parent_end(), Some(cutoff));
     }
     #[test]
-    fn last_output_drop_reports_unwind_without_joining_from_the_callback() {
-        let state = Arc::new(Mutex::new(State {
-            busy: Some(9),
-            ..State::default()
-        }));
-        drop(OutputEnd {
-            state: state.clone(),
-            run: 9,
-            finished: AtomicBool::new(false),
+    fn worker_unwind_reports_one_failure_and_notifies_its_linked_parent_once() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+            0,
+            "unwind",
+            "printf never-executed"
+        )]))))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        let work = Work::new();
+        let link = Link {
+            parent: None,
+            label: "child".into(),
+            flag: Arc::new(crate::cancel::Flag::new(false)),
+        };
+        let (notify, notified) = std::sync::mpsc::channel();
+        lock(&session.machine).pin = Some(Pin {
+            work: work.clone(),
+            link: link.clone(),
+            on_end: Arc::new(move || notify.send(()).unwrap()),
         });
+        {
+            let mut state = lock(&session.state);
+            state.busy = Some(9);
+            state.work = Some(work.clone());
+            state.link = Some(link);
+            state.pinned = true;
+        }
+        let mut run = session.target(9, Some(0));
+        run.output = Arc::new(|_| panic!("engine output unwind"));
+        run.handle = control::Handle::new(&run.output);
+        session.clone().work(
+            cfg,
+            Task::Prompt("not inferred".into()),
+            None,
+            run,
+            true,
+            None,
+        );
+        let failed = session.poll("view", None, 0, 0).unwrap();
+        assert_eq!(failed.finished.len(), 1);
         assert_eq!(
-            lock(&state).completion.as_ref().unwrap().error.as_deref(),
+            failed.finished[0].error.as_deref(),
             Some("RuntimeEngineFailed")
         );
-        assert!(!lock(&state).completion.as_ref().unwrap().recorded);
-        // A real completion wins over output teardown.
-        lock(&state).completion = Some(Completion {
-            done: None,
-            diagnostic: None,
-            recorded: true,
-            outcome: Some(Outcome::Completed),
-            error: None,
-            seen: None,
-        });
-        drop(OutputEnd {
-            state: state.clone(),
-            run: 9,
-            finished: AtomicBool::new(false),
-        });
+        assert!(!failed.finished[0].recorded);
+        assert_eq!(peer.finish().len(), 1);
+        let error = work.outcome().unwrap().unwrap_err();
+        assert_eq!(error.name(), "ChildFailed");
+        assert!(error.facts().iter().any(|fact| matches!(fact,
+            crate::error::Fact::Reason(reason) if reason == "RuntimeEngineFailed")));
+        assert_eq!(notified.try_recv(), Ok(()));
         assert_eq!(
-            lock(&state).completion.as_ref().unwrap().outcome,
-            Some(Outcome::Completed)
+            notified.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
         );
-        lock(&state).completion = None; // the reaper has taken Finished
-        drop(OutputEnd {
-            state: state.clone(),
-            run: 9,
-            finished: AtomicBool::new(true),
-        });
+    }
+    #[test]
+    fn late_followup_uses_the_same_worker_original_launch_and_fresh_control_target() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let mut cfg = config_at(tmp.path(), &peer.url);
+        cfg.variables = Arc::new(Variables::new(vec![(
+            "LH_SAVED_WORKER".into(),
+            "original".into(),
+        )]));
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", Some("before".into())).unwrap();
+        let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
+        let expected_variables = cfg.variables.clone();
+        let path = cfg.path.clone();
+        let mut queued_launch = launch.clone();
+        queued_launch.model = "unrelated-submitter-model".into();
+        queued_launch.variables = vec![(
+            b"LH_SAVED_WORKER".to_vec(),
+            b"not-the-accepted-environment".to_vec(),
+        )];
+        let (threads, observed) = std::sync::mpsc::channel();
+        let weak = Arc::downgrade(&session);
+        *lock(&session.before_finish) = Some(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            threads.send(thread::current().id()).unwrap();
+            let variables = lock(&session.machine).variables.as_ref().unwrap().clone();
+            assert!(*variables == *expected_variables);
+            // This is after turn::run returned: neither a writer nor machine
+            // lock may be retained while accepted work waits to continue.
+            drop(session::Session::existing(&session.path).unwrap());
+            let (old, stale) = {
+                let state = lock(&session.state);
+                (state.busy.unwrap(), state.handle.as_ref().unwrap().clone())
+            };
+            let queued = session
+                .submit_target(
+                    "view",
+                    2,
+                    "late complete input".into(),
+                    None,
+                    Some(old),
+                    &queued_launch,
+                )
+                .unwrap();
+            assert_eq!(queued.run, old);
+            assert!(queued.queued);
+            let base = session::history(&session.path, &crate::cancel::Flag::new(false))
+                .unwrap()
+                .settings
+                .unwrap();
+            session
+                .settle(
+                    Some(old),
+                    Some(&base),
+                    &Settings {
+                        name: Some("after".into()),
+                        ..base.clone()
+                    },
+                    None,
+                )
+                .unwrap();
+            // Reopening the config would fail: the accepted follow-up must
+            // keep its resolved launch, not the next submitter’s settings.
+            fs::write(path, b"not valid configuration").unwrap();
+            let weak = Arc::downgrade(&session);
+            *lock(&session.before_finish) = Some(Box::new(move || {
+                let session = weak.upgrade().unwrap();
+                threads.send(thread::current().id()).unwrap();
+                let current = lock(&session.state).busy.unwrap();
+                assert_ne!(current, old);
+                assert!(!session.stop(old));
+                assert!(!session.answer(old, 0, Approval::AllowOnce));
+                stale.stop();
+                assert!(!lock(&session.state).handle.as_ref().unwrap().stopped());
+                assert!(lock(&session.state).settings_pending);
+                let machine = lock(&session.machine);
+                assert!(Arc::ptr_eq(machine.servers.as_ref().unwrap(), &servers));
+                assert!(Arc::ptr_eq(machine.variables.as_ref().unwrap(), &variables));
+            }));
+        }));
+        let receipt = session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("first input".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let ended = finished(&session, "view");
+        let first = observed.recv_timeout(HANG).unwrap();
+        assert_eq!(
+            observed.recv_timeout(HANG).unwrap(),
+            first,
+            "accepted follow-ups must not start another worker"
+        );
+        assert_eq!(ended.finished.len(), 2);
+        assert_eq!(ended.finished[0].run, receipt.run);
+        assert!(ended.finished[1].run > receipt.run);
         assert!(
-            lock(&state).completion.is_none(),
-            "output teardown must not invent a second completion"
+            ended
+                .finished
+                .iter()
+                .all(|end| end.outcome == Some(Outcome::Completed) && end.recorded)
+        );
+        assert!(ended.pending.is_empty());
+        assert!(ended.returned.is_empty());
+        assert!(!lock(&session.state).settings_pending);
+        drop(session::Session::existing(&session.path).unwrap());
+        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        assert_eq!(history.settings.unwrap().name.as_deref(), Some("after"));
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        let followup: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(followup["model"], "synthetic");
+        assert!(
+            followup["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "user"
+                    && message["content"] == "late complete input")
         );
     }
     #[test]
@@ -4068,23 +4390,26 @@ mod tests {
         session.attach("reader", None).unwrap();
         let initial_run = next_run().unwrap();
         // Precisely the state at the last-deliver/Finished boundary, without
-        // timing sleeps or a second engine: the next run is real Owned/turn.
+        // timing sleeps or a second engine: the follow-up uses the real session worker.
         {
             let mut machine = lock(&session.machine);
-            machine.next_run = initial_run;
+
             machine.cfg = Some(cfg);
             machine.queue.push("late\ncomplete prompt").unwrap();
             let mut state = lock(&session.state);
             state.busy = Some(initial_run);
             state.queued.push_back(prompt(7, "late\ncomplete prompt"));
-            state.completion = Some(Completion {
+            let end = Completion {
                 done: None,
                 diagnostic: None,
                 recorded: true,
                 outcome: Some(Outcome::Completed),
                 error: None,
                 seen: Some(0),
-            });
+            };
+            drop(state);
+            drop(machine);
+            finish_fixture(&session, end, true);
         }
         session.maintain();
         let end = Instant::now() + HANG;
@@ -4160,9 +4485,8 @@ mod tests {
         // is real and held at its request, not a sleep or guessed schedule.
         {
             let mut machine = lock(&session.machine);
-            machine.next_run = own_run;
+
             machine.cfg = Some(cfg);
-            machine.interactive = false;
             machine.queue.push("late view input").unwrap();
             let mut state = lock(&session.state);
             state.busy = Some(own_run);
@@ -4172,14 +4496,17 @@ mod tests {
             late.receipt.run = own_run;
             state.queued.push_back(late);
             state.push(Event::Record(own_done)).unwrap();
-            state.completion = Some(Completion {
+            let end = Completion {
                 recorded: true,
                 done: None,
                 diagnostic: None,
                 outcome: Some(Outcome::Completed),
                 error: None,
                 seen: Some(before),
-            });
+            };
+            drop(state);
+            drop(machine);
+            finish_fixture(&session, end, false);
         }
         session.maintain();
         arrival.recv_timeout(HANG).unwrap();
@@ -4273,7 +4600,6 @@ mod tests {
         let run = next_run().unwrap();
         {
             let mut machine = lock(&session.machine);
-            machine.next_run = run;
             machine.cfg = Some(cfg);
             machine.queue.push("late\ncomplete prompt").unwrap();
             let mut state = lock(&session.state);
@@ -4289,14 +4615,18 @@ mod tests {
         session
             .settle(Some(run), Some(&base), &now, Some(Effort::High))
             .unwrap();
-        lock(&session.state).completion = Some(Completion {
-            done: None,
-            diagnostic: None,
-            recorded: true,
-            outcome: Some(Outcome::Completed),
-            error: None,
-            seen: Some(before),
-        });
+        finish_fixture(
+            &session,
+            Completion {
+                done: None,
+                diagnostic: None,
+                recorded: true,
+                outcome: Some(Outcome::Completed),
+                error: None,
+                seen: Some(before),
+            },
+            true,
+        );
         session.maintain();
         let update = finished(&session, "reader");
         assert_eq!(update.finished.len(), 2);
@@ -4325,6 +4655,110 @@ mod tests {
         );
     }
     #[test]
+    fn unanswered_approval_survives_losing_every_view_and_can_be_answered_after_reattach() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([test_support::call(
+                0,
+                "asked",
+                "printf never-executed"
+            )])))),
+            response(&chat(None)),
+        ]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("origin", None).unwrap();
+        let accepted = session
+            .admit(
+                "origin",
+                1,
+                Task::Prompt("ask before executing".into()),
+                Some(0),
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let end = Instant::now() + HANG;
+        let asked = loop {
+            let update = session.poll("origin", None, 0, 0).unwrap();
+            if let Some(question) = update.questions.into_iter().next() {
+                break question;
+            }
+            assert!(Instant::now() < end, "approval was not published");
+            thread::yield_now();
+        };
+        session.detach("origin");
+        session.maintain();
+        assert!(!session.attached());
+        assert_eq!(session.busy(), Some(accepted.run));
+        assert!(session.accepting(accepted.run));
+        assert_eq!(session.questions()[0].id, asked.id);
+        session.attach("returning", None).unwrap();
+        let update = session.poll("returning", None, 0, 0).unwrap();
+        assert_eq!(update.questions.len(), 1);
+        assert_eq!(update.questions[0].id, asked.id);
+        assert!(session.answer(asked.run, asked.id, Approval::Deny));
+        let update = finished(&session, "returning");
+        assert!(update.questions.is_empty());
+        assert_eq!(lock(&session.state).question_bytes, 0);
+        assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
+        assert_eq!(peer.finish().len(), 2);
+    }
+
+    #[test]
+    fn question_budget_failure_finishes_the_owner_without_permission() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+            0,
+            "asked",
+            "printf never-executed"
+        )]))))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        let budget = Arc::new(QuestionBudget::default());
+        let full = budget.reserve(QUESTION_BYTES).unwrap();
+        lock(&session.state).budget = Some(budget.clone());
+        session.attach("view", None).unwrap();
+        let accepted = session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("must refuse the question".into()),
+                Some(0),
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let update = finished(&session, "view");
+        assert!(update.questions.is_empty());
+        assert_eq!(lock(&session.state).question_bytes, 0);
+        assert_eq!(update.finished.len(), 1);
+        assert_eq!(
+            update.finished[0].error.as_deref(),
+            Some("RuntimeQuestionLimit")
+        );
+        assert_eq!(update.finished[0].run, accepted.run);
+        assert!(
+            test_support::records(&session.path.join(LOG))
+                .iter()
+                .any(|record| record["type"] == "policy" && record["approval"] == "cancelled")
+        );
+        drop(full);
+        assert!(budget.reserve(QUESTION_BYTES).is_ok());
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
     fn pending_approval_count_and_bytes_refuse_without_evicting_or_answering() {
         let mut state = State::default();
         let question = |id| Question {
@@ -4337,34 +4771,27 @@ mod tests {
             child: None,
             why: "why".into(),
         };
-        let mut receivers = Vec::new();
         for id in 1..=QUESTIONS as u64 {
-            let (reply, receive) = std::sync::mpsc::sync_channel(1);
-            state.question(question(id), reply).unwrap();
-            receivers.push(receive);
+            state.question(question(id)).unwrap();
         }
-        let (reply, receive) = std::sync::mpsc::sync_channel(1);
+        let bytes = state.question_bytes;
         assert_eq!(
-            state.question(question(1000), reply).unwrap_err().name(),
+            state.question(question(1000)).unwrap_err().name(),
             "RuntimeQuestionLimit"
         );
         assert_eq!(state.questions.len(), QUESTIONS);
-        for receive in receivers {
-            assert!(matches!(
-                receive.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ));
+        assert_eq!(state.question_bytes, bytes);
+        for id in 1..=QUESTIONS as u64 {
+            assert_eq!(
+                state.questions[&id].question.tool_call_id,
+                format!("call-{id}")
+            );
         }
-        assert!(matches!(
-            receive.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        ));
         let mut state = State::default();
         let mut huge = question(1);
         huge.call = "x".repeat(QUESTION_BYTES);
-        let (reply, _receive) = std::sync::mpsc::sync_channel(1);
         assert_eq!(
-            state.question(huge, reply).unwrap_err().name(),
+            state.question(huge).unwrap_err().name(),
             "RuntimeQuestionLimit"
         );
         assert!(state.questions.is_empty());

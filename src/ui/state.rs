@@ -27,7 +27,6 @@ use crate::{
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::mpsc::{SyncSender, TrySendError},
     time::{Duration, Instant},
 };
 
@@ -51,6 +50,12 @@ pub enum Action {
     /// Replace the `$` word from this start to the cursor with the snippet
     /// at this path, in at most this many bytes.
     Snippet(usize, PathBuf, usize, bool),
+    /// Answer only the displayed authority question; stale answers never retry.
+    Answer {
+        run: u64,
+        id: u64,
+        choice: Approval,
+    },
     Cancel,
     Quit,
 }
@@ -88,22 +93,12 @@ pub struct Meta {
 /// typing that was meant for the prompt cannot answer.
 const GUARD: Duration = Duration::from_millis(400);
 
-/// A command waiting for the user's approval, raw, as the call gave it;
-/// `request` escapes and wraps it as it is shown. `live` while it
-/// is shown above the prompt, until the answer; else it is in the scrollback.
-/// Dropping `reply` refuses the call.
+/// An authority target with escaped display text, layout and input guard.
+/// `live` keeps it above the prompt; otherwise it stays in scrollback.
+/// Closing the display neither answers nor cancels accepted work.
 struct Ask {
-    id: String,
-    /// The child that asks, if not the session itself.
-    child: Option<String>,
-    /// The call, raw: it is escaped and wrapped as `request` shows it.
-    command: String,
-    details: String,
-    /// The policy rule that asks, as it is shown under the call.
-    why: String,
+    question: crate::runtime::Question,
     live: bool,
-    reply: SyncSender<Approval>,
-    /// When an approval key starts to count.
     ready: Instant,
 }
 
@@ -978,7 +973,10 @@ impl State {
                     .map(|row| Line::raw(self.stream_style, row)),
             );
         }
-        let asked = self.asking.front().map(|ask| ask.id.as_str());
+        let asked = self
+            .asking
+            .front()
+            .map(|ask| ask.question.tool_call_id.as_str());
         let running = self
             .calls
             .iter()
@@ -1106,7 +1104,6 @@ mod tests {
         ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
-    use std::sync::mpsc;
     /// The rule an approval in these tests names.
     const WHY: &str = "no shell rule matches: ask";
 
@@ -2113,11 +2110,15 @@ no output is printed"
             output: None,
             view: false,
         });
-        let (reply, answers) = mpsc::sync_channel(1);
-        ui.ask(&call, None, WHY, reply, at(0));
-        let answer = |ui: &mut State, input: &Input, ms| {
-            assert!(matches!(ui.answer(input, at(ms)).unwrap(), Action::None));
-            answers.try_recv().ok()
+        ui.ask(&call, None, WHY, at(0));
+        let answer = |ui: &mut State, input: &Input, ms| match ui.answer(input, at(ms)) {
+            Action::Answer {
+                run: 0,
+                id: 0,
+                choice,
+            } => Some(choice),
+            Action::None => None,
+            other => panic!("unexpected action: {other:?}"),
         };
         // Too soon: typing meant for the prompt does not answer.
         assert_eq!(answer(&mut ui, &key('y'), 399), None);
@@ -2136,10 +2137,14 @@ no output is printed"
         assert!(ui.asking());
         assert_eq!(answer(&mut ui, &key('n'), 9799), Some(Approval::Deny));
         assert!(!ui.asking(), "answered once");
-        let (reply, answers) = mpsc::sync_channel(1);
-        ui.ask(&call, None, WHY, reply, at(0));
-        assert!(matches!(ui.answer(&key('y'), at(400)), Ok(Action::None)));
-        assert_eq!(answers.try_recv().ok(), Some(Approval::AllowOnce));
+        ui.ask(&call, None, WHY, at(0));
+        assert!(matches!(
+            ui.answer(&key('y'), at(400)),
+            Action::Answer {
+                choice: Approval::AllowOnce,
+                ..
+            }
+        ));
         // Cancel and quit need no wait.
         let control = |ch| {
             Input::Key(Key {
@@ -2147,21 +2152,17 @@ no output is printed"
                 ..Key::new(Code::Char(ch))
             })
         };
-        let (reply, waiting) = mpsc::sync_channel(1);
-        ui.ask(&call, None, WHY, reply, at(0));
+        ui.ask(&call, None, WHY, at(0));
         let esc = Input::Key(Key::new(Code::Esc));
-        assert!(matches!(ui.answer(&esc, at(1)), Ok(Action::Cancel)));
+        assert!(matches!(ui.answer(&esc, at(1)), Action::Cancel));
+        assert!(matches!(ui.answer(&control('c'), at(1)), Action::Cancel));
+        assert!(matches!(ui.answer(&control('d'), at(1)), Action::Quit));
+        // Pure display returns the original target; only the authority can
+        // decide whether it remains answerable.
         assert!(matches!(
-            ui.answer(&control('c'), at(1)),
-            Ok(Action::Cancel)
+            ui.answer(&key('y'), at(400)),
+            Action::Answer { run: 0, id: 0, .. }
         ));
-        assert!(matches!(ui.answer(&control('d'), at(1)), Ok(Action::Quit)));
-        // A reply nobody waits for any more fails the answer.
-        drop(waiting);
-        assert_eq!(
-            ui.answer(&key('y'), at(400)).err().unwrap().name(),
-            "ApprovalClosed"
-        );
     }
 
     /// A call whose command holds a secret, for the notification tests.
@@ -2186,7 +2187,7 @@ no output is printed"
             let mut ui = State::new(meta, Clock::test(None));
             let mut written = Vec::new();
             for _ in 0..times {
-                ui.ask(&call, None, WHY, mpsc::sync_channel(1).0, Instant::now());
+                ui.ask(&call, None, WHY, Instant::now());
                 written.push(ui.take_notification());
                 ui.answered();
             }
@@ -2254,13 +2255,7 @@ no output is printed"
         // An approval announced itself already: its turn ends without a
         // second notification, and one answer later the next end does ring.
         let mut ui = State::new(meta(Some("parser"), false, true), Clock::test(None));
-        ui.ask(
-            &secret_call(),
-            None,
-            WHY,
-            mpsc::sync_channel(1).0,
-            Instant::now(),
-        );
+        ui.ask(&secret_call(), None, WHY, Instant::now());
         assert!(ui.take_notification().contains("approval waiting"));
         finish(&mut ui, Ok(Outcome::ApprovalRequired), 1_000);
         assert_eq!(ui.take_notification(), "");
@@ -2292,7 +2287,6 @@ no output is printed"
             }),
             None,
             WHY,
-            mpsc::sync_channel(1).0,
             Instant::now(),
         );
         let (live, _, _) = ui.live(40);
@@ -2340,10 +2334,8 @@ no output is printed"
                 view: false,
             })
         };
-        let (first, firsts) = mpsc::sync_channel(1);
-        let (second, seconds) = mpsc::sync_channel(1);
-        ui.ask(&call("first"), None, WHY, first, start);
-        ui.ask(&call("second"), Some("w"), WHY, second, start);
+        ui.ask(&call("first"), None, WHY, start);
+        ui.ask(&call("second"), Some("w"), WHY, start);
         // The question and its details.
         let shown = |ui: &State| {
             let rows = texts(&ui.live(10).0);
@@ -2353,8 +2345,15 @@ no output is printed"
         assert_eq!(shown(&ui)[0], "? first");
         let yes = Input::Key(Key::new(Code::Char('y')));
         let later = start + Duration::from_secs(1);
-        assert!(matches!(ui.answer(&yes, later), Ok(Action::None)));
-        assert_eq!(firsts.try_recv().ok(), Some(Approval::AllowOnce));
+        assert!(matches!(
+            ui.answer(&yes, later),
+            Action::Answer {
+                choice: Approval::AllowOnce,
+                ..
+            }
+        ));
+        // Present the next only after the authority call returns.
+        ui.show(later);
         // The next waits its own guard, and says which child asks.
         assert_eq!(
             shown(&ui),
@@ -2363,11 +2362,15 @@ no output is printed"
                 "  child w · environment /bin/sh -c · cwd /fixture · timeout 1s"
             ]
         );
-        assert!(matches!(ui.answer(&yes, later), Ok(Action::None)));
-        assert!(seconds.try_recv().is_err());
+        assert!(matches!(ui.answer(&yes, later), Action::None));
         let after = later + Duration::from_secs(1);
-        assert!(matches!(ui.answer(&yes, after), Ok(Action::None)));
-        assert_eq!(seconds.try_recv().ok(), Some(Approval::AllowOnce));
+        assert!(matches!(
+            ui.answer(&yes, after),
+            Action::Answer {
+                choice: Approval::AllowOnce,
+                ..
+            }
+        ));
         assert!(!ui.asking());
     }
 
@@ -2392,7 +2395,6 @@ no output is printed"
             }),
             None,
             WHY,
-            mpsc::sync_channel(1).0,
             Instant::now(),
         );
         assert!(
@@ -2444,7 +2446,6 @@ no output is printed"
             }),
             None,
             WHY,
-            mpsc::sync_channel(1).0,
             Instant::now(),
         );
         assert_eq!(

@@ -98,9 +98,13 @@ lh [--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--pr
 Plain `lh` starts or joins a private local runtime under the state root; no
 service is installed and no network listener starts. Opening the same session
 in another terminal shares its actual turn, queued input, approvals and
-cancellation. Closing or switching a view does not cancel accepted work. Use
-Ctrl-C or the cancel binding to stop it explicitly. Idle history edits still
-require a free session writer and are checked against the log you saw.
+cancellation. Approval answers target the displayed run and question directly;
+a stale answer is never retried against another question. If a question has
+already closed (answered elsewhere, cancelled, or its child stopped), the
+terminal reports it and stays open. Closing or switching a view does not cancel
+accepted work. Use Ctrl-C or the cancel binding to stop it explicitly. Idle
+history edits still require a free session writer and are checked against the
+log you saw.
 
 The runtime owns tool/MCP resources, not the terminal that first started it.
 A new idle turn uses the submitting view's host variables; queued messages keep
@@ -115,8 +119,11 @@ The authority admits at most 32 resident session owners and 64 control
 connections. Idle unattached owners are evicted; a busy or linked child is
 not. These are runtime-wide bounds, independent of a profile's agent limit.
 They also bound parallel `lh run` callers. Deferred settings persistence reads
-the bounded session log on the authority thread, at most one application per
-maintenance pass. Local disks are supported; slow/network filesystems and
+the bounded session log, at most once per authority maintenance pass; a view's
+poll may also apply its own session's pending settings. Finishing a turn is not
+a settings-save barrier. If a later save changes history after a view's last
+read, stale input is refused and returned rather than run against unseen
+settings. Local disks are supported; slow/network filesystems and
 uninterruptible kernel I/O are not qualified. Such stalls cannot guarantee a
 shutdown deadline, stopped provider billing or forced cleanup.
 Live descendants appear below the input as `/session PARENT/NAME`, including
