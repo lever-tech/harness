@@ -375,9 +375,13 @@ tool. A child is a session in `SESSION/agents/NAME` with its own profile's
 model and policy. A new child inherits its parent's saved launcher and host
 launch directory, not its profile's environment. An existing child keeps its
 own saved values. The policy's `agent` rules decide each message
-by the child's profile name. Live and idle descendants appear below the input;
-`/session PARENT/NAME` opens one through its existing authority, without another
-engine. Busy input queues at safe boundaries; idle input starts normal work.
+by the child's profile name. Only working descendants appear below the input;
+`/session PARENT/NAME` opens any child, including idle ones, through its existing
+authority, without another engine. Busy input queues at safe boundaries; idle
+input starts normal work. A message sent while the parent waits for children
+ends the wait at once: the wait
+reports the children as they stand, the message goes in, and the children
+keep running.
 During active delegation, parent cancellation still stops linked child work,
 including queued follow-up turns. Direct work started when the child is idle
 is independent. Approvals are single-use in the child and linked parent views.

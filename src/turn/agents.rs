@@ -13,6 +13,7 @@ use crate::{
     error::{Error, Fact, Result},
     executor::Run,
     file::Open,
+    queue::Queue,
     session::{self, History, Outcome, Record},
 };
 use std::{
@@ -430,6 +431,11 @@ impl Turn<'_, '_> {
                     .is_some_and(|running| running.work.running())
             });
             if !here && !external {
+                break;
+            }
+            // A prompt the user sent goes in at once: the wait ends with how
+            // the children stand, and they keep running.
+            if self.sink.queued.is_some_and(Queue::waiting) {
                 break;
             }
             if deadline.is_some_and(|deadline| clock.now() >= deadline) {
@@ -853,6 +859,79 @@ mod tests {
         assert!(reloaded.profile.api_key_command.is_none());
         check_tools(&reloaded, &child_path);
         assert_eq!(peer.finish().len(), 6);
+    }
+
+    #[test]
+    fn a_prompt_sent_during_a_wait_ends_it_and_the_children_keep_running() {
+        let tmp = tempdir();
+        let path = tmp.path().join("config.json");
+        write(
+            &path,
+            crate::test_support::config(json!({
+                "endpoint": "http://127.0.0.1:1/model", "model": "fixture"
+            })),
+        );
+        let mut cfg = Config::load(&path, None).unwrap();
+        cfg.variables = Arc::new(Variables::new(Vec::new()));
+        let clock = crate::clock::Clock::test(None);
+        let servers = crate::mcp::Servers::new(clock.clone());
+        let queue = Queue::default();
+        let flag = Flag::new(false);
+        let mut emit = |_| Ok(());
+        let mut sink = super::super::Sink {
+            origin: None,
+            spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: Some(&queue),
+            seen: None,
+        };
+        let seed = Task::Prompt("seed".into());
+        let mut turn = Turn::open(
+            &cfg,
+            &seed,
+            &tmp.path().join("session"),
+            &mut sink,
+            &flag,
+            &clock,
+        )
+        .unwrap();
+        turn.log(Record::Child {
+            name: "child".into(),
+            profile: "fixture".into(),
+        })
+        .unwrap();
+        let work = Work::new();
+        turn.agents.running.insert(
+            "child".into(),
+            Running {
+                work: work.clone(),
+                reported: false,
+            },
+        );
+        queue.push("typed during the wait").unwrap();
+        // Without the early end, this wait runs until the child ends. The
+        // watchdog ends the child then, so a regression fails instead of hanging.
+        let dog = {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                work.finish(Ok(Outcome::Completed));
+            })
+        };
+        let (text, failed) = turn.wait(&["child".into()], None).unwrap();
+        assert!(!failed);
+        assert_eq!(text, "child (fixture): running\n");
+        assert!(work.running(), "the wait ends, the child does not");
+        assert_eq!(
+            queue.claim().as_deref(),
+            Some("typed during the wait"),
+            "the prompt is still waiting for the turn's next pause"
+        );
+        work.finish(Ok(Outcome::Completed));
+        drop(dog);
     }
 
     #[test]
