@@ -1101,17 +1101,18 @@ impl State {
                     _ => Line::raw(Style::Plain, text),
                 }),
             );
-            // Descendants stay visible below input; /session ID/NAME opens
-            // either a live or an idle child without changing its work.
-            if self.pick.is_none() && !self.agents.is_empty() {
-                let available = height.saturating_sub(rows.len() + status).min(4);
-                let show = available.saturating_sub(usize::from(self.agents.len() > available));
-                for (name, busy) in self.agents.iter().take(show) {
-                    let state = if *busy { "working" } else { "idle" };
+            // Only working descendants stay below input; /session ID/NAME
+            // still opens either a working or an idle child.
+            let agents = self.agents.iter().filter(|(_, busy)| *busy);
+            let count = agents.clone().count();
+            if self.pick.is_none() && count > 0 {
+                let available = height.saturating_sub(rows.len() + reserved).min(4);
+                let show = available.saturating_sub(usize::from(count > available));
+                for (name, _) in agents.take(show) {
                     rows.push(
                         Line::raw(
                             Style::Secondary,
-                            format!("{state} · /session {}", safe(name)),
+                            format!("working · /session {}", safe(name)),
                         )
                         .clip(width),
                     );
@@ -1120,7 +1121,7 @@ impl State {
                     rows.push(
                         Line::raw(
                             Style::Secondary,
-                            format!("{} more agents · /session", self.agents.len() - show),
+                            format!("{} more agents · /session", count - show),
                         )
                         .clip(width),
                     );
@@ -1598,21 +1599,17 @@ mod tests {
     }
 
     #[test]
-    fn live_and_idle_children_are_below_input_without_moving_its_cursor() {
+    fn only_working_children_are_below_input_without_moving_its_cursor() {
         let mut ui = state();
         ui.meta.id = "parent".into();
         ui.agents = vec![
-            ("parent/review".into(), true),
             ("parent/draft".into(), false),
+            ("parent/review".into(), true),
         ];
         let (rows, row, column) = ui.live(8);
         assert_eq!(
             texts(&rows)[..3],
-            [
-                "› ",
-                "working · /session parent/review",
-                "idle · /session parent/draft"
-            ]
+            ["› ", "working · /session parent/review", ""]
         );
         assert_eq!((row, column), (0, 2));
         for height in 1..8 {
@@ -1622,6 +1619,40 @@ mod tests {
         }
         ui.select();
         assert!(ui.agents.is_empty());
+    }
+
+    #[test]
+    fn idle_children_leave_no_footer_or_overflow() {
+        let mut ui = state();
+        let (without_agents, _, _) = ui.live(8);
+        ui.agents = (0..10).map(|i| (format!("parent/{i}"), false)).collect();
+        let (rows, _, _) = ui.live(8);
+        assert_eq!(texts(&rows), texts(&without_agents));
+    }
+
+    #[test]
+    fn agent_footer_overflow_counts_only_working_children() {
+        let mut ui = state();
+        ui.agents = (0..10)
+            .map(|i| (format!("parent/{i}"), i % 2 == 1))
+            .collect();
+        let (rows, row, column) = ui.live(8);
+        assert_eq!(
+            texts(&rows)[..5],
+            [
+                "› ",
+                "working · /session parent/1",
+                "working · /session parent/3",
+                "working · /session parent/5",
+                "2 more agents · /session"
+            ]
+        );
+        assert_eq!((row, column), (0, 2));
+        for (_, busy) in &mut ui.agents {
+            *busy = false;
+        }
+        let (rows, _, _) = ui.live(8);
+        assert!(!texts(&rows).iter().any(|line| line.contains("/session")));
     }
 
     #[test]

@@ -129,9 +129,11 @@ read, stale input is refused and returned rather than run against unseen
 settings. Local disks are supported; slow/network filesystems and
 uninterruptible kernel I/O are not qualified. Such stalls cannot guarantee a
 shutdown deadline, stopped provider billing or forced cleanup.
-Live descendants appear below the input as `/session PARENT/NAME`, including
-idle children. Open one to inspect or message it; busy input queues normally,
-and idle input starts work. Active parent cancellation still reaches linked
+Only working descendants appear below the input as `/session PARENT/NAME`.
+Idle children remain accessible through `/session`. Open one to inspect or
+message it; busy input queues for the next pause, and idle input starts work.
+While the parent waits for children,
+busy input ends that wait at once; the children keep running. Active parent cancellation still reaches linked
 children; later independent work is not silently linked to an old parent.
 Recorded descendant usage updates the parent's cost while children run,
 without counting completion twice; incomplete prices remain a lower bound.
