@@ -4853,7 +4853,8 @@ fn stopped_by(signal: libc::c_int) {
                 session.to_str().unwrap(),
             ],
         );
-        terminal.until("ctrl-c cancels");
+        terminal.until("working · /session");
+        // A child wait is busy but has no model request/activity row.
         // SAFETY: signal 0 only probes the same fixture command, after the
         // new real view has attached to this exact still-running session.
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
