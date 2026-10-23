@@ -772,6 +772,13 @@ test("recoverable history also bounds complete text bytes, not only its row coun
   assert.ok(c.elements.returns.children.every((row) => row.children[0].textContent === "not sent:\n" + full));
 });
 
+test("model activity events do not add transcript rows", () => {
+  const c = client();
+  c.emit({ type: "requested" });
+  c.emit({ type: "generating" });
+  assert.deepEqual(c.rows(), []);
+});
+
 test("unknown events retain generic rendering", () => {
   const c = client();
   const event = { type: "future_event", value: "unchanged" };

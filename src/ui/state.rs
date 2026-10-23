@@ -60,6 +60,13 @@ pub enum Action {
     Quit,
 }
 
+/// Only observed model requests get an activity row; a busy turn alone does not.
+#[derive(Clone, Copy)]
+enum ModelActivity {
+    Requested,
+    Generating,
+}
+
 /// Profile facts shown; set from the configuration.
 #[derive(Default)]
 pub struct Meta {
@@ -152,11 +159,10 @@ fn started<'a>(records: impl Iterator<Item = &'a Record>) -> Option<u64> {
     running
 }
 
-/// The kind of the last row added to the transcript: a call block and the
-/// reply text around it never touch.
+/// The kind of the last row added to the transcript: a user message and
+/// the reply text or calls after it are set apart by one blank line.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
-    Call,
     User,
     Text,
 }
@@ -169,6 +175,7 @@ pub struct State {
     pub message: String,
     /// Set while a turn runs, since `since`.
     pub activity: Option<&'static str>,
+    model_activity: Option<ModelActivity>,
     pub since: Option<Instant>,
     /// A turn another view of the session started and did not end: it shows
     /// as running here until a `Done`, or `busy`, says it is not.
@@ -243,6 +250,15 @@ pub(super) fn duration(elapsed: Duration, tenths: bool) -> String {
 
 /// How soon a second press of a key must come to act as `twice`.
 const TWICE: std::time::Duration = std::time::Duration::from_millis(1000);
+/// The spinner's frames (cli-spinners `dots10`). Each one stands for `SPIN` of a turn's time.
+const FRAMES: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
+const SPIN: Duration = Duration::from_millis(80);
+
+/// The spinner's frame once a turn has run `elapsed`.
+fn frame(elapsed: Duration) -> char {
+    let step = elapsed.as_millis() / SPIN.as_millis();
+    FRAMES[step as usize % FRAMES.len()]
+}
 
 impl State {
     pub fn new(meta: Meta, clock: Clock) -> Self {
@@ -263,11 +279,9 @@ impl State {
         self.printed |= !self.out.is_empty();
         std::mem::take(&mut self.out)
     }
-    /// Two blank lines before a turn, unless it is the first thing shown.
-    /// A reply keeps at most one in a row, so two can only start a turn.
+    /// One blank line before a turn, unless it is the first thing shown.
     fn gap(&mut self) {
         if self.printed || !self.out.is_empty() {
-            self.row(Line(Vec::new()));
             self.row(Line(Vec::new()));
         }
     }
@@ -289,9 +303,6 @@ impl State {
             self.out.push(Line(Vec::new()));
         }
         self.out.push(line);
-    }
-    fn call_row(&mut self, line: Line) {
-        self.block_row(Row::Call, line);
     }
     /// A failure: its name on the status line and, when facts locate its
     /// cause, the whole of it in a note.
@@ -764,6 +775,7 @@ impl State {
         self.streamed = false;
         self.compacting = false;
         self.activity = None;
+        self.model_stopped();
         self.since = None;
         self.following = false;
         // The model stopped, and the user, who may have walked away, is the
@@ -801,6 +813,7 @@ impl State {
     /// Show the newest records of a session as they first showed, and offer
     /// its prompts as history.
     pub fn replay(&mut self, history: &History) {
+        self.model_stopped();
         let running = started(history.tail.iter());
         for message in history.messages.iter().filter(|m| m.typed()) {
             self.prompt
@@ -864,6 +877,7 @@ impl State {
         }
         self.following = false;
         self.activity = None;
+        self.model_stopped();
         self.since = None;
     }
     /// Calls a turn left without a result: it stopped, or another view's
@@ -872,9 +886,8 @@ impl State {
         for call in std::mem::take(&mut self.calls) {
             let note = "  no result: it may have run";
             let note = Line::raw(Style::Accent, note.into());
-            for line in self.call(&call, Some(note)) {
-                self.call_row(line);
-            }
+            let line = self.call(&call, Some(note), "$ ");
+            self.block_row(Row::Text, line);
         }
     }
 
@@ -926,23 +939,38 @@ impl State {
             parts.remove(drop);
         }
     }
-    /// The row that says what the turn does while nothing else shows it:
-    /// no reply streams and no call runs. The reply or the calls take its
-    /// place.
+    /// A request's observed phase, never a stand-in for tool or turn activity.
     fn doing(&self) -> Option<Line> {
-        let activity = self.activity?;
-        if self.streamed || !self.calls.is_empty() || !self.asking.is_empty() {
+        let activity = match self.model_activity? {
+            ModelActivity::Requested => "requested",
+            ModelActivity::Generating => "generating",
+        };
+        if !self.asking.is_empty() {
             return None;
         }
-        let mut parts = vec![match self.since {
-            Some(since) => format!("{activity} {}", duration(self.clock.since(since), false)),
-            None => activity.into(),
-        }];
-        if activity != "cancelling" {
-            parts.push("ctrl-c cancels".into());
-        }
-        let parts = parts.into_iter().map(|part| (Style::Secondary, part));
-        Some(Line::parts(parts).clip(self.limit()))
+        let elapsed = self.since.map(|since| self.clock.since(since));
+        let frame = elapsed.map_or(FRAMES[0], frame);
+        let time = match elapsed {
+            Some(elapsed) => format!("{frame} {activity} {}", duration(elapsed, false)),
+            None => format!("{frame} {activity}"),
+        };
+        Some(
+            Line::parts([
+                (Style::Secondary, time),
+                (Style::Secondary, "ctrl-c cancels".into()),
+            ])
+            .clip(self.limit()),
+        )
+    }
+    /// Local cancellation must hide the request before its final events arrive.
+    pub fn model_stopped(&mut self) {
+        self.model_activity = None;
+    }
+    /// What the redraw loop watches of a running turn: its whole seconds and
+    /// the spinner's step. The screen is redrawn when either changes.
+    pub fn tick(&self) -> Option<(u64, u128)> {
+        let elapsed = self.clock.since(self.since?);
+        Some((elapsed.as_secs(), elapsed.as_millis() / SPIN.as_millis()))
     }
     /// Switching views drops local presentation only; the authority keeps
     /// accepted and queued input, including its recovery disposition.
@@ -951,6 +979,7 @@ impl State {
         self.agents.clear();
         self.update(Event::Reset);
         self.activity = None;
+        self.model_stopped();
         self.since = None;
         self.following = false;
     }
@@ -960,10 +989,13 @@ impl State {
         let width = self.limit();
         // The status line's row, unless the picker is open over it.
         let status = usize::from(self.pick.is_none() && height > 1);
+        // One blank row sets the status line apart from the input.
+        let gap = usize::from(status == 1 && height > 2);
+        let reserved = status + gap;
         let mut top = Vec::new();
         if !self.stream.is_empty() {
             // The blank line the text's own rows will carry once printed.
-            if self.blank || self.last == Some(Row::Call) {
+            if self.blank {
                 top.push(Line(Vec::new()));
             }
             let (stream, _, _) = layout(&self.stream, "", "", width, 0);
@@ -977,30 +1009,43 @@ impl State {
             .asking
             .front()
             .map(|ask| ask.question.tool_call_id.as_str());
-        let running = self
-            .calls
-            .iter()
-            .any(|call| Some(call.id.as_str()) != asked);
-        // Running calls stand where their printed rows will, apart from
-        // the text above them.
-        if running && self.last == Some(Row::Text) {
-            top.push(Line(Vec::new()));
-        }
-        for call in self
-            .calls
-            .iter()
+        let calls: Vec<Line> = (self.calls.iter())
             .filter(|call| Some(call.id.as_str()) != asked)
-        {
-            let note = Line::raw(
-                Style::Secondary,
-                format!("  {}", duration(self.clock.since(call.since), false)),
-            );
-            top.extend(self.call(call, Some(note)));
+            .flat_map(|call| {
+                let elapsed = self.clock.since(call.since);
+                let note = Line::raw(Style::Secondary, format!("  {}", duration(elapsed, false)));
+                // The spinner stands where the `$` of its finished row will.
+                let prefix = format!("{} ", frame(elapsed));
+                // Live rows still need screen coordinates, without hanging
+                // indents. Finished calls bypass this layout entirely.
+                let line = self.call(call, Some(note), &prefix);
+                layout(&line.text(), "", "", width, 0)
+                    .0
+                    .into_iter()
+                    .map(|text| Line::raw(Style::Secondary, text))
+            })
+            .collect();
+        // Calls and model activity share the last block, set apart from
+        // the transcript above. Tool execution alone has no activity row.
+        match self.doing() {
+            Some(doing) => {
+                if self.printed || !self.out.is_empty() {
+                    top.push(Line(Vec::new()));
+                }
+                top.extend(calls);
+                top.push(doing);
+            }
+            None if !calls.is_empty() => {
+                if self.last.is_some_and(|last| last != Row::Text) {
+                    top.push(Line(Vec::new()));
+                }
+                top.extend(calls);
+            }
+            None => {}
         }
-        top.extend(self.doing());
         // The prompt is set apart as the turn it starts will be.
         if self.printed || !self.out.is_empty() || !top.is_empty() {
-            top.extend([Line(Vec::new()), Line(Vec::new())]);
+            top.push(Line(Vec::new()));
         }
         let (mut rows, mut row, column) = if let Some(confirm) = &self.confirm {
             let question = Line::raw(Style::Accent, "? ".into())
@@ -1069,13 +1114,13 @@ impl State {
             // The list sits under the prompt, in what room there is; while
             // it is open the status line is hidden and the list takes its row.
             if let Some(pick) = &self.pick {
-                let room = height.saturating_sub(rows.len() + status).min(height / 2);
+                let room = height.saturating_sub(rows.len() + reserved).min(height / 2);
                 rows.extend(pick.rows(width, room.max(2)));
             }
             (rows, row + waiting, column)
         };
         // Keep the cursor row and the status in view; drop from the top.
-        let room = height.saturating_sub(status).max(1);
+        let room = height.saturating_sub(reserved).max(1);
         if rows.len() > room {
             let start = row.saturating_sub(room - 1).min(rows.len() - room);
             rows = rows.split_off(start);
@@ -1088,6 +1133,7 @@ impl State {
         let mut lines = top;
         lines.extend(rows);
         if status == 1 {
+            lines.extend((gap == 1).then(|| Line(Vec::new())));
             lines.push(self.status(width));
         }
         (lines, row, column)
@@ -1430,12 +1476,12 @@ mod tests {
         );
         ui.queued("second\nline");
         let (live, _, _) = ui.live(10);
-        assert_eq!(texts(&live)[..4], ["", "", "» second …", "› "]);
+        assert_eq!(texts(&live)[..3], ["", "» second …", "› "]);
         // The turn takes it: it enters the conversation in order.
         ui.entered("second\nline");
         assert_eq!(
             texts(&ui.take()),
-            ["", "", "› second", "line"],
+            ["", "› second", "line"],
             "set apart like a sent prompt"
         );
         let (live, _, _) = ui.live(10);
@@ -1736,7 +1782,7 @@ mod tests {
         let (live, _, _) = ui.live(10);
         let shown = texts(&live);
         assert_eq!(
-            shown[shown.len() - 3..shown.len() - 1],
+            shown[shown.len() - 4..shown.len() - 2],
             [
                 "? profile far: re-reads ~1000 tokens",
                 "y goes ahead · n or esc keeps things as they are"
@@ -1858,10 +1904,10 @@ mod tests {
         ui.width = 40;
         let (live, _, _) = ui.live(10);
         assert_eq!(
-            texts(&live[..5]),
-            ["", "$ print 1..4  0s", "", "", "› "],
-            "a running call shows its description and time, set apart from the \
-text above it; two blank lines set the prompt apart"
+            texts(&live[..3]),
+            ["⢄ print 1..4  0s", "", "› "],
+            "a running call has no model activity row; one blank line sets \
+the prompt apart"
         );
         let result = ToolResult {
             exit_code: Some(0),
@@ -1873,12 +1919,11 @@ text above it; two blank lines set the prompt apart"
         let lines = ui.take();
         assert_eq!(
             texts(&lines),
-            ["", "$ print 1..4"],
-            "one blank line above the call; `$` leads, then the description; \
-no output is printed"
+            ["$ print 1..4"],
+            "`$` leads, then the description; no output is printed"
         );
         assert!(
-            lines[1]
+            lines[0]
                 .0
                 .iter()
                 .all(|(style, _)| *style == Style::Secondary),
@@ -1905,21 +1950,7 @@ no output is printed"
         );
         let lines = ui.take();
         let shown = texts(&lines);
-        // The description wraps instead of being cut: no row passes the
-        // width and no letter is lost. The note, which does not fit after
-        // the last row, takes a row of its own.
-        assert!(shown[0].starts_with("$ x"), "{shown:?}");
-        assert!(shown.len() > 1, "the call wraps: {shown:?}");
-        assert!(
-            lines.iter().all(|line| columns(&line.text()) < 30),
-            "{shown:?}"
-        );
-        let letters: usize = shown[..shown.len() - 1]
-            .iter()
-            .map(|row| row.matches('x').count())
-            .sum();
-        assert_eq!(letters, 80, "every letter stays: {shown:?}");
-        assert_eq!(shown.last().unwrap(), "  exit 1");
+        assert_eq!(shown, [format!("$ {}  exit 1", "x".repeat(80))]);
         assert_eq!(
             lines.last().unwrap().0.last().unwrap(),
             &(Style::Accent, "exit 1".into())
@@ -1948,57 +1979,208 @@ no output is printed"
     }
 
     #[test]
-    fn thinking_is_never_shown_and_the_activity_row_gives_way_to_the_reply() {
+    fn model_activity_is_hidden_while_only_calls_run() {
         let mut ui = state();
         ui.width = 60;
-        ui.activity = Some("working");
+        begin(&mut ui);
         ui.since = Some(ui.clock.now());
-        let row = |ui: &State| texts(&ui.live(20).0)[0].clone();
-        assert_eq!(row(&ui), "working 0s · ctrl-c cancels");
+        ui.update(Event::Requested);
+        ui.update(Event::Generating);
         ui.update(Event::Reasoning {
             content: "which file?".into(),
             elapsed_ms: 0,
         });
-        ui.update(Event::Reasoning {
-            content: " this one.".into(),
-            elapsed_ms: 61_400,
-        });
-        assert_eq!(ui.activity, Some("thinking"));
-        assert_eq!(row(&ui), "thinking 0s · ctrl-c cancels", "the turn's time");
-        assert!(ui.take().is_empty(), "the deltas are never shown");
-        assert!(
-            !ui.status(200).text().contains("thinking"),
-            "the status line no longer says what the turn does"
-        );
-        // The reply takes the row's place.
-        ui.update(Event::Text {
-            content: "the answer".into(),
-        });
-        assert_eq!(row(&ui), "the answer");
-        say(&mut ui, Message::text(Role::Assistant, "the answer".into()));
-        assert_eq!(texts(&ui.take()), ["the answer"], "no thoughts line");
-        // Waiting again, the row is back; a call takes its place.
-        assert_eq!(row(&ui), "working 0s · ctrl-c cancels");
-        let mut message = Message::text(Role::Assistant, String::new());
-        message.tool_calls.push(ToolCall::shell(
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
             "one".into(),
             r#"{"command":"ls","description":"list"}"#.into(),
         ));
-        say(&mut ui, message);
-        assert_eq!(
-            texts(&ui.live(20).0)[..2],
-            ["", "$ list  0s"],
-            "a running call is set apart from the reply text above it"
+        say(&mut ui, reply);
+        let rows = texts(&ui.live(20).0);
+        assert!(rows.iter().any(|row| row == "⢄ list  0s"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("ctrl-c cancels")),
+            "{rows:?}"
         );
-        ui.activity = Some("cancelling");
-        ui.calls.clear();
-        assert_eq!(row(&ui), "cancelling 0s");
-        // A replay shows no trace either.
+        assert!(!rows.iter().any(|row| row.contains("thinking")), "{rows:?}");
+    }
+
+    #[test]
+    fn one_blank_line_separates_turns_prompts_and_activity() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.activity = Some("working");
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        assert_eq!(texts(&ui.live(20).0)[0], "⢄ requested 0s · ctrl-c cancels");
+        ui.user("go");
+        for (event, label) in [
+            (Event::Requested, "requested"),
+            (Event::Generating, "generating"),
+        ] {
+            ui.update(event);
+            let (live, _, _) = ui.live(20);
+            assert_eq!(live[0].text(), "");
+            assert!(live[1].text().starts_with(&format!("⢄ {label} 0s")));
+            assert_eq!(live[2].text(), "");
+            assert_eq!(live[3].text(), "› ");
+        }
+        assert_eq!(texts(&ui.take()), ["› go"]);
+        assert_eq!(ui.live(20).0[0].text(), "", "also after printing");
+        ui.activity = None;
+        ui.model_stopped();
+        say(&mut ui, Message::text(Role::Assistant, "done".into()));
+        assert_eq!(texts(&ui.take()), ["", "done"]);
+        assert_eq!(texts(&ui.live(20).0)[..2], ["", "› "]);
+        ui.user("again");
+        assert_eq!(texts(&ui.take()), ["", "› again"]);
+    }
+
+    #[test]
+    fn the_spinner_turns_as_the_turns_time_runs() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.activity = Some("working");
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        let row = |ui: &State| texts(&ui.live(20).0)[0].clone();
+        let mut frames = Vec::new();
+        for _ in 0..9 {
+            frames.push(row(&ui).chars().next().unwrap());
+            ui.clock.advance(Duration::from_millis(80));
+        }
+        assert_eq!(frames, ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠', '⢄', '⢂']);
+        // The redraw key moves with the spinner, and with the seconds.
+        assert_eq!(ui.tick(), Some((0, 9)));
+        ui.clock.advance(Duration::from_millis(300));
+        assert_eq!(ui.tick(), Some((1, 12)));
+        ui.clock.advance(Duration::from_millis(10));
+        assert_eq!(ui.tick(), Some((1, 12)), "no redraw between steps");
+        ui.clock.advance(Duration::from_millis(60));
+        assert_eq!(ui.tick(), Some((1, 13)));
+        assert_eq!(row(&ui), "⡠ requested 1s · ctrl-c cancels");
+    }
+
+    #[test]
+    fn requested_changes_to_generating_and_stays_visible_through_text() {
+        let mut ui = state();
+        ui.width = 60;
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        assert!(ui.doing().is_none(), "a busy turn is not a model request");
+        ui.update(Event::Requested);
+        assert_eq!(
+            ui.doing().unwrap().text(),
+            "⢄ requested 0s · ctrl-c cancels"
+        );
+        ui.clock.advance(Duration::from_secs(1));
+        ui.update(Event::Generating);
+        ui.update(Event::Reasoning {
+            content: "hidden thought".into(),
+            elapsed_ms: 1000,
+        });
+        assert_eq!(
+            ui.doing().unwrap().text(),
+            "⡐ generating 1s · ctrl-c cancels"
+        );
+        assert!(
+            ui.take().is_empty(),
+            "reasoning never enters the transcript"
+        );
+        ui.update(Event::Text {
+            content: "the answer".into(),
+        });
+        let rows = texts(&ui.live(20).0);
+        assert!(rows.iter().any(|row| row == "the answer"));
+        assert!(
+            rows.iter()
+                .any(|row| row == "⡐ generating 1s · ctrl-c cancels")
+        );
+        attempt(&mut ui, Attempt::default());
+        assert!(ui.doing().is_none());
+        say(&mut ui, Message::text(Role::Assistant, "the answer".into()));
+        assert_eq!(texts(&ui.take()), ["the answer"]);
+        // Replay never reconstructs a request from reasoning or a busy turn.
         let mut ui = state();
         let mut message = Message::text(Role::Assistant, "answer".into());
-        message.reasoning = Some("the whole look of it".into());
+        message.reasoning = Some("hidden thought".into());
         replay(&mut ui, &[message]);
         assert_eq!(texts(&ui.take()), ["answer"]);
+        assert!(ui.doing().is_none());
+    }
+
+    #[test]
+    fn tool_only_generation_ends_before_tools_and_retry_backoff() {
+        let mut ui = state();
+        begin(&mut ui);
+        ui.update(Event::Requested);
+        ui.update(Event::Generating); // Tool arguments, without any text/reasoning.
+        assert!(ui.doing().unwrap().text().contains("generating"));
+        attempt(&mut ui, Attempt::default());
+        assert!(ui.doing().is_none());
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"ls","description":"list"}"#.into(),
+        ));
+        say(&mut ui, reply);
+        assert!(ui.doing().is_none());
+        assert!(texts(&ui.live(20).0).iter().any(|row| row == "⢄ list  0s"));
+        say(
+            &mut ui,
+            Message::tool(
+                "one".into(),
+                ToolResult::new(crate::conversation::Status::Exited),
+                String::new(),
+            ),
+        );
+        assert!(
+            ui.doing().is_none(),
+            "tool completion is not request submission"
+        );
+        ui.update(Event::Requested);
+        assert!(ui.doing().unwrap().text().contains("requested"));
+        attempt(
+            &mut ui,
+            Attempt {
+                retry_ms: Some(500),
+                ..Attempt::default()
+            },
+        );
+        ui.clock.advance(Duration::from_millis(500));
+        assert!(ui.doing().is_none(), "retry delay is not generation");
+        ui.update(Event::Requested);
+        assert!(ui.doing().unwrap().text().contains("requested"));
+    }
+
+    #[test]
+    fn request_activity_does_not_survive_cancellation_completion_or_reset() {
+        for end in 0..5 {
+            let mut ui = state();
+            begin(&mut ui);
+            ui.update(Event::Requested);
+            ui.update(Event::Generating);
+            match end {
+                0 => {
+                    ui.activity = Some("cancelling");
+                    ui.model_stopped();
+                }
+                1 => {
+                    ui.activity = Some("interrupting");
+                    ui.model_stopped();
+                }
+                2 => finish(&mut ui, Ok(Outcome::Completed), 0),
+                3 => ui.update(Event::Reset),
+                4 => ui.select(),
+                _ => unreachable!(),
+            }
+            assert!(ui.doing().is_none());
+            ui.update(Event::Generating);
+            assert!(
+                ui.doing().is_none(),
+                "late output cannot revive a stopped request"
+            );
+        }
     }
 
     #[test]
@@ -2026,8 +2208,8 @@ no output is printed"
         replay(&mut ui, &messages);
         assert_eq!(
             texts(&ui.take()),
-            ["› go", "", "looking", "", "$ run", "$ run", "", "done"],
-            "user, reply and call blocks are separated; calls stay together"
+            ["› go", "", "looking", "$ run", "$ run", "done"],
+            "calls are plain rows like reply text; the user's message is set apart"
         );
         // A call block still ends the turn with nothing after it.
         let mut ui = state();
@@ -2046,6 +2228,92 @@ no output is printed"
     }
 
     #[test]
+    fn only_running_calls_have_an_animated_spinner() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.since = Some(ui.clock.now());
+        for (id, tool) in [("one", "shell"), ("two", "mcp"), ("three", "agent")] {
+            ui.calls.push(Call {
+                id: id.into(),
+                description: "run".into(),
+                command: "true".into(),
+                input: None,
+                output: None,
+                view: false,
+                tool,
+                since: ui.clock.now(),
+            });
+        }
+        assert_eq!(
+            texts(&ui.live(20).0)[..3],
+            ["⢄ run  0s", "⢄ mcp run  0s", "⢄ agent run  0s"]
+        );
+        for width in 2..=24 {
+            ui.width = width;
+            for prefix in ["⢄ ", "$ "] {
+                assert_eq!(
+                    ui.call(&ui.calls[0], None, prefix).text(),
+                    format!("{prefix}run")
+                );
+            }
+        }
+        ui.width = 60;
+        ui.clock.advance(Duration::from_millis(125));
+        assert_eq!(ui.tick(), Some((0, 1)));
+        assert_eq!(
+            texts(&ui.live(20).0)[..3],
+            ["⢂ run  0s", "⢂ mcp run  0s", "⢂ agent run  0s"]
+        );
+        let result = ToolResult {
+            exit_code: Some(0),
+            ..ToolResult::new(crate::conversation::Status::Exited)
+        };
+        say(
+            &mut ui,
+            Message::tool("one".into(), result, "exit 0".into()),
+        );
+        assert_eq!(texts(&ui.take()), ["$ run"]);
+        assert_eq!(
+            texts(&ui.live(20).0)[..2],
+            ["⢂ mcp run  0s", "⢂ agent run  0s"]
+        );
+        ui.unanswered();
+        assert_eq!(
+            texts(&ui.take()),
+            [
+                "$ mcp run  no result: it may have run",
+                "$ agent run  no result: it may have run"
+            ]
+        );
+    }
+
+    #[test]
+    fn call_lines_keep_tabs_wide_text_and_controls_safe_without_width_dependent_spacing() {
+        let mut ui = state();
+        ui.meta.described = false;
+        let mut message = Message::text(Role::Assistant, String::new());
+        message.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"true"}"#.into(),
+        ));
+        say(&mut ui, message);
+        for text in ["a\tb", "a中b", "a\x1bb", "a\u{202e}b"] {
+            ui.calls[0].command = text.into();
+            for width in 2..=24 {
+                ui.width = width;
+                for prefix in ["⢄ ", "$ "] {
+                    let line = ui.call(&ui.calls[0], None, prefix);
+                    assert_eq!(line.text(), format!("{prefix}{}", safe(text)));
+                    assert!(!line.text().contains(crate::text::moves));
+                }
+            }
+        }
+        ui.width = 60;
+        ui.calls[0].command = "a\x1bb".into();
+        assert_eq!(ui.call(&ui.calls[0], None, "⢄ ").text(), "⢄ a\\u{1b}b");
+    }
+
+    #[test]
     fn literal_commands_are_shown_when_descriptions_are_off() {
         let mut ui = state();
         ui.meta.described = false;
@@ -2059,7 +2327,7 @@ no output is printed"
         let (live, _, _) = ui.live(10);
         assert_eq!(
             texts(&live)[0],
-            "$ for w in top …  0s",
+            "⢄ for w in top …  0s",
             "a literal command shows its first line, never the description"
         );
         let result = ToolResult {
@@ -2087,10 +2355,55 @@ no output is printed"
         say(&mut ui, message);
         let (live, _, _) = ui.live(10);
         assert_eq!(
-            texts(&live)[..2],
-            ["$ git commit -m 'fi", "  x the long thing'"],
-            "the command wraps, its second row hanging under the first"
+            texts(&live)[..3],
+            ["⢄ git commit -m 'fi", "x the long thing'  ", "0s"],
+            "live screen rows have no injected indentation or metadata row"
         );
+    }
+
+    #[test]
+    fn finished_tool_logs_are_single_lines_at_every_screen_width() {
+        for width in [1, 2, 20, 40, 80] {
+            for tool in ["shell", "mcp", "agent"] {
+                let mut ui = state();
+                ui.width = width;
+                let call = Call {
+                    id: "one".into(),
+                    tool,
+                    description:
+                        "Check phase-event transport compatibility and tool-output detection."
+                            .into(),
+                    command: "true".into(),
+                    input: None,
+                    output: None,
+                    view: false,
+                    since: ui.clock.now(),
+                };
+                let result = ToolResult {
+                    exit_code: Some(0),
+                    elapsed_ms: Some(100),
+                    ..ToolResult::new(crate::conversation::Status::Exited)
+                };
+                ui.result(&call, &Message::tool("one".into(), result, String::new()));
+                let label = if tool == "shell" {
+                    String::new()
+                } else {
+                    format!("{tool} ")
+                };
+                assert_eq!(
+                    texts(&ui.take()),
+                    [format!("$ {label}{}  0.1s", call.description)]
+                );
+                ui.calls.push(call);
+                ui.unanswered();
+                assert_eq!(
+                    texts(&ui.take()),
+                    [format!(
+                        "$ {label}Check phase-event transport compatibility and tool-output detection.  no result: it may have run"
+                    )]
+                );
+            }
+        }
     }
 
     #[test]
@@ -2405,9 +2718,8 @@ no output is printed"
         // The command keeps its own newlines, escapes only what must be,
         // and its later rows hang under the `? `.
         assert_eq!(
-            texts(&live[..7]),
+            texts(&live[..6]),
             [
-                "",
                 "",
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
@@ -2416,15 +2728,11 @@ no output is printed"
                 "y runs it once · n declines · esc cancels the turn",
             ]
         );
-        assert_eq!(row, 6);
+        assert_eq!(row, 5);
         ui.answered();
         assert!(ui.take().is_empty());
         let (live, _, _) = ui.live(10);
-        assert_eq!(
-            texts(&live[..3]),
-            ["", "", "› "],
-            "no hint while the turn runs"
-        );
+        assert_eq!(texts(&live[..2]), ["", "› "], "no hint while the turn runs");
         // Too tall for half the terminal: the scrollback keeps all of it.
         ui.answered();
         ui.height = 6;
@@ -2470,7 +2778,7 @@ no output is printed"
         ui.prompt.set("line\n".repeat(30));
         let (live, row, column) = ui.live(8);
         assert_eq!(live.len(), 8);
-        assert_eq!((row, column), (6, 0), "cursor row stays above the status");
+        assert_eq!((row, column), (5, 0), "cursor row stays above the status");
         assert!(live.iter().all(|line| columns(&line.text()) < 20));
         ui.meta.compact_at = Some(10_000);
         ui.usage.add(
@@ -2562,7 +2870,7 @@ no output is printed"
         begin(&mut ui);
         finish(&mut ui, Err(Error::new("Timeout")), 75_000);
         let end = "failed: Timeout · 1m15s";
-        assert_eq!(texts(&ui.take()), ["", "", "› again", end]);
+        assert_eq!(texts(&ui.take()), ["", "› again", end]);
         // A reply's outer blank lines go; runs of them inside become one.
         ui.update(Event::Text {
             content: "\n\na\n\n\n\nb\n\n".into(),
@@ -2573,13 +2881,15 @@ no output is printed"
         assert_eq!(texts(&ui.take()), ["a", "", "b"]);
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
         assert_eq!(ui.status(80).text(), "work high · HTTP allowed");
         ui.clock.advance(Duration::from_secs(75));
         ui.prompt.set(String::new());
         let (live, _, _) = ui.live(10);
-        assert_eq!(live[0].text(), "working 1m15s · ctrl-c cancels");
+        assert_eq!(live[0].text(), "");
+        assert_eq!(live[1].text(), "⡠ requested 1m15s · ctrl-c cancels");
         assert_eq!(
-            live[live.len() - 2].0[0],
+            live[live.len() - 3].0[0],
             (Style::Secondary, "› ".into()),
             "busy prompt"
         );
@@ -2618,7 +2928,6 @@ no output is printed"
     fn a_turn_another_view_runs_shows_as_running_until_it_ends() {
         let mut ui = state();
         ui.width = 60;
-        let row = |ui: &State| texts(&ui.live(20).0)[0].clone();
         // A followed `Started` with no `Done` is a turn another view runs,
         // timed from the clock the record carries.
         ui.followed(vec![Record::Started {
@@ -2627,7 +2936,15 @@ no output is printed"
         assert_eq!(ui.activity, Some("working"));
         assert!(ui.following);
         ui.clock.advance(Duration::from_secs(75));
-        assert_eq!(row(&ui), "working 1m15s · ctrl-c cancels");
+        assert!(
+            ui.doing().is_none(),
+            "Started alone does not prove a model request"
+        );
+        ui.update(Event::Requested);
+        assert_eq!(
+            ui.doing().unwrap().text(),
+            "⡠ requested 1m15s · ctrl-c cancels"
+        );
         // A record that does not end it leaves it running.
         say(&mut ui, Message::text(Role::Assistant, "hi".into()));
         assert!(ui.following);
@@ -2739,13 +3056,7 @@ no output is printed"
         assert_eq!(ui.activity, Some("working"));
         assert_eq!(
             texts(&ui.take()),
-            [
-                "",
-                "",
-                COMPACTING,
-                "summary",
-                "compacted: 1 message removed"
-            ]
+            ["", COMPACTING, "summary", "compacted: 1 message removed"]
         );
     }
 
@@ -2788,8 +3099,8 @@ no output is printed"
         ui.note("a note");
         assert_eq!(texts(&ui.take()), ["a note"]);
         let (live, _, _) = ui.live(10);
-        // The status line is the last row `live` returns.
-        assert_eq!(texts(&live), ["", "", "› ", "fast"]);
+        // The status line is the last row `live` returns, one blank row below the input.
+        assert_eq!(texts(&live), ["", "› ", "", "fast"]);
     }
 
     #[test]

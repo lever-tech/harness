@@ -52,25 +52,39 @@ fn allow() -> Value {
 fn each_wire_executes_and_continues_with_recorded_output() {
     for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
         let tmp = support::tempdir();
+        let streamed = |calls| {
+            let raw = stream(wire, calls);
+            if wire != "openai_responses" {
+                return raw;
+            }
+            // The general fixture carries final tool items, not argument
+            // deltas. Include real streamed arguments for this phase check.
+            let mut values = Vec::new();
+            for data in raw.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                let value: Value = serde_json::from_str(data).unwrap();
+                if value["type"] == "response.output_item.done"
+                    && value["item"]["type"] == "function_call"
+                {
+                    values.push(json!({"type":"response.function_call_arguments.delta",
+                        "output_index":value["output_index"], "delta":value["item"]["arguments"]}));
+                }
+                values.push(value);
+            }
+            events(&values)
+        };
         let peer = Peer::start(vec![
-            response(&stream(
-                wire,
-                Some(json!([call(
-                    0,
-                    "call-1",
-                    "sh -c 'printf result-token; printf artifact > marker; printf x >> counter'"
-                )])),
-            )),
-            response(&stream(wire, None)),
-            response(&stream(
-                wire,
-                Some(json!([call(
-                    0,
-                    "call-2",
-                    "sh -c 'printf second-token; printf y >> counter'"
-                )])),
-            )),
-            response(&stream(wire, None)),
+            response(&streamed(Some(json!([call(
+                0,
+                "call-1",
+                "sh -c 'printf result-token; printf artifact > marker; printf x >> counter'"
+            )])))),
+            response(&streamed(None)),
+            response(&streamed(Some(json!([call(
+                0,
+                "call-2",
+                "sh -c 'printf second-token; printf y >> counter'"
+            )])))),
+            response(&streamed(None)),
         ]);
         configure(
             tmp.path(),
@@ -91,6 +105,28 @@ fn each_wire_executes_and_continues_with_recorded_output() {
                 .mode()
                 & 0o777,
             0o700
+        );
+        // Tool-only and text replies both transition once, before accounting.
+        let emitted: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let phases: Vec<_> = emitted
+            .iter()
+            .filter_map(|event| event["type"].as_str())
+            .filter(|kind| ["requested", "generating", "attempt"].contains(kind))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                "requested",
+                "generating",
+                "attempt",
+                "requested",
+                "generating",
+                "attempt"
+            ],
+            "{wire}"
         );
         let original = fs::read(tmp.path().join("session/conversation.jsonl")).unwrap();
         let continued = run(tmp.path(), "second user turn");
@@ -2893,7 +2929,8 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     let printed: Vec<Value> = (String::from_utf8_lossy(&output.stdout).lines())
         .map(|line| serde_json::from_str(line).unwrap())
         .filter(|event: &Value| {
-            !["text", "reasoning", "warning"].contains(&event["type"].as_str().unwrap())
+            !["requested", "generating", "text", "reasoning", "warning"]
+                .contains(&event["type"].as_str().unwrap())
         })
         .collect();
     assert_eq!(printed, log[2..]);

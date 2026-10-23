@@ -44,9 +44,12 @@
 - UI colors are roles; add a role before a color.
 - A choice is picked from a list the typed text filters; text that matches
   one choice acts at once. An action with a cost asks y/n first.
-- The transcript stays quiet: calls are secondary `$` rows, wrapped to the
-  width; user, reply, and call blocks are separated by one blank line;
-  thinking is never shown, and what the turn does sits on its last line.
+- The transcript stays quiet: calls are single secondary `$` lines with
+  inline metadata, left to the terminal to wrap without hanging indents or
+  spacing of their own; a user message is set apart by one
+  blank line; a running call shows a spinner in place of `$`. Model activity
+  shows only `requested` before the first output and `generating` afterward,
+  never while tools run or a retry waits. Thinking itself is never shown.
 - Nothing shown is a placeholder. Counts put the number first.
 - Validate external data with errors; assert only invariants.
 - Bound every buffer, request, tool call, retry sequence and transport wait;

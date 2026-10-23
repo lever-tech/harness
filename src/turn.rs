@@ -49,6 +49,10 @@ pub use crate::session::Failure;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    /// A model request is starting, before any output has arrived.
+    Requested,
+    /// The request's first output arrived: text, reasoning, or tool arguments.
+    Generating,
     /// Streamed text. It is final once its message record arrives.
     Text {
         content: String,
@@ -1008,6 +1012,8 @@ mod tests {
             at: Some("fixture.rs:1".into()),
         };
         let events = vec![
+            Event::Requested,
+            Event::Generating,
             Event::Text {
                 content: "reply".into(),
             },
