@@ -147,16 +147,35 @@ for upgrades and recovery when the old executable is missing.
 Output goes to the terminal's own scrollback. Each call shows as one dimmed
 line: `$ git status · 1.2s` for the shell, `$ mcp SERVER TOOL …` and `$ agent
 NAME …` for the others; only a failure such as `exit 1` stands out. A call
-wider than the terminal wraps, its later rows indented under it. One blank
-line sets user messages, calls, and reply text apart from one another; calls
-in a batch stay together. Its output stays in `tool-N.bin` in the session
-directory. While the model works, the last line says so (`thinking 4s`) until
-its reply or calls replace it. Thinking itself is never shown; Ctrl-G shows it
-in the editor.
+is printed as one logical line, with metadata inline and no hanging indent;
+the terminal wraps it to its width. One blank line sets a user message apart
+from the reply and its calls; those run on as
+plain rows. Turns and the input prompt also use one blank line of spacing.
+Its output stays in `tool-N.bin` in the session directory. A model request
+shows `requested` until its first text, reasoning, or tool-argument output
+arrives, then `generating` through the rest of the stream. The row includes
+the turn's elapsed time and `ctrl-c cancels`; it is absent during tool runs,
+approval waits, retry delays, and local cancellation. Hidden provider reasoning
+without streamed output leaves it at `requested`. A busy turn recovered from
+the log alone shows no model phase until a request event arrives.
+Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
+show once they end; a finished call joins the transcript as a secondary row.
+Thinking itself is never shown; Ctrl-G shows it in the editor. A blank line
+separates the input from the status line.
+
+With queued messages and empty input, Enter interrupts the model response,
+cancels running commands and child work, and sends all undelivered messages
+in order as soon as cancellation cleanup finishes. This explicit send does
+not ask for confirmation; it can discard paid generation and resend context.
+It defers automatic compaction for the first request, so an already-full
+context may be rejected by the provider. Cancellation cannot undo command effects or guarantee remote work has stopped.
+If restarting fails while the runtime is available, undelivered input is
+returned; runtime crashes have the memory-only limits above. Empty Enter
+without queued messages does nothing.
 
 | Default key | Action |
 | --- | --- |
-| Enter | Send; while a turn runs, queue for the turn's next pause |
+| Enter | Send; while a turn runs, queue for its next pause, or end a wait for children at once. With empty input, interrupt and send all queued messages now |
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
 | Esc | Close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
 | Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
@@ -340,7 +359,9 @@ not silently grant permission. A `--session` path is created if missing.
 A discoverable state root is required; there is no standalone-writer fallback.
 
 stdout gets the final reply; `--json` streams this turn's emitted durable
-records and transient events in order. The session header and initial frame
+records and transient events in order. `requested` starts each model attempt;
+`generating` marks its first streamed text, reasoning, or tool arguments, and
+`attempt` ends it before any retry delay. The session header and initial frame
 are stored without being emitted, as before. Replay overflow warns that
 transient events were dropped, without losing durable records or replaying
 effects. A known completion ends with `done`; transport loss or detached output

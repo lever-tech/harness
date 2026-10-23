@@ -61,6 +61,7 @@ impl State {
             }
             Role::User => self.user(message.content.as_deref().unwrap_or("")),
             Role::Assistant => {
+                self.model_stopped();
                 let replayed = !self.streamed;
                 if let Some(text) = message.content.as_deref().filter(|_| replayed) {
                     self.stream(Style::Plain, text);
@@ -163,16 +164,12 @@ impl State {
             line.0.extend(Line::parts(note).0);
             line
         });
-        for line in self.call(call, note) {
-            self.call_row(line);
-        }
+        let line = self.call(call, note, "$ ");
+        self.block_row(Row::Text, line);
     }
-    /// The call's rows, in secondary: `$`, the tool's name unless it is the
-    /// shell, then the text the mode shows -- the model's description, else
-    /// the command's first line, with ` …` when it goes on. A text wider than
-    /// the terminal wraps, its later rows hanging under the text; `note`
-    /// follows the last row, or gets a row of its own when it cannot fit.
-    pub(super) fn call(&self, call: &Call, note: Option<Line>) -> Vec<Line> {
+    /// One logical line: prefix, tool label, description (or command), and
+    /// metadata. Scrollback wrapping belongs to the terminal, not the log.
+    pub(super) fn call(&self, call: &Call, note: Option<Line>, prefix: &str) -> Line {
         let mut text = match call.tool {
             "shell" => String::new(),
             tool => format!("{tool} "),
@@ -180,29 +177,17 @@ impl State {
         if self.meta.described && !call.description.is_empty() {
             text.push_str(&call.description);
         } else {
-            // A literal command, or a call recorded before descriptions
-            // existed: its first line only.
+            // A literal command shows its first line, with an ellipsis for more.
             text.push_str(call.command.lines().next().unwrap_or(""));
             if call.command.contains('\n') {
                 text.push_str(" …");
             }
         }
-        let width = self.limit();
-        let mut rows: Vec<Line> = layout(&text, "$ ", "  ", width, 0)
-            .0
-            .into_iter()
-            .map(|row| Line::raw(Style::Secondary, row))
-            .collect();
+        let mut line = Line::raw(Style::Secondary, format!("{prefix}{}", safe(&text)));
         if let Some(note) = note {
-            let room = rows
-                .last()
-                .is_some_and(|last| columns(&last.text()) + columns(&note.text()) <= width);
-            match room {
-                true => rows.last_mut().unwrap().0.extend(note.0),
-                false => rows.push(note.clip(width)),
-            }
+            line.0.extend(note.0);
         }
-        rows
+        line
     }
     /// A prompt waiting for the turn's next pause: its first line in secondary.
     pub(super) fn waiting(&self, text: &str) -> Line {
@@ -225,6 +210,19 @@ impl State {
     pub fn update(&mut self, event: Event) {
         match event {
             Event::Record(record) => self.record_event(record),
+            Event::Requested => {
+                if self.activity.is_some()
+                    && !matches!(self.activity, Some("cancelling" | "interrupting"))
+                {
+                    self.model_activity = Some(ModelActivity::Requested);
+                    self.streamed = false;
+                }
+            }
+            Event::Generating => {
+                if self.model_activity.is_some() {
+                    self.model_activity = Some(ModelActivity::Generating);
+                }
+            }
             Event::Text { content } => {
                 self.activity = Some(self.working());
                 self.streamed = true;
@@ -240,6 +238,7 @@ impl State {
             | Event::Resolved { .. }
             | Event::Returned { .. } => {}
             Event::Reset => {
+                self.model_stopped();
                 self.flush();
                 self.streamed = false;
                 self.calls.clear();
@@ -284,12 +283,14 @@ impl State {
         let live = !self.replaying;
         match record {
             Record::Started { .. } => {
+                self.model_stopped();
                 self.turn = UsageTotal::default();
                 if live {
                     self.activity = Some(self.working());
                 }
             }
             Record::Attempt(attempt) => {
+                self.model_stopped();
                 attempt.count(&mut self.usage);
                 attempt.count(&mut self.turn);
                 match live {
@@ -325,6 +326,7 @@ impl State {
                 ms,
                 ..
             } => {
+                self.model_stopped();
                 self.flush();
                 self.end(outcome, error.as_deref(), ms);
                 // The shared owner sends typed failure details in Done;

@@ -368,6 +368,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn finished_tool_logs_leave_wrapping_to_the_terminal() {
+        use crate::{
+            clock::Clock,
+            conversation::{Call as ToolCall, Message, Role, Status, ToolResult},
+            session::Record,
+            turn::Event,
+        };
+        let description = "Check phase-event transport compatibility, tool-output detection, cancellation handling, and existing model test support.";
+        for width in [1, 20, 70, 120] {
+            let mut state = State::new(Default::default(), Clock::test(None));
+            state.width = width;
+            state.meta.described = true;
+            let mut reply = Message::text(Role::Assistant, String::new());
+            reply.tool_calls.push(ToolCall::shell(
+                "one".into(),
+                serde_json::json!({"command":"true", "description": description}).to_string(),
+            ));
+            state.update(Event::Record(Record::Message { message: reply }));
+            let result = ToolResult {
+                exit_code: Some(0),
+                elapsed_ms: Some(100),
+                ..ToolResult::new(Status::Exited)
+            };
+            state.update(Event::Record(Record::Message {
+                message: Message::tool("one".into(), result, String::new()),
+            }));
+            let mut terminal = quiet();
+            let frame = terminal.finished(&mut state, width);
+            assert_eq!(frame.matches("\r\n").count(), 1, "{frame:?}");
+            assert!(frame.contains(&format!("$ {description}")), "{frame:?}");
+            assert!(frame.contains("0.1s"), "{frame:?}");
+        }
+    }
+
+    #[test]
     fn rows_above_the_cursor_count_as_rewrapped_at_the_width() {
         assert_eq!(rows_up(&[], 5, 80), 0);
         assert_eq!(rows_up(&[79, 0, 10], 2, 80), 3);

@@ -61,6 +61,7 @@ impl Turn<'_, '_> {
         let (mut attempt, mut retries, mut renewed) = (0, 0, false);
         loop {
             cancel::check(self.flag)?;
+            self.emit(Event::Requested)?;
             let started = self.client.clock().now();
             let Exchange {
                 result,
@@ -248,7 +249,11 @@ impl Turn<'_, '_> {
                         let result =
                             wire::decode(&mut decoder, BufReader::new(&mut response), &mut |d| {
                                 let now = clock.now();
+                                let first = timed.any.is_none();
                                 timed.saw(d.streamed(), now);
+                                if first && timed.any.is_some() {
+                                    (emit)(Event::Generating)?;
+                                }
                                 show(d, &mut shown, now - started, emit)
                             });
                         if let Some(line) = decoder.failure().and_then(provider_line) {

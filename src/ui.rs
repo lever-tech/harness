@@ -304,14 +304,14 @@ impl<'a> Ui<'a> {
     }
     fn interact(&mut self, term: &mut Terminal) -> Result<()> {
         let mut dirty = true;
-        // The running turn's elapsed seconds, redrawn as they change.
+        // The running turn's seconds and spinner step, redrawn as either changes.
         let mut tick = None;
         loop {
             cancel::check(&cancel::CANCELLED)?;
             dirty |= self.drain(term)?;
             dirty |= self.follow();
             dirty |= term.resized()?;
-            let now = (self.state.since).map(|since| self.clock.since(since).as_secs());
+            let now = self.state.tick();
             dirty |= std::mem::replace(&mut tick, now) != now;
             if dirty {
                 term.draw(&mut self.state)?;
@@ -459,6 +459,7 @@ impl<'a> Ui<'a> {
     fn cancel(&mut self) {
         if let Some(worker) = &mut self.worker {
             worker.stop();
+            self.state.model_stopped();
             self.state.activity = Some("cancelling");
         }
         // The explicit stop cancels execution; closing a view alone does not.
@@ -516,6 +517,7 @@ impl<'a> Ui<'a> {
                         self.state.message = "input flood before approval".into();
                     }
                     if active.stopped() {
+                        self.state.model_stopped();
                         self.state.activity = Some("cancelling");
                         continue;
                     }
@@ -2555,14 +2557,14 @@ mod tests {
         assert!(b.follow());
         assert_eq!(b.state.activity, Some("working"));
         assert!(b.state.following);
-        // The running row is the turn's own, timed from the record.
+        // Started proves a busy turn, not a model request; no activity row.
         b.state.width = 60;
         b.clock.advance(Duration::from_secs(75));
         let live: Vec<String> = (b.state.live(20).0.iter())
             .map(crate::ui::line::Line::text)
             .collect();
         assert!(
-            live.iter().any(|row| row.starts_with("working 1m15s")),
+            !live.iter().any(|row| row.contains("ctrl-c cancels")),
             "{live:?}"
         );
         // The writer let go without a `Done`: nothing runs any more.

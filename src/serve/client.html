@@ -183,6 +183,8 @@ const show = (event) => {
       if (streaming) streaming.remove();
       streaming = null;
       break;
+    case "requested":
+    case "generating": break; // terminal-only activity, not transcript rows
     case "reasoning": break; // thinking is never shown
     case "warning": row("warn", event.content); break;
     case "note": row("dim", event.content); break;
