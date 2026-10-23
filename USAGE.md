@@ -34,8 +34,42 @@ mk run -- ARGS    # run lh
 nix build         # the binary, at result/bin/lh
 ```
 
-Copy the binary onto your `PATH`. A failing seeded test prints the `LH_SEED=N`
-that replays it.
+Use the [deployment procedure](#deployment) to put the binary on your `PATH`.
+A failing seeded test prints the `LH_SEED=N` that replays it.
+
+## Deployment
+
+Tested on **macOS arm64** with offline suites and desktop Chrome and Brave
+for direct local-browser entry. Linux and x86 targets are defined but are not
+verified by those checks; run the checks on the target before relying on them.
+Real authenticated proxy/TLS/phone deployment requires separate
+setup and verification; follow [Web client](#web-client), never expose the backend
+directly. No installer, service activation or ingress configuration is implied.
+
+Before upgrading, retain the old executable. Finish accepted work, or cancel it
+explicitly, then close the old terminal views and stop any persistent `lh serve`
+entry. After the old runtime exits, back up session data privately. Do not open
+backups as live sessions: a copy becomes a separate execution. A runtime from
+another executable is refused with `RuntimeIdentity`; it is never killed or
+replaced automatically.
+If the old executable is missing, restore a byte-identical copy to reattach.
+Existing views can still finish or cancel their work. Do not delete runtime
+sockets or locks to bypass refusal. Forced termination can leave uncertain
+effects or provider billing; inspect session logs before retrying work.
+
+Copy the new executable to a new filename in the destination directory, set its
+executable permissions, then rename it over `lh`. Do not overwrite or truncate
+the installed executable in place: that can terminate a still-running process
+on macOS. Keep the destination directory private to trusted users. Session
+formats have no conversion shim; keep the old binary and backups when older
+logs are still needed. Build from the committed, clean checkout for recorded
+source provenance; run `LH_BIN=/absolute/path/to/lh mk test-bin` against the
+actual executable before deploying it.
+
+Compaction is lossy. The current prompt has only small-pilot quality evidence,
+not broad continuity qualification. Check summaries and logs before relying on
+exact prior actions, references or visual details; retaining the prompt is not
+a claim of superior quality.
 
 ## Providers
 
@@ -60,6 +94,45 @@ Claude through OpenRouter has offline fixture coverage only.
 ```text
 lh [--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]
 ```
+
+Plain `lh` starts or joins a private local runtime under the state root; no
+service is installed and no network listener starts. Opening the same session
+in another terminal shares its actual turn, queued input, approvals and
+cancellation. Closing or switching a view does not cancel accepted work. Use
+Ctrl-C or the cancel binding to stop it explicitly. Idle history edits still
+require a free session writer and are checked against the log you saw.
+
+The runtime owns tool/MCP resources, not the terminal that first started it.
+A new idle turn uses the submitting view's host variables; queued messages keep
+the running turn's environment. Session launcher and host directory still come
+from the saved session header. Key helpers must work without a terminal.
+Private same-user IPC is not isolation from host-executed tools.
+The state root and its sessions directory must be owned and mode 0700;
+existing unsafe modes are refused, never silently repaired. This includes
+scripted callers that previously wrote sessions without a shared authority.
+
+The authority admits at most 32 resident session owners and 64 control
+connections. Idle unattached owners are evicted; a busy or linked child is
+not. These are runtime-wide bounds, independent of a profile's agent limit.
+They also bound parallel `lh run` callers. Deferred settings persistence reads
+the bounded session log on the authority thread, at most one application per
+maintenance pass. Local disks are supported; slow/network filesystems and
+uninterruptible kernel I/O are not qualified. Such stalls cannot guarantee a
+shutdown deadline, stopped provider billing or forced cleanup.
+Live descendants appear below the input as `/session PARENT/NAME`, including
+idle children. Open one to inspect or message it; busy input queues normally,
+and idle input starts work. Active parent cancellation still reaches linked
+children; later independent work is not silently linked to an old parent.
+Recorded descendant usage updates the parent's cost while children run,
+without counting completion twice; incomplete prices remain a lower bound.
+
+Queued input and admission receipts are currently memory-only. A runtime crash
+can leave input or effects uncertain; lh never automatically resubmits it or
+resumes interrupted work. A failed socket response can mean the request was
+accepted: inspect the conversation before retrying. A runtime from a different
+executable is refused, not killed; close its views and let accepted work finish
+or explicitly cancel it before replacing that runtime. See [Deployment](#deployment)
+for upgrades and recovery when the old executable is missing.
 
 Output goes to the terminal's own scrollback. Each call shows as one dimmed
 line: `$ git status · 1.2s` for the shell, `$ mcp SERVER TOOL …` and `$ agent
@@ -116,29 +189,70 @@ An approval shows the exact command and the rule that asked, wrapped to the
 terminal with its own lines kept. An approval, and the end of a turn, ring the
 bell and post a desktop notification naming the session (`"notify": false`
 turns both off). **y** runs the call once, **n** declines it, Esc cancels the
-turn. Nothing is remembered.
+turn. Nothing is remembered. The shared execution owner can hold at most
+65 pending approvals runtime-wide, including descendants; further approval
+requests fail with `ApprovalLimit`, never imply permission.
 
 ## Web client
 
 ```text
-lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N]
+lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N] [--socket PATH --origin URL]
 ```
 
-`lh serve` answers one session over HTTP for a browser on the same network,
-using the same log format and command grammar as the terminal UI. Each event
-uses the JSON schema that `lh run --json` prints. The server can run a turn or
-follow records from another view; it does not share that view's approvals,
-queue or cancellation. It listens on `127.0.0.1` unless `--bind` says
-otherwise, and on port 8790 unless `--port` does. Bind the LAN address, never
-`0.0.0.0`, which would answer on every interface, a VPN among them. There is
-no built-in login or TLS. Open it by IP address or `localhost`, not a DNS
-name. Host/Origin checks reject other browser origins, but do not authenticate
-non-browser clients or isolate local model-controlled commands. Anyone who can
-reach this listener can control its session. Do not expose it to an untrusted
-network or assume a tunnel protects direct access to the backend. Other
-origins cannot embed the page. Run it in your own session — a terminal, or a
-user service — since the session's saved `environment` may need `systemd-run
---user`.
+`lh serve` is an explicitly persistent browser entry to the same private local
+runtime that ordinary terminals start or join automatically. Terminal and browser
+views share the actual running turn, approvals, queued input and cancellation;
+opening another view does not start a second inference. The listener keeps entry
+available after old views and work end. It does not install a service or restart
+interrupted jobs. Without this persistent entry, a phone cannot start fresh work
+after the local runtime has exited.
+
+Local-browser mode accepts only `--bind 127.0.0.1` (the default) or `::1`,
+port 8790. Either choice acquires both standard loopback families exclusively
+before creating its origin or credential; only an unavailable IPv6 loopback
+address permits IPv4-only operation. Port 80 is refused because browsers omit
+its explicit port. A busy port is refused; choose another with `--port`.
+
+Startup prints only the path of a private HTML file under the state root.
+Open that file in **desktop Google Chrome or Brave**, then click its link.
+Other browsers, including Safari and iOS browsers, are unsupported and receive
+no actionable link. The link uses a fresh unpredictable
+`lh-<random>.localhost:PORT` origin on every start, separate from its bearer
+capability. Supported browsers resolve this name locally; never copy it into
+a browser or proxy with different resolution behavior. The fresh origin
+separates earlier service workers and stored browser state. The application
+CSP prohibits workers. Host and supplied Origin must match exactly, including
+the port, even for static shells; IP aliases and port-remapping tunnels are
+not supported. Cookies are ignored; oversized attacker cookies can still deny
+service, not grant control.
+
+The link fragment supplies a fresh per-start capability, stored in this tab's
+origin/port-scoped `sessionStorage` and removed from the visible URL before
+requests. Protected requests carry it only in an Authorization header, never
+a query or cookie. A new tab needs the link again; a restored old tab holds a
+dead origin/capability after restart. This is not an account/password system.
+The link is mode 0600 inside an owned 0700 directory and removed on normal exit;
+a stale link after a crash contains a dead capability. Do not copy it or share
+that browser tab. No hostname, URL or credential is printed at startup.
+
+Other local OS users can connect but cannot control sessions without the
+capability; bounded connection slots can still be denied service. Same-user
+host programs and root remain trusted. Do not use this local TCP port as a
+phone proxy backend; use the private Unix mode below. Public static shells
+reveal no session inventory or content.
+
+For phone access, use `--socket PATH --origin https://HOST[:PORT]` instead of
+`--bind`/`--port`. The backend socket is private to your OS user, in an owned
+0700 directory, with mode 0600. The proxy must run on the same host and as a
+user permitted to access that socket. It must authenticate **every** request
+before forwarding, provide TLS, preserve the public Host and Origin, and not
+buffer SSE. The backend checks the configured public origin itself. Never add
+a public forwarder around that proxy. There is no built-in login or TLS and
+no service is installed. Actual proxy/device deployment needs separate setup
+and verification; offline checks do not qualify your ingress configuration. Shared sessions support ordinary host
+execution: same-user host commands are trusted with the user's access, not
+isolated from credentials or local control. Isolation is optional, and existing
+policy still decides calls.
 
 The HTTP head is limited to 8 KiB and 32 headers, and the body to 260 KiB.
 Requests may have one decimal `Content-Length`; duplicate lengths and any
@@ -150,18 +264,52 @@ connection deadline. A slow peer or an event-stream reader can retain one
 of the 16 connection slots; these limits are not a safe public-ingress boundary.
 
 The page shows the transcript, an input line, a palette built from `/help`,
-and buttons for approvals. `POST /answer` and `POST /cancel` answer or cancel
-only the server's own turn, not one running in another terminal. An unanswered
-approval for the server's turn is cancelled after five minutes; closing the
-browser never approves it. A prompt sent during the server's own turn waits
-for its next pause. A prompt sent during another view's turn cannot join its
-queue and fails with `SessionBusy`; records from that turn are followed as
-they land. A call's output is at `/artifact/tool-N.bin`.
+and buttons for approvals. Routes below are relative to `/s/ID/`.
+`POST prompt` carries `text`; inference, `/compact` and `/rewind` also require
+`target: {incarnation, run, seen}` from the browser's observed control state.
+An explicit `run: null` means idle; `seen` is the observed log byte boundary,
+including `0` for a fresh session. Missing state is not permission to select
+current work. `POST answer` requires `incarnation`, `run`, `id` and `choice`;
+`POST cancel` requires `incarnation` and `run`. Targets refer to one exact
+runtime, turn and history revision. Stale or missing targets never act on a
+successor or silently retry against newer history.
+The first valid approval answer wins and every view sees its resolution. A
+pending approval has no automatic permission or browser deadline; reconnecting
+views can answer it. Policy denial cannot be overridden by these actions.
 
-One session is served at a time. `/profile` and `/q` are refused; choose a
-profile by restarting `lh serve --profile NAME`. `/effort VALUE` requires an
-explicit value. `/session ID` requires an ID, not a terminal name/path picker,
-and only opens sessions with the current profile. Bare `/rewind` drops one
+Input sent while busy joins the shared queue at safe delivery boundaries, with
+an admission receipt. Full undelivered text is recoverable (in terminal Up history
+if its combined display exceeds the input limit), not silently put into
+model history. Background polling does not acknowledge recovery: the terminal
+first retains complete text, and the browser entry waits for a successful SSE
+write. A successful write is not proof someone read it. Browser returned-input
+cards keep complete editable copies separately from transcript resets, using
+this tab's `sessionStorage` across reloads (128 entries / 512 Ki characters).
+That storage contains prompt text; closing the tab ends its lifetime, subject
+to the browser's session-restore behavior. Storage failure is shown; keep the
+page open to retain its copies. Restoring an input never submits it.
+Transport failure can leave admission uncertain; clients do not
+retry it automatically. Event-stream cursors are opaque and generation-qualified.
+A replay gap or server restart resets the view from a bounded log snapshot and
+current approvals. A call's output is at `/artifact/tool-N.bin`.
+
+Closing a browser, leaving the terminal, switching sessions or stopping the HTTP
+listener detaches that view; it does not cancel accepted work. Work continues to
+a final answer, user-input boundary, failure or explicit cancellation. The private
+runtime exits when no views, accepted work or persistent entry remain. Process
+crash or forced exit cannot guarantee cleanup, rollback or stopped provider
+billing; restart never automatically repeats uncertain effects.
+
+Each page selects its own session; opening `/s/ID/` or using `/new` and
+`/session ID` never retargets another page or terminal. Session-specific routes
+use the `/s/ID/` prefix. The entry caches a bounded number of adapters, not every
+historical session. Reopening an evicted adapter resets its replay cursor; it
+does not restart accepted work. Unknown IDs create nothing.
+
+`/profile` and `/q` are refused; choose a profile by restarting
+`lh serve --profile NAME`. `/effort VALUE` requires an explicit value.
+`/session ID` requires an ID, not a terminal name/path picker, and only opens
+sessions with the current profile. Bare `/rewind` drops one
 prompt instead of opening the terminal picker/editor. Profile changes made in
 another local view are followed. To apply config edits to an existing session,
 restart with `--session ID --profile NAME`.
@@ -174,10 +322,32 @@ lh run --session ./s1 --prompt-file - < task.txt
 lh policy check shell "git status"
 ```
 
-`lh run` runs one turn, until the model stops calling tools, a call needs
-approval, or it fails. A `--session` path is created if missing. stdout gets
-the final reply; with `--json`, every log record and event as JSON lines,
-ending with `done`.
+`lh run` admits one idle-only, noninteractive turn through the same private
+authority. A busy session is refused without queuing or renaming it. Another
+terminal or phone view can watch or cancel that exact running turn. Calls that
+need approval stop the scripted root or child with exit 4; attaching a view does
+not silently grant permission. A `--session` path is created if missing.
+A discoverable state root is required; there is no standalone-writer fallback.
+
+stdout gets the final reply; `--json` streams this turn's emitted durable
+records and transient events in order. The session header and initial frame
+are stored without being emitted, as before. Replay overflow warns that
+transient events were dropped, without losing durable records or replaying
+effects. A known completion ends with `done`; transport loss or detached output
+can leave status unknown and must not fabricate task completion. Inspect the
+session before retrying an uncertain admission. A mismatched old runtime is
+refused until its views/work end; it is not killed automatically.
+
+SIGINT and SIGTERM request cancellation of the accepted run. Terminal hangup,
+SIGKILL, or closed stdout only detach this caller; accepted work can continue.
+Input accepted from another view may join this turn, but later follow-up runs
+do not extend this caller's completion boundary. Queued input and follow-up runs
+keep the scripted run's noninteractive approval boundary; resend from an idle
+terminal to start interactive work. A definite scripted preflight failure
+acknowledges only this caller's own returned prompt after reporting the error,
+so it cannot leave an idle authority or surprise another view with that draft.
+Uncertain admission, HUP or failed output do not discard recoverable input. Offline evaluation/library
+hosts alone use the same registry in-process without a control socket.
 
 | Exit | Meaning |
 | --- | --- |
@@ -186,7 +356,7 @@ ending with `done`.
 | 2 | Invalid invocation |
 | 3 | The rules deny |
 | 4 | Approval required |
-| 130 | Cancelled |
+| 130 | Caller interrupted; a hangup may leave shared work running |
 
 ## Sub-agents
 
@@ -195,8 +365,16 @@ tool. A child is a session in `SESSION/agents/NAME` with its own profile's
 model and policy. A new child inherits its parent's saved launcher and host
 launch directory, not its profile's environment. An existing child keeps its
 own saved values. The policy's `agent` rules decide each message
-by the child's profile name. Its approvals come to the parent's window. Mark
-child-only profiles `"hidden": true`. Treat a child's answer as data: it can
+by the child's profile name. Live and idle descendants appear below the input;
+`/session PARENT/NAME` opens one through its existing authority, without another
+engine. Busy input queues at safe boundaries; idle input starts normal work.
+During active delegation, parent cancellation still stops linked child work,
+including queued follow-up turns. Direct work started when the child is idle
+is independent. Approvals are single-use in the child and linked parent views.
+Costs include actual descendant attempts as they land, once each, not again
+on completion. A child reads its profile/config afresh when the parent sends;
+a failed config reload in the parent's view does not hide a bad child config.
+Mark child-only profiles `"hidden": true`. Treat a child's answer as data: it can
 carry instructions from what it read.
 
 ## MCP
@@ -285,7 +463,10 @@ and snippets run on this machine, outside `environment`. Use unattended
   config's directory, never through `environment`. A key is never written to the config, sessions, or
   logs. Commands never see `*_API_KEY` variables or a key lh fetched. An MCP
   server gets the same variables plus the ones its `env` names, but never a
-  key lh fetched.
+  key fetched in the same task environment. Parent and delegated children share
+  that remembered-key set; unrelated tasks do not retain each other's keys.
+  Frontend snippets run locally and do not receive the runtime's in-memory
+  fetched-key set. Name-based credential stripping still applies there.
 - The ChatGPT login is kept unencrypted, by default in
   `$XDG_STATE_HOME/lh/chatgpt`; keep it outside projects.
 - Switching providers sends the replayable conversation, including tool output
@@ -307,11 +488,15 @@ and snippets run on this machine, outside `environment`. Use unattended
   native descriptor creation, Mach ports and closed standard streams are not
   covered.
   This is descriptor hygiene, not a sandbox.
-- Clearing child environment variables is not process or filesystem isolation.
-  An unconfined command running as your user can read your files, alter config,
-  and reach local control endpoints. Use an independently confined execution
-  environment; do not treat a policy rule or a private session directory as a
-  sandbox.
+- Shared sessions support ordinary host execution; an isolated environment
+  is optional. Clearing child variables is not process or filesystem isolation.
+  Host-executed commands are trusted with your user's access: they can read
+  your files, alter config and reach local control endpoints, including approval
+  channels. Policy controls normal tool use, not malicious code already running
+  as you. Private sockets separate OS users, not same-user commands. Use an
+  independently confined environment when you need that stronger boundary;
+  sharing a session does not provide one. Network authentication and TLS remain
+  separate requirements when exposing control to untrusted networks.
 
 ## Sessions
 
@@ -325,8 +510,9 @@ jq -c 'select(.type=="attempt") | [.http_status, .usage.completion_tokens, .erro
 
 On exit the UI prints the command that resumes the session; `/session` and `lh
 --session ID` open one. Several windows may open one session: each shows what
-the others write, and one turn runs at a time. These views do not share one
-live execution/control authority. Nothing is deleted automatically.
+the others write, and share one live turn, queue, approvals and cancellation.
+Each window selects its own session. Selection and disconnect never cancel work;
+only an explicit cancellation does. Nothing is deleted automatically.
 
 The first record saves `environment` as a program/argument array and `cwd` as
 the **host** directory in which that launcher starts. A remote or non-Unix
@@ -432,6 +618,17 @@ usage and cost where available. A failing raw control is inconclusive, not a
 compaction failure. One seed/model sample cannot establish general quality,
 latency or savings; a pass means only no gross loss was observed on that
 sample. Prompt-rule changes still require a new applicable seeded evaluation.
+
+Add `--case media` for a separate fixed PNG-view case; the loaded profile must
+already declare PNG support. Raw and summary requests carry the same stored
+image, while resumed continuation must use only the textual summary. A correct
+resumed answer without its visual fact in the summary is `unsupported_pass`
+(possible guessing), not a smoke pass. The report records the image hash and
+predeclared separate rubric. Completed-command retention is diagnostic in this
+case, unlike the unchanged default legacy rubric: this difference was chosen
+after the legacy pilot omitted a required command, and does not relabel that
+failure. This deliberately easy swatch does not establish general media or
+compaction quality. Neither case changes production prompt rules.
 
 ## Compaction
 

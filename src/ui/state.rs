@@ -12,6 +12,8 @@ use super::{
     snippet::{self, Found},
     width::columns,
 };
+#[cfg(test)]
+use crate::turn::Request;
 use crate::{
     clock::Clock,
     conversation::{self, Message, Role, Tool},
@@ -19,10 +21,9 @@ use crate::{
     keys::{Bindings, Bound},
     policy::Approval,
     session::{History, Outcome, Record},
-    turn::{Event, Request},
+    turn::Event,
     usage::{Rate, UsageTotal},
 };
-use serde_json::Value;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -192,6 +193,8 @@ pub struct State {
     pub usage: UsageTotal,
     /// What the session's children spent, and theirs, as last read.
     pub children: UsageTotal,
+    /// Live/idle descendants of the selected session, not historical parents.
+    pub agents: Vec<(String, bool)>,
     /// What the running or last turn used.
     turn: UsageTotal,
     pub meta: Meta,
@@ -211,8 +214,6 @@ pub struct State {
     streamed: bool,
     /// Stored messages are being shown again; the whole trace goes out once.
     replaying: bool,
-    /// The prompt just sent, until a turn takes it: its record shows it.
-    sent: Option<String>,
     calls: Vec<Call>,
     /// A compaction runs inside the turn.
     compacting: bool,
@@ -656,11 +657,6 @@ impl State {
         self.begin();
         self.lines(text);
     }
-    /// The user sent `text`. It is shown once a turn takes it, from its
-    /// record, so a prompt refused before that is not shown at all.
-    pub fn send(&mut self, text: &str) {
-        self.sent = Some(text.into());
-    }
     /// The prompt's own lines: `› ` marks the user's words.
     fn lines(&mut self, text: &str) {
         for (index, line) in text.split('\n').enumerate() {
@@ -676,6 +672,11 @@ impl State {
     pub fn queued(&mut self, text: &str) {
         self.pending.push(text.into());
     }
+    /// Replace queue presentation with the authority's disposition. Draft and
+    /// returned-input history are independent and must not be cleared here.
+    pub fn pending(&mut self, texts: Vec<String>) {
+        self.pending = texts;
+    }
     /// The turn took a queued prompt: it enters the conversation here.
     pub fn entered(&mut self, text: &str) {
         if let Some(index) = self.pending.iter().position(|pending| pending == text) {
@@ -686,12 +687,21 @@ impl State {
         self.lines(text);
     }
     /// Prompts the turn never took come back to the prompt, above the draft.
-    /// What does not fit the prompt is cut from the front, so the draft and
-    /// the newest prompts stay.
+    /// The combined editable display keeps its suffix if it cannot fit;
+    /// each original prompt and the draft stay whole in bounded Up history.
     pub fn returned(&mut self, texts: Vec<String>) {
+        let initial = self.pending.is_empty() && texts.len() == 1;
         self.pending.clear();
         if texts.is_empty() {
             return;
+        }
+        // The authority bounds returned bytes below prompt history's cap.
+        // Keep each full input there even when the combined editable display
+        // cannot fit; never make its clipped presentation the sole copy.
+        let draft = self.prompt.text.clone();
+        self.prompt.remember(&draft);
+        for text in &texts {
+            self.prompt.remember(text);
         }
         let mut text = texts.join("\n\n");
         if !self.prompt.text.trim().is_empty() {
@@ -701,12 +711,17 @@ impl State {
         let cut = text.len() > INPUT_LIMIT;
         let text = crate::text::suffix(&text, INPUT_LIMIT).to_owned();
         self.prompt.set(text);
-        self.note(&format!(
-            "returned {}",
-            plural(texts.len(), "queued prompt")
-        ));
+        if initial {
+            self.note("the prompt is back");
+        } else {
+            self.note(&format!(
+                "returned {}",
+                plural(texts.len(), "queued prompt")
+            ));
+        }
         if cut {
             self.message = "InputLimit".into();
+            self.note("full returned prompts are in Up history");
         }
     }
     /// The line that ends a turn: how long it took, its tokens, speed, and
@@ -762,12 +777,8 @@ impl State {
             self.notify("turn ended");
         }
         self.asking.clear();
-        // A prompt the turn did not take, as when another lh changed the
-        // session or runs a turn in it, goes back to the prompt.
-        if let Some(text) = self.sent.take() {
-            self.prompt.replace(text);
-            self.note("the prompt is back");
-        }
+        // Undelivered text is returned by the authority's receipts, not
+        // inferred from which live events this view happened to render.
         if let Err(error) = result
             && !error.facts().is_empty()
         {
@@ -901,8 +912,8 @@ impl State {
             _ => None,
         };
         parts.extend(context.map(|context| (2, Style::Secondary, context)));
-        // No cost before the first response: zero would be noise.
-        if filled.is_some() {
+        // No cost before this session or a child reports one: zero is noise.
+        if filled.is_some() || self.children.priced || self.children.unpriced {
             let mut total = self.usage.clone();
             total.spent(&self.children);
             parts.extend(total.cost().map(|cost| (3, Style::Secondary, cost)));
@@ -938,12 +949,22 @@ impl State {
         let parts = parts.into_iter().map(|part| (Style::Secondary, part));
         Some(Line::parts(parts).clip(self.limit()))
     }
+    /// Switching views drops local presentation only; the authority keeps
+    /// accepted and queued input, including its recovery disposition.
+    pub fn select(&mut self) {
+        self.pending.clear();
+        self.agents.clear();
+        self.update(Event::Reset);
+        self.activity = None;
+        self.since = None;
+        self.following = false;
+    }
     /// The redrawn rows below the scrollback, at most `height`, and the
     /// cursor's row and column.
     pub fn live(&self, height: usize) -> (Vec<Line>, usize, usize) {
         let width = self.limit();
         // The status line's row, unless the picker is open over it.
-        let status = usize::from(self.pick.is_none());
+        let status = usize::from(self.pick.is_none() && height > 1);
         let mut top = Vec::new();
         if !self.stream.is_empty() {
             // The blank line the text's own rows will carry once printed.
@@ -1022,6 +1043,31 @@ impl State {
                     _ => Line::raw(Style::Plain, text),
                 }),
             );
+            // Descendants stay visible below input; /session ID/NAME opens
+            // either a live or an idle child without changing its work.
+            if self.pick.is_none() && !self.agents.is_empty() {
+                let available = height.saturating_sub(rows.len() + status).min(4);
+                let show = available.saturating_sub(usize::from(self.agents.len() > available));
+                for (name, busy) in self.agents.iter().take(show) {
+                    let state = if *busy { "working" } else { "idle" };
+                    rows.push(
+                        Line::raw(
+                            Style::Secondary,
+                            format!("{state} · /session {}", safe(name)),
+                        )
+                        .clip(width),
+                    );
+                }
+                if available > show {
+                    rows.push(
+                        Line::raw(
+                            Style::Secondary,
+                            format!("{} more agents · /session", self.agents.len() - show),
+                        )
+                        .clip(width),
+                    );
+                }
+            }
             // The list sits under the prompt, in what room there is; while
             // it is open the status line is hidden and the list takes its row.
             if let Some(pick) = &self.pick {
@@ -1400,6 +1446,19 @@ mod tests {
     }
 
     #[test]
+    fn authoritative_queue_resync_leaves_the_unsent_draft_alone() {
+        let mut ui = state();
+        ui.queued("already delivered");
+        ui.prompt.set("unsent\nwhole draft".into());
+        ui.pending(vec!["still queued\nwhole input".into()]);
+        assert_eq!(ui.pending, ["still queued\nwhole input"]);
+        assert_eq!(ui.prompt.text, "unsent\nwhole draft");
+        ui.pending(Vec::new());
+        assert!(ui.pending.is_empty());
+        assert_eq!(ui.prompt.text, "unsent\nwhole draft");
+    }
+
+    #[test]
     fn prompts_the_turn_never_took_return_to_the_prompt() {
         let mut ui = state();
         ui.queued("one");
@@ -1411,6 +1470,46 @@ mod tests {
         // Nothing waits anymore.
         let (live, _, _) = ui.live(10);
         assert!(!texts(&live).iter().any(|line| line.starts_with('»')));
+    }
+
+    #[test]
+    fn returned_prompts_remain_whole_in_history_when_the_display_is_clipped() {
+        let mut ui = state();
+        let first = format!("first{}", "x".repeat(INPUT_LIMIT - 5));
+        let second = format!("second{}", "y".repeat(INPUT_LIMIT - 6));
+        ui.returned(vec![first.clone(), second.clone()]);
+        assert!(ui.prompt.text.len() <= INPUT_LIMIT);
+        ui.prompt.key(Key::new(Code::Up)).unwrap();
+        assert_eq!(ui.prompt.text, second);
+        ui.prompt.key(Key::new(Code::Up)).unwrap();
+        assert_eq!(ui.prompt.text, first);
+    }
+
+    #[test]
+    fn live_and_idle_children_are_below_input_without_moving_its_cursor() {
+        let mut ui = state();
+        ui.meta.id = "parent".into();
+        ui.agents = vec![
+            ("parent/review".into(), true),
+            ("parent/draft".into(), false),
+        ];
+        let (rows, row, column) = ui.live(8);
+        assert_eq!(
+            texts(&rows)[..3],
+            [
+                "› ",
+                "working · /session parent/review",
+                "idle · /session parent/draft"
+            ]
+        );
+        assert_eq!((row, column), (0, 2));
+        for height in 1..8 {
+            let (rows, row, _) = ui.live(height);
+            assert!(rows.len() <= height);
+            assert!(row < rows.len());
+        }
+        ui.select();
+        assert!(ui.agents.is_empty());
     }
 
     #[test]
@@ -2220,7 +2319,7 @@ no output is printed"
             .collect::<Vec<_>>()
             .join("");
         assert!(rebuilt.starts_with("echo \u{4e16}\u{754c}second line that is long"));
-        assert!(rebuilt.contains("environment /bin/sh -c · timeout 1s"));
+        assert!(rebuilt.contains("environment /bin/sh -c · cwd /fixture · timeout 1s"));
         assert!(rebuilt.ends_with("no shell rule matches: ask"));
     }
 
@@ -2261,7 +2360,7 @@ no output is printed"
             shown(&ui),
             [
                 "? second",
-                "  child w · environment /bin/sh -c · timeout 1s"
+                "  child w · environment /bin/sh -c · cwd /fixture · timeout 1s"
             ]
         );
         assert!(matches!(ui.answer(&yes, later), Ok(Action::None)));
@@ -2310,7 +2409,7 @@ no output is printed"
                 "",
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
-                "  environment /bin/sh -c · timeout 1s",
+                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
                 "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
@@ -2352,7 +2451,7 @@ no output is printed"
             texts(&ui.take()),
             [
                 "? cat",
-                "  environment ssh -T 'box 1' · timeout 1s · input list: 4 bytes",
+                "  environment ssh -T 'box 1' · cwd /fixture · timeout 1s · input list: 4 bytes",
                 "  no shell rule matches: ask",
             ]
         );

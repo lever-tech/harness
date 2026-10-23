@@ -1,0 +1,4373 @@
+//! Session resources and serial admission. Callbacks own only bounded output
+//! state; command/reaper threads alone own, drop and join control::Owned.
+use super::{
+    Admission, Diagnostic, Finished, Frame, Launch, Question, Receipt, Returned, Update,
+    reaper::Reaper,
+    registry::{Charge, Link, Parent, QuestionBudget, Registry},
+};
+use crate::{
+    clock::Clock,
+    config::Config,
+    control::{self, Notice, Owned},
+    conversation::{PROMPT_LIMIT, Role},
+    error::{Error, Result},
+    executor::Variables,
+    json,
+    mcp::Servers,
+    policy::Approval,
+    queue::Queue,
+    session::{self, Outcome, Record, Settings},
+    turn::{ChildStart, Event, Task, Work},
+    wire::Effort,
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::SyncSender,
+    },
+};
+
+// The existing session filename; no new log format or admission records.
+const LOG: &str = "conversation.jsonl";
+const REPLAY_BYTES: usize = 2 * 1024 * 1024;
+const REPLAY_COUNT: usize = 256;
+const QUESTIONS: usize = 65;
+const QUESTION_BYTES: usize = 1024 * 1024;
+const FINISHED: usize = 64;
+const RETURNED: usize = 128;
+const RETURNED_BYTES: usize = 2 * PROMPT_LIMIT;
+// Never reuse a run id when an idle, unattached session is evicted. The
+// authority incarnation changes on restart; within it ids are process-unique.
+static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+fn next_run() -> Result<u64> {
+    NEXT_RUN
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map(|n| n + 1)
+        .map_err(|_| Error::new("RuntimeRunLimit"))
+}
+
+pub(super) struct Session {
+    pub path: PathBuf,
+    sessions: Option<PathBuf>,
+    registry: Weak<Registry>,
+    reaper: Arc<Reaper>,
+    approvals: bool,
+    machine: Mutex<Machine>,
+    state: Arc<Mutex<State>>,
+    #[cfg(test)]
+    after_finish_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+struct Machine {
+    owner: Option<Owned>,
+    cfg: Option<Config>,
+    interactive: bool,
+    queue: Arc<Queue>,
+    servers: Option<Arc<Servers>>,
+    variables: Option<Arc<Variables>>,
+    pending: SettingsChange,
+    pending_error: Option<&'static str>,
+    clock: Clock,
+    next_run: u64,
+    pin: Option<Pin>,
+    origin: Option<session::Origin>,
+    ended: Vec<Arc<dyn Fn() + Send + Sync>>,
+}
+struct Pin {
+    work: Work,
+    link: Link,
+    on_end: Arc<dyn Fn() + Send + Sync>,
+}
+impl Pin {
+    fn cancelled(&self) -> bool {
+        self.work.running()
+            && (self.link.flag.load(Ordering::Acquire) || self.work.flag.load(Ordering::Acquire))
+    }
+}
+/// One bounded field-wise patch, not a queue of stale whole settings. Later
+/// views replace only the fields they explicitly changed from their base.
+#[derive(Clone, Default)]
+struct SettingsChange {
+    name: Option<Option<String>>,
+    profile: Option<String>,
+    effort: Option<Option<Effort>>,
+    frame_effort: Option<Effort>,
+}
+impl SettingsChange {
+    fn new(base: Option<&Settings>, now: &Settings, effort: Option<Effort>) -> Result<Self> {
+        if !crate::text::valid_label(&now.profile)
+            || now
+                .name
+                .as_deref()
+                .is_some_and(|name| !crate::text::valid_label(name))
+        {
+            return Err(Error::new("InvalidSettings"));
+        }
+        Ok(Self {
+            name: base
+                .is_none_or(|base| base.name != now.name)
+                .then(|| now.name.clone()),
+            profile: base
+                .is_none_or(|base| base.profile != now.profile)
+                .then(|| now.profile.clone()),
+            effort: base
+                .is_none_or(|base| base.effort != now.effort)
+                .then_some(now.effort),
+            frame_effort: effort,
+        })
+    }
+    fn empty(&self) -> bool {
+        self.name.is_none()
+            && self.profile.is_none()
+            && self.effort.is_none()
+            && self.frame_effort.is_none()
+    }
+    fn merge(&mut self, next: Self) {
+        if next.name.is_some() {
+            self.name = next.name;
+        }
+        if next.profile.is_some() {
+            self.profile = next.profile;
+        }
+        if next.effort.is_some() {
+            self.effort = next.effort;
+        }
+        if next.frame_effort.is_some() {
+            self.frame_effort = next.frame_effort;
+        }
+    }
+    fn apply(&self, now: &mut Settings) {
+        if let Some(name) = &self.name {
+            now.name.clone_from(name);
+        }
+        if let Some(profile) = &self.profile {
+            now.profile.clone_from(profile);
+        }
+        if let Some(effort) = self.effort {
+            now.effort = effort;
+        }
+    }
+}
+struct View {
+    name: Option<String>,
+    returned_through: u64,
+    returned_acknowledged: u64,
+}
+struct Recovery {
+    prompt: Returned,
+    recipient: Option<String>,
+}
+struct Prompt {
+    receipt: Receipt,
+    text: String,
+    parent: bool,
+}
+struct Pending {
+    question: Question,
+    bytes: usize,
+    // Keep the sender even while no views exist. A lost transport must not
+    // implicitly refuse or approve an execution request.
+    _reply: SyncSender<Approval>,
+    _charge: Option<Charge>,
+}
+struct Kept {
+    sequence: u64,
+    bytes: Vec<u8>,
+}
+// The engine may unwind without publishing Finished. The last output owner
+// then reports a terminal failure; it never joins/drops Owned from a callback.
+struct OutputEnd {
+    state: Arc<Mutex<State>>,
+    run: u64,
+    finished: AtomicBool,
+}
+impl Drop for OutputEnd {
+    fn drop(&mut self) {
+        if self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = lock(&self.state);
+        if state.busy == Some(self.run) && state.completion.is_none() {
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("RuntimeEngineFailed".into()),
+                seen: state.log_end,
+            });
+        }
+    }
+}
+struct Completion {
+    recorded: bool,
+    done: Option<Record>,
+    diagnostic: Option<Diagnostic>,
+    outcome: Option<Outcome>,
+    error: Option<String>,
+    seen: Option<u64>,
+}
+#[derive(Default)]
+struct State {
+    busy: Option<u64>,
+    log_end: Option<u64>,
+    initial: Option<Prompt>,
+    queued: VecDeque<Prompt>,
+    questions: BTreeMap<u64, Pending>,
+    question_bytes: usize,
+    frames: VecDeque<Kept>,
+    frame_bytes: usize,
+    sequence: u64,
+    finished: VecDeque<Finished>,
+    finish_sequence: u64,
+    views: BTreeMap<String, View>,
+    returned: VecDeque<Recovery>,
+    return_sequence: u64,
+    returned_bytes: usize,
+    completion: Option<Completion>,
+    settings_pending: bool,
+    shutting_down: bool,
+    handle: Option<control::Handle>,
+    link: Option<Link>,
+    work: Option<Work>,
+    pinned: bool,
+    budget: Option<Arc<QuestionBudget>>,
+}
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+impl Session {
+    #[cfg(test)]
+    pub fn new(path: PathBuf, sessions: PathBuf, clock: Clock) -> Self {
+        Self::registered(
+            path,
+            Some(sessions),
+            clock,
+            Weak::new(),
+            true,
+            Reaper::new(Clock::default()).unwrap(),
+        )
+    }
+    pub fn registered(
+        path: PathBuf,
+        sessions: Option<PathBuf>,
+        clock: Clock,
+        registry: Weak<Registry>,
+        approvals: bool,
+        reaper: Arc<Reaper>,
+    ) -> Self {
+        let log_end = std::fs::metadata(path.join(LOG)).ok().map(|m| m.len());
+        let budget = registry.upgrade().map(|registry| registry.budget.clone());
+        Self {
+            path,
+            sessions,
+            registry,
+            reaper,
+            approvals,
+            machine: Mutex::new(Machine {
+                owner: None,
+                cfg: None,
+                interactive: true,
+                queue: Arc::new(Queue::default()),
+                servers: Some(Arc::new(Servers::new(clock.clone()))),
+                variables: None,
+                clock,
+                next_run: 0,
+                pending: SettingsChange::default(),
+                pending_error: None,
+                pin: None,
+                origin: None,
+                ended: Vec::new(),
+            }),
+            #[cfg(test)]
+            after_finish_publish: Mutex::new(None),
+            state: Arc::new(Mutex::new(State {
+                log_end,
+                budget,
+                ..State::default()
+            })),
+        }
+    }
+    pub fn attached(&self) -> bool {
+        !lock(&self.state).views.is_empty()
+    }
+    pub fn accepting(&self, run: u64) -> bool {
+        let state = lock(&self.state);
+        state.busy == Some(run)
+            && !state.shutting_down
+            && state.handle.as_ref().is_none_or(|handle| !handle.stopped())
+            && state
+                .work
+                .as_ref()
+                .is_none_or(|work| !work.flag.load(Ordering::Acquire))
+            && state
+                .link
+                .as_ref()
+                .is_none_or(|link| !link.flag.load(Ordering::Acquire))
+    }
+    pub fn link(&self) -> Option<(Link, u64)> {
+        let state = lock(&self.state);
+        let run = state.busy?;
+        let link = state.link.as_ref()?;
+        if link.flag.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((link.clone(), run))
+    }
+    pub fn active_work(&self) -> Option<Work> {
+        lock(&self.state).work.clone()
+    }
+    pub fn questions(&self) -> Vec<Question> {
+        lock(&self.state)
+            .questions
+            .values()
+            .map(|pending| pending.question.clone())
+            .collect()
+    }
+    pub fn child(&self, start: ChildStart, parent: Option<Parent>) -> Result<Work> {
+        valid_task(&start.task)?;
+        start.cfg.validate()?;
+        if !crate::text::valid_label(&start.label) {
+            return Err(Error::new("InvalidSettings"));
+        }
+        let mut machine = lock(&self.machine);
+        self.reconcile(&mut machine, true);
+        let mut state = lock(&self.state);
+        if state.shutting_down || start.link.load(Ordering::Acquire) {
+            return Err(Error::new("RuntimeStopping"));
+        }
+        if state.busy.is_some() {
+            return Err(Error::new("SessionBusy"));
+        }
+        if machine.ended.len() >= 32 {
+            return Err(Error::new("RuntimeResourceLimit"));
+        }
+        state.reserve(&start.task)?;
+        let run = next_run()?;
+        let work = Work::new();
+        let link = Link {
+            parent,
+            label: start.label,
+            flag: start.link,
+        };
+        state.link = Some(link.clone());
+        state.work = Some(work.clone());
+        state.pinned = true;
+        drop(state);
+        let previous = machine.pin.replace(Pin {
+            work: work.clone(),
+            link,
+            on_end: start.on_end,
+        });
+        machine.origin = start.origin;
+        let initial = match &start.task {
+            Task::Prompt(text) => Some(Prompt {
+                receipt: Receipt {
+                    client: "parent".into(),
+                    id: run,
+                    run,
+                    queued: false,
+                },
+                text: text.clone(),
+                parent: true,
+            }),
+            _ => None,
+        };
+        if let Err(error) = self.begin(
+            &mut machine,
+            start.cfg,
+            start.task,
+            None,
+            initial,
+            run,
+            None,
+            start.interactive,
+        ) {
+            machine.pin = previous;
+            machine.origin = None;
+            let mut state = lock(&self.state);
+            state.link = None;
+            state.work = None;
+            state.pinned = machine.pin.is_some();
+            return Err(error);
+        }
+        Ok(work)
+    }
+    pub fn attach(&self, client: &str, name: Option<String>) -> Result<()> {
+        if name
+            .as_deref()
+            .is_some_and(|name| !crate::text::valid_label(name))
+        {
+            return Err(Error::new("InvalidSettings"));
+        }
+        let mut state = lock(&self.state);
+        if state.shutting_down {
+            return Err(Error::new("RuntimeStopping"));
+        }
+        if state.views.len() >= 64 || state.views.contains_key(client) {
+            return Err(Error::new("RuntimeViewLimit"));
+        }
+        state.views.insert(
+            client.into(),
+            View {
+                name,
+                returned_through: 0,
+                returned_acknowledged: 0,
+            },
+        );
+        Ok(())
+    }
+    pub fn detach(&self, client: &str) {
+        let mut state = lock(&self.state);
+        state.views.remove(client);
+        for recovery in &mut state.returned {
+            if recovery.recipient.as_deref() == Some(client) {
+                recovery.recipient = None;
+            }
+        }
+    }
+    pub fn busy(&self) -> Option<u64> {
+        lock(&self.state).busy
+    }
+    pub fn interrupt(&self) {
+        let handle = {
+            let mut state = lock(&self.state);
+            state.shutting_down = true;
+            state.handle.clone()
+        };
+        // stop synchronously publishes Resolved, so no callback lock is held.
+        if let Some(handle) = handle {
+            handle.stop();
+        }
+    }
+    /// Runs on a shutdown worker, outside the authority deadline loop. Even
+    /// idle views may still hold this Session, so release MCP resources here
+    /// rather than depending on the last transport thread's eventual drop.
+    pub fn shutdown(&self) {
+        self.interrupt();
+        loop {
+            self.maintain();
+            if self.retire() {
+                return;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(20));
+        }
+    }
+    /// Reserve before releasing this owner's last set reference. Normal
+    /// eviction also checks idle/unattached under the registry map lock.
+    /// Full cleanup capacity leaves this owner and its resources unchanged.
+    pub fn retire(&self) -> bool {
+        let Some(mut machine) = try_lock(&self.machine) else {
+            return false;
+        };
+        // Owned is the actual engine lifetime. Normal eviction separately
+        // checks the public idle state; shutdown may also dispose a fixture
+        // or failed-start state which has no engine at all.
+        if machine.owner.is_some() {
+            return false;
+        }
+        if let Some(servers) = &machine.servers {
+            if self.reaper.try_retire(servers).is_err() {
+                return false;
+            }
+            machine.servers = None;
+        }
+        true
+    }
+    fn busy_log_end(&self) -> Option<u64> {
+        lock(&self.state).log_end
+    }
+    pub fn retained(&self) -> bool {
+        let state = lock(&self.state);
+        state.busy.is_some() || !state.returned.is_empty() || state.settings_pending || state.pinned
+    }
+    /// Only callers outside engine callbacks enter this lock. Reaping first
+    /// serializes a last-deliver/Finished race with a new submission.
+    pub fn maintain(&self) {
+        self.maintain_settings(true);
+    }
+    pub fn maintain_settings(&self, settings: bool) {
+        let ended = {
+            // A command may be loading a log. Never stall maintenance of all
+            // other sessions behind that session's serial admission lock.
+            let Some(mut machine) = try_lock(&self.machine) else {
+                return;
+            };
+            if machine.pin.as_ref().is_some_and(Pin::cancelled)
+                && let Some(owner) = &machine.owner
+            {
+                owner.handle().stop();
+            }
+            let attempted = self.reconcile(&mut machine, settings);
+            if settings
+                && !attempted
+                && machine.owner.is_none()
+                && machine.pending_error.is_none()
+                && let Err(error) = self.apply_settings(&mut machine)
+            {
+                self.settings_failed(&mut machine, &error);
+            }
+            if machine.pin.as_ref().is_some_and(|pin| {
+                !pin.work.running()
+                    && (pin.link.flag.load(Ordering::Acquire) || lock(&self.state).shutting_down)
+            }) {
+                machine.pin = None;
+                lock(&self.state).pinned = false;
+            }
+            std::mem::take(&mut machine.ended)
+        };
+        for notify in ended {
+            notify();
+        }
+    }
+    pub fn settle(
+        &self,
+        expected: Option<u64>,
+        base: Option<&Settings>,
+        now: &Settings,
+        effort: Option<Effort>,
+    ) -> Result<()> {
+        let change = SettingsChange::new(base, now, effort)?;
+        let mut machine = lock(&self.machine);
+        self.reconcile(&mut machine, true);
+        let state = lock(&self.state);
+        if state.shutting_down {
+            return Err(Error::new("RuntimeStopping"));
+        }
+        let busy = state.busy;
+        drop(state);
+        if busy != expected && !(busy.is_none() && expected == Some(machine.next_run)) {
+            return Err(Error::new("RuntimeChanged"));
+        }
+        machine.pending.merge(change);
+        machine.pending_error = None;
+        // A pre-first-turn name needs no empty session or lingering runtime.
+        // Once a log/work exists, failed deferred writes must stay recoverable.
+        lock(&self.state).settings_pending =
+            !machine.pending.empty() && (busy.is_some() || self.path.join(LOG).exists());
+        if busy.is_some() {
+            return Ok(());
+        }
+        match self.apply_settings(&mut machine) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.settings_failed(&mut machine, &error);
+                Err(error)
+            }
+        }
+    }
+    fn settings_failed(&self, machine: &mut Machine, error: &Error) {
+        if machine.pending_error == Some(error.name()) {
+            return;
+        }
+        machine.pending_error = Some(error.name());
+        let _ = lock(&self.state).push(Event::Warning {
+            content: format!("settings not saved: {}", error.name()),
+        });
+    }
+    fn apply_settings(&self, machine: &mut Machine) -> Result<bool> {
+        if machine.pending.empty() {
+            return Ok(true);
+        }
+        let mut writer = match session::Session::existing(&self.path) {
+            Ok(writer) => writer,
+            Err(error) if error.name() == "FileNotFound" => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        writer.load(&crate::cancel::Flag::new(false))?;
+        if writer.history.header().is_none() {
+            return Ok(false);
+        }
+        let mut settings = writer
+            .history
+            .settings
+            .clone()
+            .or_else(|| {
+                machine.cfg.as_ref().map(|cfg| Settings {
+                    name: None,
+                    profile: cfg.name.clone(),
+                    effort: cfg.effort,
+                })
+            })
+            .ok_or(Error::new("InvalidSettings"))?;
+        machine.pending.apply(&mut settings);
+        let frame = match machine.pending.frame_effort {
+            Some(effort) => {
+                let mut frame = writer
+                    .history
+                    .frame
+                    .clone()
+                    .ok_or(Error::new("InvalidSession"))?;
+                if !frame.wire.efforts().contains(&effort) {
+                    return Err(Error::new("InvalidEffort"));
+                }
+                frame.effort = Some(effort);
+                Some(frame)
+            }
+            None => None,
+        };
+        if writer.history.settings.as_ref() != Some(&settings) {
+            let record = Record::Settings(settings);
+            writer.append(record.clone())?;
+            lock(&self.state).event(Event::Record(record), &self.path)?;
+        }
+        if let Some(frame) = frame
+            && writer.frame(frame.clone())?
+        {
+            lock(&self.state).event(Event::Record(Record::Frame(frame)), &self.path)?;
+        }
+        machine.pending = SettingsChange::default();
+        machine.pending_error = None;
+        lock(&self.state).settings_pending = false;
+        Ok(true)
+    }
+    /// Applied delivery only, explicit or piggybacked; never offer or claim.
+    pub fn acknowledge(&self, client: &str, returned: u64) -> Result<()> {
+        lock(&self.state).acknowledge(client, returned)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit(
+        &self,
+        client: &str,
+        id: u64,
+        task: Task,
+        seen: Option<u64>,
+        queue: bool,
+        expected: Option<u64>,
+        launch: &Launch,
+    ) -> Result<Receipt> {
+        self.admit_bound(client, id, task, seen, queue, expected, launch, false, None)
+            .map(|admission| admission.receipt)
+    }
+    pub fn start_scripted(
+        &self,
+        client: &str,
+        id: u64,
+        task: Task,
+        seen: Option<u64>,
+        name: Option<String>,
+        launch: &Launch,
+    ) -> Result<Admission> {
+        self.admit_bound(client, id, task, seen, false, None, launch, true, name)
+    }
+    pub fn submit_target(
+        &self,
+        client: &str,
+        id: u64,
+        text: String,
+        seen: Option<u64>,
+        expected: Option<u64>,
+        launch: &Launch,
+    ) -> Result<Receipt> {
+        self.admit_bound(
+            client,
+            id,
+            Task::Prompt(text),
+            seen,
+            true,
+            expected,
+            launch,
+            false,
+            None,
+        )
+        .map(|admission| admission.receipt)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn admit_bound(
+        &self,
+        client: &str,
+        id: u64,
+        task: Task,
+        seen: Option<u64>,
+        queue: bool,
+        expected: Option<u64>,
+        launch: &Launch,
+        scripted: bool,
+        name: Option<String>,
+    ) -> Result<Admission> {
+        valid_task(&task)?;
+        if name
+            .as_deref()
+            .is_some_and(|name| !crate::text::valid_label(name))
+        {
+            return Err(Error::new("InvalidSettings"));
+        }
+        let mut machine = lock(&self.machine);
+        self.reconcile(&mut machine, true);
+        let mut state = lock(&self.state);
+        if state.shutting_down {
+            return Err(Error::new("RuntimeStopping"));
+        }
+        // Scripted roots are idle-only, not stale-control retargeting. An
+        // ordinary idle snapshot also never queues into an unseen parent run.
+        if scripted && state.busy.is_some() {
+            return Err(Error::new("SessionBusy"));
+        }
+        if state.busy != expected {
+            return Err(Error::new("RuntimeChanged"));
+        }
+        // Reserve all still-undelivered input together. A stalled recovery
+        // holder does not block independent work that fits the same limits.
+        state.reserve(&task)?;
+        if let Some(run) = state.busy {
+            if !queue {
+                return Err(Error::new("SessionBusy"));
+            }
+            let Task::Prompt(text) = task else {
+                return Err(Error::new("SessionBusy"));
+            };
+            if machine.pin.as_ref().is_some_and(Pin::cancelled)
+                || machine
+                    .owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.handle().stopped())
+            {
+                return Err(Error::new("RuntimeStopping"));
+            }
+            let receipt = Receipt {
+                client: client.into(),
+                id,
+                run,
+                queued: true,
+            };
+            machine.queue.push(&text)?;
+            state.queued.push_back(Prompt {
+                receipt: receipt.clone(),
+                text,
+                parent: false,
+            });
+            return Ok(Admission {
+                receipt,
+                sequence: state.sequence,
+                log_end: state.log_end,
+                finished_cursor: state.finish_sequence,
+            });
+        }
+        let attachment_name = state.views.get(client).and_then(|view| view.name.clone());
+        state.link = None;
+        state.work = None;
+        drop(state);
+        let cfg = launch.load()?;
+        // An idle edit/rename/profile application uses the existing log lock
+        // independently. Do not retain a writer lock or attachment-time name.
+        let run = next_run()?;
+        let receipt = Receipt {
+            client: client.into(),
+            id,
+            run,
+            queued: false,
+        };
+        let initial = match &task {
+            Task::Prompt(text) => Some(Prompt {
+                receipt: receipt.clone(),
+                text: text.clone(),
+                parent: false,
+            }),
+            _ => None,
+        };
+        let name = if scripted {
+            name
+        } else if std::fs::metadata(self.path.join(LOG)).map_or(true, |m| m.len() == 0) {
+            machine.pending.name.clone().unwrap_or(attachment_name)
+        } else {
+            None
+        };
+        let (sequence, log_end, finished_cursor) =
+            self.begin(&mut machine, cfg, task, seen, initial, run, name, !scripted)?;
+        Ok(Admission {
+            receipt,
+            sequence,
+            log_end,
+            finished_cursor,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        &self,
+        machine: &mut Machine,
+        cfg: Config,
+        task: Task,
+        seen: Option<u64>,
+        initial: Option<Prompt>,
+        run: u64,
+        name: Option<String>,
+        interactive: bool,
+    ) -> Result<(u64, Option<u64>, u64)> {
+        // Torn-tail repair can shorten the physical log before the first
+        // append. Fence at its current complete boundary, never at raw length
+        // or a stale caller's seen: a refused start must not replay old work.
+        let log_end = session::complete_end(&self.path)?;
+        // Even an unobserved idle start gets a guard against intervening
+        // writes and an exact completion boundary after releasing the writer.
+        let seen = Some(seen.unwrap_or(log_end.unwrap_or(0)));
+        if machine
+            .variables
+            .as_ref()
+            .is_some_and(|variables| **variables != *cfg.variables)
+        {
+            // Capacity is reserved before taking/swapping anything. The
+            // worker alone takes the old map and batch-stops its processes.
+            if let Some(servers) = &machine.servers {
+                self.reaper.try_retire(servers)?;
+                machine.servers = None;
+            }
+        }
+        let clock = machine.clock.clone();
+        let servers = machine
+            .servers
+            .get_or_insert_with(|| Arc::new(Servers::new(clock)))
+            .clone();
+        machine.variables = Some(cfg.variables.clone());
+        let state = Arc::clone(&self.state);
+        let path = self.path.clone();
+        let end = OutputEnd {
+            state: state.clone(),
+            run,
+            finished: AtomicBool::new(false),
+        };
+        let output: Arc<control::Output> = Arc::new(move |notice| {
+            let _keep_until_last_output = &end;
+            let mut state = lock(&state);
+            // No transport operation and no owner access here. Serialization
+            // and metadata reads are bounded independently of view speed.
+            match notice {
+                Notice::Event(event) => state.event(event, &path),
+                Notice::Approval {
+                    id,
+                    request,
+                    child,
+                    why,
+                    reply,
+                } => {
+                    let question = Question::new(id, run, &request, child, why);
+                    state.question(question, reply)
+                }
+                Notice::Resolved { id } => {
+                    if let Some(pending) = state.questions.remove(&id) {
+                        state.question_bytes -= pending.bytes;
+                    }
+                    Ok(())
+                }
+                Notice::Finished(finished) => {
+                    let recorded = finished
+                        .done
+                        .as_ref()
+                        .is_some_and(|done| recorded_done(&path, seen, finished.seen, done));
+                    let transient_done = if recorded {
+                        None
+                    } else {
+                        match finished.done.as_ref() {
+                            Some(Event::Record(record @ Record::Done { .. })) => {
+                                Some(record.clone())
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(done) = finished.done.filter(|_| recorded) {
+                        // Unlike ordinary Record callbacks this occurs after
+                        // turn::run released the writer: use its exact result,
+                        // never a fresh metadata read that can include an edit.
+                        state.log_end = finished.seen;
+                        state.push(done)?;
+                    }
+                    let diagnostic = finished.result.as_ref().err().map(Diagnostic::new);
+                    let (outcome, error) = match finished.result {
+                        Ok(outcome) => (Some(outcome), None),
+                        Err(error) => (None, Some(error.name().to_owned())),
+                    };
+                    state.completion = Some(Completion {
+                        recorded,
+                        done: transient_done,
+                        diagnostic,
+                        outcome,
+                        error,
+                        seen: finished.seen,
+                    });
+                    // Reaping may take completion before output teardown. A
+                    // separate bit prevents teardown inventing a second one.
+                    end.finished.store(true, Ordering::Release);
+                    Ok(())
+                }
+            }
+        });
+        let fence = {
+            let mut state = lock(&self.state);
+            if state.shutting_down {
+                return Err(Error::new("RuntimeStopping"));
+            }
+            let fence = (state.sequence, log_end, state.finish_sequence);
+            state.log_end = log_end;
+            state.busy = Some(run);
+            state.initial = initial;
+            fence
+        };
+        let started = Owned::start(
+            control::Start {
+                cfg: cfg.clone(),
+                path: self.path.clone(),
+                sessions: self.sessions.clone(),
+                seen,
+                name,
+                task,
+                queue: machine.queue.clone(),
+                servers,
+                origin: machine.origin.take(),
+                interactive: interactive && self.approvals,
+                spawn: self.registry.upgrade().map_or_else(
+                    || {
+                        Arc::new(|_: ChildStart| Err(Error::new("RuntimeUnavailable")))
+                            as Arc<crate::turn::Spawn>
+                    },
+                    |registry| {
+                        registry.spawn(Some(Parent {
+                            path: self.path.clone(),
+                            run,
+                        }))
+                    },
+                ),
+                clock: machine.clock.clone(),
+            },
+            output,
+        );
+        match started {
+            Ok(owner) => {
+                let interrupted = {
+                    let mut state = lock(&self.state);
+                    state.handle = Some(owner.handle());
+                    state.shutting_down
+                };
+                if interrupted {
+                    owner.handle().stop();
+                }
+                machine.next_run = run;
+                machine.cfg = Some(cfg);
+                machine.interactive = interactive && self.approvals;
+                machine.owner = Some(owner);
+                Ok(fence)
+            }
+            Err(error) => {
+                let mut state = lock(&self.state);
+                state.busy = None;
+                state.initial = None;
+                state.completion = None;
+                Err(error)
+            }
+        }
+    }
+    /// Returns whether this completion consumed the settings attempt, even
+    /// if its write failed. Maintenance must not try a second time this pass.
+    fn reconcile(&self, machine: &mut Machine, settings: bool) -> bool {
+        // A Finished callback precedes worker teardown. Joining only completed
+        // workers prevents maintenance -> parent join -> child wait deadlock.
+        if machine
+            .owner
+            .as_ref()
+            .is_some_and(|owner| !owner.is_finished())
+        {
+            return false;
+        }
+        let (completion, interrupted) = {
+            let mut state = lock(&self.state);
+            (state.completion.take(), state.shutting_down)
+        };
+        let Some(mut completion) = completion else {
+            return false;
+        };
+        if interrupted {
+            completion.outcome = None;
+            completion.error = Some("RuntimeInterrupted".into());
+        }
+        let stopped = machine.pin.as_ref().is_some_and(Pin::cancelled)
+            || machine
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.handle().stopped());
+        // The callback has released its state lock. It may still be returning;
+        // joining it here cannot self-join or deadlock on an output lock.
+        drop(machine.owner.take());
+        let remaining = machine.queue.take();
+        let (mut prompts, again) = {
+            let mut state = lock(&self.state);
+            let run = state.busy.take().expect("completion belongs to a run");
+            state.handle = None;
+            let mut prompts = VecDeque::new();
+            if let Some(initial) = state.initial.take()
+                && !initial.parent
+            {
+                prompts.push_back(initial);
+            }
+            let queued = std::mem::take(&mut state.queued);
+            // Record callbacks remove admitted queue entries as they become
+            // durable. No callback can still race the queue after the join.
+            // A panic/output error after a durable Record but before
+            // Queue.pop can leave that recorded head in the engine queue.
+            // Only still-unrecorded admission metadata is recoverable input.
+            debug_assert!(remaining.len() >= queued.len());
+            debug_assert!(
+                remaining.ends_with(&queued.iter().map(|p| p.text.clone()).collect::<Vec<_>>())
+            );
+            prompts.extend(queued);
+            let again = completion.outcome == Some(Outcome::Completed)
+                && !stopped
+                && !interrupted
+                && !prompts.is_empty();
+            // A poll may read published state while admission holds machine.
+            // Publish undelivered input atomically with Finished so a caller
+            // cannot exit before its own recovery receipt becomes visible.
+            if !again {
+                state.give_back(std::mem::take(&mut prompts));
+            }
+            state.questions.clear();
+            state.question_bytes = 0;
+            state.finish_sequence += 1;
+            let sequence = state.finish_sequence;
+            let log_end = state.log_end;
+            state.finished.push_back(Finished {
+                run,
+                recorded: completion.recorded,
+                done: completion.done.take(),
+                diagnostic: completion.diagnostic.take(),
+                outcome: completion.outcome,
+                error: completion.error.clone(),
+                log_end,
+                sequence,
+            });
+            while state.finished.len() > FINISHED {
+                state.finished.pop_front();
+            }
+            (prompts, again)
+        };
+        #[cfg(test)]
+        if let Some(after) = lock(&self.after_finish_publish).take() {
+            after();
+        }
+        if again {
+            let first = prompts.pop_front().expect("nonempty follow-up");
+            let text = first.text.clone();
+            // Restored queued inputs use the running environment, never the
+            // next submitter's environment. The first becomes a normal turn.
+            for prompt in &prompts {
+                machine
+                    .queue
+                    .push(&prompt.text)
+                    .expect("previously bounded queue");
+            }
+            lock(&self.state).queued = prompts;
+            let next = next_run();
+            let cfg = machine
+                .cfg
+                .clone()
+                .expect("a finished run has configuration");
+            let interactive = machine.interactive;
+            if let Ok(next) = next {
+                // Keep originals until start succeeds, so a thread-start
+                // failure returns the complete accepted input, not a prefix.
+                let copy = Prompt {
+                    receipt: first.receipt.clone(),
+                    text: first.text.clone(),
+                    parent: first.parent,
+                };
+                // Accepted follow-ups keep the old launch/frame. Persisting
+                // a deferred effort/profile before this start would either
+                // change that work or be overwritten by its old settings.
+                if self
+                    .begin(
+                        machine,
+                        cfg,
+                        Task::Prompt(text),
+                        self.busy_log_end().or(completion.seen),
+                        Some(copy),
+                        next,
+                        None,
+                        interactive,
+                    )
+                    .is_ok()
+                {
+                    return false;
+                }
+            }
+            let mut state = lock(&self.state);
+            let mut returned = VecDeque::from([first]);
+            returned.append(&mut state.queued);
+            machine.queue.take();
+            state.give_back(returned);
+        }
+        if let Some(pin) = &machine.pin
+            && pin.work.running()
+        {
+            let result = if stopped {
+                Err(Error::new("Cancelled"))
+            } else if let Some(error) = &completion.error {
+                Err(Error::new("ChildFailed").with(crate::error::Fact::Reason(error.clone())))
+            } else {
+                Ok(completion.outcome.unwrap_or(Outcome::Completed))
+            };
+            pin.work.finish(result);
+            machine.ended.push(pin.on_end.clone());
+        }
+        {
+            let mut state = lock(&self.state);
+            state.work = None;
+            state.link = None;
+        }
+        if settings && let Err(error) = self.apply_settings(machine) {
+            self.settings_failed(machine, &error);
+        }
+        settings
+    }
+    pub fn answer(&self, run: u64, id: u64, approval: Approval) -> bool {
+        let mut machine = lock(&self.machine);
+        self.reconcile(&mut machine, true);
+        // Registry routing checked before acquiring this machine lock.
+        // Cancellation can close the linked work gate while that lock waits.
+        if !self.accepting(run) {
+            return false;
+        }
+        // Handle.answer synchronously publishes Resolved: never hold state.
+        machine
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.handle().answer(id, approval))
+    }
+    pub fn stop(&self, run: u64) -> bool {
+        let mut machine = lock(&self.machine);
+        self.reconcile(&mut machine, true);
+        if lock(&self.state).busy != Some(run) {
+            return false;
+        }
+        let Some(owner) = &machine.owner else {
+            return false;
+        };
+        if owner.handle().stopped() {
+            return false;
+        }
+        owner.handle().stop();
+        true
+    }
+    #[cfg(test)]
+    pub fn poll(
+        &self,
+        client: &str,
+        cursor: Option<u64>,
+        finished: u64,
+        returned: u64,
+    ) -> Result<Update> {
+        self.poll_claim(client, cursor, finished, returned, true)
+    }
+    pub fn poll_claim(
+        &self,
+        client: &str,
+        cursor: Option<u64>,
+        finished: u64,
+        returned: u64,
+        claim: bool,
+    ) -> Result<Update> {
+        // Read-only polling can use the last published state while another
+        // command owns admission. It must not time out a healthy view merely
+        // because a different thread is loading this session's log.
+        if let Some(mut machine) = try_lock(&self.machine) {
+            self.reconcile(&mut machine, true);
+        }
+        let mut state = lock(&self.state);
+        if cursor.is_some_and(|cursor| cursor > state.sequence)
+            || finished > state.finish_sequence
+            || returned > state.return_sequence
+        {
+            return Err(Error::new("RuntimeCursor"));
+        }
+        let returns = state.recover(client, returned, claim)?;
+        let first = state
+            .frames
+            .front()
+            .map_or(state.sequence + 1, |frame| frame.sequence);
+        let resync = cursor.is_none_or(|cursor| cursor.saturating_add(1) < first)
+            || state
+                .finished
+                .front()
+                .is_some_and(|end| finished.saturating_add(1) < end.sequence);
+        let mut events = Vec::new();
+        for frame in state
+            .frames
+            .iter()
+            .filter(|frame| frame.sequence > cursor.unwrap_or(0))
+        {
+            events.push(json::parse(&frame.bytes)?);
+        }
+        Ok(Update {
+            events,
+            questions: state
+                .questions
+                .values()
+                .map(|p| p.question.clone())
+                .collect(),
+            finished: state
+                .finished
+                .iter()
+                .filter(|f| f.sequence > finished)
+                .cloned()
+                .collect(),
+            returned: returns,
+            pending: state
+                .initial
+                .iter()
+                .chain(state.queued.iter())
+                .map(|prompt| prompt.receipt.clone())
+                .collect(),
+            busy: state.busy,
+            log_end: state.log_end,
+            resync,
+            cursor: state.sequence,
+            finished_cursor: state.finish_sequence,
+            returned_cursor: state
+                .views
+                .get(client)
+                .expect("attached view")
+                .returned_through,
+        })
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let machine = self
+            .machine
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        if machine.owner.is_none() && machine.servers.is_none() {
+            return;
+        }
+        // Registry removal first retires idle owners; Registry destruction
+        // transfers remaining owners to its one cleanup worker. Standalone
+        // unit owners use this cooperative fallback, never a callback join.
+        self.shutdown();
+    }
+}
+impl State {
+    fn reserve(&self, task: &Task) -> Result<()> {
+        let pending = self.initial.iter().chain(self.queued.iter());
+        let (count, bytes) = pending.fold(
+            (self.returned.len(), self.returned_bytes),
+            |(count, bytes), prompt| (count + 1, bytes + prompt.text.len()),
+        );
+        let (count, bytes) = match task {
+            Task::Prompt(text) => (count + 1, bytes + text.len()),
+            _ => (count, bytes),
+        };
+        if count > RETURNED || bytes > RETURNED_BYTES {
+            return Err(Error::new("RuntimeReturnedPending"));
+        }
+        Ok(())
+    }
+    fn acknowledge(&mut self, client: &str, acknowledged: u64) -> Result<()> {
+        let view = self.views.get(client).ok_or(Error::new("RuntimeView"))?;
+        // Keep the latest applied cursor idempotent after its receipts have
+        // been released. A zero cursor never acknowledges delivery.
+        if acknowledged == 0 || acknowledged == view.returned_acknowledged {
+            return Ok(());
+        }
+        if acknowledged > view.returned_through
+            || !self.returned.iter().any(|recovery| {
+                recovery.recipient.as_deref() == Some(client)
+                    && recovery.prompt.sequence == acknowledged
+            })
+        {
+            return Err(Error::new("RuntimeCursor"));
+        }
+        self.returned.retain(|recovery| {
+            !(recovery.recipient.as_deref() == Some(client)
+                && recovery.prompt.sequence <= acknowledged)
+        });
+        self.returned_bytes = self
+            .returned
+            .iter()
+            .map(|recovery| recovery.prompt.text.len())
+            .sum();
+        self.views
+            .get_mut(client)
+            .expect("validated view")
+            .returned_acknowledged = acknowledged;
+        Ok(())
+    }
+    fn recover(&mut self, client: &str, acknowledged: u64, claim: bool) -> Result<Vec<Returned>> {
+        self.acknowledge(client, acknowledged)?;
+        let offered = self
+            .views
+            .get(client)
+            .expect("attached view")
+            .returned_through;
+        let mut returned = Vec::new();
+        for recovery in &mut self.returned {
+            // Only an orphan can be claimed by a different view. A stalled
+            // but attached origin keeps its input, even if another view polls.
+            if claim
+                && recovery.recipient.is_none()
+                && !self.views.contains_key(&recovery.prompt.receipt.client)
+            {
+                recovery.recipient = Some(client.into());
+                // A late orphan must not fall under a cursor this receiver
+                // already applied (or offered to a background UI channel).
+                // Receipt identity is unchanged; only its delivery advances.
+                if recovery.prompt.sequence <= offered {
+                    self.return_sequence += 1;
+                    recovery.prompt.sequence = self.return_sequence;
+                }
+            }
+            if recovery.recipient.as_deref() == Some(client) {
+                returned.push(recovery.prompt.clone());
+            }
+        }
+        returned.sort_by_key(|input| input.sequence);
+        if let Some(last) = returned.last() {
+            let view = self.views.get_mut(client).expect("attached view");
+            view.returned_through = view.returned_through.max(last.sequence);
+        }
+        Ok(returned)
+    }
+    fn question(&mut self, question: Question, reply: SyncSender<Approval>) -> Result<()> {
+        let bytes = json::encode(&question, QUESTION_BYTES)
+            .map_err(|_| Error::new("RuntimeQuestionLimit"))?
+            .len();
+        if self.questions.len() >= QUESTIONS || self.question_bytes + bytes > QUESTION_BYTES {
+            return Err(Error::new("RuntimeQuestionLimit"));
+        }
+        let charge = self
+            .budget
+            .as_ref()
+            .map(|budget| budget.reserve(bytes))
+            .transpose()?;
+        self.question_bytes += bytes;
+        self.questions.insert(
+            question.id,
+            Pending {
+                question,
+                bytes,
+                _reply: reply,
+                _charge: charge,
+            },
+        );
+        Ok(())
+    }
+    fn event(&mut self, event: Event, path: &std::path::Path) -> Result<()> {
+        if let Event::Record(record) = &event {
+            // Record callbacks are already durable. Consume admission
+            // metadata before any fallible observation, or a failed stat
+            // could return a prompt the engine has already delivered.
+            let mut parent = false;
+            if let Record::Message { message } = record
+                && message.role == Role::User
+                && message.prompt.is_none()
+            {
+                if self
+                    .initial
+                    .as_ref()
+                    .is_some_and(|p| message.content.as_deref() == Some(p.text.as_str()))
+                {
+                    parent = self.initial.take().is_some_and(|initial| initial.parent);
+                } else if self
+                    .queued
+                    .front()
+                    .is_some_and(|p| message.content.as_deref() == Some(p.text.as_str()))
+                {
+                    self.queued.pop_front();
+                }
+            }
+            // Capture before returning: another write may precede poll. A
+            // parent delivery cutoff is published only when actually known.
+            let log_end = std::fs::metadata(path.join(LOG))?.len();
+            self.log_end = Some(log_end);
+            if parent && let Some(work) = &self.work {
+                work.delivered(log_end);
+            }
+        }
+        self.push(event)
+    }
+    fn push(&mut self, event: Event) -> Result<()> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::new("RuntimeEventLimit"))?;
+        let encoded = json::encode(
+            &Frame {
+                run: self.busy,
+                log_end: self.log_end,
+                event,
+            },
+            REPLAY_BYTES,
+        );
+        // A durable oversized record is recoverable from the log. A transient
+        // over the replay budget is explicitly lost, never engine backpressure.
+        if let Ok(bytes) = encoded {
+            self.frame_bytes += bytes.len();
+            self.frames.push_back(Kept {
+                sequence: self.sequence,
+                bytes,
+            });
+        } else {
+            self.frames.clear();
+            self.frame_bytes = 0;
+        }
+        while self.frame_bytes > REPLAY_BYTES || self.frames.len() > REPLAY_COUNT {
+            self.frame_bytes -= self
+                .frames
+                .pop_front()
+                .expect("nonempty replay")
+                .bytes
+                .len();
+        }
+        Ok(())
+    }
+    fn give_back(&mut self, prompts: VecDeque<Prompt>) {
+        for prompt in prompts {
+            // Admission reserves these limits; recovery never truncates text.
+            assert!(self.returned.len() < RETURNED);
+            assert!(self.returned_bytes + prompt.text.len() <= RETURNED_BYTES);
+            self.return_sequence += 1;
+            self.returned_bytes += prompt.text.len();
+            let recipient = self
+                .views
+                .contains_key(&prompt.receipt.client)
+                .then(|| prompt.receipt.client.clone());
+            self.returned.push_back(Recovery {
+                prompt: Returned {
+                    receipt: prompt.receipt,
+                    text: prompt.text,
+                    sequence: self.return_sequence,
+                },
+                recipient,
+            });
+        }
+    }
+}
+/// Control also captures transient Done events from preflight failures and
+/// failed appends. Verify only the bounded expected record at the engine's
+/// exact cutoff, never a later metadata length or a preceding run's Done.
+fn recorded_done(path: &Path, start: Option<u64>, end: Option<u64>, done: &Event) -> bool {
+    let Event::Record(record @ Record::Done { .. }) = done else {
+        return false;
+    };
+    let Some(end) = end.filter(|end| *end > start.unwrap_or(0)) else {
+        return false;
+    };
+    let Ok(mut expected) = json::encode(record, REPLAY_BYTES - 1) else {
+        return false;
+    };
+    expected.push(b'\n');
+    let Some(offset) = end.checked_sub(expected.len() as u64) else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(path.join(LOG)) else {
+        return false;
+    };
+    let mut actual = vec![0; expected.len()];
+    file.seek(SeekFrom::Start(offset)).is_ok()
+        && file.read_exact(&mut actual).is_ok()
+        && actual == expected
+}
+
+pub(super) fn valid_task(task: &Task) -> Result<()> {
+    match task {
+        Task::Prompt(text) | Task::Compact(Some(text))
+            if !crate::text::valid(text, PROMPT_LIMIT) =>
+        {
+            Err(Error::new("InvalidPrompt"))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        conversation::Message,
+        test_support::{self, HANG, Peer, chat, response, tempdir},
+    };
+    use serde_json::json;
+    use std::{fs, thread, time::Instant};
+
+    fn config_at(path: &std::path::Path, endpoint: &str) -> Config {
+        let config_path = path.join("config.json");
+        test_support::write(
+            &config_path,
+            test_support::config(json!({
+                "endpoint": endpoint, "model": "synthetic", "cwd": path, "command_descriptions": false,
+            })),
+        );
+        let mut cfg = Config::load(&config_path, None).unwrap();
+        cfg.variables = Arc::new(Variables::new(Vec::new()));
+        cfg
+    }
+    fn finished(session: &Session, client: &str) -> Update {
+        let end = Instant::now() + HANG;
+        loop {
+            let update = session.poll(client, None, 0, 0).unwrap();
+            if update.busy.is_none() {
+                return update;
+            }
+            assert!(Instant::now() < end, "turn did not finish");
+            thread::yield_now();
+        }
+    }
+    fn prompt(id: u64, text: &str) -> Prompt {
+        Prompt {
+            receipt: Receipt {
+                client: format!("client-{id}"),
+                id,
+                run: 1,
+                queued: true,
+            },
+            text: text.into(),
+            parent: false,
+        }
+    }
+    fn agent(index: usize, id: &str, arguments: serde_json::Value) -> serde_json::Value {
+        json!({"index":index,"id":id,"type":"function","function":{"name":"agent","arguments":arguments.to_string()}})
+    }
+    fn delegate(name: &str, profile: &str) -> Vec<u8> {
+        response(&chat(Some(json!([
+            agent(
+                0,
+                "send",
+                json!({"name":name,"profile":profile,"prompt":"delegated prompt"})
+            ),
+            agent(1, "wait", json!({"wait":[name]})),
+        ]))))
+    }
+    fn tree_config(path: &std::path::Path, root: &str, child: &str, grand: &str) -> Config {
+        let config = path.join("config.json");
+        crate::file::create_dir(&path.join("sessions")).unwrap();
+        test_support::write(
+            &config,
+            json!({
+                "default":"root", "cwd":path, "proxy_env":false, "command_descriptions":false,
+                "policy":{"agent":"allow"},
+                "profiles":{
+                    "root":{"endpoint":root,"model":"root","agents":["child"]},
+                    "child":{"endpoint":child,"model":"child","agents":["grand"]},
+                    "grand":{"endpoint":grand,"model":"grand"}
+                }
+            }),
+        );
+        let mut cfg = Config::load(&config, None).unwrap();
+        cfg.variables = Arc::new(Variables::new(Vec::new()));
+        cfg
+    }
+    fn question(registry: &Registry, session: &Session, view: &str) -> Question {
+        let end = Instant::now() + HANG;
+        loop {
+            registry.maintain();
+            let update = registry.poll(session, view, None, 0, 0).unwrap();
+            if let Some(question) = update.questions.into_iter().next() {
+                return question;
+            }
+            assert!(Instant::now() < end, "linked question was not published");
+            thread::yield_now();
+        }
+    }
+    fn tree_finished(registry: &Registry, session: &Session, view: &str) -> Update {
+        let end = Instant::now() + HANG;
+        loop {
+            registry.maintain();
+            let update = registry.poll(session, view, None, 0, 0).unwrap();
+            if update.busy.is_none() {
+                return update;
+            }
+            assert!(
+                Instant::now() < end,
+                "tree did not reach idle (possible maintenance/parent wait deadlock)"
+            );
+            thread::yield_now();
+        }
+    }
+    #[test]
+    fn contended_admission_does_not_block_maintenance_retirement_or_published_poll() {
+        let tmp = tempdir();
+        let session = Arc::new(Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        ));
+        session.attach("view", None).unwrap();
+        lock(&session.state)
+            .push(Event::Warning {
+                content: "already published".into(),
+            })
+            .unwrap();
+        let machine = lock(&session.machine);
+        let owner = session.clone();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        let join = thread::spawn(move || {
+            owner.maintain();
+            assert!(!owner.retire());
+            sent.send(owner.poll("view", None, 0, 0).unwrap()).unwrap();
+        });
+        // Keep the admission guard held until all three calls return.
+        let update = received.recv_timeout(HANG).unwrap();
+        assert_eq!(update.busy, None);
+        assert!(update.events.iter().any(|frame| {
+            matches!(&frame.event, Event::Warning { content } if content == "already published")
+        }));
+        drop(machine);
+        join.join().unwrap();
+    }
+    #[test]
+    fn opened_child_and_grandchild_share_actual_work_and_one_routed_approval() {
+        let tmp = tempdir();
+        let grand_peer = Peer::start(vec![
+            response(&chat(Some(json!([test_support::call(
+                0,
+                "asked",
+                "printf never-executed"
+            )])))),
+            response(&chat(None)),
+        ]);
+        let child_peer = Peer::start(vec![delegate("g", "grand"), response(&chat(None))]);
+        let root_peer = Peer::start(vec![delegate("c", "child"), response(&chat(None))]);
+        let cfg = tree_config(tmp.path(), &root_peer.url, &child_peer.url, &grand_peer.url);
+        let registry =
+            Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
+        let root = registry.session(&tmp.path().join("sessions/root")).unwrap();
+        root.attach("root-view", None).unwrap();
+        let accepted = root
+            .admit(
+                "root-view",
+                1,
+                Task::Prompt("start tree".into()),
+                Some(0),
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let asked = question(&registry, &root, "root-view");
+        assert_eq!(asked.child.as_deref(), Some("c/g"));
+        assert_ne!(asked.run, accepted.run);
+        let child = registry.session(&root.path.join("agents/c")).unwrap();
+        let grand = registry.session(&child.path.join("agents/g")).unwrap();
+        child.attach("child-view", None).unwrap();
+        grand.attach("grand-view", None).unwrap();
+        let direct = registry.poll(&grand, "grand-view", None, 0, 0).unwrap();
+        assert_eq!(direct.busy, Some(asked.run));
+        assert_eq!(direct.questions.len(), 1);
+        assert_eq!(direct.questions[0].id, asked.id);
+        assert!(
+            direct.questions[0].child.is_none(),
+            "question is published in its own session, not the parent"
+        );
+        assert!(direct.events.iter().any(|frame| matches!(&frame.event, Event::Record(Record::Message { message }) if message.role == Role::User)));
+        let through_child = registry.poll(&child, "child-view", None, 0, 0).unwrap();
+        assert_eq!(through_child.questions[0].child.as_deref(), Some("g"));
+        let mut grand_cfg = Config::load(&cfg.path, Some("grand")).unwrap();
+        grand_cfg.variables = cfg.variables.clone();
+        let launch = Launch::capture(&grand_cfg).unwrap();
+        assert_eq!(
+            grand
+                .admit(
+                    "grand-view",
+                    2,
+                    Task::Prompt("not a second owner".into()),
+                    None,
+                    false,
+                    Some(asked.run),
+                    &launch
+                )
+                .unwrap_err()
+                .name(),
+            "SessionBusy"
+        );
+        let queued = grand
+            .admit(
+                "grand-view",
+                3,
+                Task::Prompt("typed\nfull multiline input".into()),
+                None,
+                true,
+                Some(asked.run),
+                &launch,
+            )
+            .unwrap();
+        assert!(queued.queued);
+        assert_eq!(queued.run, asked.run);
+        child.detach("child-view");
+        grand.detach("grand-view");
+        assert_eq!(
+            registry
+                .poll(&root, "root-view", None, 0, 0)
+                .unwrap()
+                .questions
+                .len(),
+            1,
+            "view detach must not cancel or duplicate the ask"
+        );
+        assert!(!registry.answer(&root, asked.run + 1, asked.id, Approval::AllowOnce));
+        assert!(registry.answer(&root, asked.run, asked.id, Approval::Deny));
+        assert!(!registry.answer(&grand, asked.run, asked.id, Approval::AllowOnce));
+        let ended = tree_finished(&registry, &root, "root-view");
+        assert_eq!(
+            ended.finished.last().unwrap().outcome,
+            Some(Outcome::Completed)
+        );
+        assert!(!registry.answer(&root, asked.run, asked.id, Approval::AllowOnce));
+        let requests = grand_peer.finish();
+        assert_eq!(
+            requests.len(),
+            2,
+            "opening descendants must not duplicate inference"
+        );
+        let records = test_support::records(&grand.path.join(LOG));
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["type"] == "policy" && record["approval"] == "deny")
+                .count(),
+            1
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["type"] == "message"
+                    && record["message"]["content"] == "typed\nfull multiline input")
+                .count(),
+            1
+        );
+        let requests = child_peer.finish();
+        assert_eq!(requests.len(), 2);
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("the user sent it 1 message"))),
+            "queued messages count even inside one child turn"
+        );
+        assert_eq!(root_peer.finish().len(), 2);
+    }
+    #[test]
+    fn scripted_tree_never_publishes_questions_and_independent_child_reactivation_is_interactive() {
+        let tmp = tempdir();
+        let grand_peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+            0,
+            "grand-scripted",
+            "printf never-executed"
+        )]))))]);
+        let child_peer = Peer::start(vec![
+            delegate("g", "grand"),
+            response(&chat(None)),
+            response(&chat(Some(json!([test_support::call(
+                0,
+                "child-independent",
+                "printf never-executed"
+            )])))),
+            response(&chat(None)),
+        ]);
+        let root_peer = Peer::start(vec![
+            delegate("c", "child"),
+            response(&chat(Some(json!([test_support::call(
+                0,
+                "root-scripted",
+                "printf never-executed"
+            )])))),
+        ]);
+        let cfg = tree_config(tmp.path(), &root_peer.url, &child_peer.url, &grand_peer.url);
+        let registry =
+            Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
+        let root = registry.session(&tmp.path().join("sessions/root")).unwrap();
+        root.attach("script", None).unwrap();
+        root.attach("watcher", None).unwrap();
+        let child = registry.session(&root.path.join("agents/c")).unwrap();
+        let grand = registry.session(&child.path.join("agents/g")).unwrap();
+        child.attach("child-view", None).unwrap();
+        grand.attach("grand-view", None).unwrap();
+        let admission = root
+            .start_scripted(
+                "script",
+                1,
+                Task::Prompt("start noninteractive tree".into()),
+                Some(0),
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let end = Instant::now() + HANG;
+        loop {
+            registry.maintain();
+            let update = registry.poll(&root, "watcher", None, 0, 0).unwrap();
+            assert!(
+                update.questions.is_empty(),
+                "a scripted descendant asked a view"
+            );
+            if update.busy.is_none() {
+                assert_eq!(update.finished.last().unwrap().run, admission.receipt.run);
+                break;
+            }
+            assert!(Instant::now() < end, "scripted tree did not finish");
+            thread::yield_now();
+        }
+        for session in [&root, &child, &grand] {
+            assert!(!lock(&session.machine).interactive);
+            let state = lock(&session.state);
+            assert!(state.questions.is_empty());
+            assert_eq!(
+                state.finished.back().unwrap().outcome,
+                Some(Outcome::ApprovalRequired)
+            );
+        }
+        let mut child_cfg = Config::load(&cfg.path, Some("child")).unwrap();
+        child_cfg.variables = cfg.variables.clone();
+        let independent = child
+            .admit(
+                "child-view",
+                2,
+                Task::Prompt("independent interactive work".into()),
+                None,
+                true,
+                None,
+                &Launch::capture(&child_cfg).unwrap(),
+            )
+            .unwrap();
+        let asked = question(&registry, &child, "child-view");
+        assert_eq!(asked.run, independent.run);
+        assert_eq!(asked.tool_call_id, "child-independent");
+        assert!(lock(&child.machine).interactive);
+        assert!(!registry.stop(&root, admission.receipt.run));
+        assert!(registry.answer(&child, asked.run, asked.id, Approval::Deny));
+        let ended = tree_finished(&registry, &child, "child-view");
+        assert_eq!(ended.finished.last().unwrap().run, independent.run);
+        assert_eq!(
+            ended.finished.last().unwrap().outcome,
+            Some(Outcome::Completed)
+        );
+        assert_eq!(grand_peer.finish().len(), 1);
+        assert_eq!(child_peer.finish().len(), 4);
+        assert_eq!(root_peer.finish().len(), 2);
+    }
+    #[test]
+    fn parent_and_idle_view_admission_race_refuses_stale_idle_and_queues_only_observed_work() {
+        // Exercise both serial orders at the admission lock, held open at an
+        // approval rather than relying on a scheduler or a timing sleep.
+        for parent_first in [false, true] {
+            let tmp = tempdir();
+            let peer = Peer::start(vec![
+                response(&chat(Some(json!([test_support::call(
+                    0,
+                    "asked",
+                    "printf never-executed"
+                )])))),
+                response(&chat(None)),
+            ]);
+            let cfg = config_at(tmp.path(), &peer.url);
+            let launch = Launch::capture(&cfg).unwrap();
+            let registry =
+                Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
+            crate::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
+            let child = registry
+                .session(&tmp.path().join("sessions/parent/agents/c"))
+                .unwrap();
+            child.attach("view", None).unwrap();
+            assert_eq!(child.busy(), None);
+            let link = Arc::new(crate::cancel::Flag::new(false));
+            let send = || {
+                registry.spawn(None)(ChildStart {
+                    cfg: cfg.clone(),
+                    interactive: true,
+                    path: child.path.clone(),
+                    task: Task::Prompt("parent prompt".into()),
+                    origin: None,
+                    label: "c".into(),
+                    link: link.clone(),
+                    on_end: Arc::new(|| {}),
+                })
+            };
+            let work = if parent_first {
+                Some(send().unwrap())
+            } else {
+                child
+                    .admit(
+                        "view",
+                        1,
+                        Task::Prompt("independent prompt".into()),
+                        Some(0),
+                        true,
+                        None,
+                        &launch,
+                    )
+                    .unwrap();
+                None
+            };
+            let asked = question(&registry, &child, "view");
+            assert_eq!(send().err().unwrap().name(), "SessionBusy");
+            // A stale explicit run is not retargeted, even for normal submit.
+            assert_eq!(
+                child
+                    .admit(
+                        "view",
+                        2,
+                        Task::Prompt("stale".into()),
+                        None,
+                        true,
+                        Some(asked.run - 1),
+                        &launch
+                    )
+                    .unwrap_err()
+                    .name(),
+                "RuntimeChanged"
+            );
+            // An idle-only start also must not become a queued prompt.
+            assert_eq!(
+                child
+                    .admit(
+                        "view",
+                        3,
+                        Task::Prompt("start only".into()),
+                        None,
+                        false,
+                        None,
+                        &launch
+                    )
+                    .unwrap_err()
+                    .name(),
+                "RuntimeChanged"
+            );
+            assert_eq!(
+                child
+                    .admit(
+                        "view",
+                        4,
+                        Task::Prompt("typed after idle snapshot".into()),
+                        Some(0),
+                        true,
+                        None,
+                        &launch,
+                    )
+                    .unwrap_err()
+                    .name(),
+                "RuntimeChanged"
+            );
+            assert!(child.poll("view", None, 0, 0).unwrap().pending.is_empty());
+            let receipt = child
+                .admit(
+                    "view",
+                    5,
+                    Task::Prompt("typed after observing current run".into()),
+                    None,
+                    true,
+                    Some(asked.run),
+                    &launch,
+                )
+                .unwrap();
+            assert!(receipt.queued);
+            assert_eq!(receipt.run, asked.run);
+            assert!(registry.answer(&child, asked.run, asked.id, Approval::Deny));
+            tree_finished(&registry, &child, "view");
+            if let Some(work) = work {
+                assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
+            }
+            let records = test_support::records(&child.path.join(LOG));
+            for (text, count) in [
+                ("parent prompt", usize::from(parent_first)),
+                ("independent prompt", usize::from(!parent_first)),
+                ("typed after idle snapshot", 0),
+                ("typed after observing current run", 1),
+            ] {
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(|record| record["type"] == "message"
+                            && record["message"]["content"] == text)
+                        .count(),
+                    count
+                );
+            }
+            assert_eq!(
+                peer.finish().len(),
+                2,
+                "only one engine executes either admission order"
+            );
+            link.store(true, Ordering::Release);
+            registry.maintain();
+        }
+    }
+    #[test]
+    fn ordinary_submit_cannot_restart_an_observed_run_after_it_finishes() {
+        let tmp = tempdir();
+        let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        lock(&session.machine).next_run = 7;
+        {
+            let mut state = lock(&session.state);
+            state.busy = Some(7);
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: Some(Outcome::Completed),
+                error: None,
+                seen: None,
+            });
+        }
+        assert_eq!(
+            session
+                .admit(
+                    "view",
+                    1,
+                    Task::Prompt("never retarget".into()),
+                    Some(0),
+                    true,
+                    Some(7),
+                    &launch,
+                )
+                .unwrap_err()
+                .name(),
+            "RuntimeChanged"
+        );
+        assert_eq!(session.busy(), None);
+        assert!(!session.path.exists());
+        assert!(session.poll("view", None, 0, 0).unwrap().pending.is_empty());
+    }
+    #[test]
+    fn parent_cancel_advances_no_view_children_without_joining_a_waiting_parent() {
+        let tmp = tempdir();
+        let child_peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+            0,
+            "asked",
+            "printf never-executed"
+        )]))))]);
+        let root_peer = Peer::start(vec![delegate("c", "child")]);
+        let cfg = tree_config(tmp.path(), &root_peer.url, &child_peer.url, &child_peer.url);
+        let registry =
+            Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
+        let root = registry.session(&tmp.path().join("sessions/root")).unwrap();
+        root.attach("root-view", None).unwrap();
+        let accepted = root
+            .admit(
+                "root-view",
+                1,
+                Task::Prompt("start child".into()),
+                Some(0),
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let asked = question(&registry, &root, "root-view");
+        let child = registry.session(&root.path.join("agents/c")).unwrap();
+        child.attach("child-view", None).unwrap();
+        let mut child_cfg = Config::load(&cfg.path, Some("child")).unwrap();
+        child_cfg.variables = cfg.variables.clone();
+        child
+            .admit(
+                "child-view",
+                1,
+                Task::Prompt("queued but not executed".into()),
+                None,
+                true,
+                Some(asked.run),
+                &Launch::capture(&child_cfg).unwrap(),
+            )
+            .unwrap();
+        child.detach("child-view");
+        assert!(registry.stop(&root, accepted.run));
+        // Direct child actions also close immediately, before maintenance
+        // has had a chance to stop its exact engine.
+        assert!(!registry.answer(&child, asked.run, asked.id, Approval::AllowOnce));
+        assert_eq!(
+            child
+                .admit(
+                    "child-view",
+                    2,
+                    Task::Prompt("too late".into()),
+                    None,
+                    true,
+                    Some(asked.run),
+                    &Launch::capture(&child_cfg).unwrap()
+                )
+                .unwrap_err()
+                .name(),
+            "RuntimeStopping"
+        );
+        // Simulate a routed answer that already passed the registry check,
+        // then waited on the child's machine lock until cancellation won.
+        let answered_after_cancel = child.answer(asked.run, asked.id, Approval::Deny);
+        let ended = tree_finished(&registry, &root, "root-view");
+        assert!(!answered_after_cancel);
+        assert_eq!(
+            ended.finished.last().unwrap().error.as_deref(),
+            Some("Cancelled")
+        );
+        assert_eq!(child.busy(), None);
+        assert!(!registry.answer(&root, asked.run, asked.id, Approval::AllowOnce));
+        child.attach("recover", None).unwrap();
+        let returned = child.poll("recover", None, 0, 0).unwrap();
+        assert_eq!(returned.returned.len(), 1);
+        assert_eq!(returned.returned[0].text, "queued but not executed");
+        assert_eq!(root_peer.finish().len(), 1);
+        assert_eq!(child_peer.finish().len(), 1);
+    }
+    #[test]
+    fn idle_direct_child_work_is_unlinked_and_old_parent_cancellation_cannot_retarget_it() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(None)),
+            response(&chat(Some(json!([test_support::call(
+                0,
+                "independent",
+                "printf never-executed"
+            )])))),
+            response(&chat(None)),
+        ]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let registry =
+            Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
+        crate::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
+        let child = registry
+            .session(&tmp.path().join("sessions/parent/agents/c"))
+            .unwrap();
+        let link = Arc::new(crate::cancel::Flag::new(false));
+        let work = registry.spawn(None)(ChildStart {
+            cfg: cfg.clone(),
+            interactive: true,
+            path: child.path.clone(),
+            task: Task::Prompt("parent prompt".into()),
+            origin: None,
+            label: "c".into(),
+            link: link.clone(),
+            on_end: Arc::new(|| {}),
+        })
+        .unwrap();
+        child.attach("view", None).unwrap();
+        tree_finished(&registry, &child, "view");
+        assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
+        let independent = child
+            .admit(
+                "view",
+                2,
+                Task::Prompt("independent prompt".into()),
+                None,
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let asked = question(&registry, &child, "view");
+        link.store(true, Ordering::Release);
+        work.stop();
+        registry.maintain();
+        assert_eq!(child.busy(), Some(independent.run));
+        assert!(
+            !lock(&child.machine)
+                .owner
+                .as_ref()
+                .unwrap()
+                .handle()
+                .stopped()
+        );
+        assert!(!child.stop(independent.run - 1));
+        assert!(!child.answer(independent.run - 1, asked.id, Approval::AllowOnce));
+        assert!(child.answer(independent.run, asked.id, Approval::Deny));
+        tree_finished(&registry, &child, "view");
+        assert_eq!(peer.finish().len(), 3);
+    }
+    #[test]
+    fn linked_work_waits_through_the_accepted_followup_and_retains_mcp_until_parent_end() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let registry =
+            Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
+        crate::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
+        let child = registry
+            .session(&tmp.path().join("sessions/parent/agents/c"))
+            .unwrap();
+        let servers = Arc::downgrade(lock(&child.machine).servers.as_ref().unwrap());
+        let work = Work::new();
+        let flag = Arc::new(crate::cancel::Flag::new(false));
+        let link = Link {
+            parent: None,
+            label: "c".into(),
+            flag: flag.clone(),
+        };
+        let (sender, received) = std::sync::mpsc::channel();
+        {
+            let mut machine = lock(&child.machine);
+            machine.cfg = Some(cfg);
+            machine.next_run = next_run().unwrap();
+            machine.queue.push("late typed message").unwrap();
+            machine.pin = Some(Pin {
+                work: work.clone(),
+                link: link.clone(),
+                on_end: Arc::new(move || {
+                    let _ = sender.send(());
+                }),
+            });
+            let mut state = lock(&child.state);
+            state.busy = Some(machine.next_run);
+            state.pinned = true;
+            state.work = Some(work.clone());
+            state.link = Some(link);
+            state.queued.push_back(prompt(1, "late typed message"));
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: true,
+                outcome: Some(Outcome::Completed),
+                error: None,
+                seen: Some(0),
+            });
+        }
+        registry.maintain();
+        assert!(
+            work.running(),
+            "one run ending is not the child session's idle boundary"
+        );
+        assert!(child.busy().is_some());
+        child.attach("view", None).unwrap();
+        tree_finished(&registry, &child, "view");
+        registry.maintain();
+        assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
+        assert_eq!(received.try_iter().count(), 1);
+        child.detach("view");
+        drop(child);
+        registry.maintain();
+        assert!(
+            servers.upgrade().is_some(),
+            "idle linked MCP ownership survives losing every child view"
+        );
+        flag.store(true, Ordering::Release);
+        registry.maintain();
+        registry.reaper.drain();
+        assert!(
+            servers.upgrade().is_none(),
+            "parent end releases the idle pin and MCP ownership"
+        );
+        assert_eq!(peer.finish().len(), 1);
+    }
+    #[test]
+    fn full_cleanup_capacity_refuses_environment_swap_without_stopping_live_mcp() {
+        let tmp = tempdir();
+        let mut cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let old_variables = cfg.variables.clone();
+        let clock = Clock::test(None);
+        let reaper = Reaper::new(Clock::test(None)).unwrap();
+        let session = Session::registered(
+            tmp.path().join("session"),
+            None,
+            clock.clone(),
+            Weak::new(),
+            true,
+            reaper.clone(),
+        );
+        session.attach("view", None).unwrap();
+        lock(&session.machine).variables = Some(old_variables.clone());
+        let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
+        let received = tmp.path().join("mcp-received");
+        let command = test_support::mcp_command(
+            "mcp::tests::server",
+            &received,
+            &tmp.path().join("clock"),
+            "2025-06-18",
+        );
+        let launch = crate::mcp::Launch {
+            program: Path::new(&command[0]),
+            args: &command[1..],
+            cwd: tmp.path(),
+            environment: [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+            ]
+            .into_iter()
+            .map(|name| (name.into(), tmp.path().as_os_str().to_owned()))
+            .collect(),
+            logs: None,
+        };
+        let flag = crate::cancel::Flag::new(false);
+        let until = (clock.now() + std::time::Duration::from_secs(60), &flag);
+        assert!(
+            !servers
+                .tools("kept", &launch, false, until)
+                .unwrap()
+                .is_empty()
+        );
+        let (entered, release) = reaper.pause();
+        reaper
+            .try_retire(&Arc::new(Servers::new(clock.clone())))
+            .unwrap();
+        entered.recv_timeout(HANG).unwrap();
+        for _ in 1..32 {
+            reaper
+                .try_retire(&Arc::new(Servers::new(clock.clone())))
+                .unwrap();
+        }
+        cfg.variables = Arc::new(Variables::new(vec![(
+            "NEW_LAUNCH".into(),
+            "changed".into(),
+        )]));
+        assert_eq!(
+            session
+                .admit(
+                    "view",
+                    1,
+                    Task::Prompt("must refuse".into()),
+                    Some(0),
+                    true,
+                    None,
+                    &Launch::capture(&cfg).unwrap()
+                )
+                .unwrap_err()
+                .name(),
+            "RuntimeResourceLimit"
+        );
+        {
+            let machine = lock(&session.machine);
+            assert!(Arc::ptr_eq(machine.servers.as_ref().unwrap(), &servers));
+            assert!(Arc::ptr_eq(
+                machine.variables.as_ref().unwrap(),
+                &old_variables
+            ));
+        }
+        assert!(session.busy().is_none());
+        let answer = servers
+            .call("kept", &launch, ("echo", &serde_json::Map::new()), until)
+            .unwrap();
+        assert_eq!(answer["content"][0]["text"], "{}");
+        assert_eq!(
+            test_support::records(&received)
+                .iter()
+                .filter(|message| message["method"] == "initialize")
+                .count(),
+            1
+        );
+        release.send(()).unwrap();
+        reaper.drain();
+        session.shutdown();
+        reaper.drain();
+    }
+    #[test]
+    fn headless_child_ask_uses_the_common_owner_without_socket_or_approver() {
+        let tmp = tempdir();
+        let child_peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+            0,
+            "asked",
+            "printf never-executed"
+        )]))))]);
+        let root_peer = Peer::start(vec![delegate("c", "child"), response(&chat(None))]);
+        let cfg = tree_config(tmp.path(), &root_peer.url, &child_peer.url, &child_peer.url);
+        let clock = Clock::test(None);
+        let host = crate::runtime::Host::new(None, clock.clone()).unwrap();
+        let servers = Servers::new(clock.clone());
+        let mut emit = |_| Ok(());
+        let mut sink = crate::turn::Sink {
+            origin: None,
+            spawn: host.spawn(),
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: None,
+        };
+        let path = tmp.path().join("parent");
+        let outcome = crate::turn::run(
+            &cfg,
+            &Task::Prompt("delegate".into()),
+            &path,
+            None,
+            &mut sink,
+            &crate::cancel::Flag::new(false),
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::ApprovalRequired);
+        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(
+            test_support::records(&path.join("agents/c/conversation.jsonl"))
+                .iter()
+                .any(|record| record["type"] == "done" && record["outcome"] == "approval_required")
+        );
+        assert_eq!(child_peer.finish().len(), 1);
+        assert_eq!(root_peer.finish().len(), 2);
+    }
+    #[test]
+    fn preflight_stale_log_and_refused_writer_finish_without_recording_done() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &format!("{}/chat/completions", peer.url));
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("baseline".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let completed = finished(&session, "view");
+        assert_eq!(completed.finished.len(), 1);
+        assert!(completed.finished[0].recorded);
+        assert_eq!(completed.finished[0].outcome, Some(Outcome::Completed));
+        assert!(
+            completed
+                .events
+                .iter()
+                .any(|frame| matches!(frame.event, Event::Record(Record::Done { .. })))
+        );
+        let before = fs::read(session.path.join(LOG)).unwrap();
+        let cutoff = completed.log_end.unwrap();
+        assert_eq!(cutoff, before.len() as u64);
+        let mut cursor = completed.cursor;
+        let mut finished_cursor = completed.finished_cursor;
+        for (index, error) in ["SessionChanged", "SessionBusy"].into_iter().enumerate() {
+            let writer = (error == "SessionBusy")
+                .then(|| session::Session::existing(&session.path).unwrap());
+            let seen = Some(if writer.is_some() { cutoff } else { cutoff - 1 });
+            let text = format!("refused-{index}\ncomplete input");
+            let receipt = session
+                .admit(
+                    "view",
+                    index as u64 + 2,
+                    Task::Prompt(text.clone()),
+                    seen,
+                    true,
+                    None,
+                    &launch,
+                )
+                .unwrap();
+            let end = Instant::now() + HANG;
+            let update = loop {
+                let update = session
+                    .poll("view", Some(cursor), finished_cursor, 0)
+                    .unwrap();
+                if update.busy.is_none() {
+                    break update;
+                }
+                assert!(Instant::now() < end, "preflight refusal did not finish");
+                thread::yield_now();
+            };
+            assert_eq!(update.finished.len(), 1);
+            let failed = &update.finished[0];
+            assert_eq!(failed.run, receipt.run);
+            assert!(!failed.recorded);
+            assert_eq!(failed.outcome, None);
+            assert_eq!(failed.error.as_deref(), Some(error));
+            assert_eq!(failed.log_end, Some(cutoff));
+            assert_eq!(update.log_end, Some(cutoff));
+            assert!(
+                !update
+                    .events
+                    .iter()
+                    .any(|frame| matches!(frame.event, Event::Record(Record::Done { .. })))
+            );
+            assert_eq!(fs::read(session.path.join(LOG)).unwrap(), before);
+            assert_eq!(update.returned.len(), 1);
+            assert_eq!(update.returned[0].receipt, receipt);
+            assert_eq!(update.returned[0].text, text);
+            session
+                .acknowledge("view", update.returned[0].sequence)
+                .unwrap();
+            cursor = update.cursor;
+            finished_cursor = update.finished_cursor;
+            drop(writer);
+        }
+        assert_eq!(
+            peer.finish().len(),
+            1,
+            "preflight errors must not request inference"
+        );
+    }
+    #[test]
+    fn scripted_fence_uses_complete_end_before_successful_current_version_torn_tail_repair() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("script", None).unwrap();
+        session
+            .admit(
+                "script",
+                1,
+                Task::Prompt("prior run".into()),
+                Some(0),
+                false,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let prior = finished(&session, "script");
+        assert_eq!(prior.finished[0].outcome, Some(Outcome::Completed));
+        let intact = fs::read(session.path.join(LOG)).unwrap();
+        let before = intact.len() as u64;
+        let mut damaged = intact.clone();
+        damaged.extend_from_slice(br#"{"type":"message","message":{"role":"assistant""#);
+        fs::write(session.path.join(LOG), &damaged).unwrap();
+        let admission = session
+            .start_scripted(
+                "script",
+                2,
+                Task::Prompt("own scripted input".into()),
+                None,
+                None,
+                &launch,
+            )
+            .unwrap();
+        assert_eq!(admission.log_end, Some(before));
+        assert!(before < damaged.len() as u64);
+        let ended = finished(&session, "script");
+        let own = ended
+            .finished
+            .iter()
+            .find(|done| done.run == admission.receipt.run)
+            .unwrap();
+        assert_eq!(own.outcome, Some(Outcome::Completed));
+        assert!(own.error.is_none());
+        assert!(own.recorded);
+        let mut tail = session::Tail::scripted(&session.path, admission.log_end.unwrap());
+        let appended = tail.read_through(own.log_end.unwrap()).unwrap().unwrap();
+        assert_eq!(tail.bytes(), own.log_end.unwrap());
+        assert!(appended.records.iter().any(|(_, record)| {
+            matches!(record, Record::Message { message } if message.content.as_deref() == Some("own scripted input"))
+        }));
+        assert!(!appended.records.iter().any(|(_, record)| {
+            matches!(record, Record::Message { message } if message.content.as_deref() == Some("prior run"))
+        }));
+        assert!(matches!(
+            appended.records.last().map(|(_, record)| record),
+            Some(Record::Done {
+                outcome: Some(Outcome::Completed),
+                ..
+            })
+        ));
+        assert_eq!(
+            fs::read(session.path.join("damaged-1.jsonl")).unwrap(),
+            damaged
+        );
+        assert!(
+            fs::read(session.path.join(LOG))
+                .unwrap()
+                .starts_with(&intact)
+        );
+        assert_eq!(peer.finish().len(), 2);
+    }
+    #[test]
+    fn scripted_stale_preflight_fence_excludes_unseen_prior_run_records() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        session.attach("script", None).unwrap();
+        session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("observed prior run".into()),
+                Some(0),
+                false,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let observed = finished(&session, "view").log_end;
+        session
+            .admit(
+                "view",
+                2,
+                Task::Prompt("unseen prior run".into()),
+                observed,
+                false,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let current = finished(&session, "view").log_end;
+        assert!(current.unwrap() > observed.unwrap());
+        let before = fs::read(session.path.join(LOG)).unwrap();
+        let admission = session
+            .start_scripted(
+                "script",
+                1,
+                Task::Prompt("stale scripted input".into()),
+                observed,
+                None,
+                &launch,
+            )
+            .unwrap();
+        assert_eq!(
+            admission.log_end, current,
+            "a stale seen is not an output fence"
+        );
+        let end = Instant::now() + HANG;
+        let update = loop {
+            let update = session
+                .poll(
+                    "script",
+                    Some(admission.sequence),
+                    admission.finished_cursor,
+                    0,
+                )
+                .unwrap();
+            if update.busy.is_none() {
+                break update;
+            }
+            assert!(
+                Instant::now() < end,
+                "stale scripted preflight did not finish"
+            );
+            thread::yield_now();
+        };
+        assert_eq!(update.finished.len(), 1);
+        let own = &update.finished[0];
+        assert_eq!(own.run, admission.receipt.run);
+        assert_eq!(own.error.as_deref(), Some("SessionChanged"));
+        assert!(!own.recorded);
+        assert!(own.done.is_some());
+        assert_eq!(own.log_end, current);
+        assert!(update.events.iter().all(|frame| frame.run == Some(own.run)));
+        assert!(
+            !update
+                .events
+                .iter()
+                .any(|frame| matches!(frame.event, Event::Record(_)))
+        );
+        let mut tail = session::Tail::scripted(&session.path, admission.log_end.unwrap());
+        assert!(
+            tail.read_through(own.log_end.unwrap())
+                .unwrap()
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        assert_eq!(fs::read(session.path.join(LOG)).unwrap(), before);
+        assert!(!session.path.join("damaged-1.jsonl").exists());
+        assert_eq!(update.returned[0].receipt, admission.receipt);
+        assert_eq!(
+            peer.finish().len(),
+            2,
+            "a stale start must not call the provider"
+        );
+    }
+    #[test]
+    fn finished_and_undelivered_scripted_input_are_published_atomically() {
+        let tmp = tempdir();
+        let session = Arc::new(Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        ));
+        session.attach("script", None).unwrap();
+        let run = next_run().unwrap();
+        let mut input = prompt(1, "full\nundelivered scripted prompt");
+        input.receipt.client = "script".into();
+        input.receipt.run = run;
+        let receipt = input.receipt.clone();
+        {
+            let mut state = lock(&session.state);
+            state.busy = Some(run);
+            state.initial = Some(input);
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("SyntheticPreflight".into()),
+                seen: Some(0),
+            });
+        }
+        let observed = Arc::new(AtomicBool::new(false));
+        let checked = observed.clone();
+        let reader = Arc::downgrade(&session);
+        *lock(&session.after_finish_publish) = Some(Box::new(move || {
+            // Deterministically poll just after the publication lock drops,
+            // while reconciliation still holds machine: the old race window.
+            let reader = reader.upgrade().unwrap();
+            let update = reader.poll_claim("script", None, 0, 0, false).unwrap();
+            assert_eq!(update.finished.len(), 1);
+            assert_eq!(update.finished[0].run, run);
+            assert_eq!(update.returned.len(), 1);
+            assert_eq!(update.returned[0].receipt, receipt);
+            assert_eq!(update.returned[0].text, "full\nundelivered scripted prompt");
+            reader
+                .acknowledge("script", update.returned_cursor)
+                .unwrap();
+            checked.store(true, Ordering::Release);
+        }));
+        session.reconcile(&mut lock(&session.machine), false);
+        assert!(observed.load(Ordering::Acquire));
+        assert!(lock(&session.state).returned.is_empty());
+        assert_eq!(lock(&session.state).returned_bytes, 0);
+        session.detach("script");
+        assert!(
+            !session.retained(),
+            "completed recovery must not retain runtime"
+        );
+    }
+    #[test]
+    fn scripted_preflight_preserves_original_transient_done_details_without_debug_disclosure() {
+        let tmp = tempdir();
+        let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let path = tmp.path().join("session");
+        crate::file::create_dir(&path).unwrap();
+        let mut bytes = serde_json::to_vec(&json!({
+            "type":"session", "version":0, "cwd":tmp.path(),
+            "environment":["/bin/sh","-c"], "created_ms":0,
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        crate::file::create_file(&path.join(LOG), &bytes).unwrap();
+        let session = Session::new(path, tmp.path().join("sessions"), Clock::test(None));
+        session.attach("script", None).unwrap();
+        let admission = session
+            .start_scripted(
+                "script",
+                1,
+                Task::Prompt("refused before inference".into()),
+                Some(bytes.len() as u64),
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        let update = finished(&session, "script");
+        // Exercise the transport serialization as well as the owner capture.
+        let update: Update = json::parse(&json::encode(&update, REPLAY_BYTES).unwrap()).unwrap();
+        let failed = &update.finished[0];
+        assert_eq!(failed.run, admission.receipt.run);
+        assert!(!failed.recorded);
+        assert_eq!(failed.error.as_deref(), Some("UnsupportedVersion"));
+        let diagnostic = failed.diagnostic.as_ref().unwrap();
+        assert!(diagnostic.report.contains("\n  found: 0"));
+        assert!(
+            diagnostic
+                .report
+                .contains(&format!("\n  expected: {}", session::VERSION))
+        );
+        assert!(diagnostic.files.is_none());
+        assert!(!format!("{failed:?}").contains("found: 0"));
+        assert_eq!(failed.log_end, admission.log_end);
+        let expected = session::Failure::of::<Outcome>(&Err(Error::new("UnsupportedVersion")
+            .with(crate::error::Fact::Detail("found", "0".into()))
+            .with(crate::error::Fact::Detail(
+                "expected",
+                session::VERSION.to_string(),
+            ))));
+        let Some(Record::Done {
+            error, detail, at, ..
+        }) = &failed.done
+        else {
+            panic!("preflight failure lost its original Done");
+        };
+        assert_eq!(error, &expected.error);
+        assert_eq!(detail, &expected.detail);
+        assert!(at.as_deref().unwrap().contains("src/session.rs:"));
+        assert!(!format!("{failed:?}").contains(detail.as_deref().unwrap()));
+        assert!(update.questions.is_empty());
+        assert!(
+            !update
+                .events
+                .iter()
+                .any(|frame| { matches!(frame.event, Event::Record(Record::Done { .. })) })
+        );
+        assert_eq!(update.returned[0].receipt, admission.receipt);
+        assert_eq!(fs::read(session.path.join(LOG)).unwrap(), bytes);
+    }
+    #[test]
+    fn done_verification_uses_exact_run_cutoff_not_a_prior_done_or_later_write() {
+        let tmp = tempdir();
+        let done = Record::done(&Ok(Outcome::Completed), 0);
+        let mut bytes = json::encode(&done, REPLAY_BYTES).unwrap();
+        bytes.push(b'\n');
+        let first = bytes.len() as u64;
+        fs::write(tmp.path().join(LOG), &bytes).unwrap();
+        let event = Event::Record(done);
+        assert!(!recorded_done(tmp.path(), Some(first), Some(first), &event));
+        assert!(recorded_done(tmp.path(), Some(0), Some(first), &event));
+        bytes.extend_from_slice(b"a later edit must not change this run's cutoff\n");
+        fs::write(tmp.path().join(LOG), &bytes).unwrap();
+        assert!(recorded_done(tmp.path(), Some(0), Some(first), &event));
+        assert!(!recorded_done(
+            tmp.path(),
+            Some(0),
+            Some(bytes.len() as u64),
+            &event
+        ));
+        assert!(!recorded_done(
+            tmp.path(),
+            Some(0),
+            Some(first),
+            &Event::Record(Record::done(&Err(Error::new("Cancelled")), 0))
+        ));
+    }
+    #[test]
+    fn replay_preserves_message_barriers_and_published_not_poll_time_log_ends() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("reader", None).unwrap();
+        fs::create_dir(&session.path).unwrap();
+        let mut state = lock(&session.state);
+        fs::write(session.path.join(LOG), b"first-record\n").unwrap();
+        state
+            .event(Event::Record(Record::Started { at_ms: 0 }), &session.path)
+            .unwrap();
+        state
+            .event(
+                Event::Text {
+                    content: "first reply".into(),
+                },
+                &session.path,
+            )
+            .unwrap();
+        fs::write(session.path.join(LOG), b"first-record\nsecond-record\n").unwrap();
+        state
+            .event(
+                Event::Record(Record::Message {
+                    message: Message::text(Role::Assistant, "first reply".into()),
+                }),
+                &session.path,
+            )
+            .unwrap();
+        state
+            .event(
+                Event::Text {
+                    content: "second reply".into(),
+                },
+                &session.path,
+            )
+            .unwrap();
+        drop(state);
+        // A write which precedes its callback must not advance published state.
+        fs::write(
+            session.path.join(LOG),
+            b"a much newer write not published yet\n",
+        )
+        .unwrap();
+        let update = session.poll("reader", None, 0, 0).unwrap();
+        assert_eq!(update.log_end, Some(27));
+        let frames = update.events;
+        assert_eq!(
+            frames.iter().map(|frame| frame.log_end).collect::<Vec<_>>(),
+            [Some(13), Some(13), Some(27), Some(27)]
+        );
+        assert!(matches!(
+            &frames[0].event,
+            Event::Record(Record::Started { .. })
+        ));
+        assert!(matches!(&frames[1].event, Event::Text { content } if content == "first reply"));
+        assert!(matches!(
+            &frames[2].event,
+            Event::Record(Record::Message { .. })
+        ));
+        assert!(matches!(&frames[3].event, Event::Text { content } if content == "second reply"));
+    }
+    #[test]
+    fn replay_count_bytes_and_oversized_gaps_request_explicit_resync() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("reader", None).unwrap();
+        {
+            let mut state = lock(&session.state);
+            for _ in 0..=REPLAY_COUNT {
+                state.push(Event::Dropped).unwrap();
+            }
+            assert_eq!(state.frames.len(), REPLAY_COUNT);
+            assert!(state.frame_bytes <= REPLAY_BYTES);
+        }
+        assert!(session.poll("reader", Some(0), 0, 0).unwrap().resync);
+        let before = lock(&session.state).sequence;
+        lock(&session.state)
+            .push(Event::Text {
+                content: "x".repeat(REPLAY_BYTES),
+            })
+            .unwrap();
+        assert!(session.poll("reader", Some(before), 0, 0).unwrap().resync);
+        lock(&session.state).push(Event::Dropped).unwrap();
+        assert!(session.poll("reader", Some(before), 0, 0).unwrap().resync);
+        assert!(session.poll("reader", Some(u64::MAX), 0, 0).is_err());
+    }
+    #[test]
+    fn failed_leftovers_return_full_text_per_receipt_and_require_ack_before_reuse() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("reader", None).unwrap();
+        let texts = ["first\nsecond\n", "another\nfull prompt"];
+        {
+            let mut machine = lock(&session.machine);
+            machine.next_run = 1;
+            let mut state = lock(&session.state);
+            state.busy = Some(1);
+            for (index, text) in texts.iter().enumerate() {
+                machine.queue.push(text).unwrap();
+                state.queued.push_back(prompt(index as u64 + 1, text));
+            }
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("Cancelled".into()),
+                seen: Some(0),
+            });
+        }
+        let update = session.poll("reader", None, 0, 0).unwrap();
+        assert_eq!(update.busy, None);
+        assert_eq!(
+            update
+                .returned
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>(),
+            texts
+        );
+        assert_ne!(
+            update.returned[0].receipt.client,
+            update.returned[1].receipt.client
+        );
+        assert!(session.retained());
+        // Losing this response did not remove recovery state.
+        assert_eq!(
+            session.poll("reader", None, 0, 0).unwrap().returned.len(),
+            2
+        );
+        assert!(
+            session
+                .poll(
+                    "reader",
+                    Some(update.cursor),
+                    update.finished_cursor,
+                    update.returned_cursor
+                )
+                .unwrap()
+                .returned
+                .is_empty()
+        );
+        assert!(!session.retained());
+        assert!(!session.answer(1, 1, Approval::AllowOnce));
+        assert!(!session.stop(1));
+    }
+    #[test]
+    fn pending_snapshot_survives_lost_input_and_done_replay_without_recovery_side_effects() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        for client in ["client-1", "client-2", "other"] {
+            session.attach(client, None).unwrap();
+        }
+        fs::create_dir(&session.path).unwrap();
+        fs::write(session.path.join(LOG), b"durable record\n").unwrap();
+        let parent = Receipt {
+            client: "parent".into(),
+            id: 7,
+            run: 7,
+            queued: false,
+        };
+        let mut first = prompt(1, "PRIVATE-QUEUED-TEXT");
+        first.receipt.run = 7;
+        let mut second = prompt(2, "PRIVATE-QUEUED-TEXT");
+        second.receipt.run = 7;
+        let expected = vec![
+            parent.clone(),
+            first.receipt.clone(),
+            second.receipt.clone(),
+        ];
+        let remaining = second.receipt.clone();
+        {
+            let mut machine = lock(&session.machine);
+            machine.next_run = 7;
+            machine.queue.push(&first.text).unwrap();
+            machine.queue.push(&second.text).unwrap();
+            let mut state = lock(&session.state);
+            state.busy = Some(7);
+            state.initial = Some(Prompt {
+                receipt: parent,
+                text: "PRIVATE-PARENT-PROMPT".into(),
+                parent: true,
+            });
+            state.queued = VecDeque::from([first, second]);
+        }
+        let initial = session.poll("other", None, 0, 0).unwrap();
+        assert!(initial.resync);
+        assert_eq!(initial.pending, expected);
+        let bytes = json::encode(&initial, REPLAY_BYTES).unwrap();
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("PRIVATE-")
+        );
+        assert_eq!(json::parse::<Update>(&bytes).unwrap().pending, expected);
+        {
+            let mut state = lock(&session.state);
+            state
+                .event(
+                    Event::Record(Record::Message {
+                        message: Message::text(Role::User, "PRIVATE-PARENT-PROMPT".into()),
+                    }),
+                    &session.path,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            session
+                .poll("other", Some(initial.cursor), 0, 0)
+                .unwrap()
+                .pending,
+            expected[1..]
+        );
+        {
+            let mut machine = lock(&session.machine);
+            let mut state = lock(&session.state);
+            state
+                .event(
+                    Event::Record(Record::Message {
+                        message: Message::text(Role::User, "PRIVATE-QUEUED-TEXT".into()),
+                    }),
+                    &session.path,
+                )
+                .unwrap();
+            machine.queue.pop();
+            // Exact follow-up start state: the remaining accepted receipt
+            // becomes initial, retaining its old admission identity/run.
+            assert_eq!(machine.queue.take(), ["PRIVATE-QUEUED-TEXT"]);
+            state.initial = state.queued.pop_front();
+            machine.next_run = 8;
+            state.busy = Some(8);
+            for _ in 0..=REPLAY_COUNT {
+                state.push(Event::Dropped).unwrap();
+            }
+        }
+        let after_consume = session.poll("other", Some(initial.cursor), 0, 0).unwrap();
+        assert!(
+            after_consume.resync,
+            "the consumed Input records are no longer in replay"
+        );
+        assert_eq!(after_consume.busy, Some(8));
+        assert_eq!(
+            after_consume.pending.as_slice(),
+            std::slice::from_ref(&remaining)
+        );
+        assert_eq!(
+            after_consume.pending[0].run, 7,
+            "follow-up does not rewrite receipt identity"
+        );
+        assert!(
+            !String::from_utf8(json::encode(&after_consume, REPLAY_BYTES).unwrap())
+                .unwrap()
+                .contains("PRIVATE-")
+        );
+        {
+            let mut state = lock(&session.state);
+            state
+                .push(Event::Record(Record::done(
+                    &Err(Error::new("Cancelled")),
+                    0,
+                )))
+                .unwrap();
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: true,
+                outcome: None,
+                error: Some("Cancelled".into()),
+                seen: state.log_end,
+            });
+        }
+        session.maintain();
+        for _ in 0..=REPLAY_COUNT {
+            lock(&session.state).push(Event::Dropped).unwrap();
+        }
+        let after_finish = session
+            .poll("other", Some(after_consume.cursor), 0, 0)
+            .unwrap();
+        assert!(after_finish.resync, "Done has also fallen out of replay");
+        assert!(after_finish.busy.is_none());
+        assert!(after_finish.pending.is_empty());
+        assert!(
+            after_finish.returned.is_empty(),
+            "snapshot does not claim an attached origin's input"
+        );
+        assert_eq!(lock(&session.state).returned.len(), 1);
+        let recovered = session.poll("client-2", None, 0, 0).unwrap();
+        assert_eq!(recovered.returned.len(), 1);
+        assert_eq!(recovered.returned[0].receipt, remaining);
+        assert_eq!(recovered.returned[0].text, "PRIVATE-QUEUED-TEXT");
+        session.poll("other", None, 0, 0).unwrap();
+        assert_eq!(
+            lock(&session.state).returned.len(),
+            1,
+            "another snapshot cannot acknowledge recovery"
+        );
+        assert!(
+            session
+                .poll("client-2", None, 0, recovered.returned_cursor)
+                .unwrap()
+                .returned
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn undelivered_parent_snapshot_identity_never_becomes_a_view_return() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        let parent = Receipt {
+            client: "parent".into(),
+            id: 9,
+            run: 9,
+            queued: false,
+        };
+        {
+            lock(&session.machine).next_run = 9;
+            let mut state = lock(&session.state);
+            state.busy = Some(9);
+            state.initial = Some(Prompt {
+                receipt: parent.clone(),
+                text: "parent-only text".into(),
+                parent: true,
+            });
+        }
+        assert_eq!(session.poll("view", None, 0, 0).unwrap().pending, [parent]);
+        lock(&session.state).completion = Some(Completion {
+            done: None,
+            diagnostic: None,
+            recorded: false,
+            outcome: None,
+            error: Some("Cancelled".into()),
+            seen: None,
+        });
+        let ended = session.poll("view", None, 0, 0).unwrap();
+        assert!(ended.pending.is_empty());
+        assert!(ended.returned.is_empty());
+        assert!(lock(&session.state).returned.is_empty());
+    }
+    #[test]
+    fn returns_belong_to_the_attached_origin_and_orphans_remain_recoverable() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        for client in ["client-1", "client-2", "other"] {
+            session.attach(client, None).unwrap();
+        }
+        let second = prompt(2, "second\nfull text").receipt;
+        {
+            let mut state = lock(&session.state);
+            state.give_back(VecDeque::from([
+                prompt(1, "first\nfull text"),
+                prompt(2, "second\nfull text"),
+            ]));
+        }
+        let other = session.poll("other", None, 0, 0).unwrap();
+        assert!(other.returned.is_empty());
+        assert_eq!(
+            other.returned_cursor, 0,
+            "polling another view must not advance its acknowledgment"
+        );
+        assert_eq!(
+            session.poll("other", None, 0, 2).err().unwrap().name(),
+            "RuntimeCursor"
+        );
+        let first = session.poll("client-1", None, 0, 0).unwrap();
+        assert_eq!(first.returned.len(), 1);
+        assert_eq!(first.returned[0].text, "first\nfull text");
+        assert!(
+            session
+                .poll("client-1", None, 0, first.returned_cursor)
+                .unwrap()
+                .returned
+                .is_empty()
+        );
+        // A stalled attached origin keeps its input without monopolizing
+        // admission while the combined recovery reservation has room.
+        assert!(
+            lock(&session.state)
+                .reserve(&Task::Prompt("new".into()))
+                .is_ok()
+        );
+        let original = session.poll("client-2", None, 0, 0).unwrap();
+        assert_eq!(original.returned[0].receipt, second);
+        session.detach("client-2"); // its delivered response was never acknowledged
+        let claimed = session.poll("other", None, 0, 0).unwrap();
+        assert_eq!(claimed.returned.len(), 1);
+        assert_eq!(claimed.returned[0].receipt, second);
+        assert_eq!(claimed.returned[0].text, "second\nfull text");
+        assert!(
+            session
+                .poll("client-1", None, 0, first.returned_cursor)
+                .unwrap()
+                .returned
+                .is_empty()
+        );
+        session.detach("other"); // losing the recovering view also loses no text
+        session.attach("recovery", None).unwrap();
+        let recovered = session.poll("recovery", None, 0, 0).unwrap();
+        assert_eq!(recovered.returned[0].receipt, second);
+        assert_eq!(
+            recovered.returned[0].sequence,
+            original.returned[0].sequence
+        );
+        assert_eq!(recovered.returned[0].text, "second\nfull text");
+        assert!(session.retained());
+        assert!(
+            session
+                .poll("recovery", None, 0, recovered.returned_cursor)
+                .unwrap()
+                .returned
+                .is_empty()
+        );
+        assert!(!session.retained());
+    }
+    #[test]
+    fn acknowledgments_refuse_unoffered_and_wrong_view_cursors_without_losing_text() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        for client in ["client-1", "client-2", "other"] {
+            session.attach(client, None).unwrap();
+        }
+        let mut third = prompt(3, "third\nwhole text");
+        third.receipt.client = "client-1".into();
+        lock(&session.state).give_back(VecDeque::from([
+            prompt(1, "first\nwhole text"),
+            prompt(2, "second\nwhole text"),
+            third,
+        ]));
+        let bytes = lock(&session.state).returned_bytes;
+        for (client, through) in [("client-1", 1), ("client-2", 2), ("other", 1)] {
+            assert_eq!(
+                session.acknowledge(client, through).unwrap_err().name(),
+                "RuntimeCursor"
+            );
+            assert_eq!(lock(&session.state).returned_bytes, bytes);
+            assert_eq!(lock(&session.state).returned.len(), 3);
+        }
+        let offered = session.poll("client-1", None, 0, 0).unwrap();
+        assert_eq!(offered.returned_cursor, 3);
+        // Cursor 2 is below this view's offered high water, but belongs to
+        // another origin. Neither it nor a future cursor may erase text.
+        for through in [2, 4] {
+            assert_eq!(
+                session.acknowledge("client-1", through).unwrap_err().name(),
+                "RuntimeCursor"
+            );
+            assert_eq!(lock(&session.state).returned_bytes, bytes);
+        }
+        session.acknowledge("client-1", 1).unwrap();
+        let remaining = lock(&session.state).returned_bytes;
+        session.acknowledge("client-1", 1).unwrap();
+        assert_eq!(lock(&session.state).returned_bytes, remaining);
+        assert_eq!(lock(&session.state).returned.len(), 2);
+        session.acknowledge("client-1", 3).unwrap();
+        let second = session.poll("client-2", None, 0, 0).unwrap();
+        assert_eq!(second.returned.len(), 1);
+        assert_eq!(second.returned[0].text, "second\nwhole text");
+        session
+            .acknowledge("client-2", second.returned_cursor)
+            .unwrap();
+        assert!(lock(&session.state).returned.is_empty());
+        assert_eq!(lock(&session.state).returned_bytes, 0);
+    }
+    #[test]
+    fn nonclaiming_poll_offers_owned_input_but_leaves_orphans_for_other_views() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("browser", None).unwrap();
+        session.attach("other", None).unwrap();
+        let mut owned = prompt(2, "browser-owned\nwhole text");
+        owned.receipt.client = "browser".into();
+        lock(&session.state).give_back(VecDeque::from([prompt(1, "orphan\nwhole text"), owned]));
+        let idle = session.poll_claim("browser", None, 0, 0, false).unwrap();
+        assert_eq!(idle.returned.len(), 1);
+        assert_eq!(idle.returned[0].text, "browser-owned\nwhole text");
+        assert!(lock(&session.state).returned[0].recipient.is_none());
+        session
+            .acknowledge("browser", idle.returned_cursor)
+            .unwrap();
+        let recovered = session.poll("other", None, 0, 0).unwrap();
+        assert_eq!(recovered.returned.len(), 1);
+        assert_eq!(recovered.returned[0].text, "orphan\nwhole text");
+        assert_eq!(lock(&session.state).returned.len(), 1);
+    }
+    #[test]
+    fn late_orphan_offer_cannot_be_covered_by_a_delayed_previous_delivery_ack() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        for client in ["client-1", "client-2"] {
+            session.attach(client, None).unwrap();
+        }
+        lock(&session.state).give_back(VecDeque::from([
+            prompt(1, "older orphan\nwhole text"),
+            prompt(2, "already offered\nwhole text"),
+        ]));
+        let first = session.poll("client-2", None, 0, 0).unwrap();
+        assert_eq!(first.returned_cursor, 2);
+        session.detach("client-1");
+        let later = session.poll("client-2", None, 0, 0).unwrap();
+        let orphan = later
+            .returned
+            .iter()
+            .find(|input| input.receipt.client == "client-1")
+            .unwrap();
+        assert!(orphan.sequence > first.returned_cursor);
+        assert_eq!(orphan.text, "older orphan\nwhole text");
+        session
+            .acknowledge("client-2", first.returned_cursor)
+            .unwrap();
+        // Repeated polling/command piggybacks acknowledge only the earlier
+        // actual application, even if a background receive preceded it.
+        let pending = session
+            .poll("client-2", None, 0, first.returned_cursor)
+            .unwrap();
+        assert_eq!(pending.returned.len(), 1);
+        assert_eq!(pending.returned[0].sequence, orphan.sequence);
+        assert_eq!(pending.returned[0].text, orphan.text);
+        session.acknowledge("client-2", orphan.sequence).unwrap();
+        assert!(lock(&session.state).returned.is_empty());
+    }
+    #[test]
+    fn recovery_reservations_combine_returned_and_undelivered_count_and_bytes() {
+        let mut state = State::default();
+        state.give_back(VecDeque::from([prompt(1, &"r".repeat(PROMPT_LIMIT))]));
+        state.initial = Some(prompt(2, &"i".repeat(PROMPT_LIMIT - 2)));
+        state.queued.push_back(prompt(3, "q"));
+        assert!(state.reserve(&Task::Prompt("n".into())).is_ok());
+        assert_eq!(
+            state
+                .reserve(&Task::Prompt("nn".into()))
+                .unwrap_err()
+                .name(),
+            "RuntimeReturnedPending"
+        );
+        assert_eq!(state.returned.len(), 1);
+        assert_eq!(state.returned_bytes, PROMPT_LIMIT);
+        assert_eq!(state.queued.len(), 1);
+        let mut state = State::default();
+        state.give_back((1..=64).map(|id| prompt(id, "r")).collect());
+        state.initial = Some(prompt(65, "i"));
+        state.queued = (66..=127).map(|id| prompt(id, "q")).collect();
+        assert!(state.reserve(&Task::Prompt("n".into())).is_ok());
+        state.queued.push_back(prompt(128, "last slot"));
+        assert_eq!(
+            state.reserve(&Task::Prompt("n".into())).unwrap_err().name(),
+            "RuntimeReturnedPending"
+        );
+        assert!(state.reserve(&Task::Compact(None)).is_ok());
+        assert_eq!(state.returned.len(), 64);
+        assert_eq!(state.queued.len(), 63);
+    }
+    #[test]
+    fn full_initial_and_full_queue_return_without_weakening_admission_bounds() {
+        let tmp = tempdir();
+        let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("client-1", None).unwrap();
+        session.attach("other", None).unwrap();
+        {
+            let mut machine = lock(&session.machine);
+            machine.next_run = 1;
+            let mut state = lock(&session.state);
+            state.busy = Some(1);
+            state.initial = Some(prompt(1, &"i".repeat(PROMPT_LIMIT)));
+            let text = "q".repeat(PROMPT_LIMIT / 64);
+            for id in 2..=65 {
+                machine.queue.push(&text).unwrap();
+                let mut queued = prompt(id, &text);
+                queued.receipt.client = "client-1".into();
+                state.queued.push_back(queued);
+            }
+        }
+        let pending = session.poll("other", None, 0, 0).unwrap();
+        assert_eq!(
+            pending.pending.len(),
+            65,
+            "one initial plus the unchanged 64-entry queue bound"
+        );
+        assert!(pending.returned.is_empty());
+        assert!(
+            json::encode(&pending, 64 * 1024).is_ok(),
+            "maximum prompts do not duplicate their bodies in pending"
+        );
+        lock(&session.state).completion = Some(Completion {
+            done: None,
+            diagnostic: None,
+            recorded: false,
+            outcome: None,
+            error: Some("Cancelled".into()),
+            seen: Some(0),
+        });
+        assert!(
+            session
+                .poll("other", None, 0, 0)
+                .unwrap()
+                .returned
+                .is_empty()
+        );
+        assert_eq!(lock(&session.state).returned_bytes, RETURNED_BYTES);
+        assert_eq!(
+            session
+                .admit(
+                    "other",
+                    1,
+                    Task::Prompt("new".into()),
+                    None,
+                    true,
+                    None,
+                    &launch
+                )
+                .unwrap_err()
+                .name(),
+            "RuntimeReturnedPending"
+        );
+        let returned = session.poll("client-1", None, 0, 0).unwrap();
+        assert_eq!(returned.returned.len(), 65);
+        assert_eq!(
+            returned
+                .returned
+                .iter()
+                .map(|p| p.text.len())
+                .sum::<usize>(),
+            RETURNED_BYTES
+        );
+        assert_eq!(returned.returned[0].text, "i".repeat(PROMPT_LIMIT));
+        session
+            .poll("client-1", None, 0, returned.returned_cursor)
+            .unwrap();
+        assert_eq!(lock(&session.state).returned_bytes, 0);
+        assert!(!session.retained());
+    }
+    #[test]
+    fn attachment_name_initializes_only_new_work_and_busy_rename_survives_detach() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([test_support::call(
+                0,
+                "asked",
+                "printf never-executed"
+            )])))),
+            response(&chat(None)),
+            response(&chat(None)),
+        ]);
+        let cfg = config_at(tmp.path(), &format!("{}/chat/completions", peer.url));
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session
+            .attach("origin", Some("initial attachment".into()))
+            .unwrap();
+        session
+            .attach("reader", Some("stale attachment".into()))
+            .unwrap();
+        let accepted = session
+            .admit(
+                "origin",
+                1,
+                Task::Prompt("initial".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let end = Instant::now() + HANG;
+        let question = loop {
+            let update = session.poll("reader", None, 0, 0).unwrap();
+            if let Some(question) = update.questions.into_iter().next() {
+                break question;
+            }
+            assert!(Instant::now() < end, "approval was not published");
+            thread::yield_now();
+        };
+        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let base = history.settings.unwrap();
+        assert_eq!(base.name.as_deref(), Some("initial attachment"));
+        let now = Settings {
+            name: Some("renamed while busy".into()),
+            ..base.clone()
+        };
+        let before = fs::metadata(session.path.join(LOG)).unwrap().len();
+        session
+            .settle(Some(accepted.run), Some(&base), &now, None)
+            .unwrap();
+        assert_eq!(fs::metadata(session.path.join(LOG)).unwrap().len(), before);
+        assert!(
+            !lock(&session.machine)
+                .owner
+                .as_ref()
+                .unwrap()
+                .handle()
+                .stopped()
+        );
+        session.detach("origin");
+        assert!(session.answer(accepted.run, question.id, Approval::Deny));
+        let update = finished(&session, "reader");
+        assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
+        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        assert_eq!(history.settings, Some(now.clone()));
+        assert!(!lock(&session.state).settings_pending);
+        let settings_end = update
+            .events
+            .iter()
+            .find_map(|frame| match &frame.event {
+                Event::Record(Record::Settings(settings)) if settings == &now => frame.log_end,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            Some(settings_end),
+            update.log_end,
+            "settings have their own exact published cutoff"
+        );
+        session
+            .admit(
+                "reader",
+                2,
+                Task::Prompt("next".into()),
+                update.log_end,
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        finished(&session, "reader");
+        assert_eq!(
+            session::history(&session.path, &crate::cancel::Flag::new(false))
+                .unwrap()
+                .settings
+                .unwrap()
+                .name,
+            now.name
+        );
+        assert_eq!(peer.finish().len(), 3);
+    }
+    #[test]
+    fn authority_maintenance_applies_deferred_settings_once_per_pass_round_robin() {
+        let tmp = tempdir();
+        let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let registry = Registry::new(None, Clock::test(None), true).unwrap();
+        let base = Settings {
+            name: Some("before".into()),
+            profile: cfg.name.clone(),
+            effort: None,
+        };
+        let now = Settings {
+            name: Some("after".into()),
+            ..base.clone()
+        };
+        let mut owners = Vec::new();
+        let mut before = Vec::new();
+        for index in 0..32 {
+            let owner = registry
+                .session(&tmp.path().join(format!("s-{index:02}")))
+                .unwrap();
+            {
+                let (mut writer, _) = session::Session::open(&owner.path).unwrap();
+                writer
+                    .start(
+                        session::Header {
+                            cwd: tmp.path().into(),
+                            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                            created_ms: 0,
+                        },
+                        crate::turn::frame(&cfg, &[]),
+                    )
+                    .unwrap();
+                writer.append(Record::Settings(base.clone())).unwrap();
+            }
+            before.push(fs::read(owner.path.join(LOG)).unwrap());
+            lock(&owner.state).busy = Some(index + 1);
+            owner
+                .settle(Some(index + 1), Some(&base), &now, None)
+                .unwrap();
+            // Every owner completes on the first pass: reconcile must not
+            // bypass the budget, nor apply twice for the selected owner.
+            lock(&owner.state).completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: false,
+                outcome: None,
+                error: Some("Cancelled".into()),
+                seen: None,
+            });
+            owners.push(owner);
+        }
+        for (pass, selected) in owners.iter().enumerate() {
+            registry.maintain();
+            for (index, owner) in owners.iter().enumerate() {
+                assert_eq!(owner.busy(), None, "completion {index} was not reconciled");
+                assert_eq!(lock(&owner.state).settings_pending, index > pass);
+                assert_eq!(
+                    fs::read(owner.path.join(LOG)).unwrap() != before[index],
+                    index <= pass,
+                    "pass {pass}, owner {index}"
+                );
+            }
+            let history =
+                session::history(&selected.path, &crate::cancel::Flag::new(false)).unwrap();
+            assert_eq!(history.settings.as_ref(), Some(&now));
+        }
+        assert!(!registry.active());
+    }
+    #[test]
+    fn pending_settings_merge_only_changed_fields_and_effort_preserves_the_frame() {
+        let tmp = tempdir();
+        let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("reader", None).unwrap();
+        let base = Settings {
+            name: Some("old".into()),
+            profile: cfg.name.clone(),
+            effort: None,
+        };
+        let mut frame = crate::turn::frame(&cfg, &[]);
+        frame.instructions = "newest independently edited instructions\n".into();
+        frame.max_tokens = Some(1234);
+        {
+            let (mut writer, _) = session::Session::open(&session.path).unwrap();
+            writer
+                .start(
+                    session::Header {
+                        cwd: tmp.path().into(),
+                        environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                        created_ms: 0,
+                    },
+                    frame.clone(),
+                )
+                .unwrap();
+            writer.append(Record::Settings(base.clone())).unwrap();
+        }
+        lock(&session.state).busy = Some(7); // deterministic deferred-settings boundary
+        let renamed = Settings {
+            name: None,
+            ..base.clone()
+        };
+        session
+            .settle(Some(7), Some(&base), &renamed, None)
+            .unwrap();
+        let other = Settings {
+            profile: "other".into(),
+            effort: Some(Effort::High),
+            ..base.clone()
+        };
+        session
+            .settle(Some(7), Some(&base), &other, Some(Effort::High))
+            .unwrap();
+        assert!(session.retained());
+        assert_eq!(
+            session
+                .settle(Some(8), Some(&base), &base, None)
+                .unwrap_err()
+                .name(),
+            "RuntimeChanged"
+        );
+        lock(&session.state).completion = Some(Completion {
+            done: None,
+            diagnostic: None,
+            recorded: false,
+            outcome: None,
+            error: Some("Cancelled".into()),
+            seen: None,
+        });
+        session.maintain();
+        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        assert_eq!(
+            history.settings,
+            Some(Settings {
+                name: None,
+                profile: "other".into(),
+                effort: Some(Effort::High)
+            })
+        );
+        frame.effort = Some(Effort::High);
+        assert_eq!(history.frame, Some(frame));
+        let update = session.poll("reader", None, 0, 0).unwrap();
+        let edits: Vec<_> = update
+            .events
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame.event,
+                    Event::Record(Record::Settings(_) | Record::Frame(_))
+                )
+            })
+            .collect();
+        assert_eq!(edits.len(), 2);
+        assert!(edits[0].log_end < edits[1].log_end);
+        assert_eq!(edits[1].log_end, update.log_end);
+        assert!(!session.retained());
+    }
+    #[test]
+    fn pre_first_turn_name_overrides_attachment_without_creating_an_empty_log() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &format!("{}/chat/completions", peer.url));
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session
+            .attach("origin", Some("stale attachment".into()))
+            .unwrap();
+        let now = Settings {
+            name: None,
+            profile: cfg.name.clone(),
+            effort: None,
+        };
+        session.settle(None, None, &now, None).unwrap();
+        assert!(!session.path.exists());
+        assert!(!session.retained());
+        session
+            .admit(
+                "origin",
+                1,
+                Task::Prompt("initial".into()),
+                Some(0),
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap(),
+            )
+            .unwrap();
+        finished(&session, "origin");
+        assert_eq!(
+            session::history(&session.path, &crate::cancel::Flag::new(false))
+                .unwrap()
+                .settings
+                .unwrap()
+                .name,
+            None
+        );
+        assert_eq!(peer.finish().len(), 1);
+    }
+    #[test]
+    fn runtime_interrupt_returns_leftovers_and_never_starts_a_completed_followup() {
+        let tmp = tempdir();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("client-1", None).unwrap();
+        let old_servers = Arc::downgrade(lock(&session.machine).servers.as_ref().unwrap());
+        {
+            let machine = lock(&session.machine);
+            machine.queue.push("late\ncomplete prompt").unwrap();
+            let mut state = lock(&session.state);
+            state.busy = Some(7);
+            state.queued.push_back(prompt(1, "late\ncomplete prompt"));
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: true,
+                outcome: Some(Outcome::Completed),
+                error: None,
+                seen: Some(0),
+            });
+        }
+        // This would try to start another real turn without the interrupt.
+        session.shutdown();
+        session.reaper.drain();
+        assert!(
+            old_servers.upgrade().is_none(),
+            "MCP ownership must end even while this view holds the Session"
+        );
+        let update = session.poll("client-1", None, 0, 0).unwrap();
+        assert_eq!(update.busy, None);
+        assert_eq!(update.finished.len(), 1);
+        assert_eq!(
+            update.finished[0].error.as_deref(),
+            Some("RuntimeInterrupted")
+        );
+        assert_eq!(update.finished[0].outcome, None);
+        assert_eq!(update.returned[0].text, "late\ncomplete prompt");
+        assert_eq!(
+            session.attach("late", None).unwrap_err().name(),
+            "RuntimeStopping"
+        );
+    }
+    #[test]
+    fn prompt_record_callbacks_only_remove_the_matching_admission_once() {
+        let tmp = tempdir();
+        fs::write(tmp.path().join(LOG), b"record\n").unwrap();
+        let mut state = State {
+            initial: Some(prompt(1, "same")),
+            queued: VecDeque::from([prompt(2, "same"), prompt(3, "later")]),
+            ..State::default()
+        };
+        let mut compact = Message::text(Role::User, "same".into());
+        compact.prompt = Some(crate::conversation::Prompt::Compact);
+        state
+            .event(
+                Event::Record(Record::Message { message: compact }),
+                tmp.path(),
+            )
+            .unwrap();
+        assert!(
+            state.initial.is_some(),
+            "compaction's same-text prompt was not the admitted input"
+        );
+        for remaining in [2, 1] {
+            state
+                .event(
+                    Event::Record(Record::Message {
+                        message: Message::text(Role::User, "same".into()),
+                    }),
+                    tmp.path(),
+                )
+                .unwrap();
+            assert_eq!(state.queued.len(), remaining);
+        }
+        assert_eq!(state.queued.front().unwrap().receipt.id, 3);
+    }
+    #[test]
+    fn missing_path_metadata_never_returns_already_durable_initial_or_queued_input() {
+        for parent in [false, true] {
+            let tmp = tempdir();
+            let work = Work::new();
+            let mut initial = prompt(1, "initial delivered");
+            initial.parent = parent;
+            let mut state = State {
+                initial: Some(initial),
+                queued: VecDeque::from([
+                    prompt(2, "queued delivered"),
+                    prompt(3, "still undelivered\nwhole text"),
+                ]),
+                work: Some(work.clone()),
+                log_end: Some(17),
+                ..State::default()
+            };
+            for (id, text) in [(1, "initial delivered"), (2, "queued delivered")] {
+                let record = Record::Message {
+                    message: Message::text(Role::User, text.into()),
+                };
+                let mut bytes = json::encode(&record, REPLAY_BYTES).unwrap();
+                bytes.push(b'\n');
+                crate::file::create_file(&tmp.path().join(LOG), &bytes).unwrap();
+                let moved = tmp.path().join(format!("delivered-{id}.jsonl"));
+                fs::rename(tmp.path().join(LOG), &moved).unwrap();
+                assert!(state.event(Event::Record(record), tmp.path()).is_err());
+                assert_eq!(
+                    fs::read(moved).unwrap(),
+                    bytes,
+                    "the input was appended before the callback"
+                );
+            }
+            assert!(state.initial.is_none());
+            assert_eq!(
+                work.parent_end(),
+                None,
+                "never substitute an old cutoff for missing metadata"
+            );
+            assert_eq!(state.log_end, Some(17));
+            let mut remaining = VecDeque::new();
+            remaining.extend(state.initial.take());
+            remaining.append(&mut state.queued);
+            state.give_back(remaining);
+            assert_eq!(state.returned.len(), 1);
+            assert_eq!(
+                state.returned[0].prompt.text,
+                "still undelivered\nwhole text"
+            );
+        }
+    }
+    #[test]
+    fn parent_prompt_count_cutoff_is_exact_and_never_moves_to_queued_input() {
+        let tmp = tempdir();
+        let work = Work::new();
+        let mut initial = prompt(1, "same text");
+        initial.parent = true;
+        let mut state = State {
+            initial: Some(initial),
+            work: Some(work.clone()),
+            queued: VecDeque::from([prompt(2, "same text")]),
+            ..State::default()
+        };
+        let mut compact = Message::text(Role::User, "same text".into());
+        compact.prompt = Some(crate::conversation::Prompt::Resume);
+        fs::write(tmp.path().join(LOG), b"resume record\n").unwrap();
+        state
+            .event(
+                Event::Record(Record::Message { message: compact }),
+                tmp.path(),
+            )
+            .unwrap();
+        assert_eq!(work.parent_end(), None);
+        fs::write(
+            tmp.path().join(LOG),
+            b"resume record\nparent prompt record\n",
+        )
+        .unwrap();
+        state
+            .event(
+                Event::Record(Record::Message {
+                    message: Message::text(Role::User, "same text".into()),
+                }),
+                tmp.path(),
+            )
+            .unwrap();
+        let cutoff = fs::metadata(tmp.path().join(LOG)).unwrap().len();
+        assert_eq!(work.parent_end(), Some(cutoff));
+        assert_eq!(state.queued.len(), 1);
+        fs::write(
+            tmp.path().join(LOG),
+            b"resume record\nparent prompt record\nqueued input record\n",
+        )
+        .unwrap();
+        state
+            .event(
+                Event::Record(Record::Message {
+                    message: Message::text(Role::User, "same text".into()),
+                }),
+                tmp.path(),
+            )
+            .unwrap();
+        assert!(state.queued.is_empty());
+        assert_eq!(work.parent_end(), Some(cutoff));
+    }
+    #[test]
+    fn last_output_drop_reports_unwind_without_joining_from_the_callback() {
+        let state = Arc::new(Mutex::new(State {
+            busy: Some(9),
+            ..State::default()
+        }));
+        drop(OutputEnd {
+            state: state.clone(),
+            run: 9,
+            finished: AtomicBool::new(false),
+        });
+        assert_eq!(
+            lock(&state).completion.as_ref().unwrap().error.as_deref(),
+            Some("RuntimeEngineFailed")
+        );
+        assert!(!lock(&state).completion.as_ref().unwrap().recorded);
+        // A real completion wins over output teardown.
+        lock(&state).completion = Some(Completion {
+            done: None,
+            diagnostic: None,
+            recorded: true,
+            outcome: Some(Outcome::Completed),
+            error: None,
+            seen: None,
+        });
+        drop(OutputEnd {
+            state: state.clone(),
+            run: 9,
+            finished: AtomicBool::new(false),
+        });
+        assert_eq!(
+            lock(&state).completion.as_ref().unwrap().outcome,
+            Some(Outcome::Completed)
+        );
+        lock(&state).completion = None; // the reaper has taken Finished
+        drop(OutputEnd {
+            state: state.clone(),
+            run: 9,
+            finished: AtomicBool::new(true),
+        });
+        assert!(
+            lock(&state).completion.is_none(),
+            "output teardown must not invent a second completion"
+        );
+    }
+    #[test]
+    fn prompt_admitted_after_last_deliver_starts_a_subsequent_normal_turn() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let config_path = tmp.path().join("config.json");
+        test_support::write(
+            &config_path,
+            test_support::config(
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","cwd":tmp.path()}),
+            ),
+        );
+        let mut cfg = Config::load(&config_path, None).unwrap();
+        cfg.variables = Arc::new(Variables::new(Vec::new()));
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("reader", None).unwrap();
+        let initial_run = next_run().unwrap();
+        // Precisely the state at the last-deliver/Finished boundary, without
+        // timing sleeps or a second engine: the next run is real Owned/turn.
+        {
+            let mut machine = lock(&session.machine);
+            machine.next_run = initial_run;
+            machine.cfg = Some(cfg);
+            machine.queue.push("late\ncomplete prompt").unwrap();
+            let mut state = lock(&session.state);
+            state.busy = Some(initial_run);
+            state.queued.push_back(prompt(7, "late\ncomplete prompt"));
+            state.completion = Some(Completion {
+                done: None,
+                diagnostic: None,
+                recorded: true,
+                outcome: Some(Outcome::Completed),
+                error: None,
+                seen: Some(0),
+            });
+        }
+        session.maintain();
+        let end = Instant::now() + HANG;
+        loop {
+            let update = session.poll("reader", None, 0, 0).unwrap();
+            if update.busy.is_none() {
+                assert!(update.returned.is_empty());
+                assert_eq!(update.finished.len(), 2);
+                assert!(update.finished[1].run > initial_run);
+                assert_eq!(update.finished[1].outcome, Some(Outcome::Completed));
+                break;
+            }
+            assert!(Instant::now() < end, "follow-up turn did not finish");
+            thread::yield_now();
+        }
+        let requests = peer.finish();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "late\ncomplete prompt")
+        );
+    }
+    #[test]
+    fn scripted_completion_stays_fenced_while_noninteractive_view_followup_is_running() {
+        use std::io::Write;
+        let tmp = tempdir();
+        let (arrived, arrival) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let peer = Peer::serve(1, move |_, stream| {
+            arrived.send(()).unwrap();
+            released.recv_timeout(HANG).unwrap();
+            let _ = stream.write_all(&response(&chat(Some(json!([test_support::call(
+                0,
+                "followup-scripted",
+                "printf never-executed"
+            )])))));
+        });
+        let cfg = config_at(tmp.path(), &peer.url);
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("script", None).unwrap();
+        session.attach("view", None).unwrap();
+        let own_done = Record::done(&Ok(Outcome::Completed), 0);
+        let before = {
+            let (mut writer, _) = session::Session::open(&session.path).unwrap();
+            writer
+                .start(
+                    session::Header {
+                        cwd: tmp.path().into(),
+                        environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                        created_ms: 0,
+                    },
+                    crate::turn::frame(&cfg, &[]),
+                )
+                .unwrap();
+            writer.append(Record::Started { at_ms: 0 }).unwrap();
+            writer
+                .append(Record::Message {
+                    message: Message::text(Role::User, "own input".into()),
+                })
+                .unwrap();
+            writer.append(own_done.clone()).unwrap();
+            writer.bytes()
+        };
+        let own_run = next_run().unwrap();
+        // Model the exact post-last-delivery boundary. The follow-up engine
+        // is real and held at its request, not a sleep or guessed schedule.
+        {
+            let mut machine = lock(&session.machine);
+            machine.next_run = own_run;
+            machine.cfg = Some(cfg);
+            machine.interactive = false;
+            machine.queue.push("late view input").unwrap();
+            let mut state = lock(&session.state);
+            state.busy = Some(own_run);
+            state.log_end = Some(before);
+            let mut late = prompt(7, "late view input");
+            late.receipt.client = "view".into();
+            late.receipt.run = own_run;
+            state.queued.push_back(late);
+            state.push(Event::Record(own_done)).unwrap();
+            state.completion = Some(Completion {
+                recorded: true,
+                done: None,
+                diagnostic: None,
+                outcome: Some(Outcome::Completed),
+                error: None,
+                seen: Some(before),
+            });
+        }
+        session.maintain();
+        arrival.recv_timeout(HANG).unwrap();
+        let update = session.poll("script", Some(0), 0, 0).unwrap();
+        let followup = update.busy.expect("accepted follow-up is still running");
+        assert_ne!(followup, own_run);
+        assert_eq!(update.finished.len(), 1);
+        assert_eq!(update.finished[0].run, own_run);
+        assert_eq!(update.finished[0].log_end, Some(before));
+        assert!(update.finished[0].recorded);
+        assert!(update.finished[0].done.is_none());
+        assert!(update.log_end.unwrap() > before);
+        assert!(update.events.iter().any(|frame| {
+            frame.run == Some(own_run) && matches!(frame.event, Event::Record(Record::Done { .. }))
+        }));
+        assert!(
+            update
+                .events
+                .iter()
+                .any(|frame| frame.run == Some(followup))
+        );
+        assert!(update.questions.is_empty());
+        let mut tail = session::Tail::scripted(&session.path, 0);
+        let own = tail.read_through(before).unwrap().unwrap();
+        assert_eq!(tail.bytes(), before);
+        assert!(
+            own.records
+                .iter()
+                .any(|(_, record)| matches!(record, Record::Done { .. }))
+        );
+        assert!(!own.records.iter().any(|(_, record)| {
+            matches!(record, Record::Message { message } if message.content.as_deref() == Some("late view input"))
+        }));
+        release.send(()).unwrap();
+        let end = Instant::now() + HANG;
+        loop {
+            let ended = session.poll("script", None, 0, 0).unwrap();
+            assert!(
+                ended.questions.is_empty(),
+                "queued view input must not enable approvals"
+            );
+            if ended.busy.is_none() {
+                assert_eq!(ended.finished.len(), 2);
+                assert_eq!(ended.finished[0].log_end, Some(before));
+                assert_eq!(ended.finished[1].run, followup);
+                assert_eq!(ended.finished[1].outcome, Some(Outcome::ApprovalRequired));
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "noninteractive follow-up did not finish"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(peer.finish().len(), 1);
+    }
+    #[test]
+    fn accepted_followup_keeps_running_settings_then_saves_deferred_edits() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let mut cfg = config_at(tmp.path(), &format!("{}/chat/completions", peer.url));
+        // An effective override updates both saved settings and the profile
+        // from which the accepted request frame is built.
+        cfg.set_effort(Effort::Low).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("reader", None).unwrap();
+        let base = Settings {
+            name: Some("old".into()),
+            profile: cfg.name.clone(),
+            effort: cfg.effort,
+        };
+        let before = {
+            let (mut writer, _) = session::Session::open(&session.path).unwrap();
+            writer
+                .start(
+                    session::Header {
+                        cwd: tmp.path().into(),
+                        environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                        created_ms: 0,
+                    },
+                    crate::turn::frame(&cfg, &[]),
+                )
+                .unwrap();
+            writer.append(Record::Settings(base.clone())).unwrap();
+            writer.bytes()
+        };
+        let run = next_run().unwrap();
+        {
+            let mut machine = lock(&session.machine);
+            machine.next_run = run;
+            machine.cfg = Some(cfg);
+            machine.queue.push("late\ncomplete prompt").unwrap();
+            let mut state = lock(&session.state);
+            state.busy = Some(run);
+            state.log_end = Some(before);
+            state.queued.push_back(prompt(1, "late\ncomplete prompt"));
+        }
+        let now = Settings {
+            name: Some("new".into()),
+            profile: "other".into(),
+            effort: Some(Effort::High),
+        };
+        session
+            .settle(Some(run), Some(&base), &now, Some(Effort::High))
+            .unwrap();
+        lock(&session.state).completion = Some(Completion {
+            done: None,
+            diagnostic: None,
+            recorded: true,
+            outcome: Some(Outcome::Completed),
+            error: None,
+            seen: Some(before),
+        });
+        session.maintain();
+        let update = finished(&session, "reader");
+        assert_eq!(update.finished.len(), 2);
+        assert_eq!(update.finished[1].outcome, Some(Outcome::Completed));
+        assert!(
+            update.finished[1].error.is_none(),
+            "deferred settings must not invalidate already accepted work"
+        );
+        assert!(update.returned.is_empty());
+        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        assert_eq!(history.settings, Some(now));
+        assert_eq!(history.frame.unwrap().effort, Some(Effort::High));
+        assert!(
+            update
+                .events
+                .windows(2)
+                .all(|frames| frames[0].log_end <= frames[1].log_end)
+        );
+        assert_eq!(update.events.last().unwrap().log_end, update.log_end);
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body["reasoning_effort"], "low",
+            "accepted work must keep its original effort"
+        );
+    }
+    #[test]
+    fn pending_approval_count_and_bytes_refuse_without_evicting_or_answering() {
+        let mut state = State::default();
+        let question = |id| Question {
+            id,
+            run: 1,
+            tool_call_id: format!("call-{id}"),
+            call: "raw call".into(),
+            description: "description".into(),
+            details: "details".into(),
+            child: None,
+            why: "why".into(),
+        };
+        let mut receivers = Vec::new();
+        for id in 1..=QUESTIONS as u64 {
+            let (reply, receive) = std::sync::mpsc::sync_channel(1);
+            state.question(question(id), reply).unwrap();
+            receivers.push(receive);
+        }
+        let (reply, receive) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(
+            state.question(question(1000), reply).unwrap_err().name(),
+            "RuntimeQuestionLimit"
+        );
+        assert_eq!(state.questions.len(), QUESTIONS);
+        for receive in receivers {
+            assert!(matches!(
+                receive.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+        assert!(matches!(
+            receive.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        let mut state = State::default();
+        let mut huge = question(1);
+        huge.call = "x".repeat(QUESTION_BYTES);
+        let (reply, _receive) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(
+            state.question(huge, reply).unwrap_err().name(),
+            "RuntimeQuestionLimit"
+        );
+        assert!(state.questions.is_empty());
+        assert_eq!(state.question_bytes, 0);
+    }
+}

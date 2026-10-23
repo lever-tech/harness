@@ -9,7 +9,10 @@ use serde::Serialize;
 use std::{
     io::{self, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::net::{UnixListener, UnixStream},
+    },
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -28,10 +31,138 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections answered at once; further ones are refused. A browser holds
 /// one open for the event stream.
 const CONNECTIONS: usize = 16;
-/// How long the accept loop waits for a connection between two looks at the
-/// stop flag. The same wait is how often it looks at what it serves, so a
-/// reader that follows a log costs one look a second.
-const POLL_MS: libc::c_int = 1000;
+/// Idle wait between checks of the stop flag and served state. Accepted
+/// connections also trigger a check, so traffic cannot starve live updates.
+const POLL_MS: libc::c_int = 100;
+
+/// Concrete transports only: local TCP or a private same-host proxy socket.
+pub enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+impl From<TcpStream> for Stream {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+impl Read for Stream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(bytes),
+            Self::Unix(stream) => stream.read(bytes),
+        }
+    }
+}
+impl Write for Stream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(bytes),
+            Self::Unix(stream) => stream.write(bytes),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Unix(stream) => stream.flush(),
+        }
+    }
+}
+impl AsRawFd for Stream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(stream) => stream.as_raw_fd(),
+            Self::Unix(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+impl Stream {
+    fn prepare(&self) -> Result<()> {
+        match self {
+            Self::Tcp(stream) => {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(TIMEOUT))?;
+                stream.set_write_timeout(Some(TIMEOUT))?;
+            }
+            Self::Unix(stream) => {
+                super::socket::peer(stream)?;
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(TIMEOUT))?;
+                stream.set_write_timeout(Some(TIMEOUT))?;
+            }
+        }
+        Ok(())
+    }
+    fn shutdown(&self) {
+        let _ = match self {
+            Self::Tcp(stream) => stream.shutdown(Shutdown::Write),
+            Self::Unix(stream) => stream.shutdown(Shutdown::Write),
+        };
+    }
+}
+pub enum Listener {
+    Tcp(TcpListener),
+    Local {
+        ipv4: TcpListener,
+        ipv6: Option<TcpListener>,
+        ipv6_first: bool,
+    },
+    Unix(UnixListener),
+}
+impl From<TcpListener> for Listener {
+    fn from(listener: TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+impl AsRawFd for Listener {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(listener) => listener.as_raw_fd(),
+            Self::Local { ipv4, .. } => ipv4.as_raw_fd(),
+            Self::Unix(listener) => listener.as_raw_fd(),
+        }
+    }
+}
+impl Listener {
+    fn nonblocking(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(listener) => listener.set_nonblocking(true),
+            Self::Local { ipv4, ipv6, .. } => {
+                ipv4.set_nonblocking(true)?;
+                if let Some(ipv6) = ipv6 {
+                    ipv6.set_nonblocking(true)?;
+                }
+                Ok(())
+            }
+            Self::Unix(listener) => listener.set_nonblocking(true),
+        }
+    }
+    fn accept(&mut self) -> io::Result<Stream> {
+        match self {
+            Self::Tcp(listener) => listener.accept().map(|(stream, _)| Stream::Tcp(stream)),
+            Self::Local {
+                ipv4,
+                ipv6,
+                ipv6_first,
+            } => {
+                let Some(ipv6) = ipv6 else {
+                    return ipv4.accept().map(|(stream, _)| Stream::Tcp(stream));
+                };
+                *ipv6_first = !*ipv6_first;
+                let (first, second) = if *ipv6_first {
+                    (ipv6, ipv4)
+                } else {
+                    (ipv4, ipv6)
+                };
+                match first.accept() {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => second.accept(),
+                    result => result,
+                }
+                .map(|(stream, _)| Stream::Tcp(stream))
+            }
+            Self::Unix(listener) => listener.accept().map(|(stream, _)| Stream::Unix(stream)),
+        }
+    }
+}
 
 /// What one request asks: the method, the target, its headers, and its body.
 pub struct Request {
@@ -65,7 +196,7 @@ impl Request {
 }
 /// Whether the client has closed its end: a stream that is readable and
 /// holds nothing is gone, and nothing more would reach it.
-pub fn gone(stream: &TcpStream) -> bool {
+pub fn gone(stream: &Stream) -> bool {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
@@ -73,35 +204,53 @@ pub fn gone(stream: &TcpStream) -> bool {
     };
     // SAFETY: one valid descriptor in pollfd storage this call owns.
     let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-    ready > 0 && matches!(stream.peek(&mut [0u8; 1]), Ok(0))
+    if ready <= 0 {
+        return false;
+    }
+    let mut byte = 0u8;
+    // SAFETY: a valid connected descriptor and one writable byte; neither
+    // transport consumes input, and MSG_DONTWAIT prevents a blocking peek.
+    unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        ) == 0
+    }
 }
 
 /// One request, and the connection to answer on: the whole response, its head
 /// included, is the handler's.
-pub type Handler = dyn Fn(Request, TcpStream) + Send + Sync;
+pub type Handler = dyn Fn(Request, Stream) + Send + Sync;
+/// Check access from the head before allocating or waiting for a body.
+pub type Gate = dyn Fn(&Request) -> Result<()> + Send + Sync;
 
 /// Accept connections until `stop`, answering each on its own thread, and
-/// call `tick` after a wait with nothing to accept: what follows a log needs
-/// no thread and no timer of its own. A connection that fails ends alone;
-/// one over the limit is told so.
+/// call `tick` between bounded accept/wait steps, including under traffic:
+/// Live updates and log following need no timer thread. A connection that fails
+/// ends alone; one over the limit is told so.
 pub fn listen(
-    listener: TcpListener,
+    mut listener: Listener,
     stop: &AtomicBool,
     handle: Arc<Handler>,
+    gate: Arc<Gate>,
     tick: &dyn Fn(),
 ) -> Result<()> {
-    listener.set_nonblocking(true)?;
+    listener.nonblocking()?;
     let live = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
+        tick();
         match listener.accept() {
-            Ok((stream, _)) if live.load(Ordering::Relaxed) >= CONNECTIONS => {
+            Ok(stream) if live.load(Ordering::Relaxed) >= CONNECTIONS => {
                 let _ = refuse(stream);
             }
-            Ok((stream, _)) => {
+            Ok(stream) => {
                 live.fetch_add(1, Ordering::Relaxed);
-                let (handle, counted) = (Arc::clone(&handle), Arc::clone(&live));
+                let (handle, gate, counted) =
+                    (Arc::clone(&handle), Arc::clone(&gate), Arc::clone(&live));
                 let spawned = thread::Builder::new().name("http".into()).spawn(move || {
-                    let _ = one(stream, &*handle);
+                    let _ = one(stream, &*handle, &*gate);
                     counted.fetch_sub(1, Ordering::Relaxed);
                 });
                 if spawned.is_err() {
@@ -110,7 +259,6 @@ pub fn listen(
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 wait(&listener)?;
-                tick();
             }
             Err(error) => return Err(error.into()),
         }
@@ -121,14 +269,27 @@ pub fn listen(
 /// Wait for a connection, or for the poll interval to pass, so the loop sees
 /// the stop flag and looks at what it serves. A timeout is a wait, not a
 /// reading of the clock: this loop measures nothing.
-fn wait(listener: &TcpListener) -> Result<()> {
-    let mut fd = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid descriptor in pollfd storage this call owns.
-    let ready = unsafe { libc::poll(&mut fd, 1, POLL_MS) };
+fn wait(listener: &Listener) -> Result<()> {
+    let mut fds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: match listener {
+                Listener::Local {
+                    ipv6: Some(listener),
+                    ..
+                } => listener.as_raw_fd(),
+                _ => -1,
+            },
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: two initialized pollfds, owned live descriptors or ignored -1.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_MS) };
     match ready {
         -1 => {
             let error = io::Error::last_os_error();
@@ -142,13 +303,11 @@ fn wait(listener: &TcpListener) -> Result<()> {
     }
 }
 /// Read one request from `stream` and let `handle` answer it.
-fn one(mut stream: TcpStream, handle: &Handler) -> Result<()> {
+fn one(mut stream: Stream, handle: &Handler, gate: &Gate) -> Result<()> {
     // On macOS accept inherits the listener's nonblocking mode. Request
     // reads use timeouts, not WouldBlock: a header may arrive in pieces.
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    let request = match read(&mut stream) {
+    stream.prepare()?;
+    let request = match read(&mut stream, gate) {
         Ok(request) => request,
         Err(error) => {
             let _ = json(
@@ -163,9 +322,8 @@ fn one(mut stream: TcpStream, handle: &Handler) -> Result<()> {
     Ok(())
 }
 /// Tell a client lh is at its limit, then let it go.
-fn refuse(mut stream: TcpStream) -> Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+fn refuse(mut stream: Stream) -> Result<()> {
+    stream.prepare()?;
     reply(
         &mut stream,
         503,
@@ -175,7 +333,7 @@ fn refuse(mut stream: TcpStream) -> Result<()> {
 }
 
 /// One request: its line, its headers, and its body.
-fn read(stream: &mut impl Read) -> Result<Request> {
+fn read(stream: &mut impl Read, gate: &dyn Fn(&Request) -> Result<()>) -> Result<Request> {
     let mut reader = BufReader::new(stream);
     let mut head = Vec::new();
     let (method, target, headers) = loop {
@@ -252,6 +410,13 @@ fn read(stream: &mut impl Read) -> Result<Request> {
         }
     }
     let length = length.unwrap_or(0);
+    let mut request = Request {
+        method,
+        target,
+        headers,
+        body: Vec::new(),
+    };
+    gate(&request)?;
     if length > BODY_LIMIT {
         return Err(Error::new("BodyTooLong"));
     }
@@ -262,32 +427,61 @@ fn read(stream: &mut impl Read) -> Result<Request> {
             io::ErrorKind::UnexpectedEof => Error::new("InvalidRequest"),
             _ => error.into(),
         })?;
-    Ok(Request {
-        method,
-        target,
-        headers,
-        body,
-    })
+    request.body = body;
+    Ok(request)
 }
 
 /// Write one response and flush it: the connection closes after it.
-pub fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+pub fn reply(stream: &mut Stream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+    response(stream, status, content_type, body, "")
+}
+fn response(
+    stream: &mut Stream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra: &str,
+) -> Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
          cache-control: no-store\r\nx-content-type-options: nosniff\r\n\
-         content-security-policy: frame-ancestors 'none'\r\nx-frame-options: DENY\r\n\
-         connection: close\r\n\r\n",
+         content-security-policy: frame-ancestors 'none'; worker-src 'none'\r\nx-frame-options: DENY\r\n\
+         referrer-policy: no-referrer\r\n{extra}connection: close\r\n\r\n",
         reason(status),
         body.len()
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
-    let _ = stream.shutdown(Shutdown::Write);
+    stream.shutdown();
     Ok(())
 }
+/// Static browser shell: no session lookup or private metadata. Only its
+/// shipped inline script may execute; inline styles are presentation only.
+pub fn html(stream: &mut Stream, client: &str, script: &str) -> Result<()> {
+    let hash = crate::base64::standard(&file::sha256(script.as_bytes()));
+    response(
+        stream,
+        200,
+        "text/html; charset=utf-8",
+        client.as_bytes(),
+        &format!(
+            "content-security-policy: default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; worker-src 'none'\r\n"
+        ),
+    )
+}
+/// A local, strictly validated session-page location, never a supplied URL.
+pub fn redirect(stream: &mut Stream, location: &str) -> Result<()> {
+    response(
+        stream,
+        303,
+        "text/plain; charset=utf-8",
+        b"",
+        &format!("location: {location}\r\n"),
+    )
+}
 /// A JSON response.
-pub fn json(stream: &mut TcpStream, status: u16, value: &impl Serialize) -> Result<()> {
+pub fn json(stream: &mut Stream, status: u16, value: &impl Serialize) -> Result<()> {
     reply(
         stream,
         status,
@@ -296,10 +490,11 @@ pub fn json(stream: &mut TcpStream, status: u16, value: &impl Serialize) -> Resu
     )
 }
 /// The head of an event stream: no length, since only its end ends it.
-pub fn events(stream: &mut TcpStream) -> Result<()> {
+pub fn events(stream: &mut Stream) -> Result<()> {
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
                 cache-control: no-store\r\nx-accel-buffering: no\r\n\
-                connection: close\r\n\r\n";
+                x-content-type-options: nosniff\r\ncontent-security-policy: frame-ancestors 'none'; worker-src 'none'\r\n\
+                x-frame-options: DENY\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n\r\n";
     stream.write_all(head.as_bytes())?;
     stream.flush()?;
     Ok(())
@@ -310,8 +505,11 @@ pub fn status(error: &Error) -> u16 {
     match error.name() {
         "NotFound" | "FileNotFound" | "UnknownSession" | "NotRegularFile" => 404,
         "MethodNotAllowed" => 405,
+        "Unauthorized" => 401,
         "InvalidHost" | "InvalidOrigin" => 403,
-        "Busy" | "SessionBusy" | "QueueFull" => 409,
+        "Busy" | "SessionBusy" | "QueueFull" | "SessionChanged" | "RuntimeChanged"
+        | "RuntimeIncarnation" | "RuntimeStopping" => 409,
+        "ViewLimit" | "RuntimeSessionLimit" | "TooManyConnections" => 503,
         "BodyTooLong" | "RequestTooLong" | "PromptLimit" | "InputLimit" | "RecordLimit" => 413,
         "UnknownCommand"
         | "InvalidArgument"
@@ -325,7 +523,6 @@ pub fn status(error: &Error) -> u16 {
         | "InvalidContentType"
         | "UnsupportedCommand"
         | "NothingToRewind"
-        | "SessionChanged"
         | "InvalidSession"
         | "SessionProfileMismatch" => 400,
         _ => 500,
@@ -334,7 +531,9 @@ pub fn status(error: &Error) -> u16 {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        303 => "See Other",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -351,7 +550,127 @@ mod tests {
     use super::*;
 
     fn parse(bytes: &[u8]) -> Result<Request> {
-        read(&mut io::Cursor::new(bytes))
+        read(&mut io::Cursor::new(bytes), &|_| Ok(()))
+    }
+
+    #[test]
+    fn local_accepts_both_families_without_starving_either() {
+        let bound = super::super::local::Bound::bind(0).unwrap();
+        let port = bound.ipv4.local_addr().unwrap().port();
+        let ipv6 = bound.ipv6.as_ref().map(|_| {
+            TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+                crate::test_support::HANG,
+            )
+            .unwrap()
+        });
+        let _ipv4 =
+            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), crate::test_support::HANG)
+                .unwrap();
+        // connect() returning does not guarantee accept-queue readiness on
+        // both families yet. Assert fairness only after both queues are ready.
+        for socket in std::iter::once(&bound.ipv4).chain(bound.ipv6.iter()) {
+            let mut ready = libc::pollfd {
+                fd: socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd lives for the entire bounded call.
+            let count = unsafe {
+                libc::poll(
+                    &mut ready,
+                    1,
+                    crate::test_support::HANG.as_millis().try_into().unwrap(),
+                )
+            };
+            assert_eq!(count, 1, "loopback connection did not reach accept queue");
+            assert_ne!(ready.revents & libc::POLLIN, 0);
+        }
+        let mut listener = Listener::Local {
+            ipv4: bound.ipv4,
+            ipv6: bound.ipv6,
+            ipv6_first: false,
+        };
+        listener.nonblocking().unwrap();
+        let first = listener.accept().unwrap();
+        let Stream::Tcp(first) = first else {
+            unreachable!()
+        };
+        if ipv6.is_some() {
+            assert!(first.peer_addr().unwrap().is_ipv6());
+            let Stream::Tcp(second) = listener.accept().unwrap() else {
+                unreachable!()
+            };
+            assert!(second.peer_addr().unwrap().is_ipv4());
+        } else {
+            assert!(first.peer_addr().unwrap().is_ipv4());
+        }
+    }
+
+    #[test]
+    fn denied_heads_never_allocate_or_wait_for_a_body() {
+        for length in [1, BODY_LIMIT, BODY_LIMIT + 1] {
+            // No body is supplied. Authentication, not EOF or size, decides.
+            let head =
+                format!("POST /s/private/prompt HTTP/1.1\r\ncontent-length: {length}\r\n\r\n");
+            let denied = read(&mut io::Cursor::new(head), &|request| {
+                assert!(request.body.is_empty());
+                Err(Error::new("Unauthorized"))
+            });
+            assert_eq!(denied.err().unwrap().name(), "Unauthorized");
+        }
+        assert_eq!(status(&Error::new("Unauthorized")), 401);
+    }
+
+    #[test]
+    fn ticks_run_between_ready_accepts_even_when_connections_are_refused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        // Headers are deliberately unsent: admitted connections keep every
+        // slot occupied until this test drops their peers.
+        let mut peers: Vec<_> = (0..CONNECTIONS + 2)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
+        let stop = AtomicBool::new(false);
+        let ticks = AtomicUsize::new(0);
+        let fd = listener.as_raw_fd();
+        let tick = || {
+            let mut ready = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: the listener stays owned by listen; one valid pollfd,
+            // zero timeout, and no pointer retained by poll.
+            let polled = unsafe { libc::poll(&mut ready, 1, 0) };
+            assert_eq!(polled, 1);
+            assert_ne!(
+                ready.revents & libc::POLLIN,
+                0,
+                "tick waited for an empty accept queue"
+            );
+            if ticks.fetch_add(1, Ordering::Relaxed) + 1 == CONNECTIONS + 2 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        };
+        let handler: Arc<Handler> = Arc::new(|_, _| panic!("fixture sends no request"));
+        listen(listener.into(), &stop, handler, Arc::new(|_| Ok(())), &tick).unwrap();
+        assert_eq!(ticks.load(Ordering::Relaxed), CONNECTIONS + 2);
+        for peer in &mut peers[CONNECTIONS..] {
+            peer.set_read_timeout(Some(crate::test_support::HANG))
+                .unwrap();
+            let mut response = String::new();
+            peer.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        }
+    }
+
+    #[test]
+    fn stale_history_is_a_conflict_not_a_malformed_request() {
+        assert_eq!(status(&Error::new("SessionChanged")), 409);
+        assert_eq!(status(&Error::new("RuntimeChanged")), 409);
+        assert_eq!(status(&Error::new("InvalidArgument")), 400);
+        assert_eq!(status(&Error::new("NothingToRewind")), 400);
     }
 
     #[test]
@@ -507,7 +826,7 @@ mod tests {
         for split in 0..=request.len() {
             let mut input =
                 io::Cursor::new(&request[..split]).chain(io::Cursor::new(&request[split..]));
-            let parsed = read(&mut input).unwrap();
+            let parsed = read(&mut input, &|_| Ok(())).unwrap();
             assert_eq!(parsed.body, b"abcdef", "split {split}");
         }
     }
@@ -529,10 +848,14 @@ mod tests {
             client.shutdown(Shutdown::Write).unwrap();
             let called = Arc::new(AtomicBool::new(false));
             let handled = Arc::clone(&called);
-            let result = one(accepted, &move |_, mut stream| {
-                handled.store(true, Ordering::Relaxed);
-                reply(&mut stream, 200, "text/plain", b"called").unwrap();
-            });
+            let result = one(
+                accepted.into(),
+                &move |_, mut stream| {
+                    handled.store(true, Ordering::Relaxed);
+                    reply(&mut stream, 200, "text/plain", b"called").unwrap();
+                },
+                &|_| Ok(()),
+            );
             assert!(!called.load(Ordering::Relaxed), "{fields}");
             assert_eq!(result.unwrap_err().name(), "InvalidRequest");
             let mut response = String::new();
@@ -555,13 +878,17 @@ mod tests {
         client
             .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
             .unwrap();
-        one(accepted, &|_, mut stream| {
-            // SAFETY: F_GETFL only inspects the flags of this live socket.
-            let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
-            assert_ne!(flags, -1);
-            assert_eq!(flags & libc::O_NONBLOCK, 0);
-            reply(&mut stream, 200, "text/plain", b"ok").unwrap();
-        })
+        one(
+            accepted.into(),
+            &|_, mut stream| {
+                // SAFETY: F_GETFL only inspects the flags of this live socket.
+                let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+                assert_ne!(flags, -1);
+                assert_eq!(flags & libc::O_NONBLOCK, 0);
+                reply(&mut stream, 200, "text/plain", b"ok").unwrap();
+            },
+            &|_| Ok(()),
+        )
         .unwrap();
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut response = String::new();

@@ -22,9 +22,7 @@ use crate::{
     error::{Error, Result, home},
     executor,
     file::{self, Directory},
-    mcp::Servers,
     media::{self, Media},
-    queue::Queue,
     session::{self, Entry, Frame, History, Record, Settings},
     turn::{self, Task},
     wire::{Effort, Wire},
@@ -37,7 +35,7 @@ use state::{Action, Meta, State};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc::TryRecvError},
+    sync::mpsc::TryRecvError,
     time::Duration,
 };
 use terminal::{Temp, Terminal, program, restore};
@@ -146,12 +144,6 @@ struct Ui<'a> {
     lost: bool,
     state: State,
     worker: Option<Worker>,
-    /// The MCP servers this session's turns started; they run until another
-    /// session opens or lh exits. After `worker`, so its thread lets go of
-    /// them first.
-    servers: Arc<Servers>,
-    /// Prompts sent while a turn runs, shared with its thread.
-    queue: Arc<Queue>,
     /// The first `open` is the startup line on stdout; later ones are notes.
     opened: bool,
     clock: Clock,
@@ -274,8 +266,6 @@ impl<'a> Ui<'a> {
             lost: false,
             state,
             worker: None,
-            servers: Arc::new(Servers::new(clock.clone())),
-            queue: Arc::new(Queue::default()),
             opened: false,
             clock,
         }
@@ -305,9 +295,10 @@ impl<'a> Ui<'a> {
         let mut term = Terminal::enter(self.colors())?;
         let sent = prompt.map_or(Ok(false), |text| self.act(Action::Send(text), &mut term));
         let result = sent.and_then(|_| self.interact(&mut term));
-        self.worker = None;
-        // A setting changed while a turn ran is kept on quit too.
+        // Transfer deferred settings while the view still has its connection;
+        // then detach without cancelling the accepted turn.
         self.settle();
+        self.worker = None;
         term.close(&mut self.state)?;
         result
     }
@@ -326,7 +317,7 @@ impl<'a> Ui<'a> {
                 term.draw(&mut self.state)?;
                 dirty = false;
             }
-            let wait = if self.worker.is_some() { 16 } else { 100 };
+            let wait = if self.working() { 16 } else { 100 };
             let Some(input) = term.keys.read(Duration::from_millis(wait))? else {
                 continue;
             };
@@ -348,24 +339,31 @@ impl<'a> Ui<'a> {
     fn act(&mut self, action: Action, term: &mut Terminal) -> Result<bool> {
         match action {
             Action::None => {}
-            Action::Send(text) => match &self.worker {
-                // A turn holds the model and the session: the prompt waits
-                // for its next pause instead of being refused.
-                Some(_) => match self.queue.push(&text) {
-                    Ok(()) => self.state.queued(&text),
+            Action::Send(text) => {
+                self.refresh();
+                let seen = self.follow.as_ref().map(|follow| follow.bytes());
+                let result = self
+                    .worker
+                    .as_mut()
+                    .ok_or(Error::new("RuntimeUnavailable"))
+                    .and_then(|worker| worker.submit(&self.cfg, &text, seen));
+                match result {
+                    Ok(true) => self.state.queued(&text),
+                    Ok(false) => {
+                        self.state.activity = Some("working");
+                        self.state.since = self.worker.as_ref().map(|worker| worker.started);
+                    }
                     Err(error) => {
                         self.state.fail(&error);
                         self.state.prompt.set(text);
+                        self.state.note(if error.name() == "RuntimeChanged" {
+                            "the turn changed; the prompt is back, send again"
+                        } else {
+                            "the prompt is back"
+                        });
                     }
-                },
-                None => match self.start(Task::Prompt(text.clone())) {
-                    Ok(()) => self.state.send(&text),
-                    Err(error) => {
-                        self.state.fail(&error);
-                        self.state.prompt.set(text);
-                    }
-                },
-            },
+                }
+            }
             Action::Run(command) => return Ok(self.run(command, false, term)),
             Action::Confirmed(command) => return Ok(self.run(command, true, term)),
             Action::Pick(name, text) => {
@@ -390,7 +388,7 @@ impl<'a> Ui<'a> {
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
         let mut command = std::process::Command::new(path);
         command.current_dir(&self.cfg.cwd).env_clear();
-        command.envs(turn::scrub(std::env::vars_os(), &[], None));
+        command.envs(turn::scrub(&self.cfg.variables, &[], None));
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
         self.state.message = "running the snippet; Ctrl-C stops it".into();
@@ -412,22 +410,19 @@ impl<'a> Ui<'a> {
             run.join().unwrap_or(Err(Error::new("SnippetFailed")))
         })
     }
+    fn working(&self) -> bool {
+        self.worker.as_ref().is_some_and(Worker::running)
+    }
     fn start(&mut self, task: Task) -> Result<()> {
         self.refresh();
         let seen = self.follow.as_ref().map(|follow| follow.bytes());
-        let worker = Worker::start(
-            self.cfg.clone(),
-            self.path.clone(),
-            self.sessions.to_owned(),
-            seen,
-            self.name.clone(),
-            task,
-            Arc::clone(&self.queue),
-            (Arc::clone(&self.servers), self.clock.clone()),
-        )?;
+        let worker = self
+            .worker
+            .as_mut()
+            .ok_or(Error::new("RuntimeUnavailable"))?;
+        worker.start(&self.cfg, task, seen)?;
         self.state.activity = Some("working");
         self.state.since = Some(worker.started);
-        self.worker = Some(worker);
         Ok(())
     }
     /// Read the config again before a turn: what it says applies at once,
@@ -455,28 +450,59 @@ impl<'a> Ui<'a> {
             worker.stop();
             self.state.activity = Some("cancelling");
         }
-        // Dropping the reply channel refuses the pending call.
+        // The explicit stop cancels execution; closing a view alone does not.
         self.state.answered();
     }
     /// Apply what the turn reported. True if anything changed.
     fn drain(&mut self, term: &mut Terminal) -> Result<bool> {
-        let Some(active) = &mut self.worker else {
-            return Ok(false);
-        };
         let mut changed = false;
         for _ in 0..64 {
-            match active.next() {
-                Ok(Message::Event(event)) => {
+            let message = match self.worker.as_mut().map(Worker::next) {
+                None => break,
+                Some(Err(TryRecvError::Empty)) => break,
+                Some(Err(TryRecvError::Disconnected)) => return Err(Error::new("WorkerFailed")),
+                Some(Ok(message)) => message,
+            };
+            match message {
+                Message::Resync(end) => {
+                    self.state.update(turn::Event::Reset);
+                    let read = self.follow.as_ref().map_or(0, |tail| tail.bytes());
+                    if self.path.exists() && end.is_some_and(|end| end > read) {
+                        self.reload();
+                    }
+                }
+                Message::Event(end, event) => {
+                    let read = self.follow.as_ref().map_or(0, |tail| tail.bytes());
+                    let record = matches!(event, turn::Event::Record(_));
+                    if end.is_some_and(|end| if record { end <= read } else { end < read }) {
+                        continue;
+                    }
+                    // Durable records at the read cutoff are already shown;
+                    // transient deltas at equality belong to the live reply
+                    // after that record and must keep streaming after attach.
                     if let turn::Event::Record(Record::Settings(settings)) = &event {
                         self.settled = Some(settings.clone());
                     }
-                    self.state.update(event)
+                    if let turn::Event::Record(Record::Frame(frame)) = &event {
+                        self.take_frame(frame);
+                    }
+                    self.state.update(event);
+                    if record {
+                        if let Some(worker) = &self.worker {
+                            worker.rendered(end);
+                        }
+                        if let (Some(tail), Some(end)) = (&mut self.follow, end) {
+                            tail.wrote(tail.bytes()..end);
+                        }
+                    }
                 }
-                Ok(Message::Approval(request, child, why, reply)) => {
+                Message::Approval(question, reply) => {
+                    let Some(active) = self.worker.as_ref() else {
+                        break;
+                    };
                     if active.stopped() {
                         continue;
                     }
-                    // Input before the first question is not an answer to it.
                     if !self.state.asking() && active.discard_input(&mut term.keys)? {
                         self.state.message = "input flood before approval".into();
                     }
@@ -484,34 +510,73 @@ impl<'a> Ui<'a> {
                         self.state.activity = Some("cancelling");
                         continue;
                     }
-                    let child = child.as_deref();
+                    self.state.ask_display(
+                        &question.tool_call_id,
+                        question.call,
+                        question.details,
+                        question.child.as_deref(),
+                        &question.why,
+                        reply,
+                        self.clock.now(),
+                    );
+                }
+                Message::Resolved(id, child) => {
+                    self.state.resolved(&id, child.as_deref(), self.clock.now())
+                }
+                Message::Returned(returned) => {
+                    let through = returned.iter().map(|entry| entry.sequence).max();
                     self.state
-                        .ask(&request, child, &why, reply, self.clock.now());
-                }
-                Ok(Message::Finished(result, seen, children)) => {
-                    self.worker = None;
-                    if let (Some(tail), Some(seen)) = (&mut self.follow, seen) {
-                        // The turn's own records were shown as it wrote
-                        // them: following goes on from where it left off.
-                        let start = tail.bytes();
-                        tail.wrote(start..seen);
+                        .returned(returned.into_iter().map(|entry| entry.text).collect());
+                    if let (Some(worker), Some(through)) = (&self.worker, through)
+                        && let Err(error) = worker.acknowledge(through)
+                    {
+                        self.state.fail(&error);
                     }
-                    self.state.finished(&result);
-                    self.state.children = children;
-                    // A turn that ended before taking them gives the prompts
-                    // back, so nothing typed is lost.
-                    self.state.returned(self.queue.take());
-                    // A setting changed while the turn ran goes in now.
+                }
+                Message::Observed(run, through) => {
+                    if let Some(worker) = &mut self.worker {
+                        worker.observe(run, through);
+                    }
+                }
+                Message::Pending(receipts, through) => {
+                    if let Some(worker) = &mut self.worker {
+                        self.state.pending(worker.pending(&receipts, through));
+                    }
+                }
+                Message::Finished(run, result, seen) => {
+                    let active = self.worker.as_ref().and_then(Worker::run);
+                    if active.is_none_or(|active| active == run) {
+                        self.state.finished(&result);
+                    }
+                    if let (Some(tail), Some(seen)) = (&mut self.follow, seen)
+                        && seen > tail.bytes()
+                    {
+                        tail.wrote(tail.bytes()..seen);
+                    }
                     self.settle();
-                    return Ok(true);
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.worker = None;
-                    return Err(Error::new("WorkerFailed"));
+                Message::Spending(snapshot) => {
+                    self.state.children = snapshot.total;
+                    let mut agents: Vec<_> = snapshot
+                        .agents
+                        .into_iter()
+                        .map(|agent| {
+                            (
+                                session::argument(Some(self.sessions), &agent.path),
+                                agent.busy,
+                            )
+                        })
+                        .collect();
+                    agents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    self.state.agents = agents;
                 }
+                Message::Failed(error) => return Err(error),
             }
             changed = true;
+        }
+        if self.working() && self.state.activity.is_none() {
+            self.state.activity = Some("working");
+            self.state.since = Some(self.clock.now());
         }
         Ok(changed)
     }
@@ -535,9 +600,9 @@ impl<'a> Ui<'a> {
                 self.choose(name, arg.as_deref().unwrap_or(""), true, confirmed)?;
             }
             ("name", arg) => self.set_name(arg.as_deref())?,
-            // The rest change the session, which a turn holds.
-            _ if self.worker.is_some() => return Err(Error::new("Busy")),
             ("new", name) => self.new_session(name)?,
+            // Mutations of the selected history still need its writer free.
+            _ if self.working() => return Err(Error::new("Busy")),
             ("compact", text) => {
                 // Like every command, not echoed: the turn shows its note.
                 self.state.begin();
@@ -585,7 +650,7 @@ impl<'a> Ui<'a> {
             return self.set_effort(value);
         }
         // The rest change the session, which a turn holds.
-        if self.worker.is_some() {
+        if name != "session" && self.working() {
             return Err(Error::new("Busy"));
         }
         match name {
@@ -713,10 +778,32 @@ impl<'a> Ui<'a> {
     /// not stop the command; the status line says why.
     fn settle(&mut self) {
         let settings = self.settings();
-        if self.worker.is_some()
-            || !self.path.exists()
-            || (self.settled.as_ref() == Some(&settings) && !self.reframe.pending())
-        {
+        if self.settled.as_ref() == Some(&settings) && !self.reframe.pending() {
+            return;
+        }
+        if self.working() {
+            // A running owner persists field-wise name/effort edits only
+            // after its accepted work and queued follow-ups release the log.
+            if self.reframe.whole || self.reframe.instructions.is_some() {
+                return;
+            }
+            let result = self
+                .worker
+                .as_ref()
+                .ok_or(Error::new("RuntimeUnavailable"))
+                .and_then(|worker| {
+                    worker.settle(self.settled.as_ref(), &settings, self.reframe.effort)
+                });
+            match result {
+                Ok(()) => {
+                    self.settled = Some(settings);
+                    self.reframe = Reframe::default();
+                }
+                Err(error) => self.state.fail(&error),
+            }
+            return;
+        }
+        if !self.path.exists() {
             return;
         }
         let (cfg, reframe) = (&self.cfg, &self.reframe);
@@ -760,7 +847,13 @@ impl<'a> Ui<'a> {
     /// last read it, and take the settings they recorded. True if anything
     /// changed. A turn of its own holds the log, so nothing else adds to it.
     fn follow(&mut self) -> bool {
-        if self.worker.is_some() {
+        if let (Some(worker), Some(tail)) = (&self.worker, &mut self.follow) {
+            let rendered = worker.seen();
+            if rendered > tail.bytes() {
+                tail.wrote(tail.bytes()..rendered);
+            }
+        }
+        if self.working() {
             return false;
         }
         // A turn another view started, whose writer died: no `Done` comes,
@@ -810,8 +903,6 @@ impl<'a> Ui<'a> {
                     self.state.note("the log changed; shown again");
                 }
                 self.state.replay(&history);
-                // Read here like the log itself; each child's is as bounded.
-                self.state.children = session::spent(&self.path, &cancel::CANCELLED);
                 self.follow = Some(follow);
                 self.lost = false;
                 if let Some(settings) = history.settings {
@@ -994,6 +1085,15 @@ impl<'a> Ui<'a> {
     /// starts here. Nothing changes on failure.
     fn open(&mut self, cfg: Config, path: PathBuf, name: Option<String>) -> Result<()> {
         let opened = self.prepare(cfg, path, name)?;
+        let worker = Worker::connect(
+            &opened.cfg,
+            &opened.path,
+            self.sessions,
+            Some(opened.follow.bytes()),
+            opened.name.as_deref(),
+            self.clock.clone(),
+        )?;
+        self.worker = Some(worker);
         self.adopt(opened);
         self.settle();
         Ok(())
@@ -1050,13 +1150,14 @@ impl<'a> Ui<'a> {
             ));
         }
         (self.reframe, self.instructions) = (Reframe::default(), None);
+        self.state.select();
         self.state.meta = meta(&cfg, self.name.as_deref(), &path, self.sessions);
         self.state.replay(&history);
-        self.state.children = session::spent(&path, &cancel::CANCELLED);
+        self.state.children = crate::usage::UsageTotal {
+            unpriced: !history.children.is_empty(),
+            ..crate::usage::UsageTotal::default()
+        };
         self.follow = Some(follow);
-        // Servers log to their session's directory and keep what they were
-        // told: the next use starts them again for this one.
-        self.servers = Arc::new(Servers::new(self.clock.clone()));
         // The first open already printed this on stdout as the startup
         // line; a later one is a note, since the UI owns the screen by then.
         if std::mem::replace(&mut self.opened, true) {
@@ -1116,11 +1217,7 @@ impl<'a> Ui<'a> {
     }
     /// Open the session with id `arg`, as typed in any case.
     fn resume(&mut self, arg: &str) -> Result<()> {
-        if !session::valid_id(arg) {
-            return Err(Error::new("InvalidArgument"));
-        }
-        let path = session::find(self.sessions, arg)
-            .ok_or_else(|| Error::new("UnknownSession").path(&self.sessions.join(arg)))?;
+        let path = session::locate(self.sessions, arg)?;
         let cfg = turn::resume(self.config_path, &path, None, false)?;
         let cfg = cfg.ok_or_else(|| Error::new("UnknownSession").path(&path))?;
         self.open(cfg, path, None)
@@ -1129,7 +1226,7 @@ impl<'a> Ui<'a> {
     /// During a turn, or before the first, only the prompt. Failures show in
     /// the status line.
     fn edit(&mut self, term: &mut Terminal) {
-        let result = if self.worker.is_some() || !self.path.exists() {
+        let result = if self.working() || !self.path.exists() {
             let text = self.state.prompt.text.clone();
             (self.edit_text(term, &text, prompt::INPUT_LIMIT)).map(|text| self.state.edited(text))
         } else {
@@ -1406,7 +1503,8 @@ mod tests {
         /// `key`, then what it showed once the turn it started is over.
         fn enter(&mut self, line: &str) -> String {
             self.key(line);
-            self.pump(|ui| ui.worker.is_none().then_some(()));
+            // The authority can go idle before its completion is rendered.
+            self.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
             self.shown()
         }
         /// The lines printed since last asked, and the status message.
@@ -1551,7 +1649,8 @@ mod tests {
         crate::test_support::write(&config, file);
         let mut b = Ui::test(&config, &sessions, Some(&path), None);
         let before = b.settings();
-        assert!(b.enter("/effort none").ends_with("InvalidEffort"));
+        let rejected = b.enter("/effort none");
+        assert!(rejected.ends_with("InvalidEffort"), "{rejected}");
         assert_eq!(b.settings(), before);
         assert!(b.enter("/effort high").starts_with("effort high"));
         let frame = log(&path).into_iter().rfind(|r| r["type"] == "frame");
@@ -1742,16 +1841,14 @@ mod tests {
         ui.press(Code::Enter);
         assert!(ui.shown().contains("four"));
         assert_eq!(ui.name.as_deref(), Some("planning"));
-        // The same profile again keeps the session, and its MCP servers;
-        // every other session gets its own.
-        let servers = Arc::downgrade(&ui.servers);
+        // Applying the same profile preserves selection. MCP lifetime now
+        // belongs to the shared authority, not an otherwise unused UI Arc.
+        let selected = ui.path.clone();
         assert_eq!(ui.enter("/profile far"), "profile far\n");
-        assert!(servers.upgrade().is_some());
+        assert_eq!(ui.path, selected);
         let back = format!("/session {c}");
         for (command, opened) in [("/new", "new session"), (back.as_str(), "session")] {
-            let servers = Arc::downgrade(&ui.servers);
             assert!(ui.enter(command).contains(opened));
-            assert!(servers.upgrade().is_none(), "{command} stops them");
         }
         ui.enter("/session planning");
         assert_eq!((&ui.path, count(&sessions)), (&third, 2));
@@ -1937,6 +2034,50 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reload_keeps_the_last_validated_config_and_resolved_prompts_in_the_runtime() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("answer"), text("summary")]);
+        let prompt = tmp.path().join("custom.txt");
+        fs::write(&prompt, "custom prompt retained exactly\n").unwrap();
+        let (config, sessions) = setup(
+            tmp.path(),
+            &peer.url,
+            json!({
+                "instructions": [prompt], "compact": [prompt], "resume": [prompt],
+                "tool_descriptions": {"shell": prompt, "mcp": prompt, "agent": prompt},
+            }),
+        );
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        let expected_shell = turn::frame(&ui.cfg, &[]).tools[0]["description"].clone();
+        fs::remove_file(&config).unwrap();
+        fs::remove_file(&prompt).unwrap();
+        let shown = ui.enter("one");
+        assert!(shown.contains("config not read, the last stays"), "{shown}");
+        assert!(shown.contains("answer"), "{shown}");
+        let shown = ui.enter("/compact");
+        assert!(shown.contains("summary"), "{shown}");
+        assert!(!shown.contains("RemoteTurnFailed"), "{shown}");
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let request: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(
+                request["messages"][0]["content"],
+                "custom prompt retained exactly"
+            );
+            assert_eq!(
+                request["tools"][0]["function"]["description"],
+                expected_shell
+            );
+        }
+        let request: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap()["content"],
+            "custom prompt retained exactly\n"
+        );
+    }
+
+    #[test]
     fn a_session_whose_profile_is_gone_opens_unchanged() {
         let tmp = tempdir();
         let peer = Peer::start(vec![text("a")]);
@@ -2093,7 +2234,7 @@ mod tests {
             !ui.act(Action::Cancel, &mut terminal::tests::quiet())
                 .unwrap()
         );
-        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         assert!(ui.shown().contains("returned 1 queued prompt"));
         assert_eq!(ui.state.prompt.text, "fourth");
         drop(go);
@@ -2218,7 +2359,7 @@ mod tests {
         ui.pump(|_| arrivals.try_recv().ok());
         ui.key("continue explicitly\nkeep the second line");
         go.send(()).unwrap();
-        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         assert!(ui.state.activity.is_none());
         let requests = peer.finish();
         assert_eq!(requests.len(), 3);
@@ -2254,7 +2395,7 @@ mod tests {
         ui.pump(|_| arrivals.try_recv().ok());
         ui.key("queued work\nsecond line");
         go.send(()).unwrap();
-        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         assert!(ui.state.activity.is_none());
         let requests = peer.finish();
         assert_eq!(requests.len(), 3);
@@ -2298,7 +2439,7 @@ mod tests {
         ui.key("undelivered\nfull text");
         ui.act(Action::Cancel, &mut terminal::tests::quiet())
             .unwrap();
-        ui.pump(|ui| ui.worker.is_none().then_some(()));
+        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         assert_eq!(ui.state.prompt.text, "undelivered\nfull text");
         assert!(ui.state.activity.is_none());
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
@@ -2338,8 +2479,11 @@ mod tests {
         let shown = a.enter("four");
         assert!(shown.contains("the prompt is back") && shown.contains("SessionChanged"));
         assert_eq!(a.state.prompt.text, "four");
-        assert!(a.follow());
-        assert!(a.shown().contains("› three\n\nthird\n"));
+        // A runtime resync may already have shown the new history while
+        // reporting refusal. Otherwise the ordinary tail reader supplies it.
+        a.follow();
+        let followed = a.shown();
+        assert_eq!((shown + &followed).matches("› three\n\nthird\n").count(), 1);
         assert!(a.enter("four").contains("fourth"));
         // Settings this view cannot take are noted, and its own kept.
         let mut taken = a.settings();
@@ -2366,7 +2510,13 @@ mod tests {
         // An edit of its own is not shown again; another view says so.
         a.enter("/rewind 1");
         assert!(!a.follow());
-        assert!(b.follow());
+        // This otherwise-undrained view can still have the old run cached
+        // behind its bounded display channel. Apply its notices before
+        // asserting the idle tail-reader's edit observation.
+        b.pump(|ui| {
+            ui.follow();
+            (!ui.working()).then_some(())
+        });
         assert!(b.shown().contains("edited"));
         // A log that no longer goes on from what was read is shown again.
         let log = path.join("conversation.jsonl");

@@ -1745,48 +1745,149 @@ fn broken_required_output_is_not_success() {
     assert!(!child.wait().unwrap().success());
 }
 
+/// These cancellation fixtures own a CLI child and its isolated authority.
+/// Reap the child on every path; a panic must not leave accepted work behind.
+struct RunningScript {
+    child: std::process::Child,
+    root: std::path::PathBuf,
+}
+impl Drop for RunningScript {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            let socket = self.root.join("state/lh/runtime.sock");
+            crate::phone::stop_runtime(&socket, libc::SIGTERM);
+            if !support::until(|| !socket.exists()) {
+                crate::phone::stop_runtime(&socket, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[test]
 fn unread_stdout_pipe_does_not_prevent_cancellation() {
-    use std::{io::Write, net::TcpListener, process::Stdio, sync::mpsc, thread, time::Duration};
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (received, receipt) = mpsc::channel();
-    let serving = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        socket
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        support::read_request(&mut socket);
-        received.send(()).unwrap();
-        let chunk = json!({"choices":[{"index":0,"delta":{"content":"x".repeat(64*1024)},"finish_reason":null}]});
-        let body = events(&vec![chunk; 8]) + &chat(None);
-        let _ = socket.write_all(&response(&body));
-    });
+    use std::{
+        io::{ErrorKind, Read, Write},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        process::Stdio,
+        sync::mpsc,
+    };
     let tmp = support::tempdir();
+    let (flooded, flooding) = mpsc::channel();
+    // Keep an extra request slot: cancellation must not retry or duplicate
+    // the inference. The clone keeps the first response open in this thread.
+    let peer = Peer::serve(2, move |index, socket| {
+        assert_eq!(index, 0, "cancellation started another provider request");
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":"x".repeat(64*1024)},"finish_reason":null}]});
+        let body = events(&vec![chunk; 8]);
+        // No finish reason, [DONE], or complete HTTP body: accepted work
+        // cannot legitimately finish before the explicit cancellation.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() + 1
+        );
+        socket.write_all(head.as_bytes()).unwrap();
+        socket.write_all(body.as_bytes()).unwrap();
+        flooded.send(socket.try_clone().unwrap()).unwrap();
+    });
     configure(
         tmp.path(),
-        json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true}),
+        json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true}),
     );
-    let mut child = lh(tmp.path())
-        .args(turn("config", "./session", "fixture"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    receipt.recv_timeout(support::HANG).unwrap();
-    // Receipt-gated: work is active. Deliberately never drain the output pipe.
-    thread::sleep(Duration::from_millis(100));
+    let mut descriptors = [-1; 2];
+    // SAFETY: pipe initializes two descriptor slots on success.
+    assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+    // SAFETY: successful pipe returned two new, separately owned descriptors.
+    let (reader, writer) = unsafe {
+        (
+            OwnedFd::from_raw_fd(descriptors[0]),
+            OwnedFd::from_raw_fd(descriptors[1]),
+        )
+    };
+    for descriptor in [&reader, &writer] {
+        // SAFETY: each descriptor is owned above. Only the child's explicitly
+        // duplicated stdout may survive exec, not these fixture copies.
+        let protected =
+            unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(protected, 0);
+    }
+    let mut child = RunningScript {
+        child: lh(tmp.path())
+            .args(turn("config", "./session", "fixture"))
+            .stdout(Stdio::from(writer.try_clone().unwrap()))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+        root: tmp.path().into(),
+    };
+    let mut socket = flooding.recv_timeout(support::HANG).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    // The complete request and the flood were observed by the provider.
+    // Never read stdout: poll its spare writer until the pipe really exerts
+    // backpressure, without guessing its capacity or sleeping for readiness.
+    let mut writable = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    assert!(
+        support::until(|| {
+            assert!(
+                child.child.try_wait().unwrap().is_none(),
+                "script exited before cancellation"
+            );
+            // SAFETY: one writable pollfd for the still-owned stdout pipe.
+            let ready = unsafe { libc::poll(&mut writable, 1, 0) };
+            if ready < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                return false;
+            }
+            assert!(
+                ready >= 0,
+                "stdout poll failed: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                writable.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL),
+                0
+            );
+            ready == 0
+        }),
+        "stdout never reached backpressure"
+    );
     // SAFETY: only this exact, unreaped fixture child is signaled.
-    let signaled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let signaled = unsafe { libc::kill(child.child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(signaled, 0);
-    let code = exited(&mut child);
-    drop(child.stdout.take());
-    serving.join().unwrap();
+    let code = exited(&mut child.child);
+    assert!(
+        support::until(|| match socket.read(&mut [0; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                false,
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => true,
+            Err(error) => panic!("provider closure: {error}"),
+        }),
+        "cancellation did not close the incomplete provider stream"
+    );
+    drop((reader, writer));
     assert_eq!(code, Some(130));
     assert!(logged(tmp.path()).contains("Cancelled"));
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    assert_eq!(
+        log.iter()
+            .filter(|record| record["type"] == "started")
+            .count(),
+        1
+    );
+    let done: Vec<_> = log
+        .iter()
+        .filter(|record| record["type"] == "done")
+        .collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["error"], "Cancelled");
+    assert_eq!(peer.stop().len(), 1);
 }
 
 fn run_in(path: &Path) -> std::process::Output {
@@ -3841,7 +3942,7 @@ fn a_scripted_run_resumes_a_session_by_id() {
     // A session under the sessions root, named as the UI would. The first
     // turn opens it by its directory, the way `/new` does.
     let sessions = tmp.path().join("state/lh/sessions");
-    fs::create_dir_all(&sessions).unwrap();
+    lh::file::create_dir(&sessions).unwrap();
     let id = "a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY";
     let first = support::output(lh(tmp.path()).args([
         "run",
@@ -3909,7 +4010,7 @@ fn a_session_id_is_found_as_typed_and_a_home_path_expands() {
     );
     // A new session's id is 8 characters. The first run creates it by path.
     let sessions = tmp.path().join("state/lh/sessions");
-    fs::create_dir_all(&sessions).unwrap();
+    lh::file::create_dir(&sessions).unwrap();
     let id = "k7m2x9qd";
     let first = support::output(lh(tmp.path()).args([
         "run",
@@ -4645,7 +4746,7 @@ fn a_run_that_needs_an_approval_lets_its_children_finish() {
 }
 
 #[test]
-fn a_hangup_stops_the_parent_and_its_children() {
+fn a_hangup_detaches_until_a_terminal_cancels_the_parent_and_its_children() {
     stopped_by(libc::SIGHUP);
 }
 
@@ -4654,8 +4755,8 @@ fn an_interrupt_stops_the_parent_and_its_children() {
     stopped_by(libc::SIGINT);
 }
 
-/// Sends `signal` to a run whose child's command outlives it: the run exits
-/// 130, and neither the command nor either turn survives.
+/// An interrupt cancels the linked tree; a hangup only detaches the caller.
+/// After an explicit cancellation, neither the command nor either turn survives.
 fn stopped_by(signal: libc::c_int) {
     let tmp = support::tempdir();
     let start = json!({"name":"w","profile":"worker","prompt":"look"});
@@ -4666,7 +4767,10 @@ fn stopped_by(signal: libc::c_int) {
     let wait = "sh -c 'printf $$ > grandchild; exec sleep 60'";
     let worker = Peer::start(vec![response(&chat(Some(json!([call(0, "wait", wait)]))))]);
     team(tmp.path(), (&lead, &worker), (json!({}), json!({})));
-    let mut parent = spawned(tmp.path(), "delegate");
+    let mut parent = RunningScript {
+        child: spawned(tmp.path(), "delegate"),
+        root: tmp.path().into(),
+    };
     let deadline = std::time::Instant::now() + support::HANG;
     let pid = loop {
         let text = fs::read_to_string(tmp.path().join("grandchild")).unwrap_or_default();
@@ -4681,9 +4785,46 @@ fn stopped_by(signal: libc::c_int) {
     };
     // A closed terminal or killed tmux pane hangs up; Ctrl-C interrupts.
     // SAFETY: the test owns this exact unreaped child PID.
-    let sent = unsafe { libc::kill(parent.id() as libc::pid_t, signal) };
+    let sent = unsafe { libc::kill(parent.child.id() as libc::pid_t, signal) };
     assert_eq!(sent, 0);
-    assert_eq!(exited(&mut parent), Some(130));
+    assert_eq!(exited(&mut parent.child), Some(130));
+    if signal == libc::SIGHUP {
+        // The caller exited, but its accepted tree must still be live and
+        // pending. HUP is neither permission nor cancellation.
+        // SAFETY: signal 0 only probes the command PID reported by this fixture.
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, 0, "hangup stopped accepted work");
+        for log in ["session", "session/agents/w"] {
+            let active = records(&tmp.path().join(log).join("conversation.jsonl"));
+            assert!(
+                active.iter().any(|record| record["type"] == "started"),
+                "{log}"
+            );
+            assert!(
+                !active.iter().any(|record| record["type"] == "done"),
+                "hangup ended {log}"
+            );
+        }
+        let config = tmp.path().join("config");
+        let session = tmp.path().join("session");
+        let mut terminal = crate::tui::Pty::start(
+            tmp.path(),
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--session",
+                session.to_str().unwrap(),
+            ],
+        );
+        terminal.until("ctrl-c cancels");
+        // SAFETY: signal 0 only probes the same fixture command, after the
+        // new real view has attached to this exact still-running session.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        terminal.send(b"\x03");
+        terminal.until("cancelled · ");
+        terminal.idle();
+        terminal.quit();
+    }
     assert!(gone(pid), "the grandchild's command outlived the tree");
     // Each log ends its turn.
     for log in ["session", "session/agents/w"] {

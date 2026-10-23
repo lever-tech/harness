@@ -18,6 +18,7 @@ use body::{Body, Head, token};
 use proxy::Proxies;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
+    ffi::OsString,
     io::{self, BufReader, Read, Write},
     path::Path,
     sync::{Arc, OnceLock},
@@ -80,8 +81,18 @@ impl Client {
     /// Trusts only `ca` when given, else the system's roots. Proxies come
     /// from the environment only with `proxy_env`.
     pub fn new(ca: Option<&Path>, proxy_env: bool, clock: Clock) -> Result<Self> {
+        let variables: Vec<_> = std::env::vars_os().collect();
+        Self::with_environment(ca, proxy_env, &variables, clock)
+    }
+    /// Like `new`, but proxy selection uses only the supplied variables.
+    pub fn with_environment(
+        ca: Option<&Path>,
+        proxy_env: bool,
+        variables: &[(OsString, OsString)],
+        clock: Clock,
+    ) -> Result<Self> {
         let proxies = match proxy_env {
-            true => Proxies::from_env()?,
+            true => Proxies::from_environment(variables)?,
             false => Proxies::default(),
         };
         Self::with(ca, proxies, clock)
@@ -391,6 +402,30 @@ mod tests {
             "{head}"
         );
         assert!(head.contains("host: origin.invalid:81\r\n"));
+    }
+
+    #[test]
+    fn explicit_environment_selects_the_proxy_and_disabled_proxies_ignore_it() {
+        let proxy = Peer::start(vec![response("submitting proxy")]);
+        let variables = vec![("http_proxy".into(), proxy.url.clone().into())];
+        let client = Client::with_environment(None, true, &variables, Clock::test(None)).unwrap();
+        let flag = Flag::new(false);
+        let reply = client.post("http://origin.invalid/model", Request::default(), &flag);
+        assert_eq!(reply.unwrap().body().unwrap(), b"submitting proxy");
+        assert!(
+            proxy.finish()[0]
+                .head
+                .starts_with("POST http://origin.invalid/model HTTP/1.1\r\n")
+        );
+
+        let invalid = vec![("http_proxy".into(), "socks5://not-supported".into())];
+        let error = Client::with_environment(None, true, &invalid, Clock::test(None));
+        assert_eq!(error.err().unwrap().name(), "InvalidProxy");
+        let direct = Client::with_environment(None, false, &invalid, Clock::test(None)).unwrap();
+        let url = Url::parse("http://origin.invalid/").unwrap();
+        assert!(direct.proxies.get(&url).is_none());
+        let empty = Client::with_environment(None, true, &[], Clock::test(None)).unwrap();
+        assert!(empty.proxies.get(&url).is_none());
     }
 
     #[test]

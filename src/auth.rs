@@ -6,28 +6,9 @@ use crate::{
     cancel::Flag,
     clock::Clock,
     error::{Error, Result},
-    executor,
+    executor::{self, Variables},
 };
-use std::{
-    ffi::OsStr,
-    path::Path,
-    process::Command,
-    sync::{Mutex, PoisonError},
-    time::Duration,
-};
-
-/// Every key a key command printed in this process, whichever profile's,
-/// that some variable of lh's own holds: no command or server lh starts sees
-/// one, so a child's key never reaches its parent's commands, nor the other
-/// way. Only lh's own variables are passed on, and lh never changes them, so
-/// a key no variable holds needs no memory.
-static FETCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Whether `value` is a key this process fetched.
-pub fn fetched(value: &OsStr) -> bool {
-    let keys = FETCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    keys.iter().any(|key| value == key.as_str())
-}
+use std::{path::Path, process::Command, time::Duration};
 
 /// A bearer token: printable ASCII without spaces, at most 8 KiB.
 pub fn token(value: &str) -> Result<()> {
@@ -50,18 +31,99 @@ pub fn command_key(
     flag: &Flag,
     clock: &Clock,
 ) -> Result<String> {
+    let variables = Variables::new(std::env::vars_os().collect());
+    command_key_with_environment(command, cwd, &variables, timeout, flag, clock)
+}
+/// Like `command_key`, with only the supplied host variables. Held key
+/// values are remembered only in this context, shared by delegated children;
+/// no registry or fetched-key state crosses a process boundary.
+pub fn command_key_with_environment(
+    command: &str,
+    cwd: &Path,
+    variables: &Variables,
+    timeout: Duration,
+    flag: &Flag,
+    clock: &Clock,
+) -> Result<String> {
     let mut shell = Command::new("/bin/sh");
-    shell.arg("-c").arg(command).current_dir(cwd);
+    shell
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(variables.iter().cloned());
     shell.env_remove("BASH_ENV").env_remove("ENV");
     let failed = "ApiKeyCommandFailed";
     let bytes = executor::output(shell, (8193, timeout), failed, flag, clock)?;
     let key = String::from_utf8(bytes).map_err(|_| Error::new(failed))?;
     let key = key.strip_suffix('\n').unwrap_or(&key);
     token(key)?;
-    let held = std::env::vars_os().any(|(_, value)| value == key);
-    let mut keys = FETCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    if held && !keys.iter().any(|known| known == key) {
-        keys.push(key.to_owned());
-    }
+    variables.remember(key);
     Ok(key.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::tempdir;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn supplied_key_environment_controls_execution_and_exact_value_redaction() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let key = "synthetic-supplied-environment-key";
+        let variables = Variables::new(vec![
+            ("HOME".into(), tmp.path().into()),
+            ("XDG_CONFIG_HOME".into(), tmp.path().into()),
+            ("XDG_STATE_HOME".into(), tmp.path().into()),
+            ("XDG_CACHE_HOME".into(), tmp.path().into()),
+            ("PATH".into(), "/submitting/bin".into()),
+            ("VIRTUAL_ENV".into(), "/submitting/venv".into()),
+            ("SSH_AUTH_SOCK".into(), "/submitting/agent".into()),
+            ("LH_TEST_TOKEN".into(), key.into()),
+            ("BASH_ENV".into(), "/must/not/source".into()),
+            ("ENV".into(), "/must/not/source".into()),
+            ("UNRELATED_HOLDER".into(), key.into()),
+        ]);
+        let command = r#"[ "$PATH" = /submitting/bin ] &&
+            [ "$VIRTUAL_ENV" = /submitting/venv ] &&
+            [ "$SSH_AUTH_SOCK" = /submitting/agent ] &&
+            [ "$PWD" = "$HOME" ] &&
+            [ -z "${BASH_ENV+x}${ENV+x}" ] &&
+            printf '%s\n' "$LH_TEST_TOKEN""#;
+        let flag = Flag::new(false);
+        let clock = Clock::test(None);
+        let value = command_key_with_environment(
+            command,
+            tmp.path(),
+            &variables,
+            Duration::from_secs(60),
+            &flag,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(value, key);
+        assert!(variables.fetched(OsStr::new(key)));
+        assert!(!variables.fetched(OsStr::new("synthetic-supplied-environment-key-extra")));
+        let scrubbed = crate::turn::scrub(&variables, &["UNRELATED_HOLDER".into()], None);
+        assert!(!scrubbed.iter().any(|(_, value)| value == key));
+
+        // A fetched value no supplied variable holds needs no retained memory.
+        let unheld = "synthetic-unheld-command-key";
+        let value = command_key_with_environment(
+            &format!("printf '%s' {unheld}"),
+            tmp.path(),
+            &variables,
+            Duration::from_secs(60),
+            &flag,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(value, unheld);
+        assert!(!variables.fetched(OsStr::new(unheld)));
+    }
 }

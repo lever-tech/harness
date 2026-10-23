@@ -235,7 +235,16 @@ impl State {
             // command's effect on its status line, and asks through its own
             // channel.
             Event::Note { content } => self.note(&content),
-            Event::Approval { .. } => {}
+            Event::Approval { .. }
+            | Event::Control { .. }
+            | Event::Resolved { .. }
+            | Event::Returned { .. } => {}
+            Event::Reset => {
+                self.flush();
+                self.streamed = false;
+                self.calls.clear();
+                self.answered();
+            }
             Event::Warning { content } => self.message = safe(&content),
             Event::Dropped => {
                 self.flush();
@@ -296,7 +305,6 @@ impl State {
                 let prompt = message.role == Role::User && message.prompt.is_some();
                 if live && message.typed() {
                     let text = message.content.as_deref().unwrap_or("");
-                    self.sent.take_if(|sent| sent == text);
                     self.entered(text);
                 } else if !(live && prompt) {
                     // Live, a compaction says so itself; a resume prompt is
@@ -319,7 +327,9 @@ impl State {
             } => {
                 self.flush();
                 self.end(outcome, error.as_deref(), ms);
-                if let Some(detail) = detail.filter(|_| !live) {
+                // The shared owner sends typed failure details in Done;
+                // there is no in-process Error with facts to print later.
+                if let Some(detail) = detail {
                     self.note(&detail);
                 }
             }

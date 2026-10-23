@@ -12,7 +12,8 @@ use std::{
 };
 use support::{Peer, events, response, write};
 
-struct Pty {
+pub(super) struct Pty {
+    root: std::path::PathBuf,
     master: File,
     /// Held so the terminal outlives the child and stays readable.
     _slave: File,
@@ -23,7 +24,7 @@ struct Pty {
     mark: usize,
 }
 impl Pty {
-    fn start(root: &Path, args: &[&str]) -> Self {
+    pub(super) fn start(root: &Path, args: &[&str]) -> Self {
         Self::with_env(root, args, &[])
     }
     /// `start`, with `env` added to lh's environment.
@@ -104,6 +105,7 @@ impl Pty {
         }
         let child = command.spawn().unwrap();
         Self {
+            root: root.to_owned(),
             master,
             _slave: slave,
             child,
@@ -112,10 +114,10 @@ impl Pty {
             mark: 0,
         }
     }
-    fn send(&mut self, input: &[u8]) {
+    pub(super) fn send(&mut self, input: &[u8]) {
         self.master.write_all(input).unwrap();
     }
-    fn read(&mut self) {
+    pub(super) fn read(&mut self) {
         let mut bytes = [0; 65536];
         loop {
             match self.master.read(&mut bytes) {
@@ -129,7 +131,7 @@ impl Pty {
         }
     }
     /// Wait for `text` after the last match and move past it.
-    fn until(&mut self, text: &str) {
+    pub(super) fn until(&mut self, text: &str) {
         let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
@@ -146,7 +148,7 @@ impl Pty {
         }
     }
     /// Wait until the latest complete redraw shows no running turn.
-    fn idle(&mut self) {
+    pub(super) fn idle(&mut self) {
         let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
@@ -171,7 +173,7 @@ impl Pty {
         self.idle();
     }
     /// Quit with Ctrl-D and check the terminal is restored.
-    fn quit(&mut self) {
+    pub(super) fn quit(&mut self) {
         self.send(b"\x04");
         self.finish(0);
     }
@@ -219,6 +221,11 @@ impl Pty {
 }
 impl Drop for Pty {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A failed fixture must not orphan an authority paused for an
+            // approval. Normal quit/detach deliberately does not stop it.
+            super::phone::stop_runtime(&self.root.join("state/lh/runtime.sock"), libc::SIGTERM);
+        }
         let _ = self.child.kill();
         // A process exits only once its terminal output is read.
         let deadline = Instant::now() + support::HANG;
@@ -446,8 +453,8 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
 }
 
 #[test]
-fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
-    for action in ["ctrl-c", "esc", "exit", "signal", "hangup"] {
+fn explicit_cancel_closes_approval_batch_but_view_loss_requires_reattach_and_cancel() {
+    for action in ["ctrl-c", "esc", "exit", "terminate", "hangup"] {
         let tmp = support::tempdir();
         let peer = Peer::start(vec![batch(&[
             ("one", "touch never"),
@@ -483,6 +490,38 @@ fn cancel_or_exit_while_awaiting_approval_never_executes_and_closes_batch() {
                 assert_eq!(result, 0);
                 tui.finish(130);
             }
+        }
+        if matches!(action, "exit" | "terminate" | "hangup") {
+            assert!(!tmp.path().join("never").exists());
+            assert!(!tmp.path().join("later").exists());
+            assert!(!path.join("tool-0.bin").exists());
+            // Losing the view is neither cancellation nor permission. The
+            // accepted turn must still expose the same first approval to a
+            // new real view, without policies/results fabricated on exit.
+            let waiting = log(&path);
+            assert!(
+                !waiting.iter().any(|record| record["type"] == "done"),
+                "view loss ended accepted work: {action}"
+            );
+            assert!(
+                !waiting.iter().any(|record| record["type"] == "policy"),
+                "view loss answered an approval: {action}"
+            );
+            assert!(
+                statuses(&waiting).is_empty(),
+                "view loss closed the batch: {action}"
+            );
+            assert!(path.is_absolute());
+            let mut reattached = Pty::start(tmp.path(), &["--session", path.to_str().unwrap()]);
+            reattached.until(&ready());
+            reattached.until("? touch never");
+            reattached.until("y runs it once");
+            assert!(!tmp.path().join("never").exists());
+            assert!(!tmp.path().join("later").exists());
+            reattached.send(b"\x03");
+            reattached.until("cancelled · ");
+            reattached.idle();
+            reattached.quit();
         }
         assert!(!tmp.path().join("never").exists());
         assert!(!tmp.path().join("later").exists());
@@ -594,27 +633,87 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
 
 #[test]
 fn a_turn_goes_on_while_the_editor_has_the_terminal() {
+    if !Path::new("/bin/sh").is_file() {
+        eprintln!("skipping editor concurrency fixture: /bin/sh is missing");
+        return;
+    }
     let tmp = support::tempdir();
     let many: Vec<_> = (0..12).map(|n| (format!("c{n}"), "true")).collect();
     let many: Vec<_> = many.iter().map(|(id, c)| (id.as_str(), *c)).collect();
+    // A newline releases a known running command; no EOF or pending-row
+    // timing assumption decides whether execution reached its gate.
+    let command = "sh -c 'printf entered > tool-entered; IFS= read -r message < gate; printf received > tool-finished'";
     let peer = Peer::start(vec![
-        batch(&[("one", "cat gate")]),
+        batch(&[("one", command)]),
         batch(&many),
         chat(None, "final words"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     gate(tmp.path());
-    // The editor lets the command finish, then waits for the turn's last
-    // reply in the log: more events than the UI's channel holds.
-    let editor = "printf '' > \"$HOME/gate\"\nfor i in $(seq 200); do\n\
-        grep -rqs 'final w''ords' \"$HOME/state\" && { printf waited > \"$1\"; exit 0; }\n\
-        sleep 0.05\ndone\nprintf stalled > \"$1\"\n";
-    fs::write(tmp.path().join("editor.sh"), editor).unwrap();
+    let editor_gate =
+        std::ffi::CString::new(tmp.path().join("editor-gate").into_os_string().into_vec()).unwrap();
+    // SAFETY: one valid owned fixture pathname and a plain private mode.
+    let created = unsafe { libc::mkfifo(editor_gate.as_ptr(), 0o600) };
+    assert_eq!(created, 0);
+    fs::write(
+        tmp.path().join("editor.sh"),
+        r#"printf 'go\n' > "$HOME/gate"
+printf entered > "$HOME/editor-entered"
+IFS= read -r release < "$HOME/editor-gate"
+printf waited > "$1"
+"#,
+    )
+    .unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
+    use std::os::unix::fs::OpenOptionsExt;
+    struct Release(File);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.0.write_all(b"cleanup\n");
+        }
+    }
+    let mut release = Release(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(tmp.path().join("editor-gate"))
+            .unwrap(),
+    );
     tui.send(b"first\r");
-    tui.until("$ cat gate");
+    assert!(
+        support::until(|| {
+            tui.read();
+            tmp.path().join("tool-entered").is_file()
+        }),
+        "tool never reached its gate"
+    );
+    let session = session_path(tmp.path());
     tui.send(b"\x07");
+    assert!(
+        support::until(|| {
+            tui.read();
+            tmp.path().join("editor-entered").is_file()
+        }),
+        "editor never released the tool"
+    );
+    // Keep the editor lent while the authority publishes more events than
+    // the view's bounded display channel. Only the durable final reply is
+    // the completion barrier, not an elapsed-time sleep or recursive grep.
+    assert!(
+        support::until(|| {
+            tui.read();
+            fs::read_to_string(session.join("conversation.jsonl"))
+                .is_ok_and(|log| log.contains("final words"))
+        }),
+        "work stopped behind the lent editor"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("tool-finished")).unwrap(),
+        b"received"
+    );
+    release.0.write_all(b"return\n").unwrap();
     tui.until("final words");
     tui.until("› waited");
     tui.idle();
@@ -742,20 +841,116 @@ fn ctrl_g_edits_the_whole_conversation() {
 
 #[test]
 fn a_name_given_while_a_call_runs_survives_quitting_then() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !shared::shell_available() {
+        return;
+    }
+    // Two reads distinguish a post-disconnect liveness probe from the final
+    // release. Open the FIFO before publishing readiness so neither token can
+    // disappear before the shell has its own reader.
+    let command = "exec 3< gate; printf started > call-started; \
+        IFS= read -r token <&3; printf live > call-live; \
+        IFS= read -r token <&3; printf finished > call-finished";
     let tmp = support::tempdir();
-    let peer = Peer::start(vec![batch(&[("one", "cat gate")])]);
-    configure(tmp.path(), &format!("{}/model", peer.url));
+    let provider = shared::Provider::start(vec![
+        batch(&[("one", command)]),
+        chat(None, "renamed work finished after quitting"),
+    ]);
+    configure(tmp.path(), &provider.url());
+    rules(tmp.path(), json!({"shell":{(command):"allow"}}));
     gate(tmp.path());
+    struct Release {
+        pipe: File,
+        root: std::path::PathBuf,
+        dispatched: bool,
+    }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if self.dispatched {
+                let _ = self.pipe.write_all(b"cleanup\ncleanup\n");
+                // Keep the writer alive until a dispatched shell can open its
+                // reader and consume both tokens, including on an early panic.
+                let _ = support::until(|| self.root.join("call-finished").is_file());
+            }
+        }
+    }
+    let mut release = Release {
+        pipe: fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(tmp.path().join("gate"))
+            .unwrap(),
+        root: tmp.path().into(),
+        dispatched: false,
+    };
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.send(b"run it\r");
-    tui.until("$ cat gate");
+    provider.arrived(0, &mut [&mut tui]);
+    release.dispatched = true;
+    provider.reply();
+    assert!(support::until(|| tmp.path().join("call-started").is_file()));
+    let session = session_path(tmp.path());
     tui.send(b"/name during\r");
-    tui.until("name during");
-    // Quitting stops the call; the name still goes in.
+    tui.until(&format!("\x1b]2;{NAME} · during\x07"));
     tui.quit();
-    assert_eq!(settings(&session_path(tmp.path()))["name"], "during");
-    peer.finish();
+
+    // A positive handshake after the only view exited proves the shell still
+    // runs; absence of a Done record alone would not establish liveness.
+    release.pipe.write_all(b"probe\n").unwrap();
+    assert!(support::until(|| tmp.path().join("call-live").is_file()));
+    assert!(!tmp.path().join("call-finished").exists());
+    let active = log(&session);
+    assert_eq!(active.iter().filter(|r| r["type"] == "started").count(), 1);
+    assert!(!active.iter().any(|r| r["type"] == "done"));
+    release.pipe.write_all(b"finish\n").unwrap();
+    assert!(support::until(|| tmp
+        .path()
+        .join("call-finished")
+        .is_file()));
+    release.dispatched = false;
+    provider.arrived(1, &mut []);
+    provider.reply();
+    assert!(
+        support::until(|| {
+            let text = fs::read_to_string(session.join("conversation.jsonl")).unwrap();
+            let records: Vec<Value> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            records
+                .iter()
+                .any(|r| r["type"] == "done" && r["outcome"] == "completed")
+                && records
+                    .iter()
+                    .rev()
+                    .find(|r| r["type"] == "settings")
+                    .is_some_and(|r| r["name"] == "during")
+        }),
+        "the detached turn must complete and persist its accepted rename"
+    );
+    assert_eq!(settings(&session)["name"], "during");
+    let records = log(&session);
+    let done: Vec<_> = records.iter().filter(|r| r["type"] == "done").collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["outcome"], "completed");
+    assert!(done[0]["error"].is_null());
+    assert_eq!(statuses(&records), [(Some("exited"), None)]);
+    let requests = provider.finish();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let prompts: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, ["run it"], "renaming must not start inference");
+    }
 }
 
 /// NO_COLOR turns every color the terminal's own: the startup line sets none.
@@ -905,3 +1100,9 @@ fn the_effort_used_last_returns_on_the_next_start() {
     head(&[], "first high").quit();
     peer.finish();
 }
+
+#[path = "shared.rs"]
+mod shared;
+
+#[path = "scripted.rs"]
+mod scripted;

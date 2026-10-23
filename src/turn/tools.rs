@@ -8,7 +8,7 @@ use crate::{
         Skip, Status, Tool, ToolResult,
     },
     error::{Error, Result},
-    executor::{self, Input, Run, ShellCall},
+    executor::{self, Input, Run, ShellCall, Variables},
     file::Open,
     mcp::{self, Failure, Launch},
     media::{self, Media},
@@ -356,12 +356,11 @@ impl Turn<'_, '_> {
     /// How server `call.server` starts: in the commands' directory, with
     /// their environment, less lh's own variables, plus the ones it names.
     fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
-        let vars = std::env::vars_os();
         Launch {
             program: &call.program,
             args: &call.args,
             cwd: &self.cwd,
-            environment: scrub(vars, &call.env, self.key.as_deref()),
+            environment: scrub(&self.cfg.variables, &call.env, self.key.as_deref()),
             logs: Some(&self.session.dir),
         }
     }
@@ -548,10 +547,10 @@ impl Turn<'_, '_> {
         };
         Ok(Err(why))
     }
-    /// What commands run with: lh's environment, scrubbed now, so a key
+    /// What commands run with: the submitting environment, scrubbed now, so a key
     /// a child fetched since is gone too.
     fn variables(&self) -> Vec<(OsString, OsString)> {
-        scrub(std::env::vars_os(), &[], self.key.as_deref())
+        scrub(&self.cfg.variables, &[], self.key.as_deref())
     }
     /// The next artifact's name if its file exists.
     pub(super) fn claim_artifact(&self) -> Option<String> {
@@ -630,13 +629,13 @@ const STRIPPED: &[&str] = &[
 ];
 
 /// `vars` without the variables a tool never sees, except those named in
-/// `pass`, and without any whose value is `key` or a key this process
-/// fetched, named or not. A command's environment is this with nothing
-/// passed: no `*_API_KEY`, proxy, credential agent, or shell startup file.
+/// `pass`, and without any whose value is `key` or a key fetched with this
+/// environment context, named or not. A command gets this with nothing passed:
+/// no `*_API_KEY`, proxy, credential agent, or shell startup file.
 /// Only these names go: a command can still read the user's files. An MCP
 /// server's environment is this, with its own `env` as `pass`.
 pub(crate) fn scrub(
-    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    vars: &Variables,
     pass: &[String],
     key: Option<&str>,
 ) -> Vec<(OsString, OsString)> {
@@ -647,12 +646,13 @@ pub(crate) fn scrub(
             || (STRIPPED.iter()).any(|stripped| upper == *stripped);
         stripped && !pass.iter().any(|passed| passed == name)
     };
-    (vars.into_iter())
+    (vars.iter())
         .filter(|(name, value)| {
             !name.to_str().is_some_and(strip)
                 && key.is_none_or(|key| value != key)
-                && !crate::auth::fetched(value)
+                && !vars.fetched(value)
         })
+        .cloned()
         .collect()
 }
 
@@ -662,12 +662,171 @@ mod tests {
 
     /// The variables a command gets when the harness holds `name=value`.
     fn with_var(name: &str, value: &str, key: Option<&str>) -> Vec<(OsString, OsString)> {
-        let vars = [("PATH".into(), "/bin".into()), (name.into(), value.into())];
-        scrub(vars, &[], key)
+        let vars = Variables::new(vec![
+            ("PATH".into(), "/bin".into()),
+            (name.into(), value.into()),
+        ]);
+        scrub(&vars, &[], key)
     }
 
     fn has(variables: &[(OsString, OsString)], name: &str) -> bool {
         (variables.iter()).any(|(key, _)| key == name)
+    }
+
+    /// The shipped MCP fixture, run only by this test's absolute launcher.
+    #[test]
+    fn environment_server() {
+        crate::test_support::mcp_server();
+    }
+
+    #[test]
+    fn shell_policy_and_reused_mcp_servers_use_each_submitting_environment() {
+        use crate::{
+            clock::Clock,
+            config::Config,
+            mcp::Servers,
+            test_support::{config, mcp_command, tempdir, write},
+            turn::{Sink, Task},
+        };
+        use std::path::Path;
+
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let received = tmp.path().join("received");
+        let command = mcp_command(
+            "turn::tools::tests::environment_server",
+            &received,
+            &tmp.path().join("clock"),
+            "2025-06-18",
+        );
+        for view in ["a", "b"] {
+            let policy = format!(
+                r#"[ "$PATH" = /{view}/bin ] &&
+                [ "$VIRTUAL_ENV" = /{view}/venv ] &&
+                [ -z "${{SSH_AUTH_SOCK+x}}${{OPENAI_API_KEY+x}}${{LH_TEST_TOKEN+x}}${{http_proxy+x}}" ]"#
+            );
+            let path = tmp.path().join("config.json");
+            write(
+                &path,
+                config(json!({
+                    "endpoint": "http://127.0.0.1:1/model", "model": "fixture",
+                    "api_key_command": "printf '%s' \"$LH_TEST_TOKEN\"",
+                    "cwd": tmp.path(), "environment": ["/bin/sh", "-c"], "proxy_env": false,
+                    "policy": {"shell": ["/bin/sh", "-c", policy]},
+                    "mcp": ["fake"],
+                    "mcp_servers": {"fake": {"command": command,
+                        "env": ["SSH_AUTH_SOCK", "LINEAR_API_KEY", "LH_TEST_TOKEN"]}}
+                })),
+            );
+            let mut cfg = Config::load(&path, None).unwrap();
+            cfg.variables = Arc::new(Variables::new(vec![
+                ("HOME".into(), tmp.path().into()),
+                ("XDG_CONFIG_HOME".into(), tmp.path().into()),
+                ("XDG_STATE_HOME".into(), tmp.path().into()),
+                ("XDG_CACHE_HOME".into(), tmp.path().into()),
+                ("PATH".into(), format!("/{view}/bin").into()),
+                ("VIRTUAL_ENV".into(), format!("/{view}/venv").into()),
+                ("SSH_AUTH_SOCK".into(), format!("/{view}/agent").into()),
+                (
+                    "OPENAI_API_KEY".into(),
+                    format!("synthetic-provider-{view}").into(),
+                ),
+                (
+                    "LINEAR_API_KEY".into(),
+                    format!("synthetic-server-{view}").into(),
+                ),
+                (
+                    "LH_TEST_TOKEN".into(),
+                    format!("synthetic-tools-key-{view}").into(),
+                ),
+                ("http_proxy".into(), "http://proxy.invalid:1".into()),
+            ]));
+            let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
+            let mut emit = |_| Ok(());
+            let mut sink = Sink {
+                origin: None,
+                spawn: host.spawn(),
+                emit: &mut emit,
+                approve: None,
+                servers: &servers,
+                sessions: Some(tmp.path()),
+
+                queued: None,
+                seen: None,
+            };
+            let task = Task::Prompt("go".into());
+            let session = tmp.path().join(format!("session-{view}"));
+            let flag = Flag::new(false);
+            let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
+            let shell = ShellCall {
+                tool_call_id: "shell".into(),
+                cwd: turn.cwd.clone(),
+                command: "printf '%s|%s' \"$PATH\" \"$VIRTUAL_ENV\"".into(),
+                description: String::new(),
+                environment: turn.environment.clone(),
+                timeout_s: 60,
+                input: None,
+                output: None,
+                view: false,
+            };
+            let decided = turn.decide(&Request::Shell(shell.clone()));
+            assert_eq!(decided.decision, Some(Action::Allow), "view {view}");
+            assert!(decided.stop.is_none());
+            let (message, stop) = turn.execute(&shell);
+            assert!(stop.is_none());
+            let result = message.result.unwrap();
+            assert_eq!(result.status, Status::Exited);
+            assert_eq!(result.exit_code, Some(0));
+            let text = message.content.unwrap();
+            assert!(
+                text.contains(&format!("/{view}/bin|/{view}/venv")),
+                "{text}"
+            );
+
+            let call: Call = serde_json::from_value(json!({
+                "id": "mcp", "type": "function", "function": {"name": "mcp",
+                    "arguments": json!({"server":"fake", "tool":"env", "arguments":{}}).to_string()}
+            }))
+            .unwrap();
+            let Checked::Mcp(call) = turn.prepare(&call).unwrap() else {
+                unreachable!("an MCP call was prepared");
+            };
+            let launch = turn.launch(&call);
+            let until = (clock.now() + Duration::from_secs(60), &flag);
+            let result = servers
+                .call("fake", &launch, ("env", &serde_json::Map::new()), until)
+                .unwrap();
+            let (text, failed) = mcp::content(&result);
+            assert!(!failed);
+            let environment: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(environment["PATH"], format!("/{view}/bin"));
+            assert_eq!(environment["VIRTUAL_ENV"], format!("/{view}/venv"));
+            assert_eq!(environment["SSH_AUTH_SOCK"], format!("/{view}/agent"));
+            assert_eq!(
+                environment["LINEAR_API_KEY"],
+                format!("synthetic-server-{view}")
+            );
+            for stripped in ["OPENAI_API_KEY", "LH_TEST_TOKEN", "http_proxy"] {
+                assert!(
+                    environment.get(stripped).is_none(),
+                    "{stripped}: {environment}"
+                );
+            }
+        }
+        let received = std::fs::read_to_string(received).unwrap();
+        let initializations = received
+            .lines()
+            .filter(|line| serde_json::from_str::<Value>(line).unwrap()["method"] == "initialize")
+            .count();
+        assert_eq!(
+            initializations, 2,
+            "a changed launch environment restarts the MCP process"
+        );
     }
 
     #[test]
@@ -703,11 +862,13 @@ mod tests {
                 Ok(())
             };
             let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
+            let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
             let sink = &mut Sink {
                 origin: None,
+                spawn: host.spawn(),
                 emit: &mut emit,
                 approve: None,
-                ask: None,
+
                 queued: None,
                 servers: &servers,
                 sessions: Some(tmp.path()),
@@ -778,7 +939,7 @@ mod tests {
             ("KEY_HOLDER", "turn-key"),
             ("LH_SESSION_DIR", "/tmp/hijack"),
         ];
-        let vars = vars.map(|(name, value)| (name.into(), value.into()));
+        let vars = Variables::new(vars.map(|(name, value)| (name.into(), value.into())).into());
         let pass = [
             "LINEAR_API_KEY",
             "SSH_AUTH_SOCK",
@@ -786,14 +947,30 @@ mod tests {
             "linear_api_key",
         ];
         let pass = pass.map(String::from);
-        let environment = scrub(vars, &pass, Some("turn-key"));
+        let environment = scrub(&vars, &pass, Some("turn-key"));
         let names: Vec<_> = (environment.iter())
             .map(|(name, _)| name.to_str().unwrap())
             .collect();
         // A named variable passes, in its own case only; the turn's key never.
         assert_eq!(names, ["PATH", "LINEAR_API_KEY", "SSH_AUTH_SOCK"]);
-        let vars = [("linear_api_key".into(), "x".into())];
-        assert!(scrub(vars, &["LINEAR_API_KEY".into()], None).is_empty());
+        let vars = Variables::new(vec![("linear_api_key".into(), "x".into())]);
+        assert!(scrub(&vars, &["LINEAR_API_KEY".into()], None).is_empty());
+    }
+
+    #[test]
+    fn remembered_key_scrubbing_does_not_contaminate_an_equal_new_context() {
+        let values = vec![
+            ("PATH".into(), "/bin".into()),
+            ("ORDINARY_HOLDER".into(), "synthetic-scoped-key".into()),
+        ];
+        let old = Variables::new(values.clone());
+        old.remember("synthetic-scoped-key");
+        let unrelated = Variables::new(values);
+        assert!(old == unrelated);
+        for pass in [vec![], vec!["ORDINARY_HOLDER".into()]] {
+            assert!(!has(&scrub(&old, &pass, None), "ORDINARY_HOLDER"));
+            assert!(has(&scrub(&unrelated, &pass, None), "ORDINARY_HOLDER"));
+        }
     }
 
     #[test]

@@ -4,84 +4,42 @@
 use super::*;
 
 impl State {
-    /// Ask about the full request above the prompt, at `now`, with `why`,
-    /// the policy rule that asks; the answer goes to `reply`. A `child`'s
-    /// request is labeled with its name. While another waits, it waits its
-    /// turn. The text is kept raw: `request` escapes and wraps it.
+    /// Exercise the same checked presentation as the runtime, without I/O.
+    #[cfg(test)]
     pub fn ask(
         &mut self,
-        request: &Request,
+        request: &crate::turn::Request,
         child: Option<&str>,
         why: &str,
         reply: SyncSender<Approval>,
         now: Instant,
     ) {
-        let (id, command, details) = match request {
-            Request::Shell(request) => {
-                let timeout = Duration::from_secs(request.timeout_s.into());
-                let environment = &request.environment;
-                let argv: Vec<_> = (std::iter::once(environment.program.to_string_lossy()))
-                    .chain(environment.args.iter().map(Into::into))
-                    .map(|word| crate::text::shell_word(&safe(&word)))
-                    .collect();
-                let details = format!(
-                    "environment {} · timeout {}{}{}",
-                    argv.join(" "),
-                    duration(timeout, false),
-                    (request.input.as_ref())
-                        .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
-                        .unwrap_or_default(),
-                    if request.view {
-                        " · view: stdout goes to the model as a file"
-                    } else {
-                        ""
-                    },
-                );
-                (&request.tool_call_id, request.command.clone(), details)
-            }
-            Request::Mcp(request) => {
-                // The server and tool, then the arguments, one JSON line
-                // each: the command's own newlines, not escaped ones.
-                let tool = request.tool.as_deref().unwrap_or_default();
-                let mut command = format!("{} {tool}", request.server);
-                let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
-                let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
-                for line in pretty.lines() {
-                    command = command + "\n" + line;
-                }
-                let timeout = Duration::from_secs(request.timeout_s.into());
-                let program = std::iter::once(request.program.as_os_str().as_encoded_bytes())
-                    .chain(request.args.iter().map(|arg| arg.as_bytes()))
-                    .map(|word| safe(&String::from_utf8_lossy(word)))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let details = format!(
-                    "MCP server {}: {program} · timeout {}",
-                    request.server,
-                    duration(timeout, false)
-                );
-                (&request.tool_call_id, command, details)
-            }
-            Request::Agent(request) => {
-                // The child and its profile, then the prompt it gets.
-                let mut command = conversation::agent_text(&request.action);
-                if let conversation::AgentAction::Send {
-                    name,
-                    profile,
-                    prompt,
-                    ..
-                } = &request.action
-                {
-                    let profile = profile.as_deref().unwrap_or_default();
-                    command = format!("agent {name} ({profile})");
-                    for line in prompt.lines() {
-                        command = command + "\n" + line;
-                    }
-                }
-                let details = "a child: it runs its own turns with its profile's policy".into();
-                (&request.tool_call_id, command, details)
-            }
-        };
+        let question =
+            crate::runtime::Question::new(0, 0, request, child.map(str::to_owned), why.into());
+        self.ask_display(
+            &question.tool_call_id,
+            question.call,
+            question.details,
+            child,
+            why,
+            reply,
+            now,
+        );
+    }
+    /// Show the runtime's checked presentation, not an executable request.
+    /// The reply belongs only to this view; closing it cannot approve or
+    /// cancel the authority's request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_display(
+        &mut self,
+        id: &str,
+        command: String,
+        details: String,
+        child: Option<&str>,
+        why: &str,
+        reply: SyncSender<Approval>,
+        now: Instant,
+    ) {
         let label = child.map_or(String::new(), |child| format!("child {} · ", safe(child)));
         let ask = Ask {
             id: id.to_owned(),
@@ -198,9 +156,71 @@ impl State {
             Ok(()) => Ok(Action::None),
         }
     }
+    /// An answer in another view resolves this exact call. Keep unrelated
+    /// descendant questions and redraw the next one without treating any
+    /// buffered key as its answer.
+    pub fn resolved(&mut self, id: &str, child: Option<&str>, now: Instant) {
+        let matches = |ask: &Ask| ask.id == id && ask.child.as_deref() == child;
+        let first = self.asking.front().is_some_and(matches);
+        self.asking.retain(|ask| !matches(ask));
+        if first {
+            self.show(now);
+        }
+    }
     /// The questions are gone once the turn stops; the calls' results show
     /// what happened. Dropping their replies refuses calls not answered.
     pub fn answered(&mut self) {
         self.asking.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn remote_resolution_keeps_other_children_with_the_same_call_id() {
+        let now = Instant::now();
+        let mut state = State::new(Meta::default(), Clock::test(None));
+        let (root, root_answer) = mpsc::sync_channel(1);
+        let (child, child_answer) = mpsc::sync_channel(1);
+        state.ask_display(
+            "call",
+            "root".into(),
+            "details".into(),
+            None,
+            "ask",
+            root,
+            now,
+        );
+        state.ask_display(
+            "call",
+            "child".into(),
+            "details".into(),
+            Some("child"),
+            "ask",
+            child,
+            now,
+        );
+        state.resolved("call", Some("child"), now);
+        assert_eq!(state.asking.len(), 1);
+        assert_eq!(state.asking.front().unwrap().child, None);
+        assert!(matches!(
+            child_answer.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            root_answer.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        state.resolved("absent", None, now);
+        assert_eq!(state.asking.len(), 1);
+        state.resolved("call", None, now);
+        assert!(!state.asking());
+        assert!(matches!(
+            root_answer.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

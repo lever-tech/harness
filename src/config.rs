@@ -3,7 +3,7 @@
 use crate::{
     conversation::{PROMPT_LIMIT, server_named, tool_named},
     error::{Error, Fact, Result},
-    executor::Argv,
+    executor::{Argv, Variables},
     file::{self, absolute, directory, read, resolve},
     http::Url,
     json::{self, Int},
@@ -15,13 +15,14 @@ use crate::{
     wire::{CacheTtl, Effort, Wire},
 };
 use serde::{
-    Deserialize,
+    Deserialize, Serialize,
     de::{self, Unexpected, Visitor},
 };
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Bytes of a configuration file.
@@ -542,7 +543,8 @@ fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
 }
 
 /// The prompts, each from the files its field names, else built in.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Prompts {
     /// The system message.
     pub instructions: String,
@@ -572,14 +574,52 @@ impl Prompts {
             mcp: tool(&tools.mcp, MCP)?,
             agent: tool(&tools.agent, AGENT)?,
         };
+        prompts.check()?;
+        Ok(prompts)
+    }
+    fn check(&self) -> Result<()> {
+        for (field, text) in [
+            ("instructions", &self.instructions),
+            ("compact", &self.compact),
+            ("resume", &self.resume),
+            ("shell", &self.shell),
+            ("mcp", &self.mcp),
+            ("agent", &self.agent),
+        ] {
+            if text.len() > PROMPT_LIMIT || text.contains('\0') {
+                return Err(Error::new("InvalidPrompt").field(field));
+            }
+        }
         // A compaction must ask for something, and say how to go on.
-        for (field, text) in [("compact", &prompts.compact), ("resume", &prompts.resume)] {
+        for (field, text) in [("compact", &self.compact), ("resume", &self.resume)] {
             if text.trim().is_empty() {
                 return Err(Error::new("InvalidPrompt").field(field));
             }
         }
-        Ok(prompts)
+        Ok(())
     }
+}
+
+/// A validated view's source and resolved prompts, not a second settings schema.
+/// Re-merging uses the same parser without reopening mutable prompt/config files.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    source: String,
+    prompts: Prompts,
+}
+impl Snapshot {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.source.len() > LIMIT {
+            return Err(Error::new("InputLimit"));
+        }
+        self.prompts.check()
+    }
+}
+struct Restored {
+    prompts: Prompts,
+    cwd: PathBuf,
+    variables: Arc<Variables>,
 }
 /// The files at `paths`, joined byte for byte.
 fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
@@ -596,11 +636,15 @@ fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
 /// One selected profile and the shared settings, with paths resolved.
 #[derive(Clone)]
 pub struct Config {
+    source: Arc<str>,
     pub name: String,
     /// The profiles lh offers, by name: all but the hidden ones, and the
     /// current one.
     pub profiles: Vec<String>,
     pub cwd: PathBuf,
+    /// Host variables and fetched-key redaction shared with delegated children.
+    /// A shared runtime supplies the submitting view's environment context.
+    pub variables: Arc<Variables>,
     pub profile: Profile,
     /// The effort chosen over the profile's, if any.
     pub effort: Option<Effort>,
@@ -614,8 +658,45 @@ impl Config {
     /// picks; any error names the file.
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
         let path = absolute(path)?;
-        let merged = open(&path).and_then(|file| Self::merge(file, profile, &path));
-        merged.map_err(|error| error.path(&path))
+        let source: Arc<str> = read(&path, LIMIT)?.into();
+        Self::from_source(&path, profile, source, None)
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            source: self.source.to_string(),
+            prompts: self.prompts.clone(),
+        }
+    }
+
+    pub(crate) fn restore(
+        path: &Path,
+        profile: &str,
+        snapshot: Snapshot,
+        cwd: PathBuf,
+        variables: Arc<Variables>,
+    ) -> Result<Self> {
+        snapshot.validate()?;
+        let restored = Restored {
+            prompts: snapshot.prompts,
+            cwd,
+            variables,
+        };
+        Self::from_source(path, Some(profile), snapshot.source.into(), Some(restored))
+    }
+
+    fn from_source(
+        path: &Path,
+        profile: Option<&str>,
+        source: Arc<str>,
+        restored: Option<Restored>,
+    ) -> Result<Self> {
+        if source.len() > LIMIT {
+            return Err(Error::new("InputLimit").path(path));
+        }
+        parse(&source, path)
+            .and_then(|file| Self::merge(file, profile, path, source, restored))
+            .map_err(|error| error.path(path))
     }
 
     /// The settings without a profile, with `ca_file` resolved, for a
@@ -645,7 +726,13 @@ impl Config {
 
     /// The selected profile over the file over the default. `path` is where
     /// the file was read; its relative paths resolve against its directory.
-    fn merge(mut file: Layer, profile: Option<&str>, path: &Path) -> Result<Self> {
+    fn merge(
+        mut file: Layer,
+        profile: Option<&str>,
+        path: &Path,
+        source: Arc<str>,
+        restored: Option<Restored>,
+    ) -> Result<Self> {
         let base = base(path)?;
         let mut profiles = file.profiles.take().unwrap_or_default();
         file.keys = Some(keys_over_builtin(file.keys.take()));
@@ -661,18 +748,31 @@ impl Config {
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
-        let cwd = match &file.cwd {
-            Some(cwd) => cwd.clone(),
-            None => std::env::current_dir()?,
+        let cwd = match &restored {
+            Some(restored) => restored.cwd.clone(),
+            None => match &file.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir()?,
+            },
         };
         let named = file.cwd.is_some();
         directory(&cwd).map_err(|error| if named { error.field("cwd") } else { error })?;
+        let (prompts, variables) = match restored {
+            Some(restored) => (restored.prompts, restored.variables),
+            None => (
+                Prompts::read(&file)?,
+                Arc::new(Variables::new(std::env::vars_os().collect())),
+            ),
+        };
+        prompts.check()?;
         let config = Self {
+            source,
             profile,
             profiles: names,
-            prompts: Prompts::read(&file)?,
+            prompts,
             name,
             cwd,
+            variables,
             effort: None,
             file,
             path: path.to_owned(),
@@ -1017,9 +1117,13 @@ fn sync(dir: &Path) -> Result<()> {
 /// The file at `path`. A mistake quotes its line: configuration holds no
 /// secret.
 fn open(path: &Path) -> Result<Layer> {
-    let bytes = read(path, LIMIT)?.into_bytes();
-    let text = uncomment(&bytes);
-    let layer: Layer = (json::document(&text)).map_err(|error| error.quote(&bytes).path(path))?;
+    let source = read(path, LIMIT)?;
+    parse(&source, path)
+}
+fn parse(source: &str, path: &Path) -> Result<Layer> {
+    let bytes = source.as_bytes();
+    let text = uncomment(bytes);
+    let layer: Layer = (json::document(&text)).map_err(|error| error.quote(bytes).path(path))?;
     // Only a profile may set `hidden`.
     if layer.hidden.is_some() {
         return Err(Error::new("InvalidConfig").field("hidden").path(path));
@@ -1083,10 +1187,11 @@ mod tests {
     use serde_json::json;
 
     fn config(value: Value) -> Result<Config> {
-        Config::merge(
-            serde_json::from_value(value).map_err(|_| Error::new("InvalidJson"))?,
-            None,
+        Config::from_source(
             Path::new("/tmp/config.json"),
+            None,
+            value.to_string().into(),
+            None,
         )
     }
     fn error(value: Value) -> &'static str {
@@ -1154,11 +1259,17 @@ mod tests {
         // Read from text: a `json!` object sorts its keys, which would hide
         // the file's order. `rm.*` comes first, as the file gives it.
         let policy = r#"{"shell": {"rm.*": "deny", "git status": "allow"}}"#;
-        let policy: Policy = crate::json::document(policy.as_bytes()).unwrap();
+        let source = file
+            .to_string()
+            .replacen('{', &format!("{{\"policy\":{policy},"), 1);
         let load = |name| {
-            let mut layer: Layer = serde_json::from_value(file.clone()).unwrap();
-            layer.policy = Some(policy.clone());
-            Config::merge(layer, Some(name), Path::new("/tmp/c.json")).unwrap()
+            Config::from_source(
+                Path::new("/tmp/c.json"),
+                Some(name),
+                source.clone().into(),
+                None,
+            )
+            .unwrap()
         };
         let a = load("a");
         assert_eq!(a.profile.endpoint, "https://file.invalid/x");
@@ -1249,6 +1360,86 @@ mod tests {
             error(profile(json!({"tool_descriptions": {"other": "a.md"}}))),
             "InvalidJson"
         );
+    }
+
+    #[test]
+    fn a_snapshot_uses_the_validated_source_and_all_resolved_prompts_without_reopening_files() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.json");
+        let prompt = tmp.path().join("prompt.txt");
+        std::fs::write(&prompt, "original custom prompt\n").unwrap();
+        let source = profile(json!({
+            "instructions": ["prompt.txt"], "compact": ["prompt.txt"],
+            "resume": ["prompt.txt"], "tool_descriptions": {
+                "shell": "prompt.txt", "mcp": "prompt.txt", "agent": "prompt.txt"
+            }, "retry_max": 2, "cwd": tmp.path(),
+        }));
+        std::fs::write(&path, source.to_string()).unwrap();
+        let mut cfg = Config::load(&path, None).unwrap();
+        cfg.prompts.instructions = "instructions taken from the session frame".into();
+        let snapshot = cfg.snapshot();
+        std::fs::write(&path, "invalid edited config").unwrap();
+        std::fs::remove_file(&prompt).unwrap();
+        for _ in 0..2 {
+            let variables = Arc::new(Variables::new(vec![("MARKER".into(), "view-B".into())]));
+            let restored = Config::restore(
+                &path,
+                &cfg.name,
+                snapshot.clone(),
+                cfg.cwd.clone(),
+                variables.clone(),
+            )
+            .unwrap();
+            assert_eq!(restored.prompts, cfg.prompts);
+            assert_eq!(restored.file.retry_max, cfg.file.retry_max);
+            assert_eq!(restored.profile.model, cfg.profile.model);
+            assert_eq!(restored.profile.endpoint, cfg.profile.endpoint);
+            assert_eq!(restored.name, cfg.name);
+            assert_eq!(restored.profiles, cfg.profiles);
+            assert_eq!(restored.cwd, cfg.cwd);
+            assert!(Arc::ptr_eq(&restored.variables, &variables));
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn snapshot_source_and_prompt_bounds_and_required_compaction_text_are_rechecked() {
+        let cfg = config(profile(json!({}))).unwrap();
+        for length in [LIMIT - 1, LIMIT, LIMIT + 1] {
+            let mut snapshot = cfg.snapshot();
+            snapshot
+                .source
+                .extend(std::iter::repeat_n(' ', length - snapshot.source.len()));
+            assert_eq!(snapshot.validate().is_ok(), length <= LIMIT);
+        }
+        for index in 0..6 {
+            for length in [PROMPT_LIMIT - 1, PROMPT_LIMIT, PROMPT_LIMIT + 1] {
+                let mut snapshot = cfg.snapshot();
+                let prompts = &mut snapshot.prompts;
+                let target = [
+                    &mut prompts.instructions,
+                    &mut prompts.compact,
+                    &mut prompts.resume,
+                    &mut prompts.shell,
+                    &mut prompts.mcp,
+                    &mut prompts.agent,
+                ]
+                .into_iter()
+                .nth(index)
+                .unwrap();
+                *target = "x".repeat(length);
+                assert_eq!(snapshot.validate().is_ok(), length <= PROMPT_LIMIT);
+            }
+        }
+        for compact in [true, false] {
+            let mut snapshot = cfg.snapshot();
+            if compact {
+                snapshot.prompts.compact.clear();
+            } else {
+                snapshot.prompts.resume = " \n".into();
+            }
+            assert_eq!(snapshot.validate().unwrap_err().name(), "InvalidPrompt");
+        }
     }
 
     #[test]
@@ -1357,10 +1548,11 @@ mod tests {
                 "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
             },
         });
-        let selected = Config::merge(
-            serde_json::from_value(file.clone()).unwrap(),
-            Some("first"),
+        let selected = Config::from_source(
             Path::new("/tmp/config.json"),
+            Some("first"),
+            file.to_string().into(),
+            None,
         )
         .unwrap();
         assert_eq!(selected.name, "first");
@@ -1383,8 +1575,12 @@ mod tests {
             file
         };
         let load = |hidden: &[&str], profile: Option<&str>| {
-            let file = serde_json::from_value(file(hidden)).unwrap();
-            Config::merge(file, profile, Path::new("/tmp/config.json"))
+            Config::from_source(
+                Path::new("/tmp/config.json"),
+                profile,
+                file(hidden).to_string().into(),
+                None,
+            )
         };
         assert_eq!(load(&["a", "c"], None).unwrap().name, "b");
         assert_eq!(load(&["a", "c"], None).unwrap().profiles, ["b"]);
@@ -1434,11 +1630,15 @@ mod tests {
             },
         });
         let choose = |profile: Option<&str>| {
-            let file = serde_json::from_value(file.clone()).unwrap();
-            Config::merge(file, profile, Path::new("/tmp/config.json"))
-                .err()
-                .unwrap()
-                .name()
+            Config::from_source(
+                Path::new("/tmp/config.json"),
+                profile,
+                file.to_string().into(),
+                None,
+            )
+            .err()
+            .unwrap()
+            .name()
         };
         assert_eq!(choose(Some("three")), "UnknownProfile");
         assert_eq!(choose(Some("bad name")), "UnknownProfile");
@@ -1466,8 +1666,13 @@ mod tests {
         let load = |name: &str| {
             let mut profiles = serde_json::Map::new();
             profiles.insert(name.to_owned(), one.clone());
-            let file = serde_json::from_value(json!({"profiles": profiles})).unwrap();
-            Config::merge(file, None, Path::new("/tmp/config.json")).map(|config| config.name)
+            Config::from_source(
+                Path::new("/tmp/config.json"),
+                None,
+                json!({"profiles": profiles}).to_string().into(),
+                None,
+            )
+            .map(|config| config.name)
         };
         for name in [
             "GLM 5.3 Flash",
@@ -1786,8 +1991,13 @@ mod tests {
                 "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m"},
             },
         });
-        let file = serde_json::from_value(file).unwrap();
-        let cfg = Config::merge(file, Some("a"), Path::new("/tmp/config.json")).unwrap();
+        let cfg = Config::from_source(
+            Path::new("/tmp/config.json"),
+            Some("a"),
+            file.to_string().into(),
+            None,
+        )
+        .unwrap();
         assert_eq!(cfg.profile.api_key_command.as_deref(), Some("printenv KEY"));
     }
 
@@ -2233,6 +2443,23 @@ mod tests {
         let env = |text: &str| EnvName::try_from(text.to_owned()).is_ok();
         assert!(env("A") && env("_1") && env("lower_Case9"));
         assert!(!env("") && !env("1A") && !env("A=B") && !env("A B") && !env(&"A".repeat(129)));
+    }
+
+    #[test]
+    fn invocation_variables_start_as_host_bytes_and_clones_share_the_snapshot() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let mut cfg = config(profile(json!({}))).unwrap();
+        let current: BTreeMap<_, _> = std::env::vars_os().collect();
+        let captured: BTreeMap<_, _> = cfg.variables.iter().cloned().collect();
+        assert_eq!(captured, current);
+        let bytes = OsString::from_vec(vec![b'v', 0xff]);
+        cfg.variables = Arc::new(Variables::new(vec![("NON_UTF8".into(), bytes.clone())]));
+        let mut cloned = cfg.clone();
+        assert!(Arc::ptr_eq(&cfg.variables, &cloned.variables));
+        assert_eq!(cloned.variables.as_slice()[0].1, bytes);
+        cloned.variables = Arc::new(Variables::new(Vec::new()));
+        assert_eq!(cfg.variables.as_slice().len(), 1);
     }
 
     #[test]

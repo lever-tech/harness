@@ -276,7 +276,7 @@ impl Attempt {
 /// How a record or event names a failure: `error`, the name scripts match;
 /// then `detail`, its facts in one line, when it has any, and `at`, where in
 /// lh it was made.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Failure {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
