@@ -13,10 +13,12 @@
 - The config picks the profile, for the UI and scripts alike; the UI
   remembers only the effort from the newest log.
 - Concrete types, owned resources; no generic registries, plugins, or frameworks.
-  One automatically started local runtime per state root, one owner per
-  canonical session. It exits without views, accepted work or explicitly
-  enabled persistent network entry. No internal service supervisor or
-  automatic service installation. A trait needs two real users.
+  One automatically started local runtime per state root and build, named for
+  its executable's bytes, one owner per canonical session. A newer build
+  starts beside an older runtime that still holds views instead of replacing
+  or refusing it. It exits without views, accepted work or explicitly enabled
+  persistent network entry. No internal service supervisor or automatic
+  service installation. A trait needs two real users.
 - Module edges point down. One concept per file. `lib.rs` is the module map.
 - Unit tests sit with their code; `tests/` runs the built binary.
 - Parse into types that reject bad values. Check a record before writing it.
@@ -50,7 +52,30 @@
   blank line; a running call shows a spinner in place of `$`. Model activity
   shows only `requested` before the first output and `generating` afterward,
   never while tools run or a retry waits. Thinking itself is never shown.
+- The terminal UI stays inline: on launch it scrolls one screen into the
+  terminal's own scrollback and starts the transcript at the top, so finished
+  rows go to that scrollback and the alternate screen is never taken. The
+  startup line is set apart from the transcript by one blank line, which the
+  line carries when records already show and the first row carries otherwise;
+  the input is framed by two horizontal rules and carries no prompt marker; a
+  user message is set apart by one blank line. A session opens with every
+  record its log holds; `/rewind` and an editor edit repaint the visible
+  transcript from the log, while rows already above the screen stay. The
+  input follows the transcript: under the first message of a new session, and
+  on the screen's last rows once the transcript has filled it. A resize is
+  left to the terminal, which rewraps what it shows and keeps the cursor's row
+  rather than the row's content, so a frame places the input by absolute row;
+  a new width moves rows in ways only the log can place again, so the visible
+  records are read back and written from the top, and a new height moves them
+  with the screen's bottom. Every redraw erases a row at a time, never with a
+  clear sequence, which tmux answers by keeping the erased rows in its
+  scrollback; a repaint writes only the rows that fit the screen, so no row
+  reaches that scrollback a second time.
 - Nothing shown is a placeholder. Counts put the number first.
+- Reply text loses its Markdown markers and gains color; only two things
+  stay deliberately visible, a heading's `#`s, which name its level in the
+  transcript and in a copy, and a link's URL, which follows the text that
+  names it and which a terminal that takes OSC 8 makes clickable.
 - Validate external data with errors; assert only invariants.
 - Bound every buffer, request, tool call, retry sequence and transport wait;
   test each limit. Pending approval is a user-input boundary, never permission
@@ -73,6 +98,9 @@
 - `cargo fmt`, Clippy clean, direct control flow.
 - Tests are offline, seeded, with synthetic secrets, and never wait on real
   time. Test failures and cleanup; a failed operation changes nothing.
+- A seeded case owns its directory, peer and clock, so `fuzz_parallel` runs
+  them on threads; a case that shares state stays on `fuzz`. The hang bound
+  is seconds: a hung program fails the run, it does not hold it.
 - A test's child is a program the suite ships; a test that needs a shell names
   it, and skips with the reason when it is missing.
 - Plant a bug once to see the test catch it.

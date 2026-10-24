@@ -192,7 +192,7 @@ impl Local {
     }
     fn idle(&mut self) {
         assert!(
-            support::until(|| !self.root.join("state/lh/runtime.sock").exists()),
+            support::until(|| support::runtime_socket(&self.root).is_none()),
             "local adapters retained an unused runtime"
         );
         assert!(self.child.try_wait().unwrap().is_none());
@@ -202,11 +202,7 @@ impl Drop for Local {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let socket = self.root.join("state/lh/runtime.sock");
-        crate::phone::stop_runtime(&socket, libc::SIGTERM);
-        if !support::until(|| !socket.exists()) {
-            crate::phone::stop_runtime(&socket, libc::SIGKILL);
-        }
+        crate::phone::stop(&self.root);
     }
 }
 
@@ -384,7 +380,7 @@ fn unauthorized(local: &Local, page: &str, unchanged: Option<(&Path, &[u8])>) {
             let (response, _) = local.request(method, &target, &fields, None);
             assert_eq!(decoded(response, 401)["error"], "Unauthorized");
             assert!(
-                !local.root.join("state/lh/runtime.sock").exists(),
+                support::runtime_socket(&local.root).is_none(),
                 "unauthorized {method} {path} attached an authority"
             );
             if let Some((log, bytes)) = unchanged {

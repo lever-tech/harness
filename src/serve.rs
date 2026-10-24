@@ -2270,7 +2270,7 @@ mod tests {
                         .values()
                         .all(|(view, _)| view.lock().unwrap().client.is_none())
                 );
-                assert!(!tmp.path().join("runtime.sock").exists());
+                assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
                 assert_eq!(
                     std::fs::read_dir(tmp.path().join("sessions"))
                         .unwrap()
@@ -2333,7 +2333,7 @@ mod tests {
                 .values()
                 .all(|(view, _)| view.lock().unwrap().client.is_none())
         );
-        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -2443,7 +2443,7 @@ mod tests {
             assert_eq!(exchange_request(&server, &access, request).0, 403);
         }
         assert_eq!(server.views.lock().unwrap().used, used);
-        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -2469,7 +2469,7 @@ mod tests {
         assert_eq!(second_view.lock().unwrap().name.as_deref(), Some("second"));
         assert!(first_view.lock().unwrap().client.is_none());
         assert!(second_view.lock().unwrap().client.is_none());
-        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
         assert_eq!(
             std::fs::read_dir(tmp.path().join("sessions"))
                 .unwrap()
@@ -2524,7 +2524,7 @@ mod tests {
                 .count(),
             0
         );
-        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -3164,7 +3164,7 @@ mod tests {
         }
         assert_eq!(server.views.lock().unwrap().entries.len(), 1);
         assert!(server.view(&id).unwrap().lock().unwrap().client.is_none());
-        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -3275,7 +3275,7 @@ mod tests {
             .unwrap()["incarnation"]
             .clone();
         let deadline = Instant::now() + HANG;
-        while tmp.path().join("runtime.sock").exists() {
+        while crate::runtime::socket_path(tmp.path()).unwrap().exists() {
             assert!(
                 Instant::now() < deadline,
                 "idle HTTP cache kept the runtime attached"
@@ -3714,7 +3714,7 @@ mod tests {
         );
         assert_eq!(request("GET", "", "phone.example", "", "").0, 200);
         assert!(
-            !tmp.path().join("runtime.sock").exists(),
+            !crate::runtime::socket_path(tmp.path()).unwrap().exists(),
             "rejected ingress or navigation attached to the runtime"
         );
         let (status, state) = request(
@@ -4856,7 +4856,7 @@ mod tests {
         // even a short-lived upgrade can repeatedly coincide with the idle
         // tick and itself prevent the detach this assertion is waiting for.
         let deadline = Instant::now() + HANG;
-        while tmp.path().join("runtime.sock").exists() {
+        while crate::runtime::socket_path(tmp.path()).unwrap().exists() {
             assert!(
                 Instant::now() < deadline,
                 "idle browser kept the authority attached"

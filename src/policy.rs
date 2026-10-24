@@ -647,12 +647,13 @@ mod tests {
     }
     #[test]
     fn a_program_that_takes_too_long_asks() {
-        // The program moves the test clock past the limit, then sleeps.
+        // The program moves the test clock past the limit, then spins in the
+        // shell: it looks nothing up, so no host's PATH decides the outcome.
         let dir = tempdir();
         let file = dir.path().join("clock");
         let clock = Clock::test(Some(file.clone()));
         let late = format!(
-            "echo {} > '{}'; exec sleep 60",
+            "echo {} > '{}'; while :; do :; done",
             PROGRAM_TIMEOUT.as_millis() + 1000,
             file.display()
         );

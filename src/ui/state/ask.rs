@@ -1,6 +1,6 @@
 //! Approvals: a call that asks waits here for y or n, behind a quiet guard,
-//! with one notification each. `notify` is shared: the end of a turn posts
-//! one through it too.
+//! with one notification per wait. `notify` is shared: the end of a turn
+//! posts one through it too.
 use super::*;
 
 impl State {
@@ -32,11 +32,13 @@ impl State {
             live: true,
             ready: now + GUARD,
         });
+        // Only the first question is a new call for the user's attention:
+        // the rest wait behind it, already shown beside it as queued calls.
         if self.asking.len() == 1 {
             self.show(now);
-        }
-        if self.meta.notify {
-            self.notify("approval waiting");
+            if self.meta.notify {
+                self.notify("approval waiting");
+            }
         }
     }
     /// Present the next question after any blocking answer call returns.

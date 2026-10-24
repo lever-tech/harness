@@ -4,6 +4,7 @@ pub mod command;
 mod edit;
 mod input;
 mod line;
+mod markdown;
 mod palette;
 mod pick;
 mod prompt;
@@ -193,10 +194,13 @@ pub fn run(
             }
         }
     }));
+    // Start on a blank screen, with what was above it in scrollback, so the
+    // startup line is the first row and the input follows it.
+    terminal::clear_screen()?;
     // The line that opens a session, on stdout before the UI takes the
     // screen, so the terminal's own scrollback keeps it: the program, its
     // version, and this session, in the UI's own colors.
-    let banner = terminal::banner(&ui.colors(), &ui.id());
+    let banner = terminal::banner(&ui.colors(), &ui.id(), ui.state.startup());
     let mut out = io::stdout();
     out.write_all(banner.as_bytes())?;
     out.flush()?;
@@ -302,6 +306,14 @@ impl<'a> Ui<'a> {
         term.close(&mut self.state)?;
         result
     }
+    /// Show the log's newest records again, as a replay does, which is how a
+    /// new width finds the rows it reflowed.
+    fn relaid(&mut self) -> Result<()> {
+        let (history, follow) = session::follow_all(&self.path, &cancel::CANCELLED)?;
+        self.state.replay(&history);
+        self.follow = Some(follow);
+        Ok(())
+    }
     fn interact(&mut self, term: &mut Terminal) -> Result<()> {
         let mut dirty = true;
         // The running turn's seconds and spinner step, redrawn as either changes.
@@ -310,6 +322,8 @@ impl<'a> Ui<'a> {
             cancel::check(&cancel::CANCELLED)?;
             dirty |= self.drain(term)?;
             dirty |= self.follow();
+            // A resize keeps the terminal's own rewrap of what it holds; the
+            // next draw puts the live area back under the transcript.
             dirty |= term.resized()?;
             let now = self.state.tick();
             dirty |= std::mem::replace(&mut tick, now) != now;
@@ -897,6 +911,14 @@ impl<'a> Ui<'a> {
         if records.is_empty() {
             return changed;
         }
+        // An edit replaces the conversation: read the log whole, and replace
+        // the screen's rows instead of adding to them.
+        if records
+            .iter()
+            .any(|record| matches!(record, Record::Edit { .. }))
+        {
+            return self.reload();
+        }
         self.state.followed(records);
         if let Some(settings) = settings {
             self.take_settings(settings);
@@ -910,16 +932,16 @@ impl<'a> Ui<'a> {
     /// it began elsewhere. One that cannot be read is noted once, and the
     /// length read so far kept, so a prompt is still checked against it.
     fn reload(&mut self) -> bool {
-        match session::follow(&self.path, &cancel::CANCELLED) {
+        match session::follow_all(&self.path, &cancel::CANCELLED) {
             Ok((history, follow)) => {
-                if self
+                let changed = self
                     .follow
                     .as_ref()
-                    .is_some_and(|follow| follow.bytes() > 0)
-                {
+                    .is_some_and(|follow| follow.bytes() > 0);
+                self.state.replay(&history);
+                if changed {
                     self.state.note("the log changed; shown again");
                 }
-                self.state.replay(&history);
                 self.follow = Some(follow);
                 self.lost = false;
                 if let Some(settings) = history.settings {
@@ -1010,8 +1032,12 @@ impl<'a> Ui<'a> {
             .ok_or_else(nothing)?;
         let prompt = prompt.content.clone().unwrap_or_default();
         let entries = (0..index).map(Entry::Keep).collect();
-        let (_, written) = session::edit(&self.path, messages, entries, &cancel::CANCELLED)?;
-        self.wrote(written);
+        let _ = session::edit(&self.path, messages, entries, &cancel::CANCELLED)?;
+        // The rows of the dropped prompts leave the screen: the log is read
+        // again whole and the view replaces what it showed.
+        let (history, follow) = session::follow_all(&self.path, &cancel::CANCELLED)?;
+        self.state.replay(&history);
+        self.follow = Some(follow);
         self.state.rewound(count, prompt);
         Ok(())
     }
@@ -1123,7 +1149,7 @@ impl<'a> Ui<'a> {
             Err(error) => return Err(error.into()),
         };
         let (history, follow) = if existing {
-            let (history, follow) = session::follow(&path, &cancel::CANCELLED)?;
+            let (history, follow) = session::follow_all(&path, &cancel::CANCELLED)?;
             let recorded = history.header().ok_or(Error::new("InvalidSession"))?;
             cfg.cwd = recorded.cwd.clone();
             let back = crate::file::directory(&cfg.cwd);
@@ -1159,6 +1185,10 @@ impl<'a> Ui<'a> {
             effort: cfg.effort,
             ..recorded.clone()
         });
+        (self.reframe, self.instructions) = (Reframe::default(), None);
+        self.state.select();
+        self.state.meta = meta(&cfg, self.name.as_deref(), &path, self.sessions);
+        self.state.replay(&history);
         if let Some(gone) = recorded.filter(|recorded| recorded.profile != cfg.name) {
             let profile = &gone.profile;
             self.state.note(&format!(
@@ -1166,10 +1196,6 @@ impl<'a> Ui<'a> {
                  until `/profile NAME` applies one"
             ));
         }
-        (self.reframe, self.instructions) = (Reframe::default(), None);
-        self.state.select();
-        self.state.meta = meta(&cfg, self.name.as_deref(), &path, self.sessions);
-        self.state.replay(&history);
         self.state.children = crate::usage::UsageTotal {
             unpriced: !history.children.is_empty(),
             ..crate::usage::UsageTotal::default()
@@ -1281,6 +1307,14 @@ impl<'a> Ui<'a> {
                     if let Some((_, written)) = &edited {
                         self.wrote(written.clone());
                         self.state.usage.last = None;
+                        // The editor replaced the conversation: show what it
+                        // kept, not the rows it removed.
+                        if let Ok((history, follow)) =
+                            session::follow_all(&self.path, &cancel::CANCELLED)
+                        {
+                            self.state.replay(&history);
+                            self.follow = Some(follow);
+                        }
                     }
                     // New instructions are a new frame.
                     let mut cache = None;
@@ -1340,9 +1374,14 @@ impl<'a> Ui<'a> {
         failed: &'static str,
     ) -> Result<()> {
         let worker = &mut self.worker;
-        term.lend(&mut self.state, program, path, failed, |state| {
+        let result = term.lend(&mut self.state, program, path, failed, |state| {
             worker.as_mut().is_some_and(|worker| worker.idle(state))
-        })
+        });
+        // The program had the screen: read the log again, so the next draw
+        // writes the transcript back from the top instead of leaving the
+        // program's own rows there.
+        self.relaid()?;
+        result
     }
     /// Edit `text` through a private file.
     fn edit_text(&mut self, term: &mut Terminal, text: &str, limit: usize) -> Result<String> {
@@ -2447,10 +2486,12 @@ mod tests {
         assert_eq!(ui.enter("/rewind 3"), "NothingToRewind");
         ui.key("/rewind");
         ui.press(Code::Enter);
-        assert_eq!(
-            ui.shown(),
-            "rewound 1 prompt; the model no longer sees them\n"
+        let shown = ui.shown();
+        assert!(
+            shown.ends_with("rewound 1 prompt; the model no longer sees them\n"),
+            "{shown}"
         );
+        assert!(!shown.contains("beta reply"), "{shown}");
         assert_eq!(ui.state.prompt.text, "beta");
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
         ui.enter("gamma");
@@ -2715,7 +2756,7 @@ mod tests {
         // Another view shows them as they come, and takes the settings.
         assert!(b.follow());
         let shown = b.shown();
-        assert!(shown.contains("› two\n\nsecond\n"), "{shown}");
+        assert!(shown.contains("two\n\nsecond\n"), "{shown}");
         assert!(shown.ends_with("effort low\n"), "{shown}");
         assert_eq!(b.state.meta.head, "fixture low");
         assert!(!b.follow());
@@ -2729,7 +2770,7 @@ mod tests {
         // reporting refusal. Otherwise the ordinary tail reader supplies it.
         a.follow();
         let followed = a.shown();
-        assert_eq!((shown + &followed).matches("› three\n\nthird\n").count(), 1);
+        assert_eq!((shown + &followed).matches("three\n\nthird\n").count(), 1);
         assert!(a.enter("four").contains("fourth"));
         // Settings this view cannot take are noted, and its own kept.
         let mut taken = a.settings();
@@ -2763,7 +2804,11 @@ mod tests {
             ui.follow();
             (!ui.working()).then_some(())
         });
-        assert!(b.shown().contains("edited"));
+        let shown = b.shown();
+        assert!(
+            !shown.contains("fourth") && !shown.lines().any(|line| line == "four"),
+            "{shown}"
+        );
         // A log that no longer goes on from what was read is shown again.
         let log = path.join("conversation.jsonl");
         let len = fs::metadata(&log).unwrap().len();
@@ -2775,10 +2820,7 @@ mod tests {
             .unwrap();
         assert!(b.follow());
         let shown = b.shown();
-        assert!(
-            shown.starts_with("the log changed; shown again\n"),
-            "{shown}"
-        );
+        assert!(shown.contains("the log changed; shown again\n"), "{shown}");
         assert_eq!(peer.finish().len(), 4);
     }
 
@@ -2933,11 +2975,15 @@ mod tests {
         let busy = session::Session::existing(&path).unwrap();
         let shown = a.enter("hi");
         assert!(shown.contains("failed: SessionBusy"), "{shown}");
-        assert!(!shown.contains("› hi"), "{shown}");
+        assert!(!shown.lines().any(|line| line == "hi"), "{shown}");
         assert_eq!(a.state.prompt.text, "hi");
         drop(busy);
         let shown = a.enter("hi");
-        assert_eq!(shown.matches("› hi").count(), 1, "{shown}");
+        assert_eq!(
+            shown.lines().filter(|line| *line == "hi").count(),
+            1,
+            "{shown}"
+        );
         assert!(shown.contains("two"), "{shown}");
         assert_eq!(peer.finish().len(), 2);
     }

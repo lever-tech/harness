@@ -5,7 +5,9 @@
 use crate::support;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::Mutex, time::Duration};
-use support::{Captured, Peer, Rng, body, call, events, fuzz, lh, named, response, stream};
+use support::{
+    Captured, Peer, Rng, body, call, events, fuzz_parallel, lh, named, response, stream,
+};
 
 const KEY: &str = "synthetic-fault-key";
 /// The provider's own words: shown as a warning, never recorded.
@@ -304,7 +306,7 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
-    fuzz(40, |rng| {
+    fuzz_parallel(40, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
         // Left to its default of 4 at times.
         let retry_max = rng.range(0..=4) as u64;

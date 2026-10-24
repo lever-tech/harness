@@ -6,6 +6,8 @@ mod owner;
 mod reaper;
 mod registry;
 mod transport;
+#[cfg(test)]
+pub(crate) use transport::socket_path;
 
 use crate::{
     clock::Clock,

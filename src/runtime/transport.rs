@@ -32,8 +32,6 @@ use std::{
 };
 
 const PROTOCOL: u32 = 3;
-const SOCKET: &str = "runtime.sock";
-const LOCK: &str = "runtime.lock";
 const FRAME: usize = 8 * 1024 * 1024;
 const CLIENTS: usize = 64;
 #[cfg(test)]
@@ -78,6 +76,23 @@ impl Identity {
         };
         let _ = CURRENT.set(identity.clone());
         Ok(identity)
+    }
+    /// One runtime name per build. A newer build therefore starts beside an
+    /// older one that still holds views, instead of being refused by it.
+    fn tag(&self) -> String {
+        self.digest[..6]
+            .iter()
+            .fold(String::new(), |mut tag, byte| {
+                tag.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex"));
+                tag.push(char::from_digit(u32::from(byte & 0xf), 16).expect("hex"));
+                tag
+            })
+    }
+    fn socket_name(&self) -> String {
+        format!("runtime-{}.sock", self.tag())
+    }
+    fn lock_name(&self) -> String {
+        format!("runtime-{}.lock", self.tag())
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -250,14 +265,23 @@ pub fn canonical(path: &Path) -> Result<PathBuf> {
         }
     }
 }
-fn socket(root: &Path) -> Result<PathBuf> {
-    let path = root.join(SOCKET);
+fn socket(root: &Path, identity: &Identity) -> Result<PathBuf> {
+    let path = root.join(identity.socket_name());
     // sockaddr_un.sun_path has 104 bytes on macOS, including its terminator.
     // Reject explicitly, rather than letting bind truncate/alias a pathname.
     if path.as_os_str().as_bytes().len() >= 104 {
         return Err(Error::new("RuntimeSocketPathLimit"));
     }
     Ok(path)
+}
+/// The socket this build uses under `root`, for tests that assert leftovers.
+#[cfg(test)]
+pub(crate) fn socket_path(root: &Path) -> Result<PathBuf> {
+    socket(root, &Identity::current()?)
+}
+#[cfg(test)]
+fn lock_name() -> String {
+    Identity::current().expect("identity").lock_name()
 }
 fn check_socket(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
@@ -424,8 +448,8 @@ fn connect_socket(path: &Path) -> Result<UnixStream> {
 
 pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
     Directory::open(root)?;
-    let path = socket(root)?;
     let identity = Identity::current()?;
+    let path = socket(root, &identity)?;
     let mut launched: Option<Arc<AtomicBool>> = None;
     let mut attempts = 0;
     for _ in 0..250 {
@@ -473,7 +497,7 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
             // Discovery/handshake precedes every command. Retry an exiting
             // authority, never an action with an uncertain acceptance result.
             Err(error) if retry_startup(&error) => {
-                if startup_available(root, launched.as_deref(), attempts)? {
+                if startup_available(root, &identity, launched.as_deref(), attempts)? {
                     launched = Some(spawn(root, clock.clone())?);
                     attempts += 1;
                 }
@@ -486,7 +510,7 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
 }
 fn startup_error(error: Error) -> Error {
     if matches!(error.name(), "RuntimeProtocol" | "RuntimeIdentity") {
-        error.with(Fact::Detail("next", "a runtime from another lh build may still be running; use its still-open views to finish or cancel work (or wait), then close those views and any persistent lh serve entry and retry; do not delete sockets or locks".into()))
+        error.with(Fact::Detail("next", "the runtime named for this build answers as another executable; finish or cancel its work and close its views, or wait for it to exit, then retry; do not delete sockets or locks".into()))
     } else {
         error
     }
@@ -499,7 +523,12 @@ fn retry_startup(error: &Error) -> bool {
         .iter()
         .any(|code| error.facts().contains(&Fact::Os(*code)))
 }
-fn startup_available(root: &Path, previous: Option<&AtomicBool>, attempts: usize) -> Result<bool> {
+fn startup_available(
+    root: &Path,
+    identity: &Identity,
+    previous: Option<&AtomicBool>,
+    attempts: usize,
+) -> Result<bool> {
     if attempts >= STARTS || previous.is_some_and(|exited| !exited.load(Ordering::Acquire)) {
         return Ok(false);
     }
@@ -507,7 +536,7 @@ fn startup_available(root: &Path, previous: Option<&AtomicBool>, attempts: usize
     // hold the lock. A competing starter can still win after this probe;
     // the existing flock arbitration makes that harmless.
     let directory = Directory::open(root)?;
-    let held = directory.file(LOCK, Open::Either)?;
+    let held = directory.file(&identity.lock_name(), Open::Either)?;
     let free = file::lock(&held)?;
     if free {
         file::unlock(&held);
@@ -677,16 +706,17 @@ impl Shared {
 struct SocketGuard {
     directory: Directory,
     held: File,
+    name: String,
     dev: u64,
     ino: u64,
 }
 impl SocketGuard {
     fn remove_socket(&self) {
-        let path = self.directory.path().join(SOCKET);
+        let path = self.directory.path().join(&self.name);
         if fs::symlink_metadata(&path)
             .is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino)
         {
-            let _ = self.directory.remove(SOCKET);
+            let _ = self.directory.remove(&self.name);
         }
     }
 }
@@ -727,13 +757,15 @@ fn serve_with_registry(
 ) -> Result<()> {
     let root = canonical(root)?;
     let directory = Directory::open(&root)?;
-    let path = socket(&root)?;
-    let held = directory.file(LOCK, Open::Either)?;
+    let identity = Identity::current()?;
+    let name = identity.socket_name();
+    let path = socket(&root, &identity)?;
+    let held = directory.file(&identity.lock_name(), Open::Either)?;
     if !file::lock(&held)? {
         return Ok(());
     }
     match stale_socket(&path) {
-        Ok(_) => directory.remove(SOCKET)?,
+        Ok(_) => directory.remove(&name)?,
         Err(error) if error.name() == "FileNotFound" => {}
         Err(error) => return Err(error),
     }
@@ -742,13 +774,13 @@ fn serve_with_registry(
     let guard = SocketGuard {
         directory,
         held,
+        name,
         dev: meta.dev(),
         ino: meta.ino(),
     };
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     check_socket(&path)?;
     listener.set_nonblocking(true)?;
-    let identity = Identity::current()?;
     let incarnation = file::random()?;
     let shared = Arc::new(Shared {
         root: root.clone(),
@@ -1224,20 +1256,24 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::symlink;
 
+    fn identity() -> Identity {
+        Identity::current().unwrap()
+    }
+
     #[test]
     fn an_owned_bind_before_chmod_window_is_retried_without_connecting_or_launching() {
         let tmp = tempdir();
         let directory = Directory::open(tmp.path()).unwrap();
-        let held = directory.file(LOCK, Open::Either).unwrap();
+        let held = directory.file(&lock_name(), Open::Either).unwrap();
         assert!(file::lock(&held).unwrap());
-        let path = tmp.path().join(SOCKET);
+        let path = socket_path(tmp.path()).unwrap();
         let _listener = UnixListener::bind(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let error = check_socket(&path).unwrap_err();
         assert_eq!(error.name(), "RuntimeStarting");
         assert!(retry_startup(&error));
         assert!(
-            !startup_available(tmp.path(), None, 0).unwrap(),
+            !startup_available(tmp.path(), &identity(), None, 0).unwrap(),
             "the starting owner keeps arbitration"
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1351,10 +1387,10 @@ mod tests {
         let error = completed.recv_timeout(HANG).unwrap().unwrap_err();
         join.join().unwrap();
         assert_eq!(error.name(), "RuntimeInterrupted");
-        assert!(!tmp.path().join(SOCKET).exists());
+        assert!(!socket_path(tmp.path()).unwrap().exists());
         let held = Directory::open(tmp.path())
             .unwrap()
-            .file(LOCK, Open::Either)
+            .file(&lock_name(), Open::Either)
             .unwrap();
         assert!(
             file::lock(&held).unwrap(),
@@ -1409,7 +1445,7 @@ mod tests {
             assert_eq!(error.name(), name);
             assert!(!retry_startup(&error));
             let report = error.report(false);
-            assert!(report.contains("runtime from another lh build may still be running"));
+            assert!(report.contains("answers as another executable"));
             assert!(report.contains("do not delete sockets or locks"));
         }
         assert!(
@@ -1532,21 +1568,70 @@ mod tests {
         );
     }
     #[test]
+    fn another_builds_running_runtime_shares_no_name_and_blocks_nothing() {
+        let tmp = tempdir();
+        let ours = identity();
+        let older = Identity {
+            path: b"/synthetic/older-build".to_vec(),
+            digest: [0x5a; 32],
+        };
+        let theirs = socket(tmp.path(), &older).unwrap();
+        assert_ne!(socket_path(tmp.path()).unwrap(), theirs);
+        assert_ne!(ours.lock_name(), older.lock_name());
+        // A live runtime of another build: its socket and its lock.
+        let held = Directory::open(tmp.path())
+            .unwrap()
+            .file(&older.lock_name(), Open::Either)
+            .unwrap();
+        assert!(file::lock(&held).unwrap());
+        let listener = UnixListener::bind(&theirs).unwrap();
+        assert!(startup_available(tmp.path(), &ours, None, 0).unwrap());
+        assert!(!startup_available(tmp.path(), &older, None, 0).unwrap());
+        // The upgrade path: this build starts its own runtime beside it.
+        let root = tmp.path().to_owned();
+        let (ready, receive) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
+        receive.recv_timeout(HANG).unwrap();
+        let sessions = tmp.path().join("sessions");
+        file::create_dir(&sessions).unwrap();
+        let mut connection = connect(tmp.path(), &Clock::test(None)).unwrap();
+        assert!(matches!(
+            connection
+                .call(Action::Open {
+                    path: sessions.join("one").as_os_str().as_bytes().into(),
+                    sessions: sessions.as_os_str().as_bytes().into(),
+                    seen: Some(0),
+                    name: None
+                })
+                .unwrap(),
+            Reply::Opened { busy: None }
+        ));
+        drop(connection);
+        join.join().unwrap().unwrap();
+        assert!(!socket_path(tmp.path()).unwrap().exists());
+        assert!(
+            fs::symlink_metadata(&theirs).is_ok(),
+            "this build's runtime touched another build's socket"
+        );
+        drop(listener);
+        file::unlock(&held);
+    }
+    #[test]
     fn bounded_startup_requires_prior_child_exit_and_free_authority_lock() {
         let tmp = tempdir();
         let exited = AtomicBool::new(false);
-        assert!(startup_available(tmp.path(), None, 0).unwrap());
-        assert!(!startup_available(tmp.path(), Some(&exited), 1).unwrap());
+        assert!(startup_available(tmp.path(), &identity(), None, 0).unwrap());
+        assert!(!startup_available(tmp.path(), &identity(), Some(&exited), 1).unwrap());
         exited.store(true, Ordering::Release);
         let held = Directory::open(tmp.path())
             .unwrap()
-            .file(LOCK, Open::Either)
+            .file(&lock_name(), Open::Either)
             .unwrap();
         assert!(file::lock(&held).unwrap());
-        assert!(!startup_available(tmp.path(), Some(&exited), 1).unwrap());
+        assert!(!startup_available(tmp.path(), &identity(), Some(&exited), 1).unwrap());
         file::unlock(&held);
-        assert!(startup_available(tmp.path(), Some(&exited), 1).unwrap());
-        assert!(!startup_available(tmp.path(), Some(&exited), STARTS).unwrap());
+        assert!(startup_available(tmp.path(), &identity(), Some(&exited), 1).unwrap());
+        assert!(!startup_available(tmp.path(), &identity(), Some(&exited), STARTS).unwrap());
     }
     #[test]
     fn startup_retries_only_discovery_failures_and_question_limit_keeps_its_static_name() {
@@ -1596,7 +1681,7 @@ mod tests {
     }
     #[test]
     fn socket_path_bound_and_canonical_aliases_are_explicit() {
-        assert!(socket(Path::new(&format!("/{}", "a".repeat(104)))).is_err());
+        assert!(socket(Path::new(&format!("/{}", "a".repeat(104))), &identity()).is_err());
         let tmp = tempdir();
         let actual = tmp.path().join("actual");
         file::create_dir(&actual).unwrap();
@@ -1606,7 +1691,7 @@ mod tests {
             canonical(&alias.join("missing/session")).unwrap(),
             actual.join("missing/session")
         );
-        let path = tmp.path().join(SOCKET);
+        let path = socket_path(tmp.path()).unwrap();
         fs::write(&path, b"not a socket").unwrap();
         assert_eq!(check_socket(&path).unwrap_err().name(), "UnsafePermissions");
         assert!(path.exists(), "unsafe artifacts must never be cleaned up");
@@ -1679,7 +1764,7 @@ mod tests {
                 !join.is_finished(),
                 "normal exit must include cleanup completion"
             );
-            assert!(tmp.path().join(SOCKET).exists());
+            assert!(socket_path(tmp.path()).unwrap().exists());
             if let Some(deadline) = timeout {
                 interrupted.store(true, Ordering::Release);
                 while !registry.stopping() {
@@ -1731,24 +1816,28 @@ mod tests {
                 crate::clock::TEST_START_MS,
                 "lifecycle time must not move model time"
             );
-            assert!(!tmp.path().join(SOCKET).exists());
+            assert!(!socket_path(tmp.path()).unwrap().exists());
         }
     }
     #[test]
     fn one_flock_winner_owns_stale_cleanup_and_closing_last_view_reaps_authority() {
         let tmp = tempdir();
         // A dead private socket is recoverable only by the flock winner.
-        let stale = UnixListener::bind(tmp.path().join(SOCKET)).unwrap();
-        fs::set_permissions(tmp.path().join(SOCKET), fs::Permissions::from_mode(0o755)).unwrap();
+        let stale = UnixListener::bind(socket_path(tmp.path()).unwrap()).unwrap();
+        fs::set_permissions(
+            socket_path(tmp.path()).unwrap(),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         drop(stale);
         let held = Directory::open(tmp.path())
             .unwrap()
-            .file(LOCK, Open::Either)
+            .file(&lock_name(), Open::Either)
             .unwrap();
         assert!(file::lock(&held).unwrap());
         serve(tmp.path(), None, Clock::test(None)).unwrap();
         assert!(
-            tmp.path().join(SOCKET).exists(),
+            socket_path(tmp.path()).unwrap().exists(),
             "loser must not remove the socket"
         );
         file::unlock(&held);
@@ -1773,7 +1862,7 @@ mod tests {
         drop(connection);
         let clock = Clock::default();
         let end = clock.now() + HANG;
-        while tmp.path().join(SOCKET).exists() {
+        while socket_path(tmp.path()).unwrap().exists() {
             assert!(
                 clock.now() < end,
                 "authority did not exit after last idle view"
@@ -1882,7 +1971,7 @@ mod tests {
         drop(second);
         let clock = Clock::default();
         let end = clock.now() + HANG;
-        while root.join(SOCKET).exists() {
+        while socket_path(&root).unwrap().exists() {
             assert!(clock.now() < end, "non-UTF-8 root authority did not exit");
             thread::yield_now();
         }
@@ -2009,7 +2098,7 @@ mod tests {
                 thread::yield_now();
             }
             drop(client);
-            while tmp.path().join(SOCKET).exists() {
+            while socket_path(tmp.path()).unwrap().exists() {
                 assert!(clock.now() < end, "send-now authority did not exit");
                 thread::yield_now();
             }
@@ -2118,7 +2207,7 @@ mod tests {
         }
         assert!(!second.busy());
         drop(second);
-        while tmp.path().join(SOCKET).exists() {
+        while socket_path(tmp.path()).unwrap().exists() {
             assert!(clock.now() < end, "shared authority did not exit");
             thread::yield_now();
         }
@@ -2273,7 +2362,7 @@ mod tests {
         }
         drop(first);
         drop(second);
-        while tmp.path().join(SOCKET).exists() {
+        while socket_path(tmp.path()).unwrap().exists() {
             assert!(clock.now() < end, "target test authority did not exit");
             thread::yield_now();
         }
@@ -2453,7 +2542,7 @@ mod tests {
         }
         drop(script);
         drop(watcher);
-        while tmp.path().join(SOCKET).exists() {
+        while socket_path(tmp.path()).unwrap().exists() {
             assert!(clock.now() < end, "scripted test authority did not exit");
             thread::yield_now();
         }
@@ -2607,7 +2696,7 @@ mod tests {
             }
             drop(receiver);
             drop(second);
-            while tmp.path().join(SOCKET).exists() {
+            while socket_path(tmp.path()).unwrap().exists() {
                 assert!(clock.now() < end, "delivery test authority did not exit");
                 thread::yield_now();
             }
@@ -2650,7 +2739,7 @@ mod tests {
             })
             .collect();
         // No greeting or executable identity has been sent by this peer.
-        let mut stream = connect_socket(&socket(tmp.path()).unwrap()).unwrap();
+        let mut stream = connect_socket(&socket(tmp.path(), &identity()).unwrap()).unwrap();
         let refusal: serde_json::Value = read(&mut stream, &Clock::default()).unwrap();
         assert_eq!(
             refusal,
@@ -2684,7 +2773,7 @@ mod tests {
             thread::yield_now();
         }
         join.join().unwrap().unwrap();
-        assert!(!tmp.path().join(SOCKET).exists());
+        assert!(!socket_path(tmp.path()).unwrap().exists());
     }
     #[test]
     fn attached_session_and_transport_caps_refuse_whole_without_evicting_views() {

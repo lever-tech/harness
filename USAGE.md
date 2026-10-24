@@ -46,19 +46,25 @@ Real authenticated proxy/TLS/phone deployment requires separate
 setup and verification; follow [Web client](#web-client), never expose the backend
 directly. No installer, service activation or ingress configuration is implied.
 
-Before upgrading, retain the old executable. Finish accepted work, or cancel it
-explicitly, then close the old terminal views and stop any persistent `lh serve`
-entry. After the old runtime exits, back up session data privately. Do not open
-backups as live sessions: a copy becomes a separate execution. A runtime from
-another executable is refused with `RuntimeIdentity`, or `RuntimeProtocol`
-when its protocol differs; it is never killed or replaced automatically.
-The same applies to `mk run` after rebuilding while an older runtime remains
-active: finish or cancel its work and close its views and persistent entry
-before retrying.
-If the old executable is missing, restore a byte-identical copy to reattach.
-Existing views can still finish or cancel their work. Do not delete runtime
-sockets or locks to bypass refusal. Forced termination can leave uncertain
-effects or provider billing; inspect session logs before retrying work.
+Each executable names its runtime after its own bytes, so a newer build
+starts its own runtime beside an older one that is still running: the old
+runtime keeps its views and exits when the last of them closes, and the new
+build never kills, replaces or refuses it. The same holds for `mk run` after a
+rebuild. No terminal or persistent `lh serve` entry has to stop first. A
+session the older runtime still holds answers `SessionBusy` to the newer build
+until its work finishes or is cancelled, so finish that work in its own views
+before opening the same session in the new build.
+
+Before upgrading, retain the old executable, and back up session data
+privately once its runtime has exited. Do not open backups as live sessions: a
+copy becomes a separate execution. If the old executable is missing, restore a
+byte-identical copy to reattach. Do not delete runtime sockets or locks: a
+live runtime's name must stay bound. Forced termination can leave uncertain
+effects or provider billing; inspect session logs before retrying work. A
+runtime killed rather than exited leaves its socket name behind, which that
+build reclaims when it next starts. `RuntimeIdentity`, or `RuntimeProtocol`
+when the protocol differs, now means the socket named for this build answers
+as another executable, never that an older build is running.
 
 Copy the new executable to a new filename in the destination directory, set its
 executable permissions, then rename it over `lh`. Do not overwrite or truncate
@@ -146,13 +152,43 @@ executable is refused, not killed; close its views and let accepted work finish
 or explicitly cancel it before replacing that runtime. See [Deployment](#deployment)
 for upgrades and recovery when the old executable is missing.
 
-Output goes to the terminal's own scrollback. Each call shows as one dimmed
+Output goes to the terminal's own scrollback. On launch the UI scrolls one
+screen into that scrollback and starts at the top, so the startup line is the
+first row and the input stays next to the transcript as it grows. One blank
+line sets the transcript apart from the startup line, whether the first
+record shows at launch or arrives later; a session with nothing to show shows
+the line and the input alone.
+Opening a session loads its whole history within the log's byte limit, so the
+terminal's own scrolling reaches it. The input is framed by two horizontal
+rules and has no prompt marker; user messages have no marker either.
+`/rewind` and an editor edit repaint the visible transcript from the log, so
+rows the conversation dropped leave the screen; rows already above the screen
+remain in the scrollback. A repaint writes only the rows the screen holds and
+erases the input a row at a time.
+The input follows the transcript: right under the first message of a new
+session, and on the screen's last rows once the transcript has filled them.
+Resizing keeps the terminal's own rewrap, and a new width reads the visible
+records back so they are written from the top where they now land. The input
+is drawn by absolute row and finished rows print below the transcript's last
+row, so resizing neither repeats a row in the scrollback nor writes the input
+into it.
+
+Each call shows as one dimmed
 line: `$ git status · 1.2s` for the shell, `$ mcp SERVER TOOL …` and `$ agent
 NAME …` for the others; only a failure such as `exit 1` stands out. A call
 is printed as one logical line, with metadata inline and no hanging indent;
 the terminal wraps it to its width. One blank line sets a user message apart
 from the reply and its calls; those run on as
-plain rows. Turns and the input prompt also use one blank line of spacing.
+plain rows. A blank row above the input's top rule sets it off from the
+transcript.
+Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take the
+styles they name and nest inside each other either way, `` `code` `` the accent
+color, a `#` heading keeps its hashes on an accented line so the level still
+reads, and a fence's ```` ``` ```` lines give way to accented content. A
+backslash makes the punctuation after it text and goes itself. A link shows its
+text, then its URL in the accent, which a terminal that takes OSC 8 makes
+clickable and a copy keeps. Unmatched markers, `snake_case`, and every other
+Markdown (images, tables, quotes, rules) stay as written.
 Its output stays in `tool-N.bin` in the session directory. A model request
 shows `requested` until its first text, reasoning, or tool-argument output
 arrives, then `generating` through the rest of the stream. The row includes
@@ -218,11 +254,12 @@ blocks.
 
 An approval shows the exact command and the rule that asked, wrapped to the
 terminal with its own lines kept. An approval, and the end of a turn, ring the
-bell and post a desktop notification naming the session (`"notify": false`
-turns both off). **y** runs the call once, **n** declines it, Esc cancels the
-turn. Nothing is remembered. The shared execution owner can hold at most
-65 pending approvals runtime-wide, including descendants; further approval
-requests fail with `ApprovalLimit`, never imply permission.
+bell and post a desktop notification naming the session; approvals queued
+behind the one shown do not ring again (`"notify": false` turns both off).
+**y** runs the call once, **n** declines it, Esc cancels the turn. Nothing is
+remembered. The shared execution owner can hold at most 65 pending approvals
+runtime-wide, including descendants; further approval requests fail with
+`ApprovalLimit`, never imply permission.
 
 ## Web client
 
@@ -295,7 +332,8 @@ connection deadline. A slow peer or an event-stream reader can retain one
 of the 16 connection slots; these limits are not a safe public-ingress boundary.
 
 The page shows the transcript, an input line, a palette built from `/help`,
-and buttons for approvals. Routes below are relative to `/s/ID/`.
+and buttons for approvals; it prints reply text as the model wrote it, markers
+and all, having no renderer of its own. Routes below are relative to `/s/ID/`.
 `POST prompt` carries `text`; inference, `/compact` and `/rewind` also require
 `target: {incarnation, run, seen}` from the browser's observed control state.
 An explicit `run: null` means idle; `seen` is the observed log byte boundary,

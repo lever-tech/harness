@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-/// Messages a history keeps in its tail, to show when a session opens.
+/// Messages a web replay keeps in a session's tail. The terminal UI reads a
+/// log with `follow_all`, whose tail is the whole log within its byte limit.
 pub const REPLAY_LIMIT: usize = 64;
 /// A failure's facts in one line, cut to this many bytes.
 const DETAIL_LIMIT: usize = 4096;
@@ -340,12 +341,15 @@ pub struct History {
     pub children: BTreeMap<String, Child>,
     /// The log ended in a line cut short, which the next write drops.
     pub torn: bool,
-    /// The newest records, up to `REPLAY_LIMIT` messages, when kept; and how
-    /// many messages fell out before them.
+    /// The newest records, up to the tail limit's messages, when kept; and
+    /// how many messages fell out before them.
     pub tail: VecDeque<Record>,
     pub skipped: usize,
     shown: usize,
     pub(super) keep: bool,
+    /// Messages the tail keeps; `None` is `REPLAY_LIMIT`, `Some(usize::MAX)`
+    /// keeps every record the log holds.
+    tail_limit: Option<usize>,
     /// What the last policy record allows the next tool result to be.
     expected: Option<Expected>,
 }
@@ -363,6 +367,23 @@ enum Expected {
     Skipped(Skip),
 }
 impl History {
+    /// A history whose tail keeps `limit` messages, `None` for the web
+    /// replay limit.
+    pub(super) fn keeping(limit: Option<usize>) -> Self {
+        Self {
+            tail_limit: limit,
+            ..Self::default()
+        }
+    }
+    /// The messages this tail keeps, as the scan that made it set.
+    pub(super) fn limit(&self) -> Option<usize> {
+        self.tail_limit
+    }
+    /// Keep `limit` messages: the first line of a log makes a new history,
+    /// which must keep the scan's setting.
+    pub(super) fn set_limit(&mut self, limit: Option<usize>) {
+        self.tail_limit = limit;
+    }
     /// A history of `header` alone: its first frame makes the system
     /// message.
     pub(super) fn new(header: Header) -> Self {
@@ -430,10 +451,14 @@ impl History {
         if !valid {
             return Err(Error::new("InvalidRecord"));
         }
+        let mut edited = false;
         match record {
             Record::Message { message } => self.message(message)?,
             Record::Policy(policy) => self.policy(policy)?,
-            Record::Edit { messages } => self.edit(messages)?,
+            Record::Edit { messages } => {
+                self.edit(messages)?;
+                edited = true;
+            }
             Record::Frame(frame) => {
                 match self.messages.first_mut() {
                     Some(system) => *system = frame.system(),
@@ -462,16 +487,39 @@ impl History {
             }
         }
         if let Some(record) = kept {
-            let message = |record: &Record| matches!(record, Record::Message { .. });
-            self.shown += message(&record) as usize;
-            self.tail.push_back(record);
-            while self.shown > REPLAY_LIMIT {
-                if self.tail.pop_front().as_ref().is_some_and(message) {
-                    (self.shown, self.skipped) = (self.shown - 1, self.skipped + 1);
-                }
+            if edited {
+                self.rebuild_tail();
+            } else {
+                let message = |record: &Record| matches!(record, Record::Message { .. });
+                self.shown += message(&record) as usize;
+                self.tail.push_back(record);
+                self.trim_tail();
             }
         }
         Ok(())
+    }
+    /// An edit replaces the conversation; the records of what it dropped
+    /// must not be shown again. Keep one message record per message it left,
+    /// oldest first, within the tail limit.
+    fn rebuild_tail(&mut self) {
+        self.tail.clear();
+        self.shown = self.messages.len();
+        self.skipped = 0;
+        self.tail.extend(
+            self.messages
+                .iter()
+                .cloned()
+                .map(|message| Record::Message { message }),
+        );
+        self.trim_tail();
+    }
+    fn trim_tail(&mut self) {
+        let message = |record: &Record| matches!(record, Record::Message { .. });
+        while self.shown > self.tail_limit.unwrap_or(REPLAY_LIMIT) {
+            if self.tail.pop_front().as_ref().is_some_and(message) {
+                (self.shown, self.skipped) = (self.shown - 1, self.skipped + 1);
+            }
+        }
     }
     fn message(&mut self, message: Message) -> Result<()> {
         check(&message)?;
@@ -720,6 +768,59 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_edit_drops_removed_messages_from_the_display_tail() {
+        let header = Header {
+            cwd: "/fixture".into(),
+            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+            created_ms: 0,
+        };
+        let mut history = History::new(header);
+        history.keep = true;
+        history.tail_limit = Some(usize::MAX);
+        let frame = Frame {
+            endpoint: "http://127.0.0.1:1/model".into(),
+            wire: Wire::ChatCompletions,
+            model: "fixture".into(),
+            effort: None,
+            max_tokens: None,
+            instructions: "instructions\n".into(),
+            tools: Vec::new(),
+            extra_body: None,
+            cache_ttl: None,
+        };
+        history.apply(Record::Frame(frame)).unwrap();
+        for (role, text) in [
+            (Role::User, "one"),
+            (Role::Assistant, "a1"),
+            (Role::User, "two"),
+            (Role::Assistant, "a2"),
+        ] {
+            history
+                .apply(Record::Message {
+                    message: Message::text(role, text.into()),
+                })
+                .unwrap();
+        }
+        assert_eq!(history.tail.len(), 5);
+        history
+            .apply(Record::Edit {
+                messages: vec![Entry::Keep(0), Entry::Keep(1), Entry::Keep(2)],
+            })
+            .unwrap();
+        assert_eq!(history.messages.len(), 3);
+        let shown: Vec<String> = history
+            .tail
+            .iter()
+            .filter_map(|record| match record {
+                Record::Message { message } => message.content.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, ["instructions", "one", "a1"]);
+        assert_eq!(history.skipped, 0);
+    }
+
     #[test]
     fn completion_outcomes_keep_their_persisted_spellings() {
         for (outcome, encoded) in [

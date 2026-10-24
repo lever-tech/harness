@@ -116,7 +116,7 @@ impl Script {
 impl Drop for Script {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            crate::phone::stop_runtime(&self.root.join("state/lh/runtime.sock"), libc::SIGTERM);
+            crate::phone::stop(&self.root);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -142,7 +142,7 @@ fn assert_requests(requests: &[support::Captured], prompt: &str, expected: usize
 }
 fn idle(root: &Path) {
     assert!(
-        support::until(|| !root.join("state/lh/runtime.sock").exists()),
+        support::until(|| support::runtime_socket(root).is_none()),
         "scripted root retained an idle runtime"
     );
 }

@@ -133,7 +133,7 @@ impl Session {
         })
     }
     pub fn load(&mut self, flag: &Flag) -> Result<()> {
-        let scan = replay(&mut self.log, false, flag)?;
+        let scan = replay(&mut self.log, false, None, flag)?;
         (self.history, self.bytes, self.records) = (scan.history, scan.bytes, scan.records);
         // The exclusive lock covers both scanning and appending.
         self.log.seek(SeekFrom::Start(self.bytes as u64))?;
@@ -283,7 +283,11 @@ impl Scan {
             return Err(Error::new("IncompleteRecord"));
         }
         match self.history.header {
-            None => self.history = History::new(parse_header(line)?),
+            None => {
+                let limit = self.history.limit();
+                self.history = History::new(parse_header(line)?);
+                self.history.set_limit(limit);
+            }
             Some(_) => self.history.apply(json::parse(line)?)?,
         }
         self.bytes += count;
@@ -293,15 +297,16 @@ impl Scan {
 }
 /// The whole log, which must load but for a last line a crash cut short or a
 /// writer is still writing. An output file it names is checked only when
-/// read. `keep` keeps the tail of records. What a writer appends after the read began is left out.
-fn replay(log: &mut File, keep: bool, flag: &Flag) -> Result<Scan> {
+/// read. `keep` keeps the tail of records, up to `limit` messages (`None`
+/// keeps `REPLAY_LIMIT`). What a writer appends after the read began is left out.
+fn replay(log: &mut File, keep: bool, limit: Option<usize>, flag: &Flag) -> Result<Scan> {
     let len = log.metadata()?.len();
     if len > HISTORY_LIMIT as u64 {
         return Err(full());
     }
     let mut reader = BufReader::new((&*log).take(len));
     let mut scan = Scan {
-        history: History::default(),
+        history: History::keeping(limit),
         bytes: 0,
         records: 0,
     };
@@ -372,8 +377,16 @@ pub fn history(path: &Path, flag: &Flag) -> Result<History> {
 }
 /// `history`, and where to follow the log from: the end of what it read.
 pub fn follow(path: &Path, flag: &Flag) -> Result<(History, Tail)> {
+    follow_with(path, None, flag)
+}
+/// `follow`, keeping every record the log holds, for a view that shows the
+/// whole transcript. The byte limit still bounds the log.
+pub fn follow_all(path: &Path, flag: &Flag) -> Result<(History, Tail)> {
+    follow_with(path, Some(usize::MAX), flag)
+}
+fn follow_with(path: &Path, limit: Option<usize>, flag: &Flag) -> Result<(History, Tail)> {
     let mut log = reader(path)?;
-    let scan = replay(&mut log, true, flag)?;
+    let scan = replay(&mut log, true, limit, flag)?;
     Ok((scan.history, Tail::new(path, scan.bytes as u64)))
 }
 /// Whether a turn holds the session at `path`, in this process or another.
@@ -540,6 +553,38 @@ mod tests {
         session.start(header(), frame()).unwrap();
         session
     }
+    #[test]
+    fn follow_all_keeps_every_message_and_follow_keeps_the_web_tail() {
+        let tmp = tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        for n in 0..(REPLAY_LIMIT + 1) {
+            session
+                .append(Record::Message {
+                    message: Message::text(Role::User, format!("q{n}")),
+                })
+                .unwrap();
+            session
+                .append(Record::Message {
+                    message: Message::text(Role::Assistant, format!("a{n}")),
+                })
+                .unwrap();
+        }
+        drop(session);
+        let messages = |history: &History| {
+            (history.tail.iter())
+                .filter(|record| matches!(record, Record::Message { .. }))
+                .count()
+        };
+        let (all, _) = follow_all(&path, &flag()).unwrap();
+        assert_eq!(all.messages.len(), 2 * (REPLAY_LIMIT + 1) + 1);
+        assert_eq!(messages(&all), 2 * (REPLAY_LIMIT + 1));
+        assert_eq!(all.skipped, 0);
+        let (web, _) = follow(&path, &flag()).unwrap();
+        assert_eq!(messages(&web), REPLAY_LIMIT);
+        assert_eq!(web.skipped, 2 * (REPLAY_LIMIT + 1) - REPLAY_LIMIT);
+    }
+
     #[test]
     fn complete_end_ignores_only_the_unterminated_suffix_without_changing_the_log() {
         let tmp = tempdir();
