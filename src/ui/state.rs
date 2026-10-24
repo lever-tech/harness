@@ -7,6 +7,7 @@ use super::{
     command::{Command, entries, parse, usages},
     input::{Code, Input, Key},
     line::{Line, Style, layout, plural, safe, tokens},
+    markdown,
     pick::{Item, Kind, Pick},
     prompt::{INPUT_LIMIT, Prompt, clean},
     snippet::{self, Found},
@@ -205,6 +206,9 @@ pub struct State {
     /// Prompts sent while the turn runs, waiting for its next pause.
     pending: Vec<String>,
     out: Vec<Line>,
+    /// The next draw replaces the screen: the transcript was replayed after
+    /// an edit or a session switch, so rows it dropped must leave the screen.
+    repaint: bool,
     /// Lines went to the scrollback; the next turn is set apart from them.
     printed: bool,
     /// The kind of the last row, kept as rows print, so a call block and
@@ -215,6 +219,8 @@ pub struct State {
     begun: bool,
     blank: bool,
     stream_style: Style,
+    /// A code fence the streamed text left open.
+    fence: markdown::Open,
     streamed: bool,
     /// Stored messages are being shown again; the whole trace goes out once.
     replaying: bool,
@@ -281,11 +287,45 @@ impl State {
         self.printed |= !self.out.is_empty();
         std::mem::take(&mut self.out)
     }
+    /// Whether the next draw replaces the screen, once.
+    pub(super) fn take_repaint(&mut self) -> bool {
+        std::mem::take(&mut self.repaint)
+    }
+    /// Ask the next draw to replace the screen, keeping what is in `out`.
+    pub(super) fn repaint(&mut self) {
+        self.repaint = true;
+    }
+    /// Start a transcript again: no old rows, no spacing carried from the
+    /// turn they showed.
+    fn reset_transcript(&mut self) {
+        self.out.clear();
+        self.printed = false;
+        self.last = None;
+        self.stream.clear();
+        self.stream_style = Style::Plain;
+        self.fence = markdown::Open::default();
+        self.begun = false;
+        self.blank = false;
+        self.streamed = false;
+    }
     /// One blank line before a turn, unless it is the first thing shown.
     fn gap(&mut self) {
         if self.printed || !self.out.is_empty() {
             self.row(Line(Vec::new()));
         }
+    }
+    /// The startup line took the screen: whether rows already show under it,
+    /// which it sets apart with one blank line, or, when nothing shows yet,
+    /// the first row to show is set apart from it as from rows above.
+    pub fn startup(&mut self) -> bool {
+        let rows = !self.out.is_empty()
+            || !self.stream.is_empty()
+            || !self.calls.is_empty()
+            || self.doing().is_some();
+        if !rows {
+            self.printed = true;
+        }
+        rows
     }
     pub fn note(&mut self, text: &str) {
         for line in text.split('\n') {
@@ -320,6 +360,10 @@ impl State {
     }
     fn limit(&self) -> usize {
         self.width.saturating_sub(1).max(2)
+    }
+    /// One row of the input's frame.
+    fn rule(&self) -> Line {
+        Line::raw(Style::Secondary, "─".repeat(self.limit()))
     }
 
     /// Pasted text, or `None` for a paste too long to keep.
@@ -665,20 +709,15 @@ impl State {
         self.turn = UsageTotal::default();
         self.gap();
     }
-    /// The prompt as the user sees it once sent: `› ` on the first row,
-    /// later rows at the left edge.
+    /// The prompt as the user sees it once sent, in the user's background.
     pub fn user(&mut self, text: &str) {
         self.begin();
         self.lines(text);
     }
-    /// The prompt's own lines: `› ` marks the user's words.
+    /// The prompt's own lines, each from the left edge.
     fn lines(&mut self, text: &str) {
-        for (index, line) in text.split('\n').enumerate() {
-            let prefix = match index {
-                0 => Line::raw(Style::Accent, "› ".into()),
-                _ => Line(Vec::new()),
-            };
-            self.block_row(Row::User, prefix.and(Style::User, safe(line)));
+        for line in text.split('\n') {
+            self.block_row(Row::User, Line::raw(Style::User, safe(line)));
         }
     }
     /// A prompt sent while the turn runs: it waits above the prompt until
@@ -821,6 +860,8 @@ impl State {
     /// Show the newest records of a session as they first showed, and offer
     /// its prompts as history.
     pub fn replay(&mut self, history: &History) {
+        self.reset_transcript();
+        self.repaint = true;
         self.model_stopped();
         let running = started(history.tail.iter());
         for message in history.messages.iter().filter(|m| m.typed()) {
@@ -1004,8 +1045,10 @@ impl State {
         let width = self.limit();
         // The status line's row, unless the picker is open over it.
         let status = usize::from(self.pick.is_none() && height > 1);
-        // One blank row sets the status line apart from the input.
-        let gap = usize::from(status == 1 && height > 2);
+        // The input has its own rules; a question or confirmation has one
+        // blank row above it and one before the status.
+        let framed = self.confirm.is_none() && self.asking.is_empty();
+        let gap = usize::from(status == 1 && !framed && height > 2);
         let reserved = status + gap;
         let mut top = Vec::new();
         if !self.stream.is_empty() {
@@ -1058,8 +1101,9 @@ impl State {
             }
             None => {}
         }
-        // The prompt is set apart as the turn it starts will be.
-        if self.printed || !self.out.is_empty() || !top.is_empty() {
+        // A question or confirmation is set apart as the turn it starts
+        // will be; the prompt is framed by its own rules.
+        if !framed && (self.printed || !self.out.is_empty() || !top.is_empty()) {
             top.push(Line(Vec::new()));
         }
         let (mut rows, mut row, column) = if let Some(confirm) = &self.confirm {
@@ -1082,31 +1126,20 @@ impl State {
             let row = rows.len() - 1;
             (rows, row, column)
         } else {
-            let mut rows: Vec<Line> = (self.pending.iter())
-                .map(|text| self.waiting(text))
-                .collect();
-            let waiting = rows.len();
+            // One blank row always sets the input off from what is above it.
+            let mut rows = vec![Line(Vec::new()), self.rule()];
+            rows.extend(self.pending.iter().map(|text| self.waiting(text)));
+            let waiting = rows.len() - 2;
             let prompt = &self.prompt;
-            let (prompt, row, column) = layout(&prompt.text, "› ", "", width, prompt.cursor);
-            // Secondary while a turn runs: a prompt sent now is queued.
-            let marker = match self.activity {
-                Some(_) => Style::Secondary,
-                None => Style::Accent,
-            };
-            rows.extend(
-                (prompt.into_iter().enumerate()).map(|(index, text)| match index {
-                    0 => {
-                        Line::raw(marker, "› ".into()).and(Style::Plain, text["› ".len()..].into())
-                    }
-                    _ => Line::raw(Style::Plain, text),
-                }),
-            );
+            let (prompt, row, column) = layout(&prompt.text, "", "", width, prompt.cursor);
+            rows.extend(prompt.into_iter().map(|text| Line::raw(Style::Plain, text)));
             // Only working descendants stay below input; /session ID/NAME
             // still opens either a working or an idle child.
             let agents = self.agents.iter().filter(|(_, busy)| *busy);
             let count = agents.clone().count();
             if self.pick.is_none() && count > 0 {
-                let available = height.saturating_sub(rows.len() + reserved).min(4);
+                // The bottom rule is not in `rows` yet.
+                let available = height.saturating_sub(rows.len() + reserved + 1).min(4);
                 let show = available.saturating_sub(usize::from(count > available));
                 for (name, _) in agents.take(show) {
                     rows.push(
@@ -1130,10 +1163,13 @@ impl State {
             // The list sits under the prompt, in what room there is; while
             // it is open the status line is hidden and the list takes its row.
             if let Some(pick) = &self.pick {
-                let room = height.saturating_sub(rows.len() + reserved).min(height / 2);
+                let room = height
+                    .saturating_sub(rows.len() + reserved + 1)
+                    .min(height / 2);
                 rows.extend(pick.rows(width, room.max(2)));
             }
-            (rows, row + waiting, column)
+            rows.push(self.rule());
+            (rows, row + waiting + 2, column)
         };
         // Keep the cursor row and the status in view; drop from the top.
         let room = height.saturating_sub(reserved).max(1);
@@ -1162,7 +1198,7 @@ mod tests {
     use crate::{
         conversation::{Call as ToolCall, ToolResult},
         executor::ShellCall,
-        session::{Attempt, REPLAY_LIMIT},
+        session::Attempt,
         ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
@@ -1226,14 +1262,15 @@ mod tests {
         ui.update(Event::Record(Record::done(&result, ms)));
         ui.finished(&result);
     }
-    /// A session's newest messages shown as it opens.
+    /// A session's messages shown as the terminal opens it: every record,
+    /// not a web replay's bounded tail.
     fn replay(ui: &mut State, messages: &[Message]) {
         let mut history = History::default();
         history.messages = messages.to_vec();
-        let shown = messages.iter().filter(|m| m.role != Role::System);
-        let shown: Vec<_> = shown.cloned().collect();
-        history.skipped = shown.len().saturating_sub(REPLAY_LIMIT);
-        history.tail = (shown.into_iter().skip(history.skipped))
+        history.tail = messages
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .cloned()
             .map(|message| Record::Message { message })
             .collect();
         ui.replay(&history);
@@ -1546,12 +1583,13 @@ mod tests {
         );
         ui.queued("second\nline");
         let (live, _, _) = ui.live(10);
-        assert_eq!(texts(&live)[..3], ["", "» second …", "› "]);
+        let rule = rule(&ui);
+        assert_eq!(texts(&live)[..3], ["", rule.as_str(), "» second …"]);
         // The turn takes it: it enters the conversation in order.
         ui.entered("second\nline");
         assert_eq!(
             texts(&ui.take()),
-            ["", "› second", "line"],
+            ["", "second", "line"],
             "set apart like a sent prompt"
         );
         let (live, _, _) = ui.live(10);
@@ -1607,11 +1645,11 @@ mod tests {
             ("parent/review".into(), true),
         ];
         let (rows, row, column) = ui.live(8);
-        assert_eq!(
-            texts(&rows)[..3],
-            ["› ", "working · /session parent/review", ""]
-        );
-        assert_eq!((row, column), (0, 2));
+        let rule = rule(&ui);
+        let rows = texts(&rows);
+        assert_eq!(rows[..3], ["", rule.as_str(), ""]);
+        assert!(rows[3].starts_with("working · /session parent/review"));
+        assert_eq!((row, column), (2, 0));
         for height in 1..8 {
             let (rows, row, _) = ui.live(height);
             assert!(rows.len() <= height);
@@ -1637,17 +1675,18 @@ mod tests {
             .map(|i| (format!("parent/{i}"), i % 2 == 1))
             .collect();
         let (rows, row, column) = ui.live(8);
+        let rule = rule(&ui);
         assert_eq!(
             texts(&rows)[..5],
             [
-                "› ",
+                "",
+                rule.as_str(),
+                "",
                 "working · /session parent/1",
                 "working · /session parent/3",
-                "working · /session parent/5",
-                "2 more agents · /session"
             ]
         );
-        assert_eq!((row, column), (0, 2));
+        assert_eq!((row, column), (2, 0));
         for (_, busy) in &mut ui.agents {
             *busy = false;
         }
@@ -1704,9 +1743,10 @@ mod tests {
     }
     /// The open list's rows under the prompt, the count first.
     fn listed(state: &State) -> Vec<String> {
-        let rows = texts(&state.live(30).0);
-        let start = rows.iter().position(|row| row.starts_with("› ")).unwrap() + 1;
-        rows[start..].to_vec()
+        state.listed().unwrap()
+    }
+    fn rule(state: &State) -> String {
+        state.rule().text()
     }
     fn items(names: &[&str], current: &str) -> Vec<Item> {
         (names.iter())
@@ -1866,7 +1906,7 @@ mod tests {
         ui.offer("effort", "", items(&["low", "high"], ""));
         let (live, row, _) = ui.live(4);
         assert!(live.len() <= 4);
-        assert!(texts(&live)[row].starts_with("› /effort"));
+        assert!(texts(&live)[row].starts_with("/effort"));
     }
 
     #[test]
@@ -1974,6 +2014,44 @@ mod tests {
     }
 
     #[test]
+    fn reply_markdown_loses_its_markers_and_keeps_its_text() {
+        let mut ui = state();
+        ui.update(Event::Text {
+            content: "**bold** and `code`\n# Heading\n```\nraw **x**\n```\n".into(),
+        });
+        let lines = ui.take();
+        assert_eq!(texts(&lines), ["bold and code", "# Heading", "raw **x**"]);
+        assert_eq!(
+            lines[0].0,
+            [
+                (Style::Bold, "bold".into()),
+                (Style::Plain, " and ".into()),
+                (Style::Accent, "code".into()),
+            ]
+        );
+        // A heading keeps its `#`s, so its level is still there to read.
+        assert_eq!(lines[1].0, [(Style::Accent, "# Heading".into())]);
+        assert_eq!(lines[2].0, [(Style::Accent, "raw **x**".into())]);
+        // A fence left open ends with the message that opened it: the next
+        // reply is plain text again.
+        ui.update(Event::Text {
+            content: "```\nstill code".into(),
+        });
+        say(
+            &mut ui,
+            Message::text(Role::Assistant, "```\nstill code".into()),
+        );
+        let open = ui.take();
+        assert_eq!(texts(&open), ["still code"]);
+        ui.update(Event::Text {
+            content: "plain\n".into(),
+        });
+        let next = ui.take();
+        assert_eq!(texts(&next), ["plain"]);
+        assert_eq!(next[0].0, [(Style::Plain, "plain".into())]);
+    }
+
+    #[test]
     fn streamed_text_commits_full_rows_and_keeps_one_live() {
         let mut ui = state();
         ui.width = 11;
@@ -2005,7 +2083,7 @@ mod tests {
         let (live, _, _) = ui.live(10);
         assert_eq!(
             texts(&live[..3]),
-            ["⢄ print 1..4  0s", "", "› "],
+            ["⢄ print 1..4  0s", "", rule(&ui).as_str()],
             "a running call has no model activity row; one blank line sets \
 the prompt apart"
         );
@@ -2123,17 +2201,18 @@ the prompt apart"
             assert_eq!(live[0].text(), "");
             assert!(live[1].text().starts_with(&format!("⢄ {label} 0s")));
             assert_eq!(live[2].text(), "");
-            assert_eq!(live[3].text(), "› ");
+            assert_eq!(live[3].text(), rule(&ui));
         }
-        assert_eq!(texts(&ui.take()), ["› go"]);
+        assert_eq!(texts(&ui.take()), ["go"]);
         assert_eq!(ui.live(20).0[0].text(), "", "also after printing");
         ui.activity = None;
         ui.model_stopped();
         say(&mut ui, Message::text(Role::Assistant, "done".into()));
         assert_eq!(texts(&ui.take()), ["", "done"]);
-        assert_eq!(texts(&ui.live(20).0)[..2], ["", "› "]);
+        let rule = rule(&ui);
+        assert_eq!(texts(&ui.live(20).0)[..2], ["", rule.as_str()]);
         ui.user("again");
-        assert_eq!(texts(&ui.take()), ["", "› again"]);
+        assert_eq!(texts(&ui.take()), ["", "again"]);
     }
 
     #[test]
@@ -2308,7 +2387,7 @@ the prompt apart"
         replay(&mut ui, &messages);
         assert_eq!(
             texts(&ui.take()),
-            ["› go", "", "looking", "$ run", "$ run", "done"],
+            ["go", "", "looking", "$ run", "$ run", "done"],
             "calls are plain rows like reply text; the user's message is set apart"
         );
         // A call block still ends the turn with nothing after it.
@@ -2322,7 +2401,7 @@ the prompt apart"
         replay(&mut ui, &[Message::text(Role::User, "go".into()), reply]);
         assert_eq!(
             texts(&ui.take()),
-            ["› go", "", "$ true  no result: it may have run"],
+            ["go", "", "$ true  no result: it may have run"],
             "a call is separated from the user message"
         );
     }
@@ -2832,7 +2911,12 @@ the prompt apart"
         ui.answered();
         assert!(ui.take().is_empty());
         let (live, _, _) = ui.live(10);
-        assert_eq!(texts(&live[..2]), ["", "› "], "no hint while the turn runs");
+        let rule = rule(&ui);
+        assert_eq!(
+            texts(&live[..2]),
+            ["", rule.as_str()],
+            "no hint while the turn runs"
+        );
         // Too tall for half the terminal: the scrollback keeps all of it.
         ui.answered();
         ui.height = 6;
@@ -2872,13 +2956,34 @@ the prompt apart"
     }
 
     #[test]
+    fn the_startup_line_is_set_apart_from_the_first_row_it_gets() {
+        // Nothing shows when the line prints: it stands alone, and the row
+        // that comes later is set apart from it.
+        let mut ui = state();
+        ui.width = 60;
+        assert!(!ui.startup());
+        assert!(texts(&ui.take()).is_empty());
+        ui.user("hi");
+        assert_eq!(texts(&ui.take()), ["", "hi"]);
+        ui.user("again");
+        assert_eq!(texts(&ui.take()), ["", "again"]);
+        // Records already show: the line carries the blank, and the
+        // transcript under it starts flush.
+        let mut ui = state();
+        ui.width = 60;
+        replay(&mut ui, &[Message::text(Role::User, "go".into())]);
+        assert!(ui.startup());
+        assert_eq!(texts(&ui.take()), ["go"]);
+    }
+
+    #[test]
     fn live_area_fits_the_terminal_and_status_reports_usage() {
         let mut ui = state();
         ui.width = 20;
         ui.prompt.set("line\n".repeat(30));
         let (live, row, column) = ui.live(8);
         assert_eq!(live.len(), 8);
-        assert_eq!((row, column), (5, 0), "cursor row stays above the status");
+        assert_eq!((row, column), (6, 0), "cursor row stays above the status");
         assert!(live.iter().all(|line| columns(&line.text()) < 20));
         ui.meta.compact_at = Some(10_000);
         ui.usage.add(
@@ -2964,13 +3069,13 @@ the prompt apart"
         finish(&mut ui, Ok(Outcome::Completed), 3240);
         // No reply reported a cache read, so the part is left out entirely.
         let end = "3.2s · 850 in, 2.5k out · 800/s enc, ~5.3/s dec · ~$0.00585";
-        assert_eq!(texts(&ui.take()), ["› hi", "", "ok", end]);
+        assert_eq!(texts(&ui.take()), ["hi", "", "ok", end]);
         // Only turns are set apart.
         ui.user("again");
         begin(&mut ui);
         finish(&mut ui, Err(Error::new("Timeout")), 75_000);
         let end = "failed: Timeout · 1m15s";
-        assert_eq!(texts(&ui.take()), ["", "› again", end]);
+        assert_eq!(texts(&ui.take()), ["", "again", end]);
         // A reply's outer blank lines go; runs of them inside become one.
         ui.update(Event::Text {
             content: "\n\na\n\n\n\nb\n\n".into(),
@@ -2988,11 +3093,7 @@ the prompt apart"
         let (live, _, _) = ui.live(10);
         assert_eq!(live[0].text(), "");
         assert_eq!(live[1].text(), "⡠ requested 1m15s · ctrl-c cancels");
-        assert_eq!(
-            live[live.len() - 3].0[0],
-            (Style::Secondary, "› ".into()),
-            "busy prompt"
-        );
+        assert_eq!(live[live.len() - 3].text(), "", "the busy prompt is blank");
     }
 
     #[test]
@@ -3185,22 +3286,23 @@ the prompt apart"
     fn the_empty_prompt_shows_no_placeholder() {
         let mut ui = state();
         let (live, row, column) = ui.live(10);
-        assert_eq!(live[0].text(), "› ", "an empty prompt is blank");
-        assert_eq!((row, column), (0, 2));
+        assert_eq!(live[2].text(), "", "an empty prompt is blank");
+        assert_eq!((row, column), (2, 0));
         press(&mut ui, "hi");
         let (live, _, _) = ui.live(10);
-        assert_eq!(live[0].text(), "› hi");
+        assert_eq!(live[2].text(), "hi");
         press(&mut ui, "\x08\x08");
         let (live, _, _) = ui.live(10);
-        assert_eq!(live[0].text(), "› ", "erasing brings the blank prompt back");
+        assert_eq!(live[2].text(), "", "erasing brings the blank prompt back");
         press(&mut ui, "hi\r");
         let (live, _, _) = ui.live(10);
-        assert_eq!(live[0].text(), "› ", "a sent prompt is blank again");
+        assert_eq!(live[2].text(), "", "a sent prompt is blank again");
         ui.note("a note");
         assert_eq!(texts(&ui.take()), ["a note"]);
         let (live, _, _) = ui.live(10);
-        // The status line is the last row `live` returns, one blank row below the input.
-        assert_eq!(texts(&live), ["", "› ", "", "fast"]);
+        let rule = rule(&ui);
+        // The bottom rule sets the status off from the input.
+        assert_eq!(texts(&live), ["", rule.as_str(), "", rule.as_str(), "fast"]);
     }
 
     #[test]
@@ -3209,14 +3311,14 @@ the prompt apart"
         ui.prompt.set("ab\ncd".into());
         let (live, row, column) = ui.live(10);
         assert_eq!(
-            (live[0].text().as_str(), live[1].text().as_str()),
-            ("› ab", "cd")
+            (live[2].text().as_str(), live[3].text().as_str()),
+            ("ab", "cd")
         );
-        assert_eq!((row, column), (1, 2), "the cursor is on the unindented row");
+        assert_eq!((row, column), (3, 2), "the cursor is on the unindented row");
         ui.user("ab\ncd");
         assert_eq!(
             texts(&ui.take()),
-            ["› ab", "cd"],
+            ["ab", "cd"],
             "the sent rows match the live rows"
         );
     }
@@ -3236,24 +3338,46 @@ the prompt apart"
     }
 
     #[test]
-    fn replay_shows_the_end_and_fills_history() {
+    fn replay_shows_every_message_and_fills_history() {
         let mut ui = state();
         let mut messages = vec![Message::text(Role::System, "sys".into())];
-        for n in 0..40 {
+        for n in 0..100 {
             messages.push(Message::text(Role::User, format!("q{n}")));
             messages.push(Message::text(Role::Assistant, format!("a{n}")));
         }
         replay(&mut ui, &messages);
         let lines = ui.take();
-        assert_eq!(lines[0].text(), "16 earlier messages not shown");
-        assert_eq!(lines.last().unwrap().text(), "a39");
+        assert_eq!(lines[0].text(), "q0");
+        assert_eq!(lines.last().unwrap().text(), "a99");
+        assert!(!lines.iter().any(|line| line.text().contains("not shown")));
         let up = Key::new(Code::Up);
         ui.key(up);
-        assert_eq!(ui.prompt.text, "q39");
-        for _ in 0..40 {
+        assert_eq!(ui.prompt.text, "q99");
+        for _ in 0..100 {
             ui.key(up);
         }
         assert_eq!(ui.prompt.text, "q0");
+    }
+
+    #[test]
+    fn replay_replaces_what_the_screen_showed_and_asks_for_a_repaint() {
+        let mut ui = state();
+        let mut messages = vec![Message::text(Role::System, "sys".into())];
+        for n in 0..3 {
+            messages.push(Message::text(Role::User, format!("q{n}")));
+            messages.push(Message::text(Role::Assistant, format!("a{n}")));
+        }
+        replay(&mut ui, &messages);
+        assert!(ui.take_repaint());
+        assert_eq!(ui.take().last().unwrap().text(), "a2");
+        // The two last prompts were dropped: their rows are not added to the
+        // old transcript, and the draw is told to replace the screen.
+        messages.truncate(3);
+        replay(&mut ui, &messages);
+        assert!(ui.take_repaint());
+        let lines = ui.take();
+        assert_eq!(lines.last().unwrap().text(), "a0");
+        assert!(!lines.iter().any(|line| line.text().contains("q1")));
     }
     #[test]
     fn replay_shows_calls_without_a_result() {

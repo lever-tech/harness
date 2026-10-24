@@ -25,16 +25,20 @@ impl State {
             self.blank |= self.begun;
             return;
         }
+        let Some(line) = markdown::line(&text, self.stream_style, &mut self.fence) else {
+            return;
+        };
         if std::mem::take(&mut self.blank) {
             self.out.push(Line(Vec::new()));
         }
         self.begun = true;
-        self.block_row(Row::Text, Line::raw(self.stream_style, text));
+        self.block_row(Row::Text, line);
     }
     pub(super) fn flush(&mut self) {
         let text = std::mem::take(&mut self.stream);
         self.line(text);
         (self.begun, self.blank) = (false, false);
+        self.fence = markdown::Open::default();
     }
     /// Reasoning streams in: the activity says so, and the trace stays in
     /// the log, for the editor, never on the screen.

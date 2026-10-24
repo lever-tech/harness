@@ -3065,7 +3065,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, Outcome::ApprovalRequired);
-        assert!(!tmp.path().join("runtime.sock").exists());
+        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
         assert!(
             test_support::records(&path.join("agents/c/conversation.jsonl"))
                 .iter()

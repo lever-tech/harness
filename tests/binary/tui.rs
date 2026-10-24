@@ -12,6 +12,21 @@ use std::{
 };
 use support::{Peer, events, response, write};
 
+/// A repaint starts by erasing the screen a row at a time, from the top.
+const REPAINT: &str = "\x1b[H\r\x1b[K\x1b[1B\r\x1b[K";
+
+/// The startup line: the launch clear homes before the banner, so read
+/// after its last `\x1b[H` rather than from the first CRLF.
+fn startup_line(output: &str) -> &str {
+    output
+        .rsplit("\x1b[H")
+        .next()
+        .unwrap_or(output)
+        .split("\r\n")
+        .next()
+        .unwrap_or("")
+}
+
 pub(super) struct Pty {
     root: std::path::PathBuf,
     master: File,
@@ -570,7 +585,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     // Ctrl-Z in raw mode is a key that does nothing, never SIGTSTP; Ctrl-U
     // then erases the line.
     tui.send(b"x");
-    tui.until("\u{203a} x");
+    tui.until("x");
     tui.send(b"\x1a\x15");
     // Bracketed paste must not submit the embedded newline.
     tui.send(b"\x1b[200~hello\nworld\x1b[201~");
@@ -585,11 +600,14 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
             .any(|_| true)
     );
     tui.send(b"\r");
-    tui.until("› hello");
+    // The prompt keeps its own lines once sent, so each arrives on its own;
+    // the request body below is what checks its bytes.
+    tui.until("hello");
+    tui.until("world");
     tui.until("Checking.");
     // The finished call leads with `$`, then its metadata, never output.
     tui.until("$ sh -c 'for w in top");
-    tui.until("**plain reply**");
+    tui.until("plain reply");
     // Each turn ends with its time, tokens, and cost.
     tui.until("s · 2k in, 200 out · ~$0.0024");
     tui.until("1.1k/8k ctx · ~$0.0024");
@@ -619,7 +637,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     assert!(String::from_utf8_lossy(&captured[2].body).contains("\"from editor\""));
     let before = fs::read(session.join("conversation.jsonl")).unwrap();
     let mut reopened = Pty::start(tmp.path(), &["--session", id]);
-    reopened.until("› hello");
+    reopened.until("hello");
     reopened.until("second reply");
     reopened.until("~$0.0036");
     reopened.idle();
@@ -715,7 +733,7 @@ printf waited > "$1"
     );
     release.0.write_all(b"return\n").unwrap();
     tui.until("final words");
-    tui.until("› waited");
+    tui.until("waited");
     tui.idle();
     tui.send(b"\x15\x04");
     tui.finish(0);
@@ -953,6 +971,34 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     }
 }
 
+/// A rewind replaces the visible transcript: the rows of the prompt it
+/// dropped are not left on the screen (native scrollback stays).
+#[test]
+fn rewind_repaints_the_visible_transcript_without_the_dropped_prompt() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "first reply"), chat(None, "second reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"first\r");
+    tui.until("first reply");
+    tui.idle();
+    tui.send(b"second\r");
+    tui.until("second reply");
+    tui.idle();
+    tui.send(b"/rewind 1\r");
+    tui.until("rewound 1 prompt");
+    tui.idle();
+    // The last full-screen repaint is the one that replaced the transcript.
+    let repaint = tui.output.rsplit(REPAINT).next().unwrap();
+    assert!(!repaint.contains("second reply"), "{repaint}");
+    assert!(repaint.contains("first reply"), "{repaint}");
+    // A rewind returns the dropped prompt to the input: clear it, then exit.
+    tui.send(b"\x03");
+    tui.quit();
+    assert_eq!(peer.finish().len(), 2);
+}
+
 /// NO_COLOR turns every color the terminal's own: the startup line sets none.
 #[test]
 fn no_color_leaves_the_startup_line_in_the_terminal_colors() {
@@ -960,7 +1006,7 @@ fn no_color_leaves_the_startup_line_in_the_terminal_colors() {
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[("NO_COLOR", "1")]);
     tui.until(&ready());
-    let banner = tui.output.split("\r\n").next().unwrap();
+    let banner = startup_line(&tui.output);
     assert!(banner.contains("\x1b[39m"), "{banner:?}");
     assert!(
         !banner.contains("\x1b[38;5;") && !banner.contains("\x1b[48;"),
@@ -996,9 +1042,10 @@ fn the_startup_line_the_title_and_the_badge_show_the_session() {
         &[("COLORTERM", "truecolor")],
     );
     tui.until(&ready());
-    // The startup line comes first, on stdout, and ends with the session's
-    // id in secondary; the unit tests check the rest of its colors.
-    let banner = tui.output.split("\r\n").next().unwrap();
+    // The startup line follows the launch clear, on stdout, and ends with
+    // the session's id in secondary; the unit tests check the rest of its
+    // colors.
+    let banner = startup_line(&tui.output);
     let id = banner.rsplit_once(" \u{b7} ").unwrap().1;
     let id = id
         .strip_prefix("\x1b[38;5;8m")
@@ -1011,7 +1058,7 @@ fn the_startup_line_the_title_and_the_badge_show_the_session() {
     // The empty prompt is blank, with no hint of keys; a draft shows, and
     // erasing it leaves the prompt blank again.
     tui.send(b"a draft");
-    tui.until("\u{203a} a draft");
+    tui.until("a draft");
     tui.send(&[8; 7]);
     tui.idle();
     assert!(!tui.output.contains("enter sends"));

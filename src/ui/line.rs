@@ -4,8 +4,10 @@ use crate::text;
 
 /// What a span is, which picks its color: the text to read, the user's own
 /// words, with a secondary background through their last character, what
-/// surrounds them, what needs attention, and the session's name, which fills
-/// its own background.
+/// surrounds them, what needs attention, the session's name, which fills its
+/// own background, the reply's own emphasis, in the foreground, set bold or
+/// italic by the terminal, and a link's URL, in the accent, set clickable
+/// where the terminal takes OSC 8.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
     #[default]
@@ -14,6 +16,10 @@ pub enum Style {
     Secondary,
     Accent,
     Name,
+    Bold,
+    Italic,
+    BoldItalic,
+    Link,
 }
 
 /// One terminal line, already escaped, as styled spans.

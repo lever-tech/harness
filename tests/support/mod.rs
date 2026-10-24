@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -53,8 +53,9 @@ pub struct Captured {
     pub body: Vec<u8>,
 }
 /// How long a test waits for a program that should already be done. Only a
-/// hung program ever reaches it, so it can be long.
-pub const HANG: Duration = Duration::from_secs(60);
+/// hung program reaches it, so it costs a failing run and nothing else: every
+/// wait that reaches it polls at 5–10ms, and a healthy one ends far sooner.
+pub const HANG: Duration = Duration::from_secs(10);
 
 /// A server that answers each request with the next reply. Dropped, it stops
 /// waiting for requests that will not come.
@@ -211,6 +212,19 @@ pub fn read_request(stream: &mut impl Read) -> Captured {
 }
 pub fn response(body: &str) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+}
+/// The private runtime's socket under `root`. Its name carries the build tag,
+/// so a test finds it instead of spelling one.
+pub fn runtime_socket(root: &Path) -> Option<PathBuf> {
+    fs::read_dir(root.join("state/lh"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("runtime") && name.ends_with(".sock"))
+        })
 }
 /// The `lh` binary run in `dir`, with `HOME` and the XDG directories in it,
 /// on the test clock that [`advance`] moves. `LH_BIN` names another build to
@@ -509,10 +523,9 @@ impl Read for Pieces<'_> {
     }
 }
 
-/// Runs `case` once per seed: seeds `0..runs` by default, so every run tries
-/// the same cases. `LH_SEED=n` replays one seed; `LH_RUNS=n` tries `n` times
-/// `runs` new ones. A failing case names its seed.
-pub fn fuzz(runs: u64, case: impl Fn(&mut Rng)) {
+/// The seeds a run tries: `0..runs` by default, `LH_SEED=n` for one replay,
+/// or `runs * n` new ones under `LH_RUNS=n`.
+fn seeds(runs: u64) -> Vec<u64> {
     let number = |name| {
         let value = std::env::var(name).ok()?;
         Some(
@@ -521,7 +534,7 @@ pub fn fuzz(runs: u64, case: impl Fn(&mut Rng)) {
                 .unwrap_or_else(|_| panic!("{name}={value}")),
         )
     };
-    let seeds: Vec<u64> = match (number("LH_SEED"), number("LH_RUNS")) {
+    match (number("LH_SEED"), number("LH_RUNS")) {
         (Some(seed), _) => vec![seed],
         (None, Some(times)) => {
             use std::hash::{BuildHasher, Hasher};
@@ -533,15 +546,59 @@ pub fn fuzz(runs: u64, case: impl Fn(&mut Rng)) {
                 .collect()
         }
         (None, None) => (0..runs).collect(),
-    };
-    for seed in seeds {
+    }
+}
+/// The name a replay line quotes: the test, whichever thread runs the case.
+fn case_name() -> String {
+    thread::current().name().unwrap_or("").to_owned()
+}
+fn replay(seed: u64, name: &str) {
+    eprintln!("replay: LH_SEED={seed} cargo test {name}");
+}
+/// Runs `case` once per seed, in this thread: seeds `0..runs` by default, so
+/// every run tries the same cases. `LH_SEED=n` replays one seed; `LH_RUNS=n`
+/// tries `n` times `runs` new ones. A failing case names its seed.
+pub fn fuzz(runs: u64, case: impl Fn(&mut Rng)) {
+    let name = case_name();
+    for seed in seeds(runs) {
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(&mut Rng::new(seed))));
         if let Err(panic) = result {
-            let name = thread::current().name().unwrap_or("").to_owned();
-            eprintln!("replay: LH_SEED={seed} cargo test {name}");
+            replay(seed, &name);
             std::panic::resume_unwind(panic);
         }
+    }
+}
+/// [`fuzz`], with the seeds spread over separate threads. Only for a case that
+/// shares nothing with the others: each owns its directory, its peer and its
+/// clock. A failure is reported once, with the seed that replays it, after the
+/// cases already running finish.
+pub fn fuzz_parallel(runs: u64, case: impl Fn(&mut Rng) + Sync) {
+    let seeds = seeds(runs);
+    // The runner is already busy with other tests, and every case starts real
+    // processes, so leave threads for them.
+    let most = thread::available_parallelism().map_or(1, |count| count.get());
+    let workers = seeds.len().min(most).min(8);
+    let name = case_name();
+    let failed = Mutex::new(None);
+    thread::scope(|scope| {
+        for worker in 0..workers {
+            let (case, seeds, name, failed) = (&case, &seeds, &name, &failed);
+            scope.spawn(move || {
+                for seed in seeds.iter().skip(worker).step_by(workers) {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        case(&mut Rng::new(*seed))
+                    }));
+                    if let Err(panic) = result {
+                        replay(*seed, name);
+                        failed.lock().unwrap().get_or_insert(panic);
+                    }
+                }
+            });
+        }
+    });
+    if let Some(panic) = failed.into_inner().unwrap() {
+        std::panic::resume_unwind(panic);
     }
 }
 

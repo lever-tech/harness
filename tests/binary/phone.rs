@@ -209,7 +209,7 @@ impl Server {
     }
     fn idle_runtime(&mut self) {
         assert!(
-            support::until(|| !runtime_socket(&self.root).exists()),
+            support::until(|| support::runtime_socket(&self.root).is_none()),
             "unused browser adapters kept the runtime alive"
         );
         self.alive();
@@ -221,14 +221,20 @@ impl Drop for Server {
         // OS session, so killing the foreground process group is not enough.
         let _ = self.process.0.kill();
         let _ = self.process.0.wait();
-        stop_runtime(&runtime_socket(&self.root), libc::SIGTERM);
-        if !support::until(|| !runtime_socket(&self.root).exists()) {
-            stop_runtime(&runtime_socket(&self.root), libc::SIGKILL);
-        }
+        stop(&self.root);
     }
 }
-fn runtime_socket(root: &Path) -> PathBuf {
-    root.join("state/lh/runtime.sock")
+/// Signal the private runtime a fixture left behind, if it is still running.
+pub(super) fn stop(root: &Path) {
+    let Some(socket) = support::runtime_socket(root) else {
+        return;
+    };
+    stop_runtime(&socket, libc::SIGTERM);
+    if !support::until(|| support::runtime_socket(root).is_none()) {
+        if let Some(socket) = support::runtime_socket(root) {
+            stop_runtime(&socket, libc::SIGKILL);
+        }
+    }
 }
 pub(super) fn stop_runtime(path: &Path, signal: libc::c_int) {
     let Ok(stream) = connect(path) else {
@@ -698,7 +704,7 @@ fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
     let events = server.events(&first);
     let old = prompt(&server, &first, "accepted before closing browser");
     let first_reply = provider.arrived(0);
-    assert!(runtime_socket(tmp.path()).exists());
+    assert!(support::runtime_socket(tmp.path()).is_some());
     drop(events);
     reply(first_reply);
     let old_log = log_path(tmp.path(), &first);
@@ -709,7 +715,7 @@ fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
 
     let next = navigate(&server, &first, "/new after idle");
     assert!(
-        !runtime_socket(tmp.path()).exists(),
+        support::runtime_socket(tmp.path()).is_none(),
         "navigation eagerly restarted execution resources"
     );
     let new = prompt(
@@ -781,7 +787,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
             .json(403);
         assert_eq!(rejected["error"], error);
         assert!(!log.exists());
-        assert!(!runtime_socket(tmp.path()).exists());
+        assert!(support::runtime_socket(tmp.path()).is_none());
     }
     // Navigation commands need no runtime observation. Using one here
     // checks POST's stricter Origin guard without first starting a runtime.
@@ -808,7 +814,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
             .json(403);
         assert_eq!(rejected["error"], error);
         assert!(!log.exists());
-        assert!(!runtime_socket(tmp.path()).exists());
+        assert!(support::runtime_socket(tmp.path()).is_none());
     }
     let rejected = server
         .request(
@@ -902,7 +908,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
         );
         assert!(!tmp.path().join("rejected.sock").exists());
         assert!(!tmp.path().join("public/rejected.sock").exists());
-        assert!(!runtime_socket(tmp.path()).exists());
+        assert!(support::runtime_socket(tmp.path()).is_none());
     }
     server.alive();
     assert_log(&log, "authorized private backend prompt");
@@ -993,9 +999,9 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     }
     // While the final provider reply is still held, the original terminal
     // must have left its approval screen and accept an ordinary draft.
-    terminal.until("› ");
+    terminal.until("────");
     terminal.send(b"resolution is visible");
-    terminal.until("› resolution is visible");
+    terminal.until("resolution is visible");
     terminal.send(b"\x15");
     let final_answer = "terminal turn completed after private phone approval";
     let final_stream = support::events(&[json!({"choices":[{
@@ -1042,7 +1048,7 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     let fresh = navigate(&server, page, "/new fresh phone work after terminal exit");
     assert_ne!(fresh, page);
     assert!(
-        !runtime_socket(tmp.path()).exists(),
+        support::runtime_socket(tmp.path()).is_none(),
         "navigation eagerly started a runtime"
     );
     let mut fresh_events = server.events(&fresh);

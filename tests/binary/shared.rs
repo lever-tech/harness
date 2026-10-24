@@ -204,7 +204,7 @@ impl EditorView {
             self.root.join("editor-done").is_file()
         }));
         self.lent = false;
-        self.tui.until("› shared editor draft");
+        self.tui.until("shared editor draft");
     }
 }
 impl Drop for EditorView {
@@ -283,8 +283,8 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     // The first call is resolved while A is away. Back at A, y must be plain
     // draft text, not an answer to its old permission request.
     a.resume();
-    a.tui.send(b"\x15y");
-    a.tui.until("› y");
+    a.tui.send(b"\x15y-draft");
+    a.tui.until("y-draft");
     let frame = a.tui.output.rsplit("\x1b[?25l").next().unwrap();
     assert!(
         !frame.contains("y runs it once"),
@@ -596,7 +596,7 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     b.send(b"/session\r");
     b.until("› * switch-first");
     b.send(b"\x1b[27u\x15B keeps its first-session draft");
-    b.until("› B keeps its first-session draft");
+    b.until("B keeps its first-session draft");
     a.send(
         format!(
             "/session {}\r",
@@ -772,7 +772,7 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     let child = parent.join("agents/w");
     let child_id = format!("{}/w", parent.file_name().unwrap().to_str().unwrap());
     let mut b = Pty::start(tmp.path(), &["--session", &child_id]);
-    b.until("› approve one child command");
+    b.until("approve one child command");
     b.until("ctrl-c cancels");
     let _cleanup = CancelOnPanic::new(&[(&a, &parent), (&b, &child)]);
     worker.reply();
@@ -793,12 +793,12 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     // Both views must leave the resolved question. Wait for the ordinary
     // prompt redraw before typing: a provider receipt alone does not prove a
     // remote terminal has processed its resolution notification yet.
-    a.until("› ");
-    b.until("› ");
-    a.send(b"y");
-    a.until("› y");
+    a.until("────");
+    b.until("────");
+    a.send(b"y-draft");
+    a.until("y-draft");
     b.send(b"child resolution draft");
-    b.until("› child resolution draft");
+    b.until("child resolution draft");
     for view in [&a, &b] {
         let frame = view.output.rsplit("\x1b[?25l").next().unwrap();
         assert!(
@@ -1166,7 +1166,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         b.idle();
         lead.reply();
         worker.arrived(2, &mut [&mut a, &mut b]);
-        b.until("› second child MCP assignment");
+        b.until("second child MCP assignment");
         worker.reply();
         worker.arrived(3, &mut [&mut a, &mut b]);
         assert_alive(&mut lifetime);

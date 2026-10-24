@@ -259,6 +259,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/ui/edit.rs", include_bytes!("../src/ui/edit.rs")),
     ("src/ui/input.rs", include_bytes!("../src/ui/input.rs")),
     ("src/ui/line.rs", include_bytes!("../src/ui/line.rs")),
+    (
+        "src/ui/markdown.rs",
+        include_bytes!("../src/ui/markdown.rs"),
+    ),
     ("src/ui/palette.rs", include_bytes!("../src/ui/palette.rs")),
     ("src/ui/pick.rs", include_bytes!("../src/ui/pick.rs")),
     ("src/ui/prompt.rs", include_bytes!("../src/ui/prompt.rs")),

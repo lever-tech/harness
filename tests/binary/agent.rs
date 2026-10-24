@@ -1792,11 +1792,7 @@ impl Drop for RunningScript {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if std::thread::panicking() {
-            let socket = self.root.join("state/lh/runtime.sock");
-            crate::phone::stop_runtime(&socket, libc::SIGTERM);
-            if !support::until(|| !socket.exists()) {
-                crate::phone::stop_runtime(&socket, libc::SIGKILL);
-            }
+            crate::phone::stop(&self.root);
         }
     }
 }
