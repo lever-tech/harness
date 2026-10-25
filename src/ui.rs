@@ -1,5 +1,5 @@
-//! The inline terminal UI. Finished lines go to the terminal's own scrollback;
-//! only the prompt, running calls, and the status line are redrawn.
+//! The terminal UI, on the alternate screen: the transcript from the top down,
+//! and the input with the status line under its last row.
 pub mod command;
 mod edit;
 mod input;
@@ -319,8 +319,8 @@ impl<'a> Ui<'a> {
             cancel::check(&cancel::CANCELLED)?;
             dirty |= self.drain(term)?;
             dirty |= self.follow();
-            // A resize keeps the terminal's own rewrap of what it holds; the
-            // next draw puts the live area back under the transcript.
+            // A resize moves the rows a reflow put elsewhere; the next draw
+            // writes every row again at the new width.
             dirty |= term.resized()?;
             let now = self.state.tick();
             dirty |= std::mem::replace(&mut tick, now) != now;
@@ -2327,16 +2327,14 @@ mod tests {
         assert_eq!(ui.pump(|_| arrivals.try_recv().ok()), 0);
         ui.pump(|ui| {
             ui.state
-                .live(20)
-                .0
+                .tail()
                 .iter()
                 .any(|line| line.text().contains("requested"))
                 .then_some(())
         });
         assert!(
             !ui.state
-                .live(20)
-                .0
+                .tail()
                 .iter()
                 .any(|line| line.text().contains("generating"))
         );
@@ -2346,8 +2344,7 @@ mod tests {
         assert_eq!(ui.state.activity, Some("interrupting"));
         assert!(
             !ui.state
-                .live(20)
-                .0
+                .tail()
                 .iter()
                 .any(|line| line.text().contains("ctrl-c cancels"))
         );
@@ -2358,7 +2355,7 @@ mod tests {
         ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         assert!(
             !ui.state
-                .live(20)
+                .input(20, true)
                 .0
                 .iter()
                 .any(|line| line.text().starts_with("» "))
@@ -2428,7 +2425,7 @@ mod tests {
         assert!(!tmp.path().join("completed").exists());
         assert!(
             !ui.state
-                .live(20)
+                .input(20, true)
                 .0
                 .iter()
                 .any(|line| line.text().starts_with("» "))
@@ -2571,8 +2568,7 @@ mod tests {
             assert_eq!(ui.state.activity, Some("interrupting"));
             assert!(
                 !ui.state
-                    .live(20)
-                    .0
+                    .tail()
                     .iter()
                     .any(|line| line.text().contains("ctrl-c cancels"))
             );
@@ -2844,7 +2840,7 @@ mod tests {
         // Started proves a busy turn, not a model request; no activity row.
         b.state.width = 60;
         b.clock.advance(Duration::from_secs(75));
-        let live: Vec<String> = (b.state.live(20).0.iter())
+        let live: Vec<String> = (b.state.tail().iter())
             .map(crate::ui::line::Line::text)
             .collect();
         assert!(

@@ -142,8 +142,9 @@ impl Pty {
             match self.master.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let base = self.output.len();
                     self.output.push_str(&String::from_utf8_lossy(&bytes[..n]));
-                    self.screen.feed(&bytes[..n]);
+                    self.screen.feed(&bytes[..n], base);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 // Linux reports EIO once the child closed the terminal.
@@ -167,12 +168,15 @@ impl Pty {
             self.read();
             if let Some(end) = find(&self.output[self.mark..], text) {
                 self.mark += end;
-                self.seen = self.screen.stamp;
+                self.seen = self.mark;
                 return;
             }
             // What the child drew a cell at a time is on one row whole, as
-            // long as no earlier match already saw that row.
+            // long as the row was written after the last match, which is the
+            // byte the output had reached then: a row drawn in the same frame
+            // as the match, after the matched text, is a new one.
             if self.screen.text_since(self.seen).contains(text) {
+                self.seen = self.output.len();
                 return;
             }
             assert!(
@@ -197,6 +201,7 @@ impl Pty {
                     .any(|activity| find(frame, activity).is_some())
             {
                 self.mark = self.output.len();
+                self.seen = self.mark;
                 return;
             }
             assert!(Instant::now() < deadline, "still busy: {frame:?}");
@@ -271,9 +276,8 @@ struct Screen {
     column: usize,
     /// A sequence the last read cut in two.
     pending: Vec<u8>,
-    /// How many rows have been written, and where the output had reached when
-    /// each was: a row an earlier match already saw is not a new one.
-    stamp: usize,
+    /// Where in the output each row was last written, one past its first
+    /// byte, so 0 says never: a row an earlier match already saw is not new.
     written: Vec<usize>,
 }
 /// The rows and columns `Pty::with_env` gives its terminal.
@@ -290,7 +294,7 @@ impl Screen {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    /// The rows written since the screen's write count was `since`.
+    /// The rows written after `since`, a byte of the output.
     fn text_since(&self, since: usize) -> String {
         let rows: Vec<String> = (self.rows.iter().zip(&self.written))
             .filter(|(_, written)| **written > since)
@@ -301,14 +305,15 @@ impl Screen {
             .collect();
         rows.join("\n")
     }
-    fn touch(&mut self, row: usize) {
-        self.stamp += 1;
-        self.written[row] = self.stamp;
+    fn touch(&mut self, row: usize, at: usize) {
+        self.written[row] = at + 1;
     }
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8], base: usize) {
         self.rows.resize(SCREEN.0, vec![' '; SCREEN.1]);
         self.written.resize(SCREEN.0, 0);
         let mut all = std::mem::take(&mut self.pending);
+        // The bytes a cut sequence left over began before this chunk.
+        let start = base.saturating_sub(all.len());
         all.extend_from_slice(bytes);
         let mut at = 0;
         while at < all.len() {
@@ -316,7 +321,7 @@ impl Screen {
                 break;
             };
             match all[at] {
-                0x1b => self.apply(&all[at..at + end]),
+                0x1b => self.apply(&all[at..at + end], start + at),
                 b'\r' => self.column = 0,
                 b'\n' => self.row = (self.row + 1).min(SCREEN.0 - 1),
                 0x08 => self.column = self.column.saturating_sub(1),
@@ -329,7 +334,7 @@ impl Screen {
                         if *column < SCREEN.1 {
                             self.rows[row][*column] = ch;
                             *column += 1;
-                            self.touch(row);
+                            self.touch(row, start + at);
                         }
                     }
                 }
@@ -338,8 +343,9 @@ impl Screen {
         }
         self.pending = all[at..].to_vec();
     }
-    /// A sequence at the start of the row: a move, a blank, a mode.
-    fn apply(&mut self, sequence: &[u8]) {
+    /// A sequence at the start of the row: a move, a blank, a mode. `at` is
+    /// where in the output it began.
+    fn apply(&mut self, sequence: &[u8], at: usize) {
         let body = String::from_utf8_lossy(sequence);
         let Some(rest) = body.strip_prefix("\x1b[") else {
             return;
@@ -363,14 +369,14 @@ impl Screen {
                     self.rows[self.row][column] = ' ';
                 }
                 let row = self.row;
-                self.touch(row);
+                self.touch(row, at);
             }
             'J' => {
                 for row in &mut self.rows {
                     row.fill(' ');
                 }
                 for row in 0..SCREEN.0 {
-                    self.touch(row);
+                    self.touch(row, at);
                 }
             }
             'A' => {
@@ -419,6 +425,9 @@ fn sequence(bytes: &[u8]) -> Option<usize> {
                 }
                 None
             }
+            0x20..=0x2f => (2..bytes.len())
+                .find(|at| (0x30..=0x7e).contains(&bytes[*at]))
+                .map(|at| at + 1),
             _ => Some(2),
         },
         byte => {

@@ -70,10 +70,10 @@ pub fn require_terminal() -> Result<()> {
 }
 
 /// Raw mode, and the alternate screen, which the previous screen comes back
-/// from on exit. The screen holds two regions: the viewport, the last rows of
-/// the log, and the rows pinned under it, the running turn, the input and the
-/// status line. Every frame draws both from scratch, so nothing depends on
-/// where a reflow or a scroll left the cursor.
+/// from on exit. The screen holds two regions: the transcript, the log and the
+/// turn's unfinished rows, from the top down, and the input with the status
+/// line under its last row. Every frame draws both from scratch, so nothing
+/// depends on where a reflow or a scroll left the cursor.
 /// `lost` is a failure to take the terminal back, which ends the UI at the next
 /// draw.
 pub(super) struct Terminal {
@@ -161,13 +161,19 @@ impl Terminal {
         while self.log.len() > LOG_LIMIT {
             self.log.pop_front();
         }
-        let (live, row, column) = state.live(height);
+        // The reply still streaming and the calls still running belong to the
+        // transcript, in the place their finished rows will take; only the
+        // input and the status line are pinned under it.
+        let tail = state.tail();
+        let above = !self.log.is_empty() || !tail.is_empty();
+        let (below, row, column) = state.input(height, above);
         if self.broken {
             self.rows = self.broken_rows();
             self.broken = false;
         }
+        let tail: Vec<Text<'static>> = (tail.iter()).map(|line| text(line, &self.colors)).collect();
         let below: Vec<Text<'static>> =
-            (live.iter()).map(|line| text(line, &self.colors)).collect();
+            (below.iter()).map(|line| text(line, &self.colors)).collect();
         if !bell.is_empty() {
             show(&bell)?;
         }
@@ -184,11 +190,16 @@ impl Terminal {
                 height: area.height - pinned,
                 ..area
             };
-            // The viewport follows the tail: the newest row is its last one.
-            let from = rows.len().saturating_sub(usize::from(viewport.height));
-            frame.render_widget(Paragraph::new(rows[from..].to_vec()), viewport);
+            // The transcript starts at the top and grows down: the newest row
+            // is its last one, and the input follows the rows until they fill
+            // the screen, when it takes the rows under the viewport.
+            let total = rows.len() + tail.len();
+            let from = total.saturating_sub(usize::from(viewport.height));
+            let shown: Vec<Text<'static>> =
+                (rows.iter()).skip(from).cloned().chain(tail).collect();
+            frame.render_widget(Paragraph::new(shown), viewport);
             let under = Rect {
-                y: viewport.height,
+                y: u16::try_from(total.min(usize::from(viewport.height))).unwrap_or(u16::MAX),
                 height: pinned,
                 ..area
             };
