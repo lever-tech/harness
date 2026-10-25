@@ -12,9 +12,6 @@ use std::{
 };
 use support::{Peer, events, response, write};
 
-/// A repaint starts by erasing the screen a row at a time, from the top.
-const REPAINT: &str = "\x1b[H\r\x1b[K\x1b[1B\r\x1b[K";
-
 /// The startup line: the launch clear homes before the banner, so read
 /// after its last `\x1b[H` rather than from the first CRLF.
 fn startup_line(output: &str) -> &str {
@@ -35,8 +32,13 @@ pub(super) struct Pty {
     child: Child,
     before: libc::termios,
     output: String,
+    /// What that output left on the screen: the rows an assertion reads when
+    /// the child writes cell by cell rather than as one run of text.
+    screen: Screen,
     /// Output before this offset has been matched; `until` searches after it.
     mark: usize,
+    /// The screen's write count when `until` last matched.
+    seen: usize,
 }
 impl Pty {
     pub(super) fn start(root: &Path, args: &[&str]) -> Self {
@@ -126,7 +128,9 @@ impl Pty {
             child,
             before,
             output: String::new(),
+            screen: Screen::default(),
             mark: 0,
+            seen: 0,
         }
     }
     pub(super) fn send(&mut self, input: &[u8]) {
@@ -137,7 +141,10 @@ impl Pty {
         loop {
             match self.master.read(&mut bytes) {
                 Ok(0) => break,
-                Ok(n) => self.output.push_str(&String::from_utf8_lossy(&bytes[..n])),
+                Ok(n) => {
+                    self.output.push_str(&String::from_utf8_lossy(&bytes[..n]));
+                    self.screen.feed(&bytes[..n]);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 // Linux reports EIO once the child closed the terminal.
                 Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
@@ -145,13 +152,27 @@ impl Pty {
             }
         }
     }
-    /// Wait for `text` after the last match and move past it.
+    /// The screen as it stands, for an assertion about what is shown.
+    pub(super) fn shown(&mut self) -> String {
+        self.read();
+        self.screen.text()
+    }
+
+    /// Wait for `text` after the last match and move past it. The child writes
+    /// a cell at a time, so a phrase it draws is not one run of bytes: an
+    /// assertion about what is shown reads `shown` instead.
     pub(super) fn until(&mut self, text: &str) {
         let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
             if let Some(end) = find(&self.output[self.mark..], text) {
                 self.mark += end;
+                self.seen = self.screen.stamp;
+                return;
+            }
+            // What the child drew a cell at a time is on one row whole, as
+            // long as no earlier match already saw that row.
+            if self.screen.text_since(self.seen).contains(text) {
                 return;
             }
             assert!(
@@ -162,12 +183,13 @@ impl Pty {
             thread::sleep(Duration::from_millis(10));
         }
     }
+
     /// Wait until the latest complete redraw shows no running turn.
     pub(super) fn idle(&mut self) {
         let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
-            let frame = self.output.rsplit("\x1b[?25l").next().unwrap_or("");
+            let frame = self.output.rsplit("\x1b(B").next().unwrap_or("");
             // A running turn says so in its activity row.
             if frame.contains("\x1b[?25h")
                 && !["ctrl-c cancels", "cancelling"]
@@ -214,9 +236,13 @@ impl Pty {
             saved.is_some() && restored > saved,
             "window title not restored"
         );
+        let (entered, left) = (
+            self.output.find("\x1b[?1049h"),
+            self.output.rfind("\x1b[?1049l"),
+        );
         assert!(
-            !self.output.contains("\x1b[?1049h"),
-            "the UI must stay in the normal screen"
+            entered.is_some() && left > entered,
+            "the UI must take the alternate screen and give the previous screen back"
         );
     }
     /// Wait for exit and return the code. Terminal restoration is not implied:
@@ -234,6 +260,179 @@ impl Pty {
         }
     }
 }
+/// What the child left on the alternate screen: rows of cells, as many as
+/// the pty was given, from the moves it wrote and the text between them. The
+/// same text in the order it was written is kept apart, since a phrase the
+/// child wrote a cell at a time is still one phrase there.
+#[derive(Default)]
+struct Screen {
+    rows: Vec<Vec<char>>,
+    row: usize,
+    column: usize,
+    /// A sequence the last read cut in two.
+    pending: Vec<u8>,
+    /// How many rows have been written, and where the output had reached when
+    /// each was: a row an earlier match already saw is not a new one.
+    stamp: usize,
+    written: Vec<usize>,
+}
+/// The rows and columns `Pty::with_env` gives its terminal.
+const SCREEN: (usize, usize) = (24, 120);
+
+impl Screen {
+    /// Every row, trailing blanks dropped.
+    fn text(&self) -> String {
+        (self.rows.iter())
+            .map(|row| {
+                let row: String = row.iter().collect();
+                row.trim_end().to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    /// The rows written since the screen's write count was `since`.
+    fn text_since(&self, since: usize) -> String {
+        let rows: Vec<String> = (self.rows.iter().zip(&self.written))
+            .filter(|(_, written)| **written > since)
+            .map(|(row, _)| {
+                let row: String = row.iter().collect();
+                row.trim_end().to_owned()
+            })
+            .collect();
+        rows.join("\n")
+    }
+    fn touch(&mut self, row: usize) {
+        self.stamp += 1;
+        self.written[row] = self.stamp;
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        self.rows.resize(SCREEN.0, vec![' '; SCREEN.1]);
+        self.written.resize(SCREEN.0, 0);
+        let mut all = std::mem::take(&mut self.pending);
+        all.extend_from_slice(bytes);
+        let mut at = 0;
+        while at < all.len() {
+            let Some(end) = sequence(&all[at..]) else {
+                break;
+            };
+            match all[at] {
+                0x1b => self.apply(&all[at..at + end]),
+                b'\r' => self.column = 0,
+                b'\n' => self.row = (self.row + 1).min(SCREEN.0 - 1),
+                0x08 => self.column = self.column.saturating_sub(1),
+                0..=0x1f => {}
+                _ => {
+                    let text = std::str::from_utf8(&all[at..at + end]);
+                    if let Some(ch) = text.ok().and_then(|s| s.chars().next()) {
+                        let row = self.row;
+                        let column = &mut self.column;
+                        if *column < SCREEN.1 {
+                            self.rows[row][*column] = ch;
+                            *column += 1;
+                            self.touch(row);
+                        }
+                    }
+                }
+            }
+            at += end;
+        }
+        self.pending = all[at..].to_vec();
+    }
+    /// A sequence at the start of the row: a move, a blank, a mode.
+    fn apply(&mut self, sequence: &[u8]) {
+        let body = String::from_utf8_lossy(sequence);
+        let Some(rest) = body.strip_prefix("\x1b[") else {
+            return;
+        };
+        let (parameters, last) = match rest.char_indices().last() {
+            Some((at, last)) => (&rest[..at], last),
+            None => return,
+        };
+        let numbers: Vec<usize> = (parameters.split(';'))
+            .filter_map(|number| number.parse().ok())
+            .collect();
+        match last {
+            'H' | 'f' => {
+                self.row = numbers.first().copied().unwrap_or(1).saturating_sub(1);
+                self.column = numbers.get(1).copied().unwrap_or(1).saturating_sub(1);
+                self.row = self.row.min(SCREEN.0 - 1);
+                self.column = self.column.min(SCREEN.1 - 1);
+            }
+            'K' => {
+                for column in self.column..SCREEN.1 {
+                    self.rows[self.row][column] = ' ';
+                }
+                let row = self.row;
+                self.touch(row);
+            }
+            'J' => {
+                for row in &mut self.rows {
+                    row.fill(' ');
+                }
+                for row in 0..SCREEN.0 {
+                    self.touch(row);
+                }
+            }
+            'A' => {
+                self.row = self
+                    .row
+                    .saturating_sub(numbers.first().copied().unwrap_or(1))
+            }
+            'B' => {
+                self.row = (self.row + numbers.first().copied().unwrap_or(1)).min(SCREEN.0 - 1);
+            }
+            'C' => {
+                self.column =
+                    (self.column + numbers.first().copied().unwrap_or(1)).min(SCREEN.1 - 1);
+            }
+            'D' => {
+                self.column = self
+                    .column
+                    .saturating_sub(numbers.first().copied().unwrap_or(1))
+            }
+            // Leaving the alternate screen gives the other one back, which
+            // this model does not keep: the rows it held stay.
+            _ => {}
+        }
+    }
+}
+
+/// How many bytes the sequence at the start of `bytes` takes, or none when it
+/// is not all there yet: a control sequence ends at its final byte, an operating
+/// sequence at the bell, a character at its length.
+fn sequence(bytes: &[u8]) -> Option<usize> {
+    match *bytes.first()? {
+        0x1b => match bytes.get(1)? {
+            b'[' => (2..bytes.len())
+                .find(|at| (0x40..=0x7e).contains(&bytes[*at]))
+                .map(|at| at + 1),
+            b']' => {
+                let mut at = 2;
+                while at < bytes.len() {
+                    if bytes[at] == 0x07 {
+                        return Some(at + 1);
+                    }
+                    if bytes[at] == 0x1b && bytes.get(at + 1) == Some(&b'\\') {
+                        return Some(at + 2);
+                    }
+                    at += 1;
+                }
+                None
+            }
+            _ => Some(2),
+        },
+        byte => {
+            let length = match byte {
+                0x00..=0x7f => 1,
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 4,
+            };
+            (bytes.len() >= length).then_some(length)
+        }
+    }
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -989,10 +1188,11 @@ fn rewind_repaints_the_visible_transcript_without_the_dropped_prompt() {
     tui.send(b"/rewind 1\r");
     tui.until("rewound 1 prompt");
     tui.idle();
-    // The last full-screen repaint is the one that replaced the transcript.
-    let repaint = tui.output.rsplit(REPAINT).next().unwrap();
-    assert!(!repaint.contains("second reply"), "{repaint}");
-    assert!(repaint.contains("first reply"), "{repaint}");
+    // A repaint redraws the whole screen from the log, so the rows of the
+    // prompt it dropped are gone from it.
+    let shown = tui.shown();
+    assert!(shown.contains("first reply"), "{shown}");
+    assert!(!shown.contains("second reply"), "{shown}");
     // A rewind returns the dropped prompt to the input: clear it, then exit.
     tui.send(b"\x03");
     tui.quit();
@@ -1026,7 +1226,11 @@ fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
     write(&path, config);
     let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
     tui.until(&ready());
-    tui.until("\x1b[38;5;3m\x1b[7m parser \x1b[27m\x1b[38;5;8m · ");
+    // The badge is the name in reverse video, so the terminal's own background
+    // shows through it; the unit tests check which rows take it.
+    let shown = tui.shown();
+    assert!(shown.contains(" parser "), "{shown}");
+    assert!(tui.output.contains("\x1b[7m"), "the badge is reverse video");
     tui.quit();
 }
 
@@ -1054,7 +1258,14 @@ fn the_startup_line_the_title_and_the_badge_show_the_session() {
     // The name is in the title and on the badge: the row's background sets
     // its text, and the accent the badge.
     tui.until(&format!("\x1b]2;{NAME} · parser\x07"));
-    tui.until("\x1b[48;2;0;0;0m\x1b[39m\x1b[38;2;0;0;0m\x1b[48;5;3m parser \x1b[48;2;0;0;0m\x1b[38;5;8m · ");
+    let shown = tui.shown();
+    assert!(shown.contains(" parser "), "{shown}");
+    // Over a row with its own background, the accent is the badge's
+    // background and the row's is its text.
+    assert!(
+        tui.output.contains("48;5;3"),
+        "the badge carries the accent as its background"
+    );
     // The empty prompt is blank, with no hint of keys; a draft shows, and
     // erasing it leaves the prompt blank again.
     tui.send(b"a draft");

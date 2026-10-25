@@ -194,9 +194,6 @@ pub fn run(
             }
         }
     }));
-    // Start on a blank screen, with what was above it in scrollback, so the
-    // startup line is the first row and the input follows it.
-    terminal::clear_screen()?;
     // The line that opens a session, on stdout before the UI takes the
     // screen, so the terminal's own scrollback keeps it: the program, its
     // version, and this session, in the UI's own colors.
@@ -303,7 +300,7 @@ impl<'a> Ui<'a> {
         // then detach without cancelling the accepted turn.
         self.settle();
         self.worker = None;
-        term.close(&mut self.state)?;
+        term.close();
         result
     }
     /// Show the log's newest records again, as a replay does, which is how a

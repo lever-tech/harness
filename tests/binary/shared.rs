@@ -285,7 +285,7 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     a.resume();
     a.tui.send(b"\x15y-draft");
     a.tui.until("y-draft");
-    let frame = a.tui.output.rsplit("\x1b[?25l").next().unwrap();
+    let frame = a.tui.output.rsplit("\x1b(B").next().unwrap();
     assert!(
         !frame.contains("y runs it once"),
         "stale approval: {frame:?}"
@@ -800,7 +800,7 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     b.send(b"child resolution draft");
     b.until("child resolution draft");
     for view in [&a, &b] {
-        let frame = view.output.rsplit("\x1b[?25l").next().unwrap();
+        let frame = view.output.rsplit("\x1b(B").next().unwrap();
         assert!(
             !frame.contains("y runs it once"),
             "stale child approval: {frame:?}"

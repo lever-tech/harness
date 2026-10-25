@@ -68,6 +68,34 @@ impl Line {
         self.0.retain(|(_, text)| !text.is_empty());
         self
     }
+    /// The rows `self` takes at `width` columns, spans and styles kept: a row
+    /// ends wherever it is full, as the terminal would break it, and a cell
+    /// wider than the row keeps one of its own. A line with no text is one
+    /// blank row.
+    pub fn wrap(&self, width: usize) -> Vec<Line> {
+        let width = width.max(1);
+        let mut rows = vec![Line(Vec::new())];
+        let mut column = 0;
+        let mut cell = String::new();
+        for (style, text) in &self.0 {
+            for ch in text.chars() {
+                cell.clear();
+                shown(ch, &mut cell);
+                let cells = columns(&cell);
+                if column + cells > width && column > 0 {
+                    rows.push(Line(Vec::new()));
+                    column = 0;
+                }
+                let row = rows.last_mut().unwrap();
+                match row.0.last_mut() {
+                    Some((last, run)) if last == style => run.push_str(&cell),
+                    _ => row.0.push((*style, cell.clone())),
+                }
+                column += cells;
+            }
+        }
+        rows
+    }
 }
 
 /// One terminal line: tabs as spaces, every control and bidi character escaped.
@@ -324,6 +352,26 @@ mod tests {
                 assert!(columns(&clipped.text()) <= width);
             }
         }
+    }
+
+    #[test]
+    fn wrapping_keeps_every_style_and_breaks_where_the_row_fills() {
+        let line = Line::raw(Style::Accent, "$ ".into())
+            .and(Style::Plain, "abcdef".into())
+            .and(Style::Bold, "gh".into());
+        let rows = line.wrap(4);
+        let texts: Vec<String> = rows.iter().map(Line::text).collect();
+        assert_eq!(texts, ["$ ab", "cdef", "gh"]);
+        assert_eq!(rows[0].0[0], (Style::Accent, "$ ".into()));
+        assert_eq!(rows[1].0, [(Style::Plain, "cdef".into())]);
+        assert_eq!(rows[2].0, [(Style::Bold, "gh".into())]);
+        // What already fits is the line itself; no text is one blank row.
+        assert_eq!(line.wrap(80), [line.clone()]);
+        assert_eq!(Line(Vec::new()).wrap(10), [Line(Vec::new())]);
+        // A cell wider than the row keeps a row of its own.
+        let wide = Line::raw(Style::Plain, "\u{17d8}a".into());
+        assert_eq!(wide.wrap(1).len(), 2);
+        assert_eq!(wide.wrap(1)[1].text(), "a");
     }
 
     #[test]
