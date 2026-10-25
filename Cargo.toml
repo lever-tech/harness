@@ -21,8 +21,10 @@ path = "tests/worker.rs"
 harness = false
 
 [dependencies]
+crossterm = "0.29"
 httparse = { version = "1.10.1", default-features = false, features = ["std"] }
 libc = "0.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 regex-lite = "0.1.9"
 ring = { version = "0.17", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

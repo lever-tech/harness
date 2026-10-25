@@ -1,9 +1,9 @@
-//! The terminal: raw mode, frames, and lending it to another program.
+//! The terminal: the alternate screen, a frame per redraw, and lending it to
+//! another program.
 use super::{
     input::Keys,
     line::{Line, Style, safe},
     state::State,
-    width::columns,
 };
 use crate::{
     cancel,
@@ -11,9 +11,22 @@ use crate::{
     error::{Error, Result},
     executor,
 };
+use crossterm::{
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    Terminal as Screen,
+    backend::CrosstermBackend,
+    layout::Rect,
+    style::{Color as Paint, Modifier, Style as Pen},
+    text::{Line as Text, Span},
+    widgets::Paragraph,
+};
 use std::{
+    collections::VecDeque,
     fmt::Write as _,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Stdout, Write},
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -23,10 +36,12 @@ use std::{
 
 const HIDE: &str = "\x1b[?25l";
 const SHOW: &str = "\x1b[?25h";
+/// A frame boundary no terminal can see: it makes G0 US-ASCII, which the
+/// frame's own bytes already are. The cursor hide it replaces made every
+/// redraw a blink, and a running turn redraws forty times a second.
+const MARK: &str = "\x1b(B";
 const TITLE: &str = "\x1b]2;";
-const HOME: &str = "\x1b[H";
 const CLEAR_LINE: &str = "\x1b[K";
-const DOWN: &str = "\x1b[1B";
 const RESET: &str = "\x1b[0m";
 /// Bracketed paste, and unambiguous keys (the kitty protocol) so Shift-Enter
 /// is not Enter.
@@ -37,6 +52,9 @@ const PUSH_TITLE: &str = "\x1b[22;0t";
 const POP_TITLE: &str = "\x1b[23;0t";
 /// Whether the title is saved: popped once, though a panic restores twice.
 static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
+/// Rows the viewport keeps. The log is read back whole only on a repaint, so
+/// the oldest rows past this bound are dropped rather than replayed.
+const LOG_LIMIT: usize = 4000;
 
 /// The terminal settings before raw mode, for every restore.
 static COOKED: OnceLock<libc::termios> = OnceLock::new();
@@ -51,25 +69,22 @@ pub fn require_terminal() -> Result<()> {
     Ok(())
 }
 
-/// Raw mode and bracketed paste, restored on drop. The screen holds two kinds
-/// of rows: the transcript, printed once and never written again, and the live
-/// area below it, which is redrawn every frame. What scrolls off the top of
-/// the screen lands in the terminal's own scrollback and stays there, once.
-/// Only the area is ever moved over, and only relative to the caret that sits
-/// in it, so no frame depends on where a reflow or a scrollleft anything.
+/// Raw mode, and the alternate screen, which the previous screen comes back
+/// from on exit. The screen holds two regions: the viewport, the last rows of
+/// the log, and the rows pinned under it, the running turn, the input and the
+/// status line. Every frame draws both from scratch, so nothing depends on
+/// where a reflow or a scroll left the cursor.
 /// `lost` is a failure to take the terminal back, which ends the UI at the next
 /// draw.
 pub(super) struct Terminal {
-    /// The screen rows the area took when it was last drawn.
-    taken: usize,
-    /// The caret's row inside the area, and the column after it.
-    caret: (usize, usize),
-    /// Whether an area of this view is on the screen. A program that had the
-    /// terminal replaces it, and the view replays the log before drawing again.
-    shown: bool,
-    /// Whether a frame has been drawn. The first one is not a replay: its
-    /// startup line is already on stdout, and the screen is not this view's yet.
-    started: bool,
+    /// ratatui's own, over the alternate screen.
+    screen: Screen<CrosstermBackend<Stdout>>,
+    /// The rows the log has given so far, oldest first, as they were built.
+    log: VecDeque<Line>,
+    /// `log` broken into screen rows at the width of the last frame.
+    rows: Vec<Text<'static>>,
+    /// `rows` is for another width, or the log changed since it was built.
+    broken: bool,
     /// A failure to take the terminal back, which ends the UI at the next draw.
     lost: Option<Error>,
     /// The size at the last draw.
@@ -81,56 +96,23 @@ pub(super) struct Terminal {
 }
 impl Terminal {
     pub(super) fn enter(colors: Colors) -> Result<Self> {
-        // The size it already has: the first draw starts from the cursor the
-        // startup line left, and a resize it has not seen is not one to handle.
         let size = size().unwrap_or((0, 0));
         raw()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        // Hidden until the first frame places it, and hidden on every return to
+        // this screen, which leaves the cursor wherever the program stopped.
+        show(HIDE)?;
         Ok(Self {
-            taken: 0,
-            caret: (0, 0),
-            shown: false,
-            started: false,
+            screen: Screen::new(CrosstermBackend::new(io::stdout()))?,
+            log: VecDeque::new(),
+            rows: Vec::new(),
+            broken: true,
             lost: None,
             size,
             title: String::new(),
             colors,
             keys: Keys::default(),
         })
-    }
-    /// Take the area down and leave the cursor where the transcript continues.
-    /// Every row and the caret's own row are the ones this view printed last
-    /// time, so the moves stay inside them and never reach a row it did not
-    /// write: a row above the area belongs to the transcript, and a frame that
-    /// moved over one would take it with it. Each row is cleared from column 1
-    /// with `CSI K`, since a clear sequence would let tmux keep the erased rows
-    /// in its scrollback, and the input would show up there again and again.
-    /// Take the area down and leave the cursor where the transcript continues.
-    /// Its rows are the ones this view printed last time, reached from the
-    /// caret that sits in them, so a frame only ever moves over rows it wrote
-    /// itself: a row above the area belongs to the transcript, and a frame that
-    /// moved over one would take it with it. Each row is cleared from column 1
-    /// with `CSI K`, since a clear sequence would let tmux keep the erased rows
-    /// in its scrollback, and the input would show up there again and again.
-    fn uptake(&mut self, frame: &mut String) {
-        if !self.shown || self.taken == 0 {
-            return;
-        }
-        let up = self.caret.0.min(self.taken - 1);
-        if up > 0 {
-            let _ = write!(frame, "\x1b[{up}A");
-        }
-        frame.push('\r');
-        for index in 0..self.taken {
-            if index > 0 {
-                frame.push('\n');
-            }
-            frame.push_str(CLEAR_LINE);
-        }
-        if self.taken > 1 {
-            let _ = write!(frame, "\x1b[{}A", self.taken - 1);
-        }
-        frame.push('\r');
-        self.shown = false;
     }
     /// Whether the size changed since the last draw.
     pub(super) fn resized(&self) -> Result<bool> {
@@ -153,82 +135,87 @@ impl Terminal {
             self.title = title;
         }
         let (width, height) = size()?;
+        let resized = (width, height) != self.size;
         self.size = (width, height);
         // A pathological reported size cannot amplify the frame.
         state.width = usize::from(width.clamp(1, 1000));
         let height = usize::from(height.clamp(2, 500));
         state.height = height;
         // The bell first, as the question it is for appears.
-        let mut frame = state.take_notification();
-        // The finished rows come out before the area's shape is asked for,
-        // since `take` decides whether that keeps a blank row.
+        let bell = state.take_notification();
         let finished = state.take();
-        let (live, row, column) = state.live(height - 1);
-        // A replay replaces what the screen holds: the log's rows are read
-        // again and written from the top, so a row the conversation dropped
-        // leaves it. Native scrollback above stays.
-        let replay = state.take_repaint() && self.started;
-        frame.push_str(HIDE);
-        if replay {
-            frame.push_str(&erase_screen(height));
-            self.shown = false;
-        } else {
-            self.uptake(&mut frame);
+        // A repaint replaces the log: the transcript was read again, so a row
+        // the conversation dropped leaves the screen with it. Every cell of
+        // the screen is written again each frame, so no erase is needed, and
+        // ratatui's own `clear` is not usable: it asks the terminal for the
+        // cursor position, which a pipe or a test's pty never answers.
+        if state.take_repaint() {
+            self.log.clear();
+            self.broken = true;
         }
-        let finished = match replay {
-            true => fit(
-                finished,
-                usize::from(width),
-                height.saturating_sub(live.len()),
-            ),
-            false => finished,
-        };
-        // The transcript continues where the area was. A row printed past the
-        // screen's last one scrolls the oldest rows above it into the
-        // terminal's scrollback, which is where they belong and stay.
+        self.broken |= resized || !finished.is_empty();
+        // The newest rows are the ones a session keeps; the oldest leave.
         for line in finished {
-            print(&mut frame, &line, &self.colors);
-            frame.push_str("\r\n");
+            self.log.push_back(line);
         }
-        // The area follows the transcript, one row each, the rest of every row
-        // cleared.
-        for (index, line) in live.iter().enumerate() {
-            if index > 0 {
-                frame.push_str("\r\n");
+        while self.log.len() > LOG_LIMIT {
+            self.log.pop_front();
+        }
+        let (live, row, column) = state.live(height);
+        if self.broken {
+            self.rows = self.broken_rows();
+            self.broken = false;
+        }
+        let below: Vec<Text<'static>> =
+            (live.iter()).map(|line| text(line, &self.colors)).collect();
+        if !bell.is_empty() {
+            show(&bell)?;
+        }
+        // Every frame starts as the last one did, so a reader can tell them
+        // apart and no frame is taken for part of another.
+        show(MARK)?;
+        let Self { screen, rows, .. } = self;
+        screen.draw(|frame| {
+            let area = frame.area();
+            let pinned = u16::try_from(below.len())
+                .unwrap_or(u16::MAX)
+                .min(area.height);
+            let viewport = Rect {
+                height: area.height - pinned,
+                ..area
+            };
+            // The viewport follows the tail: the newest row is its last one.
+            let from = rows.len().saturating_sub(usize::from(viewport.height));
+            frame.render_widget(Paragraph::new(rows[from..].to_vec()), viewport);
+            let under = Rect {
+                y: viewport.height,
+                height: pinned,
+                ..area
+            };
+            frame.render_widget(Paragraph::new(below), under);
+            // The caret is on the input's row, which is in the pinned rows.
+            if row < usize::from(pinned) {
+                let longest = area.height.saturating_sub(1);
+                let x = u16::try_from(column).unwrap_or(u16::MAX).min(area.width);
+                let y = (under.y + u16::try_from(row).unwrap_or(0)).min(longest);
+                frame.set_cursor_position((x, y));
             }
-            print(&mut frame, line, &self.colors);
-            frame.push_str(CLEAR_LINE);
-        }
-        // The caret goes back onto the input's row, counted up from the area's
-        // last row, where the last print left the cursor.
-        let last = live.len().saturating_sub(1);
-        if last > row {
-            let _ = write!(frame, "\x1b[{}A", last - row);
-        }
-        frame.push('\r');
-        if column > 0 {
-            let _ = write!(frame, "\x1b[{column}C");
-        }
-        frame.push_str(SHOW);
-        self.taken = live.len();
-        self.caret = (row, column);
-        self.shown = true;
-        self.started = true;
-        show(&frame)
+        })?;
+        Ok(())
     }
-    /// Take the area down and print what is left to print, leaving the cursor
-    /// where the transcript ends so the shell's own prompt follows it.
-    pub(super) fn close(&mut self, state: &mut State) -> Result<()> {
-        let mut frame = String::from(HIDE);
-        self.uptake(&mut frame);
-        for line in state.take() {
-            print(&mut frame, &line, &self.colors);
-            frame.push_str("\r\n");
-        }
-        frame.push_str(SHOW);
-        self.shown = false;
-        self.taken = 0;
-        show(&frame)
+    /// `log` at the width of the last frame, one screen row per row: a row
+    /// that does not fit is broken by the view, not by the terminal, so the
+    /// viewport can count its own height.
+    fn broken_rows(&self) -> Vec<Text<'static>> {
+        let width = usize::from(self.size.0).max(1);
+        (self.log.iter())
+            .flat_map(|line| line.wrap(width))
+            .map(|line| text(&line, &self.colors))
+            .collect()
+    }
+    /// Give the screen back, before anything is printed on it.
+    pub(super) fn close(&mut self) {
+        restore();
     }
     /// Hand the terminal to `program FILE` and take it back. While it runs,
     /// `idle` is called until it returns false; each call waits a little.
@@ -242,31 +229,30 @@ impl Terminal {
         failed: &'static str,
         mut idle: impl FnMut(&mut State) -> bool,
     ) -> Result<()> {
-        let lent = self.close(state).and_then(|()| {
-            restore();
-            let status = cancel::Lent::install().map(|_lent| {
-                // The variable is shell text, as with git: `code --wait` works.
-                let mut child = std::process::Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(format!("{program} \"$1\""))
-                    .arg("sh")
-                    .arg(path)
-                    .spawn()?;
-                while child.try_wait()?.is_none() && idle(state) {}
-                child.wait()
-            });
-            raw()?;
-            // A sequence cut by the hand-over is not a key, and the title is
-            // the program's again. What it left on the screen is not this
-            // view's: the next draw, after the view has read the log again,
-            // writes the transcript from the top.
-            self.keys.clear();
-            self.title.clear();
-            self.taken = 0;
-            self.shown = false;
-            state.repaint();
-            status
-        });
+        let lent: Result<io::Result<std::process::ExitStatus>> =
+            (|| -> Result<io::Result<std::process::ExitStatus>> {
+                restore();
+                let status = cancel::Lent::install().map(|_lent| {
+                    // The variable is shell text, as with git: `code --wait` works.
+                    let mut child = std::process::Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(format!("{program} \"$1\""))
+                        .arg("sh")
+                        .arg(path)
+                        .spawn()?;
+                    while child.try_wait()?.is_none() && idle(state) {}
+                    child.wait()
+                });
+                self.reenter()?;
+                // A sequence cut by the hand-over is not a key, and the title is
+                // the program's again. What it left on the screen is not this
+                // view's: the next draw, after the view has read the log again,
+                // writes the transcript from the top.
+                self.keys.clear();
+                self.title.clear();
+                state.repaint();
+                status
+            })();
         match lent {
             Err(error) => {
                 self.lost = Some(error.clone());
@@ -277,55 +263,20 @@ impl Terminal {
             Ok(Err(error)) => Err(error.into()),
         }
     }
-}
-/// Erase the whole screen a row at a time, from the top, and leave the cursor
-/// there. See `Terminal::erase` for why no clear sequence is used.
-fn erase_screen(height: usize) -> String {
-    let mut frame = String::from(HOME);
-    for index in 0..height {
-        if index > 0 {
-            frame.push_str(DOWN);
-        }
-        frame.push('\r');
-        frame.push_str(CLEAR_LINE);
+    /// Take the screen again, every row of it drawn again.
+    fn reenter(&mut self) -> Result<()> {
+        raw()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        show(HIDE)?;
+        self.screen = Screen::new(CrosstermBackend::new(io::stdout()))?;
+        self.size = size()?;
+        self.broken = true;
+        Ok(())
     }
-    frame.push_str(HOME);
-    frame
-}
-/// The last of `lines` whose rows fit `budget` rows at `width`: a repaint
-/// replaces what the screen held, so printing more would scroll the newest of
-/// them into the terminal's scrollback a second time. A row left to the
-/// terminal to wrap counts the rows it is expected to take.
-fn fit(lines: Vec<Line>, width: usize, budget: usize) -> Vec<Line> {
-    let width = width.max(1);
-    let mut used = 0;
-    let mut start = lines.len();
-    while start > 0 {
-        let rows = columns(&lines[start - 1].text()).max(1).div_ceil(width);
-        if used + rows > budget {
-            break;
-        }
-        used += rows;
-        start -= 1;
-    }
-    lines.into_iter().skip(start).collect()
 }
 fn show(frame: &str) -> Result<()> {
     let mut out = io::stdout();
     out.write_all(frame.as_bytes())?;
-    out.flush()?;
-    Ok(())
-}
-/// Start the transcript on a blank screen, with what was on it kept in the
-/// terminal's own scrollback: go to the bottom, print one screen of newlines
-/// so the terminal scrolls its content up, then home.
-pub fn clear_screen() -> Result<()> {
-    let (_, height) = size()?;
-    let mut out = io::stdout();
-    // Cleared where it stands, a row at a time: rows scrolled into the
-    // terminal's scrollback to make room would show above the startup line as
-    // a screen of blanks.
-    out.write_all(erase_screen(usize::from(height.max(1))).as_bytes())?;
     out.flush()?;
     Ok(())
 }
@@ -359,11 +310,13 @@ fn raw() -> Result<()> {
     let saved = TITLE_SAVED.swap(true, Ordering::Relaxed);
     show(&format!("{ENTER}{}", if saved { "" } else { PUSH_TITLE }))
 }
-/// Safe to call at any time, also from the panic hook.
+/// Safe to call at any time, also from the panic hook; leaving the alternate
+/// screen twice prints nothing the second time.
 pub(super) fn restore() {
     let saved = TITLE_SAVED.swap(false, Ordering::Relaxed);
     let pop = if saved { POP_TITLE } else { "" };
     let _ = show(&format!("{RESET}{LEAVE}{pop}{SHOW}"));
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
     if let Some(cooked) = COOKED.get() {
         // SAFETY: the settings came from tcgetattr.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, cooked) };
@@ -374,15 +327,65 @@ impl Drop for Terminal {
         restore();
     }
 }
-/// Each span in its style's color. The user's text has a secondary
-/// background only through its last character; the UI background fills the
-/// row. A `Style::Name` span carries its own background instead, the accent, with
-/// the text in the row's background color: the badge is set on top of it, so
-/// it keeps the row's shade of the accent. With a `default` background,
-/// reverse video puts the terminal's own background into the text and the
-/// accent behind it. A `default` accent leaves the name plain. A link's URL
-/// is set as an OSC 8 hyperlink of its own text, so its target is what the row
-/// already shows.
+/// One `Line` as ratatui's, each span in its style's color. The user's text
+/// has a secondary background only through its last character; the UI
+/// background fills the row. A `Style::Name` span carries its own background
+/// instead, the accent, with the text in the row's background color: the badge
+/// is set on top of it, so it keeps the row's shade of the accent. With a
+/// `default` background, reverse video puts the terminal's own background into
+/// the text and the accent behind it. A `default` accent leaves the name plain.
+/// A link's URL is its own text, so its target is what the row already shows:
+/// ratatui has no OSC 8, and a row that carries its target as text copies as a
+/// link where the terminal takes one.
+fn text(line: &Line, colors: &Colors) -> Text<'static> {
+    let row = match line.0.iter().any(|(style, _)| *style == Style::User) {
+        true if colors.secondary != Color::Default => colors.secondary,
+        _ => colors.background,
+    };
+    let spans: Vec<Span<'static>> = (line.0.iter())
+        .map(|(style, text)| {
+            let foreground = match style {
+                Style::Plain
+                | Style::User
+                | Style::Name
+                | Style::Bold
+                | Style::Italic
+                | Style::BoldItalic => colors.foreground,
+                Style::Secondary => colors.secondary,
+                Style::Accent | Style::Link => colors.accent,
+            };
+            let mut pen = Pen::default().fg(paint(foreground)).bg(paint(row));
+            match style {
+                Style::Name if colors.accent != Color::Default && row != Color::Default => {
+                    pen = Pen::default().fg(paint(row)).bg(paint(colors.accent));
+                }
+                Style::Name if colors.accent != Color::Default => {
+                    pen = Pen::default()
+                        .fg(paint(colors.accent))
+                        .add_modifier(Modifier::REVERSED);
+                }
+                Style::Bold => pen = pen.add_modifier(Modifier::BOLD),
+                Style::Italic => pen = pen.add_modifier(Modifier::ITALIC),
+                Style::BoldItalic => {
+                    pen = pen.add_modifier(Modifier::BOLD | Modifier::ITALIC);
+                }
+                _ => {}
+            }
+            Span::styled(text.clone(), pen)
+        })
+        .collect();
+    Text::from(spans)
+}
+/// A config color as the terminal's.
+fn paint(color: Color) -> Paint {
+    match color {
+        Color::Default => Paint::Reset,
+        Color::Index(n) => Paint::Indexed(n),
+        Color::Rgb(r, g, b) => Paint::Rgb(r, g, b),
+    }
+}
+/// Each span in its style's color, for what is printed before the UI takes the
+/// screen: the startup line, which the terminal's own scrollback keeps.
 fn print(frame: &mut String, line: &Line, colors: &Colors) {
     let row = match line.0.iter().any(|(style, _)| *style == Style::User) {
         true if colors.secondary != Color::Default => colors.secondary,
@@ -451,7 +454,7 @@ fn color(frame: &mut String, layer: u8, color: Color) {
 }
 /// The line that opens a session, for stdout before the UI takes the screen:
 /// the name, glyphs and version included, in the foreground, then the session
-/// in secondary, over the configured background, as the finished lines are.
+/// in secondary, over the configured background, as the finished rows are.
 /// When `under` says rows show beneath it, one blank line follows, setting
 /// them apart; a session with nothing to show gets the line alone.
 pub(super) fn banner(colors: &Colors, id: &str, under: bool) -> String {
@@ -501,17 +504,26 @@ pub(super) fn program(names: &[&str], default: &str) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use ratatui::{TerminalOptions, Viewport};
 
-    /// A terminal never drawn on, for tests of what commands do. Never
-    /// dropped, so it never restores the test runner's terminal.
+    /// A terminal never drawn on, for tests of what commands do. Its viewport
+    /// is fixed, so no size is asked of the test runner's stdout, and it is
+    /// never dropped, so it never restores the test runner's terminal.
     pub(in crate::ui) fn quiet() -> std::mem::ManuallyDrop<Terminal> {
+        let screen = Screen::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
         std::mem::ManuallyDrop::new(Terminal {
-            taken: 0,
-            caret: (0, 0),
-            shown: false,
-            started: false,
+            screen,
+            log: VecDeque::new(),
+            rows: Vec::new(),
+            broken: false,
             lost: None,
-            size: (0, 0),
+            size: (80, 24),
             title: String::new(),
             colors: Colors::default(),
             keys: Keys::default(),
@@ -519,7 +531,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn finished_tool_logs_leave_wrapping_to_the_terminal() {
+    fn finished_tool_logs_leave_wrapping_to_the_view() {
         use crate::{
             clock::Clock,
             conversation::{Call as ToolCall, Message, Role, Status, ToolResult},
@@ -545,63 +557,15 @@ pub(super) mod tests {
             state.update(Event::Record(Record::Message {
                 message: Message::tool("one".into(), result, String::new()),
             }));
-            let mut terminal = quiet();
-            let mut frame = String::new();
-            terminal.uptake(&mut frame);
-            for line in state.take() {
-                print(&mut frame, &line, &terminal.colors);
-                frame.push_str("\r\n");
-            }
-            assert_eq!(frame.matches("\r\n").count(), 1, "{frame:?}");
-            assert!(frame.contains(&format!("$ {description}")), "{frame:?}");
-            assert!(frame.contains("0.1s"), "{frame:?}");
+            // The row is one line whatever the width: the view breaks it, not
+            // the log.
+            let finished = state.take();
+            assert_eq!(finished.len(), 1, "{width}");
+            let line = finished[0].text();
+            assert!(line.contains(&format!("$ {description}")), "{line:?}");
+            assert!(line.contains("0.1s"), "{line:?}");
+            assert!(finished[0].wrap(width).len() > 1 || width == 120, "{width}");
         }
-    }
-
-    #[test]
-    fn the_live_area_is_erased_a_row_at_a_time_and_never_by_a_clear_sequence() {
-        let mut terminal = quiet();
-        // Rows are addressed absolutely, from where the transcript ended down
-        // to the screen's last row, one at a time: a clear sequence would take
-        // them with it into the terminal's scrollback.
-        // An area of four rows, the caret on the second.
-        terminal.shown = true;
-        terminal.taken = 4;
-        terminal.caret = (1, 0);
-        let mut frame = String::new();
-        terminal.uptake(&mut frame);
-        assert_eq!(frame.matches(CLEAR_LINE).count(), 4, "{frame:?}");
-        assert!(frame.starts_with("\x1b[1A"), "{frame:?}");
-        assert!(!frame.contains("J"), "no erase-in-display: {frame:?}");
-        assert!(frame.ends_with("\x1b[3A\r"), "{frame:?}");
-        assert!(!terminal.shown);
-        // A screen erase holds no clear sequence either.
-        let frame = erase_screen(4);
-        assert_eq!(frame.matches(CLEAR_LINE).count(), 4, "{frame:?}");
-        assert!(!frame.contains("J"), "{frame:?}");
-    }
-
-    fn texts(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(Line::text).collect()
-    }
-
-    #[test]
-    fn a_repaint_keeps_the_rows_that_fit_the_screen() {
-        let lines = |texts: &[&str]| texts.iter().map(|t| Line::new(Style::Plain, t)).collect();
-        // Room for two rows: the newest two lines, the rest are already above
-        // the screen.
-        assert_eq!(
-            texts(&fit(lines(&["a", "b", "c"]), 10, 2)),
-            ["b", "c"],
-            "a blank line still takes a row"
-        );
-        // A row the terminal wraps takes the rows it is expected to.
-        assert_eq!(texts(&fit(lines(&["abcdefghijkl", "b"]), 10, 2)), ["b"]);
-        assert_eq!(
-            texts(&fit(lines(&["abcdefghijkl", "b"]), 10, 3)),
-            ["abcdefghijkl", "b"]
-        );
-        assert_eq!(texts(&fit(lines(&["a", "b"]), 10, 0)), Vec::<String>::new());
     }
 
     #[test]
@@ -615,10 +579,25 @@ pub(super) mod tests {
             frame,
             "\x1b[39m\x1b[38;5;3m\x1b[7m parser \x1b[27m\x1b[38;5;8m rest\x1b[0m"
         );
+        // The view draws the same badge with the same reverse video.
+        let drawn = text(&line, &Colors::default());
+        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(3)));
+        assert_eq!(drawn.spans[0].style.add_modifier, Modifier::REVERSED);
+        assert_eq!(drawn.spans[1].style.fg, Some(Paint::Indexed(8)));
+        assert_eq!(drawn.spans[1].style.add_modifier, Modifier::empty());
+        // Over a row with its own background, the accent is the background
+        // and the row's is the text, as the startup line sets it.
+        let colors = Colors {
+            background: Color::Rgb(10, 20, 30),
+            ..Colors::default()
+        };
+        let drawn = text(&line, &colors);
+        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Rgb(10, 20, 30)));
+        assert_eq!(drawn.spans[0].style.bg, Some(Paint::Indexed(3)));
     }
 
     #[test]
-    fn emphasis_combines_and_a_link_sets_its_url_as_its_hyperlink() {
+    fn emphasis_combines_and_a_link_sets_its_url_as_its_text() {
         let line = Line::raw(Style::BoldItalic, "both".into())
             .and(Style::Plain, " see ".into())
             .and(Style::Link, "https://x".into());
@@ -628,6 +607,16 @@ pub(super) mod tests {
             frame,
             "\x1b[39m\x1b[1;3mboth\x1b[23;22m\x1b[39m see \x1b[38;5;3m\x1b]8;;https://x\x1b\\https://x\x1b]8;;\x1b\\\x1b[0m"
         );
+        // The view keeps the URL as the row's text, in the accent: the target
+        // is what the row shows, though the terminal takes no OSC 8 from it.
+        let drawn = text(&line, &Colors::default());
+        assert_eq!(drawn.spans[2].style.fg, Some(Paint::Indexed(3)));
+        let whole: String = drawn
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(whole, "both see https://x");
     }
 
     #[test]
@@ -644,6 +633,14 @@ pub(super) mod tests {
         let mut frame = String::new();
         print(&mut frame, &line, &colors);
         assert_eq!(frame, "\x1b[38;5;3m› \x1b[39mhi\x1b[0m");
+        // The view reads the same row: the user's span on secondary, the
+        // accent before it on the background.
+        let drawn = text(&line, &Colors::default());
+        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(3)));
+        assert_eq!(drawn.spans[0].style.bg, Some(Paint::Indexed(8)));
+        assert_eq!(drawn.spans[1].style.bg, Some(Paint::Indexed(8)));
+        let drawn = text(&line, &colors);
+        assert_eq!(drawn.spans[1].style.bg, Some(Paint::Reset));
     }
 
     #[test]
