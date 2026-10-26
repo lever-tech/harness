@@ -388,7 +388,10 @@ That storage contains prompt text; closing the tab ends its lifetime, subject
 to the browser's session-restore behavior. Storage failure is shown; keep the
 page open to retain its copies. Restoring an input never submits it.
 Transport failure can leave admission uncertain; clients do not
-retry it automatically. Event-stream cursors are opaque and generation-qualified.
+retry it automatically. Every command carries a 16-byte key the client
+generates, and the runtime keeps the last 128 receipts, so a command resent
+under the same key reads the reply it was owed instead of running twice.
+Event-stream cursors are opaque and generation-qualified.
 A replay gap or server restart resets the view from a bounded log snapshot and
 current approvals. A call's output is at `/artifact/tool-N.bin`.
 

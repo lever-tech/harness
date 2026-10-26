@@ -31,12 +31,15 @@ use std::{
     time::Duration,
 };
 
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 const FRAME: usize = 8 * 1024 * 1024;
 const CLIENTS: usize = 64;
 #[cfg(test)]
 const SESSIONS: usize = 32;
-const RECEIPTS: usize = 64;
+const RECEIPTS: usize = 128;
+/// A command's own name for itself: 16 random bytes that a retry reuses, so
+/// the authority answers the command once even across a reconnect.
+const KEY: usize = 16;
 const WAIT: Duration = Duration::from_secs(3);
 const STARTS: usize = 3;
 const POLL: Duration = Duration::from_millis(20);
@@ -165,6 +168,14 @@ pub(super) struct Connection {
 }
 impl Connection {
     pub fn call(&mut self, action: Action) -> Result<Reply> {
+        let mut key = [0u8; KEY];
+        file::fill(&mut key)?;
+        self.call_keyed(key, action)
+    }
+    /// Send `action` under `key`, the command's own name for itself. A caller
+    /// that lost the reply to a broken connection sends the same key again and
+    /// reads the receipt it was owed; a fresh key asks the session again.
+    pub fn call_keyed(&mut self, key: [u8; KEY], action: Action) -> Result<Reply> {
         if self.broken {
             return Err(Error::new("RuntimeDisconnected"));
         }
@@ -176,6 +187,7 @@ impl Connection {
             &Command {
                 incarnation: self.incarnation.clone(),
                 id,
+                key: key.to_vec(),
                 action,
             },
             FRAME,
@@ -615,6 +627,8 @@ struct Shared {
     transports: AtomicUsize,
     next_transport: AtomicU64,
     connections: Mutex<BTreeMap<u64, UnixStream>>,
+    /// Answered commands, whole: a retry on any connection reads its receipt.
+    receipts: Mutex<Receipts>,
     stopping: AtomicBool,
     attached: AtomicBool,
 }
@@ -792,6 +806,7 @@ fn serve_with_registry(
         transports: AtomicUsize::new(0),
         next_transport: AtomicU64::new(0),
         connections: Mutex::new(BTreeMap::new()),
+        receipts: Mutex::new(Receipts::default()),
         stopping: AtomicBool::new(false),
         attached: AtomicBool::new(false),
     });
@@ -893,48 +908,39 @@ fn serve_with_registry(
     }
 }
 struct Saved {
-    id: u64,
+    key: Vec<u8>,
     digest: [u8; 32],
     reply: Vec<u8>,
 }
+/// What this authority has already answered, keyed by the command's own key
+/// rather than by a sequence: a client whose connection broke before its
+/// reply arrived sends the same key again and reads the receipt it was owed,
+/// and a key reused for a different command is refused instead of silently
+/// answering the wrong question. The last `RECEIPTS` are kept; a key older
+/// than that window is simply executed, which every action tolerates.
 #[derive(Default)]
 struct Receipts {
-    newest: u64,
     saved: VecDeque<Saved>,
 }
 impl Receipts {
-    fn previous(&self, id: u64, digest: &[u8; 32]) -> Result<Option<&[u8]>> {
-        if id == 0 {
-            return Err(Error::new("RuntimeReceiptConflict"));
+    fn previous(&self, key: &[u8], digest: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        let Some(saved) = self.saved.iter().find(|saved| saved.key == key) else {
+            return Ok(None);
+        };
+        if &saved.digest == digest {
+            Ok(Some(saved.reply.clone()))
+        } else {
+            Err(Error::new("RuntimeReceiptConflict"))
         }
-        if let Some(saved) = self.saved.iter().find(|saved| saved.id == id) {
-            return if &saved.digest == digest {
-                Ok(Some(&saved.reply))
-            } else {
-                Err(Error::new("RuntimeReceiptConflict"))
-            };
-        }
-        if id <= self.newest {
-            return Err(Error::new("RuntimeReceiptExpired"));
-        }
-        if Some(id) != self.newest.checked_add(1) {
-            return Err(Error::new("RuntimeReceiptConflict"));
-        }
-        Ok(None)
     }
-    fn keep(&mut self, id: u64, digest: [u8; 32], reply: &[u8], mutation: bool) {
-        self.newest = id;
-        // Poll snapshots are never cached: replaying an expired poll is a
-        // refusal, not another queue acknowledgment. Mutation replies are tiny.
-        if mutation {
-            self.saved.push_back(Saved {
-                id,
-                digest,
-                reply: reply.into(),
-            });
-            while self.saved.len() > RECEIPTS {
-                self.saved.pop_front();
-            }
+    fn keep(&mut self, key: &[u8], digest: [u8; 32], reply: &[u8]) {
+        self.saved.push_back(Saved {
+            key: key.into(),
+            digest,
+            reply: reply.into(),
+        });
+        while self.saved.len() > RECEIPTS {
+            self.saved.pop_front();
         }
     }
 }
@@ -966,7 +972,6 @@ fn handle(
     write(&mut stream, &json::encode(&reply, 4096)?)?;
     let client = file::random()?;
     let mut view: Option<View> = None;
-    let mut receipts = Receipts::default();
     loop {
         // An attached idle view may live indefinitely, including while its
         // editor is open. A partial frame still has one absolute deadline.
@@ -982,10 +987,28 @@ fn handle(
             )?;
             return Ok(());
         }
-        let digest = file::sha256(&bytes);
-        match receipts.previous(command.id, &digest) {
+        // A command names itself: a key this authority already answered reads
+        // the same receipt instead of asking the session again, and a key
+        // reused for different bytes is a caller bug, not a second answer.
+        let key = command.key;
+        if key.len() != KEY || key.iter().all(|byte| *byte == 0) {
+            write(
+                &mut stream,
+                &json::encode(&Reply::Failed("RuntimeProtocol".into()), 4096)?,
+            )?;
+            return Ok(());
+        }
+        // The action, not the whole frame: a retry from another connection
+        // carries another admission id and must still find its receipt.
+        let digest = file::sha256(&json::encode(&command.action, FRAME)?);
+        let cached = shared
+            .receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .previous(&key, &digest);
+        match cached {
             Ok(Some(reply)) => {
-                write(&mut stream, reply)?;
+                write(&mut stream, &reply)?;
                 continue;
             }
             Err(error) => {
@@ -998,6 +1021,9 @@ fn handle(
             Ok(None) => {}
         }
         let mutation = !matches!(command.action, Action::Status { .. });
+        // A snapshot is per view and an attach is per connection: neither can
+        // be replayed to a later caller, so neither is a receipt.
+        let answered = !matches!(command.action, Action::Status { .. } | Action::Open { .. });
         let result = if shared.stopping.load(Ordering::Acquire) && mutation {
             Err(Error::new("RuntimeStopping"))
         } else {
@@ -1109,7 +1135,15 @@ fn handle(
             Err(error) => Reply::Failed(error.name().into()),
         };
         let bytes = json::encode(&reply, FRAME)?;
-        receipts.keep(command.id, digest, &bytes, mutation);
+        if answered {
+            // Kept before the write: a reply the client never read is what a
+            // retry with this key must still find.
+            shared
+                .receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keep(&key, digest, &bytes);
+        }
         write(&mut stream, &bytes)?;
     }
 }
@@ -1415,31 +1449,35 @@ mod tests {
         );
     }
     #[test]
-    fn receipt_ids_are_ordered_bound_checked_and_never_reexecute_expired_ids() {
+    fn a_key_answers_once_a_reused_key_with_another_command_is_refused_and_the_window_is_bounded() {
         let mut receipts = Receipts::default();
         let digest = [7; 32];
-        assert!(receipts.previous(0, &digest).is_err());
-        assert!(receipts.previous(2, &digest).is_err());
-        assert!(receipts.previous(1, &digest).unwrap().is_none());
-        receipts.keep(1, digest, b"accepted", true);
+        assert_eq!(receipts.previous(b"first", &digest).unwrap(), None);
+        receipts.keep(b"first", digest, b"accepted");
         assert_eq!(
-            receipts.previous(1, &digest).unwrap(),
-            Some(&b"accepted"[..])
+            receipts.previous(b"first", &digest).unwrap(),
+            Some(b"accepted".to_vec()),
+            "a retry reads the receipt it was owed instead of executing"
         );
         assert_eq!(
-            receipts.previous(1, &[8; 32]).unwrap_err().name(),
-            "RuntimeReceiptConflict"
+            receipts.previous(b"first", &[8; 32]).unwrap_err().name(),
+            "RuntimeReceiptConflict",
+            "one key never answers two different commands"
         );
-        for id in 2..=RECEIPTS as u64 + 1 {
-            receipts.keep(id, digest, b"accepted", true);
+        assert_eq!(
+            receipts.previous(b"second", &digest).unwrap(),
+            None,
+            "an unseen key executes"
+        );
+        for n in 0..RECEIPTS as u64 {
+            receipts.keep(format!("key{n}").as_bytes(), digest, b"accepted");
         }
         assert_eq!(receipts.saved.len(), RECEIPTS);
         assert_eq!(
-            receipts.previous(1, &digest).unwrap_err().name(),
-            "RuntimeReceiptExpired"
+            receipts.previous(b"first", &digest).unwrap(),
+            None,
+            "a receipt older than the window executes again, which every action tolerates"
         );
-        receipts.newest = u64::MAX;
-        assert!(receipts.previous(u64::MAX, &digest).is_err());
     }
     #[test]
     fn startup_mismatches_explain_safe_recovery_without_retrying_actions() {
@@ -2122,6 +2160,103 @@ mod tests {
     }
 
     #[test]
+    fn a_retried_answer_reads_the_receipt_it_was_owed_and_a_used_key_is_refused() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            response(&chat(Some(json!([call(
+                0,
+                "asked",
+                "printf never-executed"
+            )])))),
+            response(&chat(None)),
+        ]);
+        let config_path = tmp.path().join("config.json");
+        test_support::write(
+            &config_path,
+            test_support::config(
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","cwd":tmp.path(),"command_descriptions":false}),
+            ),
+        );
+        let mut cfg = Config::load(&config_path, None).unwrap();
+        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        let sessions = tmp.path().join("sessions");
+        file::create_dir(&sessions).unwrap();
+        let path = sessions.join("one");
+        let root = tmp.path().to_owned();
+        let (ready, receive) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
+        receive.recv_timeout(HANG).unwrap();
+        let view = Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+        let other = Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
+        let receipt = view.submit("initial", Some(0)).unwrap();
+        let clock = Clock::default();
+        let end = clock.now() + HANG;
+        let question = loop {
+            let update = view.poll().unwrap();
+            if let Some(question) = update.questions.into_iter().next() {
+                break question;
+            }
+            assert!(clock.now() < end, "question was not published");
+            thread::yield_now();
+        };
+        // One command, one key, one answer. The action alone is compared, so a
+        // retry from another connection still finds the receipt it was owed.
+        let answer = || Action::Answer {
+            run: receipt.run,
+            id: question.id,
+            approval: Approval::Deny,
+        };
+        let key = [5u8; KEY];
+        {
+            let mut connection = view.connection.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                matches!(
+                    connection.call_keyed(key, answer()).unwrap(),
+                    Reply::Changed(true)
+                ),
+                "the first answer settles the question"
+            );
+            assert!(
+                matches!(
+                    connection.call_keyed(key, answer()).unwrap(),
+                    Reply::Changed(true)
+                ),
+                "the retry reads the reply it was owed and answers nothing twice"
+            );
+        }
+        {
+            let mut connection = other.connection.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                matches!(
+                    connection.call_keyed(key, answer()).unwrap(),
+                    Reply::Changed(true)
+                ),
+                "receipts belong to the authority, not to one connection"
+            );
+            assert!(
+                matches!(
+                    connection.call_keyed([6u8; KEY], answer()).unwrap(),
+                    Reply::Changed(false)
+                ),
+                "a fresh key executes: the question is already answered"
+            );
+            match connection.call_keyed(key, Action::Stop { run: receipt.run }) {
+                Ok(_) => panic!("one key never answers two different commands"),
+                Err(error) => assert_eq!(error.name(), "RuntimeReceiptConflict"),
+            }
+        }
+        drop(view);
+        drop(other);
+        let clock = Clock::default();
+        let end = clock.now() + HANG;
+        while socket_path(tmp.path()).unwrap().exists() {
+            assert!(clock.now() < end, "replayed authority did not exit");
+            thread::yield_now();
+        }
+        join.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn two_independent_views_share_approval_queue_disconnect_and_first_answer() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
@@ -2770,6 +2905,7 @@ mod tests {
             transports: AtomicUsize::new(0),
             next_transport: AtomicU64::new(0),
             connections: Mutex::new(BTreeMap::new()),
+            receipts: Mutex::new(Receipts::default()),
             stopping: AtomicBool::new(false),
             attached: AtomicBool::new(false),
         });
