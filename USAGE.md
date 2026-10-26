@@ -135,7 +135,8 @@ read, stale input is refused and returned rather than run against unseen
 settings. Local disks are supported; slow/network filesystems and
 uninterruptible kernel I/O are not qualified. Such stalls cannot guarantee a
 shutdown deadline, stopped provider billing or forced cleanup.
-Only working descendants appear below the input as `/session PARENT/NAME`.
+Only working descendants appear on the strip above the input's top rule,
+as `/session PARENT/NAME`.
 Idle children remain accessible through `/session`. Open one to inspect or
 message it; busy input queues for the next pause, and idle input starts work.
 While the parent waits for children,
@@ -152,54 +153,65 @@ executable is refused, not killed; close its views and let accepted work finish
 or explicitly cancel it before replacing that runtime. See [Deployment](#deployment)
 for upgrades and recovery when the old executable is missing.
 
-Output goes to the terminal's own scrollback. On launch the UI scrolls one
-screen into that scrollback and starts at the top, so the startup line is the
-first row and the input stays next to the transcript as it grows. One blank
-line sets the transcript apart from the startup line, whether the first
-record shows at launch or arrives later; a session with nothing to show shows
-the line and the input alone.
-Opening a session loads its whole history within the log's byte limit, so the
-terminal's own scrolling reaches it. The input is framed by two horizontal
-rules and has no prompt marker; user messages have no marker either.
-`/rewind` and an editor edit repaint the visible transcript from the log, so
-rows the conversation dropped leave the screen; rows already above the screen
-remain in the scrollback. A repaint writes only the rows the screen holds and
-erases the input a row at a time.
-The input follows the transcript: right under the first message of a new
-session, and on the screen's last rows once the transcript has filled them.
-Resizing keeps the terminal's own rewrap, and a new width reads the visible
-records back so they are written from the top where they now land. The input
-is drawn by absolute row and finished rows print below the transcript's last
-row, so resizing neither repeats a row in the scrollback nor writes the input
-into it.
+The UI takes the alternate screen and writes every row of it each frame, so
+nothing reaches the terminal's own scrollback and a row the conversation drops
+leaves the screen with it. The banner is the transcript's first row,
+`lh · <name> · <id>`, and the input is pinned to the screen's last rows, never
+after the transcript. The top rule carries the turn's phase three cells in, as
+in `───⢄ generating 12s`, and the bottom rule carries the session's name, or
+its id when it has none, at its right end. Both rules and the phase are the
+accent; the typed prompt between them is not.
 
-Each call shows as one dimmed
-line: `$ git status · 1.2s` for the shell, `$ mcp SERVER TOOL …` and `$ agent
-NAME …` for the others; only a failure such as `exit 1` stands out. A call
-is printed as one logical line, with metadata inline and no hanging indent;
-the terminal wraps it to its width. One blank line sets a user message apart
-from the reply and its calls; those run on as
-plain rows. A blank row above the input's top rule sets it off from the
-transcript.
-Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take the
-styles they name and nest inside each other either way, `` `code` `` the accent
-color, a `#` heading keeps its hashes on an accented line so the level still
-reads, and a fence's ```` ``` ```` lines give way to accented content. A
-backslash makes the punctuation after it text and goes itself. A link shows its
-text, then its URL in the accent, which a terminal that takes OSC 8 makes
-clickable and a copy keeps. Unmatched markers, `snake_case`, and every other
-Markdown (images, tables, quotes, rules) stay as written.
+One strip sits above the top rule: the question an approval waits on, the
+running children as `/session PARENT/NAME`, and, while the reader is scrolled
+back, `↓ latest message · esc`. `pgup` and `pgdn` read further back and nearer
+the newest row, as `shift-up`, `shift-down` and the wheel do; the offset
+counts back from the newest row, so a turn that keeps writing moves nothing
+the reader is looking at. The view keeps 16 MiB of rows and reads the log back
+2 MiB at a time as the reader asks for more, so a session of any length
+scrolls to its first prompt. `esc` returns to the newest row.
+
+The prompt's rows are capped at half the screen or three, whichever is more,
+and a longer prompt shows `↑ N more` or `↓ N more` centred where a row would
+be, with the cursor's row always in sight. A picker opens under the bottom
+rule and the status line under that. `/rewind` and an editor edit repaint the
+transcript from the log, and a switch to another session or a new width reads
+it again and writes it from the top.
+
+Each call shows as one dimmed line: `$ git status · 1.2s` for the shell,
+`$ mcp SERVER TOOL …` and `$ agent NAME …` for the others; only a failure such
+as `exit 1` stands out. A call is one logical line, with metadata inline and
+no hanging indent, wrapped by the view to the frame's width. One blank line
+sets a user message apart from the reply and its calls; a user message fills
+its rows to the screen's width, so it reads as a rectangle.
+
+Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take
+the styles they name and nest inside each other either way, `` `code` `` the
+accent color, a `#` heading keeps its hashes on an accented line so the level
+still reads, and a setext underline makes the row above it a heading. A fence
+keeps its opening row, the backticks and the tag the model wrote, in the
+accent, and shows its content in the secondary color as written. A list's `-`,
+`*`, `+`, `N.` or `N)` marker takes the accent and its rows are indented by
+the level. A table's rows starting and ending with `|` are laid out in columns
+with a bold header, its delimiter row dropped, and a table too wide for the
+screen prints as written. `>` quotes, four-space indented code and `---`,
+`***`, `___` rules take their own rows. A backslash makes the punctuation
+after it text and goes itself. A link shows its text, then its URL in the
+accent, which a terminal that takes OSC 8 makes clickable and a copy keeps.
+Unmatched markers, `snake_case` and images stay as written.
+
 Its output stays in `tool-N.bin` in the session directory. A model request
-shows `requested` until its first text, reasoning, or tool-argument output
-arrives, then `generating` through the rest of the stream. The row includes
-the turn's elapsed time and `ctrl-c cancels`; it is absent during tool runs,
-approval waits, retry delays, and local cancellation. Hidden provider reasoning
-without streamed output leaves it at `requested`. A busy turn recovered from
-the log alone shows no model phase until a request event arrives.
+shows `requested` in the top rule until its first text, reasoning, or
+tool-argument output arrives, then `generating` through the rest of the
+stream, with the turn's elapsed time; `ctrl-c cancels` sits on the status line
+while a turn runs. The phase is absent during tool runs, approval waits, retry
+delays, and local cancellation. Hidden provider reasoning without streamed
+output leaves it at `requested`. A busy turn recovered from the log alone
+shows no model phase until a request event arrives.
+
 Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
 show once they end; a finished call joins the transcript as a secondary row.
-Thinking itself is never shown; Ctrl-G shows it in the editor. A blank line
-separates the input from the status line.
+Thinking itself is never shown; Ctrl-G shows it in the editor.
 
 With queued messages and empty input, Enter interrupts the model response,
 cancels running commands and child work, and sends all undelivered messages
@@ -215,12 +227,14 @@ without queued messages does nothing.
 | --- | --- |
 | Enter | Send; while a turn runs, queue for its next pause, or end a wait for children at once. With empty input, interrupt and send all queued messages now |
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
-| Esc | Close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
+| Esc | Close a list, else return to the newest row. Esc twice, soon after: cancel a running turn; again, clear the prompt |
 | Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
+| PgUp, PgDn, Shift-Up, Shift-Down, wheel | Read the transcript further back or nearer the newest row |
 | `/` | Open the command list at once; each letter filters it |
+| Ctrl-P | Open every command over the prompt, filling it and never sending it |
 | Tab | Complete a `/` command or `$name` snippet; several open a list |
-| Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
+| Ctrl-W, Ctrl-U, Ctrl-A, Ctrl-E | Delete a word or to the line's start; jump to the line's start or end |
 | Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
 | Ctrl-D | Exit, on an empty prompt |
 
@@ -436,8 +450,9 @@ tool. A child is a session in `SESSION/agents/NAME` with its own profile's
 model and policy. A new child inherits its parent's saved launcher and host
 launch directory, not its profile's environment. An existing child keeps its
 own saved values. The policy's `agent` rules decide each message
-by the child's profile name. Only working descendants appear below the input;
-`/session PARENT/NAME` opens any child, including idle ones, through its existing
+by the child's profile name. Only working descendants appear on the strip above
+the input's top rule; `/session PARENT/NAME` opens any child, including idle
+ones, through its existing
 authority, without another engine. Busy input queues at safe boundaries; idle
 input starts normal work. A message sent while the parent waits for children
 ends the wait at once: the wait
@@ -489,9 +504,9 @@ file, else the [default config](src/config.json), which explains its fields.
 
 The session name uses `accent` as its badge background, with text in the UI
 background color (including the terminal default). A `default` accent leaves
-the name plain. Your prompts use a `secondary` background through their
-last character, without filling the rest of the row; a `default` secondary
-leaves them on the background.
+the name plain. Your prompts use a `secondary` background that fills each of
+their rows to the screen's width, blank rows inside the message included; a
+`default` secondary leaves them on the background.
 
 A session keeps its model, instructions, and tools until `/profile` (or `lh
 run --profile`) applies a changed config; each turn warns until then. Rules
