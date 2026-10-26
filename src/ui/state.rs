@@ -63,7 +63,8 @@ pub enum Action {
     Quit,
 }
 
-/// Only observed model requests get an activity row; a busy turn alone does not.
+/// Only observed model requests get an activity row; a busy turn alone does
+/// not. A call the request made adds its own, which `doing` names.
 #[derive(Clone, Copy)]
 enum ModelActivity {
     Requested,
@@ -995,11 +996,18 @@ impl State {
             parts.remove(drop);
         }
     }
-    /// A request's observed phase, never a stand-in for tool or turn activity.
+    /// A request's observed phase, never a stand-in for a busy turn: a call
+    /// the request made keeps the row and names what it waits on.
     fn doing(&self) -> Option<Line> {
-        let activity = match self.model_activity? {
-            ModelActivity::Requested => "requested",
-            ModelActivity::Generating => "generating",
+        let activity = if self.calls.iter().any(|call| call.tool == "agent") {
+            "agenting"
+        } else if !self.calls.is_empty() {
+            "tooling"
+        } else {
+            match self.model_activity? {
+                ModelActivity::Requested => "requested",
+                ModelActivity::Generating => "generating",
+            }
         };
         if !self.asking.is_empty() {
             return None;
@@ -1084,7 +1092,7 @@ impl State {
             })
             .collect();
         // Calls and model activity share the last block, set apart from
-        // the transcript above. Tool execution alone has no activity row.
+        // the transcript above; a running call keeps the row, which names it.
         match self.doing() {
             Some(doing) => {
                 if self.printed || !self.out.is_empty() {
@@ -1196,7 +1204,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::{
-        conversation::{Call as ToolCall, ToolResult},
+        conversation::{Call as ToolCall, Function, ToolResult},
         executor::ShellCall,
         session::Attempt,
         ui::prompt::INPUT_LIMIT,
@@ -2157,17 +2165,15 @@ the prompt apart"
     }
 
     #[test]
-    fn model_activity_is_hidden_while_only_calls_run() {
+    fn a_running_call_keeps_the_row_and_names_its_tool() {
         let mut ui = state();
         ui.width = 60;
         begin(&mut ui);
         ui.since = Some(ui.clock.now());
         ui.update(Event::Requested);
         ui.update(Event::Generating);
-        ui.update(Event::Reasoning {
-            content: "which file?".into(),
-            elapsed_ms: 0,
-        });
+        // The attempt record ends the model's phase before its calls arrive.
+        attempt(&mut ui, Attempt::default());
         let mut reply = Message::text(Role::Assistant, String::new());
         reply.tool_calls.push(ToolCall::shell(
             "one".into(),
@@ -2177,10 +2183,56 @@ the prompt apart"
         let rows = texts(&ui.live(20).0);
         assert!(rows.iter().any(|row| row == "⢄ list  0s"), "{rows:?}");
         assert!(
-            !rows.iter().any(|row| row.contains("ctrl-c cancels")),
+            rows.iter().any(|row| row == "⢄ tooling 0s · ctrl-c cancels"),
             "{rows:?}"
         );
-        assert!(!rows.iter().any(|row| row.contains("thinking")), "{rows:?}");
+        say(
+            &mut ui,
+            Message::tool(
+                "one".into(),
+                ToolResult::new(crate::conversation::Status::Exited),
+                String::new(),
+            ),
+        );
+        assert!(ui.doing().is_none(), "the batch's last result ends the row");
+    }
+
+    #[test]
+    fn a_child_call_reads_agenting_over_any_other_call() {
+        let mut ui = state();
+        ui.width = 60;
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.update(Event::Generating);
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"ls","description":"list"}"#.into(),
+        ));
+        reply.tool_calls.push(ToolCall {
+            id: "two".into(),
+            function: Function {
+                name: "agent".into(),
+                arguments: r#"{"wait":["kid"]}"#.into(),
+            },
+            ..ToolCall::default()
+        });
+        say(&mut ui, reply);
+        assert_eq!(
+            ui.doing().unwrap().text(),
+            "⢄ agenting 0s · ctrl-c cancels"
+        );
+        // The child's result leaves the shell call, which names itself.
+        say(
+            &mut ui,
+            Message::tool(
+                "two".into(),
+                ToolResult::new(crate::conversation::Status::Exited),
+                String::new(),
+            ),
+        );
+        assert!(ui.doing().unwrap().text().contains("tooling"));
     }
 
     #[test]
@@ -2289,7 +2341,7 @@ the prompt apart"
     }
 
     #[test]
-    fn tool_only_generation_ends_before_tools_and_retry_backoff() {
+    fn tool_only_generation_turns_into_tooling_and_never_survives_a_retry() {
         let mut ui = state();
         begin(&mut ui);
         ui.update(Event::Requested);
@@ -2303,7 +2355,7 @@ the prompt apart"
             r#"{"command":"ls","description":"list"}"#.into(),
         ));
         say(&mut ui, reply);
-        assert!(ui.doing().is_none());
+        assert!(ui.doing().unwrap().text().contains("tooling"));
         assert!(texts(&ui.live(20).0).iter().any(|row| row == "⢄ list  0s"));
         say(
             &mut ui,
@@ -2313,10 +2365,7 @@ the prompt apart"
                 String::new(),
             ),
         );
-        assert!(
-            ui.doing().is_none(),
-            "tool completion is not request submission"
-        );
+        assert!(ui.doing().is_none(), "the batch's last result ends the row");
         ui.update(Event::Requested);
         assert!(ui.doing().unwrap().text().contains("requested"));
         attempt(

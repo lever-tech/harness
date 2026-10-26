@@ -191,11 +191,13 @@ clickable and a copy keeps. Unmatched markers, `snake_case`, and every other
 Markdown (images, tables, quotes, rules) stay as written.
 Its output stays in `tool-N.bin` in the session directory. A model request
 shows `requested` until its first text, reasoning, or tool-argument output
-arrives, then `generating` through the rest of the stream. The row includes
-the turn's elapsed time and `ctrl-c cancels`; it is absent during tool runs,
-approval waits, retry delays, and local cancellation. Hidden provider reasoning
-without streamed output leaves it at `requested`. A busy turn recovered from
-the log alone shows no model phase until a request event arrives.
+arrives, then `generating` through the rest of the stream. The calls it made
+keep the row: `tooling` while they run, and `agenting` while one of them waits
+on a child. The row includes the turn's elapsed time and `ctrl-c cancels`; it
+is absent during approval waits, retry delays, and local cancellation. Hidden
+provider reasoning without streamed output leaves it at `requested`. A busy
+turn recovered from the log alone shows no model phase until a request event
+arrives.
 Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
 show once they end; a finished call joins the transcript as a secondary row.
 Thinking itself is never shown; Ctrl-G shows it in the editor. A blank line
