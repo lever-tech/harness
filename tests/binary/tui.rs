@@ -470,7 +470,7 @@ fn configure(root: &Path, endpoint: &str) {
     let dir = root.join("config/lh");
     fs::create_dir_all(&dir).unwrap();
     write(
-        &dir.join("config.json"),
+        &dir.join("config.yaml"),
         support::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,
                    // Commands run through the POSIX shell, as in agent.rs:
@@ -492,7 +492,7 @@ fn configure(root: &Path, endpoint: &str) {
 const ALLOW: &str = r"(mkdir|touch|printf|cat|sleep|pwd|true)( [^;&|<>$`()\n]*)?|sh -c '[^']*'";
 /// Replaces the policy of the config `configure` wrote.
 fn rules(root: &Path, policy: Value) {
-    let path = root.join("config/lh/config.json");
+    let path = root.join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["policy"] = policy;
     write(&path, config);
@@ -602,7 +602,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     rules(tmp.path(), json!({}));
-    let config = tmp.path().join("config/lh/config.json");
+    let config = tmp.path().join("config/lh/config.yaml");
     let original_config = fs::read(&config).unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
@@ -968,7 +968,7 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
         "printf 'at=%s key=%s session=%s\\n\\n' \"$(pwd -P)\" \"${FIXTURE_API_KEY:-unset}\" \"${LH_SESSION_DIR:-unset}\"\n",
     );
     script(&snips.join("slow"), "sleep 600\n");
-    let path = tmp.path().join("config/lh/config.json");
+    let path = tmp.path().join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["snippets"] = json!([snips]);
     write(&path, config);
@@ -1229,7 +1229,7 @@ fn no_color_leaves_the_startup_line_in_the_terminal_colors() {
 fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
     let tmp = support::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
-    let path = tmp.path().join("config/lh/config.json");
+    let path = tmp.path().join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config["colors"]["background"] = json!("default");
     write(&path, config);
@@ -1318,7 +1318,7 @@ fn the_effort_used_last_returns_on_the_next_start() {
     let sessions = root.join("state/lh/sessions");
     fs::create_dir(root.join("sub")).unwrap();
     let peer = Peer::start(vec![chat(None, "one"), chat(None, "two")]);
-    let config = root.join("config/lh/config.json");
+    let config = root.join("config/lh/config.yaml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     // No `cwd`: a new session starts where lh is launched.
     let profile = |model| json!({"endpoint": format!("{}/model", peer.url), "model": model, "reasoning_efforts": ["low", "high"]});

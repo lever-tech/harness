@@ -8,12 +8,17 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 | Crate | Use |
 | --- | --- |
 | `serde`, `serde_json` | JSON, with duplicate-key and depth checks |
+| `serde_yaml` | Configuration and policy documents: YAML, with duplicate-key and depth checks |
 | `rustls` (ring), `rustls-native-certs` | TLS, system roots |
 | `ring` | SHA-256, random IDs |
 | `httparse` (std only) | Inbound HTTP/1 request-head grammar; raw targets and duplicate fields |
 | `libc` | Files, signals, process groups, the terminal |
 | `regex-lite` | Policy rules: linear-time regexes |
 | `unicode-width` (no default features) | Unicode 17 per-character terminal-column estimates |
+
+`serde_yaml` is archived upstream and pinned. It brings `indexmap` and
+`unsafe-libyaml`, a transliteration of libyaml; YAML is read only for files
+the user writes, while logs, wire bodies and runtime frames stay JSON.
 
 Written here instead:
 

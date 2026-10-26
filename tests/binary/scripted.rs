@@ -426,7 +426,7 @@ fn definite_scripted_preflight_failure_releases_its_own_input_and_runtime_then_c
     idle(tmp.path());
     let log = session.join("conversation.jsonl");
     let before = fs::read(&log).unwrap();
-    let config_path = tmp.path().join("config/lh/config.json");
+    let config_path = tmp.path().join("config/lh/config.yaml");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     cfg["profiles"]["fixture"]["api_key_command"] = "exit 7".into();
     support::write(&config_path, &cfg);

@@ -2,13 +2,13 @@
 
 Current CLI and operational reference. Run `lh --help` for invocation syntax,
 `/help` in either UI for its command grammar, and `lh config show` for the
-effective configuration. See the [default config](src/config.json) for field
+effective configuration. See the [default config](src/config.yaml) for field
 comments.
 
 ## Quick start
 
 ```text
-lh init                  # writes ~/.config/lh/config.json
+lh init                  # writes ~/.config/lh/config.yaml
 lh auth login            # optional: log in with a ChatGPT subscription
 lh                       # open the terminal UI
 ```
@@ -463,10 +463,24 @@ local stdio bridge.
 
 ## Configuration
 
-JSON with `//` line comments. Each field comes from the profile, else the
-file, else the [default config](src/config.json), which explains its fields.
-`lh config show` prints what applies and where each value comes from.
-`--profile` picks a profile, else `default`, else the only one not hidden.
+YAML, where `#` starts a comment. Each field comes from the profile, else
+the file, else the [default config](src/config.yaml), which explains its
+fields. `lh config show` prints what applies and where each value comes from,
+naming the file that set it. `--profile` picks a profile, else `default`, else
+the only one not hidden.
+
+A setting shared by several profiles is written once: `&name` marks a block,
+`*name` reuses it whole, and `<<: *name` adds fields to a copy of it. Files
+share settings too: `include: [shared.yaml]` applies each listed file beneath
+the one that names it, later files over earlier ones, every path relative to
+the file it is written in. Only the file named on the command line includes,
+one level: an included file that includes is refused, so no file can reach
+itself. A setting an included file makes can be overridden, never removed.
+
+The configuration is the format lh reads as YAML; a malformed one is refused
+at its line. A policy rule's key is an implicit key, which YAML reads only up
+to 1024 characters; a longer regex is written in the explicit form, `? key`
+then `: allow` on the next line.
 
 | Field | Meaning |
 | --- | --- |
@@ -480,7 +494,7 @@ file, else the [default config](src/config.json), which explains its fields.
 | `environment` | Launcher saved when a session starts; default `["bash", "-c"]`, found on `PATH` |
 | `media` | File types the model may read with `view`, such as `image/png` |
 | `agents`, `mcp` | Profiles it may start; MCP servers it may use |
-| `instructions`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt |
+| `rules`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt; `rules` is a profile's own, never the file's |
 | `snippets` | Where Tab finds `$name` |
 | `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP beyond loopback, CA roots, proxies |
 | `extra_body` | Fields merged into each request |
@@ -493,9 +507,9 @@ the name plain. Your prompts use a `secondary` background through their
 last character, without filling the rest of the row; a `default` secondary
 leaves them on the background.
 
-A session keeps its model, instructions, and tools until `/profile` (or `lh
-run --profile`) applies a changed config; each turn warns until then. Rules
-and limits apply at once. Its saved launcher and host launch directory do not
+A session keeps its model, rules, and tools until `/profile` (or `lh
+run --profile`) applies a changed config; each turn warns until then. Policy
+rules and limits apply at once. Its saved launcher and host launch directory do not
 change with the config or profile, even when the frame is explicitly applied.
 `config show` describes configuration, not an existing session's saved launcher.
 
@@ -623,8 +637,8 @@ on the next turn; turning it off never deletes earlier data.
 No provider requests, prompts or caches change. Nothing is uploaded. Ordinary
 conversation/usage/tool logs continue with tracing off. Trace records stay
 hidden in both UIs and appear in `lh run --json`. Tracing does not itself
-change the format; the current writer and auditor require session version 10.
-Older logs are not converted, and older binaries cannot read version 10. See the
+change the format; the current writer and auditor require session version 11.
+Older logs are not converted, and older binaries cannot read version 11. See the
 [runbook](examples/session_audit/README.md#tracing-records) for metadata,
 privacy, build-identity limits and format details.
 
@@ -666,7 +680,7 @@ responses and accounting failures. A separate opt-in smoke check can send a
 fixed synthetic history to the `luna` profile:
 
 ```text
-mk eval-compaction -- --live --config /absolute/config.json --output /absolute/new-eval-dir
+mk eval-compaction -- --live --config /absolute/config.yaml --output /absolute/new-eval-dir
 ```
 
 This is **live, paid inference**, never part of ordinary tests or CI. The
