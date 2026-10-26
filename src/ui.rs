@@ -1665,7 +1665,11 @@ mod tests {
             "policy": {"shell": {"(pwd|true)( [^;&|<>$`()\n]*)?": "allow"}}
         });
         for (field, value) in extra.as_object().unwrap() {
-            file[field] = value.clone();
+            match field.as_str() {
+                // Rules are a profile's own, so the fixture's go to `fixture`.
+                "rules" => file["profiles"]["fixture"][field] = value.clone(),
+                _ => file[field] = value.clone(),
+            }
         }
         crate::test_support::write(&root.join("config.json"), file);
         (root.join("config.json"), root.join("sessions"))
@@ -2186,7 +2190,7 @@ mod tests {
         let peer = Peer::start(vec![text("a"), text("b"), text("c"), text("d")]);
         let rules = tmp.path().join("rules.md");
         fs::write(&rules, "original rules\n").unwrap();
-        let extra = json!({"instructions": ["rules.md"]});
+        let extra = json!({"rules": ["rules.md"]});
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
@@ -2244,7 +2248,7 @@ mod tests {
         let peer = Peer::start(vec![text("a"), text("b"), text("c")]);
         let rules = tmp.path().join("rules.md");
         fs::write(&rules, "original rules\n").unwrap();
-        let extra = json!({"instructions": ["rules.md"]});
+        let extra = json!({"rules": ["rules.md"]});
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         let mut a = Ui::test(&config, &sessions, None, None);
         a.enter("one");
@@ -2297,7 +2301,7 @@ mod tests {
             tmp.path(),
             &peer.url,
             json!({
-                "instructions": [prompt], "compact": [prompt], "resume": [prompt],
+                "rules": [prompt], "compact": [prompt], "resume": [prompt],
                 "tool_descriptions": {"shell": prompt, "mcp": prompt, "agent": prompt},
             }),
         );
