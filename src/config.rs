@@ -77,8 +77,9 @@ impl Visitor<'_> for Color {
 }
 
 /// The UI's only colors. By default it uses the terminal's own background and
-/// text colors, palette 8 for secondary, and palette yellow (3) for accent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// text colors, palette 8 for secondary, and one of the six bright entries of
+/// the reader's own theme for accent.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Colors {
     pub background: Color,
@@ -87,7 +88,7 @@ pub struct Colors {
     /// Everything around them: output, notes, status.
     pub secondary: Color,
     /// Markers, and whatever needs attention.
-    pub accent: Color,
+    pub accent: Accent,
 }
 impl Default for Colors {
     fn default() -> Self {
@@ -95,8 +96,64 @@ impl Default for Colors {
             background: Color::Default,
             foreground: Color::Default,
             secondary: Color::Index(8),
-            accent: Color::Index(3),
+            accent: Accent(ACCENTS.to_vec()),
         }
+    }
+}
+
+/// The default accent pool: the bright entries of the reader's own theme,
+/// which a theme keeps apart, never the dim ones it may show as grey.
+pub const ACCENTS: [Color; 6] = [
+    Color::Index(9),
+    Color::Index(10),
+    Color::Index(11),
+    Color::Index(12),
+    Color::Index(13),
+    Color::Index(14),
+];
+
+/// A session's accent: one color, or a pool of them, from which the session's
+/// id picks one, so a session wears the same color in every view and every
+/// run, and two sessions side by side read as two.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accent(Vec<Color>);
+impl Accent {
+    /// The colors a session may pick from, as the file wrote them.
+    pub fn pool(&self) -> &[Color] {
+        &self.0
+    }
+    /// The color `seed` picks: a stable hash of its bytes, so the choice
+    /// outlives the process and the view.
+    pub fn pick(&self, seed: &str) -> Color {
+        // FNV-1a: a hash a pool of a few colors needs, and one that does not
+        // change between builds or runs.
+        let hash = (seed.as_bytes()).iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        match self.0.len() {
+            0 => Color::Default,
+            len => self.0[(hash % len as u64) as usize],
+        }
+    }
+}
+impl From<Color> for Accent {
+    fn from(color: Color) -> Self {
+        Self(vec![color])
+    }
+}
+impl<'de> Deserialize<'de> for Accent {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        /// A color, or a pool of them.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(Color),
+            Many(Vec<Color>),
+        }
+        Ok(match OneOrMany::deserialize(decoder)? {
+            OneOrMany::One(color) => color.into(),
+            OneOrMany::Many(colors) => Accent(colors),
+        })
     }
 }
 
@@ -326,7 +383,7 @@ impl File {
             notify: need(layer.notify, "notify")?,
             tracing: need(layer.tracing, "tracing")?,
             retry_max: need(layer.retry_max, "retry_max")?,
-            colors: layer.colors.unwrap_or_default(),
+            colors: layer.colors.take().unwrap_or_default(),
             keys: Bindings::parse(
                 &(layer.keys.take().unwrap_or_default().into_iter())
                     .map(|(key, chain)| (key, chain.names()))
@@ -1284,8 +1341,8 @@ mod tests {
         // So does an object: the colors the profile leaves out are the
         // built-in ones, not the file's.
         assert_eq!(b.file.colors.secondary, Color::Index(2));
-        assert_eq!(b.file.colors.accent, Color::Index(3));
-        assert_eq!(a.file.colors.accent, Color::Index(1));
+        assert_eq!(b.file.colors.accent, Colors::default().accent);
+        assert_eq!(a.file.colors.accent.pool(), [Color::Index(1)]);
         // The default fills the rest.
         assert_eq!(b.file.retry_max, Int(4));
         assert_eq!(b.profile.command_output_bytes, Int(32_768));
@@ -2267,10 +2324,19 @@ mod tests {
         assert_eq!(colors.background, Color::Rgb(10, 11, 12));
         assert_eq!(colors.foreground, Color::Default);
         assert_eq!(colors.secondary, Color::Index(244));
-        assert_eq!(colors.accent, Color::Default);
+        assert_eq!(colors.accent.pool(), [Color::Default]);
         assert_eq!(
             config(profile(json!({}))).unwrap().file.colors,
             Colors::default()
+        );
+        // The accent takes one color or a pool, and a session picks from the
+        // pool by its own id.
+        let mut file = profile(json!({}));
+        file["colors"] = json!({"accent": [9, "#ff0000", "default"]});
+        let colors = config(file).unwrap().file.colors;
+        assert_eq!(
+            colors.accent.pool(),
+            [Color::Index(9), Color::Rgb(255, 0, 0), Color::Default]
         );
         for bad in [
             json!(256),
@@ -2278,6 +2344,8 @@ mod tests {
             json!("#12345"),
             json!("#12345g"),
             json!("red"),
+            json!([256]),
+            json!([1, "red"]),
         ] {
             let mut file = profile(json!({}));
             file["colors"] = json!({ "accent": bad });

@@ -3,11 +3,13 @@
 use super::{
     input::Keys,
     line::{Line, Style, safe},
-    state::State,
+    palette::Drawn,
+    state::{Selection, State},
+    width::columns,
 };
 use crate::{
     cancel,
-    config::{Color, Colors},
+    config::Color,
     error::{Error, Result},
     executor,
 };
@@ -25,7 +27,6 @@ use ratatui::{
 };
 use std::{
     collections::VecDeque,
-    fmt::Write as _,
     io::{self, IsTerminal, Stdout, Write},
     path::{Path, PathBuf},
     sync::{
@@ -41,20 +42,108 @@ const SHOW: &str = "\x1b[?25h";
 /// redraw a blink, and a running turn redraws forty times a second.
 const MARK: &str = "\x1b(B";
 const TITLE: &str = "\x1b]2;";
-const CLEAR_LINE: &str = "\x1b[K";
 const RESET: &str = "\x1b[0m";
-/// Bracketed paste, and unambiguous keys (the kitty protocol) so Shift-Enter
-/// is not Enter.
-const ENTER: &str = "\x1b[?2004h\x1b[>1u";
-const LEAVE: &str = "\x1b[?2004l\x1b[<1u";
+/// Bracketed paste, unambiguous keys (the kitty protocol) so Shift-Enter is
+/// not Enter, and the mouse: the wheel, the clicks, and the drags. A drag on
+/// a row no click acts on selects its text in the frame, so the terminal's
+/// own selection is only needed from the keyboard.
+const ENTER: &str = "\x1b[?2004h\x1b[>1u\x1b[?1002h\x1b[?1006h";
+const LEAVE: &str = "\x1b[?2004l\x1b[<1u\x1b[?1002l\x1b[?1006l";
 /// Save the window title on the terminal's stack, and take it back.
 const PUSH_TITLE: &str = "\x1b[22;0t";
 const POP_TITLE: &str = "\x1b[23;0t";
 /// Whether the title is saved: popped once, though a panic restores twice.
 static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
-/// Rows the viewport keeps. The log is read back whole only on a repaint, so
-/// the oldest rows past this bound are dropped rather than replayed.
-const LOG_LIMIT: usize = 4000;
+/// The rendered rows the view keeps. Past this, the oldest leave and are read
+/// again from the log when the reader scrolls back to them (D19).
+pub(super) const ROW_BUDGET: usize = 16 * 1024 * 1024;
+
+/// The rendered rows a view keeps, oldest first, and the log length each began
+/// at: where a read back continues from, and what leaving costs in bytes.
+struct Log {
+    rows: VecDeque<Line>,
+    starts: VecDeque<u64>,
+    bytes: usize,
+    /// What `bytes` may reach before the oldest row leaves.
+    budget: usize,
+    /// Nothing older is left to read.
+    exhausted: bool,
+    /// The log row where the newest user message begins, when the view holds
+    /// one, and that row's place among the wrapped rows the frame draws.
+    user: Option<usize>,
+    user_screen: Option<usize>,
+}
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            rows: VecDeque::new(),
+            starts: VecDeque::new(),
+            bytes: 0,
+            budget: ROW_BUDGET,
+            exhausted: false,
+            user: None,
+            user_screen: None,
+        }
+    }
+}
+impl Log {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn iter(&self) -> impl Iterator<Item = &Line> {
+        self.rows.iter()
+    }
+    /// Add rows that began at `at`; true when the budget pushed the oldest out.
+    fn push(&mut self, rows: impl IntoIterator<Item = Line>, at: u64) -> bool {
+        for line in rows {
+            // The newest user message's first row is the one the top of the
+            // transcript pins: a row that follows another of the user's is
+            // the same message's next line, or its wrapped rest.
+            if is_user(&line) && !self.rows.back().is_some_and(is_user) {
+                self.user = Some(self.rows.len());
+                self.user_screen = None;
+            }
+            self.bytes += line.text().len();
+            self.rows.push_back(line);
+            self.starts.push_back(at);
+        }
+        // What the reader sees is the newest rows; the oldest go first, one
+        // row staying so a viewport always has one.
+        let mut evicted = false;
+        while self.bytes > self.budget && self.rows.len() > 1 {
+            let line = self.rows.pop_front().unwrap();
+            self.starts.pop_front();
+            self.bytes -= line.text().len();
+            evicted = true;
+            // What the row the view pins began at moves up with it, and a
+            // row that leaves takes its message with it.
+            self.user = match self.user {
+                Some(0) | None => None,
+                Some(index) => Some(index - 1),
+            };
+            self.user_screen = None;
+        }
+        evicted
+    }
+    /// Put older rows in front. When the row after the chunk is blank
+    /// already, the chunk's last blank row goes, so two chunks meet with one
+    /// blank row, as one fold would make them.
+    fn prepend(&mut self, mut rows: Vec<Line>, at: u64) {
+        if rows.last().is_some_and(|line| line.text().is_empty())
+            && self.rows.front().is_some_and(|line| line.text().is_empty())
+        {
+            rows.pop();
+        }
+        for line in rows.into_iter().rev() {
+            self.bytes += line.text().len();
+            self.rows.push_front(line);
+            self.starts.push_front(at);
+        }
+    }
+    fn start(&self) -> u64 {
+        self.starts.front().copied().unwrap_or(0)
+    }
+}
 
 /// The terminal settings before raw mode, for every restore.
 static COOKED: OnceLock<libc::termios> = OnceLock::new();
@@ -80,22 +169,38 @@ pub(super) struct Terminal {
     /// ratatui's own, over the alternate screen.
     screen: Screen<CrosstermBackend<Stdout>>,
     /// The rows the log has given so far, oldest first, as they were built.
-    log: VecDeque<Line>,
-    /// `log` broken into screen rows at the width of the last frame.
+    log: Log,
+    /// The reader asked for rows older than the ones kept.
+    wants: bool,
+    /// `log` broken into screen rows at the width of the last frame, and how
+    /// many of its rows that covers, so a push wraps only what it adds.
     rows: Vec<Text<'static>>,
+    wrapped: usize,
+    wrapped_width: usize,
     /// `rows` is for another width, or the log changed since it was built.
     broken: bool,
     /// A failure to take the terminal back, which ends the UI at the next draw.
     lost: Option<Error>,
     /// The size at the last draw.
     size: (u16, u16),
+    /// What the last frame showed of the transcript: the row it started at,
+    /// counted back from the newest, and how many rows it had. A click in the
+    /// transcript is resolved through them.
+    shown: (usize, usize),
+    /// The row the frame pinned to the top of the transcript, when it had
+    /// one: it takes the first of the rows `shown` counts.
+    pinned: Option<usize>,
     /// The window title at the last draw; written only when it changes.
     title: String,
-    pub(super) colors: Colors,
+    /// The cells of the last frame, one character a cell and `None` for the
+    /// half of a wide one that shows nothing, while a drag covers them: the
+    /// text a release copies.
+    drawn: Vec<Vec<Option<char>>>,
+    pub(super) colors: Drawn,
     pub(super) keys: Keys,
 }
 impl Terminal {
-    pub(super) fn enter(colors: Colors) -> Result<Self> {
+    pub(super) fn enter(colors: Drawn) -> Result<Self> {
         let size = size().unwrap_or((0, 0));
         raw()?;
         execute!(io::stdout(), EnterAlternateScreen)?;
@@ -104,12 +209,18 @@ impl Terminal {
         show(HIDE)?;
         Ok(Self {
             screen: Screen::new(CrosstermBackend::new(io::stdout()))?,
-            log: VecDeque::new(),
+            log: Log::default(),
+            wants: false,
             rows: Vec::new(),
+            wrapped: 0,
+            wrapped_width: 0,
             broken: true,
             lost: None,
             size,
+            shown: (0, 0),
+            pinned: None,
             title: String::new(),
+            drawn: Vec::new(),
             colors,
             keys: Keys::default(),
         })
@@ -118,7 +229,7 @@ impl Terminal {
     pub(super) fn resized(&self) -> Result<bool> {
         Ok(size()? != self.size)
     }
-    pub(super) fn draw(&mut self, state: &mut State) -> Result<()> {
+    pub(super) fn draw(&mut self, state: &mut State, read: u64) -> Result<()> {
         if let Some(error) = &self.lost {
             return Err(error.clone());
         }
@@ -150,60 +261,151 @@ impl Terminal {
         // ratatui's own `clear` is not usable: it asks the terminal for the
         // cursor position, which a pipe or a test's pty never answers.
         if state.take_repaint() {
-            self.log.clear();
+            self.log = Log::default();
+            // The wrapped rows are of the transcript that just went: the
+            // width says so, so the next draw builds them again.
+            self.rows.clear();
+            self.wrapped = 0;
+            self.wrapped_width = 0;
             self.broken = true;
+            // The banner is the log's first row: one place writes it, at
+            // open, on a switch, and on every repaint.
+            let head: Vec<Line> = state.head().to_vec();
+            self.push(head, 0);
         }
         self.broken |= resized || !finished.is_empty();
-        // The newest rows are the ones a session keeps; the oldest leave.
-        for line in finished {
-            self.log.push_back(line);
-        }
-        while self.log.len() > LOG_LIMIT {
-            self.log.pop_front();
-        }
+        self.push(finished, read);
         // The reply still streaming and the calls still running belong to the
         // transcript, in the place their finished rows will take; only the
         // input and the status line are pinned under it.
         let tail = state.tail();
-        let above = !self.log.is_empty() || !tail.is_empty();
-        let (below, row, column) = state.input(height, above);
+        let pinned = state.pinned(height);
+        let (below, row, column) = (pinned.rows, pinned.row, pinned.column);
         if self.broken {
-            self.rows = self.broken_rows();
+            self.refresh();
             self.broken = false;
         }
-        let tail: Vec<Text<'static>> = (tail.iter()).map(|line| text(line, &self.colors)).collect();
-        let below: Vec<Text<'static>> =
-            (below.iter()).map(|line| text(line, &self.colors)).collect();
+        self.wants = false;
+        // A reader at the oldest row asks for the log before it; nothing
+        // older is read again.
+        let pinned = below.len().min(height);
+        let total = self.rows.len() + tail.len();
+        // The newest user message's first row stays at the top of the
+        // transcript once it scrolls off it, the way the input stays at the
+        // bottom: it takes a row of its own, so the rows under it are one
+        // fewer.
+        let mut viewport = height.saturating_sub(pinned);
+        let mut scroll = state.scroll.min(total.saturating_sub(viewport));
+        let mut sticky = self.sticky(total, viewport, scroll);
+        // The pinned row is one of the transcript's own: the body is the rows
+        // under it, and no row of theirs goes blank for it.
+        let mut head = 0;
+        if sticky.is_some() {
+            viewport -= 1;
+            head = 1;
+            scroll = scroll.min(total.saturating_sub(viewport));
+            sticky = self.sticky(total, viewport, scroll);
+        }
+        // What the wheel and the page keys may reach: neither walks past the
+        // newest row, so no row says "latest message" over nothing.
+        state.scroll_max = total.saturating_sub(viewport);
+        state.scroll = scroll;
+        self.wants = scroll > 0 && scroll + viewport >= total;
+        let from = total.saturating_sub(viewport + scroll);
+        self.shown = (from, viewport);
+        self.pinned = sticky;
+        let width = usize::from(self.size.0).max(1);
+        let tail: Vec<Text<'static>> = (tail.iter())
+            .map(|line| text(line, &self.colors, width))
+            .collect();
+        let below: Vec<Text<'static>> = (below.iter())
+            .map(|line| text(line, &self.colors, width))
+            .collect();
         if !bell.is_empty() {
             show(&bell)?;
         }
         // Every frame starts as the last one did, so a reader can tell them
         // apart and no frame is taken for part of another.
         show(MARK)?;
-        let Self { screen, rows, .. } = self;
+        let selection = state.selection;
+        let Self {
+            screen,
+            rows,
+            drawn,
+            ..
+        } = self;
         screen.draw(|frame| {
             let area = frame.area();
             let pinned = u16::try_from(below.len())
                 .unwrap_or(u16::MAX)
                 .min(area.height);
+            // The transcript fills the rows above the pinned block from the
+            // top down; the reader's offset counts back from the newest row
+            // and cannot pass the oldest one the view holds.
+            let height = u16::try_from(viewport).unwrap_or(u16::MAX).min(area.height);
+            let head = u16::try_from(head).unwrap_or(u16::MAX);
+            // The pinned row keeps the first row, and the body fills every
+            // row the pinned block leaves above it.
             let viewport = Rect {
-                height: area.height - pinned,
+                y: area.y + head,
+                height,
                 ..area
             };
-            // The transcript starts at the top and grows down: the newest row
-            // is its last one, and the input follows the rows until they fill
-            // the screen, when it takes the rows under the viewport.
-            let total = rows.len() + tail.len();
-            let from = total.saturating_sub(usize::from(viewport.height));
-            let shown: Vec<Text<'static>> =
-                (rows.iter()).skip(from).cloned().chain(tail).collect();
+            // A frame takes the rows it shows and no more: the whole log is
+            // kept, so cloning it would grow with the session.
+            let shown: Vec<Text<'static>> = (rows.iter())
+                .skip(from)
+                .take(usize::from(viewport.height))
+                .cloned()
+                .chain(tail)
+                .collect();
+            if let Some(index) = sticky {
+                let row = rows.get(index).cloned().unwrap_or_default();
+                let top = Rect { height: 1, ..area };
+                frame.render_widget(Paragraph::new(vec![row]), top);
+            }
             frame.render_widget(Paragraph::new(shown), viewport);
+            // The pinned rows are the screen's last ones, whatever the
+            // transcript holds: a short log leaves blank rows above them.
             let under = Rect {
-                y: u16::try_from(total.min(usize::from(viewport.height))).unwrap_or(u16::MAX),
+                y: area.height.saturating_sub(pinned),
                 height: pinned,
                 ..area
             };
             frame.render_widget(Paragraph::new(below), under);
+            // A drag over cells no click acts on is the reader's selection:
+            // they show reversed, and the frame's own characters are kept.
+            if let Some(selection) = selection {
+                let cells = frame.buffer_mut();
+                let area = cells.area;
+                *drawn = (0..area.height)
+                    .map(|row| {
+                        (0..area.width)
+                            .map(|column| {
+                                cells
+                                    .cell((column, row))
+                                    .and_then(|cell| cell.symbol().chars().next())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let ((top, left), (bottom, right)) = selection.ordered();
+                let last = usize::from(area.height).saturating_sub(1);
+                let end = usize::from(area.width).saturating_sub(1);
+                for row in top..=bottom.min(last) {
+                    let from = if row == top { left.min(end) } else { 0 };
+                    let to = if row == bottom { right.min(end) } else { end };
+                    for column in from..=to {
+                        let (x, y) = (
+                            u16::try_from(column).unwrap_or(u16::MAX),
+                            u16::try_from(row).unwrap_or(u16::MAX),
+                        );
+                        if let Some(cell) = cells.cell_mut((x, y)) {
+                            cell.modifier.insert(Modifier::REVERSED);
+                        }
+                    }
+                }
+            }
             // The caret is on the input's row, which is in the pinned rows.
             if row < usize::from(pinned) {
                 let longest = area.height.saturating_sub(1);
@@ -214,15 +416,147 @@ impl Terminal {
         })?;
         Ok(())
     }
-    /// `log` at the width of the last frame, one screen row per row: a row
-    /// that does not fit is broken by the view, not by the terminal, so the
-    /// viewport can count its own height.
-    fn broken_rows(&self) -> Vec<Text<'static>> {
+    /// The text a selection covers: the cells of the last frame, from one
+    /// end of it to the other. `None` when they hold nothing to copy.
+    pub(super) fn selected(&self, selection: &Selection) -> Option<String> {
+        selected_text(&self.drawn, selection)
+    }
+    /// Put `text` on the terminal's clipboard, as OSC 52 carries it: the
+    /// sequence every terminal with a copy path reads, and one that needs no
+    /// program of its own.
+    pub(super) fn copy(&self, text: &str) -> Result<()> {
+        show(&format!("\x1b]52;c;{}\x1b\\", base64(text)))?;
+        io::stdout().flush()?;
+        Ok(())
+    }
+    /// The text of the drawn row `row` of the screen, counted from the top,
+    /// when a click landed in the transcript.
+    pub(super) fn transcript_row(&self, row: usize) -> Option<String> {
+        let (from, viewport) = self.shown;
+        if row >= viewport {
+            return None;
+        }
+        // The pinned row is the first of the transcript's, and the one it was
+        // taken from is not drawn below it.
+        let index = match self.pinned {
+            Some(pinned) => match row {
+                0 => pinned,
+                row => from + row - 1,
+            },
+            None => from + row,
+        };
+        let line = self.rows.get(index)?;
+        Some((line.spans.iter()).map(|span| span.content.as_ref()).collect())
+    }
+    /// The row the frame pins to the top of the transcript, when the newest
+    /// user message's first row is above what the viewport shows: the row
+    /// itself, so nothing about it changes as it goes and comes back.
+    fn sticky(&self, total: usize, viewport: usize, scroll: usize) -> Option<usize> {
+        let index = self.log.user_screen?;
+        let from = total.saturating_sub(viewport + scroll);
+        (viewport > 1 && index < from).then_some(index)
+    }
+    /// Add rows the log gave, each beginning at `at`. The oldest leave when
+    /// the budget is passed, so what the view holds is bounded by bytes.
+    pub(super) fn push(&mut self, rows: impl IntoIterator<Item = Line>, at: u64) {
+        let before = self.log.len();
+        let evicted = self.log.push(rows, at);
+        if self.log.len() == before {
+            return;
+        }
+        self.broken = true;
+        if evicted {
+            self.rows.clear();
+            self.wrapped = 0;
+        }
+    }
+    /// The oldest row kept began at `at`: what a read back that added no row
+    /// has covered, so the next one continues before it.
+    pub(super) fn retract(&mut self, at: u64) {
+        if let Some(start) = self.log.starts.front_mut() {
+            *start = at;
+        }
+    }
+    /// Rows older than the ones kept, put back in front of them.
+    pub(super) fn prepend(&mut self, rows: Vec<Line>, at: u64) {
+        let count = rows.len();
+        if !self.broken && self.wrapped == self.log.len() {
+            let width = usize::from(self.size.0).max(1);
+            let mut broken: Vec<Text<'static>> = (rows.iter())
+                .flat_map(|line| line.wrap(width))
+                .map(|line| text(&line, &self.colors, width))
+                .collect();
+            let added = broken.len();
+            self.rows.splice(0..0, broken.drain(..));
+            self.wrapped += count;
+            if let Some(index) = &mut self.log.user_screen {
+                *index += added;
+            }
+        } else {
+            // The rows the view wrapped no longer line up with the log: the
+            // next refresh wraps all of them again.
+            self.rows.clear();
+            self.wrapped = 0;
+            self.log.user_screen = None;
+        }
+        self.log.prepend(rows, at);
+        self.log.user = self.log.user.map(|index| index + count);
+        self.broken = true;
+    }
+    /// Keep only `bytes` of rows: a test's budget, so a session longer than
+    /// the one a reader scrolls through is a few hundred rows, not millions.
+    #[cfg(test)]
+    pub(super) fn budget(&mut self, bytes: usize) {
+        self.log.budget = bytes;
+    }
+    /// The rows the view holds, oldest first, as text.
+    #[cfg(test)]
+    pub(super) fn texts(&self) -> Vec<String> {
+        (self.log.iter()).map(Line::text).collect()
+    }
+    /// The log length the oldest row kept began at.
+    pub(super) fn start(&self) -> u64 {
+        self.log.start()
+    }
+    /// The reader is at the oldest row and asked to go on.
+    pub(super) fn wants(&self) -> bool {
+        self.wants && !self.log.exhausted
+    }
+    /// The log holds nothing older than the oldest row kept.
+    pub(super) fn done(&mut self) {
+        self.log.exhausted = true;
+    }
+    /// Break the rows of `log` the last frame's width has not seen yet, or
+    /// all of them when the width itself changed.
+    fn refresh(&mut self) {
         let width = usize::from(self.size.0).max(1);
-        (self.log.iter())
-            .flat_map(|line| line.wrap(width))
-            .map(|line| text(&line, &self.colors))
-            .collect()
+        if width != self.wrapped_width || self.wrapped > self.log.len() {
+            self.rows.clear();
+            self.wrapped = 0;
+            self.log.user_screen = None;
+        }
+        let Self {
+            log,
+            rows,
+            wrapped,
+            colors,
+            ..
+        } = self;
+        let (mut at, marked, len) = (None, log.user, log.len());
+        if len > *wrapped {
+            for (index, line) in (log.iter()).enumerate().skip(*wrapped) {
+                if Some(index) == marked {
+                    at = Some(rows.len());
+                }
+                let broken = line.wrap(width);
+                rows.extend((broken.into_iter()).map(|row| text(&row, colors, width)));
+            }
+            if at.is_some() {
+                log.user_screen = at;
+            }
+            *wrapped = len;
+        }
+        self.wrapped_width = width;
     }
     /// Give the screen back, before anything is printed on it.
     pub(super) fn close(&mut self) {
@@ -348,12 +682,13 @@ impl Drop for Terminal {
 /// A link's URL is its own text, so its target is what the row already shows:
 /// ratatui has no OSC 8, and a row that carries its target as text copies as a
 /// link where the terminal takes one.
-fn text(line: &Line, colors: &Colors) -> Text<'static> {
-    let row = match line.0.iter().any(|(style, _)| *style == Style::User) {
+fn text(line: &Line, colors: &Drawn, width: usize) -> Text<'static> {
+    let user = line.0.iter().any(|(style, _)| *style == Style::User);
+    let row = match user {
         true if colors.secondary != Color::Default => colors.secondary,
         _ => colors.background,
     };
-    let spans: Vec<Span<'static>> = (line.0.iter())
+    let mut spans: Vec<Span<'static>> = (line.0.iter())
         .map(|(style, text)| {
             let foreground = match style {
                 Style::Plain
@@ -385,7 +720,20 @@ fn text(line: &Line, colors: &Colors) -> Text<'static> {
             Span::styled(text.clone(), pen)
         })
         .collect();
+    // The user's own message is a rectangle: the row is filled to the frame's
+    // width with its background, so no ragged edge is left to read.
+    if user {
+        let shown = columns(&line.text());
+        if shown < width {
+            let pen = Pen::default().bg(paint(row)).fg(paint(colors.foreground));
+            spans.push(Span::styled(" ".repeat(width - shown), pen));
+        }
+    }
     Text::from(spans)
+}
+/// Whether the log row is one line of the user's own message.
+fn is_user(line: &Line) -> bool {
+    (line.0.first()).is_some_and(|(style, _)| *style == Style::User)
 }
 /// A config color as the terminal's.
 fn paint(color: Color) -> Paint {
@@ -395,93 +743,6 @@ fn paint(color: Color) -> Paint {
         Color::Rgb(r, g, b) => Paint::Rgb(r, g, b),
     }
 }
-/// Each span in its style's color, for what is printed before the UI takes the
-/// screen: the startup line, which the terminal's own scrollback keeps.
-fn print(frame: &mut String, line: &Line, colors: &Colors) {
-    let row = match line.0.iter().any(|(style, _)| *style == Style::User) {
-        true if colors.secondary != Color::Default => colors.secondary,
-        _ => colors.background,
-    };
-    let background = row != Color::Default;
-    if background {
-        color(frame, 48, row);
-    }
-    for (style, text) in &line.0 {
-        let foreground = match style {
-            Style::Plain
-            | Style::User
-            | Style::Name
-            | Style::Bold
-            | Style::Italic
-            | Style::BoldItalic => colors.foreground,
-            Style::Secondary => colors.secondary,
-            Style::Accent | Style::Link => colors.accent,
-        };
-        color(frame, 38, foreground);
-        match style {
-            Style::Name if colors.accent != Color::Default => {
-                if background {
-                    color(frame, 38, row);
-                    color(frame, 48, colors.accent);
-                    frame.push_str(text);
-                    color(frame, 48, row);
-                } else {
-                    color(frame, 38, colors.accent);
-                    let _ = write!(frame, "\x1b[7m{text}\x1b[27m");
-                }
-            }
-            Style::Bold => {
-                let _ = write!(frame, "\x1b[1m{text}\x1b[22m");
-            }
-            Style::Italic => {
-                let _ = write!(frame, "\x1b[3m{text}\x1b[23m");
-            }
-            Style::BoldItalic => {
-                let _ = write!(frame, "\x1b[1;3m{text}\x1b[23;22m");
-            }
-            // The URL is its own text and its own link, so a copy keeps it
-            // and a terminal without OSC 8 shows the row as it is.
-            Style::Link => {
-                let _ = write!(frame, "\x1b]8;;{text}\x1b\\{text}\x1b]8;;\x1b\\");
-            }
-            _ => frame.push_str(text),
-        }
-    }
-    if colors.background != Color::Default {
-        if row != colors.background {
-            color(frame, 48, colors.background);
-        }
-        frame.push_str(CLEAR_LINE);
-    }
-    frame.push_str(RESET);
-}
-/// `layer` is 38 for the foreground and 48 for the background.
-fn color(frame: &mut String, layer: u8, color: Color) {
-    let _ = match color {
-        Color::Default => write!(frame, "\x1b[{}m", layer + 1),
-        Color::Index(n) => write!(frame, "\x1b[{layer};5;{n}m"),
-        Color::Rgb(r, g, b) => write!(frame, "\x1b[{layer};2;{r};{g};{b}m"),
-    };
-}
-/// The line that opens a session, for stdout before the UI takes the screen:
-/// the name, glyphs and version included, in the foreground, then the session
-/// in secondary, over the configured background, as the finished rows are.
-/// When `under` says rows show beneath it, one blank line follows, setting
-/// them apart; a session with nothing to show gets the line alone.
-pub(super) fn banner(colors: &Colors, id: &str, under: bool) -> String {
-    let line = Line::parts([
-        (Style::Plain, safe(crate::NAME)),
-        (Style::Secondary, safe(id)),
-    ]);
-    let mut frame = String::new();
-    print(&mut frame, &line, colors);
-    frame.push('\n');
-    if under {
-        frame.push('\n');
-    }
-    frame
-}
-
 /// A file holding `text` in a private directory of the temporary
 /// directory, both removed on drop. The directory keeps the file private
 /// even when an editor saves by writing a new file with looser modes.
@@ -512,6 +773,52 @@ pub(super) fn program(names: &[&str], default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 
+/// What a selection copies: the frame's cells from one end of it to the
+/// other, one line a row, the padding past the text of a row dropped.
+fn selected_text(cells: &[Vec<Option<char>>], selection: &Selection) -> Option<String> {
+    let ((top, left), (bottom, right)) = selection.ordered();
+    let mut lines: Vec<String> = Vec::new();
+    for row in top..=bottom.min(cells.len().saturating_sub(1)) {
+        let line = cells.get(row)?;
+        let from = if row == top { left.min(line.len()) } else { 0 };
+        let to = if row == bottom {
+            (right + 1).min(line.len())
+        } else {
+            line.len()
+        };
+        let text: String = (line.get(from..to.max(from)).unwrap_or_default().iter())
+            .flatten()
+            .collect();
+        lines.push(text.trim_end().to_string());
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let text = lines.join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// `text` in base64, the alphabet OSC 52 carries it in.
+fn base64(text: &str) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((text.len() + 2) / 3 * 4);
+    for chunk in text.as_bytes().chunks(3) {
+        let mut bits = [0u8; 3];
+        bits[..chunk.len()].copy_from_slice(chunk);
+        let value = (u32::from(bits[0]) << 16) | (u32::from(bits[1]) << 8) | u32::from(bits[2]);
+        for shift in [18, 12, 6, 0] {
+            out.push(char::from(LETTERS[((value >> shift) & 0b11_1111) as usize]));
+        }
+    }
+    // A last group of one byte carries two letters, of two bytes, three.
+    let padding = (3 - text.len() % 3) % 3;
+    out.truncate(out.len() - padding);
+    for _ in 0..padding {
+        out.push('=');
+    }
+    out
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -530,15 +837,148 @@ pub(super) mod tests {
         .unwrap();
         std::mem::ManuallyDrop::new(Terminal {
             screen,
-            log: VecDeque::new(),
+            log: Log::default(),
+            wants: false,
             rows: Vec::new(),
+            wrapped: 0,
+            wrapped_width: 0,
             broken: false,
             lost: None,
             size: (80, 24),
+            shown: (0, 0),
+            pinned: None,
             title: String::new(),
-            colors: Colors::default(),
+            drawn: Vec::new(),
+            colors: Drawn::default(),
             keys: Keys::default(),
         })
+    }
+
+    #[test]
+    fn a_selection_copies_the_cells_it_covers_and_no_padding() {
+        let cells = |lines: &[&str]| -> Vec<Vec<Option<char>>> {
+            (lines.iter())
+                .map(|line| line.chars().map(Some).collect())
+                .collect()
+        };
+        let rows = cells(&["hello world", "second row"]);
+        let down = Selection {
+            start: (0, 6),
+            end: (1, 5),
+        };
+        assert_eq!(
+            selected_text(&rows, &down).as_deref(),
+            Some("world\nsecond")
+        );
+        // A drag upward, or to the left, covers the same cells.
+        let back = Selection {
+            start: (1, 5),
+            end: (0, 6),
+        };
+        assert_eq!(selected_text(&rows, &back), selected_text(&rows, &down));
+        // A row is copied to its text, never to the frame's width.
+        let whole = Selection {
+            start: (0, 0),
+            end: (0, 40),
+        };
+        assert_eq!(
+            selected_text(&rows, &whole).as_deref(),
+            Some("hello world")
+        );
+        // The half of a wide character that shows nothing is not a character,
+        // and blank cells are nothing to copy.
+        let wide = vec![vec![Some('字'), None, Some('x')]];
+        let half = Selection {
+            start: (0, 0),
+            end: (0, 1),
+        };
+        assert_eq!(selected_text(&wide, &half).as_deref(), Some("字"));
+        let blank = cells(&["  "]);
+        assert_eq!(selected_text(&blank, &half), None);
+    }
+
+    #[test]
+    fn the_clipboard_sequence_carries_base64() {
+        assert_eq!(base64(""), "");
+        assert_eq!(base64("f"), "Zg==");
+        assert_eq!(base64("fo"), "Zm8=");
+        assert_eq!(base64("foo"), "Zm9v");
+        assert_eq!(base64("hello\nworld"), "aGVsbG8Kd29ybGQ=");
+    }
+
+    #[test]
+    fn the_newest_user_messages_first_row_is_the_one_the_top_pins() {
+        let row = |text: &str| Line::raw(Style::Plain, text.into());
+        let ask = |text: &str| Line::raw(Style::User, text.into());
+        let mut term = quiet();
+        term.push(
+            [
+                row("first"),
+                Line(Vec::new()),
+                ask("one"),
+                ask("one more line"),
+                row("reply"),
+            ],
+            0,
+        );
+        term.refresh();
+        // The message's first row, not its last: a two-line message is one
+        // message, and its second line is not where it begins.
+        assert_eq!(term.log.user_screen, Some(2));
+        // Nothing to pin while the row is in sight.
+        assert_eq!(term.sticky(5, 5, 0), None);
+        assert_eq!(term.sticky(5, 3, 0), None);
+        // Once it is above the viewport, the frame pins it.
+        assert_eq!(term.sticky(5, 2, 0), Some(2));
+        // A view of one row has no room to pin anything over it.
+        assert_eq!(term.sticky(5, 1, 0), None);
+        // A later message takes its place, and a new one after it again.
+        term.push([Line(Vec::new()), ask("two"), row("reply")], 40);
+        term.refresh();
+        assert_eq!(term.log.user, Some(6), "the new message, after its blank");
+        assert_eq!(term.log.user_screen, Some(6));
+        // A width change wraps the rows again and finds it there.
+        term.size = (20, 24);
+        term.refresh();
+        assert_eq!(term.log.user_screen, Some(6));
+        assert_eq!(term.texts().len(), 8);
+        // A row the budget pushes out takes its message with it.
+        let mut term = quiet();
+        term.budget(2);
+        term.push([ask("gone")], 0);
+        term.refresh();
+        assert_eq!(term.log.user_screen, Some(0));
+        term.push([row("next")], 8);
+        term.refresh();
+        assert_eq!(term.log.user, None, "the message left with its row");
+        assert_eq!(term.log.user_screen, None);
+    }
+
+    #[test]
+    fn two_chunks_meet_with_one_blank_row() {
+        let row = |text: &str| Line::raw(Style::Plain, text.into());
+        // A chunk that opens with a message carries the blank row before it,
+        // and the chunk under it ends on a row of its own.
+        let mut term = quiet();
+        term.push([Line(Vec::new()), row("a0")], 40);
+        term.prepend(vec![row("q0")], 20);
+        assert_eq!(term.texts(), ["q0", "", "a0"]);
+        // A chunk that ends blank gives its own blank row up, so the join
+        // keeps one, never two.
+        let mut term = quiet();
+        term.push([Line(Vec::new()), row("a0")], 40);
+        term.prepend(vec![row("q0"), Line(Vec::new())], 20);
+        assert_eq!(term.texts(), ["q0", "", "a0"]);
+        // A chunk whose fold ended blank and a row that opens one: one blank.
+        let mut term = quiet();
+        term.push([Line(Vec::new()), Line(Vec::new()), row("a0")], 40);
+        term.prepend(vec![row("q0"), Line(Vec::new())], 20);
+        assert_eq!(term.texts(), ["q0", "", "", "a0"]);
+        // What a whole fold leaves between a session's first row and its
+        // banner: the first chunk adds no blank row above it.
+        let mut term = quiet();
+        term.push([row("banner"), Line(Vec::new()), row("q0")], 0);
+        assert_eq!(term.texts(), ["banner", "", "q0"]);
     }
 
     #[test]
@@ -582,29 +1022,22 @@ pub(super) mod tests {
     #[test]
     fn a_name_badge_uses_accent_over_the_terminals_default_background() {
         let line = Line::raw(Style::Name, " parser ".into()).and(Style::Secondary, " rest".into());
-        let mut frame = String::new();
-        print(&mut frame, &line, &Colors::default());
         // Reverse video uses the terminal's own background for the text,
         // without knowing its RGB value. It ends before the next span.
-        assert_eq!(
-            frame,
-            "\x1b[39m\x1b[38;5;3m\x1b[7m parser \x1b[27m\x1b[38;5;8m rest\x1b[0m"
-        );
-        // The view draws the same badge with the same reverse video.
-        let drawn = text(&line, &Colors::default());
-        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(3)));
+        let drawn = text(&line, &Drawn::default(), 80);
+        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(9)));
         assert_eq!(drawn.spans[0].style.add_modifier, Modifier::REVERSED);
         assert_eq!(drawn.spans[1].style.fg, Some(Paint::Indexed(8)));
         assert_eq!(drawn.spans[1].style.add_modifier, Modifier::empty());
         // Over a row with its own background, the accent is the background
-        // and the row's is the text, as the startup line sets it.
-        let colors = Colors {
+        // and the row's is the text.
+        let colors = Drawn {
             background: Color::Rgb(10, 20, 30),
-            ..Colors::default()
+            ..Drawn::default()
         };
-        let drawn = text(&line, &colors);
+        let drawn = text(&line, &colors, 80);
         assert_eq!(drawn.spans[0].style.fg, Some(Paint::Rgb(10, 20, 30)));
-        assert_eq!(drawn.spans[0].style.bg, Some(Paint::Indexed(3)));
+        assert_eq!(drawn.spans[0].style.bg, Some(Paint::Indexed(9)));
     }
 
     #[test]
@@ -612,118 +1045,57 @@ pub(super) mod tests {
         let line = Line::raw(Style::BoldItalic, "both".into())
             .and(Style::Plain, " see ".into())
             .and(Style::Link, "https://x".into());
-        let mut frame = String::new();
-        print(&mut frame, &line, &Colors::default());
+        let drawn = text(&line, &Drawn::default(), 80);
         assert_eq!(
-            frame,
-            "\x1b[39m\x1b[1;3mboth\x1b[23;22m\x1b[39m see \x1b[38;5;3m\x1b]8;;https://x\x1b\\https://x\x1b]8;;\x1b\\\x1b[0m"
+            drawn.spans[0].style.add_modifier,
+            Modifier::BOLD | Modifier::ITALIC
         );
-        // The view keeps the URL as the row's text, in the accent: the target
-        // is what the row shows, though the terminal takes no OSC 8 from it.
-        let drawn = text(&line, &Colors::default());
-        assert_eq!(drawn.spans[2].style.fg, Some(Paint::Indexed(3)));
-        let whole: String = drawn
-            .spans
-            .iter()
+        // The row keeps the URL as its text, in the accent: the target is
+        // what the row shows, and a copy keeps it.
+        assert_eq!(drawn.spans[2].style.fg, Some(Paint::Indexed(9)));
+        let whole: String = (drawn.spans.iter())
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(whole, "both see https://x");
     }
 
     #[test]
-    fn the_users_background_stops_at_the_last_character() {
-        let line = Line::raw(Style::Accent, "› ".into()).and(Style::User, "hi".into());
-        let mut frame = String::new();
-        print(&mut frame, &line, &Colors::default());
-        assert_eq!(frame, "\x1b[48;5;8m\x1b[38;5;3m› \x1b[39mhi\x1b[0m");
-        // A `default` secondary leaves the row on the background.
-        let colors = Colors {
-            secondary: Color::Default,
-            ..Colors::default()
-        };
-        let mut frame = String::new();
-        print(&mut frame, &line, &colors);
-        assert_eq!(frame, "\x1b[38;5;3m› \x1b[39mhi\x1b[0m");
-        // The view reads the same row: the user's span on secondary, the
-        // accent before it on the background.
-        let drawn = text(&line, &Colors::default());
-        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(3)));
+    fn the_users_background_covers_the_row_and_the_accent_before_it() {
+        let line = Line::raw(Style::Accent, "\u{203a} ".into()).and(Style::User, "hi".into());
+        // The view reads the row: the user's span on secondary, the accent
+        // before it on the background, and the rest of the width filled, so
+        // the message is a rectangle and not a ragged edge.
+        let drawn = text(&line, &Drawn::default(), 6);
+        assert_eq!(drawn.spans.last().unwrap().content.len(), 2);
+        assert_eq!(
+            drawn.spans.last().unwrap().style.bg,
+            Some(Paint::Indexed(8))
+        );
+        assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(9)));
         assert_eq!(drawn.spans[0].style.bg, Some(Paint::Indexed(8)));
         assert_eq!(drawn.spans[1].style.bg, Some(Paint::Indexed(8)));
-        let drawn = text(&line, &colors);
-        assert_eq!(drawn.spans[1].style.bg, Some(Paint::Reset));
-    }
-
-    #[test]
-    fn the_users_background_ends_before_clearing_the_rest_of_the_row() {
-        let line = Line::raw(Style::User, "hi".into());
-        let colors = Colors {
-            background: Color::Rgb(10, 20, 30),
-            ..Colors::default()
-        };
-        let mut frame = String::new();
-        print(&mut frame, &line, &colors);
-        assert_eq!(
-            frame,
-            "\x1b[48;5;8m\x1b[39mhi\x1b[48;2;10;20;30m\x1b[K\x1b[0m"
-        );
-        let colors = Colors {
+        // A `default` secondary leaves the row on the background.
+        let colors = Drawn {
             secondary: Color::Default,
-            ..colors
+            ..Drawn::default()
         };
-        let mut frame = String::new();
-        print(&mut frame, &line, &colors);
-        assert_eq!(frame, "\x1b[48;2;10;20;30m\x1b[39mhi\x1b[K\x1b[0m");
+        let drawn = text(&line, &colors, 80);
+        assert_eq!(drawn.spans[1].style.bg, Some(Paint::Reset));
     }
 
     #[test]
     fn a_default_accent_keeps_the_name_plain() {
         let line = Line::raw(Style::Name, " parser ".into());
         for background in [Color::Default, Color::Rgb(10, 20, 30)] {
-            let colors = Colors {
+            let colors = Drawn {
                 background,
                 accent: Color::Default,
-                ..Colors::default()
+                ..Drawn::default()
             };
-            let mut frame = String::new();
-            print(&mut frame, &line, &colors);
-            let expected = if background == Color::Default {
-                "\x1b[39m parser \x1b[0m"
-            } else {
-                "\x1b[48;2;10;20;30m\x1b[39m parser \x1b[K\x1b[0m"
-            };
-            assert_eq!(frame, expected);
-        }
-    }
-
-    #[test]
-    fn the_banner_reads_the_name_in_the_foreground_and_the_session_in_secondary() {
-        assert_eq!(
-            banner(&Colors::default(), "abc", true),
-            format!(
-                "\x1b[39m{}\x1b[38;5;8m \u{b7} \x1b[38;5;8mabc\x1b[0m\n\n",
-                crate::NAME
-            ),
-            "one blank line sets the rows under it apart"
-        );
-        // Nothing shows under it: the line alone, so the input follows it.
-        assert_eq!(
-            banner(&Colors::default(), "abc", false),
-            format!(
-                "\x1b[39m{}\x1b[38;5;8m \u{b7} \x1b[38;5;8mabc\x1b[0m\n",
-                crate::NAME
-            )
-        );
-        // The accent does not color the name, whatever it is set to.
-        let red = Colors {
-            accent: Color::Index(1),
-            ..Colors::default()
-        };
-        for under in [true, false] {
-            assert_eq!(
-                banner(&red, "abc", under),
-                banner(&Colors::default(), "abc", under)
-            );
+            let drawn = text(&line, &colors, 80);
+            assert_eq!(drawn.spans[0].style.fg, Some(Paint::Reset));
+            assert_eq!(drawn.spans[0].style.bg, Some(paint(background)));
+            assert_eq!(drawn.spans[0].style.add_modifier, Modifier::empty());
         }
     }
 }

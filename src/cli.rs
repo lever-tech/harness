@@ -354,11 +354,11 @@ fn turn_once(
                 return Err(error);
             }
         };
-    let (finished, own_returned) = follow_scripted(&client, &path, &admission, &mut emit)?;
-    if let Some(record) = finished.done_record() {
+    let (failure, own_returned) = follow_scripted(&client, &path, &admission, &mut emit)?;
+    if let Some(record) = failure_done(&failure) {
         emit(Event::Record(record))?;
     }
-    let diagnostic = finished.diagnostic;
+    let diagnostic = failure.diagnostic;
     let completed = completed.ok_or(Error::new("RuntimeProtocol"))?;
     let Record::Done { outcome, error, .. } = &completed else {
         return Err(Error::new("RuntimeProtocol"));
@@ -394,7 +394,7 @@ fn follow_scripted(
     path: &Path,
     admission: &crate::runtime::Admission,
     emit: &mut dyn FnMut(Event) -> Result<()>,
-) -> Result<(crate::runtime::Finished, Option<u64>)> {
+) -> Result<(crate::runtime::Failure, Option<u64>)> {
     let mut tail = session::Tail::scripted(path, admission.log_end.unwrap_or(0));
     let mut bootstrap = admission.log_end.unwrap_or(0) == 0;
     let run = admission.receipt.run;
@@ -402,6 +402,12 @@ fn follow_scripted(
     let waiting = cancel::Flag::new(false);
     let mut stopping = None;
     let mut own_returned = None;
+    // Lines the answer's log length did not cover yet, in file order.
+    let mut held = std::collections::VecDeque::new();
+    // The run's live file is named for the authority that writes it, which is
+    // the one this connection greeted.
+    let live_name = format!("live-{}-{}.jsonl", client.incarnation, run);
+    let mut live = None;
     let result = (|| loop {
         if cancel::check(&cancel::CANCELLED).is_err() {
             if !cancel::requested() {
@@ -415,67 +421,199 @@ fn follow_scripted(
                 return Err(Error::new("Cancelled"));
             }
         }
-        let update = client.poll_claim(false)?;
-        for returned in &update.returned {
+        // What no file holds, whole: the run, the end it reported, the
+        // warnings, and the input sent back to this one-shot caller.
+        let status = client.status(false)?;
+        for (_, content) in status.warnings {
+            emit(Event::Warning { content })?;
+        }
+        for returned in &status.returned {
             if returned.receipt == admission.receipt {
                 own_returned = Some(returned.sequence);
             }
         }
-        let finished = update
-            .finished
-            .into_iter()
-            .find(|finished| finished.run == run);
-        let cutoff = finished.as_ref().and_then(|finished| finished.log_end);
-        if update.resync {
-            emit(Event::Warning { content: "runtime replay gap: transient events were dropped; durable records remain in the log".into() })?;
-        }
-        for frame in update
-            .events
-            .into_iter()
-            .filter(|frame| frame.run == Some(run))
-        {
-            if frame
-                .log_end
-                .is_some_and(|end| cutoff.is_some_and(|cutoff| end > cutoff))
-            {
-                continue;
-            }
-            if let Some(end) = frame.log_end {
-                scripted_records(&mut tail, end, &mut bootstrap, emit)?;
-            }
-            if !matches!(frame.event, Event::Record(_)) {
-                emit(frame.event)?;
-            }
-        }
+        let finished = status
+            .failure
+            .clone()
+            .filter(|failure| failure.run == run && status.busy != Some(run));
+        // What a turn reports comes from its live file, at the log length each
+        // line stood at, so the durable records it followed come first. Only
+        // what this answer covers is read: a line beyond it waits for the log
+        // length that makes every warning before it visible.
+        let end = status.seen.unwrap_or_else(|| tail.bytes());
+        let closed = scripted_live(
+            &mut live,
+            path,
+            &live_name,
+            &mut tail,
+            &mut bootstrap,
+            Some(end),
+            &mut held,
+            &client.incarnation,
+            run,
+            emit,
+        )?;
         if let Some(finished) = finished {
-            if let Some(end) = finished.log_end {
-                scripted_records(&mut tail, end, &mut bootstrap, emit)?;
-            }
+            // The turn writes `turn_end` before it is published: read to the
+            // end, taking a length that covers the line still waiting.
+            flush_scripted(
+                client,
+                path,
+                &live_name,
+                &mut live,
+                &mut tail,
+                &mut bootstrap,
+                &mut held,
+                &client.incarnation,
+                run,
+                &clock,
+                &waiting,
+                emit,
+            )?;
             return Ok((finished, own_returned));
         }
-        if update.resync && update.busy != Some(run) {
+        let _ = closed;
+        if status.busy != Some(run) {
+            // The authority no longer runs this turn and does not name its
+            // end: this process never saw it finish.
             return Err(Error::new("RuntimeResultLost"));
         }
-        if let Some(end) = update.log_end {
+        if let Some(end) = status.seen {
             scripted_records(&mut tail, end, &mut bootstrap, emit)?;
         }
         clock.sleep(&waiting, Duration::from_millis(16))?;
     })();
     if result.is_err() && cancel::requested() {
-        // Output backpressure can notice the signal before the polling loop.
+        // Output backpressure can notice the signal before the loop does.
         // Do not retry input; cancel only the accepted run, then boundedly
         // wait without writing to a slow or closed output.
         let _ = client.stop(run);
         let end = clock.now() + Duration::from_secs(5);
         while clock.now() < end {
-            match client.poll_claim(false) {
-                Ok(update) if update.finished.iter().any(|finished| finished.run == run) => break,
+            match client.status(false) {
+                Ok(status) if status.failure.as_ref().is_some_and(|end| end.run == run) => break,
                 Ok(_) => clock.sleep(&waiting, Duration::from_millis(16))?,
                 Err(_) => break,
             }
         }
     }
     result
+}
+/// The Done a turn could not write: a preflight refusal or an unwind leaves
+/// the log without one, and the caller still needs the outcome and the error.
+fn failure_done(failure: &crate::runtime::Failure) -> Option<Record> {
+    if failure.recorded {
+        return None;
+    }
+    failure.done.clone().or_else(|| {
+        Some(Record::Done {
+            outcome: failure.outcome,
+            error: failure.error.clone(),
+            detail: None,
+            at: None,
+            ms: 0,
+            at_ms: None,
+        })
+    })
+}
+/// Emit the live file's lines in log order: the durable records up to each
+/// line's `at`, then the line itself. A line past `cutoff` waits, unread this
+/// round, for the log length that covers it: a warning raised before that
+/// length reaches the stream before it, so the two sources stay in order.
+/// Returns true when the file says the turn ended.
+fn scripted_live(
+    live: &mut Option<session::Reader>,
+    path: &Path,
+    name: &str,
+    tail: &mut session::Tail,
+    bootstrap: &mut bool,
+    cutoff: Option<u64>,
+    held: &mut std::collections::VecDeque<session::Line>,
+    incarnation: &str,
+    run: u64,
+    emit: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<bool> {
+    if live.is_none() {
+        // No session directory yet: a turn that never began has nothing to
+        // follow, and that is not a failure.
+        let Some(dir) = file::missing(file::Directory::open(path))? else {
+            return Ok(false);
+        };
+        *live = session::Reader::open(&dir, name)?;
+    }
+    let Some(reader) = live.as_mut() else {
+        return Ok(false);
+    };
+    let Some(lines) = reader.read()? else {
+        // The turn dropped the text it had streamed: the file shrank under
+        // this reader, so what it held is gone.
+        reader.resync()?;
+        return Ok(true);
+    };
+    held.extend(lines.into_iter().map(|(_, line)| line));
+    let mut closed = false;
+    while let Some(line) = held.front() {
+        if cutoff.is_some_and(|cutoff| line.at > cutoff) {
+            break;
+        }
+        let line = held.pop_front().expect("a line waits");
+        if line.run != run {
+            continue;
+        }
+        if line.at > tail.bytes() {
+            scripted_records(tail, line.at, bootstrap, emit)?;
+        }
+        if let Some(event) = crate::turn::event(&line.kind, incarnation, run) {
+            emit(event)?;
+        }
+        if line.kind.ends() {
+            closed = true;
+            break;
+        }
+    }
+    Ok(closed)
+}
+/// Emit the turn's last lines. The log length that covers a line may be one
+/// poll behind the file, and each poll carries the warnings raised at it, so
+/// the reader keeps asking until nothing waits.
+#[allow(clippy::too_many_arguments)]
+fn flush_scripted(
+    client: &crate::runtime::Client,
+    path: &Path,
+    name: &str,
+    live: &mut Option<session::Reader>,
+    tail: &mut session::Tail,
+    bootstrap: &mut bool,
+    held: &mut std::collections::VecDeque<session::Line>,
+    incarnation: &str,
+    run: u64,
+    clock: &Clock,
+    waiting: &cancel::Flag,
+    emit: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    let end = clock.now() + Duration::from_secs(5);
+    loop {
+        let status = client.status(false)?;
+        for (_, content) in status.warnings {
+            emit(Event::Warning { content })?;
+        }
+        let cutoff = status.seen.unwrap_or_else(|| tail.bytes());
+        scripted_live(
+            live, path, name, tail, bootstrap, Some(cutoff), held, incarnation, run, emit,
+        )?;
+        if held.is_empty() {
+            // The durable records the waiting lines put in order, and the
+            // turn's own `Done`, which no live line need have followed.
+            if let Some(end) = status.seen {
+                scripted_records(tail, end, bootstrap, emit)?;
+            }
+            return Ok(());
+        }
+        if clock.now() >= end {
+            return Err(Error::new("RuntimeResultLost"));
+        }
+        clock.sleep(waiting, Duration::from_millis(16))?;
+    }
 }
 fn scripted_records(
     tail: &mut session::Tail,

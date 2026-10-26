@@ -788,7 +788,7 @@ test("unknown events retain generic rendering", () => {
 
 test("reconnection preserves the server's opaque generation cursor without numeric conversion", async () => {
   const c = client();
-  const cursor = "g".repeat(43) + ":9007199254740993";
+  const cursor = "g".repeat(43) + ":9007199254740993:1:2";
   c.sources[0].send(new TextEncoder().encode("id: " + cursor + "\ndata: " + JSON.stringify({ type: "note", content: "seen" }) + "\n\n"));
   await flush();
   assert.deepEqual(c.rows(), ["seen"]);
@@ -847,7 +847,7 @@ test("artifact downloads stay selected and use an authorized blob, never a naked
 });
 
 const wireFrame = (event, offset = "1") => new TextEncoder().encode(
-  "id: " + "g".repeat(43) + ":" + offset + "\ndata: " + JSON.stringify(event) + "\n\n",
+  "id: " + "g".repeat(43) + ":" + offset + ":0:0\ndata: " + JSON.stringify(event) + "\n\n",
 );
 
 test("bootstrap stores a fragment then strips it before any fetch and root navigation", async () => {
@@ -918,7 +918,7 @@ test("proxy pages do not require capabilities or interfere with external same-or
 
 test("UTF-8 and SSE framing survive every byte boundary, comments, CRLF and coalescing", async () => {
   const c = client();
-  const bytes = new TextEncoder().encode(": ping\r\n\r\nid: " + "g".repeat(43) + ":23\r\ndata: {\"type\":\"note\",\r\ndata: \"content\":\"a€🙂z\"}\r\n\r\n");
+  const bytes = new TextEncoder().encode(": ping\r\n\r\nid: " + "g".repeat(43) + ":23:0:0\r\ndata: {\"type\":\"note\",\r\ndata: \"content\":\"a€🙂z\"}\r\n\r\n");
   for (const byte of bytes) {
     c.sources[0].send(Uint8Array.of(byte));
     await flush();
@@ -958,7 +958,7 @@ test("oversized unterminated frames and invalid UTF-8 cancel the reader without 
     assert.equal(c.sources[0].closed, true);
     assert.equal(c.timeouts.size, 1);
     [...c.timeouts.values()][0]();
-    assert.equal(c.sources[1].url, "/s/fixture/events?from=" + "g".repeat(43) + ":7");
+    assert.equal(c.sources[1].url, "/s/fixture/events?from=" + "g".repeat(43) + ":7:0:0");
   }
 });
 
@@ -989,7 +989,7 @@ test("BFCache restoration keeps one exact-cursor stream and fences late aborted 
   c.listeners.pageshow({ persisted: true });
   c.listeners.pageshow({ persisted: true });
   assert.equal(c.sources.length, 2);
-  assert.equal(c.sources[1].url, "/s/fixture/events?from=" + "g".repeat(43) + ":41");
+  assert.equal(c.sources[1].url, "/s/fixture/events?from=" + "g".repeat(43) + ":41:0:0");
   old.send(wireFrame({ type: "note", content: "stale reader" }, "99"));
   c.sources[1].send(wireFrame({ type: "note", content: "after" }, "42"));
   await flush();
@@ -1005,7 +1005,7 @@ test("BFCache restoration keeps one exact-cursor stream and fences late aborted 
   c.listeners.pageshow({ persisted: true });
   expired();
   assert.equal(c.sources.length, 3, "an old scheduled callback cannot open a duplicate");
-  assert.equal(c.sources[2].url, "/s/fixture/events?from=" + "g".repeat(43) + ":42");
+  assert.equal(c.sources[2].url, "/s/fixture/events?from=" + "g".repeat(43) + ":42:0:0");
   assert.equal(c.posts.length, 0);
 });
 

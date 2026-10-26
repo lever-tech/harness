@@ -426,7 +426,9 @@ const frames = () => {
       data.push(value.slice(5).replace(/^ /, ""));
     } else if (value.startsWith("id:")) {
       id = value.slice(3).replace(/^ /, "");
-      if (!/^[A-Za-z0-9_-]{43}:[0-9]{1,20}$/.test(id)) throw new Error("invalid stream cursor");
+      // The cursor is opaque: the runtime that wrote the session, the log
+      // length, and the live file's run and offset.
+      if (!/^[A-Za-z0-9_-]{43}(:[0-9]{1,20}){3}$/.test(id)) throw new Error("invalid stream cursor");
     }
   };
   return (bytes) => {

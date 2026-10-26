@@ -90,7 +90,9 @@
   // calls is not empty.
   "retry_max": 4,
   // UI colors, each "default", a palette number 0-255, or "#rrggbb".
-  "colors": {"background": "default", "foreground": "default", "secondary": 8, "accent": 3},
+  // "accent" takes one color or a list of them: a session picks one from the
+  // list by its own id and keeps it, so two sessions side by side read as two.
+  "colors": {"background": "default", "foreground": "default", "secondary": 8, "accent": [9, 10, 11, 12, 13, 14]},
   // Keys, each with its actions in the order they are tried: the first whose
   // condition holds runs, and a key none applies to types as usual. A key
   // listed here replaces its actions; [] leaves it unbound. "twice:NAME" acts
@@ -100,10 +102,16 @@
   // enter, tab, up, ctrl+c, shift+tab, alt+x, ctrl+g, ... (ctrl+i, ctrl+m,
   // ctrl+h and a bare letter are refused). Actions: list.close, list.up,
   // list.down, list.pick, list.fill, prompt.send, prompt.complete,
-  // prompt.clear, app.quit, turn.cancel, editor.open. Confirmation and
+  // prompt.clear, app.quit, turn.cancel, editor.open,
+  // palette.open, scroll.up, scroll.down, scroll.latest. Confirmation and
   // approval keys are fixed, including single-Esc approval cancellation.
   "keys": {
-    "esc": ["list.close", "twice:turn.cancel", "twice:prompt.clear"],
+    "esc": [
+      "scroll.latest",
+      "list.close",
+      "twice:turn.cancel",
+      "twice:prompt.clear"
+    ],
     "ctrl+c": ["list.close", "turn.cancel", "prompt.clear", "app.quit"],
     "ctrl+d": ["app.quit"],
     "ctrl+g": ["editor.open"],
@@ -111,7 +119,11 @@
     "tab": ["list.fill", "prompt.complete"],
     "up": ["list.up"],
     "down": ["list.down"],
-    "ctrl+p": ["list.up"],
-    "ctrl+n": ["list.down"]
+    "ctrl+p": ["list.up", "palette.open"],
+    "ctrl+n": ["list.down"],
+    "pgup": ["scroll.up"],
+    "pgdn": ["scroll.down"],
+    "shift+up": ["scroll.up"],
+    "shift+down": ["scroll.down"]
   }
 }

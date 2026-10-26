@@ -312,6 +312,18 @@ impl Directory {
         let synced = self.file.sync_all();
         synced.map_err(|error| Error::from(error).path(&self.path))
     }
+    /// The names this directory holds, one component each. A name that is not
+    /// UTF-8 is left out: this program writes no such name.
+    pub fn entries(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.path).map_err(|e| Error::from(e).path(&self.path))? {
+            let entry = entry.map_err(|e| Error::from(e).path(&self.path))?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
 }
 fn name_c(name: &str) -> Result<CString> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {

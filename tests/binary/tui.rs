@@ -12,18 +12,6 @@ use std::{
 };
 use support::{Peer, events, response, write};
 
-/// The startup line: the launch clear homes before the banner, so read
-/// after its last `\x1b[H` rather than from the first CRLF.
-fn startup_line(output: &str) -> &str {
-    output
-        .rsplit("\x1b[H")
-        .next()
-        .unwrap_or(output)
-        .split("\r\n")
-        .next()
-        .unwrap_or("")
-}
-
 pub(super) struct Pty {
     root: std::path::PathBuf,
     master: File,
@@ -159,6 +147,13 @@ impl Pty {
         self.screen.text()
     }
 
+    /// The background of every cell of screen row `row`, as the SGR
+    /// parameters that set it: empty for the terminal's own.
+    pub(super) fn ink(&mut self, row: usize) -> Vec<String> {
+        self.read();
+        self.screen.ink(row).to_vec()
+    }
+
     /// Wait for `text` after the last match and move past it. The child writes
     /// a cell at a time, so a phrase it draws is not one run of bytes: an
     /// assertion about what is shown reads `shown` instead.
@@ -188,31 +183,68 @@ impl Pty {
         }
     }
 
-    /// Wait until the latest complete redraw shows no running turn.
+    /// Wait until the top rule shows a phase: this view's own request, or a
+    /// turn it follows. The spinner turns and the seconds move, so the row
+    /// that carries the word is what a test names.
+    pub(super) fn until_running(&mut self) {
+        let deadline = Instant::now() + support::HANG;
+        loop {
+            self.read();
+            let shown = self.screen.text();
+            if shown.lines().any(phase) {
+                self.mark = self.output.len();
+                self.seen = self.mark;
+                return;
+            }
+            assert!(Instant::now() < deadline, "no phase: {shown:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Wait until the whole screen holds no `text`: not that no frame wrote
+    /// it, but that no row shows it any more, so a blanked row counts.
+    pub(super) fn absent(&mut self, text: &str) {
+        let deadline = Instant::now() + support::HANG;
+        loop {
+            self.read();
+            let shown = self.screen.text();
+            if !shown.contains(text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "still shows {text:?}: {shown:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Wait until no turn of this view runs: no phase in the top rule and no
+    /// call waiting for its result. A child's own row keeps its spinner, and
+    /// a picker's flag says a session runs, without either.
     pub(super) fn idle(&mut self) {
         let deadline = Instant::now() + support::HANG;
         loop {
             self.read();
             let frame = self.output.rsplit("\x1b(B").next().unwrap_or("");
-            // A running turn says so in its activity row.
-            if frame.contains("\x1b[?25h")
-                && !["ctrl-c cancels", "cancelling"]
-                    .iter()
-                    .any(|activity| find(frame, activity).is_some())
-            {
+            let shown = self.screen.text();
+            let busy = shown.lines().any(running);
+            if frame.contains("\x1b[?25h") && !busy {
                 self.mark = self.output.len();
                 self.seen = self.mark;
                 return;
             }
-            assert!(Instant::now() < deadline, "still busy: {frame:?}");
+            assert!(Instant::now() < deadline, "still busy: {shown:?}");
             thread::sleep(Duration::from_millis(10));
         }
     }
     /// Send a prompt from Insert mode and wait for the turn to end on `reply`.
+    /// The reply streams before the turn's last records and the phase row
+    /// leaves at the response's end, so the stats row that turn wrote is what
+    /// says it is over; the view learns idle from its next poll.
     fn turn(&mut self, prompt: &str, reply: &str) {
         self.send(format!("{prompt}\r").as_bytes());
         self.until(reply);
+        self.until(" in, ");
         self.idle();
+        thread::sleep(Duration::from_millis(50));
     }
     /// Quit with Ctrl-D and check the terminal is restored.
     pub(super) fn quit(&mut self) {
@@ -272,6 +304,11 @@ impl Pty {
 #[derive(Default)]
 struct Screen {
     rows: Vec<Vec<char>>,
+    /// The background each cell was last written in, as the SGR parameters
+    /// that set it: empty for the terminal's own.
+    background: Vec<Vec<String>>,
+    /// The background the next cell written takes.
+    pen: String,
     row: usize,
     column: usize,
     /// A sequence the last read cut in two.
@@ -308,8 +345,15 @@ impl Screen {
     fn touch(&mut self, row: usize, at: usize) {
         self.written[row] = at + 1;
     }
+    /// The background of every cell of `row`, as the SGR parameters that set
+    /// it: empty for the terminal's own.
+    fn ink(&self, row: usize) -> &[String] {
+        &self.background[row]
+    }
     fn feed(&mut self, bytes: &[u8], base: usize) {
         self.rows.resize(SCREEN.0, vec![' '; SCREEN.1]);
+        self.background
+            .resize(SCREEN.0, vec![String::new(); SCREEN.1]);
         self.written.resize(SCREEN.0, 0);
         let mut all = std::mem::take(&mut self.pending);
         // The bytes a cut sequence left over began before this chunk.
@@ -333,6 +377,7 @@ impl Screen {
                         let column = &mut self.column;
                         if *column < SCREEN.1 {
                             self.rows[row][*column] = ch;
+                            self.background[row][*column] = self.pen.clone();
                             *column += 1;
                             self.touch(row, start + at);
                         }
@@ -365,18 +410,51 @@ impl Screen {
                 self.column = self.column.min(SCREEN.1 - 1);
             }
             'K' => {
-                for column in self.column..SCREEN.1 {
-                    self.rows[self.row][column] = ' ';
-                }
+                // Erasing takes the background the pen holds, as xterm does.
+                let pen = self.pen.clone();
                 let row = self.row;
+                for column in self.column..SCREEN.1 {
+                    self.rows[row][column] = ' ';
+                    self.background[row][column] = pen.clone();
+                }
                 self.touch(row, at);
             }
             'J' => {
+                let pen = self.pen.clone();
                 for row in &mut self.rows {
                     row.fill(' ');
                 }
+                for row in &mut self.background {
+                    row.fill(pen.clone());
+                }
                 for row in 0..SCREEN.0 {
                     self.touch(row, at);
+                }
+            }
+            // A style: the background is what a row of the user's message is
+            // read by.
+            'm' => {
+                let mut at = 0;
+                while at < numbers.len() {
+                    match numbers[at] {
+                        0 | 49 => self.pen.clear(),
+                        40..=47 | 100..=107 => self.pen = numbers[at].to_string(),
+                        48 => {
+                            let end = match numbers.get(at + 1) {
+                                Some(5) => (at + 2).min(numbers.len() - 1),
+                                Some(2) => (at + 4).min(numbers.len() - 1),
+                                _ => at,
+                            };
+                            self.pen = numbers[at..=end]
+                                .iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(";");
+                            at = end;
+                        }
+                        _ => {}
+                    }
+                    at += 1;
                 }
             }
             'A' => {
@@ -581,6 +659,25 @@ fn find(output: &str, text: &str) -> Option<usize> {
     }
     plain.find(text).map(|start| ends[start + text.len() - 1])
 }
+/// The spinner's frames, as the top rule and a running call draw them.
+const SPINNER: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
+/// The words a phase shows: this view's request, or a turn it follows.
+const PHASES: [&str; 3] = ["requested", "generating", "working"];
+/// The rule cells before a phase, and the space that sets the phase off from
+/// them: no rule row without one has that space.
+const RULE: &str = "─── ";
+/// A row the phase fills.
+fn phase(row: &str) -> bool {
+    row.starts_with(RULE) && PHASES.iter().any(|word| row.contains(word))
+}
+
+/// A row that says this view's turn runs: the phase, or a call waiting for
+/// its result. A running child says "working · /session" in a row of its
+/// own instead, and a picker's flag marks a running session.
+fn running(row: &str) -> bool {
+    let call = SPINNER.iter().any(|spin| row.starts_with(*spin));
+    row.starts_with(RULE) || (call && !row.contains("working · /session"))
+}
 /// The program and its version, taken from the crate so the tests follow the
 /// one value the startup line, the window title, and `--version` share.
 const NAME: &str = lh::NAME;
@@ -757,6 +854,95 @@ fn explicit_cancel_closes_approval_batch_but_view_loss_requires_reattach_and_can
         assert_eq!(statuses(&records), [not_run, not_run], "{action}");
         assert_eq!(peer.finish().len(), 1);
     }
+}
+
+#[test]
+fn a_click_acts_on_the_row_it_lands_on() {
+    let tmp = support::tempdir();
+    configure(tmp.path(), "http://127.0.0.1:1/model");
+    let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[]);
+    tui.until(&format!("{NAME} \u{b7} parser \u{b7} "));
+    // The bottom rule is the row above the status line, and the session's
+    // name ends three cells before the frame's right edge: a press there runs
+    // `/session`, which says this unsaved session has no list to show.
+    let (column, row) = (SCREEN.1 - 6, SCREEN.0 - 1);
+    tui.send(format!("\x1b[<0;{column};{row}M").as_bytes());
+    tui.until("NoSessions");
+    // A press on the rule's own cells, and on the prompt's, asks for nothing.
+    tui.send(format!("\x1b[<0;3;{row}M").as_bytes());
+    tui.send(format!("\x1b[<0;3;{}M", SCREEN.0 - 2).as_bytes());
+    tui.idle();
+    tui.quit();
+}
+
+#[test]
+fn a_drag_over_the_text_a_click_cannot_act_on_copies_it() {
+    let tmp = support::tempdir();
+    configure(tmp.path(), "http://127.0.0.1:1/model");
+    let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[]);
+    tui.until(&format!("{NAME} \u{b7} parser \u{b7} "));
+    // The prompt's row is the one above the bottom rule: it holds no target,
+    // so the primary button held from its first cell across the word, then
+    // let go, is a selection of exactly that word.
+    tui.send(b"hello");
+    tui.until("hello");
+    let row = SCREEN.0 - 2;
+    tui.send(format!("\x1b[<0;1;{row}M").as_bytes());
+    tui.send(format!("\x1b[<32;5;{row}M").as_bytes());
+    tui.send(format!("\x1b[<0;5;{row}m").as_bytes());
+    // The terminal's clipboard, as OSC 52 carries it: base64 of `hello`.
+    tui.until("\x1b]52;c;aGVsbG8=\x1b\\");
+    // Ctrl-D leaves only an empty prompt: the word goes first.
+    tui.send(b"\x03");
+    tui.quit();
+}
+
+#[test]
+fn reply_text_arrives_while_the_turn_runs_not_after_it() {
+    let tmp = support::tempdir();
+    // The provider stops after its first delta until the test has seen it on
+    // the screen: a reply that only arrives whole never shows the first half
+    // with the turn still running.
+    let (release, waiting) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(wait));
+    let first = events(&[json!({"choices":[{"index":0,"delta":{"content":"first half of the answer"}}]})]);
+    let rest = events(&[
+        json!({"choices":[{"index":0,"delta":{"content":" and the second half"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100}}),
+    ]) + "data: [DONE]\n\n";
+    let body = format!("{first}{rest}");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let peer = Peer::serve(1, move |_, stream| {
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(first.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let _ = release.send(());
+        gate.lock().unwrap().recv().unwrap();
+        stream.write_all(rest.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"what is it\r");
+    tui.until("first half of the answer");
+    // The turn still runs: the phase is in the top rule, and the reply is
+    // not finished.
+    tui.until_running();
+    assert!(
+        !tui.shown().contains("and the second half"),
+        "the reply was still streaming: {}",
+        tui.shown()
+    );
+    waiting.recv().unwrap();
+    go.send(()).unwrap();
+    tui.until("and the second half");
+    tui.idle();
+    tui.quit();
 }
 
 #[test]
@@ -1188,12 +1374,8 @@ fn rewind_repaints_the_visible_transcript_without_the_dropped_prompt() {
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
-    tui.send(b"first\r");
-    tui.until("first reply");
-    tui.idle();
-    tui.send(b"second\r");
-    tui.until("second reply");
-    tui.idle();
+    tui.turn("first", "first reply");
+    tui.turn("second", "second reply");
     tui.send(b"/rewind 1\r");
     tui.until("rewound 1 prompt");
     tui.idle();
@@ -1208,18 +1390,18 @@ fn rewind_repaints_the_visible_transcript_without_the_dropped_prompt() {
     assert_eq!(peer.finish().len(), 2);
 }
 
-/// NO_COLOR turns every color the terminal's own: the startup line sets none.
+/// NO_COLOR turns every color the terminal's own: no row sets one.
 #[test]
-fn no_color_leaves_the_startup_line_in_the_terminal_colors() {
+fn no_color_leaves_every_row_in_the_terminal_colors() {
     let tmp = support::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[("NO_COLOR", "1")]);
     tui.until(&ready());
-    let banner = startup_line(&tui.output);
-    assert!(banner.contains("\x1b[39m"), "{banner:?}");
+    assert!(tui.shown().contains("parser"), "the banner shows the name");
     assert!(
-        !banner.contains("\x1b[38;5;") && !banner.contains("\x1b[48;"),
-        "{banner:?}"
+        !tui.output.contains("\x1b[38;5;") && !tui.output.contains("\x1b[48;"),
+        "{:?}",
+        tui.output
     );
     tui.quit();
 }
@@ -1234,7 +1416,10 @@ fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
     config["colors"]["background"] = json!("default");
     write(&path, config);
     let mut tui = Pty::start(tmp.path(), &["--name", "parser"]);
-    tui.until(&ready());
+    // The banner opens the log, so it lands in the first frame: wait for the
+    // badge's own bytes rather than a row of that frame, which can arrive
+    // before the row the badge is on.
+    tui.until("\x1b[7m");
     // The badge is the name in reverse video, so the terminal's own background
     // shows through it; the unit tests check which rows take it.
     let shown = tui.shown();
@@ -1243,9 +1428,97 @@ fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
     tui.quit();
 }
 
-/// The line that opens a session, the window title, and the name's badge.
+/// A prompt of several paragraphs is one rectangle: each of its rows carries
+/// the message's background to the screen's last column.
 #[test]
-fn the_startup_line_the_title_and_the_badge_show_the_session() {
+fn a_prompt_fills_the_row_to_the_screen_edge() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "done")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    // Bracketed paste keeps the newlines, so the message has paragraphs of
+    // its own and blank rows between them.
+    tui.send(b"\x1b[200~first\n\nsecond\n\nthird\x1b[201~");
+    tui.send(b"\r");
+    tui.until("done");
+    tui.idle();
+    let shown = tui.shown();
+    let rows: Vec<&str> = shown.lines().collect();
+    let first = rows
+        .iter()
+        .position(|row| *row == "first")
+        .unwrap_or_else(|| panic!("no prompt row: {shown:?}"));
+    assert_eq!(rows.get(first + 4), Some(&"third"), "{shown:?}");
+    for at in first..first + 5 {
+        let ink = tui.ink(at);
+        assert_eq!(ink[0], ink[SCREEN.1 - 1], "row {at} is filled: {shown:?}");
+        assert!(
+            !ink[0].is_empty(),
+            "row {at} keeps its background: {shown:?}"
+        );
+    }
+    tui.quit();
+}
+
+/// The blank row between a prompt and its reply is not part of the message,
+/// so it is not filled.
+#[test]
+fn the_blank_row_between_a_prompt_and_its_reply_is_not_filled() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "done")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"one\r");
+    tui.until("done");
+    tui.idle();
+    let shown = tui.shown();
+    let rows: Vec<&str> = shown.lines().collect();
+    let at = rows
+        .iter()
+        .position(|row| *row == "one")
+        .unwrap_or_else(|| panic!("no prompt row: {shown:?}"));
+    assert_eq!(rows.get(at + 1), Some(&""), "{shown:?}");
+    let ink = tui.ink(at + 1);
+    assert!(
+        ink.iter().all(String::is_empty),
+        "the separator is not filled: {shown:?}"
+    );
+    // The prompt's own row is filled, so the blank one is the exception.
+    let ink = tui.ink(at);
+    assert_eq!(ink[0], ink[SCREEN.1 - 1], "{shown:?}");
+    tui.quit();
+}
+
+/// A reply's table reaches the screen with its columns aligned, and the row
+/// that spells the alignment is consumed.
+#[test]
+fn a_table_reaches_the_screen_aligned() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(
+        None,
+        "before\n\n| a | bbbb |\n|---|:---:|\n| cc | d |\n\nafter",
+    )]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"table please\r");
+    tui.until("after");
+    let shown = tui.shown();
+    let rows: Vec<&str> = shown.lines().collect();
+    let head = rows
+        .iter()
+        .position(|row| *row == "| a  | bbbb |")
+        .unwrap_or_else(|| panic!("no header row: {shown:?}"));
+    assert_eq!(rows.get(head + 1), Some(&"| cc | d    |"), "{shown:?}");
+    assert!(!shown.contains(":---:"), "{shown:?}");
+    tui.quit();
+}
+
+/// The row that opens a session, the window title, and the name's badge.
+#[test]
+fn the_banner_the_title_and_the_badge_show_the_session() {
     let tmp = support::tempdir();
     // Nothing is sent, so no request reaches this endpoint.
     configure(tmp.path(), "http://127.0.0.1:1/model");
@@ -1254,26 +1527,29 @@ fn the_startup_line_the_title_and_the_badge_show_the_session() {
         &["--name", "parser"],
         &[("COLORTERM", "truecolor")],
     );
-    tui.until(&ready());
-    // The startup line follows the launch clear, on stdout, and ends with
-    // the session's id in secondary; the unit tests check the rest of its
-    // colors.
-    let banner = startup_line(&tui.output);
+    tui.until(&format!("{NAME} \u{b7} parser \u{b7} "));
+    // The banner is the screen's first row: the program, the name, and the
+    // session's id, eight characters.
+    let shown = tui.shown();
+    let banner = shown.lines().next().unwrap_or_default();
     let id = banner.rsplit_once(" \u{b7} ").unwrap().1;
-    let id = id
-        .strip_prefix("\x1b[38;5;8m")
-        .and_then(|id| id.strip_suffix("\x1b[K\x1b[0m"));
-    assert_eq!(id.map(str::len), Some(8), "{banner:?}");
-    // The name is in the title and on the badge: the row's background sets
-    // its text, and the accent the badge.
-    tui.until(&format!("\x1b]2;{NAME} · parser\x07"));
+    assert_eq!(id.len(), 8, "{banner:?}");
+    // The name is in the title, which the frame writes before its rows, and
+    // on the badge: the row's background sets its text, and the accent the
+    // badge.
+    assert!(
+        tui.output.contains(&format!("\x1b]2;{NAME} · parser\x07")),
+        "the title names the session"
+    );
     let shown = tui.shown();
     assert!(shown.contains(" parser "), "{shown}");
     // Over a row with its own background, the accent is the badge's
-    // background and the row's is its text.
+    // background and the row's is its text. The accent is one of the pool's
+    // bright colors, picked by the session's own id.
+    let accent = (9..=14).find(|index| tui.output.contains(&format!("48;5;{index}")));
     assert!(
-        tui.output.contains("48;5;3"),
-        "the badge carries the accent as its background"
+        accent.is_some(),
+        "the badge carries an accent of the pool as its background"
     );
     // The empty prompt is blank, with no hint of keys; a draft shows, and
     // erasing it leaves the prompt blank again.
@@ -1286,6 +1562,46 @@ fn the_startup_line_the_title_and_the_badge_show_the_session() {
     tui.send(b"/name\r");
     tui.until(&format!("\x1b]2;{NAME}\x07"));
     tui.quit();
+}
+
+/// The input and the status line are the screen's last rows, whatever the
+/// transcript holds: a short one leaves blank rows above them.
+#[test]
+fn the_input_sits_on_the_last_rows_of_the_screen() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "an answer")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.turn("go", "an answer");
+    let shown = tui.shown();
+    let rows: Vec<&str> = shown.lines().collect();
+    assert_eq!(rows.len(), 24, "{shown:?}");
+    assert!(
+        rows[23].contains(" ctx"),
+        "the status line is the last row: {shown:?}"
+    );
+    assert!(
+        rows[22].ends_with("\u{2500}\u{2500}\u{2500}"),
+        "the bottom rule ends the input: {shown:?}"
+    );
+    assert!(
+        rows[22]
+            .chars()
+            .all(|ch| ch == '\u{2500}' || ch == ' ' || ch.is_ascii_alphanumeric()),
+        "the bottom rule carries the session's name: {shown:?}"
+    );
+    assert!(rows[21].is_empty(), "an empty prompt, one row: {shown:?}");
+    assert!(
+        rows[20].chars().all(|ch| ch == '\u{2500}'),
+        "the top rule is above it: {shown:?}"
+    );
+    assert!(
+        rows[6..20].iter().all(|row| row.is_empty()),
+        "a short transcript leaves blank rows above the input: {shown:?}"
+    );
+    tui.quit();
+    peer.finish();
 }
 
 #[test]
@@ -1366,6 +1682,31 @@ fn the_effort_used_last_returns_on_the_next_start() {
     fs::write(newest.join("conversation.jsonl"), "not json\n").unwrap();
     head(&[], "first high").quit();
     peer.finish();
+}
+
+#[cfg(test)]
+mod grid {
+    use super::*;
+
+    /// A row written twice is new the second time: `until` reads from the
+    /// byte its last match ended at, so a note drawn again is not the one
+    /// already seen.
+    #[test]
+    fn a_note_written_twice_is_matched_twice() {
+        let mut screen = Screen::default();
+        screen.feed(b"note\r\n", 0);
+        assert_eq!(screen.text_since(0), "note");
+        // The match ended after the row's last cell: the row it saw is old.
+        assert_eq!(screen.text_since(4), "");
+        screen.feed(b"note\r\n", 6);
+        assert_eq!(screen.text_since(4), "note", "the row written again is new");
+        // A frame's rows are new together, and a row an earlier match saw is
+        // not new again.
+        let mut frame = Screen::default();
+        frame.feed(b"\x1b[1;1Hone\x1b[2;1Htwo", 0);
+        assert_eq!(frame.text_since(0), "one\ntwo");
+        assert_eq!(frame.text_since(frame.written[0]), "two");
+    }
 }
 
 #[path = "shared.rs"]
