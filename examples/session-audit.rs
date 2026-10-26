@@ -177,10 +177,6 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/queue.rs", include_bytes!("../src/queue.rs")),
     ("src/runtime.rs", include_bytes!("../src/runtime.rs")),
     (
-        "src/runtime/follow.rs",
-        include_bytes!("../src/runtime/follow.rs"),
-    ),
-    (
         "src/runtime/owner.rs",
         include_bytes!("../src/runtime/owner.rs"),
     ),
@@ -214,7 +210,6 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         "src/serve/socket.rs",
         include_bytes!("../src/serve/socket.rs"),
     ),
-    ("src/serve/hub.rs", include_bytes!("../src/serve/hub.rs")),
     (
         "src/serve/startup.html",
         include_bytes!("../src/serve/startup.html"),
@@ -223,6 +218,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     (
         "src/session/follow.rs",
         include_bytes!("../src/session/follow.rs"),
+    ),
+    (
+        "src/session/live.rs",
+        include_bytes!("../src/session/live.rs"),
     ),
     (
         "src/session/spending.rs",

@@ -7,10 +7,14 @@ mod follow;
 mod history;
 mod id;
 mod list;
+mod live;
 mod spending;
 mod trace;
 
 pub use follow::{Appended, Follow, Tail};
+pub use live::{
+    Chunk, Disposition, Kind, Level, Line, Live, Phase, Reader, LIVE_BYTES, LIVE_LINES,
+};
 
 pub use history::{
     Attempt, Child, Entry, Failure, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT,
@@ -100,6 +104,9 @@ impl Session {
             Err(error) => return Err(error),
         };
         let session = Self::lock(dir, created)?;
+        // Under the lock, no turn is writing: the live files left here are
+        // ones no reader will see finish.
+        live::sweep(&session.dir);
         // A crash between making the log and writing its first line leaves
         // it empty: under the lock, that is still a new session.
         let empty = session.log.metadata()?.len() == 0;
@@ -369,6 +376,45 @@ pub fn fresh(sessions: &Path) -> Result<PathBuf> {
 /// Open the log to read it, without a lock: a turn may be writing it.
 fn reader(path: &Path) -> Result<File> {
     Directory::open(path)?.file(LOG, Open::Read)
+}
+/// The records of `path` whose lines lie in `start..end`, each with the log
+/// length it ends at, as following pairs them. A line `start` cut in two is
+/// dropped, so a read backwards continues where the last one began, and a line
+/// `end` cut in two is left for the read that covers it.
+pub fn range(path: &Path, start: u64, end: u64) -> Result<Vec<(u64, Record)>> {
+    let mut log = reader(path)?;
+    let len = log.metadata()?.len();
+    let end = end.min(len);
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let aligned = match start {
+        0 => true,
+        _ => {
+            let mut before = [0u8; 1];
+            log.seek(SeekFrom::Start(start - 1))?;
+            log.read_exact(&mut before)?;
+            before[0] == b'\n'
+        }
+    };
+    let mut buffer = vec![0u8; usize::try_from(end - start).unwrap_or(0)];
+    log.seek(SeekFrom::Start(start))?;
+    log.read_exact(&mut buffer)?;
+    let mut records = Vec::new();
+    let mut at = start;
+    for (index, line) in buffer.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        at += line.len() as u64;
+        if index == 0 && !aligned {
+            continue;
+        }
+        if let Ok(record) = json::parse(line) {
+            records.push((at, record));
+        }
+    }
+    Ok(records)
 }
 /// Validated, read-only snapshot, with the tail of records to show. Never
 /// creates or repairs a session.

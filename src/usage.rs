@@ -107,6 +107,13 @@ impl Usage {
         }
         Some(total / 1_000_000.0)
     }
+    /// Whether the reported cost is a price: a provider's zero against
+    /// non-zero tokens is a hole in its accounting, not a free request.
+    pub fn reports_cost(&self) -> bool {
+        self.cost_usd.is_some_and(|cost| {
+            cost != 0.0 || self.prompt_tokens + self.completion_tokens == 0
+        })
+    }
     /// A nonsensical reported cost is discarded, not propagated or guessed.
     /// Cache counts that exceed the prompt total are dropped as inconsistent,
     /// and so is a reasoning count that exceeds the output.
@@ -218,7 +225,7 @@ impl Speed {
     }
 }
 /// Recorded token totals, not a bill. A missing usage record makes cost unknown.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UsageTotal {
     pub prompt: u64,
     pub completion: u64,
@@ -278,7 +285,14 @@ impl UsageTotal {
         };
         let sane = |cost: &f64| cost.is_finite() && (0.0..=1_000_000.0).contains(cost);
         let estimate = estimate.filter(sane).map(|cost| (cost, true));
-        match usage.cost_usd.map(|cost| (cost, false)).or(estimate) {
+        // A reported zero against non-zero tokens prices nothing: the
+        // estimate recorded with the response takes its place, so the total
+        // never reads `$0.00` for a request that spent tokens.
+        let reported = usage
+            .cost_usd
+            .filter(|_| usage.reports_cost())
+            .map(|cost| (cost, false));
+        match reported.or(estimate) {
             Some((cost, estimated)) => {
                 self.cost_usd += cost;
                 self.priced = true;
@@ -692,6 +706,43 @@ mod tests {
         let mut total = UsageTotal::default();
         total.add(Some(usage(None)), None);
         assert_eq!(total.cost(), None);
+    }
+
+    #[test]
+    fn a_zero_cost_against_real_tokens_takes_the_recorded_estimate() {
+        let usage = |prompt: u64, cost_usd| Usage {
+            prompt_tokens: prompt,
+            completion_tokens: 40,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: None,
+            cost_usd,
+        };
+        // The provider accounts for the request with a zero: the estimate
+        // recorded with it is the price, and the total says so.
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(1_000, Some(0.0))), Some(0.0004));
+        assert_eq!(total.cost().as_deref(), Some("~$0.0004"));
+        // With no rates to fall back on, a zero is no price at all, never a
+        // free request.
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(1_000, Some(0.0))), None);
+        assert_eq!(total.cost(), None);
+        // Nothing spent and nothing charged is the provider's own `$0.00`.
+        let mut total = UsageTotal::default();
+        total.add(
+            Some(Usage {
+                completion_tokens: 0,
+                ..usage(0, Some(0.0))
+            }),
+            Some(0.0004),
+        );
+        assert_eq!(total.cost().as_deref(), Some("$0.00"));
+        // A real price above zero is untouched by the estimate beside it.
+        let mut total = UsageTotal::default();
+        total.add(Some(usage(1_000, Some(0.5))), Some(9.0));
+        assert_eq!(total.cost().as_deref(), Some("$0.50"));
     }
 
     #[test]

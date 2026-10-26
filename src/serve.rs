@@ -4,7 +4,6 @@
 //! terminal. Loopback TCP requires a per-start private-file capability;
 //! external authenticated HTTPS ingress uses the private Unix backend.
 mod http;
-mod hub;
 mod local;
 mod socket;
 
@@ -16,14 +15,13 @@ use crate::{
     error::{Error, Result},
     file, json,
     policy::Approval,
-    runtime::{Client, Question, Receipt, Returned},
-    session::{self, Appended, Entry, Record, Settings},
+    runtime::{Client, Failure, Question, Receipt, Returned},
+    session::{self, Entry, Record, Settings},
     turn::{self, Event, Task},
     ui::command::{self, Command},
     wire::Effort,
 };
 use http::Stream;
-use hub::Hub;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +30,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 /// The port `serve` listens on without `--port`.
@@ -40,6 +39,16 @@ pub const PORT: u16 = 8790;
 const SESSION_LIMIT: usize = 64;
 /// Bytes of one artifact served; the rest is not shown.
 const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
+/// Transient notes one view keeps for the clients that read after them.
+const NOTE_COUNT: usize = 64;
+/// Warnings one view keeps: the authority's own memory, bounded the same way.
+const WARNING_COUNT: usize = 256;
+/// How long a stream waits before it looks at the session's files again. The
+/// live file has no one to tell a reader that a line was written.
+const STREAM_WAIT: Duration = Duration::from_millis(40);
+/// How many such waits pass with nothing to say before the stream says it is
+/// there, so nothing in between takes it for gone.
+const STREAM_PING: usize = 25;
 /// The client: one file, no build step, served as it is.
 const CLIENT: &str = include_str!("serve/client.html");
 
@@ -430,10 +439,6 @@ fn selected(path: &str) -> Result<(&str, &str)> {
     Ok((id, action))
 }
 
-struct Recovery {
-    returned: Returned,
-    at: u64,
-}
 /// Everything the routes share. One lock: a turn is one at a time, and what
 /// it leaves behind is small.
 struct View {
@@ -449,22 +454,40 @@ struct View {
     /// user did not see. Another view's records advance it only as a client
     /// reads them; a write of this server's own, as it makes it.
     seen: Option<u64>,
-    /// The log, as far as this server has read it: what another view of the
-    /// session appends is published from here.
+    /// The log, as far as this server has read it: another view of the
+    /// session's settings are taken from here.
     tail: Option<session::Tail>,
     /// The log could not be read. Noted once; listener ticks retry it.
     lost: bool,
-    /// Transport replay only; the owner controls execution and approvals.
-    hub: Arc<Hub>,
     /// Attached lazily and released when idle without pinned HTTP requests
     /// or streams. Detaching never owns/stops accepted execution.
     client: Option<Client>,
+    /// The approvals the authority holds, whole: every client reads them
+    /// from here, so one that joined late knows what waits.
     pending: BTreeMap<(u64, u64), Question>,
-    /// Runtime-owned until its exact SSE frame is successfully written.
-    /// Retain text independently of bounded replay, including on reload.
-    returned: BTreeMap<u64, Recovery>,
+    /// Warnings the authority published. Memory only, and bounded: a warning
+    /// may echo what the provider said, which no file of the session holds.
+    warnings: Vec<(u64, String)>,
+    /// What one of this server's own `/` commands said, for the clients that
+    /// read after it. A note is transient, so it is bounded and numbered.
+    notes: Vec<(u64, String)>,
+    /// The number of the newest note.
+    said: u64,
+    /// The streams a browser holds open on this view. An input whose origin
+    /// is gone is only claimed while one is reading.
+    streams: usize,
+    /// Messages the bounded replay leaves out of a fresh view.
+    skipped: usize,
+    /// Runtime-owned until the client that received the frame acknowledges
+    /// it; then the authority may forget the text.
+    returned: BTreeMap<u64, Returned>,
     run: Option<u64>,
     busy: bool,
+    /// The run that ended last and what it reported, when the log holds no
+    /// `Done` for it: a refusal or an unwind before the turn began.
+    failure: Option<Failure>,
+    /// The run whose failure this server already reported to its own stderr.
+    failed: Option<u64>,
     clock: Clock,
 }
 impl View {
@@ -478,7 +501,6 @@ impl View {
         name: Option<String>,
         clock: Clock,
     ) -> Result<Self> {
-        let hub = Arc::new(Hub::new()?);
         let mut server = Self {
             cfg,
             config_path: config_path.to_owned(),
@@ -491,12 +513,18 @@ impl View {
             seen: Some(0),
             tail: None,
             lost: false,
-            hub,
             client: None,
             pending: BTreeMap::new(),
+            warnings: Vec::new(),
+            notes: Vec::new(),
+            said: 0,
+            streams: 0,
+            skipped: 0,
             returned: BTreeMap::new(),
             run: None,
             busy: false,
+            failure: None,
+            failed: None,
             clock,
         };
         match session {
@@ -510,13 +538,10 @@ impl View {
                 server.seen = Some(tail.bytes());
                 server.tail = Some(tail);
                 server.path = path.to_owned();
-                server
-                    .hub
-                    .seed(&records, history.skipped, server.seen.unwrap_or(0))?;
-                if history.skipped > 0 {
-                    let count = history.skipped;
-                    server.note(&format!("{count} earlier messages are not shown"))?;
-                }
+                // A client that reads the session again from its start is
+                // told what the bounded replay leaves out.
+                server.skipped = history.skipped;
+                drop(records);
             }
             Some(path) => {
                 server.tail = Some(session::Tail::new(path, 0));
@@ -533,39 +558,16 @@ impl View {
         // Drop without ACK: the runtime re-orphans anything not delivered.
         self.client = None;
         self.returned.clear();
-        self.hub.acknowledged(u64::MAX);
     }
-    fn republish_returned(&mut self) {
+    /// A client took every returned input through `sequence`: the authority
+    /// may forget the text. Only a written frame acknowledges: a link that
+    /// dropped before it was written re-reads it.
+    fn acknowledge_returned(&mut self, through: u64) {
         let Some(client) = &self.client else {
             return;
         };
-        for recovery in self.returned.values_mut() {
-            recovery.at = self
-                .hub
-                .recover(
-                    &client.incarnation,
-                    recovery.returned.sequence,
-                    &recovery.returned.text,
-                )
-                .unwrap_or(u64::MAX);
-        }
-    }
-    fn acknowledge_returned(&mut self) {
-        let Some(client) = &self.client else {
-            return;
-        };
-        let delivered = self.hub.delivered_frame();
-        let through = self
-            .returned
-            .iter()
-            .take_while(|(_, recovery)| recovery.at <= delivered)
-            .map(|(sequence, _)| *sequence)
-            .last();
-        if let Some(through) = through
-            && client.acknowledge(through).is_ok()
-        {
+        if through > 0 && client.acknowledge(through).is_ok() {
             self.returned.retain(|sequence, _| *sequence > through);
-            self.hub.acknowledged(through);
         }
     }
     fn connected(&mut self) -> Result<()> {
@@ -589,44 +591,21 @@ impl View {
         self.busy = false;
         self.applied();
         self.settle()?;
-        self.control()?;
-        Ok(())
-    }
-    fn control(&self) -> Result<()> {
-        if let Some(client) = &self.client {
-            self.hub.push(&Event::Control {
-                incarnation: client.incarnation.clone(),
-                run: self.run,
-                // This follows the corresponding records in the stream. It
-                // is not an observation until that browser receives it.
-                seen: self.hub.log(),
-            })?;
-        }
-        Ok(())
-    }
-    fn approval(&self, question: &Question) -> Result<()> {
-        if let Some(client) = &self.client {
-            self.hub.push(&Event::Approval {
-                incarnation: client.incarnation.clone(),
-                run: question.run,
-                id: question.id,
-                tool_call_id: question.tool_call_id.clone(),
-                call: question.call.clone(),
-                why: question.why.clone(),
-                child: question.child.clone(),
-            })?;
-        }
         Ok(())
     }
     /// The id of the session it serves.
     fn id(&self) -> String {
         session::id(&self.sessions, &self.path)
     }
-    /// Say what a command did, where the client reads it.
-    fn note(&self, content: &str) -> Result<()> {
-        self.hub.push(&Event::Note {
-            content: content.into(),
-        })
+    /// Say what a command did, where a client that reads after it sees it.
+    /// A note is not durable, so it is bounded, and every client holds its
+    /// own place in the ones this server has said.
+    fn note(&mut self, content: &str) {
+        self.said += 1;
+        self.notes.push((self.said, content.into()));
+        while self.notes.len() > NOTE_COUNT {
+            self.notes.remove(0);
+        }
     }
     /// Refuse what only a free session can do: one turn at a time.
     fn idle(&self) -> Result<()> {
@@ -642,11 +621,9 @@ impl View {
         if let Some(tail) = &mut self.tail {
             tail.wrote(range);
         }
-        let _ = self.control();
     }
-    /// Follow idle edits/records outside runtime event delivery and take
-    /// their settings. While busy, the runtime's ordered frames are the
-    /// source of truth; reading ahead would duplicate final messages.
+    /// Take the settings another view of the session recorded. A client
+    /// reads the records themselves; what no file says is here.
     fn follow(&mut self) {
         if self.seen == Some(0) && !self.path.exists() {
             return;
@@ -657,68 +634,38 @@ impl View {
         let Some(tail) = &mut self.tail else {
             return;
         };
-        let appended = match tail.read() {
-            Ok(Some(appended)) => appended,
-            // The log no longer goes on from what was read: read it whole.
-            Ok(None) => return self.reload(),
-            // A failed read is read whole once, then retried on listener
-            // ticks until it reads.
-            Err(_) if self.lost => return,
-            Err(_) => return self.reload(),
+        let settings = match tail.read() {
+            Ok(Some(appended)) => appended.settings,
+            // The log no longer goes on from what this server read, or it
+            // began again: read it whole for the settings. Each client
+            // notices the rewrite itself and reads the session again from
+            // the tail that reading keeps.
+            Ok(None) | Err(_) => return self.reread(),
         };
         self.lost = false;
-        // A frame another view recorded is not this server's to keep: a turn
-        // here sends the session's own frame.
-        let Appended {
-            records, settings, ..
-        } = appended;
-        for (log, record) in records {
-            // One frame per record, at the log length it ends at, so a client
-            // that reads it has read the log that far. A record the hub
-            // cannot hold is still in the log, and read again by a client
-            // that reloads.
-            let _ = self.hub.push_record(&record, log);
-        }
         if let Some(settings) = settings {
             self.take_settings(settings);
         }
-        let _ = self.control();
     }
-    /// Read the log whole again: it no longer goes on from what was read, or
-    /// it began elsewhere. A client reads the session again from the start,
-    /// as the terminal UI shows its records again.
-    fn reload(&mut self) {
+    /// Read the log whole again, for what only it says: the settings another
+    /// view recorded, and the messages a fresh client is told are left out.
+    fn reread(&mut self) {
         let (history, tail) = match session::follow(&self.path, &cancel::CANCELLED) {
             Ok(read) => read,
             Err(_) => {
                 if !self.lost {
                     self.lost = true;
-                    let _ = self.note("the log can no longer be followed");
+                    self.note("the log can no longer be followed");
                 }
                 return;
             }
         };
-        if self.tail.as_ref().is_some_and(|tail| tail.bytes() > 0) {
-            let _ = self.note("the log changed; shown again");
-        }
         self.lost = false;
-        // Following ahead is not delivery. Keep the browser's admission
-        // guard until the complete snapshot is sent; a shortened log has
-        // no valid old boundary at all.
         if self.seen.is_some_and(|seen| seen > tail.bytes()) {
             self.seen = Some(0);
         }
-        let log = tail.bytes();
-        let records: Vec<Record> = history.tail.iter().cloned().collect();
+        self.skipped = history.skipped;
         self.tail = Some(tail);
-        self.hub.clear();
-        let _ = self.hub.push(&Event::Reset);
-        let _ = self.hub.seed(&records, history.skipped, log);
-        self.republish_returned();
-        let _ = self.control();
-        for question in self.pending.values() {
-            let _ = self.approval(question);
-        }
         if let Some(settings) = history.settings {
             self.take_settings(settings);
         }
@@ -744,7 +691,7 @@ impl View {
                 Some(name) => format!("name {name}"),
                 None => "name cleared".into(),
             };
-            let _ = self.note(&note);
+            self.note(&note);
         }
         if settings.profile != self.cfg.name || settings.effort != self.cfg.effort {
             let next = Config::load(&self.config_path, Some(&settings.profile))
@@ -760,12 +707,12 @@ impl View {
                     ];
                     self.cfg = next;
                     for note in notes.into_iter().flatten() {
-                        let _ = self.note(&note);
+                        self.note(&note);
                     }
                 }
                 Err(error) => {
                     let (profile, name) = (&settings.profile, error.name());
-                    let _ = self.note(&format!("profile {profile} not followed: {name}"));
+                    self.note(&format!("profile {profile} not followed: {name}"));
                 }
             }
         }
@@ -784,15 +731,11 @@ impl View {
         client.configure(&self.cfg)?;
         let receipt =
             client.submit_target(&text, Some(target.seen), &target.incarnation, target.run)?;
-        let changed = self.run != Some(receipt.run);
         self.run = Some(receipt.run);
         self.busy = true;
-        if changed {
-            self.control()?;
-        }
         if receipt.queued {
             let first = text.lines().next().unwrap_or("");
-            self.note(&format!("queued: {first}"))?;
+            self.note(&format!("queued: {first}"));
         }
         Ok(receipt)
     }
@@ -825,109 +768,70 @@ impl View {
         let receipt = client.start(task, Some(target.seen))?;
         self.run = Some(receipt.run);
         self.busy = true;
-        self.control()?;
         Ok(())
     }
     /// Poll the common authority without retaining an execution owner. Its
     /// callbacks never wait on HTTP clients; SSE keeps this view's replay.
     fn applied(&mut self) {
-        self.acknowledge_returned();
-        if let Some(delivered) = self.hub.delivered() {
-            self.seen = Some(self.seen.unwrap_or(0).max(delivered));
-        }
         let Some(client) = self.client.as_ref() else {
             return;
         };
-        let update = match client.poll_claim(self.hub.subscribed()) {
-            Ok(update) => update,
+        let status = match client.status(self.streams > 0) {
+            Ok(status) => status,
             Err(error) if error.name() == "RuntimeQuestionLimit" => {
                 // Keep exact pending targets until a complete read snapshot
                 // fits. This is not transport loss or an action retry.
                 return;
             }
             Err(_) => {
-                let _ = self.note("RuntimeDisconnected; accepted work may still be running");
-                for question in self.pending.values() {
-                    let _ = self.hub.push(&Event::Resolved { id: question.id });
-                }
+                self.note("RuntimeDisconnected; accepted work may still be running");
                 self.pending.clear();
                 self.busy = false;
                 self.run = None;
                 // Transport loss is not an observed idle authority. Keep
-                // the last actual target until a successful attach/poll.
+                // the last actual target until a successful attach.
                 self.detach();
                 return;
             }
         };
-        if update.resync && self.path.exists() {
-            self.reload();
+        for (sequence, content) in status.warnings {
+            self.warnings.push((sequence, content));
         }
-        for frame in update.events {
-            let read = self.tail.as_ref().map_or(0, session::Tail::bytes);
-            if !frame.after(read) {
-                continue;
-            }
-            match frame.event {
-                Event::Record(record) => {
-                    if let Record::Settings(settings) = &record {
-                        self.take_settings(settings.clone());
-                    }
-                    let _ = match frame.log_end {
-                        Some(end) => self.hub.push_record(&record, end),
-                        None => self.hub.push(&Event::Record(record)),
-                    };
-                    if let (Some(tail), Some(end)) = (&mut self.tail, frame.log_end) {
-                        tail.wrote(tail.bytes()..end);
-                    }
-                }
-                event => {
-                    let _ = self.hub.push(&event);
-                }
-            }
+        while self.warnings.len() > WARNING_COUNT {
+            self.warnings.remove(0);
         }
-        let (resolved, added) = Question::replace(&mut self.pending, update.questions);
-        for question in resolved {
-            let _ = self.hub.push(&Event::Resolved { id: question.id });
+        // The whole pending set every time: a client that joined late reads
+        // what waits, and one that answered elsewhere reads the removal.
+        let (_, _) = Question::replace(&mut self.pending, status.questions);
+        for returned in status.returned {
+            self.returned.insert(returned.sequence, returned);
         }
-        for id in added {
-            let _ = self.approval(&self.pending[&id]);
-        }
-        for returned in update.returned {
-            if self.returned.contains_key(&returned.sequence) {
-                continue;
-            }
-            let incarnation = &self.client.as_ref().expect("successful poll").incarnation;
-            if let Ok(at) = self
-                .hub
-                .recover(incarnation, returned.sequence, &returned.text)
-            {
-                self.returned
-                    .insert(returned.sequence, Recovery { returned, at });
-            }
-        }
-        self.run = update.busy;
+        self.run = status.busy;
         self.busy = self.run.is_some();
-        for finished in update.finished {
-            if let Some(record) = finished.done_record() {
-                // Follow unseen records before this transient disposition.
-                self.follow();
-                let _ = self.hub.finish(&record);
-            }
-            if let Some(error) = finished.error {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "lh: turn failed: {}",
-                    crate::text::escape(&error, &[])
-                );
+        self.failure = status.failure;
+        if let Some(failure) = &self.failure
+            && self.failed != Some(failure.run)
+        {
+            // The one thing no file of the session may hold: the words a
+            // refusal or an unwind carried.
+            self.failed = Some(failure.run);
+            match &failure.error {
+                Some(error) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "lh: turn failed: {}",
+                        crate::text::escape(error, &[])
+                    );
+                }
+                None => {
+                    let _ = writeln!(std::io::stderr(), "lh: turn failed");
+                }
             }
         }
-        // The run may be unchanged while its log grows. Every batch of
-        // delivered records must carry the exact revision it accounts for.
-        let _ = self.control();
         if !self.busy
             && let Err(error) = self.settle()
         {
-            let _ = self.note(&format!("{} not recorded", error.name()));
+            self.note(&format!("{} not recorded", error.name()));
         }
     }
     /// Run a `/` command; true when the client must read the session again.
@@ -972,11 +876,6 @@ impl View {
             None,
             &cancel::CANCELLED,
         )?;
-        if !written.is_empty() {
-            let _ = self
-                .hub
-                .push_record(&Record::Settings(settings.clone()), written.end);
-        }
         self.settled = Some(settings);
         self.wrote(written);
         Ok(())
@@ -999,10 +898,11 @@ impl View {
             self.settled = Some(settings);
             self.cfg = cfg;
             let effort = self.cfg.effort.unwrap_or(Effort::Default);
-            return self.note(&format!(
+            self.note(&format!(
                 "effort {}; applies after accepted work",
                 effort.label()
             ));
+            return Ok(());
         }
         let change = if self.path.exists() {
             let mut session = session::Session::existing(&self.path)?;
@@ -1018,15 +918,10 @@ impl View {
                 effort: cfg.effort,
             };
             if session.history.settings.as_ref() != Some(&settings) {
-                let record = Record::Settings(settings);
-                session.append(record.clone())?;
-                self.hub.push_record(&record, session.bytes())?;
+                session.append(Record::Settings(settings))?;
             }
             let frame = turn::frame(&cfg, &session.history.messages);
-            if session.frame(frame.clone())? {
-                self.hub
-                    .push_record(&Record::Frame(frame), session.bytes())?;
-            }
+            session.frame(frame)?;
             self.wrote(start..session.bytes());
             self.settled = session.history.settings.clone();
             change
@@ -1040,6 +935,7 @@ impl View {
             Some(change) => self.note(&format!("{label}; {change}")),
             None => self.note(&label),
         }
+        Ok(())
     }
     /// Drop the last `count` prompts, as `/rewind` does. The terminal UI then
     /// edits the first one in `$EDITOR`; the client sends it again instead.
@@ -1065,12 +961,13 @@ impl View {
         let entries = (0..index).map(Entry::Keep).collect();
         let (_, written) = session::edit(&self.path, messages, entries, &cancel::CANCELLED)?;
         self.wrote(written);
-        self.note(&format!("dropped {}: {first}", prompts(count)))
+        self.note(&format!("dropped {}: {first}", prompts(count)));
+        Ok(())
     }
 }
 /// `/help`: the grammar, as the terminal UI shows it.
 fn help(serve: &mut View, _: Option<String>) -> Result<bool> {
-    serve.note(command::HELP)?;
+    serve.note(command::HELP);
     Ok(false)
 }
 /// `/q` quits the terminal UI. The server stops with Ctrl-C in its terminal.
@@ -1097,7 +994,7 @@ fn name(serve: &mut View, name: Option<String>) -> Result<bool> {
     if !serve.busy && !serve.path.exists() {
         serve.detach();
     }
-    serve.note(&note)?;
+    serve.note(&note);
     Ok(true)
 }
 /// The browser cannot select a profile; choose it when starting the server.
@@ -1462,25 +1359,454 @@ fn route(
 /// `GET /events`: the events after `from`, then the ones that come. The
 /// stream ends with the connection; a client that reconnects sends the id of
 /// the last event it read.
+/// Where one browser connection has read the session: the runtime that wrote
+/// it, the log's length, and how far into the live file of the run it read.
+/// It is the stream's id and the `?from=` a reconnecting page sends back, and
+/// nothing else: a client reads the session itself, at no cost to anyone.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Cursor {
+    incarnation: String,
+    log: u64,
+    run: u64,
+    live: u64,
+}
+impl Cursor {
+    /// `None` and "0" open the stream afresh; anything else must be exactly
+    /// what this server writes, so a stale or a forged cursor is refused
+    /// rather than served as another place in the session.
+    fn parse(value: Option<&str>) -> Result<Self> {
+        let Some(value) = value.filter(|value| !value.is_empty() && *value != "0") else {
+            return Ok(Self::default());
+        };
+        let mut parts = value.split(':');
+        let (Some(incarnation), Some(log), Some(run), Some(live), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(Error::new("InvalidArgument"));
+        };
+        let number = |text: &str| -> Result<u64> {
+            if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::new("InvalidArgument"));
+            }
+            text.parse().map_err(|_| Error::new("InvalidArgument"))
+        };
+        if incarnation.len() != 43
+            || !incarnation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(Error::new("InvalidArgument"));
+        }
+        Ok(Self {
+            incarnation: incarnation.into(),
+            log: number(log)?,
+            run: number(run)?,
+            live: number(live)?,
+        })
+    }
+    fn id(&self) -> String {
+        format!("{}:{}:{}:{}", self.incarnation, self.log, self.run, self.live)
+    }
+}
+/// One SSE frame: the event, and the cursor that resumes after it. A frame
+/// without one is part of a snapshot: a client that breaks off inside one
+/// reconnects at the cursor it had and reads the session again.
+fn frame(id: Option<&str>, event: &Event) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(id) = id {
+        bytes.extend_from_slice(format!("id: {id}\n").as_bytes());
+    }
+    bytes.extend_from_slice(b"data: ");
+    bytes.extend_from_slice(&serde_json::to_vec(event)?);
+    bytes.extend_from_slice(b"\n\n");
+    Ok(bytes)
+}
+/// One browser that holds the view open. A stream is what makes the view a
+/// live recipient, and what keeps the listener from detaching while it reads.
+struct Pinned(Arc<Mutex<View>>);
+impl Pinned {
+    fn hold(serve: &Arc<Mutex<View>>) -> Self {
+        serve
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .streams += 1;
+        Self(serve.clone())
+    }
+}
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        let mut view = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        view.streams = view.streams.saturating_sub(1);
+    }
+}
+/// The log's records through `end`, or to its end, each frame carrying the
+/// cursor that resumes after it. `None` when the log no longer goes on from
+/// what this client read.
+fn records(
+    tail: &mut session::Tail,
+    end: Option<u64>,
+    cursor: &mut Cursor,
+    seen: &mut Option<u64>,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<Option<Option<Settings>>> {
+    let appended = match end {
+        // The records before a line are the ones already read.
+        Some(end) if end <= tail.bytes() => return Ok(Some(None)),
+        Some(end) => tail.read_through(end)?,
+        None => tail.read()?,
+    };
+    let Some(appended) = appended else {
+        return Ok(None);
+    };
+    for (end, record) in appended.records {
+        cursor.log = end;
+        *seen = Some(seen.unwrap_or(0).max(end));
+        out.push(frame(Some(&cursor.id()), &Event::Record(record))?);
+    }
+    Ok(Some(appended.settings))
+}
+/// One browser connection's own reading of the session: its place in the log,
+/// its live file, and what it has already been told. Nothing here is shared,
+/// so two devices each continue from where each of them stopped.
+struct Reading {
+    cursor: Cursor,
+    tail: Option<session::Tail>,
+    live: Option<session::Reader>,
+    /// The live file this reader has open, which the next run replaces.
+    file: Option<String>,
+    questions: BTreeMap<(u64, u64), Question>,
+    warned: u64,
+    said: u64,
+    returned: u64,
+    control: Option<(String, Option<u64>)>,
+    /// The run whose failure this connection has been told about.
+    failed: Option<u64>,
+    /// The run whose live file this connection read to its end.
+    ended: Option<u64>,
+    /// Inputs whose frame was built, and the one whose write is confirmed.
+    ack: Option<u64>,
+    done: Option<u64>,
+}
+impl Reading {
+    fn new(cursor: Cursor) -> Self {
+        Self {
+            cursor,
+            tail: None,
+            live: None,
+            file: None,
+            questions: BTreeMap::new(),
+            warned: 0,
+            said: 0,
+            returned: 0,
+            control: None,
+            failed: None,
+            ended: None,
+            ack: None,
+            done: None,
+        }
+    }
+    /// The frames just built reached the client: the inputs they carried may
+    /// be acknowledged now, and not before.
+    fn written(&mut self) {
+        if self.ack.is_some() {
+            self.done = self.ack.take();
+        }
+    }
+}
+impl View {
+    /// What one browser connection reads next: the session again from its
+    /// bounded tail, or the records and live lines it has not read, and then
+    /// the little that no file of the session holds. Each frame carries the
+    /// cursor that resumes after it.
+    fn reading(&mut self, reading: &mut Reading) -> Result<Vec<Vec<u8>>> {
+        if let Some(through) = reading.done.take() {
+            self.acknowledge_returned(through);
+        }
+        let Some(incarnation) = self.client.as_ref().map(|client| client.incarnation.clone()) else {
+            return Ok(Vec::new());
+        };
+        // A page that opens the stream afresh has nothing to clear. Another
+        // runtime wrote what this client read: the log is the same file, but
+        // the live file of a run is not, so only that part starts over.
+        // The authority and run this client may control, before the records
+        // that belong to it: an admission is not a thing the log holds.
+        let now = (incarnation.clone(), self.run);
+        let mut out = Vec::new();
+        if reading.control.is_some() && reading.control.as_ref() != Some(&now) {
+            out.push(frame(
+                Some(&reading.cursor.id()),
+                &Event::Control {
+                    incarnation: incarnation.clone(),
+                    run: self.run,
+                    seen: reading.cursor.log,
+                },
+            )?);
+        }
+        if reading.cursor.incarnation.is_empty() || reading.cursor.log == 0 {
+            out.extend(self.snapshot(reading, &incarnation, false)?);
+            // A client that joins mid-turn reads the session's tail and then
+            // the part of the reply the turn has not recorded yet.
+            out.extend(self.advance(reading, &incarnation)?);
+        } else {
+            // Another runtime wrote what this client read: the log is the
+            // same file, but the live file of a run is not, so only that
+            // part starts over.
+            reading.cursor.incarnation = incarnation.clone();
+            out.extend(self.advance(reading, &incarnation)?);
+        }
+        // The approvals this client has not been told about, then the ones
+        // that went away: a browser shows a call and its resolution by id.
+        let (resolved, added) = Question::replace(
+            &mut reading.questions,
+            self.pending.values().cloned().collect(),
+        );
+        for question in resolved {
+            out.push(frame(None, &Event::Resolved { id: question.id })?);
+        }
+        for key in added {
+            let question = self.pending[&key].clone();
+            out.push(frame(
+                None,
+                &Event::Approval {
+                    incarnation: incarnation.clone(),
+                    run: question.run,
+                    id: question.id,
+                    tool_call_id: question.tool_call_id,
+                    call: question.call,
+                    why: question.why,
+                    child: question.child,
+                },
+            )?);
+        }
+        // A refusal or an unwind before the turn's first record wrote no
+        // `Done`, so the log cannot say how it ended: this is the only way
+        // the client learns it, and only for the run it names.
+        if let Some(failure) = &self.failure
+            && !failure.recorded
+            && reading.failed != Some(failure.run)
+        {
+            reading.failed = Some(failure.run);
+            out.push(frame(
+                None,
+                &Event::Record(Record::Done {
+                    outcome: failure.outcome,
+                    error: failure.error.clone(),
+                    detail: None,
+                    at: None,
+                    ms: 0,
+                    at_ms: None,
+                }),
+            )?);
+        }
+        for (sequence, content) in &self.warnings {
+            if *sequence > reading.warned {
+                reading.warned = *sequence;
+                out.push(frame(None, &Event::Warning { content: content.clone() })?);
+            }
+        }
+        for (sequence, content) in &self.notes {
+            if *sequence > reading.said {
+                reading.said = *sequence;
+                out.push(frame(None, &Event::Note { content: content.clone() })?);
+            }
+        }
+        for (sequence, returned) in &self.returned {
+            if *sequence > reading.returned {
+                reading.returned = *sequence;
+                reading.ack = Some(*sequence);
+                out.push(frame(
+                    None,
+                    &Event::Returned {
+                        incarnation: incarnation.clone(),
+                        sequence: *sequence,
+                        text: returned.text.clone(),
+                    },
+                )?);
+            }
+        }
+        // The exact authority and run this client may control, at the log
+        // length it has now read: never a permission grant.
+        if reading.control.as_ref() != Some(&now) || !out.is_empty() {
+            reading.control = Some(now);
+            out.push(frame(
+                Some(&reading.cursor.id()),
+                &Event::Control {
+                    incarnation,
+                    run: self.run,
+                    seen: reading.cursor.log,
+                },
+            )?);
+        }
+        Ok(out)
+    }
+    /// The records and the live lines this connection has not read. A log
+    /// that no longer goes on from what it read sends it back to the bounded
+    /// tail, and the frames before that point are dropped with it.
+    fn advance(&mut self, reading: &mut Reading, incarnation: &str) -> Result<Vec<Vec<u8>>> {
+        if reading.tail.is_none() {
+            reading.tail = Some(session::Tail::new(&self.path, reading.cursor.log));
+        }
+        let mut tail = reading.tail.take().expect("a tail");
+        let mut out = Vec::new();
+        // The live file of the run the authority holds: what a turn reports
+        // while it runs, which the log only holds once it ends. Each line
+        // stands after the log its `at` names, so the two files read as one
+        // order.
+        let run = match (self.run, reading.file.is_some()) {
+            (Some(run), _) if reading.ended != Some(run) => Some(run),
+            // The run ended since the last read: what it wrote last is still
+            // its own, up to the line that closes it.
+            (None, true) => Some(reading.cursor.run),
+            _ => None,
+        };
+        if let Some(run) = run {
+            let name = format!("live-{incarnation}-{run}.jsonl");
+            if reading.file.as_deref() != Some(name.as_str()) {
+                reading.file = Some(name.clone());
+                reading.live = None;
+                reading.cursor.run = run;
+                reading.cursor.live = 0;
+            }
+            if reading.live.is_none()
+                && let Some(dir) = file::missing(file::Directory::open(&self.path))?
+            {
+                reading.live = session::Reader::open(&dir, &name)?;
+            }
+            if let Some(mut live) = reading.live.take() {
+                for (offset, line) in live.read()?.unwrap_or_default() {
+                    match records(
+                        &mut tail,
+                        Some(line.at),
+                        &mut reading.cursor,
+                        &mut self.seen,
+                        &mut out,
+                    )? {
+                        Some(settings) => {
+                            if let Some(settings) = settings {
+                                self.take_settings(settings);
+                            }
+                        }
+                        None => {
+                            reading.live = Some(live);
+                            return self.snapshot(reading, incarnation, true);
+                        }
+                    }
+                    reading.cursor.live = offset;
+                    if line.kind.ends() {
+                        // The turn closed this file: the next run opens one.
+                        reading.live = None;
+                        reading.file = None;
+                        reading.ended = Some(run);
+                    }
+                    if line.run != run {
+                        continue;
+                    }
+                    if let Some(event) = turn::event(&line.kind, incarnation, run) {
+                        out.push(frame(Some(&reading.cursor.id()), &event)?);
+                    }
+                }
+                if reading.file.is_some() {
+                    reading.live = Some(live);
+                }
+            }
+        }
+        match records(
+            &mut tail,
+            None,
+            &mut reading.cursor,
+            &mut self.seen,
+            &mut out,
+        )? {
+            Some(settings) => {
+                reading.tail = Some(tail);
+                if let Some(settings) = settings {
+                    self.take_settings(settings);
+                }
+            }
+            // The log no longer goes on from what this client read, or a
+            // session that has not begun: the reading starts over.
+            None if tail.bytes() == 0 && reading.cursor.log == 0 => {
+                reading.tail = Some(tail);
+                return Ok(Vec::new());
+            }
+            None => return self.snapshot(reading, incarnation, true),
+        }
+        Ok(out)
+    }
+    /// Read the session again from the bounded tail a fresh view keeps: a
+    /// client with no cursor, one this server did not write, and one whose
+    /// log no longer goes on from what it had read. `reset` replaces what the
+    /// client showed, so only a client that had a place is told to.
+    fn snapshot(
+        &mut self,
+        reading: &mut Reading,
+        incarnation: &str,
+        reset: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        reading.cursor = Cursor {
+            incarnation: incarnation.into(),
+            ..Cursor::default()
+        };
+        reading.live = None;
+        reading.file = None;
+        if reset {
+            // What this connection was told is replaced with the session.
+            reading.questions.clear();
+            reading.control = None;
+            reading.ack = None;
+            reading.returned = 0;
+            reading.said = self.said;
+            reading.warned = self.warnings.last().map_or(0, |(sequence, _)| *sequence);
+        }
+        let (history, tail) = match session::follow(&self.path, &cancel::CANCELLED) {
+            Ok(read) => read,
+            Err(error) if error.name() == "FileNotFound" => {
+                // A session that has not begun has nothing to show yet.
+                reading.tail = Some(session::Tail::new(&self.path, 0));
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let log = tail.bytes();
+        reading.cursor.log = log;
+        reading.tail = Some(session::Tail::new(&self.path, log));
+        self.seen = Some(self.seen.unwrap_or(0).max(log));
+        self.skipped = history.skipped;
+        let mut out = Vec::new();
+        if reset {
+            out.push(frame(None, &Event::Reset)?);
+        }
+        if self.skipped > 0 {
+            out.push(frame(
+                None,
+                &Event::Note {
+                    content: format!("{} earlier messages are not shown", self.skipped),
+                },
+            )?);
+        }
+        for record in history.tail {
+            out.push(frame(None, &Event::Record(record))?);
+        }
+        Ok(out)
+    }
+}
 fn events(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream) -> Result<()> {
     // A client that reconnects itself sends the id of the last event it
-    // read; one that opens the stream afresh says where from.
-    let (hub, _subscription) = {
-        let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
-        let subscription = view.hub.subscribe();
-        view.connected()?;
-        view.applied();
-        (view.hub.clone(), subscription)
-    };
-    let from = match request
-        .header("last-event-id")
-        .or_else(|| request.query("from"))
-    {
-        Some(value) => hub.cursor(value)?,
-        None => 0,
-    };
+    // read; one that opens the stream afresh says where from, or nowhere.
+    let mut reading = Reading::new(Cursor::parse(
+        request
+            .header("last-event-id")
+            .or_else(|| request.query("from")),
+    )?);
+    let _pinned = Pinned::hold(serve);
     http::events(stream)?;
-    let mut at = from;
+    // A stream waits on real time, not on the session's clock: nothing tells
+    // it that a line was written.
+    let polling = Clock::default();
     let mut idle = 0;
     while cancel::check(&cancel::CANCELLED).is_ok() {
         // A client that went away holds no connection and has seen nothing
@@ -1488,30 +1814,33 @@ fn events(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream
         if http::gone(stream) {
             break;
         }
-        let frames = hub.read(at, hub::WAIT);
-        match frames.is_empty() {
+        let frames = {
+            let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
+            view.connected()?;
+            view.reading(&mut reading)?
+        };
+        if frames.is_empty() {
             // Nothing to say, and nothing said for a while: the client must
             // know lh is there.
-            true => {
-                idle += 1;
-                if idle >= hub::PING {
-                    idle = 0;
-                    stream.write_all(b": ping\n\n")?;
-                }
-            }
-            false => {
+            idle += 1;
+            if idle >= STREAM_PING {
                 idle = 0;
-                for (end, bytes) in frames {
-                    stream.write_all(&bytes)?;
-                    at = end;
-                }
-                // Sent, so a client that reads its stream has read the log
-                // that far; one that never reads it has not.
-                stream.flush()?;
-                hub.sent(at);
+                stream.write_all(b": ping\n\n")?;
             }
+            if polling.sleep(&cancel::CANCELLED, STREAM_WAIT).is_err() {
+                break;
+            }
+            continue;
         }
+        idle = 0;
+        for frame in frames {
+            stream.write_all(&frame)?;
+        }
+        // Written, so a client that reads its stream has read the log that
+        // far, and the inputs it was sent are delivered; one that never
+        // reads it has done neither.
         stream.flush()?;
+        reading.written();
     }
     Ok(())
 }
@@ -2129,20 +2458,51 @@ mod tests {
             thread::yield_now();
         }
     }
-    fn hub_events(hub: &Hub, from: u64) -> Vec<Value> {
-        hub.read(from, Duration::ZERO)
+    /// The frames one browser connection reads, decoded.
+    fn read(state: &mut View, reading: &mut Reading) -> Vec<Value> {
+        state
+            .reading(reading)
+            .unwrap()
             .iter()
-            .map(|(_, bytes)| {
-                let frame = std::str::from_utf8(bytes).unwrap();
+            .map(|frame| {
+                let frame = std::str::from_utf8(frame).unwrap();
                 serde_json::from_str(
                     frame
                         .lines()
                         .find_map(|line| line.strip_prefix("data: "))
-                        .unwrap(),
+                        .expect("every frame carries its event"),
                 )
                 .unwrap()
             })
             .collect()
+    }
+    /// A connection that has read nothing yet.
+    fn fresh() -> Reading {
+        Reading::new(Cursor::default())
+    }
+    /// A browser that holds the view open: it is a live recipient, and the
+    /// listener does not detach it.
+    fn watch(view: &SharedView) -> Pinned {
+        Pinned::hold(view)
+    }
+    /// The settings two views of one session record are taken from the log.
+    fn current(state: &mut View) -> Vec<Value> {
+        state.connected().unwrap();
+        catch_up(state)
+    }
+    /// Everything a browser that just opened the stream reads, writing each
+    /// batch as a real one does.
+    fn catch_up(state: &mut View) -> Vec<Value> {
+        let mut reading = fresh();
+        let mut out = Vec::new();
+        loop {
+            let batch = read(state, &mut reading);
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch);
+            reading.written();
+        }
     }
     /// An origin loses an input to the strict log guard, then detaches.
     /// The passive browser stays attached but has no receiving SSE stream.
@@ -2579,7 +2939,7 @@ mod tests {
     }
 
     #[test]
-    fn evicting_an_adapter_preserves_work_and_reopening_resets_its_replay_generation() {
+    fn evicting_an_adapter_preserves_work_and_reopening_rereads_the_session() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(0, "pending", "touch never")])))),
@@ -2593,19 +2953,7 @@ mod tests {
             Task::Prompt("survive eviction".into()),
         );
         let question = wait_question(&view);
-        let (path, old_cursor) = {
-            let view = view.lock().unwrap();
-            let frames = view.hub.read(0, Duration::ZERO);
-            let frame = std::str::from_utf8(&frames.last().unwrap().1).unwrap();
-            (
-                view.path.clone(),
-                frame
-                    .lines()
-                    .find_map(|line| line.strip_prefix("id: "))
-                    .unwrap()
-                    .to_owned(),
-            )
-        };
+        let path = view.lock().unwrap().path.clone();
         drop(view);
         for _ in 0..VIEW_LIMIT {
             server.reserve(None).unwrap();
@@ -2618,10 +2966,12 @@ mod tests {
             view.connected().unwrap();
             view.applied();
             assert_eq!(view.pending.len(), 1);
-            let reset = view
-                .hub
-                .read(view.hub.cursor(&old_cursor).unwrap(), Duration::ZERO);
-            assert!(String::from_utf8_lossy(&reset[0].1).contains("\"type\":\"reset\""));
+            let events = catch_up(&mut view);
+            assert_eq!(asked(&events), ["survive eviction"]);
+            assert!(
+                events.iter().any(|event| event["type"] == "approval"),
+                "a view that joined late is not told what waits: {events:?}"
+            );
         }
         assert_eq!(
             exchange(
@@ -2948,8 +3298,7 @@ mod tests {
             // request must still carry its own older, explicitly idle cutoff.
             {
                 let mut state = view.lock().unwrap();
-                let frames = state.hub.read(0, Duration::ZERO);
-                state.hub.sent(frames.last().unwrap().0);
+                let _ = current(&mut state);
                 state.applied();
                 assert!(state.seen.unwrap() > idle["seen"].as_u64().unwrap());
             }
@@ -3012,7 +3361,8 @@ mod tests {
         for _ in 0..3 {
             view.lock().unwrap().applied();
         }
-        assert!(!view.lock().unwrap().hub.subscribed());
+        // No browser reads this view, so it claims nothing and acknowledged
+        // nothing: the text is still recoverable by another view, whole.
         assert!(view.lock().unwrap().returned.is_empty());
         assert_eq!(wait_returned(&observer).text, text);
     }
@@ -3025,21 +3375,13 @@ mod tests {
         let view = server.view(&id).unwrap();
         let text = "returned first line\nreturned second line";
         let observer = orphan_input(&view, text);
-        let subscription = view.lock().unwrap().hub.subscribe();
+        let watching = watch(&view);
         wait_recovery(&view);
         assert_eq!(
-            view.lock()
-                .unwrap()
-                .returned
-                .values()
-                .next()
-                .unwrap()
-                .returned
-                .text,
+            view.lock().unwrap().returned.values().next().unwrap().text,
             text
         );
-        assert_eq!(view.lock().unwrap().hub.delivered_frame(), 0);
-        drop(subscription);
+        drop(watching);
         drop(view);
         for _ in 0..VIEW_LIMIT {
             server.reserve(None).unwrap();
@@ -3049,62 +3391,43 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_delivery_reload_republishes_returns_and_only_a_complete_write_acknowledges_them() {
-        use std::os::unix::net::UnixStream;
+    fn only_a_written_frame_acknowledges_a_returned_input() {
         let tmp = tempdir();
         let server = entry(tmp.path(), "http://127.0.0.1:1");
         let view = server.view(&server.initial).unwrap();
         let text = "all returned text\nincluding the next line";
         let observer = orphan_input(&view, text);
-        let subscription = view.lock().unwrap().hub.subscribe();
+        let watching = watch(&view);
         wait_recovery(&view);
         let mut state = view.lock().unwrap();
-        let old = state.returned.values().next().unwrap().at;
-        state.reload();
-        let new = state.returned.values().next().unwrap().at;
-        assert!(new > old);
-        let snapshot = hub_events(&state.hub, u64::MAX);
+        let mut reading = fresh();
+        let mut events = Vec::new();
+        loop {
+            let batch = read(&mut state, &mut reading);
+            if batch.is_empty() {
+                break;
+            }
+            events.extend(batch);
+        }
         assert_eq!(
-            snapshot
+            events
                 .iter()
                 .find(|event| event["type"] == "returned")
                 .unwrap()["text"],
             text
         );
-        // A write completing an obsolete pre-clear batch cannot acknowledge
-        // the newly published frame. Neither can writing only its prefix.
-        state.hub.sent(old);
-        state.applied();
-        assert_eq!(state.returned.len(), 1);
-        state.hub.sent(new - 1);
-        state.applied();
+        // Built is not written, and neither one acknowledges. The adapter
+        // still owns the recovery until a client actually took it.
         assert_eq!(state.returned.len(), 1);
         assert!(
             observer.poll().unwrap().returned.is_empty(),
             "the adapter still owns recovery"
         );
-        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
-        let frames = state.hub.read(u64::MAX, Duration::ZERO);
-        let mut written = Vec::new();
-        let end = frames.last().unwrap().0;
-        for (_, bytes) in frames {
-            sender.write_all(&bytes).unwrap();
-            written.extend(bytes);
-        }
-        sender.flush().unwrap();
-        state.hub.sent(end);
-        let mut received = vec![0; written.len()];
-        receiver.read_exact(&mut received).unwrap();
-        assert_eq!(received, written);
-        assert!(
-            String::from_utf8(received)
-                .unwrap()
-                .contains("including the next line")
-        );
-        state.applied();
+        reading.written();
+        let _ = read(&mut state, &mut reading);
         assert!(state.returned.is_empty());
         drop(state);
-        drop(subscription);
+        drop(watching);
         view.lock().unwrap().detach();
         assert!(
             observer.poll().unwrap().returned.is_empty(),
@@ -3374,9 +3697,13 @@ mod tests {
                 .bytes(),
             bytes
         );
-        let frames = serve.hub.read(0, Duration::ZERO);
-        assert!(frames.iter().any(|(_, frame)| String::from_utf8_lossy(frame).contains("unseen terminal prompt")));
-        serve.hub.sent(frames.last().unwrap().0);
+        let events = current(&mut serve);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["message"]["content"] == "unseen terminal prompt"),
+            "{events:?}"
+        );
         serve.applied();
         serve.adopt(next).unwrap();
         assert_eq!(serve.cfg.effort, Some(Effort::Low));
@@ -3466,8 +3793,7 @@ mod tests {
             assert!(Instant::now() < deadline, "first turn did not finish");
             thread::yield_now();
         }
-        let frames = serve.hub.read(0, Duration::ZERO);
-        serve.hub.sent(frames.last().unwrap().0);
+        let _ = current(&mut serve);
         serve.applied();
         let target = observed(&mut serve);
         serve
@@ -3965,23 +4291,43 @@ mod tests {
     #[test]
     fn a_prompt_runs_a_turn_and_the_stream_reports_it() {
         let tmp = tempdir();
-        let peer = Peer::start(vec![response(&chat(None))]);
+        let (ready, reached) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            ready.send(()).unwrap();
+            waiting.recv_timeout(HANG).unwrap();
+            let _ = stream.write_all(&response(&chat(None)));
+        });
         let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
+        let released = std::sync::atomic::AtomicBool::new(false);
         let events = server.events(
             || {
                 let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"hello"}"#));
                 assert_eq!(status, 200);
                 assert_eq!(body["reload"], false);
+                reached.recv_timeout(HANG).unwrap();
             },
-            |_| {},
+            |events| {
+                // The turn is held at the model, so what the stream reports
+                // before the reply is what a client sees while it runs.
+                if events.iter().any(|event| event["type"] == "requested")
+                    && !released.swap(true, Ordering::Relaxed)
+                {
+                    release.send(()).unwrap();
+                }
+            },
             |events| events.iter().any(|event| event["type"] == "done"),
         );
+        assert_eq!(count(&events, "requested"), 1, "{events:?}");
+        assert_eq!(count(&events, "generating"), 1, "{events:?}");
         let text: String = (events.iter())
             .filter(|event| event["type"] == "text")
             .map(|event| event["content"].as_str().unwrap())
             .collect();
-        assert_eq!(text, "finished");
-        let done = events.last().unwrap();
+        assert_eq!(text, "finished", "{events:?}");
+        let done = (events.iter())
+            .find(|event| event["type"] == "done")
+            .expect("a done record");
         assert_eq!(done["outcome"], "completed");
         // The same records the terminal UI keeps, and the listing.
         let log = server.log();
@@ -4419,7 +4765,9 @@ mod tests {
             events.iter().any(|event| event["type"] == "approval"),
             "{events:?}"
         );
-        let done = events.last().unwrap();
+        let done = (events.iter())
+            .find(|event| event["type"] == "done")
+            .expect("a done record");
         assert_eq!(done["error"], "Cancelled");
         // Nothing ran, and the log says so.
         let log = server.log();
@@ -4682,7 +5030,12 @@ mod tests {
                 assert_eq!(status, 200, "{answer}");
             },
             |_| {},
-            |events| events.iter().any(|event| event["type"] == "done"),
+            |events| {
+                events.iter().any(|event| event["type"] == "done")
+                    && events
+                        .last()
+                        .is_some_and(|event| event["type"] == "control")
+            },
         )
     }
     /// How many events of `kind` the stream sent.
@@ -4739,7 +5092,9 @@ mod tests {
         // own runs, though the log grew under it.
         drop(view);
         let events = turn_of(&server, "mine");
-        let done = events.last().expect("a done record");
+        let done = (events.iter())
+            .find(|event| event["type"] == "done")
+            .expect("a done record");
         assert_eq!(done["outcome"], "completed", "{events:?}");
     }
 
@@ -4775,8 +5130,7 @@ mod tests {
         wait_idle(&view);
         let (target, path) = {
             let mut state = view.lock().unwrap();
-            let frames = state.hub.read(0, Duration::ZERO);
-            state.hub.sent(frames.last().unwrap().0);
+            let _ = current(&mut state);
             let target = observed(&mut state);
             (
                 json!({"incarnation": target.incarnation, "run": target.run, "seen": target.seen}),
@@ -4788,9 +5142,9 @@ mod tests {
         log.append(said("from the terminal")).unwrap();
         drop(log);
         let before = std::fs::read(path.join("conversation.jsonl")).unwrap();
-        // Deterministically reproduce the resync that replayed an old Done
-        // in the first mandatory mk failure, without waiting for idle expiry.
-        view.lock().unwrap().reload();
+        // Deterministically reproduce a client that reads the log after
+        // another view wrote it, without waiting for idle expiry.
+        view.lock().unwrap().follow();
         let (status, accepted, _) = exchange(
             &server,
             &Access::local(),
@@ -4806,8 +5160,7 @@ mod tests {
         assert!(!finished.recorded);
         wait_idle(&view);
         let mut state = view.lock().unwrap();
-        let refused = hub_events(&state.hub, 0);
-        assert_eq!(refused[0]["type"], "reset");
+        let refused = current(&mut state);
         assert_eq!(asked(&refused), ["hello", "from the terminal"]);
         let failed = refused
             .iter()
@@ -4830,8 +5183,7 @@ mod tests {
             before
         );
         // Only an explicit observation of the delivered log permits retry.
-        let frames = state.hub.read(0, Duration::ZERO);
-        state.hub.sent(frames.last().unwrap().0);
+        let _ = current(&mut state);
         let target = observed(&mut state);
         let receipt = state.send("mine".into(), &target).unwrap();
         drop(state);
@@ -4866,7 +5218,7 @@ mod tests {
         {
             let view = server.view.upgrade().unwrap();
             let state = view.lock().unwrap();
-            assert!(state.client.is_none() && !state.busy && !state.hub.subscribed());
+            assert!(state.client.is_none() && !state.busy);
         }
         let admission = RefCell::new(Value::Null);
         let snapshot = Cell::new(0);
@@ -4877,19 +5229,14 @@ mod tests {
                 if !admission.borrow().is_null() || control["type"] != "control" || !control["run"].is_null() {
                     return;
                 }
-                // A new runtime Client requires resync. Consume the complete
-                // Reset/history/idle-Control snapshot before admitting again,
-                // so these old records are distinct from the live next run.
-                assert_eq!(events[0]["type"], "reset");
-                assert_eq!(count(events, "reset"), 1, "{events:?}");
-                assert_eq!(count(events, "started"), 1, "{events:?}");
-                assert_eq!(count(events, "done"), 1, "{events:?}");
-                assert_eq!(asked(events), ["hello"]);
+                // A client that resumes reads only what came after the
+                // cursor it named: the session's own records are not sent
+                // again, and nothing was replaced.
+                assert_eq!(count(events, "reset"), 0, "{events:?}");
                 {
                     let view = server.view.upgrade().unwrap();
                     let state = view.lock().unwrap();
                     assert!(state.client.is_some(), "SSE did not reattach");
-                    assert!(state.hub.subscribed());
                 }
                 snapshot.set(events.len());
                 let (status, accepted) = server.request("POST", "/prompt", Some(&json!({
@@ -4914,10 +5261,10 @@ mod tests {
                         && event["incarnation"] == accepted["incarnation"] && event["run"].is_null()))
             },
         );
-        assert_eq!(count(&second, "reset"), 1, "{second:?}");
-        assert_eq!(count(&second, "started"), 2, "{second:?}");
-        assert_eq!(count(&second, "done"), 2, "{second:?}");
-        assert_eq!(asked(&second), ["hello", "again"], "{second:?}");
+        assert_eq!(count(&second, "reset"), 0, "{second:?}");
+        assert_eq!(count(&second, "started"), 1, "{second:?}");
+        assert_eq!(count(&second, "done"), 1, "{second:?}");
+        assert_eq!(asked(&second), ["again"], "{second:?}");
         let live = &second[snapshot.get()..];
         assert_eq!(count(live, "started"), 1, "{live:?}");
         assert_eq!(count(live, "done"), 1, "{live:?}");
@@ -4939,10 +5286,11 @@ mod tests {
         {
             let view = server.view.upgrade().unwrap();
             let mut state = view.lock().unwrap();
-            let from = state.hub.cursor(&server.at.borrow()).unwrap();
+            let cursor = Cursor::parse(Some(server.at.borrow().as_str())).unwrap();
+            let mut reading = Reading::new(cursor);
             state.applied();
             state.follow();
-            let extra = hub_events(&state.hub, from);
+            let extra = read(&mut state, &mut reading);
             assert!(
                 extra.iter().all(|event| !matches!(
                     serde_json::from_value::<Event>(event.clone()).unwrap(),

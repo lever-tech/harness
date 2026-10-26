@@ -152,11 +152,15 @@ pub(super) struct Connection {
     id: u64,
     broken: bool,
     pub run: Option<u64>,
-    pub cursor: Option<u64>,
-    pub finished: u64,
-    // Applied delivery cursor, never advanced by a poll.
+    // Applied delivery cursor, never advanced by a snapshot.
     pub returned: u64,
     pub offered: u64,
+    /// The last warning taken from this authority's memory.
+    pub warnings: u64,
+    /// The last completion this connection reported, advanced by the test
+    /// shim that stands in for a view reading `Done` from the log.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub finished: u64,
     pub claim: bool,
 }
 impl Connection {
@@ -480,13 +484,13 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
                 return Err(Error::new("RuntimeProtocol"));
             }
             Ok(Connection {
+                warnings: 0,
+                finished: 0,
                 stream,
                 incarnation: greeting.incarnation,
                 id: 0,
                 broken: false,
                 run: None,
-                cursor: None,
-                finished: 0,
                 returned: 0,
                 offered: 0,
                 claim: true,
@@ -781,7 +785,7 @@ fn serve_with_registry(
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     check_socket(&path)?;
     listener.set_nonblocking(true)?;
-    let incarnation = file::random()?;
+    let incarnation = registry.incarnation().to_owned();
     let shared = Arc::new(Shared {
         root: root.clone(),
         registry,
@@ -993,7 +997,7 @@ fn handle(
             }
             Ok(None) => {}
         }
-        let mutation = !matches!(command.action, Action::Poll { .. });
+        let mutation = !matches!(command.action, Action::Status { .. });
         let result = if shared.stopping.load(Ordering::Acquire) && mutation {
             Err(Error::new("RuntimeStopping"))
         } else {
@@ -1065,15 +1069,14 @@ fn handle(
                                 )
                             })
                             .map(Reply::Accepted),
-                        Action::Poll {
-                            cursor,
-                            finished,
+                        Action::Status {
                             returned,
+                            warnings,
                             claim,
                         } => shared
                             .registry
-                            .poll_claim(&view.session, &client, cursor, finished, returned, claim)
-                            .map(Reply::Update),
+                            .status(&view.session, &client, returned, warnings, claim)
+                            .map(Reply::Status),
                         Action::Acknowledge { through } => view
                             .session
                             .acknowledge(&client, through)
@@ -2437,7 +2440,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(admission.log_end, before);
-        assert!(admission.sequence > 0);
         assert!(!admission.receipt.queued);
         assert_ne!(admission.receipt.run, previous.run);
         assert_eq!(arrival.recv_timeout(HANG).unwrap(), 1);
@@ -2451,10 +2453,6 @@ mod tests {
                 .unwrap_err()
                 .name(),
             "SessionBusy"
-        );
-        assert_eq!(
-            script.connection.lock().unwrap().cursor,
-            Some(admission.sequence)
         );
         assert!(!script.connection.lock().unwrap().claim);
         assert_eq!(
@@ -2476,24 +2474,11 @@ mod tests {
             initial.finished.is_empty(),
             "old completions must be fenced out"
         );
-        assert!(!initial.events.is_empty());
-        assert!(
-            initial
-                .events
-                .iter()
-                .all(|frame| frame.run == Some(admission.receipt.run))
-        );
         release.send(()).unwrap();
         let own = loop {
             let mut update = script.poll().unwrap();
             assert!(update.questions.is_empty());
             assert!(update.returned.is_empty());
-            assert!(
-                update
-                    .events
-                    .iter()
-                    .all(|frame| frame.run == Some(admission.receipt.run))
-            );
             if !update.finished.is_empty() {
                 assert_eq!(update.finished.len(), 1);
                 break update.finished.remove(0);
@@ -2645,7 +2630,7 @@ mod tests {
                 thread::yield_now();
             }
             drop(first); // no delivery acknowledgment, despite two receives
-            assert!(second.poll_claim(false).unwrap().returned.is_empty());
+            assert!(second.status(false).unwrap().returned.is_empty());
             let receiver =
                 Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
             let recovered = loop {

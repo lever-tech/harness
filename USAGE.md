@@ -183,23 +183,27 @@ plain rows. A blank row above the input's top rule sets it off from the
 transcript.
 Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take the
 styles they name and nest inside each other either way, `` `code` `` the accent
-color, a `#` heading keeps its hashes on an accented line so the level still
-reads, and a fence's ```` ``` ```` lines give way to accented content. A
-backslash makes the punctuation after it text and goes itself. A link shows its
-text, then its URL in the accent, which a terminal that takes OSC 8 makes
-clickable and a copy keeps. Unmatched markers, `snake_case`, and every other
-Markdown (images, tables, quotes, rules) stay as written.
+color, and a `#` heading keeps its hashes on an accented line so the level still
+reads. A fence keeps its own rows, backticks and tag, with its content as
+written. A table's rows are buffered and aligned, a list keeps its marker in the
+accent, a quote is indented, a rule is one row, and a setext underline turns the
+row above it into a heading. A backslash makes the punctuation after it text and
+goes itself. A link shows its text, then its URL in the accent, which a terminal
+that takes OSC 8 makes clickable and a copy keeps. Images, and unmatched
+markers, stay as written.
 Its output stays in `tool-N.bin` in the session directory. A model request
 shows `requested` until its first text, reasoning, or tool-argument output
 arrives, then `generating` through the rest of the stream. The row includes
-the turn's elapsed time and `ctrl-c cancels`; it is absent during tool runs,
-approval waits, retry delays, and local cancellation. Hidden provider reasoning
-without streamed output leaves it at `requested`. A busy turn recovered from
-the log alone shows no model phase until a request event arrives.
+the turn's elapsed time; it is absent during tool runs, approval waits, retry
+delays, and local cancellation. Hidden provider reasoning
+without streamed output leaves it at `requested`. A turn another view runs says
+`working` and its time, from that view's own record, until an event names the
+model's phase. A rule too
+narrow for all of it gives up the word first, then the clock, and keeps the
+spinner alone rather than half a word.
 Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
 show once they end; a finished call joins the transcript as a secondary row.
-Thinking itself is never shown; Ctrl-G shows it in the editor. A blank line
-separates the input from the status line.
+Thinking itself is never shown; Ctrl-G shows it in the editor.
 
 With queued messages and empty input, Enter interrupts the model response,
 cancels running commands and child work, and sends all undelivered messages
@@ -215,14 +219,27 @@ without queued messages does nothing.
 | --- | --- |
 | Enter | Send; while a turn runs, queue for its next pause, or end a wait for children at once. With empty input, interrupt and send all queued messages now |
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
-| Esc | Close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
+| Esc | Return to the newest row; else close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
 | Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
+| Ctrl-P, Ctrl-N | The same, and Ctrl-P opens the command list over the prompt |
+| PgUp, PgDn, Shift-Up, Shift-Down | Read further back in the transcript, or nearer the newest row; the wheel does the same |
 | `/` | Open the command list at once; each letter filters it |
 | Tab | Complete a `/` command or `$name` snippet; several open a list |
 | Ctrl-W, Ctrl-U | Delete a word, or to the start of the line |
 | Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
 | Ctrl-D | Exit, on an empty prompt |
+
+A click acts on what its row says: the turn's phase cancels it, a `↑ N more`
+or `↓ N more` count puts the cursor at the start or the end of the prompt,
+`↓ latest message` returns to the newest row, a list's row is chosen and a
+second click takes it, a question's hint answers with that key, the session's
+name opens the session list, and a call's row opens the file its output went
+to. A drag over anything a click does not act on selects the cells it covers,
+shown reversed, and letting go copies them as they are drawn to the terminal's
+clipboard, through OSC 52: a terminal that does not take that sequence copies
+nothing, and tmux needs `set-clipboard on`. Shift+drag is the terminal's own
+selection, over every row.
 
 The `keys` section of the config binds each key to actions, tried in order:
 the first whose condition holds runs, and a key none applies to types as
@@ -485,7 +502,12 @@ file, else the [default config](src/config.json), which explains its fields.
 | `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP beyond loopback, CA roots, proxies |
 | `extra_body` | Fields merged into each request |
 | `tracing` | Additional local execution metadata; off by default, nothing uploaded |
-| `colors` | Four UI colors; `NO_COLOR` turns them off |
+| `colors` | Four UI colors; `accent` may be a list a session picks from; `NO_COLOR` turns them off |
+
+`accent` takes one color or a list of them. With a list, each session picks
+one color by its session id and keeps it, in every view and every rerun, so
+two sessions side by side read as two. The built-in list is the bright
+entries of your theme, 9 to 14.
 
 The session name uses `accent` as its badge background, with text in the UI
 background color (including the terminal default). A `default` accent leaves
@@ -579,7 +601,10 @@ and snippets run on this machine, outside `environment`. Use unattended
 
 A session is a private directory, by default under
 `$XDG_STATE_HOME/lh/sessions/`, with an append-only log, `conversation.jsonl`,
-and the calls' output files. Each line is a JSON record, so `jq` reads it:
+the calls' output files, and `live-INCARNATION-RUN.jsonl` for a turn that
+reports while it runs: its streamed text and its phase, which the log does not
+hold yet. The log is the record, and every view reads the same two files.
+Each line is a JSON record, so `jq` reads it:
 
 ```sh
 jq -c 'select(.type=="attempt") | [.http_status, .usage.completion_tokens, .error]' DIR/conversation.jsonl
@@ -589,7 +614,9 @@ On exit the UI prints the command that resumes the session; `/session` and `lh
 --session ID` open one. Several windows may open one session: each shows what
 the others write, and share one live turn, queue, approvals and cancellation.
 Each window selects its own session. Selection and disconnect never cancel work;
-only an explicit cancellation does. Nothing is deleted automatically.
+only an explicit cancellation does. Nothing a turn wrote is deleted
+automatically, except its live file: opening the session removes the files of
+turns that never closed and all but the newest four that did.
 
 The first record saves `environment` as a program/argument array and `cwd` as
 the **host** directory in which that launcher starts. A remote or non-Unix

@@ -49,7 +49,7 @@ impl State {
         };
         let rows = self.request(ask);
         // With the answer keys and the status line. One taller than half the
-        // terminal goes to the scrollback, so all of it stays in view.
+        // terminal goes to the transcript, so all of it stays in view.
         let tall = rows.len() + 2 > self.height / 2;
         if tall {
             self.out.extend(rows);
