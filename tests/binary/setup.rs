@@ -28,7 +28,7 @@ fn sent(peer: Peer) -> Value {
 }
 
 #[test]
-fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
+fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     let tmp = support::tempdir();
     let dir = tmp.path().join("config/lh");
     let config = dir.join("config.json");
@@ -47,8 +47,8 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
     let written = fs::read(&config).unwrap();
     let mode = fs::metadata(&config).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    // The config alone, as the prompts are built in; its rules are empty,
-    // so everything asks.
+    // The config alone, as the prompts are built in: its one rule allows
+    // agent calls, and shell and mcp calls ask.
     let names: Vec<_> = (fs::read_dir(&dir).unwrap())
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -64,6 +64,17 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
     ]));
     assert_eq!(policy.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&policy.stdout).contains(r#""decision":"ask""#));
+    // An `agent` call is checked as the child's profile, which the default allows.
+    let agent = output(lh(tmp.path()).args([
+        "policy",
+        "check",
+        "--config",
+        "config/lh/config.json",
+        "agent",
+        "cheap",
+    ]));
+    assert_eq!(agent.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&agent.stdout).contains(r#""decision":"allow""#));
     // Each field, and where it comes from.
     let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
     support::succeeded(&show);
@@ -76,7 +87,10 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
         shown.contains(r#"  "model": "anthropic/claude-opus-5.5", // profile"#),
         "{shown}"
     );
-    assert!(shown.contains(r#"  "policy": {}, // file"#), "{shown}");
+    assert!(
+        shown.contains(r#"  "policy": {"agent": "allow"}, // file"#),
+        "{shown}"
+    );
 
     // Again, nothing changes; a changed file stays unless forced.
     let again = init(false);

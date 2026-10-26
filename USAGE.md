@@ -13,11 +13,11 @@ lh auth login            # optional: log in with a ChatGPT subscription
 lh                       # open the terminal UI
 ```
 
-`lh init` writes the commented default config, with no policy rules, so every
-call asks first; `--force` moves a differing file to `NAME.old`. Edit its
-profiles: each names an endpoint, a model, and an `api_key_command` that
-prints the key, such as `printenv ANTHROPIC_API_KEY` or `lh auth token` for a
-ChatGPT login.
+`lh init` writes the commented default config, which allows every `agent`
+call and makes shell and mcp calls ask first; `--force` moves a differing
+file to `NAME.old`. Edit its profiles: each names an endpoint, a model, and an
+`api_key_command` that prints the key, such as `printenv ANTHROPIC_API_KEY` or
+`lh auth token` for a ChatGPT login.
 
 ## Develop
 
@@ -520,7 +520,8 @@ change with the config or profile, even when the frame is explicitly applied.
 - An action is `allow`, `ask`, `deny`, or a program that decides (exit 0
   allows, 2 denies, anything else asks). `"shell": "allow"` allows every
   call.
-- A profile's `policy` replaces the file's whole.
+- A profile's `policy` replaces the file's whole, and the file's replaces
+  the default's, which allows every `agent` call.
 - `( [^;&|<>$`()\n]*)?` after a command allows arguments but no second
   command, redirect, or substitution. `.*` does not: `git status.*` allows
   `git status; rm -rf ~`.
