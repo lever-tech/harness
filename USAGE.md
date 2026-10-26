@@ -53,7 +53,9 @@ build never kills, replaces or refuses it. The same holds for `mk run` after a
 rebuild. No terminal or persistent `lh serve` entry has to stop first. A
 session the older runtime still holds answers `SessionBusy` to the newer build
 until its work finishes or is cancelled, so finish that work in its own views
-before opening the same session in the new build.
+before opening the same session in the new build. A turn it is still running is
+not cancellable from the newer build's views, which name that process rather
+than claim a cancel they cannot make; cancel it in the old build's own view.
 
 Before upgrading, retain the old executable, and back up session data
 privately once its runtime has exited. Do not open backups as live sessions: a
@@ -111,7 +113,8 @@ cancellation. Approval answers target the displayed run and question directly;
 a stale answer is never retried against another question. If a question has
 already closed (answered elsewhere, cancelled, or its child stopped), the
 terminal reports it and stays open. Closing or switching a view does not cancel
-accepted work. Use Ctrl-C or the cancel binding to stop it explicitly. Idle
+accepted work. Use Ctrl-C or the cancel binding to stop it explicitly; a turn another
+lh process's runtime owns is named instead, since only that process can cancel it. Idle
 history edits still require a free session writer and are checked against the
 log you saw.
 

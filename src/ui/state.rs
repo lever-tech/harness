@@ -1221,6 +1221,14 @@ impl State {
         self.model_stopped();
         self.since = None;
     }
+    /// A stop this view asked for and no runtime it can reach accepted: the
+    /// turn it shows running belongs to another lh process, so this view says
+    /// which process can stop it instead of claiming to cancel it.
+    pub fn cancel_refused(&mut self) {
+        if self.following {
+            self.note("another lh process runs this turn; this view cannot stop it");
+        }
+    }
     /// Calls a turn left without a result: it stopped, or another view's
     /// turn ended without running them.
     fn unanswered(&mut self) {
@@ -1882,6 +1890,23 @@ mod tests {
             .map(|message| Record::Message { message })
             .collect();
         ui.replay(&history);
+    }
+
+    #[test]
+    fn a_followed_turn_names_the_process_that_can_stop_it() {
+        let mut ui = state();
+        ui.following = true;
+        ui.cancel_refused();
+        let rows = texts(&ui.take());
+        assert!(
+            rows.iter()
+                .any(|row| row == "another lh process runs this turn; this view cannot stop it"),
+            "{rows:?}"
+        );
+        // A view that shows no other process's turn says nothing at all.
+        let mut ui = state();
+        ui.cancel_refused();
+        assert!(ui.take().is_empty());
     }
 
     #[test]
