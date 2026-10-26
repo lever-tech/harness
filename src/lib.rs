@@ -32,6 +32,9 @@ pub mod base64;
 // Strict JSON parsing and bounded encoding.
 pub mod json;
 
+// Strict YAML for the files a user writes: the configuration and a policy.
+pub mod yaml;
+
 // Bounded reads, private files, locked stores.
 pub mod file;
 

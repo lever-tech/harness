@@ -44,7 +44,7 @@ use std::{
 
 const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;

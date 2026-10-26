@@ -469,7 +469,7 @@ fn an_idle_turn_uses_the_submitting_views_path_marker_and_environment() {
         chat(None, "B environment finished"),
     ]);
     configure(tmp.path(), &provider.url());
-    let config = tmp.path().join("config/lh/config.json");
+    let config = tmp.path().join("config/lh/config.yaml");
     let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     value["environment"] = json!(["shared-launcher", "-c"]);
     write(&config, value);
@@ -821,7 +821,7 @@ fn delegate_named(prompt: &str, send: &str, wait: &str) -> Vec<u8> {
 
 fn team(root: &Path, lead: &Provider, worker: &Provider, worker_policy: Value) {
     configure(root, &lead.url());
-    let path = root.join("config/lh/config.json");
+    let path = root.join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let mut parent = config["profiles"]["fixture"].clone();
     let mut child = parent.clone();
@@ -1205,7 +1205,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
             chat(None, "second child MCP turn finished"),
         ]);
         team(tmp.path(), &lead, &worker, json!({"mcp":"allow"}));
-        let config = tmp.path().join("config/lh/config.json");
+        let config = tmp.path().join("config/lh/config.yaml");
         let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         value["profiles"]["worker"]["mcp"] = json!(["fake echo"]);
         value["mcp_servers"] = json!({"fake":{"command":command,

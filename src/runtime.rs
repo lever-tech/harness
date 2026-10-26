@@ -853,7 +853,7 @@ mod tests {
     use std::fs;
 
     fn config_at(path: &Path) -> Config {
-        let config_path = path.join("config.json");
+        let config_path = path.join("config.yaml");
         fs::write(&config_path, config(json!({ "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic", "cwd": path })).to_string()).unwrap();
         let mut cfg = Config::load(&config_path, None).unwrap();
         cfg.variables = Arc::new(Variables::new(vec![("SYNTHETIC".into(), "only".into())]));
