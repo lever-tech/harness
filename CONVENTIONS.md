@@ -63,9 +63,10 @@
   `───⢄ generating 12s`, and the bottom rule the session's name, or its id, at
   its right end; both rules and the phase are the accent, and the typed prompt
   between them is not. The prompt's rows cap at half the screen or three,
-  whichever is more, and a longer prompt shows `↑ N more` or `↓ N more`
-  centred where a row would be. A picker opens under the bottom rule, and the
-  status line under that.
+  whichever is more, and a longer prompt counts the rows out of sight on the
+  middle of the rules around it, `↑ N more` above and `↓ N more` below, one
+  column for both. A picker opens under the bottom rule, and the status line
+  under that.
 - The reader scrolls with the keys HELP names, and the offset counts back
   from the newest row, so a turn that keeps writing moves nothing that is
   being read. Rows leave the view past 16 MiB and are read back from the log a

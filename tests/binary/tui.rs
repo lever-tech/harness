@@ -1604,6 +1604,44 @@ fn the_input_sits_on_the_last_rows_of_the_screen() {
     peer.finish();
 }
 
+/// Paging back reads older rows and leaves the input taking keys; `esc`
+/// returns to the newest row, and the old row leaves the screen with it.
+#[test]
+fn paging_up_shows_older_rows_and_keeps_the_input_live() {
+    let tmp = support::tempdir();
+    let replies = (0..3)
+        .map(|n| chat(None, &format!("reply {n}\n\none\n\ntwo\n\nthree")))
+        .collect();
+    let peer = Peer::start(replies);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    // Three turns, each read to its own end: the stats row is a race of its
+    // own, and this test is about the rows above the input.
+    for n in 0..3 {
+        tui.send(format!("prompt {n}\r").as_bytes());
+        tui.until(&format!("reply {n}"));
+        tui.idle();
+    }
+    // Three turns fill more rows than the transcript has: the first is gone.
+    assert!(!tui.shown().contains("reply 0"));
+    // A page back, twice, reaches it, with the rows between.
+    tui.send(b"\x1b[5~");
+    tui.send(b"\x1b[5~");
+    tui.until("reply 0");
+    assert!(tui.shown().contains("three"), "{:?}", tui.shown());
+    // The input still takes keys while the reader looks back.
+    tui.send(b"typing");
+    tui.until("typing");
+    // `esc` returns to the newest row, and the row in sight leaves the screen.
+    tui.send(b"\x1b");
+    tui.absent("reply 0");
+    // Clear the draft, then quit with Ctrl-D.
+    tui.send(b"\x03");
+    tui.quit();
+    peer.finish();
+}
+
 #[test]
 fn failures_before_the_screen_is_taken_leave_the_terminal_alone() {
     let tmp = support::tempdir();

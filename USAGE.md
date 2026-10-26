@@ -175,9 +175,10 @@ the reader is looking at. The view keeps 16 MiB of rows and reads the log back
 scrolls to its first prompt. `esc` returns to the newest row.
 
 The prompt's rows are capped at half the screen or three, whichever is more,
-and a longer prompt shows `↑ N more` or `↓ N more` centred where a row would
-be, with the cursor's row always in sight. A picker opens under the bottom
-rule and the status line under that. `/rewind` and an editor edit repaint the
+and a longer prompt counts what is out of sight on the middle of the rules
+around it, `↑ N more` above and `↓ N more` below in one column, with the
+cursor's row always in sight. A picker opens under the bottom rule and the
+status line under that. `/rewind` and an editor edit repaint the
 transcript from the log, and a switch to another session or a new width reads
 it again and writes it from the top.
 

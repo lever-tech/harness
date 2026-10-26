@@ -1277,6 +1277,11 @@ impl State {
                 "enter interrupts and sends queued".into(),
             ));
         }
+        // A turn this view can stop says which key does it: the phase's own
+        // key, on the line, and the first thing a narrow line gives up.
+        if self.since.is_some() {
+            parts.push((5, Style::Secondary, "ctrl-c cancels".into()));
+        }
         loop {
             let used: usize = parts.iter().map(|(_, _, part)| columns(part) + 3).sum();
             if used - 3 <= width || parts.len() == 1 {
@@ -4066,7 +4071,11 @@ mod tests {
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
         ui.update(Event::Requested);
-        assert_eq!(ui.status(80).text(), "work high · HTTP allowed");
+        // A turn runs: the line names the key that stops it.
+        assert_eq!(
+            ui.status(80).text(),
+            "work high · HTTP allowed · ctrl-c cancels"
+        );
         ui.clock.advance(Duration::from_secs(75));
         ui.prompt.set(String::new());
         assert!(
@@ -4675,5 +4684,168 @@ mod tests {
         let files = refused.with(Fact::Files("/s".into()));
         finish(&mut ui, Err(files), 0);
         assert!(ui.take().iter().any(|l| l.text() == hint));
+    }
+
+    /// The input's frame is the accent: both rules, the phase in the top one,
+    /// and the session's name in its own style at the bottom rule's end.
+    #[test]
+    fn every_input_frame_row_is_accent() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.meta.name = Some("parser".into());
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.prompt.set("typed".into());
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        let top = shown
+            .iter()
+            .position(|row| row.starts_with('\u{2500}'))
+            .expect("the top rule");
+        let bottom = shown
+            .iter()
+            .rposition(|row| row.ends_with("\u{2500}\u{2500}\u{2500}"))
+            .expect("the bottom rule");
+        // One blank row sets the block off, then the frame: rule, prompt,
+        // rule, status line.
+        assert_eq!((top, bottom), (1, 3), "{shown:?}");
+        assert_eq!(rows[top].0, [(Style::Accent, shown[top].clone())]);
+        let phase = ui.phase().expect("the turn's phase");
+        assert!(shown[top].contains(&phase), "the phase is the rule's");
+        // The bottom rule's badge keeps the name's own style; the cells
+        // around it are the frame's.
+        assert_eq!(rows[bottom].0[0].0, Style::Accent);
+        assert_eq!(rows[bottom].0[1], (Style::Name, " parser ".into()));
+        assert_eq!(rows[bottom].0[2].0, Style::Accent);
+        // The accent stops at the frame: the status line is not part of it.
+        assert_ne!(rows[bottom + 1].0[0].0, Style::Accent);
+    }
+
+    /// The words between the rules keep the foreground color, however loud
+    /// the frame around them is.
+    #[test]
+    fn the_typed_text_keeps_the_foreground_color() {
+        let mut ui = state();
+        ui.width = 40;
+        ui.meta.name = Some("parser".into());
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.prompt.set("two\nlines".into());
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        for row in ["two", "lines"] {
+            let at = shown
+                .iter()
+                .position(|text| text == row)
+                .unwrap_or_else(|| panic!("no {row:?} row: {shown:?}"));
+            assert_eq!(
+                rows[at].0,
+                [(Style::Plain, row.into())],
+                "the prompt is not the frame's: {shown:?}"
+            );
+        }
+    }
+
+    /// Only the prompt's own rows stand between the two rules: the question,
+    /// the children and the way back from a scroll are the strip above them.
+    #[test]
+    fn only_input_is_between_the_rules() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.height = 24;
+        ui.agents = vec![("parent/review".into(), true)];
+        ui.scroll = 2;
+        ui.scroll_max = 2;
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.prompt.set("two\nlines".into());
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        let top = shown
+            .iter()
+            .position(|row| row.starts_with('\u{2500}'))
+            .expect("the top rule");
+        let bottom = shown
+            .iter()
+            .rposition(|row| row.ends_with("\u{2500}\u{2500}\u{2500}"))
+            .expect("the bottom rule");
+        assert_eq!(shown[top + 1..bottom], ["two", "lines"], "{shown:?}");
+        assert!(
+            (top + 1..bottom)
+                .all(|at| rows[at].0.iter().all(|(style, _)| *style == Style::Plain)),
+            "the rows between the rules are the prompt's: {shown:?}"
+        );
+        // The strip sits above the top rule, the status line under the bottom.
+        assert_eq!(top, 2, "{shown:?}");
+        assert_eq!(shown[0], "\u{2884} working \u{b7} /session parent/review");
+        assert!(
+            shown[top - 1].ends_with("\u{2193} latest message \u{b7} esc"),
+            "{:?}",
+            shown[top - 1]
+        );
+        assert_eq!(bottom + 1, shown.len() - 1, "the status line is last");
+        assert!(shown[bottom + 1].starts_with("fast"), "{shown:?}");
+    }
+
+    /// The picker opens under the bottom rule, and the status line stays the
+    /// last row.
+    #[test]
+    fn the_picker_renders_under_the_bottom_rule() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.height = 24;
+        press(&mut ui, "/");
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        let bottom = shown
+            .iter()
+            .rposition(|row| row.ends_with("\u{2500}\u{2500}\u{2500}"))
+            .expect("the bottom rule");
+        assert!(
+            shown[bottom + 1].starts_with('\u{203a}'),
+            "the list opens under the rule: {shown:?}"
+        );
+        let last = shown.len() - 1;
+        assert!(bottom + 1 < last, "the picker has rows: {shown:?}");
+        assert!(shown[last].starts_with("fast"), "the status line is last");
+        // The count that closes the list is the row above the status line.
+        let count = &shown[last - 1];
+        assert!(
+            count.split_once('/').is_some_and(|(shown, all)| {
+                shown.chars().all(|ch| ch.is_ascii_digit())
+                    && all.chars().all(|ch| ch.is_ascii_digit())
+            }),
+            "the list ends with its count: {shown:?}"
+        );
+    }
+
+    /// The status line names the key that stops a running turn, and gives it
+    /// up before any fact.
+    #[test]
+    fn the_status_line_says_which_key_cancels_the_turn() {
+        let mut ui = state();
+        ui.meta.http = true;
+        assert_eq!(
+            ui.status(80).text(),
+            "fast \u{b7} HTTP allowed",
+            "nothing runs, so no key to stop it"
+        );
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        assert_eq!(
+            ui.status(80).text(),
+            "fast \u{b7} HTTP allowed \u{b7} ctrl-c cancels"
+        );
+        assert_eq!(
+            ui.status(20).text(),
+            "fast \u{b7} HTTP allowed",
+            "a narrow line gives the key up first"
+        );
+        // The turn ends, and the key leaves with it.
+        finish(&mut ui, Ok(Outcome::Completed), 10);
+        assert!(!ui.status(80).text().contains("ctrl-c"));
     }
 }
