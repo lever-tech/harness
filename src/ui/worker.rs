@@ -312,13 +312,17 @@ impl Worker {
         }
         Ok(accepted)
     }
-    pub(super) fn stop(&self) {
+    /// Ask the authority to cancel the run this view saw. None when this view
+    /// saw no run: another lh process then owns the turn it follows, and only
+    /// that process's runtime can cancel it.
+    pub(super) fn stop(&self) -> Option<bool> {
+        let run = self.run()?;
         let client = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(run) = self.run()
-            && client.stop(run).unwrap_or(false)
-        {
+        let accepted = client.stop(run).unwrap_or(false);
+        if accepted {
             self.cancelled.store(true, Ordering::Relaxed);
         }
+        Some(accepted)
     }
     pub(super) fn stopped(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)

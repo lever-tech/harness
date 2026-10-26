@@ -82,7 +82,8 @@
   to run a call without an answer.
 - Losing views does not cancel accepted work. Continue until a final answer,
   user-input boundary, terminal failure or explicit cancellation. Do not invent
-  whole-task time or attempt caps.
+  whole-task time or attempt caps. A view cancels only what its own runtime
+  owns: a turn another lh process runs is named, never shown as cancelled.
 - Credentials never leak through errors, logs, argv, or child environments.
 - Shared sessions support ordinary host execution; isolation is optional.
   Host-executed commands are trusted with the user's access, including local
