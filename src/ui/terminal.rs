@@ -13,13 +13,9 @@ use crate::{
     error::{Error, Result},
     executor,
 };
-use crossterm::{
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen},
-};
 use ratatui::{
     Terminal as Screen,
-    backend::CrosstermBackend,
+    backend::TermionBackend,
     layout::Rect,
     style::{Color as Paint, Modifier, Style as Pen},
     text::{Line as Text, Span},
@@ -34,6 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use termion::screen::{ToAlternateScreen, ToMainScreen};
 
 const HIDE: &str = "\x1b[?25l";
 const SHOW: &str = "\x1b[?25h";
@@ -167,7 +164,7 @@ pub fn require_terminal() -> Result<()> {
 /// draw.
 pub(super) struct Terminal {
     /// ratatui's own, over the alternate screen.
-    screen: Screen<CrosstermBackend<Stdout>>,
+    screen: Screen<TermionBackend<Stdout>>,
     /// The rows the log has given so far, oldest first, as they were built.
     log: Log,
     /// The banner at the log's front, as the frame drew it: its form depends
@@ -206,12 +203,12 @@ impl Terminal {
     pub(super) fn enter(colors: Drawn) -> Result<Self> {
         let size = size().unwrap_or((0, 0));
         raw()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        write!(io::stdout(), "{}", ToAlternateScreen)?;
         // Hidden until the first frame places it, and hidden on every return to
         // this screen, which leaves the cursor wherever the program stopped.
         show(HIDE)?;
         Ok(Self {
-            screen: Screen::new(CrosstermBackend::new(io::stdout()))?,
+            screen: Screen::new(TermionBackend::new(io::stdout()))?,
             log: Log::default(),
             head: Vec::new(),
             wants: false,
@@ -658,9 +655,9 @@ impl Terminal {
     /// Take the screen again, every row of it drawn again.
     fn reenter(&mut self) -> Result<()> {
         raw()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        write!(io::stdout(), "{}", ToAlternateScreen)?;
         show(HIDE)?;
-        self.screen = Screen::new(CrosstermBackend::new(io::stdout()))?;
+        self.screen = Screen::new(TermionBackend::new(io::stdout()))?;
         self.size = size()?;
         self.broken = true;
         Ok(())
@@ -708,7 +705,7 @@ pub(super) fn restore() {
     let saved = TITLE_SAVED.swap(false, Ordering::Relaxed);
     let pop = if saved { POP_TITLE } else { "" };
     let _ = show(&format!("{RESET}{LEAVE}{pop}{SHOW}"));
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = write!(io::stdout(), "{}", ToMainScreen);
     if let Some(cooked) = COOKED.get() {
         // SAFETY: the settings came from tcgetattr.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, cooked) };
@@ -876,7 +873,7 @@ pub(super) mod tests {
     /// never dropped, so it never restores the test runner's terminal.
     pub(in crate::ui) fn quiet() -> std::mem::ManuallyDrop<Terminal> {
         let screen = Screen::with_options(
-            CrosstermBackend::new(io::stdout()),
+            TermionBackend::new(io::stdout()),
             TerminalOptions {
                 viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
             },
