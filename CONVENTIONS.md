@@ -52,28 +52,37 @@
   blank line; a running call shows a spinner in place of `$`. Model activity
   shows only `requested` before the first output and `generating` afterward,
   never while tools run or a retry waits. Thinking itself is never shown.
-- The terminal UI stays inline: on launch it scrolls one screen into the
-  terminal's own scrollback and starts the transcript at the top, so finished
-  rows go to that scrollback and the alternate screen is never taken. The
-  startup line is set apart from the transcript by one blank line, which the
-  line carries when records already show and the first row carries otherwise;
-  the input is framed by two horizontal rules and carries no prompt marker; a
-  user message is set apart by one blank line. A session opens with every
-  record its log holds; `/rewind` and an editor edit repaint the visible
-  transcript from the log, while rows already above the screen stay. The
-  input follows the transcript: under the first message of a new session, and
-  on the screen's last rows once the transcript has filled it. A resize is
-  left to the terminal, which rewraps what it shows and keeps the cursor's row
-  rather than the row's content, so a frame places the input by absolute row;
-  a new width moves rows in ways only the log can place again, so the visible
-  records are read back and written from the top, and a new height moves them
-  with the screen's bottom. Every redraw erases a row at a time, never with a
-  clear sequence, which tmux answers by keeping the erased rows in its
-  scrollback; a repaint writes only the rows that fit the screen, so no row
-  reaches that scrollback a second time.
+- The terminal UI takes the alternate screen and writes every row of it each
+  frame, so nothing reaches the terminal's own scrollback and a row the
+  conversation drops leaves the screen with it. The banner is the transcript's
+  first row, `lh · <name> · <id>`, and the name is left out when the session
+  has none. The input is pinned under the transcript, never after it. One
+  strip sits above the input's top rule: the question an approval waits on,
+  the running children, then `↓ latest message · <key>` while the reader is
+  scrolled back. The top rule carries the turn's phase three cells in, as in
+  `───⢄ generating 12s`, and the bottom rule the session's name, or its id, at
+  its right end; both rules and the phase are the accent, and the typed prompt
+  between them is not. The prompt's rows cap at half the screen or three,
+  whichever is more, and a longer prompt shows `↑ N more` or `↓ N more`
+  centred where a row would be. A picker opens under the bottom rule, and the
+  status line under that.
+- The reader scrolls with the keys HELP names, and the offset counts back
+  from the newest row, so a turn that keeps writing moves nothing that is
+  being read. Rows leave the view past 16 MiB and are read back from the log a
+  chunk of 2 MiB at a time, each chunk cut at a message so it folds as a whole
+  file folds, and a chunk joins the one after it with one blank row. A session
+  opens with the records its log's tail holds; `/rewind`, an editor edit, a
+  switch and a new width repaint the screen from the log.
+- A user message fills its rows to the screen's width, blank rows inside it
+  alike, so it reads as a rectangle; one blank row sets it apart from the
+  reply.
 - Nothing shown is a placeholder. Counts put the number first.
-- Reply text loses its Markdown markers and gains color; only two things
-  stay deliberately visible, a heading's `#`s, which name its level in the
+- Reply text loses its Markdown markers and gains color: a fence keeps its
+  tag row, in the accent, and shows its content in the secondary color
+  unparsed, a list's marker takes the accent, a table is laid out in columns,
+  a quote and indented code are secondary, a rule is one row, and a setext
+  underline makes the row above it a heading. Only two things stay
+  deliberately visible, a heading's `#`s, which name its level in the
   transcript and in a copy, and a link's URL, which follows the text that
   names it and which a terminal that takes OSC 8 makes clickable.
 - Validate external data with errors; assert only invariants.
