@@ -3633,6 +3633,52 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_shows_the_calls_description_above_its_details() {
+        let shown = |described: bool, description: &str| {
+            let mut ui = state();
+            ui.meta.described = described;
+            ui.ask(
+                &Request::Shell(ShellCall {
+                    tool_call_id: "one".into(),
+                    command: "curl -H 'token: synthetic'".into(),
+                    description: description.into(),
+                    cwd: "/fixture".into(),
+                    environment: environment(&["/bin/sh", "-c"]),
+                    timeout_s: 1,
+                    input: None,
+                    output: None,
+                    view: false,
+                }),
+                None,
+                WHY,
+                Instant::now(),
+            );
+            let (live, _, _) = ui.live(40);
+            texts(&live)
+        };
+        // The command stays the first row, because an approval is about what
+        // runs; the description says what it is for, escaped like any text.
+        let rows = shown(true, "fetch the build log\x1b[2J");
+        let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
+        assert_eq!(
+            rows[command..(command + 3)],
+            [
+                "? curl -H 'token: synthetic'",
+                "  fetch the build log\\u{1b}[2J",
+                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
+            ]
+        );
+        // No description, or one the user does not read: no row either way.
+        for rows in [shown(true, ""), shown(false, "fetch the build log")] {
+            let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
+            assert_eq!(
+                rows[command + 1].as_str(),
+                "  environment /bin/sh -c · cwd /fixture · timeout 1s"
+            );
+        }
+    }
+
+    #[test]
     fn approvals_queue_in_order_and_name_the_child_that_asks() {
         let start = Instant::now();
         let mut ui = state();

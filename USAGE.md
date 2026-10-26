@@ -269,7 +269,8 @@ waits for **y**.
 In the editor each message is a `::: kind` block; change, delete, or add
 blocks.
 
-An approval shows the exact command and the rule that asked, wrapped to the
+An approval shows the exact command, the model's one-sentence description
+when `"command_descriptions": true`, and the rule that asked, wrapped to the
 terminal with its own lines kept. An approval, and the end of a turn, ring the
 bell and post a desktop notification naming the session; approvals queued
 behind the one shown do not ring again (`"notify": false` turns both off).
