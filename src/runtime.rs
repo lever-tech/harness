@@ -1,7 +1,6 @@
 //! Private same-user session authority. The socket separates OS users, not
 //! trusted host commands running with this user's access. Admission, replies
 //! and queued input are memory-only; a lost response is never resubmitted.
-mod follow;
 mod owner;
 mod reaper;
 mod registry;
@@ -16,7 +15,7 @@ use crate::{
     executor::Variables,
     policy::Approval,
     session::{Outcome, Settings},
-    turn::{Event, Request, Task},
+    turn::{Request, Task},
     wire::Effort,
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +40,27 @@ pub struct Question {
     pub why: String,
 }
 impl Question {
+    /// Replace a complete snapshot. Resolve removed/replaced questions before
+    /// presenting the added IDs. A run change never reuses the old target.
+    /// Keys sort by global question ID, then run, preserving authority order.
+    /// Keep delivery and answers out of this fold: views are not approvers.
+    pub(crate) fn replace(
+        current: &mut std::collections::BTreeMap<(u64, u64), Self>,
+        questions: Vec<Self>,
+    ) -> (Vec<Self>, Vec<(u64, u64)>) {
+        let next: std::collections::BTreeMap<_, _> =
+            questions.into_iter().map(|q| ((q.id, q.run), q)).collect();
+        let added = next
+            .keys()
+            .filter(|id| !current.contains_key(*id))
+            .copied()
+            .collect();
+        let resolved = std::mem::replace(current, next)
+            .into_iter()
+            .filter_map(|(id, old)| (!current.contains_key(&id)).then_some(old))
+            .collect();
+        (resolved, added)
+    }
     pub(crate) fn new(
         id: u64,
         run: u64,
@@ -145,12 +165,26 @@ pub struct Receipt {
     pub run: u64,
     pub queued: bool,
 }
+/// A test-only snapshot of the authority, at one moment: the questions, the
+/// completed runs and the waiting input, with the log length they stood at.
+#[cfg(test)]
+#[derive(Serialize, Deserialize)]
+pub struct Update {
+    pub questions: Vec<Question>,
+    pub finished: Vec<Finished>,
+    pub returned: Vec<Returned>,
+    pub pending: Vec<Receipt>,
+    pub busy: Option<u64>,
+    pub log_end: Option<u64>,
+    pub resync: bool,
+    pub finished_cursor: u64,
+    pub returned_cursor: u64,
+}
 /// A scripted root's own admission, captured before its engine can emit.
 /// Read durable output after log_end, and stop at this receipt's Finished.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Admission {
     pub receipt: Receipt,
-    pub sequence: u64,
     pub log_end: Option<u64>,
     // A separate bounded completion replay stream; not a public run target.
     finished_cursor: u64,
@@ -231,36 +265,71 @@ impl std::fmt::Debug for Finished {
             .finish()
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Frame {
-    /// Transport-only source run; idle settings/events have no run.
-    pub run: Option<u64>,
-    /// Published parent-log boundary. Against a reread cutoff, skip Records
-    /// at <= cutoff, but transient events only at < cutoff: equality can be
-    /// the current reply after the newest durable record.
-    pub log_end: Option<u64>,
-    pub event: Event,
+/// Everything a view cannot read from the session's files, asked whole: the
+/// authority it belongs to, the run holding the session, the log length that
+/// run published, the prompts waiting to be delivered, the complete set of
+/// approvals waiting for an answer, and the inputs sent back to it. There is
+/// no cursor: a view that joined late reads the reply and the turn's live
+/// file, and asks again.
+/// What the turn that just ended reported, when the log's own `Done` cannot
+/// say it: a refused request or an unwind never wrote one. Memory only,
+/// because it may echo what the provider said, which no file holds.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Failure {
+    pub run: u64,
+    /// The log holds this run's `Done`: the file is the record, not this.
+    pub recorded: bool,
+    /// The `Done` the turn reported and the log does not hold, exactly as the
+    /// turn built it. A view draws the row from it, so a refused turn ends on
+    /// screen as it would have in the log.
+    pub done: Option<crate::session::Record>,
+    pub outcome: Option<Outcome>,
+    pub error: Option<String>,
+    /// The original error's pretty fields and reopen path. Never credentials
+    /// or provider bodies.
+    pub(crate) diagnostic: Option<Diagnostic>,
 }
-
-#[derive(Serialize, Deserialize)]
-pub struct Update {
-    pub events: Vec<Frame>,
-    pub questions: Vec<Question>,
-    pub finished: Vec<Finished>,
-    pub returned: Vec<Returned>,
-    /// Authoritative undelivered inputs, initial then queued, even on resync.
-    /// Remove stale local queue entries by (client, id), never by text/run.
-    /// No prompt bodies or recovery rights are exposed by this snapshot.
-    /// Apply in poll/admission order, preserving later local admissions.
-    pub pending: Vec<Receipt>,
+impl Failure {
+    /// What the turn reported, in the shape a caller keeps: an outcome, or
+    /// the name of the error the authority may not spell out. These three
+    /// say something the view acts on; anything else is the turn's own
+    /// failure, which the log or this record already told it.
+    pub fn result(&self) -> Result<Outcome> {
+        match self.error.as_deref() {
+            None => Ok(self.outcome.unwrap_or(Outcome::Completed)),
+            Some("Cancelled") => Err(Error::new("Cancelled")),
+            Some("SessionChanged") => Err(Error::new("SessionChanged")),
+            Some("SessionBusy") => Err(Error::new("SessionBusy")),
+            Some(_) => Err(Error::new("RemoteTurnFailed")),
+        }
+    }
+}
+impl std::fmt::Debug for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Failure")
+            .field("run", &self.run)
+            .field("outcome", &self.outcome)
+            .field("error", &self.error)
+            .field("diagnostic", &self.diagnostic.is_some())
+            .finish()
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Status {
+    pub incarnation: String,
     pub busy: Option<u64>,
-    pub log_end: Option<u64>,
-    /// Replay was lost or this is a new view: reread the session log and
-    /// discard obsolete transient rendering. Questions are always complete.
-    pub resync: bool,
-    cursor: u64,
-    finished_cursor: u64,
-    returned_cursor: u64,
+    pub seen: Option<u64>,
+    pub queued: Vec<Receipt>,
+    pub questions: Vec<Question>,
+    pub returned: Vec<Returned>,
+    /// The run that ended last and what it reported, when no `Done` of the
+    /// log says it. Kept until the next run starts.
+    pub failure: Option<Failure>,
+    /// The warnings since the view last asked, with the sequence each was
+    /// published at. A warning can echo what the provider said or what was
+    /// asked, so no file holds one: they live in this process's memory,
+    /// bounded, and a view that joins after them still reads them here.
+    pub warnings: Vec<(u64, String)>,
 }
 
 /// Clones share a command connection and polling cursor; they are safe for a
@@ -351,9 +420,9 @@ impl Client {
         let Reply::Admitted(admission) = reply else {
             return Err(Error::new("RuntimeProtocol"));
         };
-        connection.cursor = Some(admission.sequence);
-        connection.finished = admission.finished_cursor;
         connection.run = Some(admission.receipt.run);
+        // Completions older than this admission are another view's to report.
+        connection.finished = admission.receipt.run;
         Ok(admission)
     }
     #[cfg(test)]
@@ -394,6 +463,7 @@ impl Client {
             return Err(Error::new("RuntimeProtocol"));
         };
         connection.run = Some(receipt.run);
+        connection.finished = receipt.run;
         Ok(receipt)
     }
     fn admit(&self, task: Task, seen: Option<u64>, queue: bool) -> Result<Receipt> {
@@ -413,35 +483,72 @@ impl Client {
             return Err(Error::new("RuntimeProtocol"));
         };
         connection.run = Some(receipt.run);
+        connection.finished = receipt.run;
         Ok(receipt)
     }
+    /// The authority at one moment, for tests: the `Status` in the shape the
+    /// old polling protocol carried. A completion reaches this view once, as a
+    /// `Done` reaches a reader of the log.
+    #[cfg(test)]
     pub fn poll(&self) -> Result<Update> {
-        self.poll_claim(true)
-    }
-    /// With no live recipient, use false to leave orphaned inputs available
-    /// to other views. This still offers this view's own returned inputs.
-    /// Returned messages are offered once per Client connection; retaining
-    /// them until actual delivery is the adapter's responsibility. Dropping
-    /// all clones without acknowledgment leaves the full text recoverable.
-    pub fn poll_claim(&self, claim: bool) -> Result<Update> {
+        // A poll is a receive: an input whose origin is gone is offered here.
+        let status = self.status(true)?;
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let action = Action::Poll {
-            cursor: connection.cursor,
-            finished: connection.finished,
+        let finished = status
+            .failure
+            .filter(|failure| failure.run >= connection.finished)
+            .map(|failure| {
+                connection.finished = failure.run + 1;
+                Finished {
+                    run: failure.run,
+                    recorded: failure.recorded,
+                    done: None,
+                    diagnostic: failure.diagnostic,
+                    outcome: failure.outcome,
+                    error: failure.error,
+                    log_end: status.seen,
+                    sequence: 0,
+                }
+            })
+            .into_iter()
+            .collect();
+        Ok(Update {
+            questions: status.questions,
+            finished,
+            returned: status.returned,
+            pending: status.queued,
+            busy: status.busy,
+            log_end: status.seen,
+            resync: false,
+            finished_cursor: connection.finished,
+            returned_cursor: connection.returned,
+        })
+    }
+    /// Ask for everything no file holds: the run, the prompts waiting, the
+    /// approvals. Whole every time, so a late view catches up with one call.
+    /// `claim` says a client is reading this view: only then is an input
+    /// whose origin is gone offered here, rather than left recoverable.
+    pub fn status(&self, claim: bool) -> Result<Status> {
+        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let action = Action::Status {
             returned: connection.returned,
+            warnings: connection.warnings,
             claim: claim && connection.claim,
         };
-        let Reply::Update(mut update) = connection.call(action)? else {
+        let Reply::Status(mut status) = connection.call(action)? else {
             return Err(Error::new("RuntimeProtocol"));
         };
-        connection.cursor = Some(update.cursor);
-        connection.finished = update.finished_cursor;
-        update
+        status
             .returned
             .retain(|input| input.sequence > connection.offered);
-        connection.offered = update.returned_cursor;
-        connection.run = update.busy;
-        Ok(update)
+        if let Some(last) = status.returned.last() {
+            connection.offered = connection.offered.max(last.sequence);
+        }
+        if let Some((last, _)) = status.warnings.last() {
+            connection.warnings = connection.warnings.max(*last);
+        }
+        connection.run = status.busy;
+        Ok(status)
     }
     /// Confirm actual delivery of all offered returned inputs through this
     /// sequence. Never call from an editor/background receive channel or an
@@ -654,7 +761,12 @@ impl Launch {
 #[serde(deny_unknown_fields)]
 struct Command {
     incarnation: String,
+    /// The admission's name, handed back in its receipt so a view can match
+    /// the input it sent to the input that came back.
     id: u64,
+    /// 16 random bytes this command is named by: a retry reuses them and the
+    /// authority answers once. Never a cursor and never on disk.
+    key: Vec<u8>,
     action: Action,
 }
 #[derive(Serialize, Deserialize)]
@@ -687,10 +799,13 @@ enum Action {
         returned: u64,
         launch: Launch,
     },
-    Poll {
-        cursor: Option<u64>,
-        finished: u64,
+    /// The whole of what no file holds: a view that joined late reads the
+    /// reply and the turn's live file, and asks this once.
+    Status {
         returned: u64,
+        warnings: u64,
+        /// This view is a live recipient: an input whose origin is gone is
+        /// its to recover. A view no client is reading does not claim one.
         claim: bool,
     },
     Acknowledge {
@@ -726,7 +841,7 @@ enum Reply {
     Opened { busy: Option<u64> },
     Accepted(Receipt),
     Admitted(Admission),
-    Update(Update),
+    Status(Status),
     Changed(bool),
     Failed(String),
 }
@@ -743,7 +858,7 @@ mod tests {
     use std::fs;
 
     fn config_at(path: &Path) -> Config {
-        let config_path = path.join("config.json");
+        let config_path = path.join("config.yaml");
         fs::write(&config_path, config(json!({ "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic", "cwd": path })).to_string()).unwrap();
         let mut cfg = Config::load(&config_path, None).unwrap();
         cfg.variables = Arc::new(Variables::new(vec![("SYNTHETIC".into(), "only".into())]));

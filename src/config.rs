@@ -13,6 +13,7 @@ use crate::{
     text,
     usage::Cost,
     wire::{CacheTtl, Effort, Wire},
+    yaml,
 };
 use serde::{
     Deserialize, Serialize,
@@ -29,7 +30,7 @@ use std::{
 const LIMIT: usize = 1024 * 1024;
 /// The configuration built in: every field a file leaves out comes from it,
 /// and `lh init` writes it.
-pub const DEFAULT: &str = include_str!("config.json");
+pub const DEFAULT: &str = include_str!("config.yaml");
 /// The built-in prompts, each of which a field may replace: unset, the one
 /// built in applies, so a new version's prompts reach every config that
 /// left them alone.
@@ -77,8 +78,9 @@ impl Visitor<'_> for Color {
 }
 
 /// The UI's only colors. By default it uses the terminal's own background and
-/// text colors, palette 8 for secondary, and palette yellow (3) for accent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// text colors, palette 8 for secondary, and one of the six bright entries of
+/// the reader's own theme for accent.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Colors {
     pub background: Color,
@@ -87,7 +89,7 @@ pub struct Colors {
     /// Everything around them: output, notes, status.
     pub secondary: Color,
     /// Markers, and whatever needs attention.
-    pub accent: Color,
+    pub accent: Accent,
 }
 impl Default for Colors {
     fn default() -> Self {
@@ -95,8 +97,64 @@ impl Default for Colors {
             background: Color::Default,
             foreground: Color::Default,
             secondary: Color::Index(8),
-            accent: Color::Index(3),
+            accent: Accent(ACCENTS.to_vec()),
         }
+    }
+}
+
+/// The default accent pool: the bright entries of the reader's own theme,
+/// which a theme keeps apart, never the dim ones it may show as grey.
+pub const ACCENTS: [Color; 6] = [
+    Color::Index(9),
+    Color::Index(10),
+    Color::Index(11),
+    Color::Index(12),
+    Color::Index(13),
+    Color::Index(14),
+];
+
+/// A session's accent: one color, or a pool of them, from which the session's
+/// id picks one, so a session wears the same color in every view and every
+/// run, and two sessions side by side read as two.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accent(Vec<Color>);
+impl Accent {
+    /// The colors a session may pick from, as the file wrote them.
+    pub fn pool(&self) -> &[Color] {
+        &self.0
+    }
+    /// The color `seed` picks: a stable hash of its bytes, so the choice
+    /// outlives the process and the view.
+    pub fn pick(&self, seed: &str) -> Color {
+        // FNV-1a: a hash a pool of a few colors needs, and one that does not
+        // change between builds or runs.
+        let hash = (seed.as_bytes()).iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        match self.0.len() {
+            0 => Color::Default,
+            len => self.0[(hash % len as u64) as usize],
+        }
+    }
+}
+impl From<Color> for Accent {
+    fn from(color: Color) -> Self {
+        Self(vec![color])
+    }
+}
+impl<'de> Deserialize<'de> for Accent {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        /// A color, or a pool of them.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(Color),
+            Many(Vec<Color>),
+        }
+        Ok(match OneOrMany::deserialize(decoder)? {
+            OneOrMany::One(color) => color.into(),
+            OneOrMany::Many(colors) => Accent(colors),
+        })
     }
 }
 
@@ -135,6 +193,9 @@ layer! {
     default: String,
     /// The file's own: the default's are only examples `lh init` writes.
     profiles: BTreeMap<String, Layer>,
+    /// Files this one takes settings from, applied beneath it. The file's
+    /// own, and one level: a file it includes cannot include.
+    include: Vec<PathBuf>,
     endpoint: String,
     model: String,
     wire: Wire,
@@ -174,9 +235,10 @@ layer! {
     /// works. A profile's own.
     hidden: bool,
     extra_body: Map<String, Value>,
-    /// The system message: these files, joined byte for byte, in place of
-    /// the built-in one.
-    instructions: Vec<PathBuf>,
+    /// The rules, which are the system message: these files, joined byte
+    /// for byte, in place of the one built in. A profile's own, never the
+    /// file's.
+    rules: Vec<PathBuf>,
     /// The compaction prompt, and the one after a mid-turn compaction.
     compact: Vec<PathBuf>,
     resume: Vec<PathBuf>,
@@ -223,7 +285,7 @@ layer! {
     keys: BTreeMap<String, Chain>,
 }
 /// Fields only the file itself may set, never a profile.
-const FILE_ONLY: [&str; 4] = ["default", "profiles", "mcp_servers", "keys"];
+const FILE_ONLY: [&str; 5] = ["default", "profiles", "include", "mcp_servers", "keys"];
 /// A key's actions: one name, or a list of them.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -277,7 +339,7 @@ pub struct Profile {
 pub struct File {
     pub default: Option<String>,
     /// Each prompt's files; unset, the built-in prompt.
-    pub instructions: Option<Vec<PathBuf>>,
+    pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
     pub resume: Option<Vec<PathBuf>>,
     pub tool_descriptions: ToolDescriptions,
@@ -308,7 +370,7 @@ impl File {
     fn take(layer: &mut Layer) -> Result<Self> {
         Ok(Self {
             default: layer.default.take(),
-            instructions: layer.instructions.take(),
+            rules: layer.rules.take(),
             compact: layer.compact.take(),
             resume: layer.resume.take(),
             tool_descriptions: layer.tool_descriptions.take().unwrap_or_default(),
@@ -326,7 +388,7 @@ impl File {
             notify: need(layer.notify, "notify")?,
             tracing: need(layer.tracing, "tracing")?,
             retry_max: need(layer.retry_max, "retry_max")?,
-            colors: layer.colors.unwrap_or_default(),
+            colors: layer.colors.take().unwrap_or_default(),
             keys: Bindings::parse(
                 &(layer.keys.take().unwrap_or_default().into_iter())
                     .map(|(key, chain)| (key, chain.names()))
@@ -567,7 +629,7 @@ impl Prompts {
             None => Ok(built.to_owned()),
         };
         let prompts = Self {
-            instructions: joined(&file.instructions, "instructions", INSTRUCTIONS)?,
+            instructions: joined(&file.rules, "rules", INSTRUCTIONS)?,
             compact: joined(&file.compact, "compact", COMPACT)?,
             resume: joined(&file.resume, "resume", RESUME)?,
             shell: tool(&tools.shell, SHELL)?,
@@ -579,7 +641,7 @@ impl Prompts {
     }
     fn check(&self) -> Result<()> {
         for (field, text) in [
-            ("instructions", &self.instructions),
+            ("rules", &self.instructions),
             ("compact", &self.compact),
             ("resume", &self.resume),
             ("shell", &self.shell),
@@ -606,11 +668,22 @@ impl Prompts {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
     source: String,
+    /// The files the configuration included, and where each was, in the
+    /// order they applied.
+    includes: Vec<Include>,
     prompts: Prompts,
+}
+/// One file a snapshot keeps: a config edit never changes a session past.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Include {
+    path: PathBuf,
+    source: String,
 }
 impl Snapshot {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.source.len() > LIMIT {
+        let long = |source: &str| source.len() > LIMIT;
+        if long(&self.source) || (self.includes.iter()).any(|include| long(&include.source)) {
             return Err(Error::new("InputLimit"));
         }
         self.prompts.check()
@@ -637,6 +710,9 @@ fn prompt(paths: &[PathBuf], field: &'static str) -> Result<String> {
 #[derive(Clone)]
 pub struct Config {
     source: Arc<str>,
+    /// The files `source` included, and where each was: a snapshot keeps
+    /// them, so editing one never changes a session past.
+    includes: Vec<(PathBuf, Arc<str>)>,
     pub name: String,
     /// The profiles lh offers, by name: all but the hidden ones, and the
     /// current one.
@@ -658,13 +734,19 @@ impl Config {
     /// picks; any error names the file.
     pub fn load(path: &Path, profile: Option<&str>) -> Result<Self> {
         let path = absolute(path)?;
-        let source: Arc<str> = read(&path, LIMIT)?.into();
-        Self::from_source(&path, profile, source, None)
+        let documents = documents(&path)?;
+        Self::from_documents(&path, profile, documents, None)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             source: self.source.to_string(),
+            includes: (self.includes.iter())
+                .map(|(path, source)| Include {
+                    path: path.clone(),
+                    source: source.to_string(),
+                })
+                .collect(),
             prompts: self.prompts.clone(),
         }
     }
@@ -677,25 +759,36 @@ impl Config {
         variables: Arc<Variables>,
     ) -> Result<Self> {
         snapshot.validate()?;
+        let mut documents = Vec::new();
+        for include in snapshot.includes {
+            let document = Document::new(include.path, include.source)?;
+            documents.push(document);
+        }
+        documents.push(Document::new(path.to_owned(), snapshot.source)?);
         let restored = Restored {
             prompts: snapshot.prompts,
             cwd,
             variables,
         };
-        Self::from_source(path, Some(profile), snapshot.source.into(), Some(restored))
+        Self::from_documents(path, Some(profile), documents, Some(restored))
     }
 
-    fn from_source(
+    fn from_documents(
         path: &Path,
         profile: Option<&str>,
-        source: Arc<str>,
+        documents: Vec<Document>,
         restored: Option<Restored>,
     ) -> Result<Self> {
+        let root = documents.last().ok_or(Error::new("InvalidConfig"))?;
+        let source: Arc<str> = root.source.as_str().into();
+        let includes: Vec<(PathBuf, Arc<str>)> = (documents[..documents.len() - 1].iter())
+            .map(|document| (document.path.clone(), document.source.as_str().into()))
+            .collect();
         if source.len() > LIMIT {
             return Err(Error::new("InputLimit").path(path));
         }
-        parse(&source, path)
-            .and_then(|file| Self::merge(file, profile, path, source, restored))
+        let file = fold(&documents);
+        Self::merge(file, profile, path, source, includes, restored)
             .map_err(|error| error.path(path))
     }
 
@@ -707,7 +800,6 @@ impl Config {
             let mut layer = open(&path)?;
             layer.profiles = None;
             layer.keys = Some(keys_over_builtin(layer.keys.take()));
-            layer.resolve(base(&path)?)?;
             File::take(&mut layer.over(builtin()))
         };
         file().map_err(|error| error.path(&path))
@@ -731,20 +823,23 @@ impl Config {
         profile: Option<&str>,
         path: &Path,
         source: Arc<str>,
+        includes: Vec<(PathBuf, Arc<str>)>,
         restored: Option<Restored>,
     ) -> Result<Self> {
-        let base = base(path)?;
         let mut profiles = file.profiles.take().unwrap_or_default();
         file.keys = Some(keys_over_builtin(file.keys.take()));
         let name = select(&profiles, file.default.as_deref(), profile)?;
         let names = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
-        let mut selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
+        let selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
         if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
             return Err(Error::new("InvalidConfig").field(field));
         }
-        file.resolve(base)?;
-        selected.resolve(base)?;
+        // Rules belong to a profile: a file-level list would be a default no
+        // model wrote, so a model never inherits another's.
+        if file.rules.is_some() {
+            return Err(Error::new("InvalidConfig").field("rules"));
+        }
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
@@ -767,6 +862,7 @@ impl Config {
         prompts.check()?;
         let config = Self {
             source,
+            includes,
             profile,
             profiles: names,
             prompts,
@@ -836,31 +932,61 @@ impl Config {
     /// keep their order.
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
         let cfg = Self::load(path, profile)?;
-        let raw = |bytes: &[u8]| json::document::<Map<String, Value>>(&uncomment(bytes));
-        let file =
-            raw(read(&cfg.path, LIMIT)?.as_bytes()).map_err(|error| error.path(&cfg.path))?;
-        let default = raw(DEFAULT.as_bytes())?;
-        let selected = (file.get("profiles"))
-            .and_then(|profiles| profiles.get(&cfg.name))
-            .and_then(Value::as_object);
+        let documents = documents(&cfg.path)?;
+        let parsed = (documents.iter())
+            .map(|document| {
+                let bytes = document.source.as_bytes();
+                let value = yaml::value(bytes).map_err(|error| error.quote(bytes))?;
+                Ok((document, value))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let default = yaml::value(DEFAULT.as_bytes())?;
+        let named = cfg.name.as_str();
+        let selected = (parsed.iter().rev()).find_map(|(_, value)| {
+            (value.get("profiles")?)
+                .get(named)
+                .filter(|profile| profile.is_mapping())
+        });
         let mut out = format!(
             "// profile {:?} of {}\n{{\n",
             cfg.name,
             crate::error::home(&cfg.path)
         );
-        for field in Layer::FIELDS.iter().filter(|field| **field != "profiles") {
-            let layers = [(selected, "profile"), (Some(&file), "file")];
-            let default = (!FILE_ONLY.contains(field)).then_some((Some(&default), "default"));
-            // A null is an unset field, as the loader reads it.
-            let found = (layers.into_iter().chain(default)).find_map(|(layer, source)| {
-                let value = layer?.get(*field).filter(|value| !value.is_null())?;
-                Some((value, source))
-            });
+        for field in Layer::FIELDS
+            .iter()
+            .filter(|field| !matches!(**field, "profiles" | "include"))
+        {
+            let mut found = None;
+            if let Some(profile) = selected
+                && let Some(value) = profile.get(*field).filter(|value| !value.is_null())
+            {
+                found = Some((value, "profile".to_owned()));
+            }
+            if found.is_none() {
+                // The file's own setting, else the last include that sets it.
+                let own = parsed.len() - 1;
+                for (index, (document, value)) in parsed.iter().enumerate().rev() {
+                    if let Some(set) = value.get(*field).filter(|value| !value.is_null()) {
+                        let source = match index == own {
+                            true => "file".to_owned(),
+                            false => crate::error::home(&document.path),
+                        };
+                        found = Some((set, source));
+                        break;
+                    }
+                }
+            }
+            if found.is_none()
+                && !FILE_ONLY.contains(field)
+                && let Some(value) = default.get(*field).filter(|value| !value.is_null())
+            {
+                found = Some((value, "default".to_owned()));
+            }
             if let Some((value, source)) = found {
                 // Rules print in the order lh read them, which a map sorts.
                 let value = match *field {
                     "policy" => cfg.file.policy.json(),
-                    _ => value.to_string(),
+                    _ => yaml::flow(value),
                 };
                 out += &format!("  {field:?}: {value}, // {source}\n");
             }
@@ -894,7 +1020,7 @@ impl Layer {
             path.map(at(field)).transpose()?;
         }
         for (field, paths) in [
-            ("instructions", self.instructions.as_mut()),
+            ("rules", self.rules.as_mut()),
             ("compact", self.compact.as_mut()),
             ("resume", self.resume.as_mut()),
             ("snippets", self.snippets.as_mut()),
@@ -923,6 +1049,11 @@ impl Layer {
             if argv.program.to_string_lossy().contains('/') {
                 at("policy")(&mut argv.program)?;
             }
+        }
+        // A profile's own paths, against the file that holds it. Parsing
+        // refuses a profile inside a profile, so this recurses once.
+        for profile in self.profiles.iter_mut().flat_map(BTreeMap::values_mut) {
+            profile.resolve(base)?;
         }
         Ok(())
     }
@@ -997,7 +1128,7 @@ fn keys_over_builtin(file: Option<BTreeMap<String, Chain>>) -> BTreeMap<String, 
 }
 /// The default's layer, without its example profiles.
 fn builtin() -> Layer {
-    let layer = json::document::<Layer>(&uncomment(DEFAULT.as_bytes()));
+    let layer = yaml::document::<Layer>(DEFAULT.as_bytes());
     let layer = layer.expect("the default configuration parses");
     Layer {
         default: None,
@@ -1033,26 +1164,13 @@ impl Paths {
         let config = root(config, ".config", "ConfigPathUnavailable")?;
         let state = root(state, ".local/state", "StatePathUnavailable")?;
         Ok(Self {
-            config: config.join("lh").join("config.json"),
+            config: config.join("lh").join("config.yaml"),
             sessions: state.join("lh").join("sessions"),
             auth: state.join("lh").join("chatgpt"),
         })
     }
 }
 
-/// Blank out whole-line `//` comments. A JSON string cannot hold a raw
-/// newline, so such a line is never inside one; line numbers stay intact.
-fn uncomment(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        if line.trim_ascii_start().starts_with(b"//") {
-            out.extend(line.ends_with(b"\n").then_some(b'\n'));
-        } else {
-            out.extend_from_slice(line);
-        }
-    }
-    out
-}
 
 /// Write the default configuration to `path`, and whether it did: one
 /// already there as written is kept. One that differs fails, or with
@@ -1114,19 +1232,79 @@ fn sync(dir: &Path) -> Result<()> {
     synced.map_err(|error| Error::from(error).path(dir))
 }
 
-/// The file at `path`. A mistake quotes its line: configuration holds no
-/// secret.
+/// One file a configuration reads: its text, its layer with that file's
+/// relative paths resolved, and where it was.
+struct Document {
+    path: PathBuf,
+    source: String,
+    layer: Layer,
+}
+impl Document {
+    /// The document in `source`, named `path`. A mistake quotes its line:
+    /// configuration holds no secret.
+    fn new(path: PathBuf, source: String) -> Result<Self> {
+        let mut layer = parse(&source, &path)?;
+        layer
+            .resolve(base(&path)?)
+            .map_err(|error| error.path(&path))?;
+        Ok(Self {
+            path,
+            source,
+            layer,
+        })
+    }
+}
+/// The file at `path`, parsed.
+fn document(path: &Path) -> Result<Document> {
+    Document::new(path.to_owned(), read(path, LIMIT)?)
+}
+/// The files a configuration applies, the one named last: what it includes
+/// apply beneath it, a later file over an earlier one. Only the file named
+/// on the command line includes, so there is no cycle to find.
+fn documents(path: &Path) -> Result<Vec<Document>> {
+    let root = document(path)?;
+    let mut out = Vec::new();
+    for name in root.layer.include.clone().unwrap_or_default() {
+        let at = |error: Error| error.field("include");
+        let path = resolve(base(&root.path)?, &name).map_err(at)?;
+        let included = document(&path).map_err(at)?;
+        if included.layer.include.is_some() {
+            let error = Error::new("NestedInclude").path(&included.path);
+            return Err(at(error));
+        }
+        out.push(included);
+    }
+    out.push(root);
+    Ok(out)
+}
+/// The layer the documents give: each over the ones before it.
+fn fold(documents: &[Document]) -> Layer {
+    let mut layer: Option<Layer> = None;
+    for document in documents {
+        let next = document.layer.clone();
+        layer = Some(match layer {
+            None => next,
+            Some(under) => next.over(under),
+        });
+    }
+    layer.expect("the file's own document")
+}
+/// The file at `path` with what it includes beneath it.
 fn open(path: &Path) -> Result<Layer> {
-    let source = read(path, LIMIT)?;
-    parse(&source, path)
+    documents(path).map(|documents| fold(&documents))
 }
 fn parse(source: &str, path: &Path) -> Result<Layer> {
     let bytes = source.as_bytes();
-    let text = uncomment(bytes);
-    let layer: Layer = (json::document(&text)).map_err(|error| error.quote(bytes).path(path))?;
-    // Only a profile may set `hidden`.
+    let layer: Layer = (yaml::document(bytes)).map_err(|error| error.quote(bytes).path(path))?;
+    // Only a profile may set `hidden`, and a profile holds no profile.
     if layer.hidden.is_some() {
         return Err(Error::new("InvalidConfig").field("hidden").path(path));
+    }
+    let nested = |layer: &Layer| layer.profiles.as_ref().is_some_and(|profiles| {
+        (profiles.values()).any(|profile| profile.profiles.is_some())
+    });
+    if nested(&layer) {
+        return Err(Error::new("InvalidConfig").field("profiles").path(path));
     }
     Ok(layer)
 }
@@ -1186,9 +1364,19 @@ mod tests {
     use crate::policy::{Action, Rules, Verdict};
     use serde_json::json;
 
+    /// A config from `source` as the loader reads it, holding no include.
+    fn from_source(
+        path: &Path,
+        profile: Option<&str>,
+        source: Arc<str>,
+        restored: Option<Restored>,
+    ) -> Result<Config> {
+        let document = Document::new(path.to_owned(), source.to_string())?;
+        Config::from_documents(path, profile, vec![document], restored)
+    }
     fn config(value: Value) -> Result<Config> {
-        Config::from_source(
-            Path::new("/tmp/config.json"),
+        from_source(
+            Path::new("/tmp/config.yaml"),
             None,
             value.to_string().into(),
             None,
@@ -1228,6 +1416,15 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_sets_no_policy_gets_the_default_which_allows_agent_calls() {
+        let cfg = config(profile(json!({}))).unwrap();
+        assert_eq!(cfg.file.policy.json(), r#"{"agent": "allow"}"#);
+        // A policy the file sets replaces the default's whole.
+        let cfg = config(profile(json!({"policy": {"shell": "allow"}}))).unwrap();
+        assert_eq!(cfg.file.policy.json(), r#"{"shell": "allow"}"#);
+    }
+
+    #[test]
     fn compaction_starts_at_four_fifths_of_what_the_window_leaves() {
         let threshold = |fields: Value| {
             let cfg = config(profile(fields)).unwrap();
@@ -1263,7 +1460,7 @@ mod tests {
             .to_string()
             .replacen('{', &format!("{{\"policy\":{policy},"), 1);
         let load = |name| {
-            Config::from_source(
+            from_source(
                 Path::new("/tmp/c.json"),
                 Some(name),
                 source.clone().into(),
@@ -1284,8 +1481,8 @@ mod tests {
         // So does an object: the colors the profile leaves out are the
         // built-in ones, not the file's.
         assert_eq!(b.file.colors.secondary, Color::Index(2));
-        assert_eq!(b.file.colors.accent, Color::Index(3));
-        assert_eq!(a.file.colors.accent, Color::Index(1));
+        assert_eq!(b.file.colors.accent, Colors::default().accent);
+        assert_eq!(a.file.colors.accent.pool(), [Color::Index(1)]);
         // The default fills the rest.
         assert_eq!(b.file.retry_max, Int(4));
         assert_eq!(b.profile.command_output_bytes, Int(32_768));
@@ -1298,6 +1495,9 @@ mod tests {
             file["profiles"]["a"][field] = json!({});
             if field == "default" {
                 file["profiles"]["a"][field] = json!("a");
+            }
+            if field == "include" {
+                file["profiles"]["a"][field] = json!([]);
             }
             let error = config(file).err().unwrap();
             assert_eq!(error.name(), "InvalidConfig");
@@ -1312,11 +1512,10 @@ mod tests {
     #[test]
     fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         std::fs::write(tmp.path().join("a.md"), "one\n").unwrap();
         std::fs::write(tmp.path().join("b.md"), "two").unwrap();
-        let mut file = profile(json!({}));
-        file["instructions"] = json!(["a.md", "b.md", "a.md"]);
+        let mut file = profile(json!({"rules": ["a.md", "b.md", "a.md"]}));
         file["compact"] = json!(["b.md"]);
         file["tool_descriptions"] = json!({"mcp": "a.md"});
         std::fs::write(&path, file.to_string()).unwrap();
@@ -1332,7 +1531,7 @@ mod tests {
         let failed = Config::load(&path, None).err().unwrap();
         assert_eq!(failed.name(), "FileNotFound");
         assert!(
-            failed.report(false).contains("field `instructions`"),
+            failed.report(false).contains("field `rules`"),
             "{failed}"
         );
         // Unset, every prompt is built in; a profile sets its own.
@@ -1348,7 +1547,7 @@ mod tests {
             &prompts.agent,
         ];
         assert!(read.iter().zip(built).all(|(read, built)| *read == built));
-        let cfg = config(profile(json!({"instructions": []}))).unwrap();
+        let cfg = config(profile(json!({"rules": []}))).unwrap();
         assert_eq!(cfg.prompts.instructions, "");
         // An empty compaction or resume prompt fails, naming its field.
         for field in ["compact", "resume"] {
@@ -1358,18 +1557,39 @@ mod tests {
         }
         assert_eq!(
             error(profile(json!({"tool_descriptions": {"other": "a.md"}}))),
-            "InvalidJson"
+            "InvalidYaml"
         );
+    }
+
+    #[test]
+    fn rules_are_a_profiles_own_and_never_the_files() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(tmp.path().join("own.md"), "own\n").unwrap();
+        let body = "\x20 a:\n\
+                      \x20\x20\x20 endpoint: 'https://p.invalid/x'\n\
+                      \x20\x20\x20 model: m\n\
+                      \x20\x20\x20 rules: [own.md]\n";
+        std::fs::write(&path, format!("profiles:\n{body}")).unwrap();
+        let cfg = Config::load(&path, Some("a")).unwrap();
+        assert_eq!(cfg.prompts.instructions, "own\n");
+        let shown = Config::show(&path, Some("a")).unwrap();
+        assert!(shown.contains("[\"own.md\"]"), "{shown}");
+        // A file-level list would be a default no model wrote.
+        std::fs::write(&path, format!("rules: [own.md]\nprofiles:\n{body}")).unwrap();
+        let failed = Config::load(&path, Some("a")).err().unwrap();
+        assert_eq!(failed.name(), "InvalidConfig");
+        assert!(failed.report(false).contains("`rules`"), "{failed}");
     }
 
     #[test]
     fn a_snapshot_uses_the_validated_source_and_all_resolved_prompts_without_reopening_files() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         let prompt = tmp.path().join("prompt.txt");
         std::fs::write(&prompt, "original custom prompt\n").unwrap();
         let source = profile(json!({
-            "instructions": ["prompt.txt"], "compact": ["prompt.txt"],
+            "rules": ["prompt.txt"], "compact": ["prompt.txt"],
             "resume": ["prompt.txt"], "tool_descriptions": {
                 "shell": "prompt.txt", "mcp": "prompt.txt", "agent": "prompt.txt"
             }, "retry_max": 2, "cwd": tmp.path(),
@@ -1445,7 +1665,7 @@ mod tests {
     #[test]
     fn show_names_where_each_field_comes_from() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "retry_max": null}));
         file["policy"] = json!({"shell": "deny"});
         file["notify"] = json!(false);
@@ -1467,7 +1687,7 @@ mod tests {
         assert!(!shown.contains("\"profiles\""), "{shown}");
         assert!(!shown.contains("\"cwd\""), "{shown}");
         assert!(
-            !shown.contains("\"instructions\""),
+            !shown.contains("\"rules\""),
             "the built-in one: {shown}"
         );
         let error = Config::show(&path, Some("b")).err().unwrap();
@@ -1487,7 +1707,7 @@ mod tests {
     #[test]
     fn the_default_is_a_config_and_init_writes_it_alone() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("lh/config.json");
+        let path = tmp.path().join("lh/config.yaml");
         assert!(init(&path, false).unwrap());
         let written: Vec<_> = std::fs::read_dir(tmp.path().join("lh")).unwrap().collect();
         assert_eq!(written.len(), 1);
@@ -1506,13 +1726,13 @@ mod tests {
         let error = init(&path, false).err().unwrap();
         assert_eq!(error.name(), "PathAlreadyExists");
         assert!(init(&path, true).unwrap());
-        let saved = tmp.path().join("lh/config.json.old");
+        let saved = tmp.path().join("lh/config.yaml.old");
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT);
         std::fs::write(&path, "again").unwrap();
         let error = init(&path, true).err().unwrap();
         assert_eq!(error.name(), "PathAlreadyExists");
-        assert!(error.report(false).contains("config.json.old"), "{error}");
+        assert!(error.report(false).contains("config.yaml.old"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again");
     }
 
@@ -1520,7 +1740,7 @@ mod tests {
     fn a_forced_init_that_fails_keeps_the_old_config_and_a_retry_saves_it() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = crate::test_support::tempdir();
-        let (dir, path) = (tmp.path().join("lh"), tmp.path().join("lh/config.json"));
+        let (dir, path) = (tmp.path().join("lh"), tmp.path().join("lh/config.yaml"));
         init(&path, false).unwrap();
         std::fs::write(&path, "{\"default\": \"mine\"}\n").unwrap();
         // The config's directory takes no new file: saving the config fails
@@ -1531,11 +1751,11 @@ mod tests {
         std::fs::set_permissions(&dir, mode(0o700)).unwrap();
         assert!(failed.is_err());
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
-        assert_eq!(read("config.json"), "{\"default\": \"mine\"}\n");
+        assert_eq!(read("config.yaml"), "{\"default\": \"mine\"}\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // A retry finishes, and the old config is saved.
         assert!(init(&path, true).unwrap());
-        assert_eq!(read("config.json.old"), "{\"default\": \"mine\"}\n");
+        assert_eq!(read("config.yaml.old"), "{\"default\": \"mine\"}\n");
         Config::load(&path, None).unwrap();
     }
 
@@ -1548,8 +1768,8 @@ mod tests {
                 "second": {"endpoint": "https://second.invalid/v1/chat/completions", "model": "two"},
             },
         });
-        let selected = Config::from_source(
-            Path::new("/tmp/config.json"),
+        let selected = from_source(
+            Path::new("/tmp/config.yaml"),
             Some("first"),
             file.to_string().into(),
             None,
@@ -1575,8 +1795,8 @@ mod tests {
             file
         };
         let load = |hidden: &[&str], profile: Option<&str>| {
-            Config::from_source(
-                Path::new("/tmp/config.json"),
+            from_source(
+                Path::new("/tmp/config.yaml"),
                 profile,
                 file(hidden).to_string().into(),
                 None,
@@ -1601,7 +1821,7 @@ mod tests {
     #[test]
     fn only_a_profile_is_hidden() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         let mut file = profile(json!({"hidden": true}));
         std::fs::write(&path, file.to_string()).unwrap();
         let show = Config::show(&path, Some("a")).unwrap();
@@ -1630,8 +1850,8 @@ mod tests {
             },
         });
         let choose = |profile: Option<&str>| {
-            Config::from_source(
-                Path::new("/tmp/config.json"),
+            from_source(
+                Path::new("/tmp/config.yaml"),
                 profile,
                 file.to_string().into(),
                 None,
@@ -1656,7 +1876,7 @@ mod tests {
         assert_eq!(error(json!({"profiles": {}})), "MissingProfile");
         assert_eq!(
             error(json!({"profiles": {"one": one}, "endpoints": "https://x.invalid/a"})),
-            "InvalidJson"
+            "InvalidYaml"
         );
     }
 
@@ -1666,8 +1886,8 @@ mod tests {
         let load = |name: &str| {
             let mut profiles = serde_json::Map::new();
             profiles.insert(name.to_owned(), one.clone());
-            Config::from_source(
-                Path::new("/tmp/config.json"),
+            from_source(
+                Path::new("/tmp/config.yaml"),
                 None,
                 json!({"profiles": profiles}).to_string().into(),
                 None,
@@ -1793,7 +2013,7 @@ mod tests {
             (extra(json!({"key": "x".repeat(5000)})), "InvalidExtraBody"),
             (responses(json!({"input": []})), "InvalidExtraBody"),
             (responses(json!({"reasoning": {}})), "InvalidExtraBody"),
-            (json!({"reasoning_effort": "extreme"}), "InvalidJson"),
+            (json!({"reasoning_effort": "extreme"}), "InvalidYaml"),
             (
                 json!({"reasoning_efforts": ["low", "low"]}),
                 "InvalidConfig",
@@ -1810,23 +2030,23 @@ mod tests {
                 cost(json!({"cache_read_usd_per_million": -0.1})),
                 "InvalidConfig",
             ),
-            (cost(json!({"unknown": 1})), "InvalidJson"),
-            (cost(above(json!({"tokens": 0}))), "InvalidJson"),
-            (cost(above(json!({"tokens": 1_000_000_001}))), "InvalidJson"),
-            (cost(above(json!({"tokens": -1}))), "InvalidJson"),
-            (cost(above(json!({"tokens": 1.5}))), "InvalidJson"),
+            (cost(json!({"unknown": 1})), "InvalidYaml"),
+            (cost(above(json!({"tokens": 0}))), "InvalidYaml"),
+            (cost(above(json!({"tokens": 1_000_000_001}))), "InvalidYaml"),
+            (cost(above(json!({"tokens": -1}))), "InvalidYaml"),
+            (cost(above(json!({"tokens": 1.5}))), "InvalidYaml"),
             (
                 cost(above(json!({"input_usd_per_million": -1.0}))),
                 "InvalidConfig",
             ),
-            (cost(above(json!({"above": {"tokens": 1}}))), "InvalidJson"),
+            (cost(above(json!({"above": {"tokens": 1}}))), "InvalidYaml"),
             (
                 cost(json!({"above": {"tokens": 1, "input_usd_per_million": 1.0}})),
-                "InvalidJson",
+                "InvalidYaml",
             ),
             (
                 json!({"cost": {"input_usd_per_million": 1.0}}),
-                "InvalidJson",
+                "InvalidYaml",
             ),
             (json!({"api_key_command": ""}), "InvalidCredentialSource"),
             (
@@ -1846,19 +2066,19 @@ mod tests {
                 "InvalidEndpoint",
             ),
             (json!({"model": ""}), "InvalidConfig"),
-            (json!({"max_tokens": 0}), "InvalidJson"),
-            (json!({"max_tokens": 4_294_967_296u64}), "InvalidJson"),
-            (json!({"context_tokens": 0}), "InvalidJson"),
-            (json!({"context_tokens": 1_000_000_001u64}), "InvalidJson"),
-            (json!({"command_output_bytes": 1023}), "InvalidJson"),
-            (json!({"command_output_bytes": 1_048_577}), "InvalidJson"),
-            (json!({"media": ["audio/wav"]}), "InvalidJson"),
+            (json!({"max_tokens": 0}), "InvalidYaml"),
+            (json!({"max_tokens": 4_294_967_296u64}), "InvalidYaml"),
+            (json!({"context_tokens": 0}), "InvalidYaml"),
+            (json!({"context_tokens": 1_000_000_001u64}), "InvalidYaml"),
+            (json!({"command_output_bytes": 1023}), "InvalidYaml"),
+            (json!({"command_output_bytes": 1_048_577}), "InvalidYaml"),
+            (json!({"media": ["audio/wav"]}), "InvalidYaml"),
             (
                 json!({"media": ["image/png", "image/png"]}),
                 "InvalidConfig",
             ),
             (json!({"cache_ttl": "1h"}), "InvalidConfig"),
-            (json!({"cache_ttl": "2h"}), "InvalidJson"),
+            (json!({"cache_ttl": "2h"}), "InvalidYaml"),
             (claude(json!({"max_tokens": null})), "InvalidConfig"),
             (claude(json!({"reasoning_effort": "none"})), "InvalidConfig"),
             (
@@ -1898,7 +2118,7 @@ mod tests {
     fn an_output_cap_is_any_positive_whole_number() {
         let cfg = config(profile(json!({"max_tokens": 384_000}))).unwrap();
         assert_eq!(cfg.profile.max_tokens, Some(Int(384_000)));
-        assert_eq!(error(profile(json!({"max_tokens": 0}))), "InvalidJson");
+        assert_eq!(error(profile(json!({"max_tokens": 0}))), "InvalidYaml");
     }
 
     #[test]
@@ -1991,8 +2211,8 @@ mod tests {
                 "b": {"endpoint": "https://provider.invalid/v1/chat/completions", "model": "m"},
             },
         });
-        let cfg = Config::from_source(
-            Path::new("/tmp/config.json"),
+        let cfg = from_source(
+            Path::new("/tmp/config.yaml"),
             Some("a"),
             file.to_string().into(),
             None,
@@ -2028,7 +2248,7 @@ mod tests {
     #[test]
     fn tracing_defaults_off_and_shows_the_winning_layer() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         for (file_value, profile_value, expected, source) in [
             (None, None, false, "default"),
             (Some(false), None, false, "file"),
@@ -2067,7 +2287,7 @@ mod tests {
     #[test]
     fn tracing_null_inherits_the_file_or_the_builtin_default() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         for file_value in [Value::Null, json!(false), json!(true)] {
             let mut file = profile(json!({"tracing": null}));
             file["tracing"] = file_value.clone();
@@ -2089,7 +2309,7 @@ mod tests {
     #[test]
     fn tracing_rejects_nonboolean_values_in_the_file_and_profiles() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         for value in [
             json!("true"),
             json!("false"),
@@ -2109,7 +2329,7 @@ mod tests {
                 layer["tracing"] = value.clone();
                 std::fs::write(&path, file.to_string()).unwrap();
                 let error = Config::load(&path, None).err().unwrap();
-                assert_eq!(error.name(), "InvalidJson", "{file}");
+                assert_eq!(error.name(), "InvalidYaml", "{file}");
                 assert!(
                     error.report(false).contains("expected a boolean"),
                     "{error}"
@@ -2119,21 +2339,86 @@ mod tests {
     }
 
     #[test]
-    fn comments_blank_whole_lines_only() {
-        let text = b"// head\n{\n  // note\n  \"a\": \"// kept\" // not a comment\n}\n";
-        let out = uncomment(text);
-        assert_eq!(out.len(), text.len() - 16);
-        assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 5);
-        assert!(json::parse::<Value>(&out).is_err());
-        let text = b"{\n  // note\n  \"a\": \"// kept\"\n}";
-        let value: Value = json::parse(&uncomment(text)).unwrap();
-        assert_eq!(value["a"], "// kept");
+    fn a_merge_key_reuses_a_block() {
+        // `&name` marks a block, `*name` reuses it whole, `<<` adds fields
+        // to a copy: the same rates twice, written once.
+        let text = "\
+default: b
+profiles:
+  b: &base
+    endpoint: https://provider.invalid/x
+    model: m
+    cost: &rates
+      input_usd_per_million: 1.0
+      output_usd_per_million: 2.0
+  c:
+    <<: *base
+    model: n
+    cost: *rates
+";
+        let load = |profile| {
+            let source: Arc<str> = text.into();
+            from_source(Path::new("/tmp/config.yaml"), Some(profile), source, None).unwrap()
+        };
+        let (b, c) = (load("b"), load("c"));
+        assert_eq!(b.profile.model, "m");
+        assert_eq!(c.profile.model, "n");
+        assert!(c.profile.cost.is_some(), "{:?}", c.profile.cost);
+    }
+
+    #[test]
+    fn a_duplicate_key_and_a_deep_document_fail() {
+        let error = from_source(
+            Path::new("/tmp/config.yaml"),
+            None,
+            "default: a\ndefault: b\n".into(),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.name(), "InvalidYaml");
+        let deep = format!("default: {}", "[".repeat(70)) + &"]".repeat(70);
+        let error = from_source(Path::new("/tmp/config.yaml"), None, deep.into(), None)
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "InvalidYaml");
+        assert!(error.report(false).contains("depth: 64"), "{error}");
+    }
+
+    #[test]
+    fn an_included_file_applies_beneath_the_one_that_names_it() {
+        let tmp = crate::test_support::tempdir();
+        std::fs::write(
+            tmp.path().join("shared.yaml"),
+            "retry_max: 7\nidle_timeout_s: 30\n",
+        )
+        .unwrap();
+        let path = tmp.path().join("config.yaml");
+        let file = "\
+include: [shared.yaml]
+default: a
+idle_timeout_s: 90
+profiles:
+  a:
+    endpoint: https://provider.invalid/x
+    model: m
+";
+        std::fs::write(&path, file).unwrap();
+        let cfg = Config::load(&path, None).unwrap();
+        assert_eq!(cfg.file.idle_timeout_s.0, 90, "the file wins over its include");
+        assert_eq!(cfg.file.retry_max.0, 7, "the include applies");
+        // A file it includes may not include: one level, so no cycle.
+        std::fs::write(tmp.path().join("deep.yaml"), "include: [shared.yaml]\n").unwrap();
+        std::fs::write(&path, "include: [deep.yaml]\n").unwrap();
+        let error = Config::load(&path, None).err().unwrap();
+        assert_eq!(error.name(), "NestedInclude");
+        assert!(error.report(false).contains("deep.yaml"), "{error}");
     }
 
     #[test]
     fn transport_needs_no_profile() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         std::fs::write(
             &path,
             br#"{"ca_file": "ca.pem", "proxy_env": true, "profiles": {}}"#,
@@ -2177,14 +2462,14 @@ mod tests {
         let resolved = argv(config(missing).unwrap());
         assert_eq!(resolved.0, Path::new("/tmp/missing"));
         for bad in [json!([]), json!([""]), json!(["/bin/sh", "a\0b"])] {
-            assert_eq!(error(profile(json!({"environment": bad}))), "InvalidJson");
+            assert_eq!(error(profile(json!({"environment": bad}))), "InvalidYaml");
         }
         // A field lh no longer reads fails as unknown, naming it.
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         std::fs::write(&path, profile(json!({"shell": "/bin/sh"})).to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
-        assert_eq!(error.name(), "InvalidJson");
+        assert_eq!(error.name(), "InvalidYaml");
         assert!(error.report(false).contains("unknown field `shell`"));
     }
 
@@ -2192,14 +2477,14 @@ mod tests {
     fn xdg_paths_win_over_home_and_relative_values_are_ignored() {
         let path = |p: &str| Some(PathBuf::from(p));
         let paths = Paths::from(path("/xdg/config"), path("relative"), path("/home/t")).unwrap();
-        assert_eq!(paths.config, Path::new("/xdg/config/lh/config.json"));
+        assert_eq!(paths.config, Path::new("/xdg/config/lh/config.yaml"));
         assert_eq!(
             paths.sessions,
             Path::new("/home/t/.local/state/lh/sessions")
         );
         assert_eq!(paths.auth, Path::new("/home/t/.local/state/lh/chatgpt"));
         let paths = Paths::from(None, None, path("/home/t")).unwrap();
-        assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.json"));
+        assert_eq!(paths.config, Path::new("/home/t/.config/lh/config.yaml"));
         assert!(Paths::from(None, None, path("relative")).is_err());
         assert!(Paths::from(path("/c"), None, None).is_err());
     }
@@ -2217,7 +2502,7 @@ mod tests {
         let keys: BTreeMap<String, Vec<String>> = (keys.into_iter())
             .map(|(key, chain)| (key, chain.names()))
             .collect();
-        assert_eq!(keys, table, "config.json and keys.rs DEFAULTS agree");
+        assert_eq!(keys, table, "config.yaml and keys.rs DEFAULTS agree");
     }
 
     #[test]
@@ -2267,10 +2552,19 @@ mod tests {
         assert_eq!(colors.background, Color::Rgb(10, 11, 12));
         assert_eq!(colors.foreground, Color::Default);
         assert_eq!(colors.secondary, Color::Index(244));
-        assert_eq!(colors.accent, Color::Default);
+        assert_eq!(colors.accent.pool(), [Color::Default]);
         assert_eq!(
             config(profile(json!({}))).unwrap().file.colors,
             Colors::default()
+        );
+        // The accent takes one color or a pool, and a session picks from the
+        // pool by its own id.
+        let mut file = profile(json!({}));
+        file["colors"] = json!({"accent": [9, "#ff0000", "default"]});
+        let colors = config(file).unwrap().file.colors;
+        assert_eq!(
+            colors.accent.pool(),
+            [Color::Index(9), Color::Rgb(255, 0, 0), Color::Default]
         );
         for bad in [
             json!(256),
@@ -2278,52 +2572,58 @@ mod tests {
             json!("#12345"),
             json!("#12345g"),
             json!("red"),
+            json!([256]),
+            json!([1, "red"]),
         ] {
             let mut file = profile(json!({}));
             file["colors"] = json!({ "accent": bad });
-            assert_eq!(error(file), "InvalidJson", "{bad}");
+            assert_eq!(error(file), "InvalidYaml", "{bad}");
         }
         let mut file = profile(json!({}));
         file["colors"] = json!({"red": 1});
-        assert_eq!(error(file), "InvalidJson");
+        assert_eq!(error(file), "InvalidYaml");
     }
 
     #[test]
     fn a_mistake_names_the_file_and_quotes_its_line() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         let shown = crate::error::home(&path);
-        for (body, reason) in [
-            ("\"version\": 1", "unknown field `version`"),
+        for (body, reason, line) in [
+            ("\"version\": 1", "unknown field `version`", 3),
             (
                 "\"retry_max\": 17",
                 "integer `17`, expected a whole number in 0..=16",
+                3,
             ),
-            ("\"profiles\": {}, \"profiles\": {}", "duplicate key"),
+            // A duplicate is the map's mistake, not the line's.
+            (
+                "\"profiles\": {}, \"profiles\": {}",
+                "duplicate entry",
+                2,
+            ),
             // The old name of `secondary` is no alias.
             (
                 "\"profiles\": {\"a\": {\"colors\": {\"gray\": 8}}}",
                 "unknown field `gray`",
+                3,
             ),
         ] {
-            std::fs::write(&path, format!("// old format\n{{\n  {body}\n}}\n")).unwrap();
+            std::fs::write(&path, format!("# the old format\n{{\n  {body}\n}}\n")).unwrap();
             let error = Config::load(&path, None).err().unwrap();
-            assert_eq!(error.name(), "InvalidJson");
+            assert_eq!(error.name(), "InvalidYaml");
             let report = error.report(false);
             let head = report.lines().next().unwrap();
-            assert!(head.starts_with("InvalidJson: ") && head.contains(reason));
-            assert!(report.contains(&format!("\n  path: {shown}\n  line: 3, column ")));
-            assert!(
-                report.contains(&format!("\n  3 |   {body}\n    |   ")),
-                "{report}"
-            );
+            assert!(head.starts_with("InvalidYaml: ") && head.contains(reason));
+            assert!(report.contains(&format!("\n  path: {shown}\n  line: {line}, column ")));
+            assert!(report.contains(&format!("\n  {line} | ")), "{report}");
         }
     }
 
     #[test]
     fn mcp_servers_are_checked_as_the_file_loads() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         let load = |servers: Value, mcp: Value| {
             let mut file = profile(json!({"mcp": mcp}));
             file["mcp_servers"] = servers;
@@ -2369,7 +2669,7 @@ mod tests {
             ),
         ] {
             let error = load(servers, json!([])).err().unwrap();
-            assert_eq!(error.name(), "InvalidJson");
+            assert_eq!(error.name(), "InvalidYaml");
             let report = error.report(false);
             assert!(report.lines().next().unwrap().contains(reason), "{report}");
             assert!(report.contains("\n  1 | {"), "{report}");
@@ -2395,7 +2695,7 @@ mod tests {
             ("", "InvalidServerName"),
         ] {
             let error = load(servers.clone(), json!([entry])).err().unwrap();
-            assert_eq!(error.name(), "InvalidJson");
+            assert_eq!(error.name(), "InvalidYaml");
             let report = error.report(false);
             assert!(report.lines().next().unwrap().contains(reason), "{report}");
         }
@@ -2465,7 +2765,7 @@ mod tests {
     #[test]
     fn a_bad_rule_or_missing_directory_names_where() {
         let tmp = crate::test_support::tempdir();
-        let path = tmp.path().join("config.json");
+        let path = tmp.path().join("config.yaml");
         let shown = crate::error::home(&path);
         let mut file = profile(json!({}));
         file["policy"] = json!({"shell": {"git push": "deny", "ls (": "deny"}});

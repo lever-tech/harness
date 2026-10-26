@@ -19,7 +19,18 @@ pub enum Code {
     Down,
     Home,
     End,
-    /// A key the UI has no use for, such as F1 or Page Up.
+    PageUp,
+    PageDown,
+    /// The wheel: not a key of the keyboard, and no binding names it.
+    WheelUp,
+    WheelDown,
+    /// The primary mouse button, pressed on a cell: no binding names it.
+    Click,
+    /// The primary button, moved with a cell under it.
+    Drag,
+    /// The primary button, let go of, on a cell.
+    Release,
+    /// A key the UI has no use for, such as F1.
     Other,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,6 +99,8 @@ impl Key {
             "down" => Code::Down,
             "home" => Code::Home,
             "end" => Code::End,
+            "pgup" | "pageup" => Code::PageUp,
+            "pgdn" | "pagedown" => Code::PageDown,
             _ => {
                 let mut chars = name.chars();
                 match (chars.next(), chars.next()) {
@@ -110,6 +123,43 @@ impl Key {
             _ => true,
         };
         if ok { Ok(key) } else { Err(invalid()) }
+    }
+    /// The key as config writes it, for a hint on screen.
+    pub fn name(&self) -> String {
+        let mut name = String::new();
+        for (prefix, set) in [
+            ("ctrl+", self.control),
+            ("alt+", self.alt),
+            ("shift+", self.shift),
+        ] {
+            if set {
+                name.push_str(prefix);
+            }
+        }
+        let code = match self.code {
+            Code::Char(ch) => return format!("{name}{ch}"),
+            Code::Enter => "enter",
+            Code::Tab => "tab",
+            Code::Backspace => "backspace",
+            Code::Delete => "delete",
+            Code::Esc => "esc",
+            Code::Left => "left",
+            Code::Right => "right",
+            Code::Up => "up",
+            Code::Down => "down",
+            Code::Home => "home",
+            Code::End => "end",
+            Code::PageUp => "pgup",
+            Code::PageDown => "pgdn",
+            Code::WheelUp => "wheel up",
+            Code::WheelDown => "wheel down",
+            Code::Click => "click",
+            Code::Drag => "drag",
+            Code::Release => "release",
+            Code::Other => "other",
+        };
+        name.push_str(code);
+        name
     }
 }
 
@@ -139,6 +189,12 @@ pub enum Bound {
     TurnCancel,
     /// Edit the whole conversation in `$VISUAL` or `$EDITOR`.
     EditorOpen,
+    /// Open every command over the prompt, filling it and never sending it.
+    PaletteOpen,
+    /// Read the transcript further back, or nearer the newest row.
+    ScrollUp,
+    ScrollDown,
+    ScrollLatest,
 }
 
 const NAMES: &[(&str, Bound)] = &[
@@ -153,6 +209,10 @@ const NAMES: &[(&str, Bound)] = &[
     ("app.quit", Bound::AppQuit),
     ("turn.cancel", Bound::TurnCancel),
     ("editor.open", Bound::EditorOpen),
+    ("palette.open", Bound::PaletteOpen),
+    ("scroll.up", Bound::ScrollUp),
+    ("scroll.down", Bound::ScrollDown),
+    ("scroll.latest", Bound::ScrollLatest),
 ];
 
 impl Bound {
@@ -170,7 +230,12 @@ impl Bound {
 pub const DEFAULTS: &[(&str, &[&str])] = &[
     (
         "esc",
-        &["list.close", "twice:turn.cancel", "twice:prompt.clear"],
+        &[
+            "scroll.latest",
+            "list.close",
+            "twice:turn.cancel",
+            "twice:prompt.clear",
+        ],
     ),
     (
         "ctrl+c",
@@ -182,8 +247,12 @@ pub const DEFAULTS: &[(&str, &[&str])] = &[
     ("tab", &["list.fill", "prompt.complete"]),
     ("up", &["list.up"]),
     ("down", &["list.down"]),
-    ("ctrl+p", &["list.up"]),
+    ("ctrl+p", &["list.up", "palette.open"]),
     ("ctrl+n", &["list.down"]),
+    ("pgup", &["scroll.up"]),
+    ("pgdn", &["scroll.down"]),
+    ("shift+up", &["scroll.up"]),
+    ("shift+down", &["scroll.down"]),
 ];
 
 /// One action in a key's list. `twice` acts only on a second press of the
@@ -223,6 +292,12 @@ impl Bindings {
     /// The actions for `key`, in the order they are tried.
     pub fn chain(&self, key: Key) -> &[Entry] {
         self.0.get(&key).map_or(&[], Vec::as_slice)
+    }
+    /// The first key bound to `bound`, for a hint on screen.
+    pub fn first(&self, bound: Bound) -> Option<Key> {
+        (self.0.iter())
+            .find(|(_, entries)| (entries.iter()).any(|entry| entry.bound == bound && !entry.twice))
+            .map(|(key, _)| *key)
     }
 }
 
@@ -322,10 +397,24 @@ mod tests {
         assert_eq!(
             chain("esc"),
             [
+                once(Bound::ScrollLatest),
                 once(Bound::ListClose),
                 twice(Bound::TurnCancel),
                 twice(Bound::PromptClear)
             ]
+        );
+        for (key, bound) in [
+            ("pgup", Bound::ScrollUp),
+            ("pgdn", Bound::ScrollDown),
+            ("shift+up", Bound::ScrollUp),
+            ("shift+down", Bound::ScrollDown),
+        ] {
+            assert_eq!(chain(key), [once(bound)], "{key}");
+        }
+        // The wheel scrolls, and no binding names it.
+        assert_eq!(
+            bindings.first(Bound::ScrollLatest).map(|key| key.name()),
+            Some("esc".into())
         );
         assert_eq!(chain("ctrl+g"), [once(Bound::EditorOpen)]);
         assert_eq!(

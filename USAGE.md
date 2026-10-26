@@ -2,22 +2,22 @@
 
 Current CLI and operational reference. Run `lh --help` for invocation syntax,
 `/help` in either UI for its command grammar, and `lh config show` for the
-effective configuration. See the [default config](src/config.json) for field
+effective configuration. See the [default config](src/config.yaml) for field
 comments.
 
 ## Quick start
 
 ```text
-lh init                  # writes ~/.config/lh/config.json
+lh init                  # writes ~/.config/lh/config.yaml
 lh auth login            # optional: log in with a ChatGPT subscription
 lh                       # open the terminal UI
 ```
 
-`lh init` writes the commented default config, with no policy rules, so every
-call asks first; `--force` moves a differing file to `NAME.old`. Edit its
-profiles: each names an endpoint, a model, and an `api_key_command` that
-prints the key, such as `printenv ANTHROPIC_API_KEY` or `lh auth token` for a
-ChatGPT login.
+`lh init` writes the commented default config, which allows every `agent`
+call and makes shell and mcp calls ask first; `--force` moves a differing
+file to `NAME.old`. Edit its profiles: each names an endpoint, a model, and an
+`api_key_command` that prints the key, such as `printenv ANTHROPIC_API_KEY` or
+`lh auth token` for a ChatGPT login.
 
 ## Develop
 
@@ -53,7 +53,9 @@ build never kills, replaces or refuses it. The same holds for `mk run` after a
 rebuild. No terminal or persistent `lh serve` entry has to stop first. A
 session the older runtime still holds answers `SessionBusy` to the newer build
 until its work finishes or is cancelled, so finish that work in its own views
-before opening the same session in the new build.
+before opening the same session in the new build. A turn it is still running is
+not cancellable from the newer build's views, which name that process rather
+than claim a cancel they cannot make; cancel it in the old build's own view.
 
 Before upgrading, retain the old executable, and back up session data
 privately once its runtime has exited. Do not open backups as live sessions: a
@@ -111,7 +113,8 @@ cancellation. Approval answers target the displayed run and question directly;
 a stale answer is never retried against another question. If a question has
 already closed (answered elsewhere, cancelled, or its child stopped), the
 terminal reports it and stays open. Closing or switching a view does not cancel
-accepted work. Use Ctrl-C or the cancel binding to stop it explicitly. Idle
+accepted work. Use Ctrl-C or the cancel binding to stop it explicitly; a turn another
+lh process's runtime owns is named instead, since only that process can cancel it. Idle
 history edits still require a free session writer and are checked against the
 log you saw.
 
@@ -172,9 +175,10 @@ the reader is looking at. The view keeps 16 MiB of rows and reads the log back
 scrolls to its first prompt. `esc` returns to the newest row.
 
 The prompt's rows are capped at half the screen or three, whichever is more,
-and a longer prompt shows `↑ N more` or `↓ N more` centred where a row would
-be, with the cursor's row always in sight. A picker opens under the bottom
-rule and the status line under that. `/rewind` and an editor edit repaint the
+and a longer prompt counts what is out of sight on the middle of the rules
+around it, `↑ N more` above and `↓ N more` below in one column, with the
+cursor's row always in sight. A picker opens under the bottom rule and the
+status line under that. `/rewind` and an editor edit repaint the
 transcript from the log, and a switch to another session or a new width reads
 it again and writes it from the top.
 
@@ -227,7 +231,7 @@ without queued messages does nothing.
 | --- | --- |
 | Enter | Send; while a turn runs, queue for its next pause, or end a wait for children at once. With empty input, interrupt and send all queued messages now |
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
-| Esc | Close a list, else return to the newest row. Esc twice, soon after: cancel a running turn; again, clear the prompt |
+| Esc | Return to the newest row; else close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
 | Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
 | Up, Down | Move between lines, then through sent prompts |
 | PgUp, PgDn, Shift-Up, Shift-Down, wheel | Read the transcript further back or nearer the newest row |
@@ -237,6 +241,17 @@ without queued messages does nothing.
 | Ctrl-W, Ctrl-U, Ctrl-A, Ctrl-E | Delete a word or to the line's start; jump to the line's start or end |
 | Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
 | Ctrl-D | Exit, on an empty prompt |
+
+A click acts on what its row says: the turn's phase cancels it, a `↑ N more`
+or `↓ N more` count puts the cursor at the start or the end of the prompt,
+`↓ latest message` returns to the newest row, a list's row is chosen and a
+second click takes it, a question's hint answers with that key, the session's
+name opens the session list, and a call's row opens the file its output went
+to. A drag over anything a click does not act on selects the cells it covers,
+shown reversed, and letting go copies them as they are drawn to the terminal's
+clipboard, through OSC 52: a terminal that does not take that sequence copies
+nothing, and tmux needs `set-clipboard on`. Shift+drag is the terminal's own
+selection, over every row.
 
 The `keys` section of the config binds each key to actions, tried in order:
 the first whose condition holds runs, and a key none applies to types as
@@ -266,7 +281,8 @@ waits for **y**.
 In the editor each message is a `::: kind` block; change, delete, or add
 blocks.
 
-An approval shows the exact command and the rule that asked, wrapped to the
+An approval shows the exact command, the model's one-sentence description
+when `"command_descriptions": true`, and the rule that asked, wrapped to the
 terminal with its own lines kept. An approval, and the end of a turn, ring the
 bell and post a desktop notification naming the session; approvals queued
 behind the one shown do not ring again (`"notify": false` turns both off).
@@ -372,7 +388,10 @@ That storage contains prompt text; closing the tab ends its lifetime, subject
 to the browser's session-restore behavior. Storage failure is shown; keep the
 page open to retain its copies. Restoring an input never submits it.
 Transport failure can leave admission uncertain; clients do not
-retry it automatically. Event-stream cursors are opaque and generation-qualified.
+retry it automatically. Every command carries a 16-byte key the client
+generates, and the runtime keeps the last 128 receipts, so a command resent
+under the same key reads the reply it was owed instead of running twice.
+Event-stream cursors are opaque and generation-qualified.
 A replay gap or server restart resets the view from a bounded log snapshot and
 current approvals. A call's output is at `/artifact/tool-N.bin`.
 
@@ -478,10 +497,24 @@ local stdio bridge.
 
 ## Configuration
 
-JSON with `//` line comments. Each field comes from the profile, else the
-file, else the [default config](src/config.json), which explains its fields.
-`lh config show` prints what applies and where each value comes from.
-`--profile` picks a profile, else `default`, else the only one not hidden.
+YAML, where `#` starts a comment. Each field comes from the profile, else
+the file, else the [default config](src/config.yaml), which explains its
+fields. `lh config show` prints what applies and where each value comes from,
+naming the file that set it. `--profile` picks a profile, else `default`, else
+the only one not hidden.
+
+A setting shared by several profiles is written once: `&name` marks a block,
+`*name` reuses it whole, and `<<: *name` adds fields to a copy of it. Files
+share settings too: `include: [shared.yaml]` applies each listed file beneath
+the one that names it, later files over earlier ones, every path relative to
+the file it is written in. Only the file named on the command line includes,
+one level: an included file that includes is refused, so no file can reach
+itself. A setting an included file makes can be overridden, never removed.
+
+The configuration is the format lh reads as YAML; a malformed one is refused
+at its line. A policy rule's key is an implicit key, which YAML reads only up
+to 1024 characters; a longer regex is written in the explicit form, `? key`
+then `: allow` on the next line.
 
 | Field | Meaning |
 | --- | --- |
@@ -495,12 +528,17 @@ file, else the [default config](src/config.json), which explains its fields.
 | `environment` | Launcher saved when a session starts; default `["bash", "-c"]`, found on `PATH` |
 | `media` | File types the model may read with `view`, such as `image/png` |
 | `agents`, `mcp` | Profiles it may start; MCP servers it may use |
-| `instructions`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt |
+| `rules`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt; `rules` is a profile's own, never the file's |
 | `snippets` | Where Tab finds `$name` |
 | `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP beyond loopback, CA roots, proxies |
 | `extra_body` | Fields merged into each request |
 | `tracing` | Additional local execution metadata; off by default, nothing uploaded |
-| `colors` | Four UI colors; `NO_COLOR` turns them off |
+| `colors` | Four UI colors; `accent` may be a list a session picks from; `NO_COLOR` turns them off |
+
+`accent` takes one color or a list of them. With a list, each session picks
+one color by its session id and keeps it, in every view and every rerun, so
+two sessions side by side read as two. The built-in list is the bright
+entries of your theme, 9 to 14.
 
 The session name uses `accent` as its badge background, with text in the UI
 background color (including the terminal default). A `default` accent leaves
@@ -508,9 +546,9 @@ the name plain. Your prompts use a `secondary` background that fills each of
 their rows to the screen's width, blank rows inside the message included; a
 `default` secondary leaves them on the background.
 
-A session keeps its model, instructions, and tools until `/profile` (or `lh
-run --profile`) applies a changed config; each turn warns until then. Rules
-and limits apply at once. Its saved launcher and host launch directory do not
+A session keeps its model, rules, and tools until `/profile` (or `lh
+run --profile`) applies a changed config; each turn warns until then. Policy
+rules and limits apply at once. Its saved launcher and host launch directory do not
 change with the config or profile, even when the frame is explicitly applied.
 `config show` describes configuration, not an existing session's saved launcher.
 
@@ -535,7 +573,8 @@ change with the config or profile, even when the frame is explicitly applied.
 - An action is `allow`, `ask`, `deny`, or a program that decides (exit 0
   allows, 2 denies, anything else asks). `"shell": "allow"` allows every
   call.
-- A profile's `policy` replaces the file's whole.
+- A profile's `policy` replaces the file's whole, and the file's replaces
+  the default's, which allows every `agent` call.
 - `( [^;&|<>$`()\n]*)?` after a command allows arguments but no second
   command, redirect, or substitution. `.*` does not: `git status.*` allows
   `git status; rm -rf ~`.
@@ -594,7 +633,10 @@ and snippets run on this machine, outside `environment`. Use unattended
 
 A session is a private directory, by default under
 `$XDG_STATE_HOME/lh/sessions/`, with an append-only log, `conversation.jsonl`,
-and the calls' output files. Each line is a JSON record, so `jq` reads it:
+the calls' output files, and `live-INCARNATION-RUN.jsonl` for a turn that
+reports while it runs: its streamed text and its phase, which the log does not
+hold yet. The log is the record, and every view reads the same two files.
+Each line is a JSON record, so `jq` reads it:
 
 ```sh
 jq -c 'select(.type=="attempt") | [.http_status, .usage.completion_tokens, .error]' DIR/conversation.jsonl
@@ -604,7 +646,9 @@ On exit the UI prints the command that resumes the session; `/session` and `lh
 --session ID` open one. Several windows may open one session: each shows what
 the others write, and share one live turn, queue, approvals and cancellation.
 Each window selects its own session. Selection and disconnect never cancel work;
-only an explicit cancellation does. Nothing is deleted automatically.
+only an explicit cancellation does. Nothing a turn wrote is deleted
+automatically, except its live file: opening the session removes the files of
+turns that never closed and all but the newest four that did.
 
 The first record saves `environment` as a program/argument array and `cwd` as
 the **host** directory in which that launcher starts. A remote or non-Unix
@@ -638,8 +682,8 @@ on the next turn; turning it off never deletes earlier data.
 No provider requests, prompts or caches change. Nothing is uploaded. Ordinary
 conversation/usage/tool logs continue with tracing off. Trace records stay
 hidden in both UIs and appear in `lh run --json`. Tracing does not itself
-change the format; the current writer and auditor require session version 10.
-Older logs are not converted, and older binaries cannot read version 10. See the
+change the format; the current writer and auditor require session version 11.
+Older logs are not converted, and older binaries cannot read version 11. See the
 [runbook](examples/session_audit/README.md#tracing-records) for metadata,
 privacy, build-identity limits and format details.
 
@@ -681,7 +725,7 @@ responses and accounting failures. A separate opt-in smoke check can send a
 fixed synthetic history to the `luna` profile:
 
 ```text
-mk eval-compaction -- --live --config /absolute/config.json --output /absolute/new-eval-dir
+mk eval-compaction -- --live --config /absolute/config.yaml --output /absolute/new-eval-dir
 ```
 
 This is **live, paid inference**, never part of ordinary tests or CI. The

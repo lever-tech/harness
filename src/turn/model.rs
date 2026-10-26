@@ -95,9 +95,9 @@ impl Turn<'_, '_> {
             let timings = reply.map(|r| r.speed).filter(|s| *s != Speed::default());
             let usage = reply.and_then(|r| r.usage);
             // The profile's price for the model the request went to, when
-            // the provider sends none.
+            // the provider sends none, or sends a zero against real tokens.
             let frame = self.frame();
-            let estimate = (usage.filter(|u| u.cost_usd.is_none()))
+            let estimate = (usage.filter(|u| !u.reports_cost()))
                 .zip(super::rates(self.cfg, &frame.model))
                 .and_then(|(usage, cost)| usage.estimate(&cost, frame.cache_ttl));
             self.log(Record::Attempt(Attempt {
@@ -229,7 +229,13 @@ impl Turn<'_, '_> {
         };
         let mut decoder = D::default();
         let endpoint = self.frame().endpoint.clone();
-        let (flag, emit) = (self.flag, &mut self.sink.emit);
+        let flag = self.flag;
+        // No record is written while an attempt streams, so one mark before
+        // it holds for every line the attempt reports.
+        self.mark();
+        // Streamed text is a live line too: report it the way the turn
+        // reports everything else.
+        let mut emit = |event: Event| self.sink.report(event);
         let (mut shown, mut status, mut bytes) = ((0, 0), 0, 0);
         let mut retry_after = None;
         let mut request_id = None;
@@ -254,7 +260,7 @@ impl Turn<'_, '_> {
                                 if first && timed.any.is_some() {
                                     (emit)(Event::Generating)?;
                                 }
-                                show(d, &mut shown, now - started, emit)
+                                show(d, &mut shown, now - started, &mut emit)
                             });
                         if let Some(line) = decoder.failure().and_then(provider_line) {
                             (emit)(Event::Warning {

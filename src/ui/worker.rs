@@ -11,14 +11,15 @@ use crate::{
     clock::Clock,
     config::Config,
     error::{Error, Result},
+    file,
     policy::Approval,
     runtime::{self, Client, Question},
-    session::{self, Outcome},
+    session,
     turn::{Event, Task},
 };
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -29,14 +30,14 @@ use std::{
 };
 
 pub(super) enum Message {
-    Event(runtime::Frame),
+    Event(Line),
     Approval(Question),
     Resolved(u64, u64),
-    Resync(Option<u64>),
+    Resync,
     Returned(Vec<runtime::Returned>),
     Pending(Vec<runtime::Receipt>, u64),
     Observed(Option<u64>, u64),
-    Finished(u64, Result<Outcome>, Option<u64>),
+    Finished(runtime::Failure),
     Spending(session::Snapshot),
     Failed(Error),
 }
@@ -66,6 +67,7 @@ impl Worker {
     ) -> Result<Self> {
         let client = Client::open(cfg, path, sessions, seen, name, clock.clone())?;
         let initial_run = client.current_run().unwrap_or(0);
+        let incarnation = client.incarnation.clone();
         let client = Arc::new(Mutex::new(client));
         let running = Arc::new(AtomicU64::new(initial_run));
         let admitted = Arc::new(AtomicU64::new(0));
@@ -73,32 +75,34 @@ impl Worker {
         let seen = Arc::new(AtomicU64::new(seen.unwrap_or(0)));
         let stop_reader = Arc::new(Flag::new(false));
         let (sender, receiver) = mpsc::sync_channel(8);
-        let (remote, busy, stop) = (
-            Arc::clone(&client),
-            Arc::clone(&running),
-            Arc::clone(&stop_reader),
-        );
+        let (remote, stop) = (Arc::clone(&client), Arc::clone(&stop_reader));
         let accounting = path.to_owned();
+        let seen_path = path.to_owned();
+        let start = seen.load(Ordering::Relaxed);
         let polling = Clock::default();
         let thread = thread::Builder::new()
             .name("session-view".into())
             .spawn(move || {
-                let mut questions = BTreeMap::new();
                 let mut spending = session::Spending::new(&accounting);
                 let mut accounted = None;
-                let mut pending = None;
+                // The session's two files, read here instead of through the
+                // ring: its log for what is durable, its live file for what a
+                // turn reports while it runs.
+                // The foreground has already replayed what it shows; this
+                // reader needs the interval after it, so at zero it reads the
+                // header and goes on rather than asking for the whole log.
+                let mut files = Files::new(&seen_path, start);
                 while !stop.load(Ordering::Relaxed) {
-                    let update = {
-                        // Admission and observed busy state change together. No
-                        // old poll can erase the receipt of a newer admission.
+                    let read = {
+                        // Admission and observed busy state change together. A
+                        // poll names the admissions it predates, so the
+                        // foreground never applies it over a newer submit.
                         let client = remote.lock().unwrap_or_else(|e| e.into_inner());
-                        client.poll().map(|update| {
-                            busy.store(update.busy.unwrap_or(0), Ordering::Relaxed);
-                            (update, admission.load(Ordering::Relaxed))
-                        })
+                        let before = admission.load(Ordering::Relaxed);
+                        client.status(true).map(|status| (status, before))
                     };
-                    let (update, through) = match update {
-                        Ok(update) => update,
+                    let (status, through) = match read {
+                        Ok(read) => read,
                         Err(error) if error.name() == "RuntimeQuestionLimit" => {
                             // A mixed parent/child snapshot can race question
                             // replacement. Retry only this read, retaining the
@@ -113,7 +117,8 @@ impl Worker {
                             break;
                         }
                     };
-                    if publish(&sender, &mut questions, &mut pending, update, through).is_err() {
+                    if let Err(error) = files.read(&sender, &incarnation, status, through) {
+                        let _ = sender.send(Message::Failed(error));
                         break;
                     }
                     let now = polling.now();
@@ -149,17 +154,34 @@ impl Worker {
     pub(super) fn running(&self) -> bool {
         self.running.load(Ordering::Relaxed) != 0
     }
+    /// The run this view knows is live, as the authority last said and as a
+    /// turn's own end report corrects it.
+    pub(super) fn live(&self) -> Option<u64> {
+        Some(self.running.load(Ordering::Relaxed)).filter(|run| *run != 0)
+    }
     pub(super) fn run(&self) -> Option<u64> {
         self.observed
     }
-    /// Applied by the foreground, never by the polling thread. A poll that
-    /// predates our own accepted action cannot erase that action's target.
+    /// Applied by the foreground, never by the polling thread. `through` is
+    /// the admission the poll predates, so a poll older than our own accepted
+    /// action cannot erase that action's target or hide that it runs.
     pub(super) fn observe(&mut self, run: Option<u64>, through: u64) {
         if through >= self.admitted.load(Ordering::Relaxed) {
             if self.observed != run {
                 self.cancelled.store(false, Ordering::Relaxed);
             }
             self.observed = run;
+            self.running.store(run.unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+    /// This run is over, whatever a poll that predates our own admission
+    /// said. The next poll names what runs now, if anything.
+    pub(super) fn finished(&mut self, run: u64) {
+        if self.observed == Some(run) {
+            self.observed = None;
+        }
+        if self.running.load(Ordering::Relaxed) == run {
+            self.running.store(0, Ordering::Relaxed);
         }
     }
     pub(super) fn seen(&self) -> u64 {
@@ -290,13 +312,17 @@ impl Worker {
         }
         Ok(accepted)
     }
-    pub(super) fn stop(&self) {
+    /// Ask the authority to cancel the run this view saw. None when this view
+    /// saw no run: another lh process then owns the turn it follows, and only
+    /// that process's runtime can cancel it.
+    pub(super) fn stop(&self) -> Option<bool> {
+        let run = self.run()?;
         let client = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(run) = self.run()
-            && client.stop(run).unwrap_or(false)
-        {
+        let accepted = client.stop(run).unwrap_or(false);
+        if accepted {
             self.cancelled.store(true, Ordering::Relaxed);
         }
+        Some(accepted)
     }
     pub(super) fn stopped(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
@@ -326,67 +352,278 @@ fn discard(mut next: impl FnMut() -> Result<Option<Input>>) -> Result<bool> {
     }
     Ok(next()?.is_some())
 }
-
 fn post(sender: &SyncSender<Message>, message: Message) -> Result<()> {
     sender.send(message).map_err(|_| Error::new("OutputFailed"))
 }
-fn publish(
-    sender: &SyncSender<Message>,
-    questions: &mut BTreeMap<(u64, u64), Question>,
-    pending: &mut Option<(Vec<runtime::Receipt>, u64)>,
-    update: runtime::Update,
-    through: u64,
-) -> Result<()> {
-    if update.resync {
-        post(sender, Message::Resync(update.log_end))?;
+/// The live file of the run this view saw running. Its lines reach the view
+/// before the log's records they follow, and its last line closes it: a turn
+/// writes `turn_end` before it publishes its result, so a view that finds the
+/// run over still reads the text it streamed.
+struct Live {
+    run: u64,
+    reader: session::Reader,
+}
+/// One thing the view shows: a record the log holds, or an event a turn wrote
+/// to its live file, each at the log length it stood at.
+pub(super) struct Line {
+    pub log_end: Option<u64>,
+    pub event: Event,
+}
+impl Line {
+    /// Records at the cutoff are already shown; transient events at equality
+    /// belong to the live reply after that record. Check when applying, not
+    /// while reading: the view may have reread its log in the meantime.
+    pub(super) fn after(&self, cutoff: u64) -> bool {
+        self.log_end.is_none_or(|end| match self.event {
+            Event::Record(_) => end > cutoff,
+            _ => end >= cutoff,
+        })
     }
-    for frame in update.events {
-        // An attached view already reads an idle session's durable history.
-        // Old startup warnings in replay must not replace a later command's
-        // validation error; current/live warnings still reach the status line.
-        if update.resync && update.busy.is_none() && matches!(frame.event, Event::Warning { .. }) {
-            continue;
+}
+/// The session's two files, read by the background thread: the log for what
+/// is durable, the live file for what a turn reports while it runs. What
+/// neither holds — the approvals, the prompts waiting, the warnings, the run
+/// itself — comes from the authority's `Status`, whole, every time.
+struct Files {
+    path: PathBuf,
+    tail: session::Tail,
+    live: Option<Live>,
+    questions: BTreeMap<(u64, u64), Question>,
+    pending: Option<(Vec<runtime::Receipt>, u64)>,
+    /// The last run whose end this view reported.
+    ended: Option<u64>,
+    /// The busy state and admission this view was last told of.
+    observed: Option<(Option<u64>, u64)>,
+    /// The log length a failed read was last reported at: a log that stays
+    /// unreadable is announced once, not on every tick.
+    trouble: Option<u64>,
+    /// The first `Status` names no news: an old end is not this view's.
+    joined: bool,
+}
+impl Files {
+    fn new(path: &Path, start: u64) -> Self {
+        Self {
+            path: path.to_owned(),
+            tail: session::Tail::scripted(path, start),
+            live: None,
+            questions: BTreeMap::new(),
+            pending: None,
+            ended: None,
+            observed: None,
+            trouble: None,
+            joined: false,
         }
-        post(sender, Message::Event(frame))?;
     }
-    post(sender, Message::Observed(update.busy, through))?;
-    let (resolved, added) = Question::replace(questions, update.questions);
-    for question in resolved {
-        post(sender, Message::Resolved(question.run, question.id))?;
+    /// Emit both files, then what no file holds.
+    fn read(
+        &mut self,
+        sender: &SyncSender<Message>,
+        incarnation: &str,
+        status: runtime::Status,
+        through: u64,
+    ) -> Result<()> {
+        let run = status.busy;
+        if let Some(current) = self.live.as_mut() {
+            // A run that is no longer the one working ended without being
+            // read to its last line here: drain it, then leave it for the new
+            // run's file.
+            let closed = stream(
+                sender,
+                &mut self.tail,
+                &self.path,
+                current,
+                incarnation,
+                &mut self.trouble,
+            )?;
+            if closed || Some(current.run) != run {
+                self.live = None;
+            }
+        }
+        if self.live.is_none() {
+            // A turn can start and end between two polls: the authority names
+            // the file whose lines the log does not hold, so open it once to
+            // read them before the result is published.
+            let wanted = run.or_else(|| self.unreported(&status));
+            if let Some(run) = wanted
+                // The session may not exist yet: an admitted turn creates it.
+                && let Some(dir) = file::missing(file::Directory::open(&self.path))?
+                && let Some(reader) =
+                    session::Reader::open(&dir, &format!("live-{incarnation}-{run}.jsonl"))?
+            {
+                self.live = Some(Live { run, reader });
+            }
+        }
+        if let Some(current) = self.live.as_mut()
+            && stream(
+                sender,
+                &mut self.tail,
+                &self.path,
+                current,
+                incarnation,
+                &mut self.trouble,
+            )?
+        {
+            self.live = None;
+        }
+        // The log's own length is what it holds: `status.seen` is the
+        // authority's, which lags behind a log this view wrote while idle.
+        records(sender, &mut self.tail, &self.path, None, &mut self.trouble)?;
+        self.publish(sender, status, through)
     }
-    for id in added {
-        post(sender, Message::Approval(questions[&id].clone()))?;
+    /// A run the authority finished that this view has not reported: it can
+    /// start and end between two polls, and its lines are still in its file.
+    fn unreported(&self, status: &runtime::Status) -> Option<u64> {
+        let failure = status.failure.as_ref()?;
+        (Some(failure.run) != self.ended).then_some(failure.run)
     }
-    if !update.returned.is_empty() {
-        post(sender, Message::Returned(update.returned))?;
-    }
-    for finished in update.finished {
-        let result = match finished.error.as_deref() {
-            None => Ok(finished.outcome.unwrap_or(Outcome::Completed)),
-            Some("Cancelled") => Err(Error::new("Cancelled")),
-            Some("SessionChanged") => Err(Error::new("SessionChanged")),
-            Some("SessionBusy") => Err(Error::new("SessionBusy")),
-            Some(_) => Err(Error::new("RemoteTurnFailed")),
-        };
-        if let Some(record) = finished.done_record() {
+    fn publish(
+        &mut self,
+        sender: &SyncSender<Message>,
+        status: runtime::Status,
+        through: u64,
+    ) -> Result<()> {
+        // Post it when it changes, not every tick: a view that is told the
+        // same busy state again has nothing to apply.
+        let current = (status.busy, through);
+        if self.observed != Some(current) {
+            post(sender, Message::Observed(current.0, current.1))?;
+            self.observed = Some(current);
+        }
+        let (resolved, added) = Question::replace(&mut self.questions, status.questions);
+        for question in resolved {
+            post(sender, Message::Resolved(question.run, question.id))?;
+        }
+        for id in added {
+            post(sender, Message::Approval(self.questions[&id].clone()))?;
+        }
+        if !status.returned.is_empty() {
+            post(sender, Message::Returned(status.returned))?;
+        }
+        for (_, content) in status.warnings {
             post(
                 sender,
-                Message::Event(runtime::Frame {
-                    run: Some(finished.run),
+                Message::Event(Line {
                     log_end: None,
-                    event: Event::Record(record),
+                    event: Event::Warning { content },
                 }),
             )?;
         }
-        post(
-            sender,
-            Message::Finished(finished.run, result, finished.log_end),
-        )?;
+        let current = (status.queued, through);
+        if self.pending.as_ref() != Some(&current) {
+            post(sender, Message::Pending(current.0.clone(), through))?;
+            self.pending = Some(current);
+        }
+        if !std::mem::replace(&mut self.joined, true) {
+            self.ended = status.failure.as_ref().map(|failure| failure.run);
+            return Ok(());
+        }
+        let Some(failure) = &status.failure else {
+            return Ok(());
+        };
+        if Some(failure.run) == self.ended || status.busy == Some(failure.run) {
+            return Ok(());
+        }
+        post(sender, Message::Finished(failure.clone()))?;
+        self.ended = Some(failure.run);
+        Ok(())
     }
-    let current = (update.pending, through);
-    if pending.as_ref() != Some(&current) {
-        post(sender, Message::Pending(current.0.clone(), through))?;
-        *pending = Some(current);
+}
+
+/// Emit one live file whole: each line at the log length it was written at,
+/// so the records it followed come first. True once the file says the turn
+/// ended or was cut under this reader: nothing more will be read from it.
+fn stream(
+    sender: &SyncSender<Message>,
+    tail: &mut session::Tail,
+    path: &Path,
+    live: &mut Live,
+    incarnation: &str,
+    trouble: &mut Option<u64>,
+) -> Result<bool> {
+    loop {
+        let Some(lines) = live.reader.read()? else {
+            // The turn dropped the text it had streamed: the file shrank
+            // under this reader, so what it held is gone.
+            live.reader.resync()?;
+            return Ok(true);
+        };
+        if lines.is_empty() {
+            return Ok(false);
+        }
+        for (_, line) in lines {
+            if line.run != live.run {
+                continue;
+            }
+            records(sender, tail, path, Some(line.at), trouble)?;
+            if let Some(event) = crate::turn::event(&line.kind, incarnation, live.run) {
+                post(
+                    sender,
+                    Message::Event(Line {
+                        log_end: Some(line.at),
+                        event,
+                    }),
+                )?;
+            }
+            if line.kind.ends() {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Post the log's whole records since the last read.
+fn records(
+    sender: &SyncSender<Message>,
+    tail: &mut session::Tail,
+    path: &Path,
+    end: Option<u64>,
+    trouble: &mut Option<u64>,
+) -> Result<()> {
+    let read = match end {
+        // A live line stands at a known length: read exactly up to it, so the
+        // records it followed are shown before it and the rest after.
+        Some(end) if end > tail.bytes() => tail.read_through(end),
+        Some(_) => return Ok(()),
+        None => tail.read(),
+    };
+    let read = match read {
+        Ok(read) => read,
+        // A line this reader cannot pass, or a file it cannot open: the view
+        // rereads the log whole, and so does this reader. One report for this
+        // length, so a log that stays damaged is not announced every tick.
+        Err(_) => {
+            let end = std::fs::metadata(path.join("conversation.jsonl"))
+                .ok()
+                .map(|meta| meta.len());
+            if *trouble != Some(end.unwrap_or(0)) {
+                *trouble = Some(end.unwrap_or(0));
+                post(sender, Message::Resync)?;
+            }
+            return Ok(());
+        }
+    };
+    *trouble = None;
+    match read {
+        Some(appended) => {
+            for (end, record) in appended.records {
+                post(
+                    sender,
+                    Message::Event(Line {
+                        log_end: Some(end),
+                        event: Event::Record(record),
+                    }),
+                )?;
+            }
+        }
+        None => {
+            // The log no longer goes on from what was read: the view rereads
+            // it whole, and so does this reader.
+            let end = std::fs::metadata(path.join("conversation.jsonl"))
+                .ok()
+                .map(|meta| meta.len());
+            *tail = session::Tail::new(path, end.unwrap_or(0));
+            post(sender, Message::Resync)?;
+        }
     }
     Ok(())
 }
@@ -419,20 +656,35 @@ mod tests {
             queued: true,
         }
     }
+    fn status(busy: Option<u64>, questions: Vec<Question>) -> runtime::Status {
+        runtime::Status {
+            incarnation: "incarnation".into(),
+            busy,
+            seen: Some(10),
+            queued: Vec::new(),
+            questions,
+            returned: Vec::new(),
+            failure: None,
+            warnings: Vec::new(),
+        }
+    }
     #[test]
     fn a_new_runs_observation_precedes_its_approval() {
-        let update = serde_json::from_value(serde_json::json!({
-            "events": [], "questions": [{"id": 1, "run": 2, "tool_call_id": "new",
-                "call": "true", "description": "", "details": "", "child": null, "why": "ask"}],
-            "finished": [], "returned": [], "pending": [], "busy": 2,
-            "log_end": 10, "resync": false, "cursor": 1, "finished_cursor": 0, "returned_cursor": 0,
-        }))
-        .unwrap();
+        let mut files = Files::new(Path::new("."), 10);
+        let asked = Question {
+            id: 1,
+            run: 2,
+            tool_call_id: "new".into(),
+            call: "true".into(),
+            description: String::new(),
+            details: String::new(),
+            child: None,
+            why: "ask".into(),
+        };
         let (sender, receiver) = mpsc::sync_channel(8);
-        let replay = serde_json::to_value(&update).unwrap();
-        let mut questions = BTreeMap::new();
-        let mut pending = None;
-        publish(&sender, &mut questions, &mut pending, update, 0).unwrap();
+        files
+            .publish(&sender, status(Some(2), vec![asked.clone()]), 0)
+            .unwrap();
         let mut messages = receiver.try_iter();
         assert!(matches!(
             messages.next(),
@@ -451,22 +703,16 @@ mod tests {
             ),
             super::super::state::Action::Answer { run: 2, id: 1, .. }
         ));
-        publish(
-            &sender,
-            &mut questions,
-            &mut pending,
-            serde_json::from_value(replay).unwrap(),
-            0,
-        )
-        .unwrap();
+        files
+            .publish(&sender, status(Some(2), vec![asked]), 0)
+            .unwrap();
         assert!(
             !receiver
                 .try_iter()
                 .any(|message| matches!(message, Message::Approval(_))),
-            "a pre-answer snapshot must not resurrect the dismissed question"
+            "a later snapshot must not resurrect the dismissed question"
         );
     }
-
     #[test]
     fn a_delayed_answer_rearms_the_next_question_after_the_authority_call() {
         use super::super::{Ui, state::Action, terminal};
@@ -616,9 +862,16 @@ mod tests {
         let successor = other
             .start(Task::Prompt("undisplayed successor".into()), None)
             .unwrap();
+        let mut named = None;
         loop {
-            while worker.next().is_ok() {}
-            if worker.running.load(Ordering::Relaxed) == successor.run
+            // Read, never apply: this test is about what transport progress
+            // alone may change.
+            while let Ok(message) = worker.next() {
+                if let Message::Observed(run, _) = message {
+                    named = run;
+                }
+            }
+            if named == Some(successor.run)
                 && other
                     .poll()
                     .unwrap()
@@ -689,32 +942,31 @@ mod tests {
     }
 
     #[test]
-    fn idle_resync_discards_obsolete_warnings_but_live_delivery_keeps_them() {
-        for resync in [true, false] {
-            let update = serde_json::from_value(serde_json::json!({
-                "events": [{"log_end": null, "event": {"type": "warning", "content": "old HTTP warning"}}],
-                "questions": [], "finished": [], "returned": [], "pending": [],
-                "busy": null, "log_end": 10, "resync": resync,
-                "cursor": 1, "finished_cursor": 0, "returned_cursor": 0,
-            })).unwrap();
-            let (sender, receiver) = mpsc::sync_channel(8);
-            publish(&sender, &mut BTreeMap::new(), &mut None, update, 0).unwrap();
-            let warnings = receiver
-                .try_iter()
-                .filter(|message| {
-                    matches!(
-                        message,
-                        Message::Event(runtime::Frame {
-                            event: Event::Warning { .. },
-                            ..
-                        })
-                    )
-                })
-                .count();
-            assert_eq!(warnings, usize::from(!resync));
-        }
+    fn a_warning_reaches_the_view_once_and_a_note_is_the_live_files_work() {
+        let mut files = Files::new(Path::new("."), 10);
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut warned = status(None, Vec::new());
+        warned.warnings = vec![(1, "old HTTP warning".into())];
+        files.publish(&sender, warned, 0).unwrap();
+        files.publish(&sender, status(None, Vec::new()), 0).unwrap();
+        let events: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                Message::Event(line) => Some(line.event),
+                _ => None,
+            })
+            .collect();
+        // The authority hands a warning over once, from its memory: no file
+        // holds it and no replay carries it.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Warning { content } if content == "old HTTP warning"))
+                .count(),
+            1
+        );
+        assert!(events.iter().all(|event| matches!(event, Event::Warning { .. })));
     }
-
     #[test]
     fn pending_snapshots_distinguish_identical_inputs_and_preserve_newer_admissions() {
         let first = receipt("view", 3);

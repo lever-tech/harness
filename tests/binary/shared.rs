@@ -265,10 +265,10 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     a.tui.until(&ready());
     a.tui.send(b"approval from A\r");
     provider.arrived(0, &mut [&mut a.tui]);
-    a.tui.until("ctrl-c cancels");
+    a.tui.until_running();
     let session = session_path(tmp.path());
     let mut b = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
-    b.until("ctrl-c cancels");
+    b.until_running();
     a.lend();
     provider.reply();
     let approval = "\x1b]777;notify;lh;approval waiting (";
@@ -283,6 +283,9 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     // The first call is resolved while A is away. Back at A, y must be plain
     // draft text, not an answer to its old permission request.
     a.resume();
+    // A must have left its approval screen first: a key sent early answers
+    // the question it still shows, and the draft would never appear.
+    a.tui.absent("y runs it once");
     a.tui.send(b"\x15y-draft");
     a.tui.until("y-draft");
     let frame = a.tui.output.rsplit("\x1b(B").next().unwrap();
@@ -344,7 +347,7 @@ fn another_view_queues_multiline_input_once_in_the_running_turn() {
     provider.arrived(0, &mut [&mut a]);
     let session = session_path(tmp.path());
     let mut b = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
-    b.until("ctrl-c cancels");
+    b.until_running();
     let queued = "queued from B\nsecond line kept exactly";
     b.send(format!("\x1b[200~{queued}\x1b[201~\r").as_bytes());
     // The pending-row marker acknowledges submission, unlike the draft echo.
@@ -425,10 +428,10 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
     a.until(&ready());
     a.send(b"cancel this exact request\r");
     provider.arrived(0, &mut [&mut a]);
-    a.until("ctrl-c cancels");
+    a.until_running();
     let session = session_path(tmp.path());
     let mut b = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
-    b.until("ctrl-c cancels");
+    b.until_running();
     b.send(b"\x03");
     a.until("cancelled · ");
     b.until("cancelled · ");
@@ -466,7 +469,7 @@ fn an_idle_turn_uses_the_submitting_views_path_marker_and_environment() {
         chat(None, "B environment finished"),
     ]);
     configure(tmp.path(), &provider.url());
-    let config = tmp.path().join("config/lh/config.json");
+    let config = tmp.path().join("config/lh/config.yaml");
     let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     value["environment"] = json!(["shared-launcher", "-c"]);
     write(&config, value);
@@ -566,10 +569,10 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     a.until(&ready());
     a.send(b"first session work\r");
     provider.arrived(0, &mut [&mut a]);
-    a.until("ctrl-c cancels");
+    a.until_running();
     let first = session_path(tmp.path());
     let mut b = Pty::start(tmp.path(), &["--session", first.to_str().unwrap()]);
-    b.until("ctrl-c cancels");
+    b.until_running();
 
     a.send(b"/new switch-second\r");
     a.until(&format!("\x1b]2;{NAME} · switch-second\x07"));
@@ -577,7 +580,7 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     // Both complete requests must reach the same peer before either response
     // is released. Serializing, cancelling or restarting on /new cannot pass.
     provider.arrived(1, &mut [&mut a, &mut b]);
-    a.until("ctrl-c cancels");
+    a.until_running();
     let others: Vec<_> = fs::read_dir(tmp.path().join("state/lh/sessions"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -605,7 +608,7 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
         .as_bytes(),
     );
     a.until(&format!("\x1b]2;{NAME} · switch-first\x07"));
-    a.until("ctrl-c cancels");
+    a.until_running();
     provider.reply_to(0);
     a.until("first session completed without restarting");
     b.until("first session completed without restarting");
@@ -624,7 +627,7 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
         .as_bytes(),
     );
     a.until(&format!("\x1b]2;{NAME} · switch-second\x07"));
-    a.until("ctrl-c cancels");
+    a.until_running();
     provider.reply_to(1);
     a.until("second session completed without cancelling");
     a.idle();
@@ -657,6 +660,101 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
             .collect();
         assert_eq!(prompts, [expected], "session selections shared history");
     }
+}
+
+/// A turn that runs while the view is in another session shows its phase and
+/// its counted seconds on the way back, and `ctrl-c` still cancels it there.
+#[test]
+fn switching_away_and_back_shows_the_turn_that_kept_running() {
+    let tmp = support::tempdir();
+    let provider = Provider::start(vec![
+        chat(None, "first session completed"),
+        chat(None, "second session completed"),
+    ]);
+    configure(tmp.path(), &provider.url());
+    let mut a = Pty::start(tmp.path(), &["--name", "away-first"]);
+    a.until(&ready());
+    a.send(b"first session work\r");
+    provider.arrived(0, &mut [&mut a]);
+    provider.reply();
+    a.until("first session completed");
+    a.idle();
+    let first = session_path(tmp.path());
+    // A second session, whose turn waits for a reply that is not written yet.
+    a.send(b"/new away-second\r");
+    a.until(&format!("\x1b]2;{NAME} \u{b7} away-second\x07"));
+    a.send(b"second session work\r");
+    provider.arrived(1, &mut [&mut a]);
+    a.until_running();
+    let second = (fs::read_dir(tmp.path().join("state/lh/sessions")).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .find(|path| *path != first)
+        .unwrap();
+    // Away: this session's rule shows no phase of its own.
+    let first_id = first.file_name().unwrap().to_str().unwrap().to_owned();
+    let second_id = second.file_name().unwrap().to_str().unwrap().to_owned();
+    a.send(format!("/session {first_id}\r").as_bytes());
+    a.until(&format!("\x1b]2;{NAME} \u{b7} away-first\x07"));
+    a.absent(" working ");
+    // Back: the turn kept running, so the rule names it and counts on.
+    a.send(format!("/session {second_id}\r").as_bytes());
+    a.until(&format!("\x1b]2;{NAME} \u{b7} away-second\x07"));
+    // The rule counts the turn from the time its own record carries, so
+    // moving the clock on moves the phase on with it.
+    a.until("s \u{2500}");
+    let before = seconds(&a.shown());
+    support::advance(tmp.path(), Duration::from_secs(3));
+    a.until(&format!("{}s", before + 3));
+    // The key the rule names still stops it.
+    a.send(b"\x03");
+    a.until("cancelled \u{b7} ");
+    a.idle();
+    a.quit();
+    provider.finish();
+}
+
+/// A session another view runs is marked in `/session`, spinner and word both.
+#[test]
+fn a_running_session_is_marked_in_the_session_list() {
+    let tmp = support::tempdir();
+    let provider = Provider::start(vec![chat(None, "the reply the other view waits for")]);
+    configure(tmp.path(), &provider.url());
+    let mut busy = Pty::start(tmp.path(), &["--name", "busy-one"]);
+    busy.until(&ready());
+    busy.send(b"work\r");
+    provider.arrived(0, &mut [&mut busy]);
+    busy.until_running();
+    // A second view lists the sessions while that turn waits for its reply.
+    let mut other = Pty::start(tmp.path(), &[]);
+    other.until(&ready());
+    other.send(b"/session\r");
+    other.until("busy-one");
+    let shown = other.shown();
+    assert!(shown.contains("\u{2884} busy-one"), "{shown:?}");
+    assert!(shown.contains("running \u{b7} "), "{shown:?}");
+    // No session of its own is marked: the mark is a fact about the log.
+    assert_eq!(shown.matches("running \u{b7} ").count(), 1, "{shown:?}");
+    other.send(b"\x1b[27u\x15");
+    provider.reply();
+    busy.until("the reply the other view waits for");
+    busy.idle();
+    other.quit();
+    busy.quit();
+    provider.finish();
+}
+
+/// The whole seconds the top rule counts beside its phase.
+fn seconds(shown: &str) -> u64 {
+    let row = (shown.lines())
+        .find(|row| row.contains("\u{2500}\u{2500}\u{2500}") && row.contains("s \u{2500}"))
+        .unwrap_or_else(|| panic!("no phase: {shown:?}"));
+    let word = (row.split_whitespace())
+        .find(|word| {
+            let digits = word.strip_suffix('s').unwrap_or(word);
+            !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
+        })
+        .unwrap_or_else(|| panic!("no seconds: {row:?}"));
+    word.trim_end_matches('s').parse().unwrap()
 }
 
 /// Only panic cleanup sends cancellation. Normal navigation and quit retain
@@ -723,7 +821,7 @@ fn delegate_named(prompt: &str, send: &str, wait: &str) -> Vec<u8> {
 
 fn team(root: &Path, lead: &Provider, worker: &Provider, worker_policy: Value) {
     configure(root, &lead.url());
-    let path = root.join("config/lh/config.json");
+    let path = root.join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let mut parent = config["profiles"]["fixture"].clone();
     let mut child = parent.clone();
@@ -773,7 +871,7 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     let child_id = format!("{}/w", parent.file_name().unwrap().to_str().unwrap());
     let mut b = Pty::start(tmp.path(), &["--session", &child_id]);
     b.until("approve one child command");
-    b.until("ctrl-c cancels");
+    b.until_running();
     let _cleanup = CancelOnPanic::new(&[(&a, &parent), (&b, &child)]);
     worker.reply();
     a.until("? printf x >> shared-child-approved");
@@ -793,8 +891,8 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     // Both views must leave the resolved question. Wait for the ordinary
     // prompt redraw before typing: a provider receipt alone does not prove a
     // remote terminal has processed its resolution notification yet.
-    a.until("────");
-    b.until("────");
+    a.absent("y runs it once");
+    b.absent("y runs it once");
     a.send(b"y-draft");
     a.until("y-draft");
     b.send(b"child resolution draft");
@@ -876,7 +974,7 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     let parent = session_path(tmp.path());
     let child = parent.join("agents/w");
     let mut b = Pty::start(tmp.path(), &["--session", child.to_str().unwrap()]);
-    b.until("ctrl-c cancels");
+    b.until_running();
     let _cleanup = CancelOnPanic::new(&[(&a, &parent), (&b, &child)]);
     let queued = "user intervention first line\nsecond line must stay exact";
     b.send(format!("\x1b[200~{queued}\x1b[201~\r").as_bytes());
@@ -963,14 +1061,16 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     // Reopen only after navigation and the last view's detach. Receiving a new
     // stream delta through the original request positively proves survival.
     let mut b = Pty::start(tmp.path(), &["--session", child.to_str().unwrap()]);
-    b.until("ctrl-c cancels");
+    b.until_running();
     worker.stream_text(0, "linked child survived navigation and detach");
     b.until("linked child survived navigation and detach");
     for session in [&parent, &child] {
         assert!(!log(session).iter().any(|r| r["type"] == "done"));
     }
     let mut controller = Pty::start(tmp.path(), &["--session", parent.to_str().unwrap()]);
-    controller.until("$ agent wait for w");
+    // The parent's turn runs: the call it waits on is an unfinished row, which
+    // the transcript draws with the spinner rather than as a call that has run.
+    controller.until("agent wait for w");
     let _cleanup = CancelOnPanic::new(&[(&controller, &parent), (&b, &child)]);
     controller.send(b"\x03");
     controller.until("cancelled · ");
@@ -990,10 +1090,10 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     // child must not inherit a cancellation link from a later parent turn.
     b.send(b"independent child user task\r");
     worker.arrived(1, &mut [&mut controller, &mut b]);
-    b.until("ctrl-c cancels");
+    b.until_running();
     controller.send(b"another parent task to cancel\r");
     lead.arrived(1, &mut [&mut controller, &mut b]);
-    controller.until("ctrl-c cancels");
+    controller.until_running();
     controller.send(b"\x03");
     controller.until("cancelled · ");
     controller.idle();
@@ -1105,7 +1205,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
             chat(None, "second child MCP turn finished"),
         ]);
         team(tmp.path(), &lead, &worker, json!({"mcp":"allow"}));
-        let config = tmp.path().join("config/lh/config.json");
+        let config = tmp.path().join("config/lh/config.yaml");
         let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         value["profiles"]["worker"]["mcp"] = json!(["fake echo"]);
         value["mcp_servers"] = json!({"fake":{"command":command,
@@ -1122,7 +1222,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         let child = parent.join("agents/w");
         let _cleanup = CancelOnPanic::new(&[(&a, &parent)]);
         let mut b = Pty::with_env(tmp.path(), &["--session", child.to_str().unwrap()], &env);
-        b.until("ctrl-c cancels");
+        b.until_running();
         worker.reply();
         worker.arrived(1, &mut [&mut a, &mut b]);
 

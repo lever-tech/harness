@@ -886,12 +886,12 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
     let done: Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(
         [&done["type"], &done["outcome"], &done["error"]],
-        [&json!("done"), &Value::Null, &json!("InvalidJson")]
+        [&json!("done"), &Value::Null, &json!("InvalidYaml")]
     );
     // The facts that locate it: the parser's reason, the file, the line.
     let detail = done["detail"].as_str().unwrap();
     assert!(
-        detail.starts_with("InvalidJson: unknown field `unknown`"),
+        detail.starts_with("InvalidYaml: unknown field `unknown`"),
         "{detail}"
     );
     assert!(
@@ -901,7 +901,7 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
     assert!(done["at"].as_str().unwrap().starts_with("src/"), "{done}");
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(
-        stderr.starts_with("lh: InvalidJson: unknown field `unknown`"),
+        stderr.starts_with("lh: InvalidYaml: unknown field `unknown`"),
         "{stderr}"
     );
     assert!(
@@ -1294,7 +1294,7 @@ fn a_new_session_records_its_resolved_environment_and_cwd() {
     ))));
     let log = records(&tmp.path().join("session/conversation.jsonl"));
     environment[0] = json!(tmp.path().join("bin/launcher"));
-    assert_eq!(log[0]["version"], 10);
+    assert_eq!(log[0]["version"], 11);
     assert_eq!(log[0]["environment"], environment);
     assert_eq!(log[0]["cwd"], json!(tmp.path().join("work")));
     assert!(log[0]["created_ms"].is_u64());
@@ -1592,7 +1592,7 @@ fn a_version_nine_session_with_a_torn_tail_is_not_repaired_or_started() {
     let output = run(tmp.path(), "must not repair or start");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for expected in ["UnsupportedVersion", "found: 9", "expected: 10"] {
+    for expected in ["UnsupportedVersion", "found: 9", "expected: 11"] {
         assert!(stderr.contains(expected), "{stderr}");
     }
     assert_eq!(fs::read(&path).unwrap(), legacy);
@@ -1660,9 +1660,9 @@ fn an_old_or_empty_environment_fails_to_load() {
         (
             "shell",
             json!("/bin/sh"),
-            "lh: InvalidJson: unknown field `shell`",
+            "lh: InvalidYaml: unknown field `shell`",
         ),
-        ("environment", json!([]), "lh: InvalidJson: InvalidArgv"),
+        ("environment", json!([]), "lh: InvalidYaml: InvalidArgv"),
     ] {
         let mut config = base.clone();
         config[field] = value;
@@ -2020,7 +2020,7 @@ fn a_session_keeps_its_frame_until_the_config_is_applied() {
     fs::write(tmp.path().join("rules.md"), "original instructions\n").unwrap();
     let config = support::config(
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-        "instructions":["rules.md"]}),
+        "rules":["rules.md"]}),
     );
     write(&tmp.path().join("config"), &config);
     let first = run_in(tmp.path());
@@ -2255,7 +2255,7 @@ fn new_instructions_say_they_drop_claudes_thinking() {
     // message included, is the same: the note says so before it applies.
     fs::write(tmp.path().join("rules.md"), "new rules").unwrap();
     let mut changed = config.clone();
-    changed["instructions"] = json!(["rules.md"]);
+    changed["profiles"]["fixture"]["rules"] = json!(["rules.md"]);
     write(&tmp.path().join("config"), &changed);
     let applied = support::output(
         lh(tmp.path())
@@ -2845,7 +2845,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     // What answered: the header, what requests carry, then the settings.
     assert_eq!(
         (log[0]["type"].as_str(), log[0]["version"].as_u64()),
-        (Some("session"), Some(10))
+        (Some("session"), Some(11))
     );
     assert_eq!(
         (log[1]["type"].as_str(), log[1]["model"].as_str()),
@@ -4309,7 +4309,7 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     let config = json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true});
     fs::create_dir_all(tmp.path().join("config/lh")).unwrap();
     write(
-        &tmp.path().join("config/lh/config.json"),
+        &tmp.path().join("config/lh/config.yaml"),
         support::config(config),
     );
     let output = support::output(lh(tmp.path()).args(args));
