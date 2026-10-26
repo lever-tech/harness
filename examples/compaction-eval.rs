@@ -1055,8 +1055,9 @@ printf 'synthetic-eval-key\n'
         }
         let mut config = json!({"profiles":{"luna":{"endpoint":peer.url,"model":MODEL,"wire":"openai_responses",
             "reasoning_effort":"high", "api_key_command":"/bin/sh ./key-helper",
+            "rules":["owner-prompt"],
             "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,"cache_read_usd_per_million":0.1}}},
-            "instructions":["owner-prompt"], "tool_descriptions":{"shell":"owner-prompt"},
+            "tool_descriptions":{"shell":"owner-prompt"},
             "environment":["/synthetic/owner-launcher"], "policy":{"shell":"allow"},
             "proxy_env":false, "idle_timeout_s":2, "retry_max":7});
         if case == Case::Media {
@@ -1069,7 +1070,7 @@ printf 'synthetic-eval-key\n'
             config["profiles"]["luna"]["compact_threshold"] = 1.into();
         }
         fs::write(
-            root.join("config.json"),
+            root.join("config.yaml"),
             serde_json::to_vec(&config).unwrap(),
         )
         .unwrap();
@@ -1141,7 +1142,7 @@ printf 'synthetic-eval-key\n'
             return;
         };
         let root = PathBuf::from(root);
-        let config = Config::load(&root.join("config.json"), Some("luna")).unwrap();
+        let config = Config::load(&root.join("config.yaml"), Some("luna")).unwrap();
         let url = lh::http::Url::parse(&config.profile.endpoint).unwrap();
         assert_eq!(url.scheme, "http");
         assert_eq!(url.host, "127.0.0.1");
@@ -1154,7 +1155,7 @@ printf 'synthetic-eval-key\n'
             "media" => Case::Media,
             _ => panic!("invalid offline fixture case"),
         };
-        let result = run(&root.join("config.json"), &root.join("eval"), case);
+        let result = run(&root.join("config.yaml"), &root.join("eval"), case);
         let name = result.as_ref().err().map_or("ok", |e| e.name());
         fs::write(root.join("result"), name).unwrap();
     }
@@ -1279,8 +1280,8 @@ printf 'synthetic-eval-key\n'
         let config = json!({"profiles": {"luna": {"endpoint": "https://example.invalid/responses",
             "model": MODEL, "wire": "openai_responses", "reasoning_effort": "high",
             "extra_body": {"metadata": {"note": "private config extra"}}}}});
-        write(&dir, "config.json", &serde_json::to_vec(&config).unwrap()).unwrap();
-        let mut cfg = Config::load(&root.join("config.json"), Some("luna")).unwrap();
+        write(&dir, "config.yaml", &serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut cfg = Config::load(&root.join("config.yaml"), Some("luna")).unwrap();
         let work = Directory::create(&root.join("work")).unwrap();
         prepare(&mut cfg, work.path(), Case::Legacy).unwrap();
         assert_eq!(cfg.effort, Some(Effort::Medium));
@@ -1401,7 +1402,7 @@ printf 'synthetic-eval-key\n'
     #[test]
     fn failed_preflight_does_not_create_output_and_deletion_requires_a_real_reduction() {
         let temp = Temp::new();
-        let config = temp.0.join("config.json");
+        let config = temp.0.join("config.yaml");
         let output = temp.0.join("eval");
         let mut value = json!({"profiles":{"luna":{"endpoint":"http://127.0.0.1:1/responses",
             "model":"wrong", "wire":"openai_responses"}}});
@@ -1771,7 +1772,7 @@ printf 'synthetic-eval-key\n'
     #[test]
     fn media_preflight_requires_the_loaded_png_declaration_before_any_mutation_or_output() {
         let temp = Temp::new();
-        let config = temp.0.join("config.json");
+        let config = temp.0.join("config.yaml");
         let output = temp.0.join("eval");
         let value = json!({"profiles":{"luna":{"endpoint":"http://127.0.0.1:1/responses",
             "model":MODEL,"wire":"openai_responses","reasoning_effort":"high",
@@ -1803,7 +1804,7 @@ printf 'synthetic-eval-key\n'
     #[test]
     fn media_seed_is_valid_byte_identical_and_has_one_real_stored_view_without_a_color_hint() {
         let temp = Temp::new();
-        let config = temp.0.join("config.json");
+        let config = temp.0.join("config.yaml");
         let value = json!({"profiles":{"luna":{"endpoint":"https://example.invalid/responses",
             "model":MODEL,"wire":"openai_responses","media":["image/png","image/jpeg","application/pdf"]}}});
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();

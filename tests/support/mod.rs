@@ -421,6 +421,7 @@ pub fn config(value: Value) -> Value {
         "extra_body",
         "media",
         "mcp",
+        "rules",
     ] {
         if let Some(field) = map.remove(key) {
             profile.insert(key.into(), field);

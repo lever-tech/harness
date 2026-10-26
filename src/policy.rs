@@ -415,7 +415,7 @@ mod tests {
 
     /// The policy in `text`, read as a config reads it.
     fn policy(text: &str) -> Result<Policy> {
-        crate::json::document(text.as_bytes())
+        crate::yaml::document(text.as_bytes())
     }
     /// What the shell rules of `policy` do with `command`, and which rule
     /// decided.
@@ -542,18 +542,24 @@ mod tests {
     }
     #[test]
     fn limits_bound_each_rule_and_each_tool() {
+        // One rule a line: a key may be as long as `KEY_LIMIT` allows, which
+        // a flow mapping reads as an implicit key and so refuses.
         let rules = |count: usize, regex: &dyn Fn(usize) -> String| {
-            let rules: Vec<_> = (0..count)
-                .map(|n| format!("{}: \"allow\"", serde_json::to_string(&regex(n)).unwrap()))
-                .collect();
-            policy(&format!(r#"{{"shell": {{{}}}}}"#, rules.join(", ")))
+            let mut text = String::from("shell:\n");
+            for n in 0..count {
+                let key = serde_json::to_string(&regex(n)).unwrap();
+                text += &format!("  {key}: allow\n");
+            }
+            policy(&text)
         };
         let numbered = |n: usize| format!("r{n}");
         assert!(rules(RULES, &numbered).is_ok());
         let error = rules(RULES + 1, &numbered).unwrap_err();
         assert!(error.to_string().contains("RuleLimit"), "{error}");
-        let long = |_| "a".repeat(KEY_LIMIT + 1);
-        let error = rules(1, &long).unwrap_err();
+        // A key past `KEY_LIMIT`: YAML reads an implicit key only up to 1024
+        // characters, so a rule this long is written in the explicit form.
+        let key = serde_json::to_string(&"a".repeat(KEY_LIMIT + 1)).unwrap();
+        let error = policy(&format!("shell:\n  ? {key}\n  : allow\n")).unwrap_err();
         assert!(error.to_string().contains("RuleLimit"), "{error}");
         let deep = |_| format!("{}a{}", "(".repeat(40), ")".repeat(40));
         let error = rules(1, &deep).unwrap_err();
