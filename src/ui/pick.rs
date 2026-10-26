@@ -7,6 +7,9 @@ use super::{
 
 /// Rows shown at most, the count above them aside.
 pub const ROWS: usize = 8;
+/// The mark of a session that is running: the spinner's first frame, held,
+/// so a list reads as still.
+const RUNNING: char = '\u{2884}';
 /// Columns before a label: the marker and the current flag.
 const MARKERS: usize = 4;
 /// Columns between a label and its description.
@@ -25,6 +28,8 @@ pub struct Item {
     pub label: String,
     pub detail: String,
     pub current: bool,
+    /// A session another view runs: it shows a spinner and says so first.
+    pub running: bool,
 }
 
 /// What a pick does with its value once it is in the prompt.
@@ -36,6 +41,9 @@ pub enum Kind {
     Argument,
     /// A `$` snippet name: Enter expands it.
     Snippet,
+    /// Every command, opened over the prompt: Enter fills the prompt and
+    /// never sends it.
+    Palette,
 }
 
 pub struct Pick {
@@ -100,13 +108,28 @@ impl Pick {
             false => self.selected.saturating_sub(1),
         };
     }
+    /// Choose the match at `index` in `matches`, as clicking its row does.
+    pub fn choose(&mut self, index: usize) {
+        if index < self.matches().len() {
+            self.selected = index;
+        }
+    }
+    /// The match a click on item row `row` of `rows(width, height)` chooses:
+    /// the count row that closes the list is no item.
+    pub fn at(&self, row: usize, height: usize) -> Option<usize> {
+        let shown = height.saturating_sub(1).clamp(1, ROWS);
+        let top = self.selected.saturating_sub(shown - 1);
+        let index = top + row;
+        (row < shown && index < self.matches().len()).then_some(index)
+    }
     pub fn chosen(&self) -> Option<&Item> {
         let index = *self.matches().get(self.selected)?;
         self.items.get(index)
     }
-    /// The count, then at most `height - 1` rows around the choice, each
-    /// clipped to `width`. When the widest label and a useful part of the
-    /// description fit, the descriptions start in one column.
+    /// At most `height - 1` rows around the choice, each clipped to `width`,
+    /// and the count after them: the list ends with what it is. When the
+    /// widest label and a useful part of the description fit, the
+    /// descriptions start in one column.
     pub fn rows(&self, width: usize, height: usize) -> Vec<Line> {
         let matches = self.matches();
         let shown = height.saturating_sub(1).clamp(1, ROWS);
@@ -118,7 +141,7 @@ impl Pick {
             .max()
             .unwrap_or(0);
         let aligned = MARKERS + labels + GAP + DETAIL_MIN <= width;
-        let mut rows = vec![Line::new(Style::Secondary, &count)];
+        let mut rows = Vec::new();
         for (row, &index) in matches.iter().enumerate().skip(top).take(shown) {
             let item = &self.items[index];
             let chosen = row == self.selected;
@@ -126,15 +149,21 @@ impl Pick {
                 true => ("› ", Style::Plain),
                 false => ("  ", Style::Secondary),
             };
-            let current = if item.current { "* " } else { "  " };
+            // The flag column: the current mark, else the spinner of a
+            // session that is running.
+            let current = match (item.current, item.running) {
+                (true, _) => Line::raw(Style::Secondary, "* ".into()),
+                (false, true) => Line::raw(Style::Accent, format!("{RUNNING} ")),
+                (false, false) => Line::raw(Style::Secondary, "  ".into()),
+            };
             let label = safe(&item.label);
             let pad = match aligned && !item.detail.is_empty() {
                 true => labels - columns(&label),
                 false => 0,
             };
-            let mut line = Line::raw(Style::Accent, marker.into())
-                .and(Style::Secondary, current.into())
-                .and(style, label + &" ".repeat(pad));
+            let mut line = Line::raw(Style::Accent, marker.into());
+            line.0.extend(current.0);
+            line = line.and(style, label + &" ".repeat(pad));
             if !item.detail.is_empty() {
                 let room = width.saturating_sub(columns(&line.text()) + GAP);
                 let detail = clip(&safe(&item.detail), room);
@@ -142,6 +171,9 @@ impl Pick {
             }
             rows.push(line.clip(width));
         }
+        // The count closes the list: the rows under the prompt read down to
+        // the number of items the word leaves.
+        rows.push(Line::new(Style::Secondary, &count));
         rows
     }
 }
@@ -156,6 +188,7 @@ mod tests {
             label: label.into(),
             detail: detail.into(),
             current,
+            ..Item::default()
         }
     }
     fn list() -> Vec<Item> {
@@ -176,10 +209,10 @@ mod tests {
         assert_eq!(
             texts(&pick),
             [
-                "3/3",
                 "    fast   gpt-5-mini",
                 "› * local  qwen · fast enough",
-                "    fable  claude"
+                "    fable  claude",
+                "3/3"
             ]
         );
         // Detail matches too, but after labels that start with the word.
@@ -187,10 +220,10 @@ mod tests {
         assert_eq!(
             texts(&pick),
             [
-                "3/3",
                 "›   fast   gpt-5-mini",
                 "    fable  claude",
-                "  * local  qwen · fast enough"
+                "  * local  qwen · fast enough",
+                "3/3"
             ]
         );
         pick.filter("cla");
@@ -208,7 +241,7 @@ mod tests {
         ];
         let pick = Pick::new(Kind::Command, "/", items.clone(), "");
         assert_eq!(
-            texts(&pick)[1..],
+            texts(&pick)[..2],
             [
                 "›   effort [VALUE]  set reasoning effort, or pick one",
                 "    q               quit",
@@ -217,9 +250,9 @@ mod tests {
         );
         // Too narrow to keep DETAIL_MIN columns after the labels: no padding.
         let narrow = pick.rows(4 + 14 + GAP + DETAIL_MIN - 1, 5);
-        assert_eq!(narrow[0].text(), "2/2");
-        assert_eq!(narrow[1].text(), "›   effort [VALUE]  set reasoning effor");
-        assert_eq!(narrow[2].text(), "    q  quit");
+        assert_eq!(narrow[0].text(), "›   effort [VALUE]  set reasoning effor");
+        assert_eq!(narrow[1].text(), "    q  quit");
+        assert_eq!(narrow[2].text(), "2/2");
     }
 
     #[test]
@@ -234,12 +267,13 @@ mod tests {
         assert_eq!(pick.chosen().unwrap().label, "s19");
         let rows = texts(&pick);
         assert_eq!(rows.len(), ROWS + 1, "bounded to ROWS");
-        assert_eq!(rows[0], "20/20");
-        assert_eq!(rows.last().unwrap(), "›   s19");
-        // A short terminal shows fewer, still with the choice.
+        assert_eq!(rows.last().unwrap(), "20/20", "the count closes the list");
+        assert_eq!(rows[rows.len() - 2], "›   s19");
+        // A short terminal shows fewer, still with the choice and the count.
         let rows = pick.rows(80, 3);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[2].text(), "›   s19");
+        assert_eq!(rows[1].text(), "›   s19");
+        assert_eq!(rows[2].text(), "20/20");
     }
 
     #[test]
@@ -247,7 +281,7 @@ mod tests {
         let items = (0..ITEM_LIMIT + 5).map(|n| item(&n.to_string(), "", false));
         let pick = Pick::new(Kind::Argument, "", items.collect(), "");
         assert_eq!(
-            pick.rows(80, 2)[0].text(),
+            pick.rows(80, 2)[1].text(),
             format!("{ITEM_LIMIT}/{ITEM_LIMIT}")
         );
         let long = vec![item("name", &"d".repeat(200), false)];

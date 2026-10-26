@@ -275,6 +275,21 @@ impl From<io::Error> for Error {
     }
 }
 
+/// The position only, as for JSON: the message can quote what it read.
+impl From<serde_yaml::Error> for Error {
+    #[track_caller]
+    fn from(error: serde_yaml::Error) -> Self {
+        let yaml = Self::new("InvalidYaml");
+        match error.location() {
+            Some(at) => yaml.with(Fact::Line {
+                line: at.line(),
+                column: at.column(),
+            }),
+            None => yaml,
+        }
+    }
+}
+
 /// The position only: serde's message can quote the values it read.
 impl From<serde_json::Error> for Error {
     #[track_caller]
@@ -344,17 +359,17 @@ mod tests {
         let error = Error::from(io::Error::from_raw_os_error(libc::ENOENT))
             .path(Path::new("/etc/lh/ca.pem"))
             .field("ca_file")
-            .path(&Path::new(&home).join("lh/config.json"))
+            .path(&Path::new(&home).join("lh/config.yaml"))
             .during("loading the configuration");
         assert_eq!(
             error.report(false),
             format!(
-                "FileNotFound: {}\n  path: /etc/lh/ca.pem\n  in: field `ca_file` of ~/lh/config.json\n  while: loading the configuration",
+                "FileNotFound: {}\n  path: /etc/lh/ca.pem\n  in: field `ca_file` of ~/lh/config.yaml\n  while: loading the configuration",
                 io::Error::from_raw_os_error(libc::ENOENT)
             )
         );
         assert!(error.to_string().ends_with(
-            " · path /etc/lh/ca.pem · in field `ca_file` of ~/lh/config.json · while loading the configuration"
+            " · path /etc/lh/ca.pem · in field `ca_file` of ~/lh/config.yaml · while loading the configuration"
         ));
         assert!(
             error

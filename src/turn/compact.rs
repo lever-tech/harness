@@ -192,6 +192,9 @@ mod tests {
         let mut sink = Sink {
             origin: None,
             spawn: host.spawn(),
+            live: None,
+            incarnation: None,
+            run: 0,
             emit: &mut emit,
             approve: None,
             servers: &servers,
@@ -263,6 +266,9 @@ mod tests {
         let mut sink = Sink {
             origin: None,
             spawn: host.spawn(),
+            live: None,
+            incarnation: None,
+            run: 0,
             emit: &mut emit,
             approve: None,
             servers: &servers,

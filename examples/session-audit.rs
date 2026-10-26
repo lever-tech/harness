@@ -104,7 +104,7 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/cancel.rs", include_bytes!("../src/cancel.rs")),
     ("src/cli.rs", include_bytes!("../src/cli.rs")),
     ("src/clock.rs", include_bytes!("../src/clock.rs")),
-    ("src/config.json", include_bytes!("../src/config.json")),
+    ("src/config.yaml", include_bytes!("../src/config.yaml")),
     ("src/config.rs", include_bytes!("../src/config.rs")),
     ("src/control.rs", include_bytes!("../src/control.rs")),
     (
@@ -177,10 +177,6 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/queue.rs", include_bytes!("../src/queue.rs")),
     ("src/runtime.rs", include_bytes!("../src/runtime.rs")),
     (
-        "src/runtime/follow.rs",
-        include_bytes!("../src/runtime/follow.rs"),
-    ),
-    (
         "src/runtime/owner.rs",
         include_bytes!("../src/runtime/owner.rs"),
     ),
@@ -214,7 +210,6 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         "src/serve/socket.rs",
         include_bytes!("../src/serve/socket.rs"),
     ),
-    ("src/serve/hub.rs", include_bytes!("../src/serve/hub.rs")),
     (
         "src/serve/startup.html",
         include_bytes!("../src/serve/startup.html"),
@@ -223,6 +218,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     (
         "src/session/follow.rs",
         include_bytes!("../src/session/follow.rs"),
+    ),
+    (
+        "src/session/live.rs",
+        include_bytes!("../src/session/live.rs"),
     ),
     (
         "src/session/spending.rs",
@@ -293,6 +292,7 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         "src/wire/responses.rs",
         include_bytes!("../src/wire/responses.rs"),
     ),
+    ("src/yaml.rs", include_bytes!("../src/yaml.rs")),
 ];
 fn recipe() -> String {
     let mut digest = Context::new(&SHA256);

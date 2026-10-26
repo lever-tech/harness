@@ -72,6 +72,8 @@ pub struct Listing {
     pub created_ms: u64,
     /// The newest settings, if any were recorded.
     pub settings: Option<Settings>,
+    /// A turn holds the session's log: another view is running it.
+    pub busy: bool,
 }
 pub struct Inventory {
     pub entries: Vec<Listing>,
@@ -125,6 +127,7 @@ fn list(entries: &mut Vec<Listing>, unavailable: &mut usize, id: String, path: P
             cwd: header.cwd,
             created_ms: header.created_ms,
             settings,
+            busy: super::busy(&path),
         }),
         Err(_) => *unavailable += 1,
     }

@@ -5,8 +5,8 @@ mod transcript;
 
 use super::{
     command::{Command, entries, parse, usages},
-    input::{Code, Input, Key},
-    line::{Line, Style, layout, plural, safe, tokens},
+    input::{Code, Input, Key, Mouse},
+    line::{Line, Style, clip, layout, plural, safe, tokens},
     markdown,
     pick::{Item, Kind, Pick},
     prompt::{INPUT_LIMIT, Prompt, clean},
@@ -26,11 +26,15 @@ use crate::{
     usage::{Rate, UsageTotal},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
+/// The finished call rows a click can open the output of, kept most recent
+/// last: a session's whole history needs no row here, the transcript shows
+/// only what the view holds.
+const OUTPUTS: usize = 512;
 /// Shown where a compaction prompt went; the summary follows.
 const COMPACTING: &str = "compaction: the reply is the summary";
 /// Shown where a resume prompt went, after a compaction cut a turn.
@@ -50,6 +54,9 @@ pub enum Action {
     Confirmed(Command),
     /// Edit the prompt in `$VISUAL` or `$EDITOR`.
     Edit,
+    /// Show the file a finished call wrote: `View` names it as the session
+    /// stored it.
+    View(String),
     /// Replace the `$` word from this start to the cursor with the snippet
     /// at this path, in at most this many bytes.
     Snippet(usize, PathBuf, usize, bool),
@@ -63,7 +70,98 @@ pub enum Action {
     Quit,
 }
 
-/// Only observed model requests get an activity row; a busy turn alone does not.
+/// What a click on a row of the frame does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    /// The row that says a scroll is in effect: back to the newest row.
+    Latest,
+    /// The session's name in the bottom rule: the list of sessions.
+    Session,
+    /// A hint of the question that waits: answered as that key would.
+    Answer(bool),
+    /// A count of the rows the prompt hides: the cursor to the prompt's
+    /// start or its end.
+    Jump(bool),
+    /// The turn's phase in the top rule: cancel the turn.
+    Cancel,
+    /// A row of the open list: choose it, and twice, take it.
+    Pick(usize),
+}
+
+/// A drag over the cells no click acts on: from the one it held down to the
+/// one it let go on, each a row and a column counted from the frame's top
+/// left corner. The rows between them are the reader's to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+impl Selection {
+    /// The two cells from the top of the frame down: a drag upward or to the
+    /// left covers the same cells as the one that made it.
+    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        match self.start <= self.end {
+            true => (self.start, self.end),
+            false => (self.end, self.start),
+        }
+    }
+}
+
+/// One clickable span of a frame row: from `start`, before `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hit {
+    start: usize,
+    end: usize,
+    click: Click,
+}
+
+/// The rows pinned under the transcript, the cursor's place in them, and what
+/// a click on each row does.
+pub struct Pinned {
+    pub rows: Vec<Line>,
+    pub row: usize,
+    pub column: usize,
+    /// One entry per row of `rows`, in the same order.
+    hits: Vec<Vec<Hit>>,
+}
+
+/// A count as a rule says it: `↑ 3 more`, or `↑ 3` when the row is tight.
+fn count_label(glyph: char, count: usize, more: bool) -> String {
+    match more {
+        true => format!(" {glyph} {count} more "),
+        false => format!(" {glyph} {count} "),
+    }
+}
+
+/// The column span `needle` takes in `row`, when the row shows it.
+fn span(row: &Line, needle: &str) -> Option<(usize, usize)> {
+    let text = row.text();
+    let at = text.find(needle)?;
+    let start = columns(&text[..at]);
+    Some((start, start + columns(needle)))
+}
+
+/// The keys a waiting question offers, and what clicking each does.
+fn answers(row: &Line) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for (text, yes) in [
+        ("y runs it once", true),
+        ("y goes ahead", true),
+        ("n declines", false),
+        ("n or esc", false),
+    ] {
+        if let Some((start, end)) = span(row, text) {
+            hits.push(Hit {
+                start,
+                end,
+                click: Click::Answer(yes),
+            });
+        }
+    }
+    hits
+}
+
+/// Only observed model requests show a phase; a busy turn alone does not.
 #[derive(Clone, Copy)]
 enum ModelActivity {
     Requested,
@@ -71,7 +169,7 @@ enum ModelActivity {
 }
 
 /// Profile facts shown; set from the configuration.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Meta {
     /// The session's own name, shown first in the status line.
     pub name: Option<String>,
@@ -144,6 +242,7 @@ fn command_items() -> Vec<Item> {
             label: usage.into(),
             detail: what.into(),
             current: false,
+            ..Item::default()
         })
         .collect()
 }
@@ -192,6 +291,12 @@ pub struct State {
     confirm: Option<Confirm>,
     /// What each key does, from config.
     pub keys: Bindings,
+    /// Rows the transcript is scrolled back from its newest one, clamped by
+    /// the terminal against the rows it holds.
+    pub scroll: usize,
+    /// How far `scroll` can go before the newest row fills the screen: the
+    /// terminal's own count, kept so a wheel notch cannot pass the oldest row.
+    pub scroll_max: usize,
     /// The last key press, which did nothing, and when: a second press of
     /// the same key soon after acts as `twice` entries say.
     armed: Option<(Key, Instant)>,
@@ -205,7 +310,19 @@ pub struct State {
     pub meta: Meta,
     /// Prompts sent while the turn runs, waiting for its next pause.
     pending: Vec<String>,
+    /// The cell and moment of the last click, for the one that takes a list's
+    /// choice: a second click on the same cell, soon after.
+    clicked: Option<(Instant, usize, usize)>,
+    /// The cells a drag holds, when it began on a row no click acts on: what
+    /// the frame shows reversed, and what a release copies.
+    pub selection: Option<Selection>,
+    /// Each finished call's row, as the transcript shows it, and the file its
+    /// output went to: a click on the row opens that file.
+    outputs: BTreeMap<String, String>,
     out: Vec<Line>,
+    /// The rows a view opens with, above every row the transcript fold
+    /// builds: the banner, and the blank row that sets it apart.
+    head: Vec<Line>,
     /// The next draw replaces the screen: the transcript was replayed after
     /// an edit or a session switch, so rows it dropped must leave the screen.
     repaint: bool,
@@ -215,12 +332,16 @@ pub struct State {
     /// the reply text around it never touch.
     last: Option<Row>,
     stream: String,
+    /// The reply text streamed since its message record began, as shown. The
+    /// record completes it when the stream lost its end: a line that never
+    /// landed, a reader that joined as the turn closed.
+    streamed_text: String,
     /// The streamed block has text, and a blank line waits for more.
     begun: bool,
     blank: bool,
     stream_style: Style,
-    /// A code fence the streamed text left open.
-    fence: markdown::Open,
+    /// The Markdown blocks the streamed text left open.
+    blocks: markdown::Blocks,
     streamed: bool,
     /// Stored messages are being shown again; the whole trace goes out once.
     replaying: bool,
@@ -244,7 +365,7 @@ fn rate(rate: Rate) -> Option<String> {
         _ => format!("{about}{}/s", tokens(speed.round() as u64)),
     })
 }
-/// `12s`, or `12.3s` with `tenths`; `1m15s` from a minute; `1h02m` from an
+/// `12s`, or `12.3s` with `tenths`; `1m15s` from a minute; `1h02m05s` from an
 /// hour. Cut, not rounded, so a running clock never shows `60.0s`.
 pub(super) fn duration(elapsed: Duration, tenths: bool) -> String {
     let secs = elapsed.as_secs();
@@ -252,14 +373,16 @@ pub(super) fn duration(elapsed: Duration, tenths: bool) -> String {
         0..60 if tenths => format!("{secs}.{}s", elapsed.subsec_millis() / 100),
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
-        _ => format!("{}h{:02}m", secs / 3600, secs / 60 % 60),
+        _ => format!("{}h{:02}m{:02}s", secs / 3600, secs / 60 % 60, secs % 60),
     }
 }
 
 /// How soon a second press of a key must come to act as `twice`.
 const TWICE: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Rows one notch of the wheel moves the transcript.
+const WHEEL: usize = 3;
 /// The spinner's frames (cli-spinners `dots10`). Each one stands for `SPIN` of a turn's time.
-const FRAMES: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
+pub(super) const FRAMES: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
 const SPIN: Duration = Duration::from_millis(80);
 
 /// The spinner's frame once a turn has run `elapsed`.
@@ -294,6 +417,7 @@ impl State {
     /// Ask the next draw to replace the screen, keeping what is in `out`.
     pub(super) fn repaint(&mut self) {
         self.repaint = true;
+        self.scroll = 0;
     }
     /// Start a transcript again: no old rows, no spacing carried from the
     /// turn they showed.
@@ -302,30 +426,35 @@ impl State {
         self.printed = false;
         self.last = None;
         self.stream.clear();
+        self.streamed_text.clear();
         self.stream_style = Style::Plain;
-        self.fence = markdown::Open::default();
+        self.blocks = markdown::Blocks::default();
         self.begun = false;
         self.blank = false;
         self.streamed = false;
     }
-    /// One blank line before a turn, unless it is the first thing shown.
+    /// One blank line before a turn, unless it is the first thing shown or
+    /// the row above it is blank already.
     fn gap(&mut self) {
-        if self.printed || !self.out.is_empty() {
+        let blank = self.out.last().is_some_and(|line| line.0.is_empty());
+        if !blank && (self.printed || !self.out.is_empty()) {
             self.row(Line(Vec::new()));
         }
     }
-    /// The startup line took the screen: whether rows already show under it,
-    /// which it sets apart with one blank line, or, when nothing shows yet,
-    /// the first row to show is set apart from it as from rows above.
-    pub fn startup(&mut self) -> bool {
-        let rows = !self.out.is_empty()
-            || !self.stream.is_empty()
-            || !self.calls.is_empty()
-            || self.doing().is_some();
-        if !rows {
-            self.printed = true;
+    /// The row that opens a session: the program, then the name when the
+    /// session has one, then its id; and one blank row, so the transcript is
+    /// set apart from it as it is from rows above.
+    fn banner(&mut self) {
+        let mut parts = vec![(Style::Plain, safe(crate::NAME))];
+        if let Some(name) = &self.meta.name {
+            parts.push((Style::Secondary, safe(name)));
         }
-        rows
+        parts.push((Style::Secondary, safe(&self.meta.id)));
+        self.head = vec![Line::parts(parts), Line(Vec::new())];
+    }
+    /// The rows above the transcript: the banner, and the blank row under it.
+    pub fn head(&self) -> &[Line] {
+        &self.head
     }
     pub fn note(&mut self, text: &str) {
         for line in text.split('\n') {
@@ -361,9 +490,128 @@ impl State {
     fn limit(&self) -> usize {
         self.width.saturating_sub(1).max(2)
     }
-    /// One row of the input's frame.
-    fn rule(&self) -> Line {
-        Line::raw(Style::Secondary, "─".repeat(self.limit()))
+    /// Rows one page of the transcript moves: half the screen.
+    fn page(&self) -> usize {
+        (self.height / 2).max(1)
+    }
+    /// The row above the input: three rule cells, the turn's phase when a
+    /// request is out, then rules to the end.
+    pub(super) fn top_rule(&self) -> Line {
+        self.top_rule_until(self.limit())
+    }
+    /// `top_rule`, with the phase stopping before `until`, the column the
+    /// prompt's count takes: the count keeps the row's middle.
+    fn top_rule_until(&self, until: usize) -> Line {
+        let width = self.limit();
+        let mut text = String::from("───");
+        if let Some(phase) = self.phase() {
+            // One rule cell stays at the end, so the row still reads as one.
+            let room = until.saturating_sub(columns(&text) + 2);
+            // A narrow row gives up the word first, then the clock, and
+            // keeps the spinner as long as it has a cell: no form is ever cut
+            // in half.
+            let phase = [Some(phase), self.timed(), self.spinner()]
+                .into_iter()
+                .flatten()
+                .find(|phase| columns(phase) <= room)
+                .unwrap_or_default();
+            if !phase.is_empty() {
+                text.push(' ');
+                text.push_str(&phase);
+                text.push(' ');
+            }
+        }
+        while columns(&text) < width {
+            text.push('─');
+        }
+        Line::raw(Style::Accent, text)
+    }
+    /// Whether the counts may say `more`: the row has to hold it beside the
+    /// session's name. Both rules decide together, so the two counts stay in
+    /// one column, and a row too tight for the word says the number alone.
+    fn fits_more(&self, above: usize, below: usize) -> bool {
+        let width = self.limit();
+        let name = self.meta.name.as_deref().unwrap_or(&self.meta.id);
+        let badge = clip(&format!(" {} ", safe(name)), width.saturating_sub(4).max(1));
+        let span = [above, below]
+            .into_iter()
+            .map(|count| columns(&count_label('\u{2191}', count, true)))
+            .max()
+            .unwrap_or_default();
+        let at = width.saturating_sub(span) / 2;
+        width.saturating_sub(at + span + 4) >= columns(&badge)
+    }
+    /// The top rule, with the prompt's hidden rows counted on the middle of
+    /// the row: the count is centred on the whole line, the phase giving way
+    /// to it, so it lines up with the count under the input.
+    fn top_rule_counted(&self, above: usize, more: bool) -> Line {
+        let width = self.limit();
+        if above == 0 {
+            return self.top_rule();
+        }
+        // A space on each side keeps the count clear of the rule cells. A
+        // label the row cannot hold whole is not drawn, so what a click finds
+        // is always what the row says.
+        let label = count_label('\u{2191}', above, more);
+        let span = columns(&label);
+        if span > width {
+            return self.top_rule();
+        }
+        let at = (width - span) / 2;
+        // The phase stops a rule cell short of the count.
+        let rule = self.top_rule_until(at.saturating_sub(1));
+        let cells: Vec<char> = rule.text().chars().collect();
+        if at + span > cells.len() {
+            return self.top_rule();
+        }
+        let mut text: String = cells[..at].iter().collect();
+        text.push_str(&label);
+        text.extend(cells[at + span..].iter());
+        Line::raw(Style::Accent, text)
+    }
+    /// The bottom rule, with the prompt's rows out of sight under the input
+    /// counted on the middle of the row: the count is centred on the whole
+    /// line, the session's name giving way to it, so it lines up with the
+    /// count above the input.
+    fn bottom_rule_counted(&self, below: usize, more: bool) -> Line {
+        let line = self.bottom_rule();
+        if below == 0 {
+            return line;
+        }
+        let width = self.limit();
+        let label = count_label('\u{2193}', below, more);
+        let span = columns(&label);
+        if span > width {
+            return line;
+        }
+        let at = width.saturating_sub(span) / 2;
+        // The name takes what the count leaves, and no count is drawn unless
+        // it leaves the name its cells: the long count only when the whole
+        // name fits beside it.
+        let name = self.meta.name.as_deref().unwrap_or(&self.meta.id);
+        let room = width.saturating_sub(at + span + 4);
+        let badge = clip(&format!(" {} ", safe(name)), room);
+        let rules = width.saturating_sub(columns(&badge) + 3);
+        let text = format!(
+            "{}{}{}",
+            "\u{2500}".repeat(at),
+            label,
+            "\u{2500}".repeat(rules - at - span)
+        );
+        Line::raw(Style::Accent, text)
+            .and(Style::Name, badge)
+            .and(Style::Accent, "\u{2500}".repeat(3))
+    }
+    /// The row under the input: the session's name, or its id, at the end.
+    pub(super) fn bottom_rule(&self) -> Line {
+        let width = self.limit();
+        let name = self.meta.name.as_deref().unwrap_or(&self.meta.id);
+        let badge = format!(" {} ", safe(name));
+        let badge = clip(&badge, width.saturating_sub(4).max(1));
+        let rules = width.saturating_sub(columns(&badge) + 3);
+        Line::raw(Style::Accent, "─".repeat(rules))
+            .and(Style::Name, badge)
+            .and(Style::Accent, "─".repeat(3))
     }
 
     /// Pasted text, or `None` for a paste too long to keep.
@@ -489,6 +737,24 @@ impl State {
                 self.pick = None;
                 Action::Edit
             }
+            // Every command over what is typed: the palette fills the prompt
+            // and never sends it.
+            Bound::PaletteOpen => {
+                self.palette();
+                Action::None
+            }
+            Bound::ScrollUp => {
+                self.scroll = self.scroll.saturating_add(self.page()).min(self.scroll_max);
+                Action::None
+            }
+            Bound::ScrollDown => {
+                self.scroll = self.scroll.saturating_sub(self.page());
+                Action::None
+            }
+            Bound::ScrollLatest if self.scroll > 0 => {
+                self.scroll = 0;
+                Action::None
+            }
             _ => return None,
         };
         Some(action)
@@ -510,6 +776,19 @@ impl State {
         if !pick.matches().is_empty() {
             self.pick = Some(pick);
         }
+    }
+    /// The command palette: every command, filtered by what is typed after
+    /// the key, spliced in where the cursor is and never sent (D16).
+    fn palette(&mut self) {
+        let head = self.prompt.text[..self.prompt.cursor].to_owned();
+        // A command line, not a word to finish: the slash comes with it.
+        let items = (command_items().into_iter())
+            .map(|item| Item {
+                value: format!("/{}", item.value),
+                ..item
+            })
+            .collect();
+        self.pick = Some(Pick::new(Kind::Palette, &head, items, ""));
     }
     /// Tab on the `$` word before the cursor: one file replaces it; several
     /// open a list when `list`, and no match leaves the word as typed.
@@ -536,6 +815,7 @@ impl State {
                         label: name.clone(),
                         value: name,
                         current: false,
+                        ..Item::default()
                     })
                     .collect();
                 self.pick = Some(Pick::new(Kind::Snippet, &head, items, rest));
@@ -587,9 +867,9 @@ impl State {
             Some(word) => self.pick.as_mut().unwrap().filter(&word),
             None => self.pick = None,
         }
-        if (self.pick.as_ref())
-            .is_some_and(|pick| pick.kind == Kind::Command && pick.matches().is_empty())
-        {
+        if (self.pick.as_ref()).is_some_and(|pick| {
+            matches!(pick.kind, Kind::Command | Kind::Palette) && pick.matches().is_empty()
+        }) {
             self.pick = None;
         }
     }
@@ -611,15 +891,25 @@ impl State {
         match (pick.kind, run) {
             (Kind::Snippet, true) => self.snippet(false),
             (Kind::Snippet, false) => Action::None,
+            // The palette fills the prompt whatever key picked it, and never
+            // sends what the model, not the user, chose.
+            (Kind::Palette, _) => {
+                self.space(&item.value);
+                Action::None
+            }
             (_, true) => self.submit(),
             (Kind::Command, false) => {
-                let takes = usages().any(|(name, arg)| name == item.value && arg.is_some());
-                if takes {
-                    let _ = self.prompt.insert(" ");
-                }
+                self.space(&item.value);
                 Action::None
             }
             (Kind::Argument, false) => Action::None,
+        }
+    }
+    /// A command that takes an argument gets the space to type it in.
+    fn space(&mut self, name: &str) {
+        let name = name.strip_prefix('/').unwrap_or(name);
+        if usages().any(|(known, arg)| known == name && arg.is_some()) {
+            let _ = self.prompt.insert(" ");
         }
     }
     /// Open a list for `/name`'s argument, with the prompt as `/name TEXT`.
@@ -665,6 +955,7 @@ impl State {
         };
         self.prompt.sent();
         self.prompt.remember(&text);
+        self.scroll = 0;
         action
     }
     /// Tab on a `/` line. A command name with one match completes; several
@@ -790,8 +1081,9 @@ impl State {
                 tokens(self.turn.prompt),
                 tokens(self.turn.completion)
             );
-            if self.turn.cached > 0 {
-                counts += &format!(", {} cached", tokens(self.turn.cached));
+            if self.turn.cached > 0 && self.turn.prompt > 0 {
+                let share = (self.turn.cached * 100 + self.turn.prompt / 2) / self.turn.prompt;
+                counts += &format!(", {share}% cached");
             }
             parts.push(counts);
             let speeds: Vec<String> = [(self.turn.encode, "enc"), (self.turn.decode, "dec")]
@@ -809,8 +1101,7 @@ impl State {
             (Some(Outcome::ApprovalRequired), None) => parts.insert(0, "approval required".into()),
             _ => {}
         }
-        // In accent, so the end of a turn is easy to find.
-        let line = Line::parts(parts.iter().map(|part| (Style::Accent, safe(part))));
+        let line = Line::parts(parts.iter().map(|part| (Style::Secondary, safe(part))));
         let line = line.clip(self.limit());
         self.row(line);
     }
@@ -863,6 +1154,7 @@ impl State {
         self.reset_transcript();
         self.repaint = true;
         self.model_stopped();
+        self.banner();
         let running = started(history.tail.iter());
         for message in history.messages.iter().filter(|m| m.typed()) {
             self.prompt
@@ -880,37 +1172,37 @@ impl State {
             self.record_event(record.clone());
         }
         self.replaying = false;
-        self.unanswered();
+        // A turn still running has calls without their results yet; only the
+        // end of a turn makes an unanswered call one that may have run.
+        if !history.open && running.is_none() {
+            self.unanswered();
+        }
         self.usage = history.usage.clone();
         match running {
             Some(at_ms) => self.running(at_ms),
             None => self.unfollowed(),
         }
     }
+    /// The rows `records` build on a canvas of their own: what a replay of a
+    /// log starting at them would show, so a backfill and a replay cannot
+    /// drift apart (D19). The canvas keeps no banner and no counts.
+    pub fn fold(&self, records: &[Record]) -> Vec<Line> {
+        let mut canvas = State {
+            width: self.width,
+            height: self.height,
+            meta: self.meta.clone(),
+            clock: self.clock.clone(),
+            ..State::default()
+        };
+        canvas.replaying = true;
+        for record in records {
+            canvas.record_event(record.clone());
+        }
+        canvas.replaying = false;
+        std::mem::take(&mut canvas.out)
+    }
     /// Show records another view of the session appended, as a replay
     /// shows them, and offer their prompts as history.
-    pub fn followed(&mut self, records: Vec<Record>) {
-        let running = started(records.iter());
-        self.replaying = true;
-        for record in records {
-            let done = matches!(record, Record::Done { .. });
-            if let Record::Message { message } = &record
-                && message.typed()
-            {
-                self.prompt
-                    .remember(message.content.as_deref().unwrap_or(""));
-            }
-            self.record_event(record);
-            if done {
-                self.unanswered();
-                self.unfollowed();
-            }
-        }
-        self.replaying = false;
-        if let Some(at_ms) = running {
-            self.running(at_ms);
-        }
-    }
     /// A turn another view of the session runs: shown as running here, timed
     /// from the record's own clock, which the turn wrote.
     fn running(&mut self, at_ms: u64) {
@@ -928,6 +1220,14 @@ impl State {
         self.activity = None;
         self.model_stopped();
         self.since = None;
+    }
+    /// A stop this view asked for and no runtime it can reach accepted: the
+    /// turn it shows running belongs to another lh process, so this view says
+    /// which process can stop it instead of claiming to cancel it.
+    pub fn cancel_refused(&mut self) {
+        if self.following {
+            self.note("another lh process runs this turn; this view cannot stop it");
+        }
     }
     /// Calls a turn left without a result: it stopped, or another view's
     /// turn ended without running them.
@@ -948,14 +1248,6 @@ impl State {
         if !self.message.is_empty() {
             parts.push((1, Style::Accent, self.message.clone()));
         }
-        // The name leads, and goes last: as the most visible part it is the
-        // one thing a narrow line keeps. Padded, so its background is a badge.
-        parts.extend(
-            self.meta
-                .name
-                .as_deref()
-                .map(|name| (0, Style::Name, format!(" {} ", safe(name)))),
-        );
         parts.push((4, Style::Secondary, safe(&self.meta.head)));
         let filled = self
             .usage
@@ -985,6 +1277,11 @@ impl State {
                 "enter interrupts and sends queued".into(),
             ));
         }
+        // A turn this view can stop says which key does it: the phase's own
+        // key, on the line, and the first thing a narrow line gives up.
+        if self.since.is_some() {
+            parts.push((5, Style::Secondary, "ctrl-c cancels".into()));
+        }
         loop {
             let used: usize = parts.iter().map(|(_, _, part)| columns(part) + 3).sum();
             if used - 3 <= width || parts.len() == 1 {
@@ -995,28 +1292,39 @@ impl State {
             parts.remove(drop);
         }
     }
-    /// A request's observed phase, never a stand-in for tool or turn activity.
-    fn doing(&self) -> Option<Line> {
-        let activity = match self.model_activity? {
-            ModelActivity::Requested => "requested",
-            ModelActivity::Generating => "generating",
+    /// A request's observed phase, never a stand-in for tool or turn
+    /// activity: the spinner, the word, and the elapsed time, for the top
+    /// rule. Nothing while a call waits for its answer.
+    fn phase(&self) -> Option<String> {
+        // A turn another view started: this view knows it runs, not what its
+        // model is doing, and times it from the record's own clock.
+        let activity = match (self.model_activity, self.following) {
+            (Some(ModelActivity::Requested), _) => "requested",
+            (Some(ModelActivity::Generating), _) => "generating",
+            (None, true) => self.working(),
+            (None, false) => return None,
         };
+        let elapsed = self.since.map(|since| self.clock.since(since));
+        let spinner = self.spinner()?;
+        Some(match elapsed {
+            Some(elapsed) => format!("{spinner} {activity} {}", duration(elapsed, false)),
+            None => format!("{spinner} {activity}"),
+        })
+    }
+    /// The spinner and the clock, without the word: what the top rule shows
+    /// when the row is too narrow for the word.
+    fn timed(&self) -> Option<String> {
+        let elapsed = self.since.map(|since| self.clock.since(since))?;
+        Some(format!("{} {}", self.spinner()?, duration(elapsed, false)))
+    }
+    /// The spinner alone: what the top rule keeps of the phase when the row
+    /// is too narrow for its word and its clock.
+    fn spinner(&self) -> Option<String> {
         if !self.asking.is_empty() {
             return None;
         }
         let elapsed = self.since.map(|since| self.clock.since(since));
-        let frame = elapsed.map_or(FRAMES[0], frame);
-        let time = match elapsed {
-            Some(elapsed) => format!("{frame} {activity} {}", duration(elapsed, false)),
-            None => format!("{frame} {activity}"),
-        };
-        Some(
-            Line::parts([
-                (Style::Secondary, time),
-                (Style::Secondary, "ctrl-c cancels".into()),
-            ])
-            .clip(self.limit()),
-        )
+        Some(elapsed.map_or(FRAMES[0], frame).to_string())
     }
     /// Local cancellation must hide the request before its final events arrive.
     pub fn model_stopped(&mut self) {
@@ -1031,13 +1339,22 @@ impl State {
     /// Switching views drops local presentation only; the authority keeps
     /// accepted and queued input, including its recovery disposition.
     pub fn select(&mut self) {
+        self.scroll = 0;
         self.pending.clear();
         self.agents.clear();
+        self.selection = None;
         self.update(Event::Reset);
         self.activity = None;
         self.model_stopped();
         self.since = None;
         self.following = false;
+        // What the old session showed here: its compaction, its error, its
+        // list and its question. The draft stays, as it was typed.
+        self.compacting = false;
+        self.message.clear();
+        self.pick = None;
+        self.confirm = None;
+        self.prompt.forget();
     }
     /// The transcript's unfinished rows, after the log: the reply still
     /// streaming, the calls still running, and the turn's activity. They take
@@ -1045,6 +1362,12 @@ impl State {
     pub fn tail(&self) -> Vec<Line> {
         let width = self.limit();
         let mut rows = Vec::new();
+        // The last row the parser read stays pending only until the next row
+        // says whether it was a heading's, so it is drawn as the live row it
+        // is, in the place it will keep.
+        if let Some(line) = self.blocks.pending() {
+            rows.extend(line.wrap(width));
+        }
         if !self.stream.is_empty() {
             // The blank line the text's own rows will carry once printed.
             if self.blank {
@@ -1077,121 +1400,416 @@ impl State {
                     .map(|text| Line::raw(Style::Secondary, text))
             })
             .collect();
-        // Calls and model activity share the last block, set apart from
-        // the transcript above. Tool execution alone has no activity row.
-        match self.doing() {
-            Some(doing) => {
-                if self.printed || !self.out.is_empty() || !rows.is_empty() {
-                    rows.push(Line(Vec::new()));
-                }
-                rows.extend(calls);
-                rows.push(doing);
+        // Calls take the block after the reply, set apart from the transcript
+        // above. The turn's phase shows in the input's top rule, not here.
+        if !calls.is_empty() {
+            if self.last.is_some_and(|last| last != Row::Text) {
+                rows.push(Line(Vec::new()));
             }
-            None if !calls.is_empty() => {
-                if self.last.is_some_and(|last| last != Row::Text) {
-                    rows.push(Line(Vec::new()));
-                }
-                rows.extend(calls);
+            rows.extend(calls);
+        }
+        // Prompts sent while the turn runs wait at the end of the chat, where
+        // the turn will read them: numbered when several wait, so a queue
+        // reads as a list, and set apart from the rows above it.
+        if !self.pending.is_empty() {
+            if !rows.is_empty() || self.last.is_some_and(|last| last != Row::Text) {
+                rows.push(Line(Vec::new()));
             }
-            None => {}
+            let many = self.pending.len() > 1;
+            rows.extend((self.pending.iter().enumerate()).map(|(index, text)| {
+                let number = many.then(|| format!("{}. ", index + 1));
+                self.waiting(number.as_deref(), text)
+            }));
         }
         rows
     }
     /// The rows pinned under the transcript, at most `height`, and the
-    /// cursor's row and column. `above` says the transcript has rows, which a
-    /// question or confirmation is set apart from.
-    pub fn input(&self, height: usize, above: bool) -> (Vec<Line>, usize, usize) {
+    /// cursor's row and column: the strip, the framed input, the picker, and
+    /// the status line as the last row.
+    #[cfg(test)]
+    pub fn input(&self, height: usize) -> (Vec<Line>, usize, usize) {
+        let pinned = self.pinned(height);
+        (pinned.rows, pinned.row, pinned.column)
+    }
+    /// The file `text`, a row of the transcript, names: the output of the
+    /// call that row shows, when it is one.
+    pub fn call_output(&self, text: &str) -> Option<&str> {
+        self.outputs.get(text).map(String::as_str)
+    }
+    /// What a click at `column` of `row`, counted from the screen's top,
+    /// does: `None` over a row that asks for nothing, or a row of the
+    /// transcript, which the view resolves itself.
+    pub fn hit(&self, column: usize, row: usize, height: usize) -> Option<Click> {
+        let pinned = self.pinned(height);
+        let top = height.saturating_sub(pinned.rows.len());
+        let spans = pinned.hits.get(row.checked_sub(top)?)?;
+        (spans.iter())
+            .find(|hit| hit.start <= column && column < hit.end)
+            .map(|hit| hit.click)
+    }
+    /// A mouse event: the wheel scrolls the transcript, and the primary
+    /// button acts on what the row it pressed says a click does. `None` when
+    /// the event asked for nothing.
+    pub fn mouse(&mut self, mouse: &Mouse, now: Instant) -> Option<Action> {
+        // A drag and a release act on no row: they are the selection's, not a
+        // press's, and they leave the status line's message alone.
+        match mouse.code {
+            Code::WheelUp | Code::WheelDown | Code::Click => self.message.clear(),
+            _ => return None,
+        }
+        match mouse.code {
+            Code::WheelUp => {
+                self.scroll = self.scroll.saturating_add(WHEEL).min(self.scroll_max);
+                return None;
+            }
+            Code::WheelDown => {
+                self.scroll = self.scroll.saturating_sub(WHEEL);
+                return None;
+            }
+            _ => {}
+        }
+        // A second press on the same cell, soon after the first, takes the
+        // list's choice rather than only marking it.
+        let twice = self.clicked.take().is_some_and(|(at, column, row)| {
+            (column, row) == (mouse.column, mouse.row) && now.duration_since(at) <= TWICE
+        });
+        self.clicked = Some((now, mouse.column, mouse.row));
+        match self.hit(mouse.column, mouse.row, self.height)? {
+            Click::Latest => {
+                self.scroll = 0;
+                None
+            }
+            Click::Session => Some(Action::Run(Command {
+                name: "session",
+                arg: None,
+            })),
+            Click::Answer(yes) => {
+                let key = Key::new(Code::Char(match yes {
+                    true => 'y',
+                    false => 'n',
+                }));
+                Some(self.answer(&Input::Key(key), now))
+            }
+            Click::Jump(start) => {
+                self.prompt.leap(start);
+                None
+            }
+            Click::Cancel => (self.activity.is_some()).then_some(Action::Cancel),
+            Click::Pick(index) => {
+                self.pick.as_mut()?.choose(index);
+                twice.then(|| self.take_pick(true))
+            }
+        }
+    }
+    /// A press on a cell no click acts on holds it: the start of a
+    /// selection.
+    pub fn hold(&mut self, mouse: &Mouse) {
+        let cell = (mouse.row, mouse.column);
+        self.selection = Some(Selection { start: cell, end: cell });
+    }
+    /// The cell the pointer is over now: the selection grows to it.
+    pub fn drag(&mut self, mouse: &Mouse) {
+        if let Some(selection) = &mut self.selection {
+            selection.end = (mouse.row, mouse.column);
+        }
+    }
+    /// The selection a release ends, taken so the next frame draws none of
+    /// it. `None` when the press that began it was a click.
+    pub fn released(&mut self) -> Option<Selection> {
+        self.selection.take()
+    }
+    /// The rows pinned under the transcript, what a click on each does, and
+    /// the cursor's place among them.
+    pub fn pinned(&self, height: usize) -> Pinned {
         let width = self.limit();
-        // The status line's row, unless the picker is open over it.
-        let status = usize::from(self.pick.is_none() && height > 1);
-        // The input has its own rules; a question or confirmation has one
-        // blank row above it and one before the status.
-        let framed = self.confirm.is_none() && self.asking.is_empty();
-        let gap = usize::from(status == 1 && !framed && height > 2);
-        let reserved = status + gap;
-        let lead = usize::from(!framed && above);
-        let (mut block, mut row, column) = if let Some(confirm) = &self.confirm {
+        // The status line is the last row, and a question that waits for an
+        // answer is never dropped.
+        let status = usize::from(height > 1);
+        // The rules, one prompt row, and the status line have rows of their
+        // own; the question takes what is left of a short screen.
+        let approval = self.approval(width, height.saturating_sub(4));
+        let mut picker = match &self.pick {
+            Some(pick) => pick.rows(width, (height / 2).max(2)),
+            None => Vec::new(),
+        };
+        // The prompt takes at most half the screen, and what the rest leaves.
+        // A blank row sets the whole block, rules and all, off from the
+        // transcript above it.
+        let fixed = status + approval.len() + 3 + picker.len();
+        let room = height.saturating_sub(fixed);
+        let (mut prompt, mut row, column, mut above, total) =
+            self.prompt_rows((height / 2).max(3).min(room.max(1)));
+        // Too tall for the screen: the picker gives way, then the prompt's
+        // rows before the cursor, then those after it. The rules and the
+        // status line stay.
+        let mut over = (fixed + prompt.len()).saturating_sub(height);
+        if over > 0 {
+            // The count is the picker's last row and stays: the item rows
+            // above it give way first, so a short screen still says how many
+            // items the word leaves.
+            let items = picker.len().saturating_sub(1);
+            let drop = over.min(items);
+            if drop > 0 {
+                let count = picker.pop().unwrap();
+                picker.truncate(picker.len() - drop);
+                picker.push(count);
+            }
+            over -= drop;
+        }
+        if over > 0 {
+            let drop = over.min(row);
+            prompt.drain(..drop);
+            row -= drop;
+            above += drop;
+            over -= drop;
+        }
+        if over > 0 {
+            prompt.truncate(prompt.len().saturating_sub(over).max(1));
+        }
+        let fixed = status + approval.len() + 3 + prompt.len() + picker.len();
+        // The strip: the question, the working children, then the way back
+        // from a scroll. Nothing else sits above the top rule.
+        let mut strip = approval;
+        let room = height.saturating_sub(fixed + usize::from(self.scroll > 0));
+        let children = self.children(width, room.min(4));
+        strip.extend(children);
+        let back = (self.scroll > 0 && strip.len() + fixed < height)
+            .then(|| {
+                strip.push(self.scrolled(width));
+                strip.len() - 1
+            });
+        let below = total.saturating_sub(above + prompt.len());
+        // A strip row of its own already sets the block off: the way back
+        // from a scroll is mostly blank, so a blank above it reads as two.
+        let gap = usize::from(strip.is_empty());
+        let mut row = gap + strip.len() + 1 + row;
+        // What a click on each row does, in the order the rows are added: the
+        // question's keys, and then the row that says a scroll is in effect.
+        let mut strip_hits: Vec<Vec<Hit>> = (strip.iter()).map(|line| answers(line)).collect();
+        if let Some(index) = back {
+            strip_hits[index] = vec![Hit {
+                start: 0,
+                end: width,
+                click: Click::Latest,
+            }];
+        }
+        // The picker's last row is its count, which a click does not act on.
+        let items = picker.len().saturating_sub(1);
+        let pick = self.pick.as_ref().map(|pick| (pick, (height / 2).max(2)));
+        let mut rows = Vec::new();
+        let mut hits: Vec<Vec<Hit>> = Vec::new();
+        let mut add = |line: Line, line_hits: Vec<Hit>| {
+            rows.push(line);
+            hits.push(line_hits);
+        };
+        for _ in 0..gap {
+            add(Line(Vec::new()), Vec::new());
+        }
+        for (line, line_hits) in strip.into_iter().zip(strip_hits) {
+            add(line, line_hits);
+        }
+        // One row's tightness is the other's: both counts say `more` or
+        // neither does, and the two stay in one column.
+        let more = self.fits_more(above, below);
+        let top = self.top_rule_counted(above, more);
+        let top_hits = self.rule_hits(&top, above, false);
+        add(top, top_hits);
+        for line in prompt {
+            add(line, Vec::new());
+        }
+        let bottom = self.bottom_rule_counted(below, more);
+        let mut bottom_hits = self.rule_hits(&bottom, below, true);
+        bottom_hits.extend(self.badge_hit(&bottom));
+        add(bottom, bottom_hits);
+        let mut picker = picker.into_iter();
+        for index in 0..items {
+            let line = picker.next().unwrap_or_else(|| Line(Vec::new()));
+            let hit = pick.and_then(|(pick, cap)| pick.at(index, cap));
+            let line_hits = hit.map(|index| {
+                vec![Hit {
+                    start: 0,
+                    end: width,
+                    click: Click::Pick(index),
+                }]
+            });
+            add(line, line_hits.unwrap_or_default());
+        }
+        // The count row that closes the list: a click on it asks for nothing.
+        for line in picker {
+            add(line, Vec::new());
+        }
+        if status == 1 {
+            add(self.status(width), Vec::new());
+        }
+        // A screen shorter than the frame keeps the prompt's row and gives up
+        // the rows above it, then the ones under it.
+        if rows.len() > height {
+            let drop = (rows.len() - height).min(row);
+            rows.drain(..drop);
+            hits.drain(..drop);
+            row -= drop;
+            rows.truncate(height);
+            hits.truncate(height);
+        }
+        Pinned {
+            rows,
+            row,
+            column,
+            hits,
+        }
+    }
+    /// What the rules say a click does: the turn's phase cancels it, and a
+    /// count of the prompt's hidden rows moves the cursor to that end.
+    fn rule_hits(&self, line: &Line, count: usize, bottom: bool) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        let phase = [self.phase(), self.timed(), self.spinner()]
+            .into_iter()
+            .flatten()
+            .find_map(|phase| span(line, phase.trim()));
+        if let Some((start, end)) = phase {
+            hits.push(Hit {
+                start,
+                end,
+                click: Click::Cancel,
+            });
+        }
+        if count > 0 {
+            // The word is there only when the row could hold it: the count
+            // itself is what a click lands on either way.
+            let glyph = match bottom {
+                true => '\u{2193}',
+                false => '\u{2191}',
+            };
+            let label = format!("{glyph} {count}");
+            if let Some((start, end)) = span(line, &label) {
+                hits.push(Hit {
+                    start,
+                    end,
+                    click: Click::Jump(!bottom),
+                });
+            }
+        }
+        hits
+    }
+    /// The session's name in the bottom rule opens the list of sessions. It
+    /// is clicked where it is drawn: the row closes with three rule cells,
+    /// and the run of cells before them is the name, however much of it a
+    /// count left.
+    fn badge_hit(&self, line: &Line) -> Vec<Hit> {
+        let cells: Vec<char> = line.text().chars().collect();
+        let end = cells.len().saturating_sub(3);
+        let start = (0..end)
+            .rev()
+            .take_while(|index| cells[*index] != '\u{2500}')
+            .last()
+            .unwrap_or(end);
+        match start < end {
+            true => vec![Hit {
+                start,
+                end,
+                click: Click::Session,
+            }],
+            false => Vec::new(),
+        }
+    }
+    /// The question a call waits on, and the keys that answer it: a costly
+    /// command's, or a call's own. A short screen keeps its first row and the
+    /// keys, and gives up the detail between them.
+    fn approval(&self, width: usize, room: usize) -> Vec<Line> {
+        let mut rows = self.question_rows(width);
+        if rows.len() > room.max(1) {
+            let keys = rows.pop().unwrap();
+            rows.truncate(room.saturating_sub(1).max(1));
+            rows.push(keys);
+        }
+        rows
+    }
+    /// Every row of the question, before the screen's height is known.
+    fn question_rows(&self, width: usize) -> Vec<Line> {
+        if let Some(confirm) = &self.confirm {
             let question = Line::raw(Style::Accent, "? ".into())
                 .and(Style::Plain, safe(&confirm.question))
                 .clip(width);
             let keys = ["y goes ahead", "n or esc keeps things as they are"];
-            let keys = Line::parts(keys.map(|key| (Style::Accent, key.into()))).clip(width);
-            let column = columns(&keys.text());
-            (vec![question, keys], 1, column)
-        } else if let Some(ask) = self.asking.front() {
-            let mut rows = Vec::new();
-            if ask.live {
-                rows.extend(self.request(ask));
-            }
-            let keys = ["y runs it once", "n declines", "esc cancels the turn"];
-            let keys = Line::parts(keys.map(|key| (Style::Accent, key.into()))).clip(width);
-            let column = columns(&keys.text());
-            rows.push(keys);
-            let row = rows.len() - 1;
-            (rows, row, column)
-        } else {
-            // One blank row always sets the input off from what is above it.
-            let mut rows = vec![Line(Vec::new()), self.rule()];
-            rows.extend(self.pending.iter().map(|text| self.waiting(text)));
-            let waiting = rows.len() - 2;
-            let prompt = &self.prompt;
-            let (prompt, row, column) = layout(&prompt.text, "", "", width, prompt.cursor);
-            rows.extend(prompt.into_iter().map(|text| Line::raw(Style::Plain, text)));
-            // Only working descendants stay below input; /session ID/NAME
-            // still opens either a working or an idle child.
-            let agents = self.agents.iter().filter(|(_, busy)| *busy);
-            let count = agents.clone().count();
-            if self.pick.is_none() && count > 0 {
-                // The bottom rule is not in `rows` yet.
-                let available = height.saturating_sub(rows.len() + reserved + 1).min(4);
-                let show = available.saturating_sub(usize::from(count > available));
-                for (name, _) in agents.take(show) {
-                    rows.push(
-                        Line::raw(
-                            Style::Secondary,
-                            format!("working · /session {}", safe(name)),
-                        )
-                        .clip(width),
-                    );
-                }
-                if available > show {
-                    rows.push(
-                        Line::raw(
-                            Style::Secondary,
-                            format!("{} more agents · /session", count - show),
-                        )
-                        .clip(width),
-                    );
-                }
-            }
-            // The list sits under the prompt, in what room there is; while
-            // it is open the status line is hidden and the list takes its row.
-            if let Some(pick) = &self.pick {
-                let room = height
-                    .saturating_sub(rows.len() + reserved + 1)
-                    .min(height / 2);
-                rows.extend(pick.rows(width, room.max(2)));
-            }
-            rows.push(self.rule());
-            (rows, row + waiting + 2, column)
+            return vec![
+                question,
+                Line::parts(keys.map(|key| (Style::Accent, key.into()))).clip(width),
+            ];
+        }
+        let Some(ask) = self.asking.front() else {
+            return Vec::new();
         };
-        // Keep the cursor row and the status in view; drop from the top.
-        let room = height.saturating_sub(reserved).max(1);
-        if block.len() > room {
-            let start = row.saturating_sub(room - 1).min(block.len() - room);
-            block = block.split_off(start);
-            block.truncate(room);
-            row -= start;
+        let mut rows = Vec::new();
+        if ask.live {
+            rows.extend(self.request(ask));
         }
-        let mut rows = Vec::with_capacity(lead + block.len() + reserved);
-        rows.extend((lead == 1).then(|| Line(Vec::new())));
-        row += lead;
-        rows.extend(block);
-        if status == 1 {
-            rows.extend((gap == 1).then(|| Line(Vec::new())));
-            rows.push(self.status(width));
+        let keys = ["y runs it once", "n declines", "esc cancels the turn"];
+        rows.push(Line::parts(keys.map(|key| (Style::Accent, key.into()))).clip(width));
+        rows
+    }
+    /// The session's working children, one row each, the spinner standing
+    /// where a task's `$` does; and how many are out of sight, count first.
+    fn children(&self, width: usize, room: usize) -> Vec<Line> {
+        let working: Vec<&String> = (self.agents.iter())
+            .filter(|(_, busy)| *busy)
+            .map(|(name, _)| name)
+            .collect();
+        let count = working.len();
+        let room = room.min(4);
+        if room == 0 || count == 0 {
+            return Vec::new();
         }
-        (rows, row, column)
+        let show = room.saturating_sub(usize::from(count > room));
+        let frame = self
+            .since
+            .map_or(FRAMES[0], |since| frame(self.clock.since(since)));
+        let mut rows: Vec<Line> = (working.iter().take(show))
+            .map(|name| {
+                Line::raw(Style::Accent, format!("{frame} "))
+                    .and(
+                        Style::Secondary,
+                        format!("working \u{b7} /session {}", safe(name)),
+                    )
+                    .clip(width)
+            })
+            .collect();
+        if show < count {
+            let more = format!("{} more agents \u{b7} /session", count - show);
+            rows.push(Line::raw(Style::Secondary, more).clip(width));
+        }
+        rows
+    }
+    /// The way back to the newest row, right-aligned, while scrolled back.
+    fn scrolled(&self, width: usize) -> Line {
+        let key = self
+            .keys
+            .first(Bound::ScrollLatest)
+            .map_or_else(|| "esc".to_owned(), |key| key.name());
+        let text = format!("\u{2193} latest message \u{b7} {key}");
+        let pad = width.saturating_sub(columns(&text));
+        Line::raw(Style::Accent, format!("{}{text}", " ".repeat(pad)))
+    }
+    /// The prompt's rows, at most `cap`: the window holds real rows only, the
+    /// cursor's row among them, and the first row it shows. The rows it hides
+    /// are the top rule's to count.
+    fn prompt_rows(&self, cap: usize) -> (Vec<Line>, usize, usize, usize, usize) {
+        let width = self.limit();
+        let prompt = &self.prompt;
+        let (rows, row, column) = layout(&prompt.text, "", "", width, prompt.cursor);
+        let total = rows.len();
+        let cap = cap.max(1);
+        if total <= cap {
+            let rows = (rows.into_iter())
+                .map(|text| Line::raw(Style::Plain, text))
+                .collect();
+            return (rows, row, column, 0, total);
+        }
+        // As many rows above the cursor as fit, never past the first or last.
+        let start = (row + 1).saturating_sub(cap).min(total - cap);
+        let shown: Vec<Line> = (rows[start..start + cap].iter())
+            .map(|text| Line::raw(Style::Plain, text.clone()))
+            .collect();
+        (shown, row - start, column, start, total)
     }
 }
 
@@ -1277,6 +1895,23 @@ mod tests {
             .map(|message| Record::Message { message })
             .collect();
         ui.replay(&history);
+    }
+
+    #[test]
+    fn a_followed_turn_names_the_process_that_can_stop_it() {
+        let mut ui = state();
+        ui.following = true;
+        ui.cancel_refused();
+        let rows = texts(&ui.take());
+        assert!(
+            rows.iter()
+                .any(|row| row == "another lh process runs this turn; this view cannot stop it"),
+            "{rows:?}"
+        );
+        // A view that shows no other process's turn says nothing at all.
+        let mut ui = state();
+        ui.cancel_refused();
+        assert!(ui.take().is_empty());
     }
 
     #[test]
@@ -1573,30 +2208,188 @@ mod tests {
         );
     }
 
+    /// Where a click with this effect lands, for the tests that press it.
+    fn at(ui: &State, click: Click) -> (usize, usize) {
+        let pinned = ui.pinned(ui.height);
+        let top = ui.height - pinned.rows.len();
+        for (row, hits) in pinned.hits.iter().enumerate() {
+            for hit in hits {
+                if hit.click == click {
+                    return (top + row, hit.start);
+                }
+            }
+        }
+        panic!("no {click:?} on the frame");
+    }
+    fn click(ui: &mut State, at: (usize, usize)) -> Option<Action> {
+        let (row, column) = at;
+        let now = ui.clock.now();
+        ui.mouse(
+            &Mouse {
+                code: Code::Click,
+                column,
+                row,
+            },
+            now,
+        )
+    }
+
     #[test]
-    fn a_prompt_sent_during_a_turn_waits_and_enters_where_it_can() {
+    fn a_click_does_what_the_row_it_lands_on_says() {
+        let mut ui = state();
+        // The way back from a scroll: the newest row.
+        ui.update(Event::Text {
+            content: (0..400).map(|n| format!("row {n}\n")).collect(),
+        });
+        ui.take();
+        ui.scroll = 3;
+        ui.scroll_max = 3;
+        let back = at(&ui, Click::Latest);
+        assert_eq!(click(&mut ui, back), None);
+        assert_eq!(ui.scroll, 0, "the way back returns to the newest row");
+        // The session's name opens the list of sessions.
+        let badge = at(&ui, Click::Session);
+        assert_eq!(
+            click(&mut ui, badge),
+            Some(Action::Run(Command {
+                name: "session",
+                arg: None
+            }))
+        );
+        // A list's row: one click chooses it, a second takes it.
+        ui.offer("profile", "", items(&["one", "two"], "one"));
+        let row = at(&ui, Click::Pick(1));
+        assert_eq!(click(&mut ui, row), None);
+        assert_eq!(ui.pick.as_ref().unwrap().chosen().unwrap().label, "two");
+        assert!(matches!(click(&mut ui, row), Some(Action::Run(_))));
+        assert!(ui.pick.is_none(), "taken, so closed");
+        // A question's hints answer it, each with its own key.
+        // Asked before the guard began, so the first click answers it.
+        let asked = ui.clock.now() - GUARD;
+        ui.ask_display(
+            crate::runtime::Question {
+                id: 1,
+                run: 2,
+                tool_call_id: "call".into(),
+                call: "true".into(),
+                description: String::new(),
+                details: "details".into(),
+                child: None,
+                why: "ask".into(),
+            },
+            asked,
+        );
+        let no = at(&ui, Click::Answer(false));
+        assert_eq!(
+            click(&mut ui, no),
+            Some(Action::Answer {
+                run: 2,
+                id: 1,
+                choice: Approval::Deny,
+            })
+        );
+        ui.ask_display(
+            crate::runtime::Question {
+                id: 2,
+                run: 3,
+                tool_call_id: "call".into(),
+                call: "true".into(),
+                description: String::new(),
+                details: "details".into(),
+                child: None,
+                why: "ask".into(),
+            },
+            asked,
+        );
+        let yes = at(&ui, Click::Answer(true));
+        assert_eq!(
+            click(&mut ui, yes),
+            Some(Action::Answer {
+                run: 3,
+                id: 2,
+                choice: Approval::AllowOnce,
+            })
+        );
+    }
+
+    #[test]
+    fn a_finished_calls_row_names_the_file_its_output_went_to() {
+        let mut ui = state();
+        let call = Call {
+            id: "c1".into(),
+            description: String::new(),
+            command: "pwd".into(),
+            input: None,
+            output: Some("c1.out".into()),
+            view: false,
+            tool: "shell",
+            since: ui.clock.now(),
+        };
+        let message = Message {
+            tool_call_id: Some("c1".into()),
+            result: Some(ToolResult {
+                elapsed_ms: Some(1_200),
+                ..ToolResult::new(crate::conversation::Status::Exited)
+            }),
+            ..Message::text(Role::Tool, "output".into())
+        };
+        ui.result(&call, &message);
+        let row = texts(&ui.take()).remove(0);
+        assert!(row.starts_with("$ pwd"), "{row:?}");
+        // The row a click lands on opens the file, never the output's text.
+        assert_eq!(ui.call_output(&row), Some("c1.out"));
+        assert_eq!(ui.call_output("$ pwd"), None, "the note is part of the row");
+    }
+
+    #[test]
+    fn the_turns_phase_cancels_it() {
+        let mut ui = state();
+        ui.activity = Some("working");
+        ui.model_activity = Some(ModelActivity::Generating);
+        ui.since = Some(ui.clock.now());
+        let phase = at(&ui, Click::Cancel);
+        assert_eq!(click(&mut ui, phase), Some(Action::Cancel));
+        // Nothing runs, so the phase is gone and the row cannot be clicked.
+        ui.activity = None;
+        ui.model_activity = None;
+        ui.since = None;
+        assert!(ui.phase().is_none());
+    }
+
+    #[test]
+    fn a_prompt_sent_during_a_turn_waits_in_the_chat_and_enters_where_it_can() {
         let mut ui = state();
         ui.width = 30;
         ui.user("first");
         ui.take();
-        // The UI queues it; it shows above the prompt, not in the scrollback.
+        // The UI queues it: it waits at the end of the chat, where the turn
+        // will read it, with its first line and an ellipsis for the rest.
         assert_eq!(
             press(&mut ui, "second\nline\r"),
             Action::Send("second\nline".into())
         );
         ui.queued("second\nline");
-        let (live, _, _) = ui.input(10, false);
+        assert_eq!(texts(&ui.tail()), ["", "» second …"]);
+        // The input frame holds the prompt alone: no queued row sits in it.
+        let (live, _, _) = ui.input(10);
         let rule = rule(&ui);
-        assert_eq!(texts(&live)[..3], ["", rule.as_str(), "» second …"]);
-        // The turn takes it: it enters the conversation in order.
+        assert_eq!(texts(&live)[..2], ["", rule.as_str()]);
+        assert!(!texts(&live).iter().any(|line| line.starts_with('»')));
+        // Two wait as a list, each with its place.
+        ui.queued("third");
+        assert_eq!(
+            texts(&ui.tail()),
+            ["", "» 1. second …", "» 2. third"],
+            "several read as a list"
+        );
         ui.entered("second\nline");
+        ui.entered("third");
         assert_eq!(
             texts(&ui.take()),
-            ["", "second", "line"],
+            ["", "second", "line", "", "third"],
             "set apart like a sent prompt"
         );
-        let (live, _, _) = ui.input(10, false);
-        assert!(!texts(&live).iter().any(|line| line.starts_with('»')));
+        assert!(ui.tail().is_empty(), "nothing waits");
     }
 
     #[test]
@@ -1622,7 +2415,7 @@ mod tests {
         assert_eq!(ui.prompt.text, "one\n\ntwo\n\ndraft");
         assert_eq!(texts(&ui.take()), ["returned 2 queued prompts"]);
         // Nothing waits anymore.
-        let (live, _, _) = ui.input(10, false);
+        let (live, _, _) = ui.input(10);
         assert!(!texts(&live).iter().any(|line| line.starts_with('»')));
     }
 
@@ -1640,21 +2433,24 @@ mod tests {
     }
 
     #[test]
-    fn only_working_children_are_below_input_without_moving_its_cursor() {
+    fn only_working_children_are_above_input_without_moving_its_cursor() {
         let mut ui = state();
         ui.meta.id = "parent".into();
         ui.agents = vec![
             ("parent/draft".into(), false),
             ("parent/review".into(), true),
         ];
-        let (rows, row, column) = ui.input(8, false);
+        let (rows, row, column) = ui.input(8);
         let rule = rule(&ui);
         let rows = texts(&rows);
-        assert_eq!(rows[..3], ["", rule.as_str(), ""]);
-        assert!(rows[3].starts_with("working · /session parent/review"));
+        assert_eq!(
+            rows[..2],
+            ["⢄ working · /session parent/review", rule.as_str()]
+        );
+        assert_eq!(rows[2], "", "an empty prompt is blank");
         assert_eq!((row, column), (2, 0));
         for height in 1..8 {
-            let (rows, row, _) = ui.input(height, false);
+            let (rows, row, _) = ui.input(height);
             assert!(rows.len() <= height);
             assert!(row < rows.len());
         }
@@ -1663,37 +2459,36 @@ mod tests {
     }
 
     #[test]
-    fn idle_children_leave_no_footer_or_overflow() {
+    fn idle_children_leave_no_strip_or_overflow() {
         let mut ui = state();
-        let (without_agents, _, _) = ui.input(8, false);
+        let (without_agents, _, _) = ui.input(8);
         ui.agents = (0..10).map(|i| (format!("parent/{i}"), false)).collect();
-        let (rows, _, _) = ui.input(8, false);
+        let (rows, _, _) = ui.input(8);
         assert_eq!(texts(&rows), texts(&without_agents));
     }
 
     #[test]
-    fn agent_footer_overflow_counts_only_working_children() {
+    fn agent_strip_overflow_counts_only_working_children() {
         let mut ui = state();
         ui.agents = (0..10)
             .map(|i| (format!("parent/{i}"), i % 2 == 1))
             .collect();
-        let (rows, row, column) = ui.input(8, false);
+        let (rows, row, column) = ui.input(8);
         let rule = rule(&ui);
         assert_eq!(
-            texts(&rows)[..5],
+            texts(&rows)[..4],
             [
-                "",
+                "⢄ working · /session parent/1",
+                "⢄ working · /session parent/3",
+                "3 more agents · /session",
                 rule.as_str(),
-                "",
-                "working · /session parent/1",
-                "working · /session parent/3",
             ]
         );
-        assert_eq!((row, column), (2, 0));
+        assert_eq!((row, column), (4, 0), "the caret is on the prompt");
         for (_, busy) in &mut ui.agents {
             *busy = false;
         }
-        let (rows, _, _) = ui.input(8, false);
+        let (rows, _, _) = ui.input(8);
         assert!(!texts(&rows).iter().any(|line| line.contains("/session")));
     }
 
@@ -1744,12 +2539,12 @@ mod tests {
     fn arrow(state: &mut State, code: Code) {
         state.key(Key::new(code));
     }
-    /// The open list's rows under the prompt, the count first.
+    /// The open list's rows under the prompt, the count last.
     fn listed(state: &State) -> Vec<String> {
         state.listed().unwrap()
     }
     fn rule(state: &State) -> String {
-        state.rule().text()
+        state.top_rule().text()
     }
     fn items(names: &[&str], current: &str) -> Vec<Item> {
         (names.iter())
@@ -1758,6 +2553,7 @@ mod tests {
                 label: name.to_string(),
                 detail: String::new(),
                 current: *name == current,
+                ..Item::default()
             })
             .collect()
     }
@@ -1767,10 +2563,10 @@ mod tests {
         let mut ui = state();
         press(&mut ui, "/");
         let rows = listed(&ui);
-        assert_eq!(rows[0], format!("{0}/{0}", usages().count()));
+        assert_eq!(rows.last().unwrap(), &format!("{0}/{0}", usages().count()));
         press(&mut ui, "r");
         let rows = listed(&ui);
-        assert!(rows[1].starts_with("›   rewind"), "{rows:?}");
+        assert!(rows[0].starts_with("›   rewind"), "{rows:?}");
         press(&mut ui, "x");
         assert!(listed_closed(&ui), "no match closes the list");
         press(&mut ui, "\x08");
@@ -1799,12 +2595,12 @@ mod tests {
         ui.prompt.set("/".into());
         tab(&mut ui);
         let rows = listed(&ui);
-        assert_eq!(rows[0], format!("{0}/{0}", usages().count()));
-        assert!(rows[1].starts_with("›   new [TEXT]      start a new session"));
+        assert_eq!(rows.last().unwrap(), &format!("{0}/{0}", usages().count()));
+        assert!(rows[0].starts_with("›   new [TEXT]      start a new session"));
         press(&mut ui, "n");
         let rows = listed(&ui);
-        assert!(rows[1].starts_with("›   new [TEXT]"), "{rows:?}");
-        assert!(rows[2].starts_with("    name [TEXT]"), "{rows:?}");
+        assert!(rows[0].starts_with("›   new [TEXT]"), "{rows:?}");
+        assert!(rows[1].starts_with("    name [TEXT]"), "{rows:?}");
         arrow(&mut ui, Code::Down);
         // Tab fills in the choice and its space, without running it.
         assert_eq!(tab(&mut ui), Action::None);
@@ -1869,10 +2665,10 @@ mod tests {
         assert_eq!(
             listed(&ui),
             [
-                "3/3",
                 "    GLM 5.3 Flash",
                 "› * MiMo V2.6 Flash",
-                "    MiMo V2.6 Pro [EXPENSIVE]"
+                "    MiMo V2.6 Pro [EXPENSIVE]",
+                "3/3"
             ],
             "the current one is chosen first"
         );
@@ -1907,7 +2703,7 @@ mod tests {
         assert!(listed_closed(&ui));
         // The list fits a short terminal and leaves the prompt in view.
         ui.offer("effort", "", items(&["low", "high"], ""));
-        let (live, row, _) = ui.input(4, false);
+        let (live, row, _) = ui.input(4);
         assert!(live.len() <= 4);
         assert!(texts(&live)[row].starts_with("/effort"));
     }
@@ -1922,15 +2718,17 @@ mod tests {
         ui.offer("profile", "", items(&["far"], ""));
         ui.confirm("profile far: re-reads ~1000 tokens".into(), command);
         assert!(listed_closed(&ui), "the question replaces the list");
-        let (live, _, _) = ui.input(10, false);
+        let (live, _, _) = ui.input(10);
         let shown = texts(&live);
+        // The question takes the strip above the input, which keeps its rows.
         assert_eq!(
-            shown[shown.len() - 4..shown.len() - 2],
+            shown[..2],
             [
                 "? profile far: re-reads ~1000 tokens",
                 "y goes ahead · n or esc keeps things as they are"
             ]
         );
+        assert_eq!(shown[2], rule(&ui), "the input stays, its rule below");
         // Other keys and pastes do nothing; n, Esc, or Ctrl-C drop it.
         assert_eq!(press(&mut ui, "x"), Action::None);
         ui.paste(Some("y"));
@@ -1982,18 +2780,18 @@ mod tests {
         ui.prompt.set(String::new());
         press(&mut ui, "see $review\t");
         let rows = listed(&ui);
-        assert_eq!(rows[0], "2/2");
+        assert_eq!(rows.last().unwrap(), "2/2");
         assert!(
-            rows[1].starts_with("›   review.md  "),
+            rows[0].starts_with("›   review.md  "),
             "the file's path follows"
         );
         press(&mut ui, ".t");
-        assert!(listed(&ui)[1].starts_with("›   review.txt"));
+        assert!(listed(&ui)[0].starts_with("›   review.txt"));
         super::tests::tab(&mut ui);
         assert_eq!(ui.prompt.text, "see $review.txt");
         ui.prompt.set("$".into());
         super::tests::tab(&mut ui);
-        assert_eq!(listed(&ui)[0], "2/2", "a bare `$` lists them all");
+        assert_eq!(listed(&ui).last().unwrap(), "2/2", "a bare `$` lists them all");
         let Action::Snippet(start, path, _, _) = press(&mut ui, "\r") else {
             panic!("Enter expands the choice");
         };
@@ -2023,7 +2821,10 @@ mod tests {
             content: "**bold** and `code`\n# Heading\n```\nraw **x**\n```\n".into(),
         });
         let lines = ui.take();
-        assert_eq!(texts(&lines), ["bold and code", "# Heading", "raw **x**"]);
+        assert_eq!(
+            texts(&lines),
+            ["bold and code", "# Heading", "```", "raw **x**", "```"]
+        );
         assert_eq!(
             lines[0].0,
             [
@@ -2033,8 +2834,18 @@ mod tests {
             ]
         );
         // A heading keeps its `#`s, so its level is still there to read.
-        assert_eq!(lines[1].0, [(Style::Accent, "# Heading".into())]);
-        assert_eq!(lines[2].0, [(Style::Accent, "raw **x**".into())]);
+        assert_eq!(
+            lines[1].0,
+            [
+                (Style::Accent, "#".into()),
+                (Style::Plain, " Heading".into()),
+            ]
+        );
+        // The fence's own rows keep their backticks, and its content is as
+        // the model wrote it.
+        assert_eq!(lines[2].0, [(Style::Accent, "```".into())]);
+        assert_eq!(lines[3].0, [(Style::Secondary, "raw **x**".into())]);
+        assert_eq!(lines[4].0, [(Style::Accent, "```".into())]);
         // A fence left open ends with the message that opened it: the next
         // reply is plain text again.
         ui.update(Event::Text {
@@ -2045,13 +2856,30 @@ mod tests {
             Message::text(Role::Assistant, "```\nstill code".into()),
         );
         let open = ui.take();
-        assert_eq!(texts(&open), ["still code"]);
+        // The closing row never came, so the only rows are the opening one
+        // and the code under it.
+        assert_eq!(texts(&open), ["```", "still code"]);
+        assert_eq!(open[1].0, [(Style::Secondary, "still code".into())]);
         ui.update(Event::Text {
             content: "plain\n".into(),
         });
-        let next = ui.take();
+        let next = ui.tail();
         assert_eq!(texts(&next), ["plain"]);
         assert_eq!(next[0].0, [(Style::Plain, "plain".into())]);
+    }
+
+    #[test]
+    fn a_reply_keeps_its_fence_rows_and_their_tag_one_to_one() {
+        let mut ui = state();
+        ui.update(Event::Text {
+            content: "```json\n{\"a\": 1}\n```\n".into(),
+        });
+        let rows = ui.take();
+        assert_eq!(texts(&rows), ["```json", "{\"a\": 1}", "```"]);
+        assert_eq!(rows[0].0, [(Style::Accent, "```json".into())]);
+        assert_eq!(rows[1].0, [(Style::Secondary, "{\"a\": 1}".into())]);
+        assert_eq!(rows[2].0, [(Style::Accent, "```".into())]);
+        assert!(ui.tail().is_empty(), "the fence left nothing live");
     }
 
     #[test]
@@ -2065,12 +2893,21 @@ mod tests {
         ui.update(Event::Text {
             content: "ld and more\nnext is a ".into(),
         });
-        assert_eq!(texts(&ui.take()), ["hello world and more"]);
+        // The row is complete but still held: the row under it could underline
+        // it into a heading, so it is drawn as the live row it is.
+        assert!(ui.take().is_empty());
+        assert_eq!(
+            texts(&ui.tail()),
+            ["hello worl", "d and more", "next is a "]
+        );
         ui.update(Event::Text {
             content: "longer row".into(),
         });
         let live = ui.tail();
-        assert_eq!(texts(&live[..2]), ["next is a ", "longer row"]);
+        assert_eq!(
+            texts(&live[..4]),
+            ["hello worl", "d and more", "next is a ", "longer row"]
+        );
         let mut message = Message::text(Role::Assistant, "hello world and more\nnext".into());
         message.tool_calls.push(ToolCall::shell(
             "one".into(),
@@ -2079,7 +2916,7 @@ mod tests {
         say(&mut ui, message);
         assert_eq!(
             texts(&ui.take()),
-            ["next is a longer row"],
+            ["hello world and more", "next is a longer row"],
             "streamed text is not printed twice"
         );
         ui.width = 40;
@@ -2089,9 +2926,9 @@ mod tests {
             "a running call has no model activity row"
         );
         assert_eq!(
-            texts(&ui.input(10, true).0)[..2],
+            texts(&ui.input(10).0)[..2],
             ["", rule(&ui).as_str()],
-            "one blank line sets the prompt apart"
+            "the rule sets the prompt apart"
         );
         let result = ToolResult {
             exit_code: Some(0),
@@ -2156,8 +2993,8 @@ mod tests {
                 .iter()
                 .map(|(style, _)| *style)
                 .collect::<Vec<_>>(),
-            [Style::Accent, Style::Secondary, Style::Accent],
-            "accent but for the separators"
+            [Style::Secondary, Style::Secondary, Style::Secondary],
+            "a record, so all of it is secondary"
         );
         assert_eq!(ui.activity, None);
     }
@@ -2182,10 +3019,6 @@ mod tests {
         say(&mut ui, reply);
         let rows = texts(&ui.tail());
         assert!(rows.iter().any(|row| row == "⢄ list  0s"), "{rows:?}");
-        assert!(
-            !rows.iter().any(|row| row.contains("ctrl-c cancels")),
-            "{rows:?}"
-        );
         assert!(!rows.iter().any(|row| row.contains("thinking")), "{rows:?}");
     }
 
@@ -2196,28 +3029,27 @@ mod tests {
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
         ui.update(Event::Requested);
-        assert_eq!(texts(&ui.tail())[0], "⢄ requested 0s · ctrl-c cancels");
+        assert!(ui.top_rule().text().contains("⢄ requested 0s"));
         ui.user("go");
         for (event, label) in [
             (Event::Requested, "requested"),
             (Event::Generating, "generating"),
         ] {
             ui.update(event);
-            let live = ui.tail();
-            assert_eq!(live[0].text(), "");
-            assert!(live[1].text().starts_with(&format!("⢄ {label} 0s")));
-            let (below, _, _) = ui.input(20, true);
-            assert_eq!(below[0].text(), "");
-            assert_eq!(below[1].text(), rule(&ui));
+            // The phase is the top rule's, never a row of its own above it.
+            assert!(ui.top_rule().text().contains(&format!("⢄ {label} 0s")));
+            let (below, _, _) = ui.input(20);
+            assert_eq!(below[1], ui.top_rule());
+            assert_eq!(below[2].text(), "");
         }
         assert_eq!(texts(&ui.take()), ["go"]);
-        assert_eq!(ui.tail()[0].text(), "", "also after printing");
+        assert!(ui.top_rule().text().contains("⢄ generating 0s"));
         ui.activity = None;
         ui.model_stopped();
         say(&mut ui, Message::text(Role::Assistant, "done".into()));
         assert_eq!(texts(&ui.take()), ["", "done"]);
         let rule = rule(&ui);
-        assert_eq!(texts(&ui.input(20, false).0)[..2], ["", rule.as_str()]);
+        assert_eq!(texts(&ui.input(20).0)[..2], ["", rule.as_str()]);
         ui.user("again");
         assert_eq!(texts(&ui.take()), ["", "again"]);
     }
@@ -2229,10 +3061,12 @@ mod tests {
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
         ui.update(Event::Requested);
-        let row = |ui: &State| texts(&ui.tail())[0].clone();
+        // The spinner stands four cells into the top rule: one past the rule
+        // cells and the space that sets it off from them.
+        let row = |ui: &State| ui.top_rule().text();
         let mut frames = Vec::new();
         for _ in 0..9 {
-            frames.push(row(&ui).chars().next().unwrap());
+            frames.push(row(&ui).chars().nth(4).unwrap());
             ui.clock.advance(Duration::from_millis(80));
         }
         assert_eq!(frames, ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠', '⢄', '⢂']);
@@ -2244,7 +3078,31 @@ mod tests {
         assert_eq!(ui.tick(), Some((1, 12)), "no redraw between steps");
         ui.clock.advance(Duration::from_millis(60));
         assert_eq!(ui.tick(), Some((1, 13)));
-        assert_eq!(row(&ui), "⡠ requested 1s · ctrl-c cancels");
+        assert!(row(&ui).starts_with("─── ⡠ requested 1s "), "{}", row(&ui));
+    }
+
+    #[test]
+    fn a_narrow_rule_gives_up_the_word_before_the_clock() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.activity = Some("working");
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.clock.advance(Duration::from_secs(75));
+        // The row holds the spinner, the word, and the clock.
+        assert!(ui.top_rule().text().contains("⡠ requested 1m15s"));
+        // The word goes first, and the clock stays.
+        ui.width = 21;
+        let rule = ui.top_rule().text();
+        assert!(rule.contains("⡠ 1m15s"), "{rule:?}");
+        assert!(!rule.contains("requested"), "{rule:?}");
+        assert_eq!(columns(&rule), ui.limit(), "the row is still filled");
+        // Then the clock: the spinner is what is left.
+        ui.width = 12;
+        let rule = ui.top_rule().text();
+        assert!(rule.contains('⡠'), "{rule:?}");
+        assert!(!rule.contains("1m15s"), "{rule:?}");
+        assert_eq!(columns(&rule), ui.limit(), "the row is still filled");
     }
 
     #[test]
@@ -2253,22 +3111,16 @@ mod tests {
         ui.width = 60;
         begin(&mut ui);
         ui.since = Some(ui.clock.now());
-        assert!(ui.doing().is_none(), "a busy turn is not a model request");
+        assert!(ui.phase().is_none(), "a busy turn is not a model request");
         ui.update(Event::Requested);
-        assert_eq!(
-            ui.doing().unwrap().text(),
-            "⢄ requested 0s · ctrl-c cancels"
-        );
+        assert_eq!(ui.phase().unwrap(), "⢄ requested 0s");
         ui.clock.advance(Duration::from_secs(1));
         ui.update(Event::Generating);
         ui.update(Event::Reasoning {
             content: "hidden thought".into(),
             elapsed_ms: 1000,
         });
-        assert_eq!(
-            ui.doing().unwrap().text(),
-            "⡐ generating 1s · ctrl-c cancels"
-        );
+        assert_eq!(ui.phase().unwrap(), "⡐ generating 1s");
         assert!(
             ui.take().is_empty(),
             "reasoning never enters the transcript"
@@ -2278,12 +3130,9 @@ mod tests {
         });
         let rows = texts(&ui.tail());
         assert!(rows.iter().any(|row| row == "the answer"));
-        assert!(
-            rows.iter()
-                .any(|row| row == "⡐ generating 1s · ctrl-c cancels")
-        );
+        assert!(ui.top_rule().text().contains("⡐ generating 1s"));
         attempt(&mut ui, Attempt::default());
-        assert!(ui.doing().is_none());
+        assert!(ui.phase().is_none());
         say(&mut ui, Message::text(Role::Assistant, "the answer".into()));
         assert_eq!(texts(&ui.take()), ["the answer"]);
         // Replay never reconstructs a request from reasoning or a busy turn.
@@ -2292,7 +3141,7 @@ mod tests {
         message.reasoning = Some("hidden thought".into());
         replay(&mut ui, &[message]);
         assert_eq!(texts(&ui.take()), ["answer"]);
-        assert!(ui.doing().is_none());
+        assert!(ui.phase().is_none());
     }
 
     #[test]
@@ -2301,16 +3150,16 @@ mod tests {
         begin(&mut ui);
         ui.update(Event::Requested);
         ui.update(Event::Generating); // Tool arguments, without any text/reasoning.
-        assert!(ui.doing().unwrap().text().contains("generating"));
+        assert!(ui.phase().unwrap().contains("generating"));
         attempt(&mut ui, Attempt::default());
-        assert!(ui.doing().is_none());
+        assert!(ui.phase().is_none());
         let mut reply = Message::text(Role::Assistant, String::new());
         reply.tool_calls.push(ToolCall::shell(
             "one".into(),
             r#"{"command":"ls","description":"list"}"#.into(),
         ));
         say(&mut ui, reply);
-        assert!(ui.doing().is_none());
+        assert!(ui.phase().is_none());
         assert!(texts(&ui.tail()).iter().any(|row| row == "⢄ list  0s"));
         say(
             &mut ui,
@@ -2321,11 +3170,11 @@ mod tests {
             ),
         );
         assert!(
-            ui.doing().is_none(),
+            ui.phase().is_none(),
             "tool completion is not request submission"
         );
         ui.update(Event::Requested);
-        assert!(ui.doing().unwrap().text().contains("requested"));
+        assert!(ui.phase().unwrap().contains("requested"));
         attempt(
             &mut ui,
             Attempt {
@@ -2334,9 +3183,9 @@ mod tests {
             },
         );
         ui.clock.advance(Duration::from_millis(500));
-        assert!(ui.doing().is_none(), "retry delay is not generation");
+        assert!(ui.phase().is_none(), "retry delay is not generation");
         ui.update(Event::Requested);
-        assert!(ui.doing().unwrap().text().contains("requested"));
+        assert!(ui.phase().unwrap().contains("requested"));
     }
 
     #[test]
@@ -2360,10 +3209,10 @@ mod tests {
                 4 => ui.select(),
                 _ => unreachable!(),
             }
-            assert!(ui.doing().is_none());
+            assert!(ui.phase().is_none());
             ui.update(Event::Generating);
             assert!(
-                ui.doing().is_none(),
+                ui.phase().is_none(),
                 "late output cannot revive a stopped request"
             );
         }
@@ -2459,10 +3308,7 @@ mod tests {
             Message::tool("one".into(), result, "exit 0".into()),
         );
         assert_eq!(texts(&ui.take()), ["$ run"]);
-        assert_eq!(
-            texts(&ui.tail())[..2],
-            ["⢂ mcp run  0s", "⢂ agent run  0s"]
-        );
+        assert_eq!(texts(&ui.tail())[..2], ["⢂ mcp run  0s", "⢂ agent run  0s"]);
         ui.unanswered();
         assert_eq!(
             texts(&ui.take()),
@@ -2788,7 +3634,7 @@ mod tests {
             WHY,
             Instant::now(),
         );
-        let (live, _, _) = ui.input(40, false);
+        let (live, _, _) = ui.input(40);
         let rows = texts(&live);
         let at = rows.iter().position(|row| row.starts_with("? ")).unwrap();
         // The command's rows: the newline's row hangs, and a row longer than
@@ -2817,6 +3663,51 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_shows_the_calls_description_above_its_details() {
+        let shown = |described: bool, description: &str| {
+            let mut ui = state();
+            ui.meta.described = described;
+            ui.ask(
+                &Request::Shell(ShellCall {
+                    tool_call_id: "one".into(),
+                    command: "curl -H 'token: synthetic'".into(),
+                    description: description.into(),
+                    cwd: "/fixture".into(),
+                    environment: environment(&["/bin/sh", "-c"]),
+                    timeout_s: 1,
+                    input: None,
+                    output: None,
+                    view: false,
+                }),
+                None,
+                WHY,
+                Instant::now(),
+            );
+            texts(&ui.question_rows(40))
+        };
+        // The command stays the first row, because an approval is about what
+        // runs; the description says what it is for, escaped like any text.
+        let rows = shown(true, "fetch the build log\x1b[2J");
+        let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
+        assert_eq!(
+            rows[command..(command + 3)],
+            [
+                "? curl -H 'token: synthetic'",
+                "  fetch the build log\\u{1b}[2J",
+                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
+            ]
+        );
+        // No description, or one the user does not read: no row either way.
+        for rows in [shown(true, ""), shown(false, "fetch the build log")] {
+            let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
+            assert_eq!(
+                rows[command + 1].as_str(),
+                "  environment /bin/sh -c · cwd /fixture · timeout 1s"
+            );
+        }
+    }
+
+    #[test]
     fn approvals_queue_in_order_and_name_the_child_that_asks() {
         let start = Instant::now();
         let mut ui = state();
@@ -2837,7 +3728,7 @@ mod tests {
         ui.ask(&call("second"), Some("w"), WHY, start);
         // The question and its details.
         let shown = |ui: &State| {
-            let rows = texts(&ui.input(10, false).0);
+            let rows = texts(&ui.input(10).0);
             let at = rows.iter().position(|row| row.starts_with("? ")).unwrap();
             rows[at..at + 2].to_vec()
         };
@@ -2879,6 +3770,8 @@ mod tests {
         ui.update(Event::Text {
             content: "a\x1b[2J\u{202e}b\tc\n".into(),
         });
+        assert!(ui.take().is_empty(), "a text row waits for its next one");
+        ui.flush();
         assert_eq!(texts(&ui.take()), ["a\\u{1b}[2J\\u{202e}b    c"]);
         ui.ask(
             &Request::Shell(ShellCall {
@@ -2898,15 +3791,14 @@ mod tests {
         );
         assert!(
             ui.take().is_empty(),
-            "the question stays out of the scrollback"
+            "the question stays out of the transcript"
         );
-        let (live, row, _) = ui.input(10, true);
+        let (live, row, _) = ui.input(10);
         // The command keeps its own newlines, escapes only what must be,
         // and its later rows hang under the `? `.
         assert_eq!(
-            texts(&live[..6]),
+            texts(&live[..5]),
             [
-                "",
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
                 "  environment /bin/sh -c · cwd /fixture · timeout 1s",
@@ -2914,17 +3806,17 @@ mod tests {
                 "y runs it once · n declines · esc cancels the turn",
             ]
         );
-        assert_eq!(row, 5);
+        assert_eq!(row, 6, "the caret stays on the prompt");
         ui.answered();
         assert!(ui.take().is_empty());
-        let (live, _, _) = ui.input(10, true);
+        let (live, _, _) = ui.input(10);
         let rule = rule(&ui);
         assert_eq!(
             texts(&live[..2]),
             ["", rule.as_str()],
             "no hint while the turn runs"
         );
-        // Too tall for half the terminal: the scrollback keeps all of it.
+        // Too tall for half the terminal: the transcript keeps all of it.
         ui.answered();
         ui.height = 6;
         ui.ask(
@@ -2955,32 +3847,115 @@ mod tests {
                 "  no shell rule matches: ask",
             ]
         );
-        let (live, row, _) = ui.input(6, false);
+        let (live, row, _) = ui.input(6);
+        let shown = texts(&live);
+        assert_eq!(shown.len(), 5, "{shown:?}");
         assert_eq!(
-            live[row].text(),
-            "y runs it once · n declines · esc cancels the turn"
+            shown[0], "y runs it once · n declines · esc cancels the turn",
+            "a question too tall for the screen keeps its keys"
         );
+        assert_eq!(live[row].text(), "", "and the prompt keeps its row");
     }
 
     #[test]
-    fn the_startup_line_is_set_apart_from_the_first_row_it_gets() {
-        // Nothing shows when the line prints: it stands alone, and the row
-        // that comes later is set apart from it.
+    fn the_banner_is_the_first_row_of_the_log() {
+        // A session opens with the program, its name when it has one, and
+        // its id, and one blank row sets the transcript apart from it.
         let mut ui = state();
-        ui.width = 60;
-        assert!(!ui.startup());
-        assert!(texts(&ui.take()).is_empty());
-        ui.user("hi");
-        assert_eq!(texts(&ui.take()), ["", "hi"]);
-        ui.user("again");
-        assert_eq!(texts(&ui.take()), ["", "again"]);
-        // Records already show: the line carries the blank, and the
-        // transcript under it starts flush.
-        let mut ui = state();
-        ui.width = 60;
+        ui.meta.name = Some("parser".into());
+        ui.meta.id = "k7m2x9qd".into();
         replay(&mut ui, &[Message::text(Role::User, "go".into())]);
-        assert!(ui.startup());
+        assert_eq!(
+            texts(ui.head()),
+            [
+                format!("{} \u{b7} parser \u{b7} k7m2x9qd", crate::NAME),
+                String::new()
+            ]
+        );
         assert_eq!(texts(&ui.take()), ["go"]);
+        // An unnamed session shows its id alone, and the transcript's first
+        // row is flush under the blank row the head carries.
+        let mut ui = state();
+        ui.meta.id = "k7m2x9qd".into();
+        replay(&mut ui, &[]);
+        assert_eq!(
+            texts(ui.head()),
+            [format!("{} \u{b7} k7m2x9qd", crate::NAME), String::new()]
+        );
+        ui.user("again");
+        assert_eq!(texts(&ui.take()), ["again"], "one blank row, not two");
+    }
+
+    /// Each row the frame draws fits the width it is drawn at, at the widths
+    /// a terminal is used at: the rules are never shorter than what they
+    /// carry, and no row runs past the edge.
+    #[test]
+    fn every_row_fits_the_width_it_is_drawn_at() {
+        use crate::usage::Usage;
+        let long = "a prompt long enough to wrap several times at forty columns, \
+                    ending in one word that is far too long for any of them: \
+                    supercalifragilisticexpialidocious-supercalifragilisticexpialidocious";
+        for width in [40, 80, 120] {
+            let mut ui = state();
+            ui.width = width;
+            ui.height = 24;
+            ui.meta.name = Some("a session name long enough to ask for the badge's room".into());
+            ui.meta.http = true;
+            ui.meta.compact_at = Some(200_000);
+            ui.message = "a status message that runs on, because an error's does".into();
+            ui.usage.last = Some(Usage {
+                prompt_tokens: 120_000,
+                completion_tokens: 3_000,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+            });
+            ui.agents = vec![(
+                "explore-the-repository-for-the-flag-never-read".into(),
+                true,
+            )];
+            ui.scroll = 3;
+            ui.prompt.text = long.into();
+            ui.prompt.cursor = long.len();
+            ui.user(long);
+            ui.note("a note that is also long enough to need more than forty columns of room");
+            ui.begin();
+            ui.stream(Style::Plain, long);
+            ui.stream(
+                Style::Plain,
+                "\n\n- a list row that runs on and on and on and on\n",
+            );
+            let fit = |rows: &[Line], what: &str| {
+                for row in rows {
+                    let text = row.text();
+                    assert!(
+                        columns(&text) <= width,
+                        "{what} row {:?} is {} cells at {width}",
+                        text,
+                        columns(&text)
+                    );
+                }
+            };
+            fit(ui.head(), "head");
+            fit(&ui.tail(), "tail");
+            // A row stops one cell short of the edge, so the terminal never
+            // wraps one by itself; a rule reaches exactly that far.
+            assert_eq!(columns(&ui.top_rule().text()), ui.limit(), "top rule");
+            assert_eq!(columns(&ui.bottom_rule().text()), ui.limit(), "bottom rule");
+            let (rows, row, column) = ui.input(24);
+            fit(&rows, "input");
+            assert!(row < rows.len(), "the cursor's row is drawn");
+            assert!(column < width, "the cursor is inside the frame");
+            // The picker takes the same width, whatever it lists.
+            let mut listed = state();
+            listed.width = width;
+            listed.height = 24;
+            press(&mut listed, "/");
+            let (rows, _, _) = listed.input(24);
+            fit(&rows, "picker");
+        }
     }
 
     #[test]
@@ -2988,9 +3963,9 @@ mod tests {
         let mut ui = state();
         ui.width = 20;
         ui.prompt.set("line\n".repeat(30));
-        let (live, row, column) = ui.input(8, false);
-        assert_eq!(live.len(), 8);
-        assert_eq!((row, column), (6, 0), "cursor row stays above the status");
+        let (live, row, column) = ui.input(8);
+        assert_eq!(live.len(), 8, "the cap, the rules, and the status line");
+        assert_eq!((row, column), (5, 0), "the cursor's row is inside the cap");
         assert!(live.iter().all(|line| columns(&line.text()) < 20));
         ui.meta.compact_at = Some(10_000);
         ui.usage.add(
@@ -3006,14 +3981,16 @@ mod tests {
             Some(0.0012),
         );
         assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · ~$0.0012");
-        // The name leads, padded, and survives when nothing else does.
+        // The name leaves the status line for the end of the bottom rule.
         ui.meta.name = Some("parser".into());
-        assert_eq!(
-            ui.status(80).text(),
-            " parser  · fast · 1.1k/10k ctx · ~$0.0012"
+        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · ~$0.0012");
+        let bottom = ui.bottom_rule().text();
+        assert!(bottom.contains(" parser "), "{bottom}");
+        assert!(
+            bottom.ends_with("───") && bottom.starts_with('─'),
+            "{bottom}"
         );
-        assert_eq!(ui.status(80).0[0], (Style::Name, " parser ".into()));
-        assert_eq!(ui.status(9).text(), " parser ");
+        assert_eq!(ui.status(9).text(), "1.1k/10k ", "no name on the line");
         ui.meta.name = None;
         ui.meta.head = "work high".into();
         ui.activity = Some("working");
@@ -3021,7 +3998,7 @@ mod tests {
         assert_eq!(
             ui.status(41).text(),
             "1.1k/10k ctx · ~$0.0012 · HTTP allowed",
-            "the activity is not on the status line"
+            "the way to cancel drops before the facts do"
         );
         let status = ui.status(30);
         assert_eq!(status.text(), "1.1k/10k ctx · HTTP allowed");
@@ -3094,14 +4071,20 @@ mod tests {
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
         ui.update(Event::Requested);
-        assert_eq!(ui.status(80).text(), "work high · HTTP allowed");
+        // A turn runs: the line names the key that stops it.
+        assert_eq!(
+            ui.status(80).text(),
+            "work high · HTTP allowed · ctrl-c cancels"
+        );
         ui.clock.advance(Duration::from_secs(75));
         ui.prompt.set(String::new());
-        let live = ui.tail();
-        assert_eq!(live[0].text(), "");
-        assert_eq!(live[1].text(), "⡠ requested 1m15s · ctrl-c cancels");
-        let (below, _, _) = ui.input(10, true);
-        assert_eq!(below[below.len() - 3].text(), "", "the busy prompt is blank");
+        assert!(
+            ui.tail().is_empty(),
+            "the phase is the top rule's, not a row"
+        );
+        assert!(ui.top_rule().text().contains("⡠ requested 1m15s"));
+        let (below, _, _) = ui.input(10);
+        assert_eq!(below[2].text(), "", "the busy prompt is blank");
     }
 
     #[test]
@@ -3128,9 +4111,94 @@ mod tests {
         finish(&mut ui, Ok(Outcome::Completed), 1200);
         assert_eq!(
             texts(&ui.take()),
-            ["ok", "1.2s · 1k in, 100 out, 700 cached"],
+            ["ok", "1.2s · 1k in, 100 out, 70% cached"],
             "the cached part sits with the prompt it breaks down"
         );
+    }
+
+    #[test]
+    fn ctrl_p_opens_the_commands_over_the_typed_text() {
+        let mut ui = state();
+        ui.prompt.set("look at this session".into());
+        assert_eq!(control(&mut ui, 'p'), Action::None);
+        // The text stays, and every command is listed: what is typed after
+        // the key is what filters it, and nothing is typed yet.
+        assert_eq!(ui.prompt.text, "look at this session");
+        let rows = ui.listed().unwrap();
+        // The count closes the list and says every command matches, and the
+        // rows above it hold the ones its window fits.
+        assert_eq!(
+            rows.last().unwrap(),
+            &format!("{}/{}", entries().count(), entries().count())
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("session [TEXT]")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_palette_inserts_a_command_and_never_sends() {
+        let mut ui = state();
+        ui.prompt.set("look at ".into());
+        control(&mut ui, 'p');
+        // Typing after the key filters the list.
+        ui.key(Key::new(Code::Char('s')));
+        ui.key(Key::new(Code::Char('e')));
+        let rows = ui.listed().unwrap();
+        assert!(
+            rows.iter().any(|row| row.contains("session [TEXT]")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.contains("compact")), "{rows:?}");
+        // Enter fills the prompt where the cursor is and never sends it: the
+        // choice came from the model's list, not from the user's keyboard.
+        assert_eq!(ui.key(Key::new(Code::Enter)), Action::None);
+        assert_eq!(ui.prompt.text, "look at /session ");
+        assert!(ui.pick.is_none());
+    }
+
+    #[test]
+    fn ctrl_p_still_steps_a_list_that_is_open() {
+        let mut ui = state();
+        ui.prompt.set("/".into());
+        ui.key(Key::new(Code::Char('n')));
+        assert!(ui.pick.is_some(), "typing the slash opens the list");
+        let chosen = |ui: &State| {
+            (ui.listed().unwrap().iter())
+                .position(|row| row.starts_with("\u{203a} "))
+                .unwrap()
+        };
+        control(&mut ui, 'n');
+        control(&mut ui, 'n');
+        let low = chosen(&ui);
+        // ctrl+p moves the choice up while a list is open, and does not
+        // replace that list with the palette.
+        assert_eq!(control(&mut ui, 'p'), Action::None);
+        assert!(chosen(&ui) < low, "ctrl+p steps the list up");
+        assert_eq!(ui.pick.as_ref().unwrap().kind, Kind::Command);
+    }
+
+    #[test]
+    fn a_switch_clears_the_old_views_status_and_list() {
+        let mut ui = state();
+        ui.message = "FileNotFound".into();
+        ui.compacting = true;
+        ui.pick = Some(Pick::new(Kind::Command, "/he", items(&["/help"], ""), "he"));
+        ui.confirm("run it?".into(), parse("help").unwrap());
+        ui.prompt.remember("a prompt of the old session");
+        ui.prompt.set("a draft".into());
+        ui.select();
+        // Nothing of the old session's view: its error, its compaction, its
+        // list, and its question.
+        assert_eq!(ui.message, "");
+        assert!(!ui.compacting);
+        assert!(ui.pick.is_none());
+        assert!(ui.confirm.is_none());
+        // The draft stays, and the old session's prompt is not history here.
+        assert_eq!(ui.prompt.text, "a draft");
+        ui.key(Key::new(Code::Up));
+        assert_eq!(ui.prompt.text, "a draft");
     }
 
     #[test]
@@ -3139,41 +4207,31 @@ mod tests {
         ui.width = 60;
         // A followed `Started` with no `Done` is a turn another view runs,
         // timed from the clock the record carries.
-        ui.followed(vec![Record::Started {
-            at_ms: ui.clock.wall_ms(),
-        }]);
+        let started = |at_ms| Event::Record(Record::Started { at_ms });
+        let done = || Event::Record(Record::done(&Ok(Outcome::Completed), 1000));
+        ui.followed(started(ui.clock.wall_ms()));
         assert_eq!(ui.activity, Some("working"));
         assert!(ui.following);
         ui.clock.advance(Duration::from_secs(75));
-        assert!(
-            ui.doing().is_none(),
-            "Started alone does not prove a model request"
-        );
+        // The turn shows as work in the top rule, timed from its own record:
+        // this view never saw the request it made.
+        assert_eq!(ui.phase().unwrap(), "⡠ working 1m15s");
         ui.update(Event::Requested);
-        assert_eq!(
-            ui.doing().unwrap().text(),
-            "⡠ requested 1m15s · ctrl-c cancels"
-        );
+        assert_eq!(ui.phase().unwrap(), "⡠ requested 1m15s");
         // A record that does not end it leaves it running.
         say(&mut ui, Message::text(Role::Assistant, "hi".into()));
         assert!(ui.following);
         // Its own `Done` ends it, and so does a writer that died.
-        ui.followed(vec![Record::done(&Ok(Outcome::Completed), 1000)]);
+        ui.followed(done());
         assert_eq!(ui.activity, None);
         assert!(!ui.following);
-        ui.followed(vec![Record::Started {
-            at_ms: ui.clock.wall_ms(),
-        }]);
+        ui.followed(started(ui.clock.wall_ms()));
         assert!(ui.following);
         ui.unfollowed();
         assert_eq!(ui.activity, None);
         // A turn that ends in the same read never shows as running.
-        ui.followed(vec![
-            Record::Started {
-                at_ms: ui.clock.wall_ms(),
-            },
-            Record::done(&Ok(Outcome::Completed), 1000),
-        ]);
+        ui.followed(started(ui.clock.wall_ms()));
+        ui.followed(done());
         assert_eq!(ui.activity, None);
         assert!(!ui.following);
         // A log that ends in a `Started` shows it as running here too.
@@ -3196,7 +4254,7 @@ mod tests {
         assert_eq!(duration(at(59_960), true), "59.9s");
         assert_eq!(duration(at(59_960), false), "59s");
         assert_eq!(duration(at(75_000), true), "1m15s");
-        assert_eq!(duration(at(3_725_000), false), "1h02m");
+        assert_eq!(duration(at(3_725_000), false), "1h02m05s");
     }
 
     #[test]
@@ -3291,33 +4349,205 @@ mod tests {
     }
 
     #[test]
+    fn the_top_rule_counts_the_prompt_rows_out_of_sight() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.prompt.set("a\nb\nc\nd\ne\nf\ng\nh".into());
+        let (rows, _, _) = ui.input(10);
+        let rule = rows[1].text();
+        assert_eq!(columns(&rule), ui.limit());
+        assert!(rule.contains("─ \u{2191} 3 more ─"), "three rows above: {rule}");
+        assert!(rule.ends_with('─'), "the rule still ends the row: {rule}");
+        // No prompt row stands for another: only text and the cursor's row.
+        assert!(rows[2..5].iter().all(|row| !row.text().contains('\u{2191}')));
+        // A phase keeps a rule cell between it and the counts.
+        ui.activity = Some("working");
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        let (rows, _, _) = ui.input(10);
+        let rule = rows[1].text();
+        let phase = ui.phase().expect("the turn's phase");
+        assert!(
+            rule.contains(&format!("─── {phase} ─")),
+            "a rule cell stands between the phase and the count: {rule:?}"
+        );
+        assert!(rule.contains("↑ 3"), "{rule}");
+    }
+
+    #[test]
+    fn a_count_keeps_the_middle_and_gives_up_its_word_on_a_tight_row() {
+        /// The two rules of a frame whose prompt hides rows above and under
+        /// the cursor, with the counts on them.
+        fn counts(ui: &mut State) -> (String, String) {
+            ui.activity = Some("working");
+            ui.since = Some(ui.clock.now());
+            ui.update(Event::Requested);
+            ui.prompt
+                .set((1..=12).map(|n| format!("line {n}\n")).collect());
+            // A cursor in the middle of the prompt hides rows on both sides.
+            ui.prompt.cursor = ui.prompt.text.len() / 2;
+            let rows = texts(&ui.input(9).0);
+            let find = |glyph: char| {
+                rows.iter()
+                    .find(|row| row.contains(glyph))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no count {glyph}: {rows:?}"))
+            };
+            (find('\u{2191}'), find('\u{2193}'))
+        }
+        let glyph = |row: &str, glyph: char| row.chars().position(|cell| cell == glyph);
+        // A roomy row: the word stays, and both counts stand on the middle.
+        let mut ui = state();
+        ui.width = 80;
+        ui.meta.name = Some("parser".into());
+        let (above, below) = counts(&mut ui);
+        assert!(above.contains("\u{2191} 3 more"), "{above:?}");
+        let (x, y) = (glyph(&above, '\u{2191}').unwrap(), glyph(&below, '\u{2193}').unwrap());
+        assert_eq!(x, y, "one column: {above:?} {below:?}");
+        // The glyph is one cell into ` ↑ N more `, whose middle is the row's.
+        assert_eq!(x - 1 + 5, ui.limit() / 2, "on the middle: {above:?}");
+        // A name that needs the cells the word would take: both counts drop
+        // it, give the name every one of its cells, and stay in one column.
+        let mut ui = state();
+        ui.width = 60;
+        ui.meta.name = Some("interface-vs8keh-abc".into());
+        let (above, below) = counts(&mut ui);
+        assert!(!above.contains("more"), "{above:?}");
+        assert!(!below.contains("more"), "{below:?}");
+        assert!(below.contains("interface-vs8keh-abc"), "{below:?}");
+        assert_eq!(
+            glyph(&above, '\u{2191}'),
+            glyph(&below, '\u{2193}'),
+            "one column: {above:?} {below:?}"
+        );
+    }
+
+    #[test]
+    fn a_press_on_a_row_with_no_target_holds_what_the_drag_crosses() {
+        let mut ui = state();
+        ui.width = 40;
+        ui.height = 10;
+        ui.update(Event::Text {
+            content: (0..4).map(|n| format!("row {n}\n")).collect(),
+        });
+        ui.take();
+        // Nothing on a transcript row acts, so a drag there is the reader's;
+        // the session's name does act, so a drag there is not.
+        assert_eq!(ui.hit(2, 0, ui.height), None);
+        // `at` gives the row first, then the column.
+        let (row, column) = at(&ui, Click::Session);
+        assert_eq!(
+            ui.hit(column, row, ui.height),
+            Some(Click::Session),
+            "the name acts"
+        );
+        let press = Mouse {
+            code: Code::Click,
+            column: 0,
+            row: 0,
+        };
+        let drag = Mouse {
+            code: Code::Drag,
+            column: 6,
+            row: 2,
+        };
+        let release = Mouse {
+            code: Code::Release,
+            column: 6,
+            row: 2,
+        };
+        // A drag and a release act on no row of the frame.
+        assert_eq!(ui.mouse(&drag, ui.clock.now()), None);
+        assert_eq!(ui.mouse(&release, ui.clock.now()), None);
+        assert!(ui.selection.is_none(), "a drag alone holds nothing");
+        ui.hold(&press);
+        ui.drag(&drag);
+        assert_eq!(
+            ui.selection,
+            Some(Selection {
+                start: (0, 0),
+                end: (2, 6)
+            })
+        );
+        // A release ends it, and the frame draws none of it again.
+        assert_eq!(ui.mouse(&release, ui.clock.now()), None);
+        let taken = ui.released();
+        assert_eq!(
+            taken,
+            Some(Selection {
+                start: (0, 0),
+                end: (2, 6)
+            })
+        );
+        assert!(ui.selection.is_none());
+        assert_eq!(ui.released(), None, "the release is taken once");
+    }
+
+    #[test]
+    fn a_count_moves_the_cursor_in_the_prompt_and_never_the_transcript() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.height = 10;
+        ui.prompt
+            .set((1..=12).map(|n| format!("line {n}\n")).collect::<String>());
+        // The transcript is scrolled back, which the counts must leave alone.
+        ui.scroll = 2;
+        ui.scroll_max = 2;
+        // The cursor at the end hides the rows above it: the top count is the
+        // prompt's start.
+        let top = at(&ui, Click::Jump(true));
+        assert_eq!(click(&mut ui, top), None);
+        assert_eq!(ui.prompt.cursor, 0, "the top count leaps to the start");
+        assert_eq!(ui.scroll, 2, "the transcript stays where it was");
+        // And the bottom count is the prompt's end.
+        let bottom = at(&ui, Click::Jump(false));
+        assert_eq!(click(&mut ui, bottom), None);
+        assert_eq!(
+            ui.prompt.cursor,
+            ui.prompt.text.len(),
+            "the bottom count leaps to the end"
+        );
+        assert_eq!(ui.scroll, 2, "the transcript stays where it was");
+    }
+
+    #[test]
     fn the_empty_prompt_shows_no_placeholder() {
         let mut ui = state();
-        let (live, row, column) = ui.input(10, false);
+        let (live, row, column) = ui.input(10);
         assert_eq!(live[2].text(), "", "an empty prompt is blank");
         assert_eq!((row, column), (2, 0));
         press(&mut ui, "hi");
-        let (live, _, _) = ui.input(10, false);
+        let (live, _, _) = ui.input(10);
         assert_eq!(live[2].text(), "hi");
         press(&mut ui, "\x08\x08");
-        let (live, _, _) = ui.input(10, false);
+        let (live, _, _) = ui.input(10);
         assert_eq!(live[2].text(), "", "erasing brings the blank prompt back");
         press(&mut ui, "hi\r");
-        let (live, _, _) = ui.input(10, false);
+        let (live, _, _) = ui.input(10);
         assert_eq!(live[2].text(), "", "a sent prompt is blank again");
         ui.note("a note");
         assert_eq!(texts(&ui.take()), ["a note"]);
-        let (live, _, _) = ui.input(10, false);
+        let (live, _, _) = ui.input(10);
         let rule = rule(&ui);
-        // The bottom rule sets the status off from the input.
-        assert_eq!(texts(&live), ["", rule.as_str(), "", rule.as_str(), "fast"]);
+        // The bottom rule sets the status off from the input, and carries the
+        // session's name.
+        let bottom = texts(&live)[3].clone();
+        assert!(
+            bottom.ends_with("───") && bottom.starts_with('─'),
+            "{bottom}"
+        );
+        assert_eq!(
+            texts(&live)[..4],
+            ["", rule.as_str(), "", bottom.as_str()]
+        );
+        assert!(texts(&live)[4].starts_with("fast"), "{}", texts(&live)[4]);
     }
 
     #[test]
     fn a_newline_row_has_no_indent() {
         let mut ui = state();
         ui.prompt.set("ab\ncd".into());
-        let (live, row, column) = ui.input(10, false);
+        let (live, row, column) = ui.input(10);
         assert_eq!(
             (live[2].text().as_str(), live[3].text().as_str()),
             ("ab", "cd")
@@ -3454,5 +4684,168 @@ mod tests {
         let files = refused.with(Fact::Files("/s".into()));
         finish(&mut ui, Err(files), 0);
         assert!(ui.take().iter().any(|l| l.text() == hint));
+    }
+
+    /// The input's frame is the accent: both rules, the phase in the top one,
+    /// and the session's name in its own style at the bottom rule's end.
+    #[test]
+    fn every_input_frame_row_is_accent() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.meta.name = Some("parser".into());
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.prompt.set("typed".into());
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        let top = shown
+            .iter()
+            .position(|row| row.starts_with('\u{2500}'))
+            .expect("the top rule");
+        let bottom = shown
+            .iter()
+            .rposition(|row| row.ends_with("\u{2500}\u{2500}\u{2500}"))
+            .expect("the bottom rule");
+        // One blank row sets the block off, then the frame: rule, prompt,
+        // rule, status line.
+        assert_eq!((top, bottom), (1, 3), "{shown:?}");
+        assert_eq!(rows[top].0, [(Style::Accent, shown[top].clone())]);
+        let phase = ui.phase().expect("the turn's phase");
+        assert!(shown[top].contains(&phase), "the phase is the rule's");
+        // The bottom rule's badge keeps the name's own style; the cells
+        // around it are the frame's.
+        assert_eq!(rows[bottom].0[0].0, Style::Accent);
+        assert_eq!(rows[bottom].0[1], (Style::Name, " parser ".into()));
+        assert_eq!(rows[bottom].0[2].0, Style::Accent);
+        // The accent stops at the frame: the status line is not part of it.
+        assert_ne!(rows[bottom + 1].0[0].0, Style::Accent);
+    }
+
+    /// The words between the rules keep the foreground color, however loud
+    /// the frame around them is.
+    #[test]
+    fn the_typed_text_keeps_the_foreground_color() {
+        let mut ui = state();
+        ui.width = 40;
+        ui.meta.name = Some("parser".into());
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.prompt.set("two\nlines".into());
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        for row in ["two", "lines"] {
+            let at = shown
+                .iter()
+                .position(|text| text == row)
+                .unwrap_or_else(|| panic!("no {row:?} row: {shown:?}"));
+            assert_eq!(
+                rows[at].0,
+                [(Style::Plain, row.into())],
+                "the prompt is not the frame's: {shown:?}"
+            );
+        }
+    }
+
+    /// Only the prompt's own rows stand between the two rules: the question,
+    /// the children and the way back from a scroll are the strip above them.
+    #[test]
+    fn only_input_is_between_the_rules() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.height = 24;
+        ui.agents = vec![("parent/review".into(), true)];
+        ui.scroll = 2;
+        ui.scroll_max = 2;
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.prompt.set("two\nlines".into());
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        let top = shown
+            .iter()
+            .position(|row| row.starts_with('\u{2500}'))
+            .expect("the top rule");
+        let bottom = shown
+            .iter()
+            .rposition(|row| row.ends_with("\u{2500}\u{2500}\u{2500}"))
+            .expect("the bottom rule");
+        assert_eq!(shown[top + 1..bottom], ["two", "lines"], "{shown:?}");
+        assert!(
+            (top + 1..bottom)
+                .all(|at| rows[at].0.iter().all(|(style, _)| *style == Style::Plain)),
+            "the rows between the rules are the prompt's: {shown:?}"
+        );
+        // The strip sits above the top rule, the status line under the bottom.
+        assert_eq!(top, 2, "{shown:?}");
+        assert_eq!(shown[0], "\u{2884} working \u{b7} /session parent/review");
+        assert!(
+            shown[top - 1].ends_with("\u{2193} latest message \u{b7} esc"),
+            "{:?}",
+            shown[top - 1]
+        );
+        assert_eq!(bottom + 1, shown.len() - 1, "the status line is last");
+        assert!(shown[bottom + 1].starts_with("fast"), "{shown:?}");
+    }
+
+    /// The picker opens under the bottom rule, and the status line stays the
+    /// last row.
+    #[test]
+    fn the_picker_renders_under_the_bottom_rule() {
+        let mut ui = state();
+        ui.width = 60;
+        ui.height = 24;
+        press(&mut ui, "/");
+        let (rows, _, _) = ui.input(24);
+        let shown = texts(&rows);
+        let bottom = shown
+            .iter()
+            .rposition(|row| row.ends_with("\u{2500}\u{2500}\u{2500}"))
+            .expect("the bottom rule");
+        assert!(
+            shown[bottom + 1].starts_with('\u{203a}'),
+            "the list opens under the rule: {shown:?}"
+        );
+        let last = shown.len() - 1;
+        assert!(bottom + 1 < last, "the picker has rows: {shown:?}");
+        assert!(shown[last].starts_with("fast"), "the status line is last");
+        // The count that closes the list is the row above the status line.
+        let count = &shown[last - 1];
+        assert!(
+            count.split_once('/').is_some_and(|(shown, all)| {
+                shown.chars().all(|ch| ch.is_ascii_digit())
+                    && all.chars().all(|ch| ch.is_ascii_digit())
+            }),
+            "the list ends with its count: {shown:?}"
+        );
+    }
+
+    /// The status line names the key that stops a running turn, and gives it
+    /// up before any fact.
+    #[test]
+    fn the_status_line_says_which_key_cancels_the_turn() {
+        let mut ui = state();
+        ui.meta.http = true;
+        assert_eq!(
+            ui.status(80).text(),
+            "fast \u{b7} HTTP allowed",
+            "nothing runs, so no key to stop it"
+        );
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        assert_eq!(
+            ui.status(80).text(),
+            "fast \u{b7} HTTP allowed \u{b7} ctrl-c cancels"
+        );
+        assert_eq!(
+            ui.status(20).text(),
+            "fast \u{b7} HTTP allowed",
+            "a narrow line gives the key up first"
+        );
+        // The turn ends, and the key leaves with it.
+        finish(&mut ui, Ok(Outcome::Completed), 10);
+        assert!(!ui.status(80).text().contains("ctrl-c"));
     }
 }

@@ -160,7 +160,7 @@ fn a_terminal_cancels_the_actual_scripted_root_and_busy_scripts_never_queue_or_r
     script.drain();
     let mut terminal = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
     terminal.until(&ready());
-    terminal.until("ctrl-c cancels");
+    terminal.until_running();
     // Hold the original provider connection open after live text: cancelling
     // a different request or merely detaching must not satisfy this barrier.
     provider.stream_text(0, "scripted partial reply visible in both real clients");
@@ -426,7 +426,7 @@ fn definite_scripted_preflight_failure_releases_its_own_input_and_runtime_then_c
     idle(tmp.path());
     let log = session.join("conversation.jsonl");
     let before = fs::read(&log).unwrap();
-    let config_path = tmp.path().join("config/lh/config.json");
+    let config_path = tmp.path().join("config/lh/config.yaml");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     cfg["profiles"]["fixture"]["api_key_command"] = "exit 7".into();
     support::write(&config_path, &cfg);

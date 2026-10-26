@@ -5,19 +5,19 @@ use support::{Peer, lh, output, write};
 
 const KEY: &str = "sk-or-synthetic-secret";
 
-/// `dir/config.json` with the fields of `file`; every command asks.
+/// `dir/config.yaml` with the fields of `file`; every command asks.
 fn configure(dir: &Path, file: Value) {
     let mut config = json!({"allow_http":true,"cwd":"."});
     config
         .as_object_mut()
         .unwrap()
         .extend(file.as_object().unwrap().clone());
-    write(&dir.join("config.json"), config);
+    write(&dir.join("config.yaml"), config);
 }
 /// `lh run` in `dir` with its configuration and `dir/session`.
 fn run(dir: &Path) -> Command {
     let mut command = lh(dir);
-    command.args(["run", "--config", "config.json", "--session", "./session"]);
+    command.args(["run", "--config", "config.yaml", "--session", "./session"]);
     command
 }
 fn finished() -> Vec<Vec<u8>> {
@@ -28,10 +28,10 @@ fn sent(peer: Peer) -> Value {
 }
 
 #[test]
-fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
+fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     let tmp = support::tempdir();
     let dir = tmp.path().join("config/lh");
-    let config = dir.join("config.json");
+    let config = dir.join("config.yaml");
     let init = |force: bool| {
         let mut command = lh(tmp.path());
         command.arg("init");
@@ -47,23 +47,34 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
     let written = fs::read(&config).unwrap();
     let mode = fs::metadata(&config).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    // The config alone, as the prompts are built in; its rules are empty,
-    // so everything asks.
+    // The config alone, as the prompts are built in: its one rule allows
+    // agent calls, and shell and mcp calls ask.
     let names: Vec<_> = (fs::read_dir(&dir).unwrap())
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(names, ["config.json"]);
+    assert_eq!(names, ["config.yaml"]);
     assert_eq!(stdout.matches("Wrote ").count(), 1, "{stdout}");
     let policy = output(lh(tmp.path()).args([
         "policy",
         "check",
         "--config",
-        "config/lh/config.json",
+        "config/lh/config.yaml",
         "shell",
         "pwd",
     ]));
     assert_eq!(policy.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&policy.stdout).contains(r#""decision":"ask""#));
+    // An `agent` call is checked as the child's profile, which the default allows.
+    let agent = output(lh(tmp.path()).args([
+        "policy",
+        "check",
+        "--config",
+        "config/lh/config.yaml",
+        "agent",
+        "cheap",
+    ]));
+    assert_eq!(agent.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&agent.stdout).contains(r#""decision":"allow""#));
     // Each field, and where it comes from.
     let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
     support::succeeded(&show);
@@ -76,7 +87,10 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
         shown.contains(r#"  "model": "anthropic/claude-opus-5.5", // profile"#),
         "{shown}"
     );
-    assert!(shown.contains(r#"  "policy": {}, // file"#), "{shown}");
+    assert!(
+        shown.contains(r#"  "policy": {"agent": "allow"}, // file"#),
+        "{shown}"
+    );
 
     // Again, nothing changes; a changed file stays unless forced.
     let again = init(false);
@@ -90,12 +104,12 @@ fn init_writes_an_ask_only_starter_and_keeps_what_it_replaces() {
     // Forced, the old file is kept beside it, once.
     support::succeeded(&init(true));
     assert_eq!(fs::read(&config).unwrap(), written);
-    assert_eq!(fs::read(dir.join("config.json.old")).unwrap(), b"{}");
+    assert_eq!(fs::read(dir.join("config.yaml.old")).unwrap(), b"{}");
     fs::write(&config, "{ }").unwrap();
     let kept = init(true);
     assert_eq!(kept.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&kept.stderr).contains("PathAlreadyExists"));
-    assert_eq!(fs::read(dir.join("config.json.old")).unwrap(), b"{}");
+    assert_eq!(fs::read(dir.join("config.yaml.old")).unwrap(), b"{}");
 }
 
 #[test]
@@ -135,7 +149,7 @@ fn auth_finds_its_login_and_config_without_paths() {
     let config = tmp.path().join("config/lh");
     fs::create_dir_all(&config).unwrap();
     write(
-        &config.join("config.json"),
+        &config.join("config.yaml"),
         json!({"ca_file":"ca.pem","profiles":{}}),
     );
     fs::write(config.join("ca.pem"), "not a certificate").unwrap();

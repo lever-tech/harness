@@ -19,7 +19,7 @@ pub use terminal::require_terminal;
 use crate::{
     cancel,
     clock::Clock,
-    config::{Colors, Config, Paths},
+    config::{Config, Paths},
     error::{Error, Result, home},
     executor,
     file::{self, Directory},
@@ -30,11 +30,12 @@ use crate::{
 };
 use command::Command;
 use input::{Code, Input, Key};
-use line::plural;
+use line::{Line, plural};
+use palette::Drawn;
 use pick::{Item, Kind, Pick};
 use state::{Action, Meta, State};
 use std::{
-    io::{self, Write},
+    io::{self},
     path::{Path, PathBuf},
     sync::mpsc::TryRecvError,
     time::Duration,
@@ -48,6 +49,44 @@ static PANICKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Sessions `/session` lists. Older ones are counted, not read.
 const SESSION_LIMIT: usize = 64;
+/// The log bytes one read back covers.
+const BACKFILL: u64 = 2 * 1024 * 1024;
+
+/// The rows the log's `[begin, end)` slice builds, and the offset they began
+/// at, or `None` when the slice holds no message and shows nothing.
+///
+/// A slice starts at a message: folded from anywhere else, its first row would
+/// be built differently than the whole log's fold builds it, a fence, a list,
+/// or a table carrying over the cut. The rows before that message are read and
+/// dropped. The blank row a message puts before it belongs to the slice it
+/// opens, and reaches back over the one before it, so two slices meet with the
+/// one blank row a whole fold leaves.
+fn backfilled(
+    path: &Path,
+    state: &State,
+    begin: u64,
+    end: u64,
+) -> Result<Option<(u64, Vec<Line>)>> {
+    let records = session::range(path, begin, end)?;
+    let cut = (records.iter()).position(|(_, record)| matches!(record, Record::Message { .. }));
+    let (at, from) = match cut {
+        Some(index) if index > 0 => (records[index - 1].0, index),
+        Some(_) => (begin, 0),
+        None => return Ok(None),
+    };
+    let folded: Vec<Record> = (records.into_iter().skip(from))
+        .map(|(_, record)| record)
+        .collect();
+    let mut rows = state.fold(&folded);
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    // The first row of the session has nothing above it to be set apart from.
+    if begin > 0 {
+        rows.insert(0, Line(Vec::new()));
+    }
+    Ok(Some((at, rows)))
+}
 /// Stops a running snippet.
 const CTRL_C: Key = Key {
     control: true,
@@ -117,7 +156,8 @@ struct Opened {
     path: PathBuf,
     existing: bool,
     history: session::History,
-    follow: session::Tail,
+    /// The log length the replay showed: where the reader goes on from.
+    seen: u64,
     name: Option<String>,
 }
 
@@ -137,12 +177,12 @@ struct Ui<'a> {
     /// session's own until it applies the config or another opens.
     instructions: Option<String>,
     path: PathBuf,
-    /// How far this view has read the log, to show what other views of the
-    /// session add to it. Kept when a read fails, so a prompt is still
-    /// checked against what was seen.
-    follow: Option<session::Tail>,
     /// The log could not be read whole. Noted once; reads go on each tick.
     lost: bool,
+    /// How many messages about the log's content this view applied: tests
+    /// read it to tell a reader that took something from one that did not.
+    #[cfg(test)]
+    taken: usize,
     state: State,
     worker: Option<Worker>,
     /// The first `open` is the startup line on stdout; later ones are notes.
@@ -194,13 +234,6 @@ pub fn run(
             }
         }
     }));
-    // The line that opens a session, on stdout before the UI takes the
-    // screen, so the terminal's own scrollback keeps it: the program, its
-    // version, and this session, in the UI's own colors.
-    let banner = terminal::banner(&ui.colors(), &ui.id(), ui.state.startup());
-    let mut out = io::stdout();
-    out.write_all(banner.as_bytes())?;
-    out.flush()?;
     let result = ui.terminal(prompt);
     drop(std::panic::take_hook());
     let noted = PANICKED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -263,8 +296,9 @@ impl<'a> Ui<'a> {
             reframe: Reframe::default(),
             instructions: None,
             path: PathBuf::new(),
-            follow: None,
             lost: false,
+            #[cfg(test)]
+            taken: 0,
             state,
             worker: None,
             opened: false,
@@ -288,9 +322,11 @@ impl<'a> Ui<'a> {
         words.push(format!("--session {}", crate::text::shell_word(&session)));
         words.join(" ")
     }
-    /// The config's colors as this terminal draws them.
-    fn colors(&self) -> Colors {
-        self.env.colors(self.cfg.file.colors)
+    /// The config's colors as this terminal draws them, with this session's
+    /// accent from its pool: the session's id is the seed, so the color is
+    /// the same in every view and every rerun.
+    fn colors(&self) -> Drawn {
+        self.env.colors(&self.cfg.file.colors, &self.state.meta.id)
     }
     fn terminal(&mut self, prompt: Option<String>) -> Result<()> {
         let mut term = Terminal::enter(self.colors())?;
@@ -303,12 +339,35 @@ impl<'a> Ui<'a> {
         term.close();
         result
     }
+    /// Read the log older than the rows the view kept, fold it into rows the
+    /// way a replay would, and put them in front of the ones it has, so
+    /// scrolling back reaches the session's first row (D19).
+    fn backfill(&mut self, term: &mut Terminal) -> Result<()> {
+        loop {
+            let end = term.start();
+            if end == 0 {
+                term.done();
+                return Ok(());
+            }
+            let begin = end.saturating_sub(BACKFILL);
+            match backfilled(&self.path, &self.state, begin, end)? {
+                Some((at, rows)) => {
+                    term.prepend(rows, at);
+                    return Ok(());
+                }
+                // Nothing to show in this chunk: the read goes on before it.
+                None => term.retract(begin),
+            }
+        }
+    }
     /// Show the log's newest records again, as a replay does, which is how a
     /// new width finds the rows it reflowed.
     fn relaid(&mut self) -> Result<()> {
         let (history, follow) = session::follow_all(&self.path, &cancel::CANCELLED)?;
         self.state.replay(&history);
-        self.follow = Some(follow);
+        if let Some(worker) = &self.worker {
+            worker.rendered(Some(follow.bytes()));
+        }
         Ok(())
     }
     fn interact(&mut self, term: &mut Terminal) -> Result<()> {
@@ -317,16 +376,23 @@ impl<'a> Ui<'a> {
         let mut tick = None;
         loop {
             cancel::check(&cancel::CANCELLED)?;
+            // The rows this tick adds began at the log length it read from:
+            // a read back continues where the oldest of them started.
+            let folded = self.worker.as_ref().map_or(0, Worker::seen);
             dirty |= self.drain(term)?;
-            dirty |= self.follow();
+            dirty |= self.released();
             // A resize moves the rows a reflow put elsewhere; the next draw
             // writes every row again at the new width.
             dirty |= term.resized()?;
             let now = self.state.tick();
             dirty |= std::mem::replace(&mut tick, now) != now;
             if dirty {
-                term.draw(&mut self.state)?;
+                term.draw(&mut self.state, folded)?;
                 dirty = false;
+                if term.wants() {
+                    self.backfill(term)?;
+                    dirty = true;
+                }
             }
             let wait = if self.working() { 16 } else { 100 };
             let Some(input) = term.keys.read(Duration::from_millis(wait))? else {
@@ -340,6 +406,50 @@ impl<'a> Ui<'a> {
                     Action::None
                 }
                 Input::Key(key) => self.state.key(key),
+                // A drag holds the cells it crossed: the selection a press
+                // on a row with no target began.
+                Input::Mouse(mouse) if mouse.code == Code::Drag => {
+                    self.state.drag(&mouse);
+                    Action::None
+                }
+                Input::Mouse(mouse) if mouse.code == Code::Release => {
+                    self.copy(term);
+                    Action::None
+                }
+                Input::Mouse(mouse) => match self.state.mouse(&mouse, self.clock.now()) {
+                    Some(action) => action,
+                    // A press a target took, without an action of its own:
+                    // the row is the target's, so nothing is selected.
+                    None
+                        if self
+                            .state
+                            .hit(mouse.column, mouse.row, self.state.height)
+                            .is_some() =>
+                    {
+                        Action::None
+                    }
+                    // A press nothing took acts on the transcript row it
+                    // landed on (a call's row opens the file its output went
+                    // to), and one that finds nothing there selects the cells
+                    // the drag will cross.
+                    None => {
+                        // `transcript_row` answers nothing for the rows the
+                        // pinned block holds, so a press there is a target's,
+                        // never a call's.
+                        let name = (mouse.code == Code::Click)
+                            .then(|| term.transcript_row(mouse.row))
+                            .flatten()
+                            .and_then(|text| self.state.call_output(&text).map(str::to_owned));
+                        match name {
+                            Some(name) => Action::View(name),
+                            None if mouse.code == Code::Click => {
+                                self.state.hold(&mouse);
+                                Action::None
+                            }
+                            None => Action::None,
+                        }
+                    }
+                },
             };
             if self.act(action, term)? {
                 return Ok(());
@@ -352,7 +462,7 @@ impl<'a> Ui<'a> {
             Action::None => {}
             Action::Send(text) => {
                 self.refresh();
-                let seen = self.follow.as_ref().map(|follow| follow.bytes());
+                let seen = self.worker.as_ref().map(Worker::seen);
                 let result = self
                     .worker
                     .as_mut()
@@ -399,6 +509,7 @@ impl<'a> Ui<'a> {
                 }
             }
             Action::Edit => self.edit(term),
+            Action::View(name) => self.view(&name, term),
             Action::Snippet(start, path, room, runs) => {
                 let text = snippet::text(&path, room, runs, || self.output(&path, room, term));
                 self.state.insert(start, text);
@@ -430,7 +541,10 @@ impl<'a> Ui<'a> {
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
         self.state.message = "running the snippet; Ctrl-C stops it".into();
-        term.draw(&mut self.state)?;
+        term.draw(
+            &mut self.state,
+            self.worker.as_ref().map_or(0, Worker::seen),
+        )?;
         std::thread::scope(|scope| {
             let bounds = (limit, timeout);
             let run = scope
@@ -453,7 +567,7 @@ impl<'a> Ui<'a> {
     }
     fn start(&mut self, task: Task) -> Result<()> {
         self.refresh();
-        let seen = self.follow.as_ref().map(|follow| follow.bytes());
+        let seen = self.worker.as_ref().map(Worker::seen);
         let worker = self
             .worker
             .as_mut()
@@ -484,17 +598,32 @@ impl<'a> Ui<'a> {
         }
     }
     fn cancel(&mut self) {
-        if let Some(worker) = &mut self.worker {
-            worker.stop();
-            self.state.model_stopped();
-            self.state.activity = Some("cancelling");
+        match self.worker.as_ref().and_then(Worker::stop) {
+            Some(true) => {
+                self.state.model_stopped();
+                self.state.activity = Some("cancelling");
+            }
+            Some(false) => self.state.note("that turn ended before this stop"),
+            None => self.state.cancel_refused(),
         }
         // The explicit stop cancels execution; closing a view alone does not.
         self.state.answered();
     }
+    /// Note that a message about the log's content was applied: tests read
+    /// it to tell a reader that took something from one that did not.
+    fn took(&mut self) {
+        #[cfg(test)]
+        {
+            self.taken += 1;
+        }
+    }
     /// Apply what the turn reported. True if anything changed.
     fn drain(&mut self, term: &mut Terminal) -> Result<bool> {
         let mut changed = false;
+        // An edit or a gap replaces the conversation. Read whole once the
+        // lines this batch carried are applied, so a note they hold is not
+        // lost to the replay.
+        let mut reload = false;
         for _ in 0..64 {
             let message = match self.worker.as_mut().map(Worker::next) {
                 None => break,
@@ -503,33 +632,56 @@ impl<'a> Ui<'a> {
                 Some(Ok(message)) => message,
             };
             match message {
-                Message::Resync(end) => {
+                Message::Resync => {
+                    self.took();
                     self.state.update(turn::Event::Reset);
-                    let read = self.follow.as_ref().map_or(0, |tail| tail.bytes());
-                    if self.path.exists() && end.is_some_and(|end| end > read) {
-                        self.reload();
-                    }
+                    reload = true;
                 }
-                Message::Event(frame) => {
-                    let read = self.follow.as_ref().map_or(0, |tail| tail.bytes());
-                    if !frame.after(read) {
+                Message::Event(line) => {
+                    // What this view already showed is not shown twice: a
+                    // record it replayed itself, a line another read applied,
+                    // or a live file read again from its start.
+                    let seen = self.worker.as_ref().map_or(0, Worker::seen);
+                    let record = matches!(line.event, turn::Event::Record(_));
+                    if !line.after(seen) {
                         continue;
                     }
-                    let (end, event) = (frame.log_end, frame.event);
-                    let record = matches!(event, turn::Event::Record(_));
+                    self.took();
+                    let end = line.log_end;
+                    let event = line.event;
+                    // Another view's settings are news only while this view
+                    // has none of its own waiting: its own goes over the log
+                    // as it records it. While a turn of this view runs, the
+                    // log's ones are older than what it records as it ends.
                     if let turn::Event::Record(Record::Settings(settings)) = &event {
-                        self.settled = Some(settings.clone());
+                        let settings = settings.clone();
+                        if self.working() {
+                            self.settled = Some(settings);
+                        } else if self.settled.as_ref() == Some(&self.settings()) {
+                            self.take_settings(settings);
+                        } else {
+                            self.settled = Some(settings);
+                        }
                     }
-                    if let turn::Event::Record(Record::Frame(frame)) = &event {
+                    if let turn::Event::Record(Record::Frame(frame)) = &event
+                        && !self.reframe.pending()
+                    {
                         self.take_frame(frame);
                     }
-                    self.state.update(event);
+                    // An edit another view made replaces the conversation:
+                    // read the log whole, and replace the rows instead of
+                    // adding to them. An edit of this view's own turn — a
+                    // compaction — keeps the rows it shows.
+                    if matches!(event, turn::Event::Record(Record::Edit { .. })) {
+                        if !self.working() {
+                            reload = true;
+                        }
+                    } else {
+                        self.state.followed(event);
+                    }
                     if record {
                         if let Some(worker) = &self.worker {
                             worker.rendered(end);
-                        }
-                        if let (Some(tail), Some(end)) = (&mut self.follow, end) {
-                            tail.wrote(tail.bytes()..end);
                         }
                     }
                 }
@@ -562,29 +714,39 @@ impl<'a> Ui<'a> {
                     }
                 }
                 Message::Observed(run, through) => {
+                    // Bookkeeping only: what runs is drawn from the records
+                    // and from this view's own start.
                     if let Some(worker) = &mut self.worker {
                         worker.observe(run, through);
                     }
+                    continue;
                 }
                 Message::Pending(receipts, through) => {
                     if let Some(worker) = &mut self.worker {
                         self.state.pending(worker.pending(&receipts, through));
                     }
                 }
-                Message::Finished(run, result, seen) => {
-                    let active = self.worker.as_ref().and_then(Worker::run);
-                    if active.is_none_or(|active| active == run) {
-                        self.state.finished(&result);
+                Message::Finished(failure) => {
+                    self.took();
+                    // The authority finished this run: a poll that predates
+                    // our own admission must not leave it as the target.
+                    if let Some(worker) = &mut self.worker {
+                        worker.finished(failure.run);
                     }
-                    if let (Some(tail), Some(seen)) = (&mut self.follow, seen)
-                        && seen > tail.bytes()
-                    {
-                        tail.wrote(tail.bytes()..seen);
+                    let live = self.worker.as_ref().and_then(Worker::live);
+                    if live.is_none_or(|live| live == failure.run) {
+                        // The log holds no `Done` for this run: its own
+                        // record, memory only, ends the turn on screen.
+                        if !failure.recorded
+                            && let Some(done) = failure.done.clone()
+                        {
+                            self.state.update(turn::Event::Record(done));
+                        }
+                        self.state.finished(&failure.result());
                     }
                     self.settle();
                 }
                 Message::Spending(snapshot) => {
-                    self.state.children = snapshot.total;
                     let mut agents: Vec<_> = snapshot
                         .agents
                         .into_iter()
@@ -596,11 +758,20 @@ impl<'a> Ui<'a> {
                         })
                         .collect();
                     agents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    // The same counts and children are no news: a view that
+                    // is told them again has nothing to redraw.
+                    if self.state.children == snapshot.total && self.state.agents == agents {
+                        continue;
+                    }
+                    self.state.children = snapshot.total;
                     self.state.agents = agents;
                 }
                 Message::Failed(error) => return Err(error),
             }
             changed = true;
+        }
+        if reload {
+            self.reload();
         }
         if self.working() && self.state.activity.is_none() {
             self.state.activity = Some("working");
@@ -727,6 +898,7 @@ impl<'a> Ui<'a> {
                     label: name.clone(),
                     value: name,
                     detail,
+                    ..Item::default()
                 }
             })
             .collect()
@@ -739,6 +911,7 @@ impl<'a> Ui<'a> {
                 label: effort.label().into(),
                 detail: String::new(),
                 current: *effort == current,
+                ..Item::default()
             })
             .collect()
     }
@@ -865,65 +1038,24 @@ impl<'a> Ui<'a> {
             &self.cfg.profile.media,
         )
     }
-    /// This view wrote `range` of the log: following does not show it again.
-    fn wrote(&mut self, range: std::ops::Range<u64>) {
-        if let Some(follow) = &mut self.follow {
-            follow.wrote(range);
-        }
-    }
-    /// Show what other views of the session added to the log since this one
-    /// last read it, and take the settings they recorded. True if anything
-    /// changed. A turn of its own holds the log, so nothing else adds to it.
-    fn follow(&mut self) -> bool {
-        if let (Some(worker), Some(tail)) = (&self.worker, &mut self.follow) {
-            let rendered = worker.seen();
-            if rendered > tail.bytes() {
-                tail.wrote(tail.bytes()..rendered);
-            }
-        }
-        if self.working() {
-            return false;
-        }
-        // A turn another view started, whose writer died: no `Done` comes,
-        // so `busy` says it ended.
-        let mut changed = false;
+    /// A turn another view started, whose writer died: no `Done` comes, so
+    /// the log's own lock says it ended. True if that changed anything.
+    fn released(&mut self) -> bool {
         if self.state.following && !session::busy(&self.path) {
             self.state.unfollowed();
-            changed = true;
+            return true;
         }
-        let Some(tail) = &mut self.follow else {
-            return changed;
-        };
-        let appended = match tail.read() {
-            Ok(Some(appended)) => appended,
-            // The log no longer goes on from what was read: read it whole.
-            Ok(None) => return self.reload(),
-            // A failed read is read whole once, then again on each tick
-            // until it reads.
-            Err(_) if self.lost => return changed,
-            Err(_) => return self.reload(),
-        };
-        self.lost = false;
-        let (records, settings, frame) = appended.into_parts();
-        if records.is_empty() {
-            return changed;
-        }
-        // An edit replaces the conversation: read the log whole, and replace
-        // the screen's rows instead of adding to them.
-        if records
-            .iter()
-            .any(|record| matches!(record, Record::Edit { .. }))
+        false
+    }
+    /// This view wrote `range` of the log itself, with nothing unread before
+    /// it: what it showed now ends there, and a prompt is checked against it.
+    fn wrote(&mut self, range: std::ops::Range<u64>) {
+        if let Some(worker) = &self.worker
+            && worker.seen() == range.start
+            && range.end > range.start
         {
-            return self.reload();
+            worker.rendered(Some(range.end));
         }
-        self.state.followed(records);
-        if let Some(settings) = settings {
-            self.take_settings(settings);
-        }
-        if let Some(frame) = frame {
-            self.take_frame(&frame);
-        }
-        true
     }
     /// Read the log whole again: it no longer goes on from what was read, or
     /// it began elsewhere. One that cannot be read is noted once, and the
@@ -931,21 +1063,25 @@ impl<'a> Ui<'a> {
     fn reload(&mut self) -> bool {
         match session::follow_all(&self.path, &cancel::CANCELLED) {
             Ok((history, follow)) => {
-                let changed = self
-                    .follow
-                    .as_ref()
-                    .is_some_and(|follow| follow.bytes() > 0);
+                let changed = follow.bytes() > 0;
                 self.state.replay(&history);
                 if changed {
                     self.state.note("the log changed; shown again");
                 }
-                self.follow = Some(follow);
                 self.lost = false;
-                if let Some(settings) = history.settings {
-                    self.take_settings(settings);
+                // A running turn defers this view's settings to its end, so a
+                // whole read finds the log's older ones: they are not news,
+                // and taking them would undo a change already accepted.
+                if !(self.working() && self.settled.is_some()) {
+                    if let Some(settings) = history.settings {
+                        self.take_settings(settings);
+                    }
                 }
                 if let Some(frame) = &history.frame {
                     self.take_frame(frame);
+                }
+                if let Some(worker) = &self.worker {
+                    worker.rendered(Some(follow.bytes()));
                 }
                 true
             }
@@ -1019,7 +1155,7 @@ impl<'a> Ui<'a> {
             read => read?,
         };
         // The prompts dropped are ones the user saw.
-        if self.follow.as_ref().map(|follow| follow.bytes()) != Some(read.bytes()) {
+        if self.worker.as_ref().map(Worker::seen) != Some(read.bytes()) {
             return Err(Error::new("SessionChanged"));
         }
         let messages = &history.messages;
@@ -1029,12 +1165,14 @@ impl<'a> Ui<'a> {
             .ok_or_else(nothing)?;
         let prompt = prompt.content.clone().unwrap_or_default();
         let entries = (0..index).map(Entry::Keep).collect();
-        let _ = session::edit(&self.path, messages, entries, &cancel::CANCELLED)?;
+        let (_, written) = session::edit(&self.path, messages, entries, &cancel::CANCELLED)?;
         // The rows of the dropped prompts leave the screen: the log is read
         // again whole and the view replaces what it showed.
         let (history, follow) = session::follow_all(&self.path, &cancel::CANCELLED)?;
         self.state.replay(&history);
-        self.follow = Some(follow);
+        if let Some(worker) = &self.worker {
+            worker.rendered(Some(follow.bytes().max(written.end)));
+        }
         self.state.rewound(count, prompt);
         Ok(())
     }
@@ -1129,7 +1267,7 @@ impl<'a> Ui<'a> {
             &opened.cfg,
             &opened.path,
             self.sessions,
-            Some(opened.follow.bytes()),
+            Some(opened.seen),
             opened.name.as_deref(),
             self.clock.clone(),
         )?;
@@ -1145,22 +1283,22 @@ impl<'a> Ui<'a> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        let (history, follow) = if existing {
+        let (history, seen) = if existing {
             let (history, follow) = session::follow_all(&path, &cancel::CANCELLED)?;
             let recorded = history.header().ok_or(Error::new("InvalidSession"))?;
             cfg.cwd = recorded.cwd.clone();
             let back = crate::file::directory(&cfg.cwd);
             back.map_err(|error| error.during("returning to the session's directory"))?;
-            (history, follow)
+            (history, follow.bytes())
         } else {
-            (session::History::default(), session::Tail::new(&path, 0))
+            (session::History::default(), 0)
         };
         Ok(Opened {
             cfg,
             path,
             existing,
             history,
-            follow,
+            seen,
             name,
         })
     }
@@ -1170,7 +1308,7 @@ impl<'a> Ui<'a> {
             path,
             existing,
             history,
-            follow,
+            seen,
             name,
         } = opened;
         let recorded = history.settings.as_ref();
@@ -1197,7 +1335,10 @@ impl<'a> Ui<'a> {
             unpriced: !history.children.is_empty(),
             ..crate::usage::UsageTotal::default()
         };
-        self.follow = Some(follow);
+        // What the replay showed is read: the reader goes on from here.
+        if let Some(worker) = &self.worker {
+            worker.rendered(Some(seen));
+        }
         // The first open already printed this on stdout as the startup
         // line; a later one is a note, since the UI owns the screen by then.
         if std::mem::replace(&mut self.opened, true) {
@@ -1211,9 +1352,6 @@ impl<'a> Ui<'a> {
         (self.cfg, self.path) = (cfg, path);
     }
     /// This session's id, as the startup line and the notes show it.
-    fn id(&self) -> String {
-        session::id(self.sessions, &self.path)
-    }
     /// Start a session here, optionally named, with this profile read anew.
     /// Nothing is written yet, so the name waits for the first turn, like
     /// `/name` before one.
@@ -1245,11 +1383,16 @@ impl<'a> Ui<'a> {
                 if name.is_some() {
                     detail.insert(0, entry.id.clone());
                 }
+                // A session another view runs says so first, before its id.
+                if entry.busy {
+                    detail.insert(0, "running".into());
+                }
                 Item {
                     value: entry.id.clone(),
                     label: name.unwrap_or_else(|| entry.id.clone()),
                     detail: detail.join(" · "),
                     current: entry.path == self.path,
+                    running: entry.busy,
                 }
             })
             .collect();
@@ -1273,6 +1416,34 @@ impl<'a> Ui<'a> {
             self.edit_conversation(term)
         };
         if let Err(error) = result {
+            self.state.fail(&error);
+        }
+    }
+    /// A release ends the selection a drag made: what it covered is on the
+    /// terminal's clipboard, and the frame draws none of it reversed.
+    fn copy(&mut self, term: &Terminal) {
+        let Some(selection) = self.state.released() else {
+            return;
+        };
+        let Some(text) = term.selected(&selection) else {
+            return;
+        };
+        if let Err(error) = term.copy(&text) {
+            self.state.fail(&error);
+        }
+    }
+    /// Show the file a call wrote in the reader's pager: the output never
+    /// joins the transcript, so the row that names it is the way to it.
+    fn view(&mut self, name: &str, term: &mut Terminal) {
+        let path = match file::Directory::open(&self.path) {
+            Ok(dir) => dir.path().join(name),
+            Err(error) => return self.state.fail(&error),
+        };
+        if !path.is_file() {
+            return self.state.note("that call wrote no output");
+        }
+        let pager = program(&["PAGER"], "less");
+        if let Err(error) = self.lend(term, &pager, &path, "PagerFailed") {
             self.state.fail(&error);
         }
     }
@@ -1310,7 +1481,9 @@ impl<'a> Ui<'a> {
                             session::follow_all(&self.path, &cancel::CANCELLED)
                         {
                             self.state.replay(&history);
-                            self.follow = Some(follow);
+                            if let Some(worker) = &self.worker {
+                                worker.rendered(Some(follow.bytes().max(written.end)));
+                            }
                         }
                     }
                     // New instructions are a new frame.
@@ -1440,6 +1613,10 @@ mod tests {
     // through `State` and `act` as they do on screen.
     use super::*;
     use crate::test_support::{Captured, HANG, Peer, call, events, records, response, tempdir};
+    /// How long a test pump waits for the reader to post anything more: the
+    /// reader polls on its own thread, so a loaded machine must still see it
+    /// go quiet before the test reads the screen.
+    const QUIET: Duration = Duration::from_millis(60);
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -1491,7 +1668,11 @@ mod tests {
             "policy": {"shell": {"(pwd|true)( [^;&|<>$`()\n]*)?": "allow"}}
         });
         for (field, value) in extra.as_object().unwrap() {
-            file[field] = value.clone();
+            match field.as_str() {
+                // Rules are a profile's own, so the fixture's go to `fixture`.
+                "rules" => file["profiles"]["fixture"][field] = value.clone(),
+                _ => file[field] = value.clone(),
+            }
         }
         crate::test_support::write(&root.join("config.json"), file);
         (root.join("config.json"), root.join("sessions"))
@@ -1564,6 +1745,29 @@ mod tests {
             self.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
             self.shown()
         }
+        /// Take what the reader posted until it goes quiet, as the running
+        /// UI takes it on each tick. True if it applied something about the
+        /// log, or a turn another view ran let go. The reader polls on its
+        /// own thread, so quiet means no message for `QUIET`.
+        fn follow(&mut self) -> bool {
+            let mut changed = false;
+            let mut quiet = Duration::ZERO;
+            while quiet < QUIET {
+                let taken = self.taken;
+                let drained = self.drain(&mut terminal::tests::quiet()).unwrap();
+                changed |= self.taken != taken;
+                changed |= self.released();
+                quiet = if drained {
+                    Duration::ZERO
+                } else {
+                    quiet + Duration::from_millis(5)
+                };
+                if quiet < QUIET {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            changed
+        }
         /// The lines printed since last asked, and the status message.
         fn shown(&mut self) -> String {
             let lines = self.state.take().into_iter().map(|line| line.text() + "\n");
@@ -1622,7 +1826,7 @@ mod tests {
         // back to the provider's own; each change records a frame.
         assert_eq!(
             ui.list("/effort"),
-            ["3/3", "    default", "    low", "› * high"]
+            ["    default", "    low", "› * high", "3/3"]
         );
         assert_eq!(
             ui.enter("/effort low"),
@@ -1667,7 +1871,7 @@ mod tests {
         // Before the first turn a switch keeps or re-reads nothing.
         assert_eq!(
             ui.list("/profile"),
-            ["2/2", "    far      far", "› * fixture  fixture"]
+            ["    far      far", "› * fixture  fixture", "2/2"]
         );
         assert!(ui.enter("/profile other").starts_with("profile other"));
         assert_eq!(ui.cfg.name, "other");
@@ -1675,10 +1879,10 @@ mod tests {
         assert_eq!(
             ui.list("/profile"),
             [
-                "3/3",
                 "    far      far",
                 "    fixture  fixture",
-                "› * other    other"
+                "› * other    other",
+                "3/3"
             ]
         );
     }
@@ -1739,7 +1943,7 @@ mod tests {
         let note = "changes endpoint, wire, model, effort, max_tokens, cache_ttl; \
                     re-reads ~1000 tokens; leaves out reasoning from 1 reply";
         let listed = a.list("/profile");
-        assert_eq!(listed[1], format!("    claude   claude · {note}"));
+        assert_eq!(listed[0], format!("    claude   claude · {note}"));
         assert_eq!(a.state.question(), None);
         assert_eq!(
             a.confirmed("/profile claude"),
@@ -1804,10 +2008,10 @@ mod tests {
         assert_eq!(
             ui.list("/profile"),
             [
-                "3/3",
                 "    far      far · changes endpoint, model, effort; re-reads ~1000 tokens",
                 "› * fixture  fixture · keeps cache",
                 "    other    other · changes model, effort; re-reads ~1000 tokens, ~$0.002",
+                "3/3",
             ]
         );
         // A switch that costs asks first, with the cost; no keeps everything.
@@ -1859,15 +2063,15 @@ mod tests {
         assert_eq!(
             ui.list("/session"),
             [
-                "2/2".to_owned(),
                 format!("› * planning  {a} · {date} · {root} · far"),
                 format!("    {c}  {date} · {root} · far"),
+                "2/2".to_owned(),
             ]
         );
         // Several matches open the list, filtered.
         ui.key("/session far");
         assert_eq!(ui.state.prompt.text, "/session far");
-        assert_eq!(ui.state.listed().unwrap()[0], "2/2");
+        assert_eq!(ui.state.listed().unwrap().last().unwrap(), "2/2");
         ui.press(Code::Esc);
         // A name given to an unsaved session stays with it.
         ui.enter("/new");
@@ -1946,8 +2150,8 @@ mod tests {
         ui.enter("two");
         // Newest first, the current one marked and chosen.
         let listed = ui.list("/session");
-        assert!(listed[1].starts_with("› * 3  "), "{listed:?}");
-        assert!(listed[2].starts_with("    01  "), "{listed:?}");
+        assert!(listed[0].starts_with("› * 3  "), "{listed:?}");
+        assert!(listed[1].starts_with("    01  "), "{listed:?}");
         // An id is the session of that name, digits or not.
         let opened = ui.enter("/session 01");
         assert!(
@@ -1989,7 +2193,7 @@ mod tests {
         let peer = Peer::start(vec![text("a"), text("b"), text("c"), text("d")]);
         let rules = tmp.path().join("rules.md");
         fs::write(&rules, "original rules\n").unwrap();
-        let extra = json!({"instructions": ["rules.md"]});
+        let extra = json!({"rules": ["rules.md"]});
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
@@ -2047,7 +2251,7 @@ mod tests {
         let peer = Peer::start(vec![text("a"), text("b"), text("c")]);
         let rules = tmp.path().join("rules.md");
         fs::write(&rules, "original rules\n").unwrap();
-        let extra = json!({"instructions": ["rules.md"]});
+        let extra = json!({"rules": ["rules.md"]});
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         let mut a = Ui::test(&config, &sessions, None, None);
         a.enter("one");
@@ -2100,7 +2304,7 @@ mod tests {
             tmp.path(),
             &peer.url,
             json!({
-                "instructions": [prompt], "compact": [prompt], "resume": [prompt],
+                "rules": [prompt], "compact": [prompt], "resume": [prompt],
                 "tool_descriptions": {"shell": prompt, "mcp": prompt, "agent": prompt},
             }),
         );
@@ -2326,42 +2530,41 @@ mod tests {
         ui.key("first");
         assert_eq!(ui.pump(|_| arrivals.try_recv().ok()), 0);
         ui.pump(|ui| {
-            ui.state
-                .tail()
-                .iter()
-                .any(|line| line.text().contains("requested"))
-                .then_some(())
+            let rule = ui.state.top_rule().text();
+            rule.contains("requested").then_some(())
         });
-        assert!(
-            !ui.state
-                .tail()
-                .iter()
-                .any(|line| line.text().contains("generating"))
-        );
+        assert!(!ui.state.top_rule().text().contains("generating"));
         ui.key("second\nwhole message");
         ui.key("third");
         ui.press(Code::Enter);
         assert_eq!(ui.state.activity, Some("interrupting"));
         assert!(
-            !ui.state
-                .tail()
-                .iter()
-                .any(|line| line.text().contains("ctrl-c cancels"))
-        );
-        assert!(
             ui.worker.as_ref().unwrap().stopped(),
             "ignore buffered old approvals until the successor is observed"
         );
-        ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
+        // The queued prompts go as the turn ends; this view learns the
+        // successor runs from its next poll, which is what clears the
+        // interrupted run's cancellation.
+        ui.pump(|ui| {
+            let idle = !ui.working() && ui.state.activity.is_none();
+            let stopped = ui.worker.as_ref().is_some_and(Worker::stopped);
+            (idle && !stopped).then_some(())
+        });
         assert!(
             !ui.state
-                .input(20, true)
+                .input(20)
                 .0
                 .iter()
                 .any(|line| line.text().starts_with("» "))
         );
         assert!(!ui.shown().contains("returned"));
-        assert!(!ui.worker.as_ref().unwrap().stopped());
+        assert!(
+            !ui.worker.as_ref().unwrap().stopped(),
+            "live {:?} target {:?} activity {:?}",
+            ui.worker.as_ref().unwrap().live(),
+            ui.worker.as_ref().unwrap().run(),
+            ui.state.activity
+        );
         let requests = peer.finish();
         assert_eq!(requests.len(), 2);
         let request: Value = serde_json::from_slice(&requests[1].body).unwrap();
@@ -2410,7 +2613,7 @@ mod tests {
             ("XDG_STATE_HOME".into(), tmp.path().join("state").into()),
             ("XDG_CACHE_HOME".into(), tmp.path().join("cache").into()),
         ]));
-        let seen = ui.follow.as_ref().map(|tail| tail.bytes());
+        let seen = ui.worker.as_ref().map(Worker::seen);
         let worker = ui.worker.as_mut().unwrap();
         worker
             .start(&ui.cfg, Task::Prompt("first".into()), seen)
@@ -2425,7 +2628,7 @@ mod tests {
         assert!(!tmp.path().join("completed").exists());
         assert!(
             !ui.state
-                .input(20, true)
+                .input(20)
                 .0
                 .iter()
                 .any(|line| line.text().starts_with("» "))
@@ -2470,9 +2673,9 @@ mod tests {
         assert_eq!(
             ui.list("/rewind"),
             [
-                "2/2",
                 "›   beta     drops 1 prompt",
-                "    alpha 3  drops 2 prompts"
+                "    alpha 3  drops 2 prompts",
+                "2/2"
             ],
             "newest first, each with what it drops"
         );
@@ -2566,12 +2769,6 @@ mod tests {
             ui.key("queued two");
             ui.press(Code::Enter);
             assert_eq!(ui.state.activity, Some("interrupting"));
-            assert!(
-                !ui.state
-                    .tail()
-                    .iter()
-                    .any(|line| line.text().contains("ctrl-c cancels"))
-            );
             ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         }));
         if let Err(panic) = result {
@@ -2745,12 +2942,14 @@ mod tests {
         // A view's own writes neither show again nor stop its prompts.
         a.enter("/effort low");
         assert!(!a.enter("two").contains("SessionChanged"));
-        assert!(!a.follow());
+        a.follow();
+        let own = a.shown();
+        assert!(!own.contains("second"), "its own turn is shown once: {own}");
         // Another view shows them as they come, and takes the settings.
         assert!(b.follow());
         let shown = b.shown();
         assert!(shown.contains("two\n\nsecond\n"), "{shown}");
-        assert!(shown.ends_with("effort low\n"), "{shown}");
+        assert!(shown.contains("effort low\n"), "{shown}");
         assert_eq!(b.state.meta.head, "fixture low");
         assert!(!b.follow());
         // A prompt sent before the view read what changed answers nothing,
@@ -2782,7 +2981,7 @@ mod tests {
         // During another's turn the picker lists the session and opens it,
         // and a prompt here is refused.
         let turn = session::Session::existing(&path).unwrap();
-        assert!(a.list("/session")[1].starts_with("› * shared"));
+        assert!(a.list("/session")[0].starts_with("› * shared"));
         assert!(a.enter("/session shared").contains("four"));
         assert!(a.enter("five").contains("failed: SessionBusy"));
         assert_eq!(a.state.prompt.text, "five");
@@ -2837,14 +3036,17 @@ mod tests {
         assert!(b.follow());
         assert_eq!(b.state.activity, Some("working"));
         assert!(b.state.following);
-        // Started proves a busy turn, not a model request; no activity row.
+        // Started proves a busy turn, not a model request: the phase is the
+        // top rule's, never a row.
         b.state.width = 60;
         b.clock.advance(Duration::from_secs(75));
+        let phase = b.state.top_rule().text();
+        assert!(phase.contains("working 1m15s"), "{phase:?}");
         let live: Vec<String> = (b.state.tail().iter())
             .map(crate::ui::line::Line::text)
             .collect();
         assert!(
-            !live.iter().any(|row| row.contains("ctrl-c cancels")),
+            !live.iter().any(|row| row.contains("working 1m15s")),
             "{live:?}"
         );
         // The writer let go without a `Done`: nothing runs any more.
@@ -2852,6 +3054,40 @@ mod tests {
         assert!(b.follow());
         assert_eq!(b.state.activity, None);
         assert!(!b.state.following);
+    }
+
+    #[test]
+    fn cancelling_a_turn_this_view_does_not_own_names_the_process_that_can() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        b.shown();
+        // A turn inside another process's runtime: this view sees its
+        // `Started` and its writer, and owns neither.
+        let mut turn = session::Session::existing(&path).unwrap();
+        turn.load(&cancel::CANCELLED).unwrap();
+        turn.append(Record::Started {
+            at_ms: b.clock.wall_ms(),
+        })
+        .unwrap();
+        assert!(b.follow());
+        assert!(b.state.following);
+        b.cancel();
+        let shown = b.shown();
+        assert!(
+            shown.contains("another lh process runs this turn; this view cannot stop it"),
+            "{shown}"
+        );
+        assert_eq!(
+            b.state.activity,
+            Some("working"),
+            "nothing accepted the stop, so nothing may claim to be cancelling"
+        );
+        drop(turn);
     }
 
     #[test]
@@ -2928,15 +3164,17 @@ mod tests {
         // A change made here before this view read another's goes over it,
         // and a rewind of what it did not show is refused.
         b.enter("/effort low");
-        assert!(a.enter("/rewind 1").contains("SessionChanged"));
-        a.enter("/name shared");
+        let mut shown = a.enter("/rewind 1");
+        assert!(shown.contains("SessionChanged"));
+        shown += &a.enter("/name shared");
         let logged = settings(&path);
         assert_eq!(
             (logged["name"].as_str(), logged["effort"].as_str()),
             (Some("shared"), Some("low"))
         );
         assert!(a.follow());
-        assert!(a.shown().ends_with("effort low\n"));
+        shown += &a.shown();
+        assert!(shown.contains("effort low"), "{shown}");
         assert!(b.follow());
         assert_eq!(b.name.as_deref(), Some("shared"));
         // A profile this view cannot take is never written back: not on
@@ -3063,4 +3301,150 @@ mod tests {
         let requests = peer.finish();
         assert!(body(&requests[2]).contains(r#""content":"exit 0\n\nsame\n""#));
     }
+
+    /// A session log at `path`, past its header and frame.
+    fn session_log(path: &std::path::Path) -> super::session::Session {
+        let mut log = super::session::Session::open(path).unwrap().0;
+        log.start(
+            super::session::Header {
+                cwd: std::fs::canonicalize(path.parent().unwrap()).unwrap(),
+                environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+                created_ms: 0,
+            },
+            super::session::Frame {
+                endpoint: "http://127.0.0.1:1/model".into(),
+                wire: crate::wire::Wire::ChatCompletions,
+                model: "fixture".into(),
+                effort: None,
+                max_tokens: None,
+                instructions: "fixture instructions\n".into(),
+                tools: Vec::new(),
+                extra_body: None,
+                cache_ttl: None,
+            },
+        )
+        .unwrap();
+        log
+    }
+    #[test]
+    fn a_backfilled_row_equals_the_row_a_replay_builds() {
+        use crate::{
+            clock::Clock,
+            conversation::{Message, Role},
+        };
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut log = session_log(&path);
+        for n in 0..12 {
+            let message = Message::text(Role::User, format!("q{n}"));
+            log.append(Record::Message { message }).unwrap();
+            let reply = format!(
+                "## a{n}\n\n- one\n- tw`o`\n\n| a | b |\n|---|---|\n| 1 | {n} |\n\n```rust\nlet x = {n};\n```\n"
+            );
+            let message = Message::text(Role::Assistant, reply);
+            log.append(Record::Message { message }).unwrap();
+        }
+        let end = log.bytes();
+        drop(log);
+
+        let mut state = State::new(
+            Meta {
+                described: true,
+                ..Meta::default()
+            },
+            Clock::test(None),
+        );
+        state.width = 40;
+        // The whole log, as a replay reads it.
+        let whole: Vec<Record> = (session::range(&path, 0, end).unwrap())
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect();
+        let expected: Vec<String> = (state.fold(&whole)).iter().map(Line::text).collect();
+
+        // The same log read back in 4 KiB chunks, as the reader scrolling to
+        // the top reads it, and joined as the view joins them.
+        let mut term = terminal::tests::quiet();
+        let mut at = end;
+        while at > 0 {
+            let begin = at.saturating_sub(4096);
+            match backfilled(&path, &state, begin, at).unwrap() {
+                Some((start, rows)) => {
+                    term.prepend(rows, start);
+                    at = start;
+                }
+                None => {
+                    term.retract(begin);
+                    at = begin;
+                }
+            }
+        }
+        assert_eq!(term.texts(), expected);
+    }
+    #[test]
+    fn a_session_longer_than_the_row_budget_scrolls_to_its_first_prompt() {
+        use crate::{
+            clock::Clock,
+            conversation::{Message, Role},
+        };
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut log = session_log(&path);
+        for n in 0..60 {
+            let message = Message::text(Role::User, format!("q{n}"));
+            log.append(Record::Message { message }).unwrap();
+            let reply = format!("a{n} {}", "x".repeat(240));
+            let message = Message::text(Role::Assistant, reply);
+            log.append(Record::Message { message }).unwrap();
+        }
+        let end = log.bytes();
+        drop(log);
+        let mut state = State::new(
+            Meta {
+                described: true,
+                ..Meta::default()
+            },
+            Clock::test(None),
+        );
+        state.width = 40;
+        // The view as it opens: the newest rows, folded, at a budget far
+        // under the session's size.
+        let mut term = terminal::tests::quiet();
+        term.budget(4096);
+        let (at, rows) = backfilled(&path, &state, end.saturating_sub(4096), end)
+            .unwrap()
+            .unwrap();
+        term.push(rows, at);
+        // The reader at the oldest row kept asks for more, and the view reads
+        // the log back a chunk at a time until the session's first prompt is
+        // in it, keeping no more than the budget as it goes.
+        while term.start() > 0 {
+            let end = term.start();
+            let begin = end.saturating_sub(4096);
+            match backfilled(&path, &state, begin, end).unwrap() {
+                Some((at, rows)) => term.prepend(rows, at),
+                None => term.retract(begin),
+            }
+        }
+        let texts = term.texts();
+        assert_eq!(texts.first().map(String::as_str), Some("q0"));
+        assert!(
+            texts.iter().any(|text| text == "q59"),
+            "the newest row stays"
+        );
+        // The rows the log gave while the session ran are bounded by the
+        // budget, the newest kept: the oldest leave first.
+        let wide: Vec<Line> = (0..200)
+            .map(|n| Line::raw(line::Style::Plain, format!("row {n} {:60}", "")))
+            .collect();
+        term.push(wide, end);
+        let kept: usize = term.texts().iter().map(String::len).sum();
+        assert!(kept <= 4096 + 61, "the view held {kept} bytes");
+        let newest = term.texts().pop().unwrap();
+        assert!(
+            newest.starts_with("row 199 "),
+            "the newest row left: {newest}"
+        );
+    }
 }
+

@@ -999,7 +999,7 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     }
     // While the final provider reply is still held, the original terminal
     // must have left its approval screen and accept an ordinary draft.
-    terminal.until("────");
+    terminal.absent("y runs it once");
     terminal.send(b"resolution is visible");
     terminal.until("resolution is visible");
     terminal.send(b"\x15");

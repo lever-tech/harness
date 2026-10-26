@@ -1,6 +1,8 @@
 //! One bounded session map for socket views and in-process/headless hosts.
 //! Never call an engine, a waiter, or a join while holding the map lock.
-use super::{Update, owner::Session, reaper::Reaper, transport};
+#[cfg(test)]
+use super::Update;
+use super::{Status, owner::Session, reaper::Reaper, transport};
 use crate::{
     cancel::Flag,
     clock::Clock,
@@ -70,6 +72,7 @@ pub(super) struct Registry {
     settings_cursor: AtomicUsize,
     pub budget: Arc<QuestionBudget>,
     pub reaper: Arc<Reaper>,
+    incarnation: String,
 }
 impl Registry {
     pub fn new(sessions: Option<PathBuf>, clock: Clock, approvals: bool) -> Result<Arc<Self>> {
@@ -92,7 +95,15 @@ impl Registry {
             settings_cursor: AtomicUsize::new(0),
             budget: Arc::new(QuestionBudget::default()),
             reaper,
+            // One authority per registry, and a registry is one runtime: the
+            // socket server greets clients with it and a run's live file is
+            // named for it, so both name the same thing.
+            incarnation: crate::file::random()
+                .unwrap_or_else(|_| format!("{:x}", std::process::id())),
         })
+    }
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
     }
     pub fn session(self: &Arc<Self>, path: &Path) -> Result<Arc<Session>> {
         let path = transport::canonical(path)?;
@@ -139,6 +150,7 @@ impl Registry {
             Arc::downgrade(self),
             self.approvals,
             self.reaper.clone(),
+            self.incarnation.clone(),
         );
         entries.insert(path, session.clone());
         Ok(session)
@@ -269,27 +281,17 @@ impl Registry {
         }
         found
     }
+    /// The authority at one moment, for tests: its own status with every
+    /// running child's approvals merged in, as the shared authority does.
     #[cfg(test)]
     pub fn poll(
         &self,
         session: &Session,
         client: &str,
-        cursor: Option<u64>,
         finished: u64,
         returned: u64,
     ) -> Result<Update> {
-        self.poll_claim(session, client, cursor, finished, returned, true)
-    }
-    pub fn poll_claim(
-        &self,
-        session: &Session,
-        client: &str,
-        cursor: Option<u64>,
-        finished: u64,
-        returned: u64,
-        claim: bool,
-    ) -> Result<Update> {
-        let mut update = session.poll_claim(client, cursor, finished, returned, claim)?;
+        let mut update = session.poll(client, finished, returned)?;
         if let Some(run) = update.busy {
             for (child, label) in self.descendants(session, run) {
                 for mut question in child.questions() {
@@ -298,16 +300,26 @@ impl Registry {
                 }
             }
         }
-        update.questions.sort_by_key(|question| question.id);
-        // Resolution and fresh publication can interleave the per-session
-        // snapshots even with a shared live budget. Bound that mixed snapshot
-        // explicitly before attempting to put it on the wire.
-        if update.questions.len() > 65
-            || crate::json::encode(&update.questions, 2 * 1024 * 1024).is_err()
-        {
-            return Err(Error::new("RuntimeQuestionLimit"));
-        }
         Ok(update)
+    }
+    pub fn status(
+        &self,
+        session: &Session,
+        client: &str,
+        returned: u64,
+        warnings: u64,
+        claim: bool,
+    ) -> Result<Status> {
+        let mut status = session.status(client, returned, warnings, claim)?;
+        if let Some(run) = status.busy {
+            for (child, label) in self.descendants(session, run) {
+                for mut question in child.questions() {
+                    question.child = Some(label.clone());
+                    status.questions.push(question);
+                }
+            }
+        }
+        Ok(status)
     }
     fn target(&self, session: &Arc<Session>, run: u64) -> Option<Arc<Session>> {
         let current = session.busy()?;

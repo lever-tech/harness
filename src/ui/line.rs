@@ -74,6 +74,11 @@ impl Line {
     /// blank row.
     pub fn wrap(&self, width: usize) -> Vec<Line> {
         let width = width.max(1);
+        // A row with no cells keeps the spans it has: a blank row of the
+        // user's message still carries the style that fills it.
+        if self.0.iter().all(|(_, text)| text.is_empty()) {
+            return vec![self.clone()];
+        }
         let mut rows = vec![Line(Vec::new())];
         let mut column = 0;
         let mut cell = String::new();

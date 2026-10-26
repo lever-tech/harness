@@ -20,6 +20,18 @@ pub enum Input {
     Key(Key),
     /// Pasted text, or `None` for a paste over the limit.
     Paste(Option<String>),
+    /// The wheel, or the primary button pressed, dragged, or let go of on a
+    /// cell of the screen, counted from the top left corner.
+    Mouse(Mouse),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mouse {
+    /// `WheelUp`, `WheelDown`, `Click`, `Drag`, or `Release` for the primary
+    /// button, else `Other`.
+    pub code: Code,
+    pub column: usize,
+    pub row: usize,
 }
 
 #[derive(Default)]
@@ -34,6 +46,7 @@ pub struct Decoder {
 }
 enum Step {
     Key(Key, usize),
+    Mouse(Mouse, usize),
     PasteStart(usize),
     Skip(usize),
     More,
@@ -58,6 +71,7 @@ impl Decoder {
             }
             let (input, used) = match step(&self.bytes, end) {
                 Step::Key(key, used) => (Some(Input::Key(key)), used),
+                Step::Mouse(mouse, used) => (Some(Input::Mouse(mouse)), used),
                 Step::PasteStart(used) => {
                     self.pasting = true;
                     (None, used)
@@ -235,6 +249,44 @@ fn csi(bytes: &[u8], end: bool) -> Step {
         return Step::Skip(used - 1);
     }
     let text = std::str::from_utf8(&bytes[2..2 + at]).unwrap_or_default();
+    // SGR mouse: `\x1b[<button;column;rowM`, counted from one, the `m` that
+    // ends it marking a release. The wheel, and the primary button's press,
+    // drag, and release are what the UI acts on; the other buttons are
+    // `Other`.
+    if let Some(rest) = text.strip_prefix('<') {
+        if !matches!(last, b'M' | b'm') {
+            return Step::Skip(used);
+        }
+        let mut parts = rest.split(';');
+        let mut number = || {
+            parts
+                .next()
+                .and_then(|part| part.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let button = number() as u32;
+        let column = number().saturating_sub(1);
+        let row = number().saturating_sub(1);
+        // The button's low two bits, the wheel's bit, and the bit that says
+        // the pointer moved; the rest are the modifiers.
+        let code = match (button & 0b0110_0011, last) {
+            (64, b'M') => Code::WheelUp,
+            (65, b'M') => Code::WheelDown,
+            // Motion, sent only while a button is held down.
+            (32, b'M') => Code::Drag,
+            (0, b'M') => Code::Click,
+            (0, b'm') => Code::Release,
+            _ => Code::Other,
+        };
+        return Step::Mouse(
+            Mouse {
+                code,
+                column,
+                row,
+            },
+            used,
+        );
+    }
     // Each parameter's first part; kitty puts more after a colon.
     let mut numbers = text.split(';').map(|part| {
         let first = part.split(':').next().unwrap_or_default();
@@ -248,6 +300,8 @@ fn csi(bytes: &[u8], end: bool) -> Step {
     }
     match (last, first) {
         (b'~', Some(200)) if text == "200" => Step::PasteStart(used),
+        (b'~', Some(5)) => key(Code::PageUp),
+        (b'~', Some(6)) => key(Code::PageDown),
         (b'~', Some(1 | 7)) => key(Code::Home),
         (b'~', Some(4 | 8)) => key(Code::End),
         (b'~', Some(3)) => key(Code::Delete),
@@ -306,6 +360,7 @@ mod tests {
             .map(|input| match input {
                 Input::Key(key) => key,
                 Input::Paste(text) => panic!("paste {text:?}"),
+                Input::Mouse(mouse) => panic!("mouse {mouse:?}"),
             })
             .collect()
     }
@@ -350,7 +405,9 @@ mod tests {
             (b"\x1b[H", Key::new(Code::Home)),
             (b"\x1b[4~", Key::new(Code::End)),
             (b"\x1b[3~", Key::new(Code::Delete)),
-            (b"\x1b[5~", Key::new(Code::Other)),
+            (b"\x1b[5~", Key::new(Code::PageUp)),
+            (b"\x1b[6~", Key::new(Code::PageDown)),
+            (b"\x1b[5;2~", with(Code::PageUp, true, false, false)),
             (b"\x1b[Z", with(Code::Tab, true, false, false)),
             (b"\x1bOP", Key::new(Code::Other)),
             (b"\x1b[13;2u", with(Code::Enter, true, false, false)),
@@ -371,6 +428,33 @@ mod tests {
             assert_eq!(keys(bytes), [*key], "{bytes:?}");
         }
         assert_eq!(keys(b"\x1b"), [Key::new(Code::Esc)]);
+        // The mouse, in SGR form: the wheel's notches, the primary button's
+        // press, drag, and release, and the other buttons, on a cell counted
+        // from one.
+        let mouse = |code, column, row| {
+            Input::Mouse(Mouse {
+                code,
+                column,
+                row,
+            })
+        };
+        for (bytes, expected) in [
+            (&b"\x1b[<64;12;5M"[..], mouse(Code::WheelUp, 11, 4)),
+            (b"\x1b[<65;12;5M", mouse(Code::WheelDown, 11, 4)),
+            (b"\x1b[<68;12;5M", mouse(Code::WheelUp, 11, 4)),
+            (b"\x1b[<0;1;1M", mouse(Code::Click, 0, 0)),
+            // The pointer moved with the button down.
+            (b"\x1b[<32;12;5M", mouse(Code::Drag, 11, 4)),
+            // The `m` that ends the sequence is the release.
+            (b"\x1b[<0;1;1m", mouse(Code::Release, 0, 0)),
+            // Another button's press, drag, and release act on nothing.
+            (b"\x1b[<2;1;1M", mouse(Code::Other, 0, 0)),
+            (b"\x1b[<34;12;5M", mouse(Code::Other, 11, 4)),
+            (b"\x1b[<2;1;1m", mouse(Code::Other, 0, 0)),
+            (b"\x1b[<64;12;5m", mouse(Code::Other, 11, 4)),
+        ] {
+            assert_eq!(decode(bytes), [expected], "{bytes:?}");
+        }
         assert_eq!(keys(b"\x1b\x1b"), [Key::new(Code::Esc); 2]);
         // Unknown or broken sequences are dropped, and what follows survives.
         assert_eq!(keys(b"\x1b[12;3Rq"), [Key::new(Code::Char('q'))]);

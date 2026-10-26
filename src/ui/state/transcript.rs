@@ -1,4 +1,4 @@
-//! What a turn adds to the scrollback: streamed text, messages, calls and
+//! What a turn adds to the transcript: streamed text, messages, calls and
 //! their results, and the records a turn writes.
 use super::*;
 
@@ -17,17 +17,23 @@ impl State {
                 let line = std::mem::take(&mut self.stream);
                 self.line(line);
             }
-            self.stream.push_str(&safe(part));
+            let part = safe(part);
+            self.streamed_text.push_str(&part);
+            self.stream.push_str(&part);
         }
     }
     pub(super) fn line(&mut self, text: String) {
-        if text.trim().is_empty() {
-            self.blank |= self.begun;
-            return;
+        let blank = text.trim().is_empty();
+        let rows = self.blocks.push(&text, self.stream_style);
+        for line in rows {
+            self.text_row(line);
         }
-        let Some(line) = markdown::line(&text, self.stream_style, &mut self.fence) else {
-            return;
-        };
+        if blank {
+            self.blank |= self.begun;
+        }
+    }
+    /// One row of reply text, with the blank row a block's end asked for.
+    fn text_row(&mut self, line: Line) {
         if std::mem::take(&mut self.blank) {
             self.out.push(Line(Vec::new()));
         }
@@ -37,8 +43,11 @@ impl State {
     pub(super) fn flush(&mut self) {
         let text = std::mem::take(&mut self.stream);
         self.line(text);
+        for line in self.blocks.flush() {
+            self.text_row(line);
+        }
         (self.begun, self.blank) = (false, false);
-        self.fence = markdown::Open::default();
+        self.blocks = markdown::Blocks::default();
     }
     /// Reasoning streams in: the activity says so, and the trace stays in
     /// the log, for the editor, never on the screen.
@@ -66,9 +75,21 @@ impl State {
             Role::User => self.user(message.content.as_deref().unwrap_or("")),
             Role::Assistant => {
                 self.model_stopped();
-                let replayed = !self.streamed;
-                if let Some(text) = message.content.as_deref().filter(|_| replayed) {
-                    self.stream(Style::Plain, text);
+                let streamed = std::mem::take(&mut self.streamed_text);
+                match message.content.as_deref() {
+                    Some(text) if !self.streamed => self.stream(Style::Plain, text),
+                    // The record is what the turn kept. What the stream did
+                    // not reach — a line that failed to land, a reader that
+                    // joined as the turn closed — follows what it did,
+                    // instead of being dropped with the stream.
+                    Some(text) => {
+                        if let Some(rest) = text.strip_prefix(streamed.as_str())
+                            && !rest.is_empty()
+                        {
+                            self.stream(Style::Plain, rest);
+                        }
+                    }
+                    None => {}
                 }
                 self.flush();
                 self.streamed = false;
@@ -169,6 +190,14 @@ impl State {
             line
         });
         let line = self.call(call, note, "$ ");
+        // The row a click opens this call's output from: the file is named on
+        // the row, and the row keeps no other mark of it.
+        if let Some(output) = &call.output {
+            if self.outputs.len() >= OUTPUTS {
+                self.outputs.clear();
+            }
+            self.outputs.insert(line.text(), output.clone());
+        }
         self.block_row(Row::Text, line);
     }
     /// One logical line: prefix, tool label, description (or command), and
@@ -193,15 +222,19 @@ impl State {
         }
         line
     }
-    /// A prompt waiting for the turn's next pause: its first line in secondary.
-    pub(super) fn waiting(&self, text: &str) -> Line {
+    /// A prompt waiting for the turn's next pause: the `»` of the input's
+    /// frame in the accent, its place in the queue when several wait, and its
+    /// own first line as the prompt's.
+    pub(super) fn waiting(&self, number: Option<&str>, text: &str) -> Line {
         let mut first = text.lines().next().unwrap_or("").to_owned();
         if text.contains('\n') {
             first.push_str(" …");
         }
-        Line::raw(Style::Secondary, "» ".into())
-            .and(Style::Secondary, safe(&first))
-            .clip(self.limit())
+        let mut line = Line::raw(Style::Accent, "» ".into());
+        if let Some(number) = number {
+            line = line.and(Style::Secondary, number.to_owned());
+        }
+        line.and(Style::Plain, safe(&first)).clip(self.limit())
     }
     /// The activity while a turn makes progress.
     pub(super) fn working(&self) -> &'static str {
@@ -210,6 +243,18 @@ impl State {
         } else {
             "working"
         }
+    }
+    /// Apply an event a reader took from the session's files: a turn this
+    /// view did not start shows as running here, timed from the clock the
+    /// record carries.
+    pub fn followed(&mut self, event: Event) {
+        if let Event::Record(Record::Started { at_ms }) = &event
+            && self.since.is_none()
+            && !self.following
+        {
+            self.running(*at_ms);
+        }
+        self.update(event);
     }
     pub fn update(&mut self, event: Event) {
         match event {
@@ -244,6 +289,7 @@ impl State {
             Event::Reset => {
                 self.model_stopped();
                 self.flush();
+                self.streamed_text.clear();
                 self.streamed = false;
                 self.calls.clear();
                 self.answered();
@@ -251,6 +297,7 @@ impl State {
             Event::Warning { content } => self.message = safe(&content),
             Event::Dropped => {
                 self.flush();
+                self.streamed_text.clear();
                 self.streamed = false;
                 self.note("dropped: the retry starts over");
             }
@@ -337,6 +384,12 @@ impl State {
                 // there is no in-process Error with facts to print later.
                 if let Some(detail) = detail {
                     self.note(&detail);
+                }
+                if live {
+                    // The end of a turn makes an unanswered call one that may
+                    // have run; only then is its row drawn.
+                    self.unanswered();
+                    self.unfollowed();
                 }
             }
             Record::Edit { .. }

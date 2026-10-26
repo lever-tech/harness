@@ -40,6 +40,12 @@ impl Prompt {
         self.focus(self.text.len());
         self.history.end();
     }
+    /// A session switch: the prompts sent in the old session are not this
+    /// one's history. The draft, and the cursor in it, stay.
+    pub fn forget(&mut self) {
+        self.history = Texts::default();
+        self.draft = self.text.clone();
+    }
     /// The prompt was sent: it is empty.
     pub fn sent(&mut self) {
         self.set(String::new());
@@ -84,6 +90,14 @@ impl Prompt {
         self.text.replace_range(start..end, text);
         self.focus(start + text.len());
         Ok(())
+    }
+    /// The cursor to the start or the end of the whole text: a click on the
+    /// count of the rows the prompt hides.
+    pub fn leap(&mut self, start: bool) {
+        self.focus(match start {
+            true => 0,
+            false => self.text.len(),
+        });
     }
     /// Move the cursor without changing the text.
     fn focus(&mut self, at: usize) {
