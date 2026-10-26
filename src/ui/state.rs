@@ -3678,8 +3678,7 @@ mod tests {
                 WHY,
                 Instant::now(),
             );
-            let (live, _, _) = ui.live(40);
-            texts(&live)
+            texts(&ui.question_rows(40))
         };
         // The command stays the first row, because an approval is about what
         // runs; the description says what it is for, escaped like any text.

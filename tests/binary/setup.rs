@@ -69,7 +69,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
         "policy",
         "check",
         "--config",
-        "config/lh/config.json",
+        "config/lh/config.yaml",
         "agent",
         "cheap",
     ]));
