@@ -484,10 +484,13 @@ impl<'a> Ui<'a> {
         }
     }
     fn cancel(&mut self) {
-        if let Some(worker) = &mut self.worker {
-            worker.stop();
-            self.state.model_stopped();
-            self.state.activity = Some("cancelling");
+        match self.worker.as_ref().and_then(Worker::stop) {
+            Some(true) => {
+                self.state.model_stopped();
+                self.state.activity = Some("cancelling");
+            }
+            Some(false) => self.state.note("that turn ended before this stop"),
+            None => self.state.cancel_refused(),
         }
         // The explicit stop cancels execution; closing a view alone does not.
         self.state.answered();
@@ -2852,6 +2855,40 @@ mod tests {
         assert!(b.follow());
         assert_eq!(b.state.activity, None);
         assert!(!b.state.following);
+    }
+
+    #[test]
+    fn cancelling_a_turn_this_view_does_not_own_names_the_process_that_can() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.enter("one");
+        let path = a.path.clone();
+        let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        b.shown();
+        // A turn inside another process's runtime: this view sees its
+        // `Started` and its writer, and owns neither.
+        let mut turn = session::Session::existing(&path).unwrap();
+        turn.load(&cancel::CANCELLED).unwrap();
+        turn.append(Record::Started {
+            at_ms: b.clock.wall_ms(),
+        })
+        .unwrap();
+        assert!(b.follow());
+        assert!(b.state.following);
+        b.cancel();
+        let shown = b.shown();
+        assert!(
+            shown.contains("another lh process runs this turn; this view cannot stop it"),
+            "{shown}"
+        );
+        assert_eq!(
+            b.state.activity,
+            Some("working"),
+            "nothing accepted the stop, so nothing may claim to be cancelling"
+        );
+        drop(turn);
     }
 
     #[test]
