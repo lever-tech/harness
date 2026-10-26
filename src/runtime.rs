@@ -761,7 +761,12 @@ impl Launch {
 #[serde(deny_unknown_fields)]
 struct Command {
     incarnation: String,
+    /// The admission's name, handed back in its receipt so a view can match
+    /// the input it sent to the input that came back.
     id: u64,
+    /// 16 random bytes this command is named by: a retry reuses them and the
+    /// authority answers once. Never a cursor and never on disk.
+    key: Vec<u8>,
     action: Action,
 }
 #[derive(Serialize, Deserialize)]

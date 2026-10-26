@@ -1165,13 +1165,30 @@ mod tests {
         }
         let lines = live_lines(&path, "live-aa-1.jsonl");
         assert_eq!(lines.len(), events.len(), "a warning writes no line");
-        for (line, event) in lines.iter().zip(&events) {
-            let read = super::event(&line.kind, "aa", 1).expect("a turn event");
+        // The `--json` line a reader writes from the file is the line the
+        // daemon published, byte for byte: the inverse drops nothing a reader
+        // needs and invents nothing the log never held. `Kind::Compacted` is
+        // why the file cannot be a state line alone: it carries the numbers.
+        let line = |event: &Event| {
+            let mut bytes = serde_json::to_vec(event).unwrap();
+            bytes.push(b'\n');
+            bytes
+        };
+        let mut from_file = Vec::new();
+        for (live, event) in lines.iter().zip(&events) {
+            let read = super::event(&live.kind, "aa", 1).expect("a turn event");
             assert_eq!(
-                serde_json::to_value(&read).unwrap(),
-                serde_json::to_value(event).unwrap()
+                line(&read),
+                line(event),
+                "a live line re-serialises to the event it was written from"
             );
+            from_file.extend(line(&read));
         }
+        let published: Vec<u8> = events.iter().flat_map(line).collect();
+        assert_eq!(
+            from_file, published,
+            "the whole stream a reader takes from the file is the whole stream that was published"
+        );
     }
 
     #[test]
