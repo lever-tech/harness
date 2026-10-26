@@ -78,9 +78,9 @@ impl State {
             false => self.notification += &osc,
         }
     }
-    /// `? command`, the call's details, and the rule that asks, each wrapped
-    /// to the width and kept off the left edge, so a long call reads as a
-    /// block.
+    /// `? command`, the call's description when the user reads them, its
+    /// details, and the rule that asks, each wrapped to the width and kept
+    /// off the left edge, so a long call reads as a block.
     pub(super) fn request(&self, ask: &Ask) -> Vec<Line> {
         let width = self.limit();
         let (command, _, _) = layout(&ask.question.call, "? ", "  ", width, 0);
@@ -90,8 +90,16 @@ impl State {
                 _ => Line::raw(Style::Plain, text),
             })
             .collect();
+        // What the call is for, before the facts every call shares: a call
+        // with no description, or one the user does not read, adds no row.
+        let intent = if self.meta.described && !ask.question.description.is_empty() {
+            layout(&ask.question.description, "  ", "  ", width, 0).0
+        } else {
+            Vec::new()
+        };
         rows.extend(
             [
+                intent,
                 layout(&ask.question.details, "  ", "  ", width, 0).0,
                 layout(&ask.question.why, "  ", "  ", width, 0).0,
             ]
