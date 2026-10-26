@@ -89,7 +89,10 @@ max_running_agents: 4
 # that match a call's whole text, each with "allow", "ask", "deny", or a
 # program that decides. The last match wins; a call none matches asks.
 # See USAGE.md, Policy and execution.
-policy: {}
+# Agent calls are allowed here. A child's own tool calls still follow its
+# profile's policy, and waiting for or stopping a child asks nothing. A
+# policy the file or a profile sets replaces this one whole.
+policy: {agent: allow}
 # The longest silence within a response, and a command's time limit.
 idle_timeout_s: 120
 command_timeout_s: 60

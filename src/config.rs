@@ -1416,6 +1416,15 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_sets_no_policy_gets_the_default_which_allows_agent_calls() {
+        let cfg = config(profile(json!({}))).unwrap();
+        assert_eq!(cfg.file.policy.json(), r#"{"agent": "allow"}"#);
+        // A policy the file sets replaces the default's whole.
+        let cfg = config(profile(json!({"policy": {"shell": "allow"}}))).unwrap();
+        assert_eq!(cfg.file.policy.json(), r#"{"shell": "allow"}"#);
+    }
+
+    #[test]
     fn compaction_starts_at_four_fifths_of_what_the_window_leaves() {
         let threshold = |fields: Value| {
             let cfg = config(profile(fields)).unwrap();
