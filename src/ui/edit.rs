@@ -738,7 +738,7 @@ mod tests {
         call.reasoning = Some("think".into());
         call.tool_calls = vec![Call::shell(
             "c1".into(),
-            r#"{"command":"ls\n::: user","timeout_s":30}"#.into(),
+            r#"{"command":"ls\n::: user","timeout":30}"#.into(),
         )];
         let result = ToolResult {
             exit_code: Some(0),
@@ -825,7 +825,7 @@ mod tests {
         let messages = conversation();
         let text = render(&messages, "next\nline");
         assert!(text.starts_with(":::: system 0\nbe brief\n\n:::: user 1\nhi\n"));
-        assert!(text.contains(":::: shell {\"timeout_s\":30}\nls\n::: user\n"));
+        assert!(text.contains(":::: shell {\"timeout\":30}\nls\n::: user\n"));
         assert!(text.contains(":::: result 3 -- tool-0.bin\nexit 0\n\na\n\n"));
         assert!(text.ends_with(":::: prompt\nnext\nline\n\n"));
         let edit = chat(&text, &messages).unwrap();
@@ -1059,11 +1059,11 @@ mod tests {
                 "line 4: only shell, mcp, agent, and file blocks take arguments",
             ),
             (
-                text.replace(r#"{"timeout_s":30}"#, r#"{"timeout_s":0}"#),
-                "line 13: the shell arguments are not valid: timeout_s must be a whole number from 1 to 1800, not 0",
+                text.replace(r#"{"timeout":30}"#, r#"{"timeout":0}"#),
+                "line 13: the shell arguments are not valid: timeout must be a whole number from 1 to 1800, not 0",
             ),
             (
-                text.replace(r#"{"timeout_s":30}"#, r#"{"timeout_s":30"#),
+                text.replace(r#"{"timeout":30}"#, r#"{"timeout":30"#),
                 "line 13: the arguments are not a JSON object",
             ),
             (
@@ -1095,7 +1095,7 @@ mod tests {
         let tricky = "::: user\n:::: user 1\n::::: system 0\n::::::\nend";
         let mut call = Message::text(Role::Assistant, tricky.into());
         call.reasoning = Some(tricky.into());
-        let arguments = json!({"command": tricky, "timeout_s": 30});
+        let arguments = json!({"command": tricky, "timeout": 30});
         call.tool_calls = vec![Call::shell("x\n::: user".into(), arguments.to_string())];
         let result = ToolResult {
             artifact: Some("tool-0.bin".into()),
@@ -1262,7 +1262,7 @@ mod tests {
                     id += 1;
                     let mut arguments = json!({"command": text(rng)});
                     if rng.chance(50) {
-                        arguments["timeout_s"] = rng.range(1..=600).into();
+                        arguments["timeout"] = rng.range(1..=600).into();
                     }
                     let call = Call::shell(format!("c{id}"), arguments.to_string());
                     let result = ToolResult {
@@ -1318,7 +1318,7 @@ mod tests {
                             "shell",
                             "result",
                             "user 1",
-                            "shell {\"timeout_s\":5}",
+                            "shell {\"timeout\":5}",
                             "result 3",
                             "prompt",
                         ];

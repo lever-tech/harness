@@ -666,7 +666,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         // starts no process after the move, so none can miss the stop signal.
         let slow = r#"sh -c 'echo 1000 > "$LH_CLOCK"; exec sleep 600'"#;
         calls[4]["function"]["arguments"] =
-            json!({"command":slow,"timeout_s":1}).to_string().into();
+            json!({"command":slow,"timeout":1}).to_string().into();
         calls.extend((5..16).map(|i| call(i, &format!("extra-{i}"), "true")));
         let replies = vec![
             response(&stream(wire, Some(Value::Array(calls)))),
@@ -738,7 +738,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         );
         assert_eq!(
             result("fields"),
-            r#"not run: unknown argument "dir"; the arguments are ["command", "description", "timeout_s", "input", "output"]"#
+            r#"not run: unknown argument "dir"; the arguments are ["command", "description", "timeout", "input", "output"]"#
         );
         assert_eq!(result("slow"), "timed out", "{wire}");
         assert_eq!(result("extra-15"), "exit 0", "{wire}");
@@ -767,7 +767,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         shell(
             3,
             "invalid",
-            json!({"command":"true","output":"list","timeout_s":0})
+            json!({"command":"true","output":"list","timeout":0})
         ),
         shell(4, "gone", json!({"command":"cat","input":"list"})),
         shell(5, "number", json!({"command":"cat","input":"0"})),
@@ -802,7 +802,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         result(1, "missing"),
         r#"not run: no output is named "nope""#
     );
-    assert!(result(1, "invalid").starts_with("not run: timeout_s"));
+    assert!(result(1, "invalid").starts_with("not run: timeout"));
     assert_eq!(result(1, "gone"), r#"not run: no output is named "list""#);
     assert_eq!(result(1, "number"), "exit 0\n\nb\na\n");
     assert_eq!(
@@ -4665,12 +4665,12 @@ fn a_running_child_shows_status_stops_and_counts_toward_the_cap() {
         chat(Some(json!([
             agent(0, "a", first),
             agent(1, "b", second),
-            agent(2, "status", json!({"wait":["a"],"timeout_s":0})),
+            agent(2, "status", json!({"wait":["a"],"timeout":0})),
         ]))),
         chat(Some(json!([
             agent(0, "stop", json!({"name":"a","stop":true})),
             agent(1, "again", json!({"name":"a","stop":true})),
-            agent(2, "after", json!({"wait":[],"timeout_s":0})),
+            agent(2, "after", json!({"wait":[],"timeout":0})),
         ]))),
         chat(None),
     ];
@@ -5310,7 +5310,7 @@ fn checking_an_mcp_tool_takes_from_the_calls_time_limit() {
     let log = tmp.path().join("mcp.log");
     let clock = support::clock(tmp.path());
     let command = support::mcp_command("agent::mcp_server", &log, &clock, "2025-06-18");
-    let echo = json!({"server":"fake","tool":"echo","arguments":{},"timeout_s":30});
+    let echo = json!({"server":"fake","tool":"echo","arguments":{},"timeout":30});
     let peer = Peer::start(vec![
         response(&chat(Some(json!([tool_call(0, "echo", "mcp", echo)])))),
         response(&chat(None)),

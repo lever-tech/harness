@@ -151,7 +151,7 @@ pub struct ShellCall {
     /// What the command runs through: it is the last argument, never
     /// parsed here.
     pub environment: Argv,
-    pub timeout_s: u32,
+    pub timeout: u32,
     /// Stdout is a file for the model to look at, and stderr the text.
     pub view: bool,
     /// The saved output that is stdin; without one, stdin is empty.
@@ -190,7 +190,7 @@ pub fn execute(
         .envs(variables.iter().cloned());
     let input = (call.input.as_ref()).map(|input| input.file.try_clone());
     let command = (command, input.transpose()?);
-    let timeout = Duration::from_secs(call.timeout_s.into());
+    let timeout = Duration::from_secs(call.timeout.into());
     let streams = match call.view {
         true => Streams::Apart(file, crate::media::FILE_LIMIT),
         false => Streams::Merged,
@@ -384,10 +384,10 @@ impl Run {
     /// last), a blank line, then the output, cut in the middle if it is long.
     /// The output is saved as output `number`; with `output`, the name the
     /// call gave, the model reads its size instead of the output. A timeout
-    /// names `timeout_s`, the call's limit.
+    /// names `timeout`, the call's limit.
     pub fn report(
         mut self,
-        (output, timeout_s): (Option<&str>, u32),
+        (output, timeout): (Option<&str>, u32),
         number: usize,
         note: Option<&str>,
     ) -> (ToolResult, String) {
@@ -462,7 +462,7 @@ impl Run {
         match (self.status, self.error) {
             (Status::Timeout, _) => {
                 let most = conversation::TIMEOUT_LIMIT;
-                text += &format!("\ntime limit {timeout_s}s; timeout_s can be up to {most}");
+                text += &format!("\ntime limit {timeout}s; timeout can be up to {most}");
             }
             (_, Some(SPAWN_FAILED)) => {
                 if let Some(error) = &self.spawn_error {
@@ -1017,7 +1017,7 @@ mod tests {
             description: String::new(),
             cwd: "/".into(),
             environment: vec![program.into(), "-c".into()].try_into().unwrap(),
-            timeout_s: 1,
+            timeout: 1,
             view: false,
             input: None,
             output: None,
@@ -1058,7 +1058,7 @@ mod tests {
             description: String::new(),
             cwd: "/".into(),
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
-            timeout_s: 1,
+            timeout: 1,
             view: false,
             input: None,
             output: None,
@@ -1083,7 +1083,7 @@ mod tests {
                 tail: output.tail.into(),
                 spawn_error: None,
             };
-            let (result, text) = run.report((call.output.as_deref(), call.timeout_s), 0, None);
+            let (result, text) = run.report((call.output.as_deref(), call.timeout), 0, None);
             assert_eq!(result.output_bytes, bytes.len());
             let valid = std::str::from_utf8(&bytes).is_ok();
             assert!(!valid || !text.contains("\nnot UTF-8"));

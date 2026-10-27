@@ -180,7 +180,7 @@ pub struct McpCall {
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
     pub description: String,
-    pub timeout_s: u32,
+    pub timeout: u32,
     pub output: Option<String>,
 }
 
@@ -510,10 +510,10 @@ pub fn run(
 /// them, as providers may refuse calls to a tool they were not offered.
 pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
     let profile = &cfg.profile;
-    let (timeout_s, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
+    let (timeout, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
     let mut tools = vec![conversation::shell_schema(
         &cfg.prompts.shell,
-        timeout_s,
+        timeout,
         described,
         &profile.media,
     )];
@@ -522,7 +522,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
         tools.push(conversation::mcp_schema(
             &cfg.prompts.mcp,
             &servers,
-            timeout_s,
+            timeout,
             described,
         ));
     }
