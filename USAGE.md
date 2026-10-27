@@ -189,19 +189,23 @@ no hanging indent, wrapped by the view to the frame's width. One blank line
 sets a user message apart from the reply and its calls; a user message fills
 its rows to the screen's width, so it reads as a rectangle.
 
-Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take
-the styles they name and nest inside each other either way, `` `code` `` the
+Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take the
+styles they name and nest inside each other either way, `` `code` `` the
 accent color, a `#` heading keeps its hashes on an accented line so the level
 still reads, and a setext underline makes the row above it a heading. A fence
 keeps its opening row, the backticks and the tag the model wrote, in the
 accent, and shows its content in the secondary color as written. A list's `-`,
 `*`, `+`, `N.` or `N)` marker takes the accent and its rows are indented by
-the level. A table's rows starting and ending with `|` are laid out in columns
-with a bold header, its delimiter row dropped, and a table too wide for the
-screen prints as written. `>` quotes, four-space indented code and `---`,
-`***`, `___` rules take their own rows. A backslash makes the punctuation
-after it text and goes itself. A link shows its text, then its URL in the
-accent, which a terminal that takes OSC 8 makes clickable and a copy keeps.
+the level. A table's rows starting and ending with `|` are laid out in a
+closed box drawn with `│`, `─` and `┼`, as wide as the screen allows, its
+header bold and every row parted from the next by a rule so a row that wraps
+cannot run into the one after it, its delimiter row dropped, and a cell too
+wide for its column wraps inside that column, so no text is lost; a table with
+more columns than the screen can hold prints as written. `>` quotes and
+four-space indented code take their own rows, as do `---`, `***` and `___`
+rules, a rule as wide as the screen. A backslash makes the punctuation after
+it text and goes itself. A link shows its text, then its URL in the accent,
+which a terminal that takes OSC 8 makes clickable and a copy keeps.
 Unmatched markers, `snake_case` and images stay as written.
 
 Its output stays in `tool-N.bin` in the session directory. A model request

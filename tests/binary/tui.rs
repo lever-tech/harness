@@ -1491,8 +1491,8 @@ fn the_blank_row_between_a_prompt_and_its_reply_is_not_filled() {
     tui.quit();
 }
 
-/// A reply's table reaches the screen with its columns aligned, and the row
-/// that spells the alignment is consumed.
+/// A reply's table reaches the screen as a closed box with its columns
+/// aligned, and the row that spells the alignment is consumed.
 #[test]
 fn a_table_reaches_the_screen_aligned() {
     let tmp = support::tempdir();
@@ -1509,9 +1509,16 @@ fn a_table_reaches_the_screen_aligned() {
     let rows: Vec<&str> = shown.lines().collect();
     let head = rows
         .iter()
-        .position(|row| *row == "| a  | bbbb |")
+        .position(|row| *row == "│ a  │ bbbb │")
         .unwrap_or_else(|| panic!("no header row: {shown:?}"));
-    assert_eq!(rows.get(head + 1), Some(&"| cc | d    |"), "{shown:?}");
+    assert_eq!(rows.get(head + 1), Some(&"├────┼──────┤"), "{shown:?}");
+    assert_eq!(rows.get(head + 2), Some(&"│ cc │ d    │"), "{shown:?}");
+    // The box closes above the header and below the last row.
+    assert_eq!(
+        head.checked_sub(1).and_then(|at| rows.get(at)),
+        Some(&"┌────┬──────┐")
+    );
+    assert_eq!(rows.get(head + 3), Some(&"└────┴──────┘"), "{shown:?}");
     assert!(!shown.contains(":---:"), "{shown:?}");
     tui.quit();
 }
