@@ -81,7 +81,9 @@
 - Nothing shown is a placeholder. Counts put the number first.
 - Reply text loses its Markdown markers and gains color: a fence keeps its
   tag row, in the accent, and shows its content in the secondary color
-  unparsed, a list's marker takes the accent, a table is laid out in columns,
+  unparsed, a list's marker takes the accent, a table is laid out as a closed
+  box as wide as the screen, its header bold and every row parted from the
+  next by a rule, its cells wrapped inside their columns rather than clipped,
   a quote and indented code are secondary, a rule is one row, and a setext
   underline makes the row above it a heading. Only two things stay
   deliberately visible, a heading's `#`s, which name its level in the
