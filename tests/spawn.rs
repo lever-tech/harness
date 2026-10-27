@@ -74,14 +74,14 @@ fn command(steps: &[&str]) -> Command {
     command
 }
 /// A call of `command`, run through `environment`.
-fn shell_call(environment: &Argv, command: &str, timeout_s: u32) -> ShellCall {
+fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
     ShellCall {
         tool_call_id: "call".into(),
         command: command.into(),
         description: String::new(),
         cwd: std::env::temp_dir(),
         environment: environment.clone(),
-        timeout_s,
+        timeout,
         input: None,
         output: None,
         view: false,
@@ -89,11 +89,11 @@ fn shell_call(environment: &Argv, command: &str, timeout_s: u32) -> ShellCall {
 }
 /// Runs `steps`, the last of them the command, and reports it as output 7,
 /// with the output in memory.
-fn run(steps: &[&str], timeout_s: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
+fn run(steps: &[&str], timeout: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
     run_in(
         steps,
         &std::env::temp_dir(),
-        timeout_s,
+        timeout,
         (limit, 64 * 1024),
         flag,
     )
@@ -101,14 +101,14 @@ fn run(steps: &[&str], timeout_s: u32, limit: usize, flag: &Flag) -> (ToolResult
 fn run_in(
     steps: &[&str],
     cwd: &Path,
-    timeout_s: u32,
+    timeout: u32,
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
     let (command, steps) = steps.split_last().expect("a command");
     let call = ShellCall {
         cwd: cwd.into(),
-        ..shell_call(&environment(steps), command, timeout_s)
+        ..shell_call(&environment(steps), command, timeout)
     };
     run_call(&call, bounds, flag)
 }
@@ -116,13 +116,13 @@ fn run_with(
     environment: &Argv,
     command: &str,
     cwd: &Path,
-    timeout_s: u32,
+    timeout: u32,
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
     let call = ShellCall {
         cwd: cwd.into(),
-        ..shell_call(environment, command, timeout_s)
+        ..shell_call(environment, command, timeout)
     };
     run_call(&call, bounds, flag)
 }
@@ -148,10 +148,10 @@ fn run_call(call: &ShellCall, bounds: (usize, usize), flag: &Flag) -> (ToolResul
     )
     .unwrap();
     assert_eq!(output.len(), run.total);
-    run.report((call.output.as_deref(), call.timeout_s), 7, None)
+    run.report((call.output.as_deref(), call.timeout), 7, None)
 }
 /// Runs `steps`, the last of them the command, with `input` as its stdin.
-fn feed(steps: &[&str], timeout_s: u32, input: &[u8]) -> (ToolResult, String) {
+fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     let (command, steps) = steps.split_last().expect("a command");
     let dir = tempdir();
     let path = dir.path().join("tool-3.bin");
@@ -162,7 +162,7 @@ fn feed(steps: &[&str], timeout_s: u32, input: &[u8]) -> (ToolResult, String) {
             bytes: input.len() as u64,
             file: Arc::new(File::open(&path).unwrap()),
         }),
-        ..shell_call(&environment(steps), command, timeout_s)
+        ..shell_call(&environment(steps), command, timeout)
     };
     run_call(&call, (1 << 20, 64 * 1024), &Flag::new(false))
 }
@@ -194,7 +194,7 @@ fn output_exit_timeout_and_limit() {
         if i == 1 {
             assert_eq!(
                 text,
-                "timed out\ntime limit 1s; timeout_s can be up to 1800"
+                "timed out\ntime limit 1s; timeout can be up to 1800"
             );
         }
         if i == 2 {
@@ -243,7 +243,7 @@ fn view_png(steps: &[&str]) {
         (text, file),
         (b"noise".to_vec(), b"\x89PNG\r\n\x1a\n\0".to_vec())
     );
-    let (result, text) = run.report((None, call.timeout_s), 0, Some("attached: x"));
+    let (result, text) = run.report((None, call.timeout), 0, Some("attached: x"));
     assert_eq!(
         (result.status, text.as_str()),
         (Status::Exited, "exit 0\nattached: x\n\nnoise")

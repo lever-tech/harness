@@ -188,7 +188,7 @@ impl Turn<'_, '_> {
                 prompt,
                 input,
             } => (name, profile, prompt, input),
-            AgentAction::Wait { names, timeout_s } => {
+            AgentAction::Wait { names, timeout } => {
                 if live {
                     names.iter().try_for_each(known)?;
                     if children.is_empty() {
@@ -201,8 +201,8 @@ impl Turn<'_, '_> {
                     true => children.keys().cloned().collect(),
                     false => names.clone(),
                 };
-                let timeout_s = *timeout_s;
-                return Ok(call(AgentAction::Wait { names, timeout_s }));
+                let timeout = *timeout;
+                return Ok(call(AgentAction::Wait { names, timeout }));
             }
             AgentAction::Stop { name } => {
                 if live {
@@ -319,7 +319,7 @@ impl Turn<'_, '_> {
                 prompt,
                 ..
             } => self.send(name, profile.as_deref().unwrap_or_default(), prompt, &id),
-            AgentAction::Wait { names, timeout_s } => self.wait(names, *timeout_s),
+            AgentAction::Wait { names, timeout } => self.wait(names, *timeout),
             AgentAction::Stop { name } => Ok(self.halt(name)),
         };
         let ended = |code: i32| (Status::Exited, None, Some(ExitStatus::from_raw(code << 8)));
@@ -404,11 +404,11 @@ impl Turn<'_, '_> {
         );
         Ok((text, false))
     }
-    /// Wait until `names` are idle, for at most `timeout_s`: how each
+    /// Wait until `names` are idle, for at most `timeout`: how each
     /// stands. Never fails for a child; a cancel stops the wait.
-    fn wait(&mut self, names: &[String], timeout_s: Option<u32>) -> Result<(String, bool)> {
+    fn wait(&mut self, names: &[String], timeout: Option<u32>) -> Result<(String, bool)> {
         let clock = self.client.clock().clone();
-        let deadline = timeout_s.map(|s| clock.now() + Duration::from_secs(s.into()));
+        let deadline = timeout.map(|s| clock.now() + Duration::from_secs(s.into()));
         let (mut looks, mut external) = (0, false);
         loop {
             self.agents.reap();

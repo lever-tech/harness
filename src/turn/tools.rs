@@ -73,7 +73,7 @@ impl Turn<'_, '_> {
         let offered = |name| frame.and_then(|frame| frame.tool(name));
         let view = offered("shell")
             .is_some_and(|shell| shell["parameters"]["properties"].get("view").is_some());
-        let timeout_s = |timeout_s: Option<u32>| timeout_s.unwrap_or(cfg.file.command_timeout_s.0);
+        let timeout = |timeout: Option<u32>| timeout.unwrap_or(cfg.file.command_timeout_s.0);
         let (mcp, agent) = (offered("mcp").is_some(), offered("agent").is_some());
         match call.tool(view, mcp, agent)? {
             Tool::Shell(args) => {
@@ -91,7 +91,7 @@ impl Turn<'_, '_> {
                     command: args.command,
                     description: args.description,
                     environment: environment.clone(),
-                    timeout_s: timeout_s(args.timeout_s),
+                    timeout: timeout(args.timeout),
                     input: None,
                     output: args.output,
                     view: args.view,
@@ -125,7 +125,7 @@ impl Turn<'_, '_> {
                     tool: args.tool,
                     arguments: args.arguments,
                     description: args.description,
-                    timeout_s: timeout_s(args.timeout_s),
+                    timeout: timeout(args.timeout),
                     output: args.output,
                 }))
             }
@@ -383,7 +383,7 @@ impl Turn<'_, '_> {
     fn unknown(&self, call: &McpCall) -> Option<String> {
         let tool = call.tool.as_deref()?;
         let clock = self.client.clock();
-        let deadline = clock.now() + Duration::from_secs(call.timeout_s.into());
+        let deadline = clock.now() + Duration::from_secs(call.timeout.into());
         let server = &call.server;
         match self.tools(call, false, (deadline, self.flag)) {
             Ok(tools) if tools.iter().any(|t| t.name == tool) => None,
@@ -391,7 +391,7 @@ impl Turn<'_, '_> {
             Err(Failure::Cancelled) => None,
             Err(Failure::Timeout) => Some(format!(
                 "server {server:?} did not list its tools within {}s",
-                call.timeout_s
+                call.timeout
             )),
             Err(Failure::Failed(why)) => {
                 Some(format!("server {server:?} could not list its tools: {why}"))
@@ -408,7 +408,7 @@ impl Turn<'_, '_> {
         let artifact = crate::conversation::artifact(number);
         let clock = self.client.clock().clone();
         let started = clock.now();
-        let limit = Duration::from_secs(call.timeout_s.into());
+        let limit = Duration::from_secs(call.timeout.into());
         let deadline = started + limit.saturating_sub(checking);
         let until = (deadline, self.flag);
         let file =
@@ -463,7 +463,7 @@ impl Turn<'_, '_> {
         let mut run = Run::of(ended, bytes, (OUTPUT_LIMIT, keep));
         run.elapsed_ms = (clock.since(started) + checking).as_millis() as u64;
         let (result, text) = run.report(
-            (call.output.as_deref(), call.timeout_s),
+            (call.output.as_deref(), call.timeout),
             number,
             note.as_deref(),
         );
@@ -509,7 +509,7 @@ impl Turn<'_, '_> {
                 });
                 let number = self.session.history.tool_index;
                 let (mut result, text) = run.report(
-                    (call.output.as_deref(), call.timeout_s),
+                    (call.output.as_deref(), call.timeout),
                     number,
                     note.as_deref(),
                 );
@@ -772,7 +772,7 @@ mod tests {
                 command: "printf '%s|%s' \"$PATH\" \"$VIRTUAL_ENV\"".into(),
                 description: String::new(),
                 environment: turn.environment.clone(),
-                timeout_s: 60,
+                timeout: 60,
                 input: None,
                 output: None,
                 view: false,

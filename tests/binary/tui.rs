@@ -599,7 +599,7 @@ fn gate(dir: &Path) {
 
 fn batch(commands: &[(&str, &str)]) -> Vec<u8> {
     let calls: Vec<_> = commands.iter().enumerate().map(|(index, (id, command))| {
-        json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":json!({"command":command,"timeout_s":2}).to_string()}})
+        json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":json!({"command":command,"timeout":2}).to_string()}})
     }).collect();
     response(
         &(events(&[

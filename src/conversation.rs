@@ -132,7 +132,7 @@ impl Call {
             }
         };
         let description = description(take("description"))?;
-        let timeout_s = timeout(take("timeout_s"))?;
+        let timeout = timeout(take("timeout"))?;
         let input = match take("input") {
             None => None,
             Some(Value::String(name)) if named(&name) => Some(name),
@@ -155,7 +155,7 @@ impl Call {
         Ok(Arguments {
             command,
             description,
-            timeout_s,
+            timeout,
             input,
             output,
             view,
@@ -203,7 +203,7 @@ impl Call {
             tool,
             arguments,
             description: description(take("description"))?,
-            timeout_s: timeout(take("timeout_s"))?,
+            timeout: timeout(take("timeout"))?,
             output: output(take("output"))?,
         })
     }
@@ -212,7 +212,7 @@ impl Call {
     fn agent(&self) -> std::result::Result<AgentArguments, String> {
         let mut fields = self.fields(&AGENT_ARGUMENTS)?;
         let mut take = |name| fields.remove(name).filter(|value| !value.is_null());
-        let (wait, stop, timeout_s) = (take("wait"), take("stop"), take("timeout_s"));
+        let (wait, stop, timeout) = (take("wait"), take("stop"), take("timeout"));
         let (name, profile, prompt, input) =
             (take("name"), take("profile"), take("prompt"), take("input"));
         let (description, output) = (description(take("description"))?, output(take("output"))?);
@@ -254,19 +254,19 @@ impl Call {
             let names = (names.into_iter())
                 .map(|name| child(Some(name)))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let timeout_s = match timeout_s {
+            let timeout = match timeout {
                 None => None,
                 Some(value) => match value.as_f64().filter(|s| s.fract() == 0.0) {
                     Some(s) if (0.0..=TIMEOUT_LIMIT.into()).contains(&s) => Some(s as u32),
                     _ => {
                         return Err(format!(
-                            "timeout_s must be a whole number from 0 to {TIMEOUT_LIMIT}, not {}",
+                            "timeout must be a whole number from 0 to {TIMEOUT_LIMIT}, not {}",
                             text::prefix(&value.to_string(), 64)
                         ));
                     }
                 },
             };
-            AgentAction::Wait { names, timeout_s }
+            AgentAction::Wait { names, timeout }
         } else if let Some(stop) = stop {
             alone(
                 "stop",
@@ -274,7 +274,7 @@ impl Call {
                     ("profile", &profile),
                     ("prompt", &prompt),
                     ("input", &input),
-                    ("timeout_s", &timeout_s),
+                    ("timeout", &timeout),
                 ],
             )?;
             if stop != Value::Bool(true) {
@@ -282,7 +282,7 @@ impl Call {
             }
             AgentAction::Stop { name: child(name)? }
         } else {
-            alone("prompt", &[("timeout_s", &timeout_s)])?;
+            alone("prompt", &[("timeout", &timeout)])?;
             let name = child(name)?;
             let profile = match profile {
                 None => None,
@@ -405,7 +405,7 @@ fn timeout(value: Option<Value>) -> std::result::Result<Option<u32>, String> {
     match s.filter(|s| (1.0..=TIMEOUT_LIMIT.into()).contains(s)) {
         Some(s) => Ok(Some(s as u32)),
         None => Err(format!(
-            "timeout_s must be a whole number from 1 to {TIMEOUT_LIMIT}, not {}",
+            "timeout must be a whole number from 1 to {TIMEOUT_LIMIT}, not {}",
             text::prefix(&value.to_string(), 64)
         )),
     }
@@ -712,14 +712,14 @@ impl ToolResult {
         }
     }
 }
-/// The shell call's arguments; a missing `timeout_s` means the default.
+/// The shell call's arguments; a missing `timeout` means the default.
 #[derive(Debug)]
 pub struct Arguments {
     pub command: String,
     /// One sentence shown to the user instead of the command; empty when a
     /// model left it out.
     pub description: String,
-    pub timeout_s: Option<u32>,
+    pub timeout: Option<u32>,
     /// A saved output's name or number, read whole as stdin.
     pub input: Option<String>,
     /// The name the whole output is saved under, instead of being read.
@@ -735,7 +735,7 @@ pub struct McpArguments {
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
     pub description: String,
-    pub timeout_s: Option<u32>,
+    pub timeout: Option<u32>,
     pub output: Option<String>,
 }
 /// An `mcp` call in one line, for people: its server, its tool, and its
@@ -755,7 +755,7 @@ const MCP_ARGUMENTS: [&str; 6] = [
     "tool",
     "arguments",
     "description",
-    "timeout_s",
+    "timeout",
     "output",
 ];
 /// The `agent` call's arguments: what it does, and as other calls, its
@@ -777,10 +777,10 @@ pub enum AgentAction {
         input: Option<String>,
     },
     /// Wait until these children are idle, all of them when none are named,
-    /// for at most `timeout_s`; 0 reads how they stand.
+    /// for at most `timeout`; 0 reads how they stand.
     Wait {
         names: Vec<String>,
-        timeout_s: Option<u32>,
+        timeout: Option<u32>,
     },
     /// Stop the child's current turn.
     Stop { name: String },
@@ -810,7 +810,7 @@ const AGENT_ARGUMENTS: [&str; 9] = [
     "prompt",
     "input",
     "wait",
-    "timeout_s",
+    "timeout",
     "stop",
     "description",
     "output",
@@ -826,7 +826,7 @@ pub enum Tool {
 const ARGUMENTS: [&str; 6] = [
     "command",
     "description",
-    "timeout_s",
+    "timeout",
     "input",
     "output",
     "view",
@@ -931,12 +931,13 @@ impl Transcript {
     }
 }
 /// The shell tool: `text`, then what the user sees of each call and how many
-/// calls run in one reply. `timeout_s` is the default time limit, in seconds. `described` means the user reads
+/// calls run in one reply. `timeout` is the default time limit, in seconds,
+/// that a call's own `timeout` overrides. `described` means the user reads
 /// each call's one-sentence description, so it is required; otherwise the
 /// command itself is what the user sees, and the field is neither offered nor
 /// mentioned to the model. `view` is offered only with `media`, the types the
 /// model takes, and names only those.
-pub fn shell_schema(text: &str, timeout_s: u32, described: bool, media: &[Kind]) -> Value {
+pub fn shell_schema(text: &str, timeout: u32, described: bool, media: &[Kind]) -> Value {
     let seen = if described {
         "The user sees only each call's `description` and how it ended, never \
          the command or its output, so write the description for the user."
@@ -960,7 +961,7 @@ pub fn shell_schema(text: &str, timeout_s: u32, described: bool, media: &[Kind])
         "command":{"type":"string","description":command},
         "input":{"type":"string","description":input},
     });
-    shared(&mut properties, timeout_s, described);
+    shared(&mut properties, timeout, described);
     if let Some(first) = media.first() {
         let image = media.iter().find(|kind| kind.pixels());
         let (names, ext) = (media::names(media), image.unwrap_or(first).extension());
@@ -987,16 +988,16 @@ pub fn shell_schema(text: &str, timeout_s: u32, described: bool, media: &[Kind])
         "type":"object","properties":properties,"required":required,"additionalProperties":false
     }})
 }
-/// The fields shell and mcp share: `timeout_s`, `output`, and with
+/// The fields shell and mcp share: `timeout`, `output`, and with
 /// `described`, `description`.
-fn shared(properties: &mut Value, timeout_s: u32, described: bool) {
+fn shared(properties: &mut Value, timeout: u32, described: bool) {
     let output = format!(
         "Save the whole output under this name, for later calls' `input`, and \
          read only its size. For output you mean to process, not read. 1 to \
          {NAME_LIMIT} of A-Z a-z 0-9 _ . -, not only digits; a new call with the \
          same name replaces it."
     );
-    properties["timeout_s"] = json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("Time limit in seconds. Leave out for {timeout_s}.")});
+    properties["timeout"] = json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("How long the call may run, in seconds. Leave out for {timeout}.")});
     properties["output"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":output});
     if described {
         properties["description"] = json!({"type":"string","maxLength":DESCRIPTION_LIMIT,"description":"One short sentence, shown to the user in place of the command: what this one step does and why, as dense and specific as possible."});
@@ -1004,7 +1005,7 @@ fn shared(properties: &mut Value, timeout_s: u32, described: bool) {
 }
 /// The `mcp` tool: `text`, then the MCP `servers` the profile names; with
 /// none, it says so, for a conversation that already called it.
-pub fn mcp_schema(text: &str, servers: &[&str], timeout_s: u32, described: bool) -> Value {
+pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32, described: bool) -> Value {
     let servers = match servers {
         [] => "No server is available now.".into(),
         servers => format!("Servers: {}.", servers.join(", ")),
@@ -1015,7 +1016,7 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout_s: u32, described: bool)
         "tool":{"type":"string","description":"A tool's name, from the list."},
         "arguments":{"type":"object","description":"The tool's arguments, as its input schema says; {} for none."},
     });
-    shared(&mut properties, timeout_s, described);
+    shared(&mut properties, timeout, described);
     let required = if described {
         json!(["server", "description"])
     } else {
@@ -1045,7 +1046,7 @@ pub fn agent_schema(text: &str, profiles: &[String], cap: u32, described: bool) 
         "stop":{"type":"boolean","description":"true stops the named child's current turn."},
     });
     shared(&mut properties, 0, described);
-    properties["timeout_s"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With wait, seconds to wait at most; 0 reads how each child stands without waiting. Leave out to wait until they are idle."});
+    properties["timeout"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With wait, how many seconds to wait at most; 0 reads how each child stands without waiting. Leave out to wait until they are idle."});
     let required = if described {
         json!(["description"])
     } else {
@@ -1080,13 +1081,13 @@ mod tests {
     #[test]
     fn the_arguments_are_the_command_and_an_optional_timeout() {
         let args = |arguments: &str| Call::shell("c".into(), arguments.into()).arguments(false);
-        let args = |arguments: &str| args(arguments).map(|a| (a.command, a.timeout_s));
+        let args = |arguments: &str| args(arguments).map(|a| (a.command, a.timeout));
         assert_eq!(
-            args(r#"{"command":"ls","timeout_s":null}"#),
+            args(r#"{"command":"ls","timeout":null}"#),
             Ok(("ls".into(), None))
         );
         assert_eq!(
-            args(r#"{"command":"ls","timeout_s":30.0}"#),
+            args(r#"{"command":"ls","timeout":30.0}"#),
             Ok(("ls".into(), Some(30)))
         );
         let long = format!(r#"{{"command":"{}"}}"#, "a".repeat(COMMAND_LIMIT));
@@ -1095,7 +1096,7 @@ mod tests {
             (r#"{}"#, "command is missing: give shell code as one string"),
             (
                 r#"{"cwd":"."}"#,
-                r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout_s", "input", "output"]"#,
+                r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout", "input", "output"]"#,
             ),
             (
                 r#"{"command":["ls","-la"]}"#,
@@ -1106,20 +1107,20 @@ mod tests {
                 "command must be 1 to 61440 bytes, without NUL",
             ),
             (
-                r#"{"command":"ls","timeout_s":"60s"}"#,
-                r#"timeout_s must be a whole number from 1 to 1800, not "60s""#,
+                r#"{"command":"ls","timeout":"60s"}"#,
+                r#"timeout must be a whole number from 1 to 1800, not "60s""#,
             ),
             (
-                r#"{"command":"ls","timeout_s":0}"#,
-                "timeout_s must be a whole number from 1 to 1800, not 0",
+                r#"{"command":"ls","timeout":0}"#,
+                "timeout must be a whole number from 1 to 1800, not 0",
             ),
             (
-                r#"{"command":"ls","timeout_s":1801}"#,
-                "timeout_s must be a whole number from 1 to 1800, not 1801",
+                r#"{"command":"ls","timeout":1801}"#,
+                "timeout must be a whole number from 1 to 1800, not 1801",
             ),
             (
                 r#"{"command":"ls","dir":"."}"#,
-                r#"unknown argument "dir"; the arguments are ["command", "description", "timeout_s", "input", "output"]"#,
+                r#"unknown argument "dir"; the arguments are ["command", "description", "timeout", "input", "output"]"#,
             ),
         ] {
             assert_eq!(args(arguments).unwrap_err(), error, "{arguments}");
@@ -1191,11 +1192,11 @@ mod tests {
         );
         assert_eq!(
             viewed(r#"{"command":"ls","cwd":"."}"#).unwrap_err(),
-            r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout_s", "input", "output", "view"]"#
+            r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout", "input", "output", "view"]"#
         );
         assert_eq!(
             args(r#"{"command":"cat a.png","view":true}"#, false).unwrap_err(),
-            r#"unknown argument "view"; the arguments are ["command", "description", "timeout_s", "input", "output"]"#
+            r#"unknown argument "view"; the arguments are ["command", "description", "timeout", "input", "output"]"#
         );
         let schema = shell_schema(SHELL, 60, false, &[Kind::Jpeg, Kind::Webp]);
         let view = schema["parameters"]["properties"]["view"]["description"]
@@ -1235,13 +1236,13 @@ mod tests {
                 "rev-1 (cheap): look".into()
             )
         );
-        let wait = agent(r#"{"wait":["a","b"],"timeout_s":0,"output":"w"}"#).unwrap();
+        let wait = agent(r#"{"wait":["a","b"],"timeout":0,"output":"w"}"#).unwrap();
         assert_eq!(
             wait,
             (
                 AgentAction::Wait {
                     names: vec!["a".into(), "b".into()],
-                    timeout_s: Some(0)
+                    timeout: Some(0)
                 },
                 "wait for a, b".into()
             )
@@ -1270,13 +1271,13 @@ mod tests {
                 "wait must be an array of children's names, [] for all, not a string",
             ),
             (
-                r#"{"wait":[],"timeout_s":1801}"#,
-                "timeout_s must be a whole number from 0 to 1800, not 1801",
+                r#"{"wait":[],"timeout":1801}"#,
+                "timeout must be a whole number from 0 to 1800, not 1801",
             ),
             (r#"{"name":"a","stop":false}"#, "stop must be true"),
             (
-                r#"{"name":"a","prompt":"x","timeout_s":5}"#,
-                "prompt and timeout_s do not go together",
+                r#"{"name":"a","prompt":"x","timeout":5}"#,
+                "prompt and timeout do not go together",
             ),
             (
                 r#"{"name":"a","prompt":""}"#,
@@ -1296,7 +1297,7 @@ mod tests {
             "Start. Profiles: cheap, strong. At most 4 children run at once."
         );
         assert_eq!(
-            schema["parameters"]["properties"]["timeout_s"]["minimum"],
+            schema["parameters"]["properties"]["timeout"]["minimum"],
             0
         );
         assert_eq!(schema["parameters"]["required"], json!([]));
@@ -1319,7 +1320,7 @@ mod tests {
             "git log.v2"
         );
         assert_eq!(
-            mcp(r#"{"server":"git","tool":"log","arguments":{"n":1},"timeout_s":5,"output":"l"}"#)
+            mcp(r#"{"server":"git","tool":"log","arguments":{"n":1},"timeout":5,"output":"l"}"#)
                 .unwrap(),
             r#"git log {"n":1}"#
         );
@@ -1344,11 +1345,11 @@ mod tests {
             ),
             (
                 r#"{"server":"git","command":"ls"}"#,
-                r#"unknown argument "command"; the arguments are ["server", "tool", "arguments", "description", "timeout_s", "output"]"#,
+                r#"unknown argument "command"; the arguments are ["server", "tool", "arguments", "description", "timeout", "output"]"#,
             ),
             (
-                r#"{"server":"git","timeout_s":0}"#,
-                "timeout_s must be a whole number from 1 to 1800, not 0",
+                r#"{"server":"git","timeout":0}"#,
+                "timeout must be a whole number from 1 to 1800, not 0",
             ),
         ] {
             assert_eq!(mcp(arguments), Err(why.into()), "{arguments}");

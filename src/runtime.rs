@@ -86,7 +86,7 @@ impl Question {
                     format!(
                         "environment {environment} · cwd {} · timeout {}s{input}{}",
                         call.cwd.display(),
-                        call.timeout_s,
+                        call.timeout,
                         if call.view {
                             " · view: stdout goes to the model as a file"
                         } else {
@@ -112,7 +112,7 @@ impl Question {
                     text,
                     format!(
                         "MCP server {}: {words} · timeout {}s",
-                        call.server, call.timeout_s
+                        call.server, call.timeout
                     ),
                 )
             }
@@ -1015,7 +1015,7 @@ mod tests {
                 program: "/bin/sh".into(),
                 args: vec!["-c".into()],
             },
-            timeout_s: 3,
+            timeout: 3,
             view: true,
             input: Some(Input {
                 name: "saved".into(),
