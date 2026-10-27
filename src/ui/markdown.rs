@@ -1,26 +1,35 @@
 //! Markdown in the transcript: the markers come out and their text takes a
 //! style, so a copied reply reads as the model wrote it. A fence keeps its
 //! own rows, backticks and tag one to one, with its content as written. A
-//! table's rows are buffered and aligned, a list keeps its marker in the
-//! accent, a quote is indented, a rule is one row, and a setext underline
-//! turns the row above it into a heading. Three things are kept or added: a
-//! heading keeps its `#`s so its level shows, a link keeps its URL after the
-//! text that names it, and that URL is set clickable where the terminal takes
-//! OSC 8. A row is still one string, for the terminal to wrap and re-wrap.
-use super::line::{Line, Style};
-use super::width::columns;
+//! table's rows are buffered and laid out in a box, a cell wraps inside its
+//! column rather than the row breaking across the table, and a rule parts
+//! each row from the next. A list keeps its marker in the accent, a quote is
+//! indented, a rule is one row, and a setext underline turns the row above it
+//! into a heading. Three things are kept or added: a heading keeps its `#`s
+//! so its level shows, a link keeps its URL after the text that names it, and
+//! that URL is set clickable where the terminal takes OSC 8. A row is still
+//! one string, for the terminal to wrap and re-wrap.
+use super::line::{Line, Style, safe};
+use super::width::{char_columns, columns};
 use std::ops::Range;
 
-/// The column a table is laid out for and a rule is drawn to. Wider and a row
-/// wraps, which takes a table's alignment with it.
-const WIDE: usize = 80;
 /// A table holds at most this many rows and this many bytes, so a stray pipe
 /// cannot hold the rest of a reply back for long.
 const TABLE_ROWS: usize = 200;
 const TABLE_KEPT: usize = 64 * 1024;
 /// The narrowest a table's column is squeezed to before its rows show as they
-/// were written.
+/// were written; a cell wider than its column wraps, so nothing is lost.
 const CELL: usize = 3;
+/// A table's box: the pipe down its sides and between its cells, the dash of
+/// its rules, and the left, crossing and right characters of each rule.
+const PIPE: char = '\u{2502}';
+const DASH: char = '\u{2500}';
+/// `┌ ┬ ┐`, the rule above the first row.
+const TOP: (char, char, char) = ('\u{250c}', '\u{252c}', '\u{2510}');
+/// `├ ┼ ┤`, a rule between two rows.
+const MIDDLE: (char, char, char) = ('\u{251c}', '\u{253c}', '\u{2524}');
+/// `└ ┴ ┘`, the rule under the last row.
+const BOTTOM: (char, char, char) = ('\u{2514}', '\u{2534}', '\u{2518}');
 
 /// The block a row opened, or the one still open: a fence holds the tag it
 /// opened with, and a table is open while its rows wait to be aligned. The
@@ -50,6 +59,9 @@ pub struct Blocks {
     pending: Option<Line>,
     /// The row before this one was blank: an indented row after it is code.
     blank: bool,
+    /// The columns the last row was pushed for, which is the width a table's
+    /// own rows are laid out in.
+    width: usize,
 }
 
 impl Blocks {
@@ -57,7 +69,8 @@ impl Blocks {
     /// is open, one for most rows, and one per table row when the table ends.
     /// The last text row stays pending, so an underline can turn it into a
     /// heading; `pending` and `flush` cover it.
-    pub fn push(&mut self, text: &str, style: Style) -> Vec<Line> {
+    pub fn push(&mut self, text: &str, style: Style, width: usize) -> Vec<Line> {
+        self.width = width;
         let mut rows = Vec::new();
         if text.trim().is_empty() {
             // A blank row ends a table and a paragraph, and never a fence.
@@ -117,7 +130,7 @@ impl Blocks {
         }
         if rule(text) {
             rows.extend(self.pending.take());
-            rows.push(Line::raw(Style::Accent, "\u{2500}".repeat(WIDE)));
+            rows.push(Line::raw(Style::Accent, "\u{2500}".repeat(width.max(1))));
             self.block = Block::Text;
             self.blank = false;
             return rows;
@@ -199,7 +212,7 @@ impl Blocks {
         if !self.table.is_empty() {
             let rows_written = std::mem::take(&mut self.table);
             self.kept = 0;
-            rows.extend(table(&rows_written));
+            rows.extend(table(&rows_written, self.width));
         }
         rows.extend(self.pending.take());
         if matches!(self.block, Block::Table) {
@@ -274,11 +287,13 @@ fn quote(text: &str) -> Option<&str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
-/// A table's rows, aligned: the delimiter row is consumed, each column is as
-/// wide as its widest cell, and the header is bold. A table too wide for
-/// `WIDE` is squeezed to `CELL` a column, and one still too wide shows as it
-/// was written.
-fn table(rows: &[String]) -> Vec<Line> {
+/// A table's rows, laid out in columns: the delimiter row is consumed, each
+/// column is as wide as its widest cell, the header is bold, a rule sets every
+/// row apart from the next, and a row shorter than the rows beside it is
+/// padded. A cell wider than its column wraps inside it, so no text is
+/// dropped. The table is squeezed to `width` columns; one with more columns
+/// than `width` can hold shows as it was written.
+fn table(rows: &[String], width: usize) -> Vec<Line> {
     let cells: Vec<Vec<String>> = rows.iter().map(|row| cells(row)).collect();
     let delimiter = cells.len() > 1 && cells[1].iter().all(|cell| dashed(cell));
     let body: Vec<&Vec<String>> = (cells.iter().enumerate())
@@ -294,7 +309,7 @@ fn table(rows: &[String]) -> Vec<Line> {
     }
     // The pipes at each end, and the ` | ` between the columns.
     let total = |widths: &[usize]| 4 + widths.iter().sum::<usize>() + 3 * count.saturating_sub(1);
-    while total(&widths) > WIDE && widths.iter().any(|width| *width > CELL) {
+    while total(&widths) > width && widths.iter().any(|width| *width > CELL) {
         let widest = widths
             .iter()
             .enumerate()
@@ -303,34 +318,144 @@ fn table(rows: &[String]) -> Vec<Line> {
             .unwrap_or(0);
         widths[widest] -= 1;
     }
-    if total(&widths) > WIDE {
+    if total(&widths) > width {
         return (rows.iter())
-            .map(|row| Line::raw(Style::Plain, row.clone()))
+            .map(|row| Line::new(Style::Plain, row))
             .collect();
     }
-    let mut out = Vec::with_capacity(body.len());
+    if body.is_empty() {
+        return Vec::new();
+    }
+    // The box closes on every side, so a table reads as one block even when a
+    // row inside it wraps.
+    let mut out = Vec::with_capacity(body.len() + 2);
+    out.push(edge(&widths, TOP));
     for (index, row) in body.iter().enumerate() {
         let style = match (delimiter, index) {
             (true, 0) => Style::Bold,
             _ => Style::Plain,
         };
-        let mut line = Line::raw(Style::Plain, "| ".to_owned());
-        for (column, width) in widths.iter().enumerate() {
-            if column > 0 {
-                line.0.push((Style::Plain, " | ".to_owned()));
+        // Each cell's own rows, wrapped to its column: the tallest one sets
+        // the row's height and the others are padded, so the pipes line up
+        // through every row the cell takes.
+        let folded: Vec<Vec<Line>> = (widths.iter().enumerate())
+            .map(|(column, width)| {
+                let cell = row.get(column).map(String::as_str).unwrap_or("");
+                wrap_cell(&spans(&safe(cell), style), *width)
+            })
+            .collect();
+        let height = folded.iter().map(Vec::len).max().unwrap_or(1);
+        for at in 0..height {
+            let mut line = Line::raw(Style::Plain, format!("{PIPE} "));
+            for (column, width) in widths.iter().enumerate() {
+                if column > 0 {
+                    line.0.push((Style::Plain, format!(" {PIPE} ")));
+                }
+                let held = folded[column].get(at);
+                let shown = held.map(|cell| columns(&cell.text())).unwrap_or(0);
+                if let Some(cell) = held {
+                    line.0.extend(cell.0.iter().cloned());
+                }
+                if shown < *width {
+                    line.0.push((style, " ".repeat(width - shown)));
+                }
             }
-            let cell = row.get(column).map(String::as_str).unwrap_or("");
-            let cell = spans(cell, style).clip(*width);
-            let shown = columns(&cell.text());
-            line.0.extend(cell.0);
-            if shown < *width {
-                line.0.push((style, " ".repeat(width - shown)));
-            }
+            line.0.push((Style::Plain, format!(" {PIPE}")));
+            out.push(line);
         }
-        line.0.push((Style::Plain, " |".to_owned()));
-        out.push(line);
+        // A row that wraps takes several rows of the screen, so the rule
+        // after it is what tells its last row from the next row's first.
+        let kind = if index + 1 < body.len() {
+            MIDDLE
+        } else {
+            BOTTOM
+        };
+        out.push(edge(&widths, kind));
     }
     out
+}
+
+/// One rule of a table's box: each column as wide as it is, and `left`,
+/// `cross` and `right` at its ends and between the columns, so the box's own
+/// pipes line up through it.
+fn edge(widths: &[usize], (left, cross, right): (char, char, char)) -> Line {
+    let mut rule = String::new();
+    rule.push(left);
+    for (column, width) in widths.iter().enumerate() {
+        if column > 0 {
+            rule.push(cross);
+        }
+        rule.push_str(&DASH.to_string().repeat(width + 2));
+    }
+    rule.push(right);
+    Line::raw(Style::Plain, rule)
+}
+
+/// The rows a cell's spans take in `width` columns: a row ends after the last
+/// space that fits, and a word longer than the row is cut where the row fills,
+/// so the cell's text is all kept and the column never opens.
+fn wrap_cell(cell: &Line, width: usize) -> Vec<Line> {
+    let width = width.max(1);
+    // The cell as words, each with the styles it keeps, and each space a word
+    // of its own so a break can drop it.
+    let mut words: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut word: Vec<(char, Style)> = Vec::new();
+    for (style, text) in &cell.0 {
+        for ch in text.chars() {
+            match ch {
+                ' ' => {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    words.push(vec![(ch, *style)]);
+                }
+                _ => word.push((ch, *style)),
+            }
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    let mut rows: Vec<Vec<(char, Style)>> = vec![Vec::new()];
+    let mut used = 0;
+    for word in words {
+        let cells: usize = word.iter().map(|(ch, _)| char_columns(*ch)).sum();
+        let space = word.len() == 1 && word[0].0 == ' ';
+        if used > 0 {
+            if used + cells <= width {
+                rows.last_mut().unwrap().extend(word);
+                used += cells;
+                continue;
+            }
+            // The word starts the next row, and the space it broke at goes.
+            rows.push(Vec::new());
+            used = 0;
+            if space {
+                continue;
+            }
+        } else if space {
+            continue;
+        }
+        // A word wider than its column is cut where the row fills.
+        for (ch, style) in word {
+            let cells = char_columns(ch);
+            if used + cells > width && used > 0 {
+                rows.push(Vec::new());
+                used = 0;
+            }
+            rows.last_mut().unwrap().push((ch, style));
+            used += cells;
+        }
+    }
+    (rows.into_iter())
+        .map(|row| {
+            let mut line = Line(Vec::new());
+            for (ch, style) in row {
+                push(&mut line, style, ch.to_string());
+            }
+            line
+        })
+        .collect()
 }
 
 /// The cells of a table row: the pipes at its ends go, and the ones between
@@ -608,13 +733,21 @@ fn push(line: &mut Line, style: Style, text: String) {
 mod tests {
     use super::*;
 
+    /// The width a block is laid out for here: a table's columns, and a rule.
+    const WIDE: usize = 80;
+
     /// Every row a text of several rows becomes, block state and all, with
     /// the row the parser holds back flushed.
     fn all(text: &str) -> Vec<Line> {
+        all_at(text, WIDE)
+    }
+
+    /// `all`, for a screen `width` columns wide.
+    fn all_at(text: &str, width: usize) -> Vec<Line> {
         let mut blocks = Blocks::default();
         let mut rows = Vec::new();
         for line in text.split('\n') {
-            rows.extend(blocks.push(line, Style::Plain));
+            rows.extend(blocks.push(line, Style::Plain, width));
         }
         rows.extend(blocks.flush());
         rows
@@ -791,21 +924,21 @@ mod tests {
         let mut blocks = Blocks::default();
         // The opening row keeps the tag the model wrote, in the accent.
         assert_eq!(
-            blocks.push("```json", Style::Plain),
+            blocks.push("```json", Style::Plain, WIDE),
             [Line::raw(Style::Accent, "```json".into())]
         );
         // Its content is shown as written, unparsed, in the secondary color.
         assert_eq!(
-            blocks.push("let x = **raw**; `y`", Style::Plain),
+            blocks.push("let x = **raw**; `y`", Style::Plain, WIDE),
             [Line::raw(Style::Secondary, "let x = **raw**; `y`".into())]
         );
         assert_eq!(
-            blocks.push("```", Style::Plain),
+            blocks.push("```", Style::Plain, WIDE),
             [Line::raw(Style::Accent, "```".into())]
         );
         // The fence holds nothing after its closing row.
         assert!(blocks.pending().is_none());
-        assert_eq!(blocks.push("plain **text**", Style::Plain), []);
+        assert_eq!(blocks.push("plain **text**", Style::Plain, WIDE), []);
         assert_eq!(
             blocks.flush(),
             [Line::raw(Style::Plain, "plain ".into()).and(Style::Bold, "text".into())]
@@ -815,12 +948,12 @@ mod tests {
     #[test]
     fn a_fence_left_open_ends_with_the_text_block() {
         let mut blocks = Blocks::default();
-        blocks.push("```", Style::Plain);
-        blocks.push("still code", Style::Plain);
+        blocks.push("```", Style::Plain, WIDE);
+        blocks.push("still code", Style::Plain, WIDE);
         assert!(blocks.flush().is_empty(), "nothing is added for a fence");
         // The next block starts as text, not code.
         assert_eq!(
-            blocks.push("plain", Style::Plain),
+            blocks.push("plain", Style::Plain, WIDE),
             [],
             "text waits for the row that would head it"
         );
@@ -878,29 +1011,188 @@ mod tests {
         assert_eq!(texts(&all("one\ntwo\n===")), ["one", "two"]);
     }
 
-    #[test]
-    fn a_table_aligns_its_columns_and_consumes_the_delimiter_row() {
-        let rows = all("| a | bbbb |\n|---|:---:|\n| cc | d |");
-        assert_eq!(texts(&rows), ["| a  | bbbb |", "| cc | d    |"]);
-        // The header is bold, and the pipes stay plain.
-        assert_eq!(rows[0].0[0], (Style::Plain, "| ".into()));
-        assert!(rows[0].0.contains(&(Style::Bold, "a".into())));
-        assert!(rows[1].0.contains(&(Style::Plain, "cc".into())));
+    /// The cells of a laid-out table row, cut at the pipes it keeps.
+    fn row_cells(row: &str) -> Vec<String> {
+        row.trim_matches(PIPE)
+            .split(PIPE)
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    }
+
+    /// Whether `ch` is one of the box's own vertical marks, at a side or a
+    /// crossing.
+    fn vertical(ch: char) -> bool {
+        matches!(
+            ch,
+            PIPE | '\u{250c}'
+                | '\u{252c}'
+                | '\u{2510}'
+                | '\u{251c}'
+                | '\u{253c}'
+                | '\u{2524}'
+                | '\u{2514}'
+                | '\u{2534}'
+                | '\u{2518}'
+        )
+    }
+
+    /// Whether `row` is one of the box's rules: only its marks and dashes.
+    fn is_rule(row: &str) -> bool {
+        row.chars().all(|ch| vertical(ch) || ch == DASH)
+    }
+
+    /// The screen columns the box's vertical marks of a laid-out row stand in.
+    /// Every row of one table, rules included, gives the same list.
+    fn marks(row: &str) -> Vec<usize> {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for ch in row.chars() {
+            if vertical(ch) {
+                out.push(at);
+            }
+            at += char_columns(ch);
+        }
+        out
     }
 
     #[test]
-    fn a_table_too_wide_is_squeezed_and_one_that_cannot_be_shows_as_written() {
-        // Twenty columns cannot be squeezed into `WIDE`, so the rows are as
+    fn a_table_aligns_its_columns_and_consumes_the_delimiter_row() {
+        let rows = all("| a | bbbb |\n|---|:---:|\n| cc | d |");
+        // The box, the bold header, the rule under it, then the body.
+        assert_eq!(
+            texts(&rows),
+            [
+                "┌────┬──────┐",
+                "│ a  │ bbbb │",
+                "├────┼──────┤",
+                "│ cc │ d    │",
+                "└────┴──────┘",
+            ]
+        );
+        // The header is bold, and the box itself stays plain.
+        assert_eq!(rows[0].0, [(Style::Plain, "┌────┬──────┐".into())]);
+        assert!(rows[1].0.contains(&(Style::Bold, "a".into())));
+        assert_eq!(rows[2].0, [(Style::Plain, "├────┼──────┤".into())]);
+        assert!(rows[3].0.contains(&(Style::Plain, "cc".into())));
+        // A block of pipes with no delimiter row is still laid out in the
+        // box, but its first row is no header: none of it is bold.
+        assert_eq!(
+            texts(&all("| a | b |\n| c | d |")),
+            [
+                "┌───┬───┐",
+                "│ a │ b │",
+                "├───┼───┤",
+                "│ c │ d │",
+                "└───┴───┘",
+            ]
+        );
+        assert!(
+            all("| a | b |\n| c | d |")[1]
+                .0
+                .iter()
+                .all(|(style, _)| *style == Style::Plain),
+            "no header, so nothing is bold"
+        );
+    }
+
+    #[test]
+    fn a_rule_sets_every_table_row_apart_from_the_next() {
+        // Three rows, so two rules inside the box: the header's, and the one
+        // between the two body rows.
+        let rows = all("| a | b |\n|---|---|\n| c | d |\n| e | f |");
+        assert_eq!(
+            texts(&rows),
+            [
+                "┌───┬───┐",
+                "│ a │ b │",
+                "├───┼───┤",
+                "│ c │ d │",
+                "├───┼───┤",
+                "│ e │ f │",
+                "└───┴───┘",
+            ]
+        );
+        // The rule is plain and as wide as the rows it parts.
+        assert_eq!(rows[4].0, [(Style::Plain, "├───┼───┤".into())]);
+        // A row that wraps is parted from the next after its last row, not
+        // between the rows it takes.
+        let rows = all_at("| a | b |\n|---|---|\n| c | one two three |\n| d | e |", 14);
+        let shown = texts(&rows);
+        // The top, the header, the rule under it, the three rows the wrapped
+        // row takes, the rule after them, the last row, and the bottom.
+        assert_eq!(shown.len(), 9, "{shown:?}");
+        assert_eq!(
+            shown.iter().filter(|row| is_rule(row)).count(),
+            4,
+            "{shown:?}"
+        );
+        assert_eq!(row_cells(&shown[4]), ["", "two"]);
+    }
+
+    #[test]
+    fn a_cell_wider_than_its_column_wraps_inside_it_and_keeps_every_word() {
+        let rows = all_at("| a | b |\n|---|---|\n| c | one two three four |", 20);
+        let shown = texts(&rows);
+        // Every row is the same width, with its pipes in the same columns.
+        assert!(
+            shown.iter().all(|row| columns(row) == columns(&shown[0])),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().all(|row| marks(row) == marks(&shown[0])),
+            "{shown:?}"
+        );
+        assert!(columns(&shown[0]) <= 20, "{shown:?}");
+        // The top, the header, the rule, the rows the one body row takes, and
+        // the bottom: the cell's words in order, none of them cut.
+        assert_eq!(row_cells(&shown[1]), ["a", "b"]);
+        assert!(
+            is_rule(&shown[2]) && shown[2].contains('\u{253c}'),
+            "{shown:?}"
+        );
+        let body: Vec<String> = (shown[3..shown.len() - 1].iter())
+            .map(|row| row_cells(row)[1].clone())
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        assert_eq!(body.join(" "), "one two three four");
+        assert_eq!(row_cells(&shown[3])[0], "c");
+    }
+
+    #[test]
+    fn a_table_is_squeezed_to_the_width_it_is_given() {
+        // A table that fits as written is not squeezed at all.
+        let rows = all_at("| a | b |\n|---|---|\n| cc | d |", 40);
+        assert_eq!(row_cells(&texts(&rows)[1]), ["a", "b"]);
+        assert_eq!(texts(&rows)[1], "│ a  │ b │");
+        // A narrower screen keeps the rows inside it, wrapping the cells.
+        let long = "y".repeat(200);
+        let rows = all_at(&format!("| a | b |\n|-|-|\n| short | {long} |"), 40);
+        let shown = texts(&rows);
+        assert!(shown.iter().all(|row| columns(row) <= 40), "{shown:?}");
+        assert_eq!(
+            shown.iter().filter(|row| row.contains('y')).count(),
+            8,
+            "{shown:?}"
+        );
+        assert_eq!(
+            shown
+                .iter()
+                .map(|row| row.matches('y').count())
+                .sum::<usize>(),
+            200,
+            "no cell text goes"
+        );
+        assert!(shown[3].starts_with("│ short │ yyy"), "{shown:?}");
+        // Twenty columns leave no room for a cell at all, so the rows show as
         // they were written.
         let wide = format!("|{}", " x |".repeat(20));
-        assert_eq!(texts(&all(&wide)), [wide.clone()]);
-        // One that fits after squeezing clips its widest cell to its column.
-        let long = "y".repeat(200);
-        let rows = all(&format!("| a | b |\n|-|-|\n| short | {long} |"));
-        let shown = texts(&rows);
-        assert_eq!(shown.len(), 2);
-        assert!(shown.iter().all(|row| columns(row) <= WIDE), "{shown:?}");
-        assert!(shown[1].starts_with("| short | yyy"), "{shown:?}");
+        assert_eq!(texts(&all(&wide)), [wide.as_str()]);
+    }
+
+    #[test]
+    fn a_rule_is_as_wide_as_the_screen_it_is_drawn_on() {
+        assert_eq!(all_at("---", 20)[0].text(), "─".repeat(20));
+        assert_eq!(all_at("---", 20)[0].0, [(Style::Accent, "─".repeat(20))]);
     }
 
     #[test]
