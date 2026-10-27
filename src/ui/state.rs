@@ -161,7 +161,9 @@ fn answers(row: &Line) -> Vec<Hit> {
     hits
 }
 
-/// Only observed model requests show a phase; a busy turn alone does not.
+/// Only observed model requests show a phase; a busy turn alone does not. A
+/// call the request made names it `tooling`, or `agenting` while one of them
+/// waits on a child.
 #[derive(Clone, Copy)]
 enum ModelActivity {
     Requested,
@@ -1292,17 +1294,23 @@ impl State {
             parts.remove(drop);
         }
     }
-    /// A request's observed phase, never a stand-in for tool or turn
-    /// activity: the spinner, the word, and the elapsed time, for the top
-    /// rule. Nothing while a call waits for its answer.
+    /// A request's observed phase, never a stand-in for a busy turn: a call
+    /// the request made names it `tooling`, or `agenting` while one of them
+    /// waits on a child, and the top rule carries it.
     fn phase(&self) -> Option<String> {
         // A turn another view started: this view knows it runs, not what its
         // model is doing, and times it from the record's own clock.
-        let activity = match (self.model_activity, self.following) {
-            (Some(ModelActivity::Requested), _) => "requested",
-            (Some(ModelActivity::Generating), _) => "generating",
-            (None, true) => self.working(),
-            (None, false) => return None,
+        let activity = if self.calls.iter().any(|call| call.tool == "agent") {
+            "agenting"
+        } else if !self.calls.is_empty() {
+            "tooling"
+        } else {
+            match (self.model_activity, self.following) {
+                (Some(ModelActivity::Requested), _) => "requested",
+                (Some(ModelActivity::Generating), _) => "generating",
+                (None, true) => self.working(),
+                (None, false) => return None,
+            }
         };
         let elapsed = self.since.map(|since| self.clock.since(since));
         let spinner = self.spinner()?;
@@ -1817,7 +1825,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::{
-        conversation::{Call as ToolCall, ToolResult},
+        conversation::{Call as ToolCall, Function, ToolResult},
         executor::ShellCall,
         session::Attempt,
         ui::prompt::INPUT_LIMIT,
@@ -3000,17 +3008,15 @@ mod tests {
     }
 
     #[test]
-    fn model_activity_is_hidden_while_only_calls_run() {
+    fn a_running_call_keeps_the_row_and_names_its_tool() {
         let mut ui = state();
         ui.width = 60;
         begin(&mut ui);
         ui.since = Some(ui.clock.now());
         ui.update(Event::Requested);
         ui.update(Event::Generating);
-        ui.update(Event::Reasoning {
-            content: "which file?".into(),
-            elapsed_ms: 0,
-        });
+        // The attempt record ends the model's phase before its calls arrive.
+        attempt(&mut ui, Attempt::default());
         let mut reply = Message::text(Role::Assistant, String::new());
         reply.tool_calls.push(ToolCall::shell(
             "one".into(),
@@ -3020,6 +3026,51 @@ mod tests {
         let rows = texts(&ui.tail());
         assert!(rows.iter().any(|row| row == "⢄ list  0s"), "{rows:?}");
         assert!(!rows.iter().any(|row| row.contains("thinking")), "{rows:?}");
+        assert!(ui.phase().unwrap().contains("tooling"), "{:?}", ui.phase());
+        say(
+            &mut ui,
+            Message::tool(
+                "one".into(),
+                ToolResult::new(crate::conversation::Status::Exited),
+                String::new(),
+            ),
+        );
+        assert!(ui.phase().is_none(), "the batch's last result ends the row");
+    }
+
+    #[test]
+    fn a_child_call_reads_agenting_over_any_other_call() {
+        let mut ui = state();
+        ui.width = 60;
+        begin(&mut ui);
+        ui.since = Some(ui.clock.now());
+        ui.update(Event::Requested);
+        ui.update(Event::Generating);
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"ls","description":"list"}"#.into(),
+        ));
+        reply.tool_calls.push(ToolCall {
+            id: "two".into(),
+            function: Function {
+                name: "agent".into(),
+                arguments: r#"{"wait":["kid"]}"#.into(),
+            },
+            ..ToolCall::default()
+        });
+        say(&mut ui, reply);
+        assert!(ui.phase().unwrap().contains("agenting"), "{:?}", ui.phase());
+        // The child's result leaves the shell call, which names itself.
+        say(
+            &mut ui,
+            Message::tool(
+                "two".into(),
+                ToolResult::new(crate::conversation::Status::Exited),
+                String::new(),
+            ),
+        );
+        assert!(ui.phase().unwrap().contains("tooling"), "{:?}", ui.phase());
     }
 
     #[test]
@@ -3145,7 +3196,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_only_generation_ends_before_tools_and_retry_backoff() {
+    fn tool_only_generation_turns_into_tooling_and_never_survives_a_retry() {
         let mut ui = state();
         begin(&mut ui);
         ui.update(Event::Requested);
@@ -3159,7 +3210,7 @@ mod tests {
             r#"{"command":"ls","description":"list"}"#.into(),
         ));
         say(&mut ui, reply);
-        assert!(ui.phase().is_none());
+        assert!(ui.phase().unwrap().contains("tooling"));
         assert!(texts(&ui.tail()).iter().any(|row| row == "⢄ list  0s"));
         say(
             &mut ui,
@@ -3169,10 +3220,7 @@ mod tests {
                 String::new(),
             ),
         );
-        assert!(
-            ui.phase().is_none(),
-            "tool completion is not request submission"
-        );
+        assert!(ui.phase().is_none(), "the batch's last result ends the row");
         ui.update(Event::Requested);
         assert!(ui.phase().unwrap().contains("requested"));
         attempt(

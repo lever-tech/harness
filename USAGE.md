@@ -207,12 +207,13 @@ Unmatched markers, `snake_case` and images stay as written.
 Its output stays in `tool-N.bin` in the session directory. A model request
 shows `requested` in the top rule until its first text, reasoning, or
 tool-argument output arrives, then `generating` through the rest of the
-stream, with the turn's elapsed time; `ctrl-c cancels` sits on the status line
-while a turn runs. The phase is absent during tool runs, approval waits, retry
-delays, and local cancellation. Hidden provider reasoning without streamed
-output leaves it at `requested`. A busy turn recovered from the log alone
-shows no model phase until a request event arrives.
-
+stream, with the turn's elapsed time. A call the request made names the phase
+instead: `tooling` while it runs, and `agenting` while one of the calls waits
+on a child, in the accent like the word it replaces. `ctrl-c cancels` sits on
+the status line while a turn runs. The phase is absent during approval waits,
+retry delays, and local cancellation. Hidden provider reasoning without
+streamed output leaves it at `requested`. A busy turn recovered from the log
+alone shows no model phase until a request event arrives.
 Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
 show once they end; a finished call joins the transcript as a secondary row.
 Thinking itself is never shown; Ctrl-G shows it in the editor.
