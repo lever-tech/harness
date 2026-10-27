@@ -50,8 +50,9 @@
   inline metadata, left to the terminal to wrap without hanging indents or
   spacing of their own; a user message is set apart by one
   blank line; a running call shows a spinner in place of `$`. Model activity
-  shows only `requested` before the first output and `generating` afterward,
-  never while tools run or a retry waits. Thinking itself is never shown.
+  shows only `requested` before the first output, `generating` afterward,
+  `tooling` while the calls it made run, and `agenting` while one of them
+  waits on a child, never during a retry. Thinking itself is never shown.
 - The terminal UI takes the alternate screen and writes every row of it each
   frame, so nothing reaches the terminal's own scrollback and a row the
   conversation drops leaves the screen with it. The banner is the transcript's
