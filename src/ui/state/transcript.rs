@@ -24,7 +24,7 @@ impl State {
     }
     pub(super) fn line(&mut self, text: String) {
         let blank = text.trim().is_empty();
-        let rows = self.blocks.push(&text, self.stream_style);
+        let rows = self.blocks.push(&text, self.stream_style, self.limit());
         for line in rows {
             self.text_row(line);
         }
