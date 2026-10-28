@@ -84,6 +84,11 @@ fn main() {
                     say(1, b"null\n");
                 }
             },
+            // Where it runs: a call inherits lh's own directory.
+            "cwd" => {
+                let dir = std::env::current_dir().expect("a directory");
+                say(1, format!("{}\n", dir.display()).as_bytes());
+            }
             "args" => {
                 for word in rest {
                     say(1, format!("[{word}]").as_bytes());

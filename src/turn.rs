@@ -699,6 +699,9 @@ fn settle(session: &mut Session, cfg: &Config, name: Option<&str>) -> Result<()>
         name: name.map(str::to_owned).or_else(|| logged?.name.clone()),
         profile: cfg.name.clone(),
         effort: cfg.effort,
+        // The launcher in effect is the log's, whether the header's or one
+        // `/environment` recorded: only that command changes it.
+        environment: logged.and_then(|logged| logged.environment.clone()),
     };
     if logged != Some(&settings) {
         session.append(Record::Settings(settings))?;
@@ -717,7 +720,7 @@ pub fn resume(
     profile: Option<&str>,
     strict: bool,
 ) -> Result<Option<Config>> {
-    let (Header { cwd, .. }, settings) = match crate::session::recorded(session) {
+    let (_, settings) = match crate::session::recorded(session) {
         Err(error) if error.name() == "FileNotFound" => return Ok(None),
         recorded => recorded?,
     };
@@ -730,18 +733,18 @@ pub fn resume(
         Config::load(config, profile)?
     };
     let effort = settings.and_then(|settings| settings.effort);
-    continued(cfg, &cwd, effort).map(Some)
+    continued(cfg, effort).map(Some)
 }
-/// `cfg` continuing a session in its host directory `cwd`, at `effort` when
-/// its profile offers it. `cfg.file.environment` stays a new-session default;
-/// an existing turn always takes its actual launcher from the loaded header.
-pub fn continued(mut cfg: Config, cwd: &Path, effort: Option<Effort>) -> Result<Config> {
+/// `cfg` continuing a session at `effort`, when its profile offers it. The
+/// profile cannot change where the session's work happens: an existing turn
+/// takes its launcher from the loaded header, or the one `/environment`
+/// recorded after it.
+pub fn continued(mut cfg: Config, effort: Option<Effort>) -> Result<Config> {
     if let Some(effort) = effort
         && cfg.efforts().contains(&effort)
     {
         cfg.set_effort(effort)?;
     }
-    cwd.clone_into(&mut cfg.cwd);
     Ok(cfg)
 }
 
@@ -751,7 +754,7 @@ pub fn continued(mut cfg: Config, cwd: &Path, effort: Option<Effort>) -> Result<
 /// path cannot be one the project put there.
 pub(crate) fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
-    let dir = cfg.path.parent().unwrap_or(&cfg.cwd);
+    let dir = cfg.path.parent().unwrap_or(Path::new("/"));
     auth::command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock)
 }
 
@@ -760,8 +763,8 @@ struct Turn<'a, 'b> {
     client: Client,
     session: Session,
     path: PathBuf,
-    /// Host launch context, frozen from the loaded session header.
-    cwd: PathBuf,
+    /// The launcher the session's commands run through, frozen from the
+    /// loaded session's settings record, else its header.
     environment: Argv,
     key: Option<String>,
     agents: agents::Agents,
@@ -821,8 +824,7 @@ impl<'a, 'b> Turn<'a, 'b> {
         // A session is never left without its header, even by a cancel.
         if created {
             let header = Header {
-                cwd: cfg.cwd.clone(),
-                environment: cfg.file.environment.clone(),
+                environment: cfg.profile.environment.clone(),
                 created_ms: clock.wall_ms(),
             };
             session.start(header, frame(cfg, &[]))?;
@@ -834,14 +836,20 @@ impl<'a, 'b> Turn<'a, 'b> {
             .history
             .header()
             .expect("a started session has a header");
-        let (cwd, environment) = (header.cwd.clone(), header.environment.clone());
+        // A launcher `/environment` recorded after the header is the one in
+        // effect; the header keeps what the session began with.
+        let recorded = session
+            .history
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.environment.clone());
+        let environment = recorded.unwrap_or_else(|| header.environment.clone());
         cancel::check(flag)?;
         Ok(Turn {
             cfg,
             client,
             session,
             path,
-            cwd,
             environment,
             key,
             agents: agents::Agents::default(),
@@ -1076,8 +1084,7 @@ mod tests {
         write(
             &path,
             config(json!({
-                "endpoint": endpoint, "model": "fixture", "allow_http": true, "cwd": tmp
-            })),
+                "endpoint": endpoint, "model": "fixture", "allow_http": true})),
         );
         (peer, Config::load(&path, None).unwrap(), Clock::test(None))
     }
@@ -1545,6 +1552,7 @@ mod tests {
                 name: None,
                 profile: cfg.name.clone(),
                 effort: None,
+                environment: None,
             }),
             Record::Started { at_ms: 42 },
             Record::Attempt(crate::session::Attempt {
@@ -1615,7 +1623,7 @@ mod tests {
             config(json!({
                 "endpoint": "http://provider.invalid/model", "model": "fixture",
                 "api_key_command": ". ./key", "allow_http": true, "proxy_env": true,
-                "cwd": project, "environment": ["/bin/sh", "-c"]
+                "environment": ["/bin/sh", "-c"]
             })),
         );
         let mut cfg = Config::load(&path, None).unwrap();

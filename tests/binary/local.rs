@@ -424,7 +424,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
         &tmp.path().join("local.json"),
         support::config(json!({
             "endpoint": peer.url, "model": "local-fixture", "wire": "chat_completions",
-            "allow_http": true, "cwd": tmp.path(), "policy": {},
+            "allow_http": true, "policy": {},
         })),
     );
     let selected = tmp.path().join("state/lh/sessions/local-selected");

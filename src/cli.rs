@@ -1076,7 +1076,6 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         let launch = Launch {
             program: &server.command.program,
             args: &server.command.args,
-            cwd: &cfg.cwd,
             environment,
             logs: None,
         };

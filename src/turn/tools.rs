@@ -87,7 +87,6 @@ impl Turn<'_, '_> {
                 }
                 let shell = ShellCall {
                     tool_call_id: call.id.clone(),
-                    cwd: self.cwd.clone(),
                     command: args.command,
                     description: args.description,
                     environment: environment.clone(),
@@ -353,13 +352,13 @@ impl Turn<'_, '_> {
             ..decided
         }
     }
-    /// How server `call.server` starts: in the commands' directory, with
-    /// their environment, less lh's own variables, plus the ones it names.
+    /// How server `call.server` starts: in lh's own directory, with the
+    /// commands' environment, less lh's own variables, plus the ones it
+    /// names.
     fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
         Launch {
             program: &call.program,
             args: &call.args,
-            cwd: &self.cwd,
             environment: scrub(&self.cfg.variables, &call.env, self.key.as_deref()),
             logs: Some(&self.session.dir),
         }
@@ -716,7 +715,7 @@ mod tests {
                 config(json!({
                     "endpoint": "http://127.0.0.1:1/model", "model": "fixture",
                     "api_key_command": "printf '%s' \"$LH_TEST_TOKEN\"",
-                    "cwd": tmp.path(), "environment": ["/bin/sh", "-c"], "proxy_env": false,
+                    "environment": ["/bin/sh", "-c"], "proxy_env": false,
                     "policy": {"shell": ["/bin/sh", "-c", policy]},
                     "mcp": ["fake"],
                     "mcp_servers": {"fake": {"command": command,
@@ -768,7 +767,6 @@ mod tests {
             let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
             let shell = ShellCall {
                 tool_call_id: "shell".into(),
-                cwd: turn.cwd.clone(),
                 command: "printf '%s|%s' \"$PATH\" \"$VIRTUAL_ENV\"".into(),
                 description: String::new(),
                 environment: turn.environment.clone(),
@@ -851,7 +849,7 @@ mod tests {
             let path = tmp.path().join("config.json");
             let endpoint = format!("{}/model", peer.url);
             let file = json!({"endpoint": endpoint, "model": "fixture", "allow_http": true,
-                "cwd": tmp.path(), "policy": {"shell": {"true": "allow"}}, "mcp": ["fake"],
+                "policy": {"shell": {"true": "allow"}}, "mcp": ["fake"],
                 "mcp_servers": {"fake": {"command": ["/nonexistent/server"]}}});
             write(&path, config(file));
             let cfg = Config::load(&path, None).unwrap();

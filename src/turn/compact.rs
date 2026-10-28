@@ -176,7 +176,7 @@ mod tests {
         write(
             &path,
             config(
-                json!({"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true,"cwd":tmp.path()}),
+                json!({"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true}),
             ),
         );
         let cfg = Config::load(&path, None).unwrap();
@@ -245,7 +245,7 @@ mod tests {
         write(
             &path,
             config(
-                json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"cwd":tmp.path(),"retry_max":0}),
+                json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"retry_max":0}),
             ),
         );
         let cfg = Config::load(&path, None).unwrap();

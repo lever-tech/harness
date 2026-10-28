@@ -16,7 +16,8 @@ ctrl+p opens every command over what is typed, filling the prompt with the choic
 /name [TEXT]        name this session, or clear the name
 /profile [TEXT]     switch profile, or pick one
 /effort [VALUE]     set reasoning effort, or pick one
-/session [TEXT]     open a session by id, name, directory, or profile, or pick one
+/environment        edit the launcher in effect for this session, one word per line; /profile replaces it
+/session [TEXT]     open a session by id, name, or profile, or pick one
 /rewind [N]         drop the last N prompts and edit the first, or pick how many
 /compact [TEXT]     summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
 /help               show this
@@ -108,6 +109,11 @@ mod tests {
             command("session", Some("my plan"))
         );
         assert_eq!(parse("compact "), command("compact", None));
+        assert_eq!(parse("environment"), command("environment", None));
+        assert_eq!(
+            parse("environment bash").unwrap_err().name(),
+            "InvalidArgument"
+        );
         let text = Some("keep the plan\n and the tests");
         assert_eq!(
             parse("compact  keep the plan\n and the tests\n"),
@@ -127,5 +133,8 @@ mod tests {
         assert_eq!(entries.len(), usages().count());
         assert!(entries.contains(&("profile", "profile [TEXT]", "switch profile, or pick one")));
         assert!(entries.contains(&("q", "q", "quit")));
+        assert!(entries.iter().any(|(name, usage, what)| {
+            *name == "environment" && *usage == "environment" && what.contains("launcher")
+        }));
     }
 }

@@ -355,7 +355,7 @@ impl Turn<'_, '_> {
         call: &str,
     ) -> Result<(String, bool)> {
         let path = self.child(name);
-        let cfg = configuration(self.cfg, &path, profile, &self.cwd, &self.environment);
+        let cfg = configuration(self.cfg, &path, profile, &self.environment);
         let cfg = match cfg {
             Ok(cfg) => cfg,
             Err(error) => return Ok((format!("{name} could not start: {error}\n"), true)),
@@ -543,22 +543,20 @@ impl Turn<'_, '_> {
     }
 }
 
-/// A child keeps its saved launch context, or starts in its parent's.
+/// A child keeps the launcher it saved, or starts with its parent's.
 /// Reloading its profile must not replace the parent's submitting variables
 /// with the shared runtime's startup environment.
 fn configuration(
     parent: &crate::config::Config,
     path: &Path,
     profile: &str,
-    cwd: &Path,
     environment: &crate::executor::Argv,
 ) -> Result<crate::config::Config> {
     let mut cfg = match super::resume(&parent.path, path, Some(profile), true)? {
         Some(cfg) => same_endpoint(path, cfg)?,
         None => {
             let mut cfg = crate::config::Config::load(&parent.path, Some(profile))?;
-            cwd.clone_into(&mut cfg.cwd);
-            cfg.file.environment.clone_from(environment);
+            cfg.profile.environment.clone_from(environment);
             cfg
         }
     };
@@ -728,12 +726,13 @@ mod tests {
         let path = tmp.path().join("config.json");
         let mut file = json!({
             "default":"parent", "endpoint":format!("{}/model", peer.url),
-            "cwd":tmp.path(), "environment":["/bin/sh","-c"], "proxy_env":false,
+            "proxy_env":false,
             "policy":{"shell":"allow","mcp":"allow"}, "mcp":["fake"],
             "mcp_servers":{"fake":{"command":command,
                 "env":["PARENT_HOLDER","PARENT_ALIAS","CHILD_HOLDER","CHILD_ALIAS"]}},
             "profiles":{
                 "parent":{"model":"parent","agents":["child"],
+                    "environment":["/bin/sh","-c"],
                     "api_key_command":"printf '%s' \"$PARENT_HOLDER\""},
                 "child":{"model":"child","api_key_command":"printf '%s' \"$CHILD_HOLDER\""}
             }
@@ -823,14 +822,8 @@ mod tests {
         let parent_key = parent.profile.api_key_command.as_deref().unwrap();
         crate::turn::api_key(&parent, parent_key, &flag, &clock).unwrap();
         let child_path = tmp.path().join("child");
-        let child = configuration(
-            &parent,
-            &child_path,
-            "child",
-            &parent.cwd,
-            &parent.file.environment,
-        )
-        .unwrap();
+        let child =
+            configuration(&parent, &child_path, "child", &parent.profile.environment).unwrap();
         assert!(Arc::ptr_eq(&parent.variables, &child.variables));
         assert!(
             child
@@ -850,14 +843,8 @@ mod tests {
         // Reloading with no own key must still hide both remembered values.
         file["profiles"]["child"]["api_key_command"] = serde_json::Value::Null;
         write(&path, file);
-        let reloaded = configuration(
-            &parent,
-            &child_path,
-            "child",
-            &parent.cwd,
-            &parent.file.environment,
-        )
-        .unwrap();
+        let reloaded =
+            configuration(&parent, &child_path, "child", &parent.profile.environment).unwrap();
         assert!(Arc::ptr_eq(&parent.variables, &reloaded.variables));
         assert!(reloaded.profile.api_key_command.is_none());
         check_tools(&reloaded, &child_path);
@@ -945,10 +932,10 @@ mod tests {
         let tmp = tempdir();
         let path = tmp.path().join("config.json");
         let mut file = json!({
-            "default": "parent", "cwd": tmp.path(),
-            "environment": ["/unused/config-launcher"],
+            "default": "parent",
             "profiles": {
-                "parent": {"endpoint":"http://127.0.0.1:1/model", "model":"parent", "agents":["child"]},
+                "parent": {"endpoint":"http://127.0.0.1:1/model", "model":"parent",
+                    "agents":["child"], "environment": ["/unused/config-launcher"]},
                 "child": {"endpoint":"http://127.0.0.1:1/model", "model":"child"}
             }
         });
@@ -958,20 +945,16 @@ mod tests {
             ("PATH".into(), "/parent/bin".into()),
             ("SSH_AUTH_SOCK".into(), "/parent/agent".into()),
         ]));
-        let cwd = tmp.path().join("project");
-        std::fs::create_dir(&cwd).unwrap();
         let environment = Argv::try_from(vec!["/saved/launcher".into(), "-c".into()]).unwrap();
         let child_path = tmp.path().join("child");
-        let child = configuration(&parent, &child_path, "child", &cwd, &environment).unwrap();
-        assert_eq!(child.cwd, cwd);
-        assert_eq!(child.file.environment, environment);
+        let child = configuration(&parent, &child_path, "child", &environment).unwrap();
+        assert_eq!(child.profile.environment, environment);
         assert!(Arc::ptr_eq(&child.variables, &parent.variables));
 
         let (mut session, _) = Session::open(&child_path).unwrap();
         session
             .start(
                 Header {
-                    cwd: cwd.clone(),
                     environment: environment.clone(),
                     created_ms: 42,
                 },
@@ -983,6 +966,7 @@ mod tests {
                 name: None,
                 profile: "child".into(),
                 effort: None,
+                environment: None,
             }))
             .unwrap();
         drop(session);
@@ -996,14 +980,11 @@ mod tests {
             ("VIRTUAL_ENV".into(), "/next-parent/venv".into()),
         ]));
         let changed_default = Argv::try_from(vec!["/different/launcher".into()]).unwrap();
-        let resumed =
-            configuration(&parent, &child_path, "child", tmp.path(), &changed_default).unwrap();
+        let resumed = configuration(&parent, &child_path, "child", &changed_default).unwrap();
         assert_eq!(resumed.profile.model, "reloaded-child");
-        assert_eq!(resumed.cwd, cwd);
-        assert_eq!(
-            resumed.file.environment.program,
-            Path::new("/unused/config-launcher")
-        );
+        // A reloaded profile names its own launcher, and the session keeps
+        // the one its header recorded.
+        assert_eq!(resumed.profile.environment.program, Path::new("bash"));
         let (header, _) = session::recorded(&child_path).unwrap();
         assert_eq!(header.environment, environment);
         assert!(Arc::ptr_eq(&resumed.variables, &parent.variables));

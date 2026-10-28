@@ -140,7 +140,7 @@ fn authorize(frame: &Frame, compact: &str) -> Result<()> {
     )?;
     require(compact == config::COMPACT, "EvalCustomCompact")
 }
-fn prepare(cfg: &mut Config, work: &Path, case: Case) -> Result<()> {
+fn prepare(cfg: &mut Config, case: Case) -> Result<()> {
     require(
         cfg.name == "luna"
             && cfg.profile.model == MODEL
@@ -154,8 +154,7 @@ fn prepare(cfg: &mut Config, work: &Path, case: Case) -> Result<()> {
         "EvalPngRequired",
     )?;
     cfg.set_effort(Effort::Medium)?;
-    cfg.cwd = work.to_owned();
-    cfg.file.environment = Argv {
+    cfg.profile.environment = Argv {
         program: "/bin/sh".into(),
         args: vec!["-c".into()],
     };
@@ -206,6 +205,7 @@ fn seed() -> Vec<Record> {
             name: None,
             profile: "luna".into(),
             effort: Some(Effort::Medium),
+            environment: None,
         }),
         Record::Started {
             at_ms: 1_700_000_000_000,
@@ -283,6 +283,7 @@ fn media_seed() -> Vec<Record> {
             name: None,
             profile: "luna".into(),
             effort: Some(Effort::Medium),
+            environment: None,
         }),
         Record::Started {
             at_ms: 1_700_000_000_000,
@@ -332,8 +333,7 @@ fn initialize(cfg: &Config, paths: &[PathBuf; 2], records: &[Record], case: Case
         require(new, "EvalOutputExists")?;
         session.start(
             Header {
-                cwd: cfg.cwd.clone(),
-                environment: cfg.file.environment.clone(),
+                environment: cfg.profile.environment.clone(),
                 created_ms: 1_700_000_000_000,
             },
             turn::frame(cfg, &[]),
@@ -374,7 +374,7 @@ fn replay(cfg: &Config, path: &Path, flag: &Flag, case: Case) -> Result<session:
     require(
         history
             .header()
-            .is_some_and(|h| h.cwd == cfg.cwd && h.environment == cfg.file.environment),
+            .is_some_and(|h| h.environment == cfg.profile.environment),
         "EvalEnvironment",
     )?;
     require(
@@ -644,7 +644,7 @@ fn run(config: &Path, output: &Path, case: Case) -> Result<()> {
         "wire": cfg.profile.wire, "configured_effort": cfg.profile.reasoning_effort,
         "endpoint_sha256": hash(cfg.profile.endpoint.as_bytes())});
     let configured_media = cfg.profile.media.clone();
-    prepare(&mut cfg, &work_path, case)?;
+    prepare(&mut cfg, case)?;
     let out = Directory::create(&output)?; // After authorization; before any key/model call.
     let _work = Directory::create(&work_path)?;
     let (flag, clock) = (Flag::new(false), Clock::default());
@@ -812,9 +812,10 @@ mod tests {
     };
 
     // Pins derived from the unmodified legacy seed, before adding case selection.
-    // The whole session log is deliberately not pinned: its header contains cwd.
+    // The whole session log is deliberately not pinned: its header holds a
+    // launcher a test may change.
     const LEGACY_RECORDS_SHA256: &str =
-        "7dcbaee05b9104f367a418c474c3d954c7149938310723fa809926a0ca685521";
+        "c1e5e0d1231a6e3c998a132ca70df4b7ba49602d76809eb99dac1062f4254c45";
     const LEGACY_MESSAGES_SHA256: &str =
         "140151313a98d77df9e2f0731fbea371e8ac5f4afbc28dadae23902d60c614a9";
     #[test]
@@ -1058,9 +1059,11 @@ printf 'synthetic-eval-key\n'
         let mut config = json!({"profiles":{"luna":{"endpoint":peer.url,"model":MODEL,"wire":"openai_responses",
             "reasoning_effort":"high", "api_key_command":"/bin/sh ./key-helper",
             "rules":["owner-prompt"],
+            // A launcher is a profile's: preparation replaces it whole.
+            "environment":["/synthetic/owner-launcher"],
             "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,"cache_read_usd_per_million":0.1}}},
             "tool_descriptions":{"shell":"owner-prompt"},
-            "environment":["/synthetic/owner-launcher"], "policy":{"shell":"allow"},
+            "policy":{"shell":"allow"},
             "proxy_env":false, "idle_timeout_s":2, "retry_max":7});
         if case == Case::Media {
             // Preparation must preserve only PNG, not this owner's other media/extras.
@@ -1284,8 +1287,8 @@ printf 'synthetic-eval-key\n'
             "extra_body": {"metadata": {"note": "private config extra"}}}}});
         write(&dir, "config.yaml", &serde_json::to_vec(&config).unwrap()).unwrap();
         let mut cfg = Config::load(&root.join("config.yaml"), Some("luna")).unwrap();
-        let work = Directory::create(&root.join("work")).unwrap();
-        prepare(&mut cfg, work.path(), Case::Legacy).unwrap();
+        let _work = Directory::create(&root.join("work")).unwrap();
+        prepare(&mut cfg, Case::Legacy).unwrap();
         assert_eq!(cfg.effort, Some(Effort::Medium));
         assert_eq!(cfg.prompts.instructions, SYSTEM);
         assert!(cfg.profile.extra_body.is_none());
@@ -1303,7 +1306,7 @@ printf 'synthetic-eval-key\n'
         }
         cfg.prompts.compact = "custom".into();
         assert_eq!(
-            prepare(&mut cfg, work.path(), Case::Legacy)
+            prepare(&mut cfg, Case::Legacy)
                 .unwrap_err()
                 .name(),
             "EvalCustomCompact"
@@ -1780,21 +1783,20 @@ printf 'synthetic-eval-key\n'
             "model":MODEL,"wire":"openai_responses","reasoning_effort":"high",
             "media":["image/jpeg"],"extra_body":{"metadata":{"unchanged":true}},
             "api_key_command":"/bin/sh -c 'printf ran > helper-ran'"}},
-            "cwd":temp.0,"retry_max":7});
+            "retry_max":7});
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
         let mut cfg = Config::load(&config, Some("luna")).unwrap();
         let before = cfg.clone();
         assert_eq!(
-            prepare(&mut cfg, &output.join("work"), Case::Media)
+            prepare(&mut cfg, Case::Media)
                 .unwrap_err()
                 .name(),
             "EvalPngRequired"
         );
         assert_eq!(turn::frame(&cfg, &[]), turn::frame(&before, &[]));
-        assert_eq!(cfg.cwd, before.cwd);
         assert_eq!(cfg.effort, before.effort);
         assert_eq!(cfg.profile.media, before.profile.media);
-        assert_eq!(cfg.file.environment, before.file.environment);
+        assert_eq!(cfg.profile.environment, before.profile.environment);
         assert_eq!(cfg.file.retry_max, before.file.retry_max);
         assert_eq!(
             run(&config, &output, Case::Media).unwrap_err().name(),
@@ -1811,8 +1813,8 @@ printf 'synthetic-eval-key\n'
             "model":MODEL,"wire":"openai_responses","media":["image/png","image/jpeg","application/pdf"]}}});
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
         let mut cfg = Config::load(&config, Some("luna")).unwrap();
-        let work = Directory::create(&temp.0.join("work")).unwrap();
-        prepare(&mut cfg, work.path(), Case::Media).unwrap();
+        let _work = Directory::create(&temp.0.join("work")).unwrap();
+        prepare(&mut cfg, Case::Media).unwrap();
         assert_eq!(cfg.profile.media, &[Kind::Png]);
         assert_eq!(cfg.file.retry_max.0, 0);
         let records = media_seed();
