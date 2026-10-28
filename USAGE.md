@@ -271,6 +271,7 @@ cancellation.
 | `/effort [VALUE]` | Set reasoning effort, or pick one |
 | `/session [TEXT]` | Open a session by id, name, directory, or profile, or pick one |
 | `/rewind [N]` | Drop the last N prompts and their replies, or pick N |
+| `/remove` | Delete this session, its files and its child sessions, then start a new one |
 | `/compact [TEXT]` | Summarize and drop the work so far |
 | `/help`, `/q` | Help, quit |
 
@@ -410,7 +411,10 @@ historical session. Reopening an evicted adapter resets its replay cursor; it
 does not restart accepted work. Unknown IDs create nothing.
 
 `/profile` and `/q` are refused; choose a profile by restarting
-`lh serve --profile NAME`. `/effort VALUE` requires an explicit value.
+`lh serve --profile NAME`. `/remove` is refused too: a page is bound to its
+session's id, and deleting it under the other pages of a shared session is not
+one viewer's call. Delete a session from the terminal UI. `/effort VALUE`
+requires an explicit value.
 `/session ID` requires an ID, not a terminal name/path picker, and only opens
 sessions with the current profile. Bare `/rewind` drops one
 prompt instead of opening the terminal picker/editor. Profile changes made in
