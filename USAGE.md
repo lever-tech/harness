@@ -120,8 +120,9 @@ log you saw.
 
 The runtime owns tool/MCP resources, not the terminal that first started it.
 A new idle turn uses the submitting view's host variables; queued messages keep
-the running turn's environment. Session launcher and host directory still come
-from the saved session header. Key helpers must work without a terminal.
+the running turn's environment. The session launcher comes from its settings
+record, else from the header it began with. Key helpers must work without a
+terminal.
 Private same-user IPC is not isolation from host-executed tools.
 The state root and its sessions directory must be owned and mode 0700;
 existing unsafe modes are refused, never silently repaired. This includes
@@ -273,7 +274,8 @@ cancellation.
 | `/name [TEXT]` | Name this session, or clear the name |
 | `/profile [TEXT]` | Switch profile and apply the config, or pick one |
 | `/effort [VALUE]` | Set reasoning effort, or pick one |
-| `/session [TEXT]` | Open a session by id, name, directory, or profile, or pick one |
+| `/environment` | Edit the launcher in effect for this session, one word per line; `/profile` replaces it |
+| `/session [TEXT]` | Open a session by id, name, or profile, or pick one |
 | `/rewind [N]` | Drop the last N prompts and their replies, or pick N |
 | `/remove` | Delete this session, its files and its child sessions, then start a new one |
 | `/compact [TEXT]` | Summarize and drop the work so far |
@@ -475,10 +477,10 @@ hosts alone use the same registry in-process without a control socket.
 
 A profile that lists `agents`, the profiles it may start, gets an `agent`
 tool. A child is a session in `SESSION/agents/NAME` with its own profile's
-model and policy. A new child inherits its parent's saved launcher and host
-launch directory, not its profile's environment. An existing child keeps its
-own saved values. The policy's `agent` rules decide each message
-by the child's profile name. Only working descendants appear on the strip above
+model and policy. A new child inherits its parent's launcher, not its
+profile's environment. An existing child keeps its own recorded launcher. The
+policy's `agent` rules decide each message by the child's profile name. Only
+working descendants appear on the strip above
 the input's top rule; `/session PARENT/NAME` opens any child, including idle
 ones, through its existing
 authority, without another engine. Busy input queues at safe boundaries; idle
@@ -534,7 +536,7 @@ then `: allow` on the next line.
 | `cost` | USD per million tokens, for the cost shown |
 | `context_tokens`, `compact_threshold` | Context window; when to compact, and what the status line measures against |
 | `policy` | Rules for each tool call (see below) |
-| `environment` | Launcher saved when a session starts; default `["bash", "-c"]`, found on `PATH` |
+| `environment` | Launcher a session's commands run through; a profile's own, never the file's; default `["bash", "-c"]`, found on `PATH` |
 | `media` | File types the model may read with `view`, such as `image/png` |
 | `agents`, `mcp` | Profiles it may start; MCP servers it may use |
 | `rules`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt; `rules` is a profile's own, never the file's |
@@ -557,9 +559,50 @@ their rows to the screen's width, blank rows inside the message included; a
 
 A session keeps its model, rules, and tools until `/profile` (or `lh
 run --profile`) applies a changed config; each turn warns until then. Policy
-rules and limits apply at once. Its saved launcher and host launch directory do not
-change with the config or profile, even when the frame is explicitly applied.
+rules and limits apply at once. Its recorded launcher does not change with the
+config, even when the frame is explicitly applied: `/environment` and
+`/profile` change it, and nothing else.
 `config show` describes configuration, not an existing session's saved launcher.
+
+### The launcher
+
+`environment` is a program and its arguments. lh appends the command as the
+last argument and starts it in its own directory, so a command runs where lh
+was started unless the launcher puts it elsewhere. lh saves no directory: a
+place belongs to the launcher, not to the session.
+
+A directory is then one word in the launcher, and a place is a profile:
+
+```yaml
+srv:
+  endpoint: https://api.example.com/v1/chat/completions
+  model: plan
+  environment: [env, -C, /srv/project, bash, -c]
+```
+
+`env -C DIR` (GNU coreutils 8.28 or later) changes the directory and execs, so
+nothing is left running. Where `env -C` is missing, `sh -c 'cd DIR && exec
+"$@"' sh bash -c` does the same with one shell. A wrapper program named by a
+profile's `environment` covers a target whose "directory" is not a path at
+all, such as a Postgres console. A one-off needs none of it: the model's own
+`cd DIR && …` runs through the launcher like any other command.
+
+`environment` is a profile field. A file-level one is refused, `InvalidConfig`
+on field `environment`, and the error names the file that holds it: an older
+config that sets one stops loading, in `lh run` and in `lh policy check` alike,
+until the key moves into each profile. `lh init --force` writes the new
+template and keeps the old file as `config.yaml.old`. An include's key is
+refused too, though the error names only the root file.
+
+`/environment` edits the launcher in effect for this session, not the
+profile's, in `$EDITOR`: one word per line, the program first, then each
+argument, empty lines dropped. A word may hold spaces and quotes, which is why
+the editor, not a prompt line, is its grammar. Text that reads back unchanged,
+or does not read back, changes nothing and says why. The new launcher is
+recorded in the session's settings record, so a config edit never moves a live
+session; `/profile` is the user's other way, and it replaces an `/environment`
+edit with the profile's launcher. Before the first turn there is no record to
+append to, and the launcher the first turn's header saves is the edited one.
 
 ## Policy and execution
 
@@ -659,25 +702,29 @@ only an explicit cancellation does. Nothing a turn wrote is deleted
 automatically, except its live file: opening the session removes the files of
 turns that never closed and all but the newest four that did.
 
-The first record saves `environment` as a program/argument array and `cwd` as
-the **host** directory in which that launcher starts. A remote or non-Unix
-target need not have directories; its context is expressed by the launcher,
-not by treating `cwd` as a target path. Programs containing `/` are saved as
+The first record saves `environment` as a program/argument array: the
+launcher the session began with. Programs containing `/` are saved as
 normalized absolute host paths. Bare program names are looked up on the
 host's `PATH` at each spawn: the argv is saved, not the binary or its contents.
+No record saves a directory: lh spawns each command with no working directory
+of its own, so the command inherits lh's.
 
-To change these fields, first finish or explicitly cancel all work and close
-every lh instance using the session. Edit the first record in its source
-`conversation.jsonl`, then reopen it. Each turn reads and freezes the values
+`/environment` changes the launcher for one session and appends a settings
+record; the next turn runs through it and a running turn keeps the one it
+froze. The header keeps the launcher the session began with. To edit that
+first record instead, first finish or explicitly cancel all work and close
+every lh instance using the session, then edit it in its source
+`conversation.jsonl` and reopen it. Each turn reads and freezes the values
 under its writer lock; it does not hot-reload them during work or approval.
 The lock is advisory: editing an open log can corrupt it or lose appended
 records, and open views cannot reliably detect same-length edits. Model-run
 commands are not prevented from rewriting these fields; persistence is not
 isolation. Protect the session source with your execution boundary.
 
-The current format is **10**, with a required saved launcher. Version 9 and
-other formats are refused without modification, including torn tails; there
-is no inferred launcher, automatic conversion or fallback. Start a new session
+The current format is **12**, with a required saved launcher and no directory.
+Version 11 and other formats are refused without modification, including torn
+tails; there is no automatic conversion or fallback, and the picker counts an
+unreadable session as unavailable rather than listing it. Start a new session
 rather than changing only an old log's version number.
 
 ## Local tracing
@@ -691,8 +738,8 @@ on the next turn; turning it off never deletes earlier data.
 No provider requests, prompts or caches change. Nothing is uploaded. Ordinary
 conversation/usage/tool logs continue with tracing off. Trace records stay
 hidden in both UIs and appear in `lh run --json`. Tracing does not itself
-change the format; the current writer and auditor require session version 11.
-Older logs are not converted, and older binaries cannot read version 11. See the
+change the format; the current writer and auditor require session version 12.
+Older logs are not converted, and older binaries cannot read version 12. See the
 [runbook](examples/session_audit/README.md#tracing-records) for metadata,
 privacy, build-identity limits and format details.
 

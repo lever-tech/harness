@@ -460,7 +460,8 @@ mod tests {
         // A daemon killed mid-write leaves a line without its newline.
         let mut file = dir.file(&name, Open::Write).unwrap();
         file.seek(SeekFrom::End(0)).unwrap();
-        file.write_all(b"{\"run\":1,\"turn\":0,\"at\":0,\"type\":").unwrap();
+        file.write_all(b"{\"run\":1,\"turn\":0,\"at\":0,\"type\":")
+            .unwrap();
         assert!(reader.read().unwrap().unwrap().is_empty());
         assert_eq!(reader.offset(), live.bytes());
         // The rest of the line still arrives, and the reader takes it.
@@ -577,10 +578,14 @@ mod tests {
             },
         });
         let lines = lines(&dir, live.name());
-        assert!(matches!(&lines[0].kind, Kind::Compacted { removed: 3, failure }
-            if failure.error.is_none()));
-        assert!(matches!(&lines[1].kind, Kind::Compacted { removed: 0, failure }
-            if failure.error.as_deref() == Some("LogFailed")));
+        assert!(
+            matches!(&lines[0].kind, Kind::Compacted { removed: 3, failure }
+            if failure.error.is_none())
+        );
+        assert!(
+            matches!(&lines[1].kind, Kind::Compacted { removed: 0, failure }
+            if failure.error.as_deref() == Some("LogFailed"))
+        );
     }
 
     #[test]
@@ -604,7 +609,10 @@ mod tests {
         dir.file("damaged-1.jsonl", Open::Either).unwrap();
         sweep(&dir);
         let left = dir.entries().unwrap();
-        let mut live: Vec<_> = (left.iter()).filter(|name| live_name(name)).cloned().collect();
+        let mut live: Vec<_> = (left.iter())
+            .filter(|name| live_name(name))
+            .cloned()
+            .collect();
         live.sort();
         assert_eq!(
             live,

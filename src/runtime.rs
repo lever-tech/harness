@@ -84,8 +84,7 @@ impl Question {
                 (
                     call.command.clone(),
                     format!(
-                        "environment {environment} · cwd {} · timeout {}s{input}{}",
-                        call.cwd.display(),
+                        "environment {environment} · timeout {}s{input}{}",
                         call.timeout,
                         if call.view {
                             " · view: stdout goes to the model as a file"
@@ -683,7 +682,6 @@ struct Launch {
     model: String,
     effort: Option<Effort>,
     effort_override: Option<Effort>,
-    cwd: Vec<u8>,
     variables: Vec<(Vec<u8>, Vec<u8>)>,
 }
 impl Launch {
@@ -695,7 +693,6 @@ impl Launch {
             model: cfg.profile.model.clone(),
             effort: cfg.profile.reasoning_effort,
             effort_override: cfg.effort,
-            cwd: cfg.cwd.as_os_str().as_bytes().into(),
             variables: cfg
                 .variables
                 .iter()
@@ -711,7 +708,6 @@ impl Launch {
             !bytes.is_empty() && bytes.len() <= 4096 && !bytes.contains(&0) && bytes[0] == b'/'
         };
         if !path(&self.config)
-            || !path(&self.cwd)
             || !crate::text::valid(&self.profile, 128)
             || !crate::text::valid(&self.model, 256)
             || self.variables.len() > 4096
@@ -737,7 +733,6 @@ impl Launch {
     fn load(&self) -> Result<Config> {
         self.validate()?;
         let path = PathBuf::from(OsString::from_vec(self.config.clone()));
-        let cwd: PathBuf = OsString::from_vec(self.cwd.clone()).into();
         let variables = Arc::new(Variables::new(
             self.variables
                 .iter()
@@ -749,7 +744,7 @@ impl Launch {
                 })
                 .collect(),
         ));
-        let mut cfg = Config::restore(&path, &self.profile, self.snapshot.clone(), cwd, variables)?;
+        let mut cfg = Config::restore(&path, &self.profile, self.snapshot.clone(), variables)?;
         cfg.profile.model.clone_from(&self.model);
         cfg.profile.reasoning_effort = self.effort;
         cfg.effort = self.effort_override;
@@ -859,7 +854,14 @@ mod tests {
 
     fn config_at(path: &Path) -> Config {
         let config_path = path.join("config.yaml");
-        fs::write(&config_path, config(json!({ "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic", "cwd": path })).to_string()).unwrap();
+        fs::write(
+            &config_path,
+            config(
+                json!({ "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic"}),
+            )
+            .to_string(),
+        )
+        .unwrap();
         let mut cfg = Config::load(&config_path, None).unwrap();
         cfg.variables = Arc::new(Variables::new(vec![("SYNTHETIC".into(), "only".into())]));
         cfg
@@ -964,7 +966,6 @@ mod tests {
             actual.prompts, cfg.prompts,
             "all six resolved prompts survive the launch snapshot"
         );
-        assert_eq!(actual.cwd, cfg.cwd);
         assert_eq!(actual.variables.as_slice(), cfg.variables.as_slice());
     }
     #[test]
@@ -994,7 +995,7 @@ mod tests {
             );
         }
         let mut bad = good;
-        bad.cwd = b"relative".to_vec();
+        bad.config = b"relative".to_vec();
         assert_eq!(
             bad.validate().unwrap_err().name(),
             "RuntimeEnvironmentLimit"
@@ -1010,7 +1011,6 @@ mod tests {
             tool_call_id: "call-1".into(),
             command: "printf '\u{1b}'\nsecond line".into(),
             description: "raw description".into(),
-            cwd: tmp.path().into(),
             environment: Argv {
                 program: "/bin/sh".into(),
                 args: vec!["-c".into()],

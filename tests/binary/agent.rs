@@ -665,8 +665,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         // The command moves its clock past its limit, then waits for good. It
         // starts no process after the move, so none can miss the stop signal.
         let slow = r#"sh -c 'echo 1000 > "$LH_CLOCK"; exec sleep 600'"#;
-        calls[4]["function"]["arguments"] =
-            json!({"command":slow,"timeout":1}).to_string().into();
+        calls[4]["function"]["arguments"] = json!({"command":slow,"timeout":1}).to_string().into();
         calls.extend((5..16).map(|i| call(i, &format!("extra-{i}"), "true")));
         let replies = vec![
             response(&stream(wire, Some(Value::Array(calls)))),
@@ -925,31 +924,6 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
     );
 }
 #[test]
-fn a_missing_directory_names_the_field_and_file_that_named_it() {
-    let tmp = support::tempdir();
-    configure(
-        tmp.path(),
-        json!({"version":1,"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true,"cwd":"gone"}),
-    );
-    let result = support::output(lh(tmp.path()).env("LH_DEBUG", "1").args(turn(
-        "config",
-        "./session",
-        "x",
-    )));
-    assert_eq!(result.status.code(), Some(1));
-    let stderr = String::from_utf8(result.stderr).unwrap();
-    assert!(stderr.starts_with("lh: InvalidDirectory: "), "{stderr}");
-    assert!(stderr.contains("\n  path: ~/gone\n"), "{stderr}");
-    assert!(
-        stderr.contains("\n  in: field `cwd` of ~/config"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("\n  at: src/"),
-        "LH_DEBUG shows where in lh: {stderr}"
-    );
-}
-#[test]
 fn a_program_rule_decides_each_call_and_its_reason_reaches_the_model() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
@@ -1025,6 +999,44 @@ exit 0
         .next_back();
     assert_eq!(last, Some((json!("ask"), json!(1))));
 }
+/// A launcher belongs to a profile: a file-level one is refused, naming the
+/// field and the file, in `lh run` and in a command that only reads the file.
+#[test]
+fn a_file_level_launcher_is_refused_by_every_load_path() {
+    let tmp = support::tempdir();
+    // Written as text: the fixtures' helper would move it into the profile.
+    fs::write(
+        tmp.path().join("config"),
+        r#"{"default": "fixture", "allow_http": true, "environment": ["/bin/sh", "-c"],
+            "policy": {"shell": "allow"},
+            "profiles": {"fixture": {"endpoint": "http://127.0.0.1:1", "model": "fixture"}}}"#,
+    )
+    .unwrap();
+    for args in [
+        &[
+            "run",
+            "--config",
+            "config",
+            "--session",
+            "./s",
+            "--prompt",
+            "one",
+        ][..],
+        &["policy", "check", "--config", "config", "shell", "pwd"][..],
+    ] {
+        let output = support::output(lh(tmp.path()).args(args));
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("lh: InvalidConfig\n"), "{stderr}");
+        assert!(
+            stderr.contains("\n  in: field `environment` of ~/config\n"),
+            "{stderr}"
+        );
+    }
+    // A refused configuration starts nothing.
+    assert!(!tmp.path().join("s").exists());
+}
+
 #[test]
 fn policy_check_names_the_rule_that_decides() {
     let tmp = support::tempdir();
@@ -1149,14 +1161,17 @@ fn command_environment_excludes_selected_and_known_secrets() {
         response(&chat(Some(json!([call(0, "one", shell)])))),
         response(&chat(None)),
     ]);
+    // The config lives in its own directory, so where the key command runs is
+    // told apart from where lh runs and its commands follow.
+    let conf = tmp.path().join("conf");
+    fs::create_dir(&conf).unwrap();
     configure(
-        tmp.path(),
+        &conf,
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
             "api_key_command":"pwd > key-cwd; printenv FIXTURE_KEY","policy":allow(),
-            "environment":[bash, "-c"], "cwd":tmp.path().join("sub")}),
+            "environment":[bash, "-c"]}),
     );
     // A startup file that prints would corrupt the key, so no shell reads one.
-    fs::create_dir(tmp.path().join("sub")).unwrap();
     fs::write(tmp.path().join("noise"), "echo noise").unwrap();
     let result = support::output(
         lh(tmp.path())
@@ -1168,7 +1183,7 @@ fn command_environment_excludes_selected_and_known_secrets() {
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("LH_SESSION_DIR", "/tmp/hijack")
             .env("LH_CONFIG", "/tmp/hijack")
-            .args(turn("config", "./session", "fixture")),
+            .args(turn("conf/config", "./session", "fixture")),
     );
     assert_eq!(result.status.code(), Some(0));
     // lh sets neither its config nor its session directory.
@@ -1176,9 +1191,9 @@ fn command_environment_excludes_selected_and_known_secrets() {
         fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
         b"||||||"
     );
-    // The key command runs in the config's directory, never the project's.
-    assert!(tmp.path().join("key-cwd").is_file());
-    assert!(!tmp.path().join("sub/key-cwd").exists());
+    // The key command runs in the config's directory, never where lh runs.
+    assert!(conf.join("key-cwd").is_file());
+    assert!(!tmp.path().join("key-cwd").exists());
     let log = fs::read_to_string(tmp.path().join("session/conversation.jsonl")).unwrap();
     assert!(!log.contains("synthetic-selected") && !log.contains("synthetic-known"));
     assert!(peer.finish()[0].head.contains("Bearer synthetic-selected"));
@@ -1223,7 +1238,7 @@ fn the_environment_runs_commands_and_the_key_command_stays_local() {
         assert!(said.starts_with(expected), "{argv}: {said}");
     }
 }
-/// The launcher probes print their identity, cwd, fixed argument and literal
+/// The launcher probes print their identity, directory, fixed argument and literal
 /// command instead of executing model text. Only the named POSIX shell runs.
 fn probe_environment(name: &str) -> Value {
     json!([
@@ -1266,15 +1281,17 @@ fn assert_no_damaged_copy(session: &Path) {
 }
 
 #[test]
-fn a_new_session_records_its_resolved_environment_and_cwd() {
+fn a_new_session_records_its_resolved_environment() {
     if !has_probe_shell() {
         return;
     }
     let tmp = support::tempdir();
-    for dir in ["settings", "bin", "work"] {
+    for dir in ["settings", "bin"] {
         fs::create_dir(tmp.path().join(dir)).unwrap();
     }
     std::os::unix::fs::symlink("/bin/sh", tmp.path().join("bin/launcher")).unwrap();
+    // A command inherits lh's own directory; the process prints it.
+    let here = tmp.path().canonicalize().unwrap();
     let peer = Peer::start(vec![
         response(&chat(Some(json!([call(0, "probe", "literal; $HOME")])))),
         response(&chat(None)),
@@ -1285,7 +1302,7 @@ fn a_new_session_records_its_resolved_environment_and_cwd() {
         &tmp.path().join("settings"),
         json!({"endpoint":peer.url,"model":"fixture","allow_http":true,
             "api_key_command":"printf synthetic-key","policy":{"shell":"allow"},
-            "cwd":"../work/./","environment":environment}),
+            "environment":environment}),
     );
     support::succeeded(&support::output(lh(tmp.path()).args(turn(
         "settings/config",
@@ -1294,11 +1311,11 @@ fn a_new_session_records_its_resolved_environment_and_cwd() {
     ))));
     let log = records(&tmp.path().join("session/conversation.jsonl"));
     environment[0] = json!(tmp.path().join("bin/launcher"));
-    assert_eq!(log[0]["version"], 11);
+    assert_eq!(log[0]["version"], 12);
     assert_eq!(log[0]["environment"], environment);
-    assert_eq!(log[0]["cwd"], json!(tmp.path().join("work")));
+    assert!(log[0].get("cwd").is_none(), "a session names no directory");
     assert!(log[0]["created_ms"].is_u64());
-    let expected = probe_output("relative", &tmp.path().join("work"), "literal; $HOME");
+    let expected = probe_output("relative", &here, "literal; $HOME");
     assert_eq!(
         fs::read(tmp.path().join("session/tool-0.bin")).unwrap(),
         expected.as_bytes()
@@ -1353,7 +1370,7 @@ fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
     assert!(fs::read(&path).unwrap().starts_with(&before));
     let requests = peer.stop();
     assert_eq!(requests.len(), 4);
-    let expected = probe_output("bare", tmp.path(), "probe");
+    let expected = probe_output("bare", &tmp.path().canonicalize().unwrap(), "probe");
     for (request, id) in [(&requests[1], "first"), (&requests[3], "second")] {
         assert_eq!(tool_result(request, id), format!("exit 0\n\n{expected}"));
         assert!(request.head.contains("Bearer synthetic-key"));
@@ -1377,26 +1394,21 @@ fn config_and_profile_changes_never_replace_a_saved_environment() {
                 ]
             })
             .collect(),
-        json!({"environment":original,"cwd":"work","policy":{"shell":"allow"},
+        json!({"environment":original,"policy":{"shell":"allow"},
             "api_key_command":"printf synthetic-key"}),
     );
-    for dir in ["work", "changed-work", "profile-work"] {
-        fs::create_dir(tmp.path().join(dir)).unwrap();
-    }
     support::succeeded(&run(tmp.path(), "first"));
     let path = tmp.path().join("session/conversation.jsonl");
     let before = fs::read(&path).unwrap();
     let header = records(&path)[0].clone();
     let config_path = tmp.path().join("config");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["environment"] = probe_environment("changed-config");
-    config["cwd"] = json!("changed-work");
+    config["profiles"]["fixture"]["environment"] = probe_environment("changed-config");
     write(&config_path, &config);
     support::succeeded(&run(tmp.path(), "config changed"));
     config["default"] = json!("fixture");
     config["profiles"]["replacement"] = config["profiles"]["fixture"].clone();
     config["profiles"]["replacement"]["environment"] = probe_environment("changed-profile");
-    config["profiles"]["replacement"]["cwd"] = json!("profile-work");
     write(&config_path, config);
     support::succeeded(&support::output(
         lh(tmp.path())
@@ -1414,7 +1426,7 @@ fn config_and_profile_changes_never_replace_a_saved_environment() {
     );
     let requests = peer.stop();
     assert_eq!(requests.len(), 6);
-    let expected = probe_output("saved", &tmp.path().join("work"), "probe");
+    let expected = probe_output("saved", &tmp.path().canonicalize().unwrap(), "probe");
     for (request, id) in [
         (&requests[1], "first"),
         (&requests[3], "config"),
@@ -1454,7 +1466,7 @@ fn a_saved_environment_controls_dash_validation_after_config_changes() {
         if !allowed {
             changed.as_array_mut().unwrap().push(json!("--"));
         }
-        config["environment"] = changed;
+        config["profiles"]["fixture"]["environment"] = changed;
         write(&config_path, config);
         support::succeeded(&run(tmp.path(), "dash after config edit"));
         assert!(fs::read(&path).unwrap().starts_with(&before));
@@ -1465,7 +1477,7 @@ fn a_saved_environment_controls_dash_validation_after_config_changes() {
         if allowed {
             let expected = format!(
                 "exit 0\n\nsaved-dash|{}\n[fixed arg][--][-n x]",
-                tmp.path().display()
+                tmp.path().canonicalize().unwrap().display()
             );
             assert_eq!(result, expected);
         } else {
@@ -1490,34 +1502,27 @@ fn an_idle_source_header_edit_changes_the_next_turn_environment() {
             response(&chat(Some(json!([call(0, "after", "probe")])))),
             response(&chat(None)),
         ],
-        json!({"environment":probe_environment("configured"),"cwd":"before",
+        json!({"environment":probe_environment("configured"),
             "policy":{"shell":"allow"},"api_key_command":"printf synthetic-key"}),
     );
-    for dir in ["before", "after"] {
-        fs::create_dir(tmp.path().join(dir)).unwrap();
-    }
     support::succeeded(&run(tmp.path(), "first"));
     let path = tmp.path().join("session/conversation.jsonl");
     let before = fs::read(&path).unwrap();
     let original_header = records(&path)[0].clone();
     let edited = edited_session_header(&before, |header| {
         header["environment"] = probe_environment("owner-edited");
-        header["cwd"] = json!(tmp.path().join("after"));
     });
     fs::write(&path, &edited).unwrap();
     support::succeeded(&run(tmp.path(), "after the idle source edit"));
     assert!(fs::read(&path).unwrap().starts_with(&edited));
     let header = &records(&path)[0];
     assert_eq!(header["environment"], probe_environment("owner-edited"));
-    assert_eq!(header["cwd"], json!(tmp.path().join("after")));
     assert_eq!(header["created_ms"], original_header["created_ms"]);
     let requests = peer.stop();
     assert_eq!(requests.len(), 4);
-    for (index, id, name, cwd) in [
-        (1, "before", "configured", "before"),
-        (3, "after", "owner-edited", "after"),
-    ] {
-        let expected = probe_output(name, &tmp.path().join(cwd), "probe");
+    let here = tmp.path().canonicalize().unwrap();
+    for (index, id, name) in [(1, "before", "configured"), (3, "after", "owner-edited")] {
+        let expected = probe_output(name, &here, "probe");
         assert_eq!(
             tool_result(&requests[index], id),
             format!("exit 0\n\n{expected}")
@@ -1592,7 +1597,7 @@ fn a_version_nine_session_with_a_torn_tail_is_not_repaired_or_started() {
     let output = run(tmp.path(), "must not repair or start");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for expected in ["UnsupportedVersion", "found: 9", "expected: 11"] {
+    for expected in ["UnsupportedVersion", "found: 9", "expected: 12"] {
         assert!(stderr.contains(expected), "{stderr}");
     }
     assert_eq!(fs::read(&path).unwrap(), legacy);
@@ -1662,7 +1667,11 @@ fn an_old_or_empty_environment_fails_to_load() {
             json!("/bin/sh"),
             "lh: InvalidYaml: unknown field `shell`",
         ),
-        ("environment", json!([]), "lh: InvalidYaml: InvalidArgv"),
+        (
+            "environment",
+            json!([]),
+            "lh: InvalidYaml: profiles.fixture: InvalidArgv",
+        ),
     ] {
         let mut config = base.clone();
         config[field] = value;
@@ -2336,35 +2345,34 @@ fn a_prompt_file_of_dash_is_stdin() {
 }
 
 #[test]
-fn a_changed_working_directory_continues_the_session() {
+fn a_config_edit_continues_the_session() {
     let tmp = support::tempdir();
     let peer = Peer::start(vec![
         response(&chat(None)),
         response(&chat(Some(json!([call(0, "where", "pwd")])))),
         response(&chat(None)),
     ]);
-    fs::create_dir(tmp.path().join("different-cwd")).unwrap();
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":allow()}),
+        "allow_http":true,"policy":allow(),"command_output_bytes":32768}),
     );
     assert!(run_in(tmp.path()).status.success());
     let log = tmp.path().join("session/conversation.jsonl");
     let before = records(&log).len();
-    // The working directory is not part of a session's identity, so pointing
-    // the config elsewhere continues the same log instead of failing.
+    // A config field no session records is not part of its identity, so the
+    // edit continues the same log instead of failing.
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture",
-        "allow_http":true,"policy":allow(),"cwd":"different-cwd"}),
+        "allow_http":true,"policy":allow(),"command_output_bytes":4096}),
     );
     assert!(run_in(tmp.path()).status.success());
     assert!(records(&log).len() > before, "the turn continued the log");
     assert_eq!(prompts(&tmp.path().join("session")), 2);
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);
-    // Its commands still run where it began.
+    // A call still runs where lh runs, which is where the test started it.
     let root = tmp.path().canonicalize().unwrap();
     let at = format!("exit 0\n\n{}\n", root.display());
     assert_eq!(tool_result(&requests[2], "where"), at);
@@ -2845,7 +2853,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     // What answered: the header, what requests carry, then the settings.
     assert_eq!(
         (log[0]["type"].as_str(), log[0]["version"].as_u64()),
-        (Some("session"), Some(11))
+        (Some("session"), Some(12))
     );
     assert_eq!(
         (log[1]["type"].as_str(), log[1]["model"].as_str()),
@@ -4342,11 +4350,12 @@ fn gone(pid: libc::pid_t) -> bool {
 fn team(dir: &Path, (lead, worker): (&Peer, &Peer), (more, extra): (Value, Value)) {
     // A team's commands run through the POSIX shell, as `configure` says.
     let mut config = json!({"default":"lead","allow_http":true,
-        "environment":["/bin/sh","-c"],
         "policy":{"shell":"allow","agent":"allow"},
         "profiles":{
-            "lead":{"endpoint":lead.url,"model":"lead-model","agents":["worker"]},
-            "worker":{"endpoint":worker.url,"model":"worker-model"}}});
+            "lead":{"endpoint":lead.url,"model":"lead-model","agents":["worker"],
+                "environment":["/bin/sh","-c"]},
+            "worker":{"endpoint":worker.url,"model":"worker-model",
+                "environment":["/bin/sh","-c"]}}});
     for (profile, fields) in [("lead", more), ("worker", extra)] {
         for (key, value) in fields.as_object().unwrap() {
             config["profiles"][profile][key] = value.clone();
@@ -4425,9 +4434,6 @@ fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_
         return;
     }
     let tmp = support::tempdir();
-    for dir in ["parent-work", "changed-work", "child-work"] {
-        fs::create_dir(tmp.path().join(dir)).unwrap();
-    }
     let send = |name: &str, prompt: &str, id: &str| {
         json!([
             agent(
@@ -4467,8 +4473,7 @@ fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_
     let config_path = tmp.path().join("config");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let inherited = probe_environment("parent-saved");
-    config["environment"] = inherited.clone();
-    config["cwd"] = json!("parent-work");
+    config["profiles"]["lead"]["environment"] = inherited.clone();
     write(&config_path, &config);
     support::succeeded(&run(tmp.path(), "delegate first"));
     let parent_path = tmp.path().join("session/conversation.jsonl");
@@ -4476,17 +4481,12 @@ fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_
     let child_path = tmp.path().join("session/agents/w/conversation.jsonl");
     let first_child = records(&child_path)[0].clone();
     assert_eq!(first_child["environment"], inherited);
-    assert_eq!(first_child["cwd"], json!(tmp.path().join("parent-work")));
     let edited = edited_session_header(&fs::read(&child_path).unwrap(), |header| {
         header["environment"] = probe_environment("child-saved");
-        header["cwd"] = json!(tmp.path().join("child-work"));
     });
     fs::write(&child_path, &edited).unwrap();
-    config["environment"] = probe_environment("changed-config");
-    config["cwd"] = json!("changed-work");
     for profile in ["lead", "worker"] {
         config["profiles"][profile]["environment"] = probe_environment(profile);
-        config["profiles"][profile]["cwd"] = json!("changed-work");
     }
     write(&config_path, config);
     support::succeeded(&support::output(
@@ -4502,20 +4502,19 @@ fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_
     assert!(fs::read(&child_path).unwrap().starts_with(&edited));
     let existing = records(&child_path)[0].clone();
     assert_eq!(existing["environment"], probe_environment("child-saved"));
-    assert_eq!(existing["cwd"], json!(tmp.path().join("child-work")));
     let fresh = records(&tmp.path().join("session/agents/fresh/conversation.jsonl"));
     assert_eq!(fresh[0]["environment"], inherited);
-    assert_eq!(fresh[0]["cwd"], json!(tmp.path().join("parent-work")));
     let lead = lead.stop();
     let worker = worker.stop();
     assert_eq!(lead.len(), 5);
     assert_eq!(worker.len(), 6);
-    for (index, id, name, cwd) in [
-        (1, "first", "parent-saved", "parent-work"),
-        (3, "existing", "child-saved", "child-work"),
-        (5, "fresh", "parent-saved", "parent-work"),
+    let here = tmp.path().canonicalize().unwrap();
+    for (index, id, name) in [
+        (1, "first", "parent-saved"),
+        (3, "existing", "child-saved"),
+        (5, "fresh", "parent-saved"),
     ] {
-        let expected = probe_output(name, &tmp.path().join(cwd), "probe");
+        let expected = probe_output(name, &here, "probe");
         assert_eq!(
             tool_result(&worker[index], id),
             format!("exit 0\n\n{expected}")

@@ -67,7 +67,6 @@ fn settings(log: &File) -> Option<Settings> {
 pub struct Listing {
     pub id: String,
     pub path: PathBuf,
-    pub cwd: PathBuf,
     /// When it began, unix milliseconds.
     pub created_ms: u64,
     /// The newest settings, if any were recorded.
@@ -124,7 +123,6 @@ fn list(entries: &mut Vec<Listing>, unavailable: &mut usize, id: String, path: P
         Ok((header, settings)) => entries.push(Listing {
             id: id.clone(),
             path: path.clone(),
-            cwd: header.cwd,
             created_ms: header.created_ms,
             settings,
             busy: super::busy(&path),
@@ -148,6 +146,7 @@ mod tests {
             name: None,
             profile: "found".into(),
             effort: None,
+            environment: None,
         });
         let line = format!("{}\n", serde_json::to_string(&record).unwrap());
         let chunk = 64 * 1024;

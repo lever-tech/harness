@@ -446,7 +446,11 @@ impl Terminal {
             None => from + row,
         };
         let line = self.rows.get(index)?;
-        Some((line.spans.iter()).map(|span| span.content.as_ref()).collect())
+        Some(
+            (line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect(),
+        )
     }
     /// The row the frame pins to the top of the transcript, when the newest
     /// user message's first row is above what the viewport shows: the row
@@ -801,7 +805,7 @@ fn selected_text(cells: &[Vec<Option<char>>], selection: &Selection) -> Option<S
 /// `text` in base64, the alphabet OSC 52 carries it in.
 fn base64(text: &str) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((text.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(text.len().div_ceil(3) * 4);
     for chunk in text.as_bytes().chunks(3) {
         let mut bits = [0u8; 3];
         bits[..chunk.len()].copy_from_slice(chunk);
@@ -881,10 +885,7 @@ pub(super) mod tests {
             start: (0, 0),
             end: (0, 40),
         };
-        assert_eq!(
-            selected_text(&rows, &whole).as_deref(),
-            Some("hello world")
-        );
+        assert_eq!(selected_text(&rows, &whole).as_deref(), Some("hello world"));
         // The half of a wide character that shows nothing is not a character,
         // and blank cells are nothing to copy.
         let wide = vec![vec![Some('字'), None, Some('x')]];

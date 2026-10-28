@@ -13,7 +13,7 @@ use crate::{
     control::{self, Notice},
     conversation::{PROMPT_LIMIT, Role},
     error::{Error, Result},
-    executor::Variables,
+    executor::{Argv, Variables},
     json,
     mcp::Servers,
     policy::Approval,
@@ -47,7 +47,7 @@ const RETURNED_BYTES: usize = 2 * PROMPT_LIMIT;
 static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 fn next_run() -> Result<u64> {
     NEXT_RUN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map(|n| n + 1)
         .map_err(|_| Error::new("RuntimeRunLimit"))
 }
@@ -97,6 +97,7 @@ struct SettingsChange {
     name: Option<Option<String>>,
     profile: Option<String>,
     effort: Option<Option<Effort>>,
+    environment: Option<Option<Argv>>,
     frame_effort: Option<Effort>,
 }
 impl SettingsChange {
@@ -119,6 +120,9 @@ impl SettingsChange {
             effort: base
                 .is_none_or(|base| base.effort != now.effort)
                 .then_some(now.effort),
+            environment: base
+                .is_none_or(|base| base.environment != now.environment)
+                .then(|| now.environment.clone()),
             frame_effort: effort,
         })
     }
@@ -126,6 +130,7 @@ impl SettingsChange {
         self.name.is_none()
             && self.profile.is_none()
             && self.effort.is_none()
+            && self.environment.is_none()
             && self.frame_effort.is_none()
     }
     fn merge(&mut self, next: Self) {
@@ -137,6 +142,9 @@ impl SettingsChange {
         }
         if next.effort.is_some() {
             self.effort = next.effort;
+        }
+        if next.environment.is_some() {
+            self.environment = next.environment;
         }
         if next.frame_effort.is_some() {
             self.frame_effort = next.frame_effort;
@@ -151,6 +159,9 @@ impl SettingsChange {
         }
         if let Some(effort) = self.effort {
             now.effort = effort;
+        }
+        if let Some(environment) = &self.environment {
+            now.environment.clone_from(environment);
         }
     }
 }
@@ -229,8 +240,7 @@ impl Session {
             Weak::new(),
             true,
             Reaper::new(Clock::default()).unwrap(),
-            crate::file::random()
-                .unwrap_or_else(|_| format!("{:x}", std::process::id())),
+            crate::file::random().unwrap_or_else(|_| format!("{:x}", std::process::id())),
         )
     }
     pub fn registered(
@@ -559,10 +569,14 @@ impl Session {
             .settings
             .clone()
             .or_else(|| {
+                // The fallback never takes the profile's launcher: a
+                // settlement of a name edit must not write a config value
+                // into a session whose header already holds its own.
                 machine.cfg.as_ref().map(|cfg| Settings {
                     name: None,
                     profile: cfg.name.clone(),
                     effort: cfg.effort,
+                    environment: None,
                 })
             })
             .ok_or(Error::new("InvalidSettings"))?;
@@ -856,7 +870,7 @@ impl Session {
     }
     fn work(
         self: Arc<Self>,
-        cfg: Config,
+        mut cfg: Config,
         mut task: Task,
         mut name: Option<String>,
         mut run: Run,
@@ -899,6 +913,13 @@ impl Session {
                     }))
                 },
             );
+            // A launcher `/environment` set before the first turn is still
+            // pending: the header that turn writes records it, and the
+            // settings record that follows says the same thing.
+            let pending = lock(&self.machine).pending.environment.clone().flatten();
+            if let Some(launcher) = pending {
+                cfg.profile.environment = launcher;
+            }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 turn::run(
                     &cfg,
@@ -1547,7 +1568,7 @@ mod tests {
         test_support::write(
             &config_path,
             test_support::config(json!({
-                "endpoint": endpoint, "model": "synthetic", "cwd": path, "command_descriptions": false,
+                "endpoint": endpoint, "model": "synthetic", "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -1599,7 +1620,7 @@ mod tests {
         test_support::write(
             &config,
             json!({
-                "default":"root", "cwd":path, "proxy_env":false, "command_descriptions":false,
+                "default":"root", "proxy_env":false, "command_descriptions":false,
                 "policy":{"agent":"allow"},
                 "profiles":{
                     "root":{"endpoint":root,"model":"root","agents":["child"]},
@@ -1621,12 +1642,29 @@ mod tests {
                 return question;
             }
             if Instant::now() >= end {
-                eprintln!("DEBUG root busy={:?} questions={:?}", session.busy(), session.questions());
+                eprintln!(
+                    "DEBUG root busy={:?} questions={:?}",
+                    session.busy(),
+                    session.questions()
+                );
                 for child in registry.snapshot() {
-                    eprintln!("DEBUG session {:?} busy={:?} questions={:?}", child.path, child.busy(), child.questions());
+                    eprintln!(
+                        "DEBUG session {:?} busy={:?} questions={:?}",
+                        child.path,
+                        child.busy(),
+                        child.questions()
+                    );
                 }
-                for path in [&session.path, &session.path.join("agents/c"), &session.path.join("agents/c/agents/g")] {
-                    eprintln!("DEBUG log {path:?}: {}", std::fs::read_to_string(path.join("conversation.jsonl")).unwrap_or_default());
+                for path in [
+                    &session.path,
+                    &session.path.join("agents/c"),
+                    &session.path.join("agents/c/agents/g"),
+                ] {
+                    eprintln!(
+                        "DEBUG log {path:?}: {}",
+                        std::fs::read_to_string(path.join("conversation.jsonl"))
+                            .unwrap_or_default()
+                    );
                 }
                 panic!("linked question was not published");
             }
@@ -2307,9 +2345,11 @@ mod tests {
             direct.questions[0].child.is_none(),
             "question is published in its own session, not the parent"
         );
-        assert!(test_support::records(&grand.path.join(LOG)).iter().any(
-            |record| record["type"] == "message" && record["message"]["role"] == "user"
-        ));
+        assert!(
+            test_support::records(&grand.path.join(LOG))
+                .iter()
+                .any(|record| record["type"] == "message" && record["message"]["role"] == "user")
+        );
         let through_child = registry.poll(&child, "child-view", 0, 0).unwrap();
         assert_eq!(through_child.questions[0].child.as_deref(), Some("g"));
         let mut grand_cfg = Config::load(&cfg.path, Some("grand")).unwrap();
@@ -2962,7 +3002,6 @@ mod tests {
         let launch = crate::mcp::Launch {
             program: Path::new(&command[0]),
             args: &command[1..],
-            cwd: tmp.path(),
             environment: [
                 "HOME",
                 "XDG_CONFIG_HOME",
@@ -3138,9 +3177,7 @@ mod tests {
                 .unwrap();
             let end = Instant::now() + HANG;
             let update = loop {
-                let update = session
-                    .poll("view", finished_cursor, 0)
-                    .unwrap();
+                let update = session.poll("view", finished_cursor, 0).unwrap();
                 if update.busy.is_none() {
                     break update;
                 }
@@ -3402,7 +3439,7 @@ mod tests {
         let path = tmp.path().join("session");
         crate::file::create_dir(&path).unwrap();
         let mut bytes = serde_json::to_vec(&json!({
-            "type":"session", "version":0, "cwd":tmp.path(),
+            "type":"session", "version":0,
             "environment":["/bin/sh","-c"], "created_ms":0,
         }))
         .unwrap();
@@ -3530,10 +3567,7 @@ mod tests {
         );
         assert!(session.retained());
         // Losing this response did not remove recovery state.
-        assert_eq!(
-            session.poll("reader", 0, 0).unwrap().returned.len(),
-            2
-        );
+        assert_eq!(session.poll("reader", 0, 0).unwrap().returned.len(), 2);
         // The delivery claim this view took does not expire: polling again
         // with the same returned cursor leaves the text with its holder.
         assert!(
@@ -3610,13 +3644,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(
-            session
-                .poll("other", 0, 0)
-                .unwrap()
-                .pending,
-            expected[1..]
-        );
+        assert_eq!(session.poll("other", 0, 0).unwrap().pending, expected[1..]);
         {
             let machine = lock(&session.machine);
             let mut state = lock(&session.state);
@@ -3655,10 +3683,7 @@ mod tests {
             let mut state = lock(&session.state);
             state
                 .event(
-                    Event::Record(Record::done(
-                        &Err(Error::new("Cancelled")),
-                        0,
-                    )),
+                    Event::Record(Record::done(&Err(Error::new("Cancelled")), 0)),
                     &session.path,
                 )
                 .unwrap();
@@ -3674,9 +3699,7 @@ mod tests {
             finish_fixture(&session, end, true);
         }
         session.maintain();
-        let after_finish = session
-            .poll("other", 0, 0)
-            .unwrap();
+        let after_finish = session.poll("other", 0, 0).unwrap();
         assert!(after_finish.busy.is_none());
         assert!(after_finish.pending.is_empty());
         assert!(
@@ -3933,9 +3956,7 @@ mod tests {
             .unwrap();
         // Repeated polling/command piggybacks acknowledge only the earlier
         // actual application, even if a background receive preceded it.
-        let pending = session
-            .poll("client-2", 0, first.returned_cursor)
-            .unwrap();
+        let pending = session.poll("client-2", 0, first.returned_cursor).unwrap();
         assert_eq!(pending.returned.len(), 1);
         assert_eq!(pending.returned[0].sequence, orphan.sequence);
         assert_eq!(pending.returned[0].text, orphan.text);
@@ -4022,13 +4043,7 @@ mod tests {
             },
             true,
         );
-        assert!(
-            session
-                .poll("other", 0, 0)
-                .unwrap()
-                .returned
-                .is_empty()
-        );
+        assert!(session.poll("other", 0, 0).unwrap().returned.is_empty());
         assert_eq!(lock(&session.state).returned_bytes, RETURNED_BYTES);
         assert_eq!(
             session
@@ -4112,6 +4127,7 @@ mod tests {
         assert_eq!(base.name.as_deref(), Some("initial attachment"));
         let now = Settings {
             name: Some("renamed while busy".into()),
+            environment: None,
             ..base.clone()
         };
         let before = fs::metadata(session.path.join(LOG)).unwrap().len();
@@ -4169,9 +4185,11 @@ mod tests {
             name: Some("before".into()),
             profile: cfg.name.clone(),
             effort: None,
+            environment: None,
         };
         let now = Settings {
             name: Some("after".into()),
+            environment: None,
             ..base.clone()
         };
         let mut owners = Vec::new();
@@ -4185,7 +4203,6 @@ mod tests {
                 writer
                     .start(
                         session::Header {
-                            cwd: tmp.path().into(),
                             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                             created_ms: 0,
                         },
@@ -4257,6 +4274,7 @@ mod tests {
                     Some(&base),
                     &Settings {
                         name: Some("after".into()),
+                        environment: None,
                         ..base.clone()
                     },
                     None,
@@ -4350,6 +4368,7 @@ mod tests {
             .unwrap();
         let now = Settings {
             name: Some("deferred rename".into()),
+            environment: None,
             ..base.clone()
         };
         let writer = session::Session::existing(&session.path).unwrap();
@@ -4414,6 +4433,7 @@ mod tests {
             name: Some("old".into()),
             profile: cfg.name.clone(),
             effort: None,
+            environment: None,
         };
         let mut frame = crate::turn::frame(&cfg, &[]);
         frame.instructions = "newest independently edited instructions\n".into();
@@ -4423,7 +4443,6 @@ mod tests {
             writer
                 .start(
                     session::Header {
-                        cwd: tmp.path().into(),
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
@@ -4435,6 +4454,7 @@ mod tests {
         lock(&session.state).busy = Some(7); // deterministic deferred-settings boundary
         let renamed = Settings {
             name: None,
+            environment: None,
             ..base.clone()
         };
         session
@@ -4443,6 +4463,7 @@ mod tests {
         let other = Settings {
             profile: "other".into(),
             effort: Some(Effort::High),
+            environment: None,
             ..base.clone()
         };
         session
@@ -4475,6 +4496,7 @@ mod tests {
             Some(Settings {
                 name: None,
                 profile: "other".into(),
+                environment: None,
                 effort: Some(Effort::High)
             })
         );
@@ -4486,10 +4508,7 @@ mod tests {
         assert_eq!(edits[0]["type"], json!("settings"));
         assert_eq!(edits[1]["type"], json!("frame"));
         let end = fs::metadata(session.path.join(LOG)).unwrap().len();
-        assert_eq!(
-            session.poll("reader", 0, 0).unwrap().log_end,
-            Some(end)
-        );
+        assert_eq!(session.poll("reader", 0, 0).unwrap().log_end, Some(end));
         assert!(!session.retained());
     }
     #[test]
@@ -4509,6 +4528,7 @@ mod tests {
             name: None,
             profile: cfg.name.clone(),
             effort: None,
+            environment: None,
         };
         session.settle(None, None, &now, None).unwrap();
         assert!(!session.path.exists());
@@ -4848,6 +4868,7 @@ mod tests {
                     Some(&base),
                     &Settings {
                         name: Some("after".into()),
+                        environment: None,
                         ..base.clone()
                     },
                     None,
@@ -4926,7 +4947,7 @@ mod tests {
         test_support::write(
             &config_path,
             test_support::config(
-                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","cwd":tmp.path()}),
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic"}),
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -5013,7 +5034,6 @@ mod tests {
             writer
                 .start(
                     session::Header {
-                        cwd: tmp.path().into(),
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
@@ -5121,13 +5141,13 @@ mod tests {
             name: Some("old".into()),
             profile: cfg.name.clone(),
             effort: cfg.effort,
+            environment: None,
         };
         let before = {
             let (mut writer, _) = session::Session::open(&session.path).unwrap();
             writer
                 .start(
                     session::Header {
-                        cwd: tmp.path().into(),
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
@@ -5151,6 +5171,7 @@ mod tests {
             name: Some("new".into()),
             profile: "other".into(),
             effort: Some(Effort::High),
+            environment: None,
         };
         session
             .settle(Some(run), Some(&base), &now, Some(Effort::High))
@@ -5235,7 +5256,10 @@ mod tests {
         assert_eq!(status.questions.len(), 1);
         assert_eq!(status.questions[0].id, asked.id);
         assert_eq!(status.questions[0].call, "printf never-executed");
-        assert!(status.queued.is_empty(), "nothing waits behind the approval");
+        assert!(
+            status.queued.is_empty(),
+            "nothing waits behind the approval"
+        );
         assert_eq!(status.seen, session.poll("late", 0, 0).unwrap().log_end);
     }
 

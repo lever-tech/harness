@@ -206,7 +206,7 @@ impl Handle {
 }
 
 fn allocate(next: &AtomicU64) -> Result<u64> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map(|previous| previous + 1)
         .map_err(|_| Error::new("ApprovalIdLimit"))
 }

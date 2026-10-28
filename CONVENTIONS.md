@@ -4,9 +4,12 @@
 - Scope: inference, controlled execution, conversation continuity. Tools:
   `shell`, `mcp` (stdio, tools only), `agent`. All else is another program.
 - The key command, policy programs, MCP servers, and snippets run locally.
-- A session records its execution environment and host launch context; only
-  explicit user action changes them, never a profile or config edit.
-  Host launch paths are not the target environment's context.
+- A session records the launcher its commands run through; only explicit user
+  action changes it, never a profile or config edit: `/environment` for one
+  session, `/profile` for the profile's. A launcher is a program and its
+  arguments, with the command appended last, and lh learns no directory syntax:
+  a place is a word in the launcher, and a profile is a place. lh spawns with no
+  working directory, so a command inherits lh's own.
 - One workflow over overlapping options. Minimal API; no implicit state
   beyond the shared runtime and documented config/session state.
 - User-facing times are in seconds. A setting nobody tunes is a constant.
@@ -111,7 +114,12 @@
 - A data table names its source and rule.
 - `cargo fmt`, Clippy clean, direct control flow.
 - Tests are offline, seeded, with synthetic secrets, and never wait on real
-  time. Test failures and cleanup; a failed operation changes nothing.
+  time: no `sleep`, no retry to pass, no polling a wall clock. Wait on the
+  thing itself, bounded by the test clock. A gate step over its window is a
+  slow test to fix, never a window to raise. Test failures and cleanup; a
+  failed operation changes nothing.
+- The fast gate is `mk check`. Release, fuzz, and hermetic `mk ci` run as the
+  last step of a finished task, or when the user asks.
 - A seeded case owns its directory, peer and clock, so `fuzz_parallel` runs
   them on threads; a case that shares state stays on `fuzz`. The hang bound
   is seconds: a hung program fails the run, it does not hold it.

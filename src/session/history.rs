@@ -3,6 +3,7 @@
 //! whole or not at all.
 use super::{Header, Trace};
 use crate::conversation::{artifact, artifact_index};
+use crate::executor::Argv;
 use crate::{
     config::endpoint_url,
     conversation::{
@@ -135,17 +136,24 @@ pub struct McpRecord {
     pub arguments: Option<Map<String, Value>>,
 }
 /// What a turn runs with and the request never carries: the session's name,
-/// and the profile and explicit effort that answer.
+/// the profile and explicit effort that answer, and the launcher its
+/// commands run through once `/environment` changed it from the header's.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub name: Option<String>,
     pub profile: String,
     pub effort: Option<Effort>,
+    pub environment: Option<Argv>,
 }
 impl Settings {
     fn valid(&self) -> bool {
-        self.name.as_deref().is_none_or(text::valid_label) && text::valid_label(&self.profile)
+        let applies = self.environment.as_ref().is_none_or(|argv| {
+            argv.validate().is_ok() && argv.bytes() <= crate::executor::LAUNCHER_LIMIT
+        });
+        applies
+            && self.name.as_deref().is_none_or(text::valid_label)
+            && text::valid_label(&self.profile)
     }
 }
 /// Where requests go, how, and everything they carry besides the messages,
@@ -771,7 +779,6 @@ mod tests {
     #[test]
     fn an_edit_drops_removed_messages_from_the_display_tail() {
         let header = Header {
-            cwd: "/fixture".into(),
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             created_ms: 0,
         };

@@ -79,10 +79,13 @@ impl PartialEq for Variables {
 }
 impl Eq for Variables {}
 
-/// A program and its arguments, as a config names an MCP server or the
-/// `environment` commands run through, such as `["bash", "-c"]` or
-/// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
-/// NUL.
+/// Bytes of a launcher's whole text, as `/environment` bounds what an editor
+/// may hand back and a session record keeps.
+pub const LAUNCHER_LIMIT: usize = 4096;
+/// A program and its arguments, as a config names an MCP server or a
+/// profile's `environment` for the commands to run through, such as
+/// `["bash", "-c"]` or `["ssh", "-T", "host"]`. The program is never empty,
+/// and no part holds a NUL.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Vec<String>")]
 pub struct Argv {
@@ -123,6 +126,10 @@ impl Argv {
         }
         Ok(())
     }
+    /// The bytes its program and arguments take together.
+    pub fn bytes(&self) -> usize {
+        self.program.as_os_str().len() + (self.args.iter()).map(String::len).sum::<usize>()
+    }
     /// The program and its arguments, as a config writes them.
     pub fn words(&self) -> Vec<String> {
         let program = self.program.to_string_lossy().into_owned();
@@ -147,7 +154,6 @@ pub struct ShellCall {
     pub command: String,
     /// Shown to the user instead of the command.
     pub description: String,
-    pub cwd: PathBuf,
     /// What the command runs through: it is the last argument, never
     /// parsed here.
     pub environment: Argv,
@@ -185,7 +191,6 @@ pub fn execute(
     command
         .args(&call.environment.args)
         .arg(&call.command)
-        .current_dir(&call.cwd)
         .env_clear()
         .envs(variables.iter().cloned());
     let input = (call.input.as_ref()).map(|input| input.file.try_clone());
@@ -201,16 +206,12 @@ pub fn execute(
     if run.error == Some(SPAWN_FAILED) {
         let program = &call.environment.program;
         let environment = |reason: String| {
-            Some(format!(
+            format!(
                 "{}: {reason} (set by the session's saved `environment`)",
                 program.display()
-            ))
+            )
         };
-        run.spawn_error = match (call.cwd.is_dir(), run.spawn_error) {
-            (false, _) => Some(format!("cwd {} is not a directory", call.cwd.display())),
-            (true, Some(reason)) => environment(reason),
-            (true, None) => None,
-        };
+        run.spawn_error = run.spawn_error.map(environment);
     }
     Ok(run)
 }
@@ -1015,7 +1016,6 @@ mod tests {
             tool_call_id: "c".into(),
             command: "true".into(),
             description: String::new(),
-            cwd: "/".into(),
             environment: vec![program.into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,
@@ -1056,7 +1056,6 @@ mod tests {
             tool_call_id: "c".into(),
             command: "true".into(),
             description: String::new(),
-            cwd: "/".into(),
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,

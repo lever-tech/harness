@@ -1513,7 +1513,10 @@ impl State {
     /// selection.
     pub fn hold(&mut self, mouse: &Mouse) {
         let cell = (mouse.row, mouse.column);
-        self.selection = Some(Selection { start: cell, end: cell });
+        self.selection = Some(Selection {
+            start: cell,
+            end: cell,
+        });
     }
     /// The cell the pointer is over now: the selection grows to it.
     pub fn drag(&mut self, mouse: &Mouse) {
@@ -1581,11 +1584,10 @@ impl State {
         let room = height.saturating_sub(fixed + usize::from(self.scroll > 0));
         let children = self.children(width, room.min(4));
         strip.extend(children);
-        let back = (self.scroll > 0 && strip.len() + fixed < height)
-            .then(|| {
-                strip.push(self.scrolled(width));
-                strip.len() - 1
-            });
+        let back = (self.scroll > 0 && strip.len() + fixed < height).then(|| {
+            strip.push(self.scrolled(width));
+            strip.len() - 1
+        });
         let below = total.saturating_sub(above + prompt.len());
         // A strip row of its own already sets the block off: the way back
         // from a scroll is mostly blank, so a blank above it reads as two.
@@ -1593,7 +1595,7 @@ impl State {
         let mut row = gap + strip.len() + 1 + row;
         // What a click on each row does, in the order the rows are added: the
         // question's keys, and then the row that says a scroll is in effect.
-        let mut strip_hits: Vec<Vec<Hit>> = (strip.iter()).map(|line| answers(line)).collect();
+        let mut strip_hits: Vec<Vec<Hit>> = strip.iter().map(answers).collect();
         if let Some(index) = back {
             strip_hits[index] = vec![Hit {
                 start: 0,
@@ -2188,7 +2190,6 @@ mod tests {
                 tool_call_id: "one".into(),
                 command: "true".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -2799,7 +2800,11 @@ mod tests {
         assert_eq!(ui.prompt.text, "see $review.txt");
         ui.prompt.set("$".into());
         super::tests::tab(&mut ui);
-        assert_eq!(listed(&ui).last().unwrap(), "2/2", "a bare `$` lists them all");
+        assert_eq!(
+            listed(&ui).last().unwrap(),
+            "2/2",
+            "a bare `$` lists them all"
+        );
         let Action::Snippet(start, path, _, _) = press(&mut ui, "\r") else {
             panic!("Enter expands the choice");
         };
@@ -3496,7 +3501,6 @@ mod tests {
             tool_call_id: "one".into(),
             command: "true".into(),
             description: String::new(),
-            cwd: "/fixture".into(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout: 1,
             input: None,
@@ -3564,7 +3568,6 @@ mod tests {
             tool_call_id: "one".into(),
             command: "curl -H 'token: synthetic-secret'".into(),
             description: String::new(),
-            cwd: "/fixture".into(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout: 1,
             input: None,
@@ -3671,7 +3674,6 @@ mod tests {
                 // escape bytes; a newline starts a row that hangs under `? `.
                 command: "echo \u{4e16}\u{754c}\nsecond line that is long".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -3706,7 +3708,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(rebuilt.starts_with("echo \u{4e16}\u{754c}second line that is long"));
-        assert!(rebuilt.contains("environment /bin/sh -c · cwd /fixture · timeout 1s"));
+        assert!(rebuilt.contains("environment /bin/sh -c · timeout 1s"));
         assert!(rebuilt.ends_with("no shell rule matches: ask"));
     }
 
@@ -3720,7 +3722,6 @@ mod tests {
                     tool_call_id: "one".into(),
                     command: "curl -H 'token: synthetic'".into(),
                     description: description.into(),
-                    cwd: "/fixture".into(),
                     environment: environment(&["/bin/sh", "-c"]),
                     timeout: 1,
                     input: None,
@@ -3742,7 +3743,7 @@ mod tests {
             [
                 "? curl -H 'token: synthetic'",
                 "  fetch the build log\\u{1b}[2J",
-                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
+                "  environment /bin/sh -c · timeout 1s",
             ]
         );
         // No description, or one the user does not read: no row either way.
@@ -3750,7 +3751,7 @@ mod tests {
             let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
             assert_eq!(
                 rows[command + 1].as_str(),
-                "  environment /bin/sh -c · cwd /fixture · timeout 1s"
+                "  environment /bin/sh -c · timeout 1s"
             );
         }
     }
@@ -3764,7 +3765,6 @@ mod tests {
                 tool_call_id: "one".into(),
                 command: command.into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -3797,7 +3797,7 @@ mod tests {
             shown(&ui),
             [
                 "? second",
-                "  child w · environment /bin/sh -c · cwd /fixture · timeout 1s"
+                "  child w · environment /bin/sh -c · timeout 1s"
             ]
         );
         assert!(matches!(ui.answer(&yes, later), Action::None));
@@ -3826,7 +3826,6 @@ mod tests {
                 tool_call_id: "one".into(),
                 command: "echo \x1b[2J\u{200b}\n\t".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -3849,7 +3848,7 @@ mod tests {
             [
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
-                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
+                "  environment /bin/sh -c · timeout 1s",
                 "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
@@ -3872,7 +3871,6 @@ mod tests {
                 tool_call_id: "two".into(),
                 command: "cat".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["ssh", "-T", "box 1"]),
                 timeout: 1,
                 input: Some(crate::executor::Input {
@@ -3891,7 +3889,7 @@ mod tests {
             texts(&ui.take()),
             [
                 "? cat",
-                "  environment ssh -T 'box 1' · cwd /fixture · timeout 1s · input list: 4 bytes",
+                "  environment ssh -T 'box 1' · timeout 1s · input list: 4 bytes",
                 "  no shell rule matches: ask",
             ]
         );
@@ -4404,10 +4402,17 @@ mod tests {
         let (rows, _, _) = ui.input(10);
         let rule = rows[1].text();
         assert_eq!(columns(&rule), ui.limit());
-        assert!(rule.contains("─ \u{2191} 3 more ─"), "three rows above: {rule}");
+        assert!(
+            rule.contains("─ \u{2191} 3 more ─"),
+            "three rows above: {rule}"
+        );
         assert!(rule.ends_with('─'), "the rule still ends the row: {rule}");
         // No prompt row stands for another: only text and the cursor's row.
-        assert!(rows[2..5].iter().all(|row| !row.text().contains('\u{2191}')));
+        assert!(
+            rows[2..5]
+                .iter()
+                .all(|row| !row.text().contains('\u{2191}'))
+        );
         // A phase keeps a rule cell between it and the counts.
         ui.activity = Some("working");
         ui.since = Some(ui.clock.now());
@@ -4450,7 +4455,10 @@ mod tests {
         ui.meta.name = Some("parser".into());
         let (above, below) = counts(&mut ui);
         assert!(above.contains("\u{2191} 3 more"), "{above:?}");
-        let (x, y) = (glyph(&above, '\u{2191}').unwrap(), glyph(&below, '\u{2193}').unwrap());
+        let (x, y) = (
+            glyph(&above, '\u{2191}').unwrap(),
+            glyph(&below, '\u{2193}').unwrap(),
+        );
         assert_eq!(x, y, "one column: {above:?} {below:?}");
         // The glyph is one cell into ` ↑ N more `, whose middle is the row's.
         assert_eq!(x - 1 + 5, ui.limit() / 2, "on the middle: {above:?}");
@@ -4584,10 +4592,7 @@ mod tests {
             bottom.ends_with("───") && bottom.starts_with('─'),
             "{bottom}"
         );
-        assert_eq!(
-            texts(&live)[..4],
-            ["", rule.as_str(), "", bottom.as_str()]
-        );
+        assert_eq!(texts(&live)[..4], ["", rule.as_str(), "", bottom.as_str()]);
         assert!(texts(&live)[4].starts_with("fast"), "{}", texts(&live)[4]);
     }
 
@@ -4822,8 +4827,7 @@ mod tests {
             .expect("the bottom rule");
         assert_eq!(shown[top + 1..bottom], ["two", "lines"], "{shown:?}");
         assert!(
-            (top + 1..bottom)
-                .all(|at| rows[at].0.iter().all(|(style, _)| *style == Style::Plain)),
+            (top + 1..bottom).all(|at| rows[at].0.iter().all(|(style, _)| *style == Style::Plain)),
             "the rows between the rules are the prompt's: {shown:?}"
         );
         // The strip sits above the top rule, the status line under the bottom.

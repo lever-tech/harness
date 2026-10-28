@@ -1,7 +1,7 @@
 # Dependencies
 
-`Cargo.lock` and `flake.lock` pin everything (nixpkgs `c043004d`, rustc
-1.97.1, also named in `rust-toolchain.toml`). Nothing is downloaded at
+`Cargo.lock` and `flake.lock` pin everything (nixpkgs `31ecbaca`, rustc
+1.99.0, also named in `rust-toolchain.toml`). Nothing is downloaded at
 runtime. Node.js, pinned by the same Nix input, runs the client tests with
 its built-in test runner; it is not a runtime dependency of `lh`.
 

@@ -110,9 +110,8 @@ impl Usage {
     /// Whether the reported cost is a price: a provider's zero against
     /// non-zero tokens is a hole in its accounting, not a free request.
     pub fn reports_cost(&self) -> bool {
-        self.cost_usd.is_some_and(|cost| {
-            cost != 0.0 || self.prompt_tokens + self.completion_tokens == 0
-        })
+        self.cost_usd
+            .is_some_and(|cost| cost != 0.0 || self.prompt_tokens + self.completion_tokens == 0)
     }
     /// A nonsensical reported cost is discarded, not propagated or guessed.
     /// Cache counts that exceed the prompt total are dropped as inconsistent,
