@@ -238,13 +238,16 @@ impl Pty {
     /// Send a prompt from Insert mode and wait for the turn to end on `reply`.
     /// The reply streams before the turn's last records and the phase row
     /// leaves at the response's end, so the stats row that turn wrote is what
-    /// says it is over; the view learns idle from its next poll.
+    /// says it is over. The view learns from the poll after that one that no
+    /// turn runs, and the next command is checked against it: the row that
+    /// says so is the one naming the key that would cancel the turn, so wait
+    /// for that row to leave instead of for time to pass.
     fn turn(&mut self, prompt: &str, reply: &str) {
         self.send(format!("{prompt}\r").as_bytes());
         self.until(reply);
         self.until(" in, ");
         self.idle();
-        thread::sleep(Duration::from_millis(50));
+        self.absent("ctrl-c cancels");
     }
     /// Quit with Ctrl-D and check the terminal is restored.
     pub(super) fn quit(&mut self) {
