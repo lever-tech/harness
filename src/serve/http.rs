@@ -522,6 +522,7 @@ pub fn status(error: &Error) -> u16 {
         | "UnknownProfile"
         | "InvalidContentType"
         | "UnsupportedCommand"
+        | "EditorUnavailable"
         | "NothingToRewind"
         | "InvalidSession"
         | "SessionProfileMismatch" => 400,

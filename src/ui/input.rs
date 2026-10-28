@@ -278,14 +278,7 @@ fn csi(bytes: &[u8], end: bool) -> Step {
             (0, b'm') => Code::Release,
             _ => Code::Other,
         };
-        return Step::Mouse(
-            Mouse {
-                code,
-                column,
-                row,
-            },
-            used,
-        );
+        return Step::Mouse(Mouse { code, column, row }, used);
     }
     // Each parameter's first part; kitty puts more after a colon.
     let mut numbers = text.split(';').map(|part| {
@@ -431,13 +424,7 @@ mod tests {
         // The mouse, in SGR form: the wheel's notches, the primary button's
         // press, drag, and release, and the other buttons, on a cell counted
         // from one.
-        let mouse = |code, column, row| {
-            Input::Mouse(Mouse {
-                code,
-                column,
-                row,
-            })
-        };
+        let mouse = |code, column, row| Input::Mouse(Mouse { code, column, row });
         for (bytes, expected) in [
             (&b"\x1b[<64;12;5M"[..], mouse(Code::WheelUp, 11, 4)),
             (b"\x1b[<65;12;5M", mouse(Code::WheelDown, 11, 4)),

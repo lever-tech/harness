@@ -5,17 +5,40 @@ local cargo = bin("cargo")
 local nix = bin("nix")
 local node = bin("node")
 
+-- Every gate step runs inside a wall window, and a step over its window fails
+-- naming itself. `scripts/budget` measures it, so a test that waits on real
+-- time fails at once instead of making the gate too slow to run: fix the test,
+-- never raise the window. The windows below sum to under a minute and a half,
+-- and a warm run of the whole gate takes about twenty-five seconds.
+local budget = bin("sh")
+local measure = (os.getenv("PWD") or ".") .. "/scripts/budget"
+local function step(seconds, ...)
+  return budget(measure, tostring(seconds), ...)
+end
+
 -- Provision dependencies once; fetching is the one step that needs network.
 task("fetch", cargo("fetch", "--locked"))
 
--- Tasks that need the network or no lockfile stay plain.
 task("fmt", cargo("fmt", "--all"))
-task("fmt-check", cargo("fmt", "--all", "--", "--check"))
+task("fmt-check", step(10, "cargo", "fmt", "--all", "--", "--check"))
 task("clean", cargo("clean"))
 
--- Everything below is offline and lockfile-pinned.
-task("clippy", cargo("clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"))
-task("test", cargo("test", "--offline", "--locked"))
+-- The fast gate: `mk check` after every change. Offline and lockfile-pinned.
+task("clippy", step(45, "cargo", "clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"))
+task("test", step(30, "cargo", "test", "--offline", "--locked"))
+task("test-client", step(5, "node", "--test", "src/serve/client.test.cjs"))
+task("check", needs("fmt-check", "clippy", "test", "test-client"))
+
+-- Slow checks. Run one only when you believe the task is finished and it is
+-- your last step, or when the user asks: they are not part of `mk check`.
+task("test-release", cargo("test", "--offline", "--locked", "--release"))
+-- The seeded tests with 20 times their cases, on new seeds; a failure prints
+-- the `LH_SEED` that replays it.
+task("fuzz", with_env({ LH_RUNS = "20" }, cargo("test", "--offline", "--locked", "--lib", "--test", "binary")))
+task("build", cargo("build", "--offline", "--locked", "--release"))
+-- What CI runs: fmt, Clippy, and the tests, each a hermetic Nix build.
+task("ci", nix("flake", "check"))
+
 task("audit", cargo("run", "--offline", "--locked", "--example", "session-audit", "--", args()))
 task("test-audit", cargo("test", "--offline", "--locked", "--example", "session-audit"))
 -- Explicit live opt-in: fixed Luna/medium, synthetic data, at most 3 inference attempts.
@@ -23,11 +46,6 @@ task("test-audit", cargo("test", "--offline", "--locked", "--example", "session-
 task("eval-compaction", cargo("run", "--offline", "--locked", "--example", "compaction-eval", "--", args()))
 task("test-compaction-eval", cargo("test", "--offline", "--locked", "--example", "compaction-eval"))
 task("measure-tracing", cargo("test", "--offline", "--locked", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
-task("test-release", cargo("test", "--offline", "--locked", "--release"))
--- The seeded tests with 20 times their cases, on new seeds; a failure prints
--- the `LH_SEED` that replays it.
-task("fuzz", with_env({ LH_RUNS = "20" }, cargo("test", "--offline", "--locked", "--lib", "--test", "binary")))
-task("build", cargo("build", "--offline", "--locked", "--release"))
 -- `mk run` opens the TUI; `mk run -- auth login` (or `-- --config FILE`) passes
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))
@@ -41,9 +59,3 @@ task("test-bin", seq(
   cargo("build", "--offline", "--locked"),
   with_env({ LH_BIN = os.getenv("LH_BIN") or built }, cargo("test", "--offline", "--locked", "--test", "binary"))
 ))
-
-task("test-client", node("--test", "src/serve/client.test.cjs"))
-
-task("check", needs("fmt-check", "clippy", "test", "test-client"))
--- What CI runs: fmt, Clippy, and the tests, each a hermetic Nix build.
-task("ci", nix("flake", "check"))

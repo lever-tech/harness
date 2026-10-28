@@ -1,7 +1,7 @@
 {
   description = "Lever Harness — Rust development environment";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/c043004d1c6985732bcc1cbc5a9c9aecbbb4e0f0";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/31ecbaca1bdefa45dffc409f0250bd8039ea0010";
 
   outputs = { nixpkgs, ... }:
     let
@@ -47,6 +47,17 @@
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.gitMinimal
               pkgs.cacert pkgs.nodejs
             ];
+            # One build directory for the repository, shared by all of its
+            # worktrees: a cold build is paid once, not once per worktree.
+            shellHook = ''
+              if [ -z "''${CARGO_TARGET_DIR:-}" ]; then
+                common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+                if [ -n "$common" ]; then
+                  CARGO_TARGET_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/lh/target/$(basename "$(dirname "$common")")"
+                  export CARGO_TARGET_DIR
+                fi
+              fi
+            '';
           };
         });
 

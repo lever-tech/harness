@@ -414,7 +414,6 @@ mod tests {
         session
             .start(
                 Header {
-                    cwd: "/fixture".into(),
                     environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                     created_ms: 0,
                 },

@@ -228,10 +228,12 @@ mod tests {
         // Different sessions spread over the pool, and every color is
         // reachable from it.
         let picked: std::collections::BTreeSet<u8> = (0..64)
-            .map(|n| match term.colors(&colors, &format!("session-{n}")).accent {
-                Color::Index(index) => index,
-                other => panic!("{other:?}"),
-            })
+            .map(
+                |n| match term.colors(&colors, &format!("session-{n}")).accent {
+                    Color::Index(index) => index,
+                    other => panic!("{other:?}"),
+                },
+            )
             .collect();
         assert!(picked.len() > 1, "the pool is used");
         assert!((picked.iter()).all(|index| (9..=14).contains(index)));

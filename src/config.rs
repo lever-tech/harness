@@ -4,7 +4,7 @@ use crate::{
     conversation::{PROMPT_LIMIT, server_named, tool_named},
     error::{Error, Fact, Result},
     executor::{Argv, Variables},
-    file::{self, absolute, directory, read, resolve},
+    file::{self, absolute, read, resolve},
     http::Url,
     json::{self, Int},
     keys::Bindings,
@@ -128,9 +128,11 @@ impl Accent {
     pub fn pick(&self, seed: &str) -> Color {
         // FNV-1a: a hash a pool of a few colors needs, and one that does not
         // change between builds or runs.
-        let hash = (seed.as_bytes()).iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+        let hash = (seed.as_bytes())
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
         match self.0.len() {
             0 => Color::Default,
             len => self.0[(hash % len as u64) as usize],
@@ -251,11 +253,9 @@ layer! {
     /// does: allow, ask, deny, or a program that decides. The last match
     /// wins; a call none matches asks.
     policy: Policy,
-    /// Where a new session's commands run. Unset means the directory lh
-    /// starts in.
-    cwd: PathBuf,
-    /// Launcher saved by a new session: a program and its first arguments;
-    /// the command is the last. Existing sessions use their saved launcher.
+    /// A profile's launcher: a program and its first arguments, and the
+    /// command last. A session keeps the launcher it saved, which
+    /// `/environment` edits.
     environment: Argv,
     ca_file: PathBuf,
     /// Plain HTTP to any host, keys included; to a loopback host it is
@@ -331,6 +331,7 @@ pub struct Profile {
     pub agents: Vec<String>,
     pub max_running_agents: Int<1, 64>,
     pub extra_body: Option<Map<String, Value>>,
+    pub environment: Argv,
 }
 
 /// The rest of the settings, merged: the file's, the profile's over them,
@@ -346,8 +347,6 @@ pub struct File {
     pub snippets: Vec<PathBuf>,
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
     pub policy: Policy,
-    pub cwd: Option<PathBuf>,
-    pub environment: Argv,
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
     pub proxy_env: bool,
@@ -377,8 +376,6 @@ impl File {
             snippets: layer.snippets.take().unwrap_or_default(),
             mcp_servers: layer.mcp_servers.take().unwrap_or_default(),
             policy: layer.policy.take().unwrap_or_default(),
-            cwd: layer.cwd.take(),
-            environment: need(layer.environment.take(), "environment")?,
             ca_file: layer.ca_file.take(),
             allow_http: layer.allow_http.unwrap_or_default(),
             proxy_env: layer.proxy_env.unwrap_or_default(),
@@ -527,6 +524,7 @@ impl Profile {
             agents: layer.agents.take().unwrap_or_default(),
             max_running_agents: need(layer.max_running_agents, "max_running_agents")?,
             extra_body: layer.extra_body.take(),
+            environment: need(layer.environment.take(), "environment")?,
         })
     }
     /// The MCP servers this profile shows, each once, in order.
@@ -691,7 +689,6 @@ impl Snapshot {
 }
 struct Restored {
     prompts: Prompts,
-    cwd: PathBuf,
     variables: Arc<Variables>,
 }
 /// The files at `paths`, joined byte for byte.
@@ -717,7 +714,6 @@ pub struct Config {
     /// The profiles lh offers, by name: all but the hidden ones, and the
     /// current one.
     pub profiles: Vec<String>,
-    pub cwd: PathBuf,
     /// Host variables and fetched-key redaction shared with delegated children.
     /// A shared runtime supplies the submitting view's environment context.
     pub variables: Arc<Variables>,
@@ -755,7 +751,6 @@ impl Config {
         path: &Path,
         profile: &str,
         snapshot: Snapshot,
-        cwd: PathBuf,
         variables: Arc<Variables>,
     ) -> Result<Self> {
         snapshot.validate()?;
@@ -767,7 +762,6 @@ impl Config {
         documents.push(Document::new(path.to_owned(), snapshot.source)?);
         let restored = Restored {
             prompts: snapshot.prompts,
-            cwd,
             variables,
         };
         Self::from_documents(path, Some(profile), documents, Some(restored))
@@ -800,6 +794,11 @@ impl Config {
             let mut layer = open(&path)?;
             layer.profiles = None;
             layer.keys = Some(keys_over_builtin(layer.keys.take()));
+            // The same refusal as `merge`, so a command that reads only the
+            // file does not accept what `lh run` refuses.
+            if layer.environment.is_some() {
+                return Err(Error::new("InvalidConfig").field("environment"));
+            }
             File::take(&mut layer.over(builtin()))
         };
         file().map_err(|error| error.path(&path))
@@ -840,18 +839,14 @@ impl Config {
         if file.rules.is_some() {
             return Err(Error::new("InvalidConfig").field("rules"));
         }
+        // A launcher belongs to a profile: a file-level one would start a
+        // session through a program no profile named.
+        if file.environment.is_some() {
+            return Err(Error::new("InvalidConfig").field("environment"));
+        }
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
-        let cwd = match &restored {
-            Some(restored) => restored.cwd.clone(),
-            None => match &file.cwd {
-                Some(cwd) => cwd.clone(),
-                None => std::env::current_dir()?,
-            },
-        };
-        let named = file.cwd.is_some();
-        directory(&cwd).map_err(|error| if named { error.field("cwd") } else { error })?;
         let (prompts, variables) = match restored {
             Some(restored) => (restored.prompts, restored.variables),
             None => (
@@ -867,7 +862,6 @@ impl Config {
             profiles: names,
             prompts,
             name,
-            cwd,
             variables,
             effort: None,
             file,
@@ -1006,18 +1000,8 @@ impl Layer {
                 Ok(())
             }
         };
-        if self
-            .cwd
-            .as_ref()
-            .is_some_and(|cwd| cwd.as_os_str().is_empty())
-        {
-            return Err(Error::new("InvalidConfig").field("cwd"));
-        }
-        for (field, path) in [
-            ("cwd", self.cwd.as_mut()),
-            ("ca_file", self.ca_file.as_mut()),
-        ] {
-            path.map(at(field)).transpose()?;
+        if let Some(path) = self.ca_file.as_mut() {
+            at("ca_file")(path)?;
         }
         for (field, paths) in [
             ("rules", self.rules.as_mut()),
@@ -1129,7 +1113,13 @@ fn keys_over_builtin(file: Option<BTreeMap<String, Chain>>) -> BTreeMap<String, 
 /// The default's layer, without its example profiles.
 fn builtin() -> Layer {
     let layer = yaml::document::<Layer>(DEFAULT.as_bytes());
-    let layer = layer.expect("the default configuration parses");
+    let mut layer = layer.expect("the default configuration parses");
+    // The launcher is a profile's, so the shipped default cannot set it at
+    // the file's level: a profile that names none runs this.
+    layer.environment = layer.environment.or_else(|| {
+        let argv = vec!["bash".to_owned(), "-c".to_owned()];
+        Some(argv.try_into().expect("the built-in launcher is valid"))
+    });
     Layer {
         default: None,
         profiles: None,
@@ -1170,7 +1160,6 @@ impl Paths {
         })
     }
 }
-
 
 /// Write the default configuration to `path`, and whether it did: one
 /// already there as written is kept. One that differs fails, or with
@@ -1300,9 +1289,12 @@ fn parse(source: &str, path: &Path) -> Result<Layer> {
     if layer.hidden.is_some() {
         return Err(Error::new("InvalidConfig").field("hidden").path(path));
     }
-    let nested = |layer: &Layer| layer.profiles.as_ref().is_some_and(|profiles| {
-        (profiles.values()).any(|profile| profile.profiles.is_some())
-    });
+    let nested = |layer: &Layer| {
+        layer
+            .profiles
+            .as_ref()
+            .is_some_and(|profiles| (profiles.values()).any(|profile| profile.profiles.is_some()))
+    };
     if nested(&layer) {
         return Err(Error::new("InvalidConfig").field("profiles").path(path));
     }
@@ -1530,10 +1522,7 @@ mod tests {
         std::fs::remove_file(tmp.path().join("b.md")).unwrap();
         let failed = Config::load(&path, None).err().unwrap();
         assert_eq!(failed.name(), "FileNotFound");
-        assert!(
-            failed.report(false).contains("field `rules`"),
-            "{failed}"
-        );
+        assert!(failed.report(false).contains("field `rules`"), "{failed}");
         // Unset, every prompt is built in; a profile sets its own.
         let cfg = config(profile(json!({}))).unwrap();
         let built = [INSTRUCTIONS, COMPACT, RESUME, SHELL, MCP, AGENT];
@@ -1592,7 +1581,7 @@ mod tests {
             "rules": ["prompt.txt"], "compact": ["prompt.txt"],
             "resume": ["prompt.txt"], "tool_descriptions": {
                 "shell": "prompt.txt", "mcp": "prompt.txt", "agent": "prompt.txt"
-            }, "retry_max": 2, "cwd": tmp.path(),
+            }, "retry_max": 2,
         }));
         std::fs::write(&path, source.to_string()).unwrap();
         let mut cfg = Config::load(&path, None).unwrap();
@@ -1602,21 +1591,15 @@ mod tests {
         std::fs::remove_file(&prompt).unwrap();
         for _ in 0..2 {
             let variables = Arc::new(Variables::new(vec![("MARKER".into(), "view-B".into())]));
-            let restored = Config::restore(
-                &path,
-                &cfg.name,
-                snapshot.clone(),
-                cfg.cwd.clone(),
-                variables.clone(),
-            )
-            .unwrap();
+            let restored =
+                Config::restore(&path, &cfg.name, snapshot.clone(), variables.clone()).unwrap();
             assert_eq!(restored.prompts, cfg.prompts);
             assert_eq!(restored.file.retry_max, cfg.file.retry_max);
             assert_eq!(restored.profile.model, cfg.profile.model);
             assert_eq!(restored.profile.endpoint, cfg.profile.endpoint);
             assert_eq!(restored.name, cfg.name);
             assert_eq!(restored.profiles, cfg.profiles);
-            assert_eq!(restored.cwd, cfg.cwd);
+            assert_eq!(restored.profile.environment, cfg.profile.environment);
             assert!(Arc::ptr_eq(&restored.variables, &variables));
             let _ = std::fs::remove_file(&path);
         }
@@ -1686,10 +1669,7 @@ mod tests {
         }
         assert!(!shown.contains("\"profiles\""), "{shown}");
         assert!(!shown.contains("\"cwd\""), "{shown}");
-        assert!(
-            !shown.contains("\"rules\""),
-            "the built-in one: {shown}"
-        );
+        assert!(!shown.contains("\"rules\""), "the built-in one: {shown}");
         let error = Config::show(&path, Some("b")).err().unwrap();
         assert_eq!(error.name(), "UnknownProfile");
         // Without a default, two profiles pick none, as `run` does.
@@ -1715,7 +1695,7 @@ mod tests {
         assert_eq!(cfg.name, "claude");
         assert_eq!(cfg.profiles, ["chatgpt", "claude", "openrouter"]);
         assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
-        assert_eq!(cfg.cwd, std::env::current_dir().unwrap());
+        assert_eq!(cfg.profile.environment.program, Path::new("bash"));
         for name in ["openrouter", "chatgpt"] {
             Config::load(&path, Some(name)).unwrap();
         }
@@ -2405,7 +2385,10 @@ profiles:
 ";
         std::fs::write(&path, file).unwrap();
         let cfg = Config::load(&path, None).unwrap();
-        assert_eq!(cfg.file.idle_timeout_s.0, 90, "the file wins over its include");
+        assert_eq!(
+            cfg.file.idle_timeout_s.0, 90,
+            "the file wins over its include"
+        );
         assert_eq!(cfg.file.retry_max.0, 7, "the include applies");
         // A file it includes may not include: one level, so no cycle.
         std::fs::write(tmp.path().join("deep.yaml"), "include: [shared.yaml]\n").unwrap();
@@ -2430,31 +2413,33 @@ profiles:
     }
 
     #[test]
-    fn explicit_cwd_is_relative_to_the_file() {
-        let mut file = profile(json!({"context_tokens": 200_000, "compact_threshold": 150_000}));
-        file["cwd"] = json!(".");
-        let cfg = config(file.clone()).unwrap();
-        assert_eq!(cfg.profile.context_tokens, Some(Int(200_000)));
-        assert_eq!(cfg.cwd, Path::new("/tmp"));
-        file["cwd"] = json!("");
-        assert_eq!(error(file), "InvalidConfig");
-    }
-
-    #[test]
-    fn the_environment_is_an_argv_resolved_like_any_other_program() {
+    fn a_profiles_launcher_is_an_argv_resolved_like_any_other_program() {
         let argv = |cfg: Config| {
-            let environment = cfg.file.environment;
+            let environment = cfg.profile.environment;
             (environment.program, environment.args)
         };
-        // The default names a program, not a path: PATH decides where it is,
-        // so one file serves every system.
+        // The built-in default names a program, not a path: PATH decides
+        // where it is, so one file serves every system.
         let default = argv(config(profile(json!({}))).unwrap());
         assert_eq!(default, ("bash".into(), vec!["-c".to_owned()]));
-        // A profile's wins; a program without a slash is left for PATH.
-        let mut file = profile(json!({"environment": ["ssh", "-T", "box"]}));
-        file["environment"] = json!(["/bin/sh", "-c"]);
-        let ssh = argv(config(file).unwrap());
+        // A profile's wins whole; a program without a slash is left for PATH.
+        let ssh = argv(config(profile(json!({"environment": ["ssh", "-T", "box"]}))).unwrap());
         assert_eq!(ssh, ("ssh".into(), vec!["-T".to_owned(), "box".to_owned()]));
+        // Two profiles keep two launchers: a place is a profile.
+        let mut places = profile(json!({"environment": ["ssh", "-T", "box"]}));
+        places["default"] = json!("a");
+        places["profiles"]["b"] =
+            profile(json!({"environment": ["env", "-C", "/srv", "sh"]}))["profiles"]["a"].clone();
+        let here = config(places.clone()).unwrap();
+        let there = from_source(
+            Path::new("/tmp/config.yaml"),
+            Some("b"),
+            places.to_string().into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(here.profile.environment.program, Path::new("ssh"));
+        assert_eq!(there.profile.environment.args, ["-C", "/srv", "sh"]);
         // One with a slash is relative to the file. Whether it is there is
         // the spawn's to say, not the parse's: a config loads with a program
         // no system has, and only a call that needs it fails.
@@ -2464,6 +2449,43 @@ profiles:
         for bad in [json!([]), json!([""]), json!(["/bin/sh", "a\0b"])] {
             assert_eq!(error(profile(json!({"environment": bad}))), "InvalidYaml");
         }
+        // A file-level launcher is refused, since a session starts through
+        // one profile's: in `run`'s load path and in a command's alike.
+        let mut file = profile(json!({}));
+        file["environment"] = json!(["ssh", "-T", "box"]);
+        let failed = config(file.clone()).err().unwrap();
+        assert_eq!(failed.name(), "InvalidConfig");
+        assert!(
+            failed.report(false).contains("field `environment`"),
+            "{failed}"
+        );
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let error = Config::load(&path, None).err().unwrap();
+        assert_eq!(error.name(), "InvalidConfig");
+        assert!(
+            error.report(false).contains("field `environment`"),
+            "{error}"
+        );
+        let error = Config::file(&path).err().unwrap();
+        assert_eq!(error.name(), "InvalidConfig");
+        assert!(
+            error.report(false).contains("field `environment`"),
+            "{error}"
+        );
+        // `config show` names the profile as where the launcher came from.
+        let own = tmp.path().join("own.yaml");
+        std::fs::write(
+            &own,
+            profile(json!({"environment": ["ssh", "-T", "box"]})).to_string(),
+        )
+        .unwrap();
+        let shown = Config::show(&own, None).unwrap();
+        let line = (shown.lines())
+            .find(|line| line.contains("\"environment\""))
+            .unwrap_or_default();
+        assert!(line.ends_with("// profile"), "{shown}");
         // A field lh no longer reads fails as unknown, naming it.
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.yaml");
@@ -2597,11 +2619,7 @@ profiles:
                 3,
             ),
             // A duplicate is the map's mistake, not the line's.
-            (
-                "\"profiles\": {}, \"profiles\": {}",
-                "duplicate entry",
-                2,
-            ),
+            ("\"profiles\": {}, \"profiles\": {}", "duplicate entry", 2),
             // The old name of `secondary` is no alias.
             (
                 "\"profiles\": {\"a\": {\"colors\": {\"gray\": 8}}}",
@@ -2763,7 +2781,7 @@ profiles:
     }
 
     #[test]
-    fn a_bad_rule_or_missing_directory_names_where() {
+    fn a_bad_rule_or_missing_file_names_where() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("config.yaml");
         let shown = crate::error::home(&path);
@@ -2783,13 +2801,14 @@ profiles:
                 .contains("RuleLimit")
         );
         file["policy"] = json!({"shell": "deny"});
-        file["cwd"] = json!("gone");
+        file["profiles"]["a"]["rules"] = json!(["gone.md"]);
         std::fs::write(&path, file.to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
-        assert_eq!(error.name(), "InvalidDirectory");
-        let gone = crate::error::home(&tmp.path().join("gone"));
-        let lines = format!("\n  path: {gone}\n  in: field `cwd` of {shown}");
-        assert!(error.report(false).ends_with(&lines), "{error}");
+        assert_eq!(error.name(), "FileNotFound");
+        let gone = crate::error::home(&tmp.path().join("gone.md"));
+        assert!(error.report(false).contains(&gone), "{error}");
+        let field = format!("in: field `rules` of {shown}");
+        assert!(error.report(false).contains(&field), "{error}");
         assert!(
             error
                 .facts()

@@ -1296,10 +1296,7 @@ mod tests {
             text,
             "Start. Profiles: cheap, strong. At most 4 children run at once."
         );
-        assert_eq!(
-            schema["parameters"]["properties"]["timeout"]["minimum"],
-            0
-        );
+        assert_eq!(schema["parameters"]["properties"]["timeout"]["minimum"], 0);
         assert_eq!(schema["parameters"]["required"], json!([]));
     }
     #[test]

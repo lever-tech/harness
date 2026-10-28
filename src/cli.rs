@@ -521,6 +521,7 @@ fn failure_done(failure: &crate::runtime::Failure) -> Option<Record> {
 /// round, for the log length that covers it: a warning raised before that
 /// length reaches the stream before it, so the two sources stay in order.
 /// Returns true when the file says the turn ended.
+#[allow(clippy::too_many_arguments)]
 fn scripted_live(
     live: &mut Option<session::Reader>,
     path: &Path,
@@ -599,7 +600,16 @@ fn flush_scripted(
         }
         let cutoff = status.seen.unwrap_or_else(|| tail.bytes());
         scripted_live(
-            live, path, name, tail, bootstrap, Some(cutoff), held, incarnation, run, emit,
+            live,
+            path,
+            name,
+            tail,
+            bootstrap,
+            Some(cutoff),
+            held,
+            incarnation,
+            run,
+            emit,
         )?;
         if held.is_empty() {
             // The durable records the waiting lines put in order, and the
@@ -1076,7 +1086,6 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         let launch = Launch {
             program: &server.command.program,
             args: &server.command.args,
-            cwd: &cfg.cwd,
             environment,
             logs: None,
         };

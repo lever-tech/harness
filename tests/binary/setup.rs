@@ -7,7 +7,7 @@ const KEY: &str = "sk-or-synthetic-secret";
 
 /// `dir/config.yaml` with the fields of `file`; every command asks.
 fn configure(dir: &Path, file: Value) {
-    let mut config = json!({"allow_http":true,"cwd":"."});
+    let mut config = json!({"allow_http":true});
     config
         .as_object_mut()
         .unwrap()

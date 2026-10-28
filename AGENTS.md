@@ -11,9 +11,21 @@ into its relevant tracked reference, then delete the file. Never commit plans.
 
 ```text
 nix develop --offline --no-update-lock-file
-mk          # fmt-check, clippy, test: run before calling a change done
+mk          # the fast gate: fmt-check, clippy, test, test-client
 mk fmt      # format
 ```
+
+`mk` is the whole fast gate, and it runs after every change. Each step runs
+inside a wall window (`scripts/budget`) and a step over its window fails
+naming itself: that is a slow test to fix, never a window to raise.
+
+Slow work is last-step work: `mk test-release`, `mk fuzz`, `mk ci`, a release
+build, anything measured in minutes. Run one only when you believe the task is
+finished and it is your last step, or when the user asks. Never start a slow
+check to see how it goes.
+
+The devshell exports one `CARGO_TARGET_DIR` per repository, so its worktrees
+share one build and a cold build is paid once.
 
 Use `mk` tasks from `Taskfile.lua`, not ad-hoc scripts. Never fetch, update
 locks, or install without approval. The user's shell is fish: wrap multi-step

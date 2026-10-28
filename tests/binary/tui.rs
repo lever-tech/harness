@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::{ffi::OsStringExt, process::CommandExt},
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt, process::CommandExt},
     path::Path,
     process::{Child, Stdio},
     thread,
@@ -550,7 +550,7 @@ fn configure(root: &Path, endpoint: &str) {
     write(
         &dir.join("config.yaml"),
         support::config(
-            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,"cwd":root,
+            json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,
                    // Commands run through the POSIX shell, as in agent.rs:
                    // only a test that says so needs bash.
                    "environment":["/bin/sh","-c"],
@@ -906,7 +906,8 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
     let (release, waiting) = std::sync::mpsc::channel();
     let (go, wait) = std::sync::mpsc::channel();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(wait));
-    let first = events(&[json!({"choices":[{"index":0,"delta":{"content":"first half of the answer"}}]})]);
+    let first =
+        events(&[json!({"choices":[{"index":0,"delta":{"content":"first half of the answer"}}]})]);
     let rest = events(&[
         json!({"choices":[{"index":0,"delta":{"content":" and the second half"},"finish_reason":"stop"}]}),
         json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100}}),
@@ -1397,7 +1398,12 @@ fn no_color_leaves_every_row_in_the_terminal_colors() {
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[("NO_COLOR", "1")]);
     tui.until(&ready());
-    assert!(tui.shown().contains("parser"), "the banner shows the name");
+    // The banner opens the transcript, so its row can follow the ready rows.
+    assert!(
+        support::until(|| tui.shown().contains("parser")),
+        "the banner shows the name: {:?}",
+        tui.shown()
+    );
     assert!(
         !tui.output.contains("\x1b[38;5;") && !tui.output.contains("\x1b[48;"),
         "{:?}",
@@ -1628,6 +1634,9 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     for n in 0..3 {
         tui.send(format!("prompt {n}\r").as_bytes());
         tui.until(&format!("reply {n}"));
+        // The view learns the turn ended from its next poll, and only then
+        // takes another prompt: its status row is what says so.
+        tui.absent("ctrl-c cancels");
         tui.idle();
     }
     // Three turns fill more rows than the transcript has: the first is gone.
@@ -1645,6 +1654,161 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     tui.absent("reply 0");
     // Clear the draft, then quit with Ctrl-D.
     tui.send(b"\x03");
+    tui.quit();
+    peer.finish();
+}
+
+/// The launcher a session's commands run through, as a program `/environment`
+/// points the session at: it names itself in `dir/ran`, then runs the command.
+fn launcher(dir: &Path, name: &str, tag: &str) -> String {
+    let path = dir.join(name);
+    let ran = dir.join("ran");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '{tag}\\n' >> '{}'\nexec /bin/sh \"$@\"\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    let mut mode = fs::metadata(&path).unwrap().permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(&path, mode).unwrap();
+    path.to_str().unwrap().into()
+}
+
+/// `/environment` shows the launcher in effect in `$EDITOR`, one word per
+/// line, and keeps what comes back: before the first turn the header records
+/// it, and a `/profile` writes that profile's launcher to the record instead.
+#[test]
+fn environment_edits_the_launcher_this_sessions_commands_run_through() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        chat(None, "first reply"),
+        batch(&[("one", "printf done")]),
+        chat(None, "second reply"),
+        batch(&[("two", "printf again")]),
+        chat(None, "third reply"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let first = launcher(tmp.path(), "launcher-first", "first");
+    let edited = launcher(tmp.path(), "launcher-edited", "edited");
+    let there = launcher(tmp.path(), "launcher-there", "there");
+    let path = tmp.path().join("config/lh/config.yaml");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["profiles"]["fixture"]["environment"] = json!([first.clone(), "-c"]);
+    // A second place, the same provider and model, so a switch asks nothing.
+    config["default"] = json!("fixture");
+    config["profiles"]["there"] = json!({"endpoint": format!("{}/model", peer.url),
+        "model": "fixture", "environment": [there.clone(), "-c"]});
+    write(&path, config);
+    // What the editor was shown, and what it leaves: one word per line.
+    let shown = tmp.path().join("shown");
+    fs::write(
+        tmp.path().join("editor.sh"),
+        format!(
+            "cp \"$1\" '{}'\nprintf '%s\\n-c\\n' '{edited}' > \"$1\"\n",
+            shown.display()
+        ),
+    )
+    .unwrap();
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"/environment\r");
+    tui.until("launcher-edited");
+    tui.idle();
+    assert_eq!(
+        fs::read_to_string(&shown).unwrap(),
+        format!("{first}\n-c\n"),
+        "the editor shows the launcher in effect"
+    );
+    // The edit alone writes nothing: a session not yet started has no log.
+    let sessions = tmp.path().join("state/lh/sessions");
+    assert!(
+        fs::read_dir(&sessions)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "the edit wrote no session"
+    );
+    // The first turn records the launcher the session now runs through, and
+    // the next turn's call runs through it.
+    tui.send(b"first prompt\r");
+    tui.until("first reply");
+    // The turn's end, not its last reply: the view learns idle from its next
+    // poll, and its own status row says so.
+    tui.absent("ctrl-c cancels");
+    tui.send(b"second prompt\r");
+    tui.until("second reply");
+    tui.absent("ctrl-c cancels");
+    let session = session_path(tmp.path());
+    assert_eq!(log(&session)[0]["environment"], json!([edited, "-c"]));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("ran")).unwrap(),
+        "edited\n"
+    );
+    // The record holds the launcher in effect, as it does after any change.
+    assert!(
+        support::until(|| settings(&session)["environment"] == json!([edited, "-c"])),
+        "{:?}",
+        log(&session)
+    );
+    // A switch is the user's too, and replaces the edit with its own profile's
+    // launcher: the record says so and the next call runs through it.
+    tui.send(b"/profile there\r");
+    tui.until("profile there");
+    tui.idle();
+    assert!(
+        support::until(|| settings(&session)["environment"] == json!([there, "-c"])),
+        "the switch records the profile's launcher: {:?}",
+        log(&session)
+    );
+    tui.send(b"third prompt\r");
+    tui.until("third reply");
+    tui.absent("ctrl-c cancels");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("ran")).unwrap(),
+        "edited\nthere\n"
+    );
+    tui.quit();
+    peer.finish();
+}
+
+/// A call that is already running keeps the launcher the turn froze: the
+/// edit is the next turn's.
+#[test]
+fn a_running_call_keeps_the_launcher_the_turn_froze() {
+    let tmp = support::tempdir();
+    let go = tmp.path().join("go");
+    let hold = format!(
+        "sh -c 'until [ -e {} ]; do sleep 0.05; done; printf held'",
+        go.display()
+    );
+    let peer = Peer::start(vec![batch(&[("one", &hold)]), chat(None, "held reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let first = launcher(tmp.path(), "launcher-first", "first");
+    let edited = launcher(tmp.path(), "launcher-edited", "edited");
+    let path = tmp.path().join("config/lh/config.yaml");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["profiles"]["fixture"]["environment"] = json!([first.clone(), "-c"]);
+    write(&path, config);
+    fs::write(
+        tmp.path().join("editor.sh"),
+        format!("printf '%s\\n-c\\n' '{edited}' > \"$1\"\n"),
+    )
+    .unwrap();
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"hold prompt\r");
+    tui.until("printf held");
+    tui.send(b"/environment\r");
+    tui.until("launcher-edited");
+    fs::write(&go, "").unwrap();
+    tui.until("held reply");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("ran")).unwrap(),
+        "first\n",
+        "the running call kept the launcher the turn froze"
+    );
     tui.quit();
     peer.finish();
 }

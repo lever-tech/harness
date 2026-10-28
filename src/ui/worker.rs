@@ -723,7 +723,7 @@ mod tests {
             &path,
             config(serde_json::json!({
                 "endpoint": "http://127.0.0.1:1", "model": "fixture",
-                "allow_http": true, "cwd": tmp.path(),
+                "allow_http": true,
             })),
         );
         let cfg = Config::load(&path, None).unwrap();
@@ -822,7 +822,7 @@ mod tests {
         test_support::write(
             &path,
             config(serde_json::json!({
-                "endpoint": peer.url, "model": "fixture", "cwd": tmp.path(), "policy": {},
+                "endpoint": peer.url, "model": "fixture", "policy": {},
             })),
         );
         let cfg = Config::load(&path, None).unwrap();
@@ -965,7 +965,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(events.iter().all(|event| matches!(event, Event::Warning { .. })));
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, Event::Warning { .. }))
+        );
     }
     #[test]
     fn pending_snapshots_distinguish_identical_inputs_and_preserve_newer_admissions() {

@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(rows[1].0, [(Style::Plain, "cdef".into())]);
         assert_eq!(rows[2].0, [(Style::Bold, "gh".into())]);
         // What already fits is the line itself; no text is one blank row.
-        assert_eq!(line.wrap(80), [line.clone()]);
+        assert_eq!(line.wrap(80), std::slice::from_ref(&line));
         assert_eq!(Line(Vec::new()).wrap(10), [Line(Vec::new())]);
         // A cell wider than the row keeps a row of its own.
         let wide = Line::raw(Style::Plain, "\u{17d8}a".into());

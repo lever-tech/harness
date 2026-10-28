@@ -13,7 +13,7 @@ mod trace;
 
 pub use follow::{Appended, Follow, Tail};
 pub use live::{
-    Chunk, Disposition, Kind, Level, Line, Live, Phase, Reader, LIVE_BYTES, LIVE_LINES,
+    Chunk, Disposition, Kind, LIVE_BYTES, LIVE_LINES, Level, Line, Live, Phase, Reader,
 };
 
 pub use history::{
@@ -44,7 +44,7 @@ use std::{
 
 const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 11;
+pub const VERSION: u64 = 12;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
@@ -52,24 +52,19 @@ const RECORD_COUNT_LIMIT: usize = 16_384;
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
 
-/// The host launch directory and command launcher, fixed for a loaded turn.
-/// lh never edits these; the owner may edit the source while no view or writer
-/// has it open. Target context belongs to the launcher, not the host path.
-/// Where requests go and what the model sees are in the frames.
+/// The command launcher the session began with, fixed for a loaded turn.
+/// `/environment` records a later one as a settings record; lh edits neither.
+/// Target context belongs to the launcher, whatever it is: a directory, a
+/// host, a database. Where requests go and what the model sees are frames.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Header {
-    pub cwd: PathBuf,
     pub environment: Argv,
     /// When the session began, unix milliseconds.
     pub created_ms: u64,
 }
 impl Header {
     fn validate(&self) -> Result<()> {
-        let cwd = &self.cwd;
-        if !cwd.is_absolute() || file::resolve(Path::new("/"), cwd)? != *cwd {
-            return Err(Error::new("InvalidSession"));
-        }
         self.environment
             .validate()
             .map_err(|e| e.field("environment"))?;
@@ -540,6 +535,9 @@ pub fn settle(
             if now.effort != base.effort {
                 next.effort = now.effort;
             }
+            if now.environment != base.environment {
+                next.environment.clone_from(&now.environment);
+            }
             next
         }
         _ => now.clone(),
@@ -581,7 +579,6 @@ mod tests {
 
     fn header() -> Header {
         Header {
-            cwd: "/fixture".into(),
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             created_ms: 0,
         }
@@ -715,6 +712,7 @@ mod tests {
             name: Some("parser".into()),
             profile: profile.into(),
             effort: None,
+            environment: None,
         })
     }
     /// Appends `record` if the session takes it, else writes it as it is.
@@ -779,7 +777,7 @@ mod tests {
         turn(&mut session, "one");
         session.log.write_all(b"{\"type\":\"mess").unwrap();
         assert_eq!(prompts(&read(&path).unwrap()), 1);
-        assert_eq!(recorded(&path).unwrap().0.cwd, PathBuf::from("/fixture"));
+        assert_eq!(recorded(&path).unwrap().0, header());
         drop(session);
         let empty = tmp.path().join("empty");
         Directory::create(&empty).unwrap();
@@ -792,7 +790,9 @@ mod tests {
         assert_eq!(prompts(&read(&crashed).unwrap()), 0);
         // A header the picker could not read is never written.
         let escaped = Header {
-            cwd: format!("/{}", "\u{1}".repeat(100_000)).into(),
+            environment: vec!["/bin/sh".to_owned(), "\u{1}".repeat(100_000)]
+                .try_into()
+                .unwrap(),
             ..header()
         };
         let (mut session, _) = Session::open(&tmp.path().join("escaped")).unwrap();
@@ -1326,7 +1326,7 @@ mod tests {
         drop(start(&path));
         let mut old = serde_json::to_value(header()).unwrap();
         old["type"] = "session".into();
-        for version in [1, 8, 9] {
+        for version in [1, 8, 9, 11] {
             old["version"] = version.into();
             fs::write(path.join(LOG), format!("{old}\n")).unwrap();
             let error = load_error(&path);
@@ -1335,6 +1335,35 @@ mod tests {
             let expected = Fact::Detail("expected", VERSION.to_string());
             assert_eq!(error.facts(), [found, expected]);
         }
+    }
+
+    #[test]
+    fn a_recorded_launcher_is_bounded_and_never_empty() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        turn(&mut session, "one");
+        let settings = |environment: Value| {
+            json!({"type":"settings","name":null,"profile":"fixture","effort":null,
+                "environment":environment})
+        };
+        for invalid in [
+            json!([]),
+            json!([""]),
+            json!(["bad\0program"]),
+            json!(["/bin/sh", "a\0b"]),
+            json!("/bin/sh"),
+            json!(["/bin/sh", "a".repeat(crate::executor::LAUNCHER_LIMIT)]),
+        ] {
+            assert!(!write(&mut session, settings(invalid.clone())), "{invalid}");
+        }
+        // No launcher at all is no override: the header's stays in effect.
+        assert!(write(&mut session, settings(json!(null))));
+        // The bound is the whole argv: just under it fits.
+        let mut fits = "/bin/sh".to_owned();
+        fits.push_str(&"a".repeat(crate::executor::LAUNCHER_LIMIT - "/bin/sh".len()));
+        assert!(write(&mut session, settings(json!([fits]))));
+        assert!(write(&mut session, settings(json!(["/bin/sh", "-c"]))));
     }
 
     #[test]
@@ -1369,6 +1398,11 @@ mod tests {
                 "{invalid}"
             );
         }
+        // No record names a directory: a header that still has one is unknown.
+        value["environment"] = json!(["/bin/sh", "-c"]);
+        value["cwd"] = json!("/srv/project");
+        assert!(parse_header(&serde_json::to_vec(&value).unwrap()).is_err());
+        value.as_object_mut().unwrap().remove("cwd");
         value.as_object_mut().unwrap().remove("environment");
         assert!(parse_header(&serde_json::to_vec(&value).unwrap()).is_err());
 
@@ -1736,13 +1770,13 @@ mod tests {
             log.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
                 .unwrap();
         }
-        let (found, settings) = recorded(&tmp.path().join("newer")).unwrap();
+        let (_, settings) = recorded(&tmp.path().join("newer")).unwrap();
         assert_eq!(settings.unwrap().profile, "elsewhere");
-        assert_eq!(found.cwd, PathBuf::from("/fixture"));
+
         let listed = inventory(tmp.path(), 1).unwrap();
         assert_eq!(listed.entries.len(), 1);
         assert_eq!(listed.entries[0].id, "newer");
-        assert_eq!(listed.entries[0].cwd, PathBuf::from("/fixture"));
+
         let named = listed.entries[0].settings.as_ref().unwrap();
         assert_eq!(named.name.as_deref(), Some("parser"));
         assert_eq!(listed.hidden, 1);

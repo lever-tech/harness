@@ -554,25 +554,25 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, line: &mut Line)
             continue;
         }
         // `[text](url)` shows its text, then its URL, which is the link.
-        if ch == '[' {
-            if let Some((label, url, next)) = link(chars, at, to) {
-                take(line, style, &mut plain);
-                inline(chars, label.start, label.end, style, line);
-                push(line, style, " (".into());
-                push(line, Style::Link, copied(chars, url));
-                push(line, style, ")".into());
-                at = next;
-                continue;
-            }
+        if ch == '['
+            && let Some((label, url, next)) = link(chars, at, to)
+        {
+            take(line, style, &mut plain);
+            inline(chars, label.start, label.end, style, line);
+            push(line, style, " (".into());
+            push(line, Style::Link, copied(chars, url));
+            push(line, style, ")".into());
+            at = next;
+            continue;
         }
         // `<url>` is its own text and its own link.
-        if ch == '<' {
-            if let Some((url, next)) = autolink(chars, at, to) {
-                take(line, style, &mut plain);
-                push(line, Style::Link, copied(chars, url));
-                at = next;
-                continue;
-            }
+        if ch == '<'
+            && let Some((url, next)) = autolink(chars, at, to)
+        {
+            take(line, style, &mut plain);
+            push(line, Style::Link, copied(chars, url));
+            at = next;
+            continue;
         }
         plain.push(ch);
         at += 1;

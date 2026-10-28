@@ -542,7 +542,7 @@ const palette_for = (line) => {
 const palette_sessions = () => {
   const rows = (sessions?.sessions ?? []).map((s) => entry(
     (s.name ? s.name + " · " : "") + s.id,
-    (s.current ? "this one" : "") + (s.busy ? " · busy" : "") + " · " + (s.profile ?? "") + " · " + s.cwd,
+    (s.current ? "this one" : "") + (s.busy ? " · busy" : "") + " · " + (s.profile ?? ""),
     async () => {
       palette.classList.add("hidden");
       if (s.current) return;

@@ -204,10 +204,10 @@ mod tests {
         log.set_len(0).unwrap();
         log.write_all(bytes).unwrap();
     }
-    fn header(path: &Path, version: u64) -> Vec<u8> {
+    fn header(version: u64) -> Vec<u8> {
         let mut bytes =
             serde_json::to_vec(&serde_json::json!({"type":"session", "version":version,
-            "cwd":path, "environment":["/bin/sh","-c"], "created_ms":0}))
+            "environment":["/bin/sh","-c"], "created_ms":0}))
             .unwrap();
         bytes.push(b'\n');
         bytes
@@ -222,12 +222,13 @@ mod tests {
             name: Some(name.into()),
             profile: "fixture".into(),
             effort: None,
+            environment: None,
         })
     }
     #[test]
     fn scripted_intervals_skip_validated_header_and_never_read_the_successor() {
         let tmp = tempdir();
-        let mut bytes = header(tmp.path(), VERSION);
+        let mut bytes = header(VERSION);
         let first = append(&mut bytes, &settings("own"));
         let end = append(&mut bytes, &Record::done(&Ok(Outcome::Completed), 1));
         append(&mut bytes, &settings("successor"));
@@ -257,7 +258,7 @@ mod tests {
         let tmp = tempdir();
         let mut tail = Tail::scripted(tmp.path(), 0);
         assert_eq!(tail.read_through(1).err().unwrap().name(), "SessionChanged");
-        let mut bytes = header(tmp.path(), VERSION);
+        let mut bytes = header(VERSION);
         let end = append(&mut bytes, &settings("own"));
         write_log(tmp.path(), &bytes);
         assert_eq!(
@@ -269,7 +270,7 @@ mod tests {
             tail.read_through(end + 1).err().unwrap().name(),
             "SessionChanged"
         );
-        write_log(tmp.path(), &header(tmp.path(), VERSION - 1));
+        write_log(tmp.path(), &header(VERSION - 1));
         let end = fs::metadata(tmp.path().join(LOG)).unwrap().len();
         assert_eq!(
             tail.read_through(end).err().unwrap().name(),
@@ -280,7 +281,7 @@ mod tests {
     #[test]
     fn scripted_replay_is_batched_without_losing_records() {
         let tmp = tempdir();
-        let mut bytes = header(tmp.path(), VERSION);
+        let mut bytes = header(VERSION);
         for index in 0..300 {
             append(&mut bytes, &settings(&index.to_string()));
         }
