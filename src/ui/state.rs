@@ -2188,7 +2188,6 @@ mod tests {
                 tool_call_id: "one".into(),
                 command: "true".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout_s: 1,
                 input: None,
@@ -3496,7 +3495,6 @@ mod tests {
             tool_call_id: "one".into(),
             command: "true".into(),
             description: String::new(),
-            cwd: "/fixture".into(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout_s: 1,
             input: None,
@@ -3564,7 +3562,6 @@ mod tests {
             tool_call_id: "one".into(),
             command: "curl -H 'token: synthetic-secret'".into(),
             description: String::new(),
-            cwd: "/fixture".into(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout_s: 1,
             input: None,
@@ -3671,7 +3668,6 @@ mod tests {
                 // escape bytes; a newline starts a row that hangs under `? `.
                 command: "echo \u{4e16}\u{754c}\nsecond line that is long".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout_s: 1,
                 input: None,
@@ -3706,7 +3702,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(rebuilt.starts_with("echo \u{4e16}\u{754c}second line that is long"));
-        assert!(rebuilt.contains("environment /bin/sh -c · cwd /fixture · timeout 1s"));
+        assert!(rebuilt.contains("environment /bin/sh -c · timeout 1s"));
         assert!(rebuilt.ends_with("no shell rule matches: ask"));
     }
 
@@ -3720,7 +3716,6 @@ mod tests {
                     tool_call_id: "one".into(),
                     command: "curl -H 'token: synthetic'".into(),
                     description: description.into(),
-                    cwd: "/fixture".into(),
                     environment: environment(&["/bin/sh", "-c"]),
                     timeout_s: 1,
                     input: None,
@@ -3742,7 +3737,7 @@ mod tests {
             [
                 "? curl -H 'token: synthetic'",
                 "  fetch the build log\\u{1b}[2J",
-                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
+                "  environment /bin/sh -c · timeout 1s",
             ]
         );
         // No description, or one the user does not read: no row either way.
@@ -3750,7 +3745,7 @@ mod tests {
             let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
             assert_eq!(
                 rows[command + 1].as_str(),
-                "  environment /bin/sh -c · cwd /fixture · timeout 1s"
+                "  environment /bin/sh -c · timeout 1s"
             );
         }
     }
@@ -3764,7 +3759,6 @@ mod tests {
                 tool_call_id: "one".into(),
                 command: command.into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout_s: 1,
                 input: None,
@@ -3797,7 +3791,7 @@ mod tests {
             shown(&ui),
             [
                 "? second",
-                "  child w · environment /bin/sh -c · cwd /fixture · timeout 1s"
+                "  child w · environment /bin/sh -c · timeout 1s"
             ]
         );
         assert!(matches!(ui.answer(&yes, later), Action::None));
@@ -3826,7 +3820,6 @@ mod tests {
                 tool_call_id: "one".into(),
                 command: "echo \x1b[2J\u{200b}\n\t".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout_s: 1,
                 input: None,
@@ -3849,7 +3842,7 @@ mod tests {
             [
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
-                "  environment /bin/sh -c · cwd /fixture · timeout 1s",
+                "  environment /bin/sh -c · timeout 1s",
                 "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
@@ -3872,7 +3865,6 @@ mod tests {
                 tool_call_id: "two".into(),
                 command: "cat".into(),
                 description: String::new(),
-                cwd: "/fixture".into(),
                 environment: environment(&["ssh", "-T", "box 1"]),
                 timeout_s: 1,
                 input: Some(crate::executor::Input {
@@ -3891,7 +3883,7 @@ mod tests {
             texts(&ui.take()),
             [
                 "? cat",
-                "  environment ssh -T 'box 1' · cwd /fixture · timeout 1s · input list: 4 bytes",
+                "  environment ssh -T 'box 1' · timeout 1s · input list: 4 bytes",
                 "  no shell rule matches: ask",
             ]
         );

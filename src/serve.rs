@@ -69,6 +69,7 @@ const COMMANDS: &[(&str, CommandAction)] = &[
     ("name", CommandAction::Apply(name)),
     ("profile", CommandAction::Apply(profile)),
     ("effort", CommandAction::Apply(effort)),
+    ("environment", CommandAction::Apply(environment)),
     ("session", CommandAction::Session),
     ("rewind", CommandAction::Apply(rewind)),
     ("compact", CommandAction::Compact),
@@ -450,6 +451,9 @@ struct View {
     /// The settings this server last read or wrote, so it writes only what
     /// changed; another view's changes in the log stay.
     settled: Option<Settings>,
+    /// The launcher the session's commands run through: taken from the log
+    /// and never changed here, since an editor belongs to a terminal.
+    launcher: Option<crate::executor::Argv>,
     /// Log bytes this server is current with: a turn never answers what the
     /// user did not see. Another view's records advance it only as a client
     /// reads them; a write of this server's own, as it makes it.
@@ -508,6 +512,7 @@ impl View {
             path: PathBuf::new(),
             name,
             settled: None,
+            launcher: None,
             // A session with no log is followed from zero, as the terminal
             // UI follows one it just made: the guard stays on.
             seen: Some(0),
@@ -670,12 +675,14 @@ impl View {
             self.take_settings(settings);
         }
     }
-    /// The settings this server records: its name, profile, and effort.
+    /// The settings this server records: its name, profile, effort, and the
+    /// launcher the session runs through, which this server never changes.
     fn settings(&self) -> Settings {
         Settings {
             name: self.name.clone(),
             profile: self.cfg.name.clone(),
             effort: self.cfg.effort,
+            environment: self.launcher.clone(),
         }
     }
     /// Take the settings another view of the session recorded: its name,
@@ -685,6 +692,7 @@ impl View {
         if self.settled.as_ref() == Some(&settings) {
             return;
         }
+        self.launcher.clone_from(&settings.environment);
         if settings.name != self.name {
             self.name = settings.name.clone();
             let note = match &self.name {
@@ -695,7 +703,7 @@ impl View {
         }
         if settings.profile != self.cfg.name || settings.effort != self.cfg.effort {
             let next = Config::load(&self.config_path, Some(&settings.profile))
-                .and_then(|cfg| turn::continued(cfg, &self.cfg.cwd, settings.effort));
+                .and_then(|cfg| turn::continued(cfg, settings.effort));
             match next {
                 Ok(next) => {
                     let notes = [
@@ -889,6 +897,7 @@ impl View {
                 name: self.name.clone(),
                 profile: cfg.name.clone(),
                 effort: cfg.effort,
+                environment: self.launcher.clone(),
             };
             let client = self
                 .client
@@ -916,6 +925,7 @@ impl View {
                 name: self.name.clone(),
                 profile: cfg.name.clone(),
                 effort: cfg.effort,
+                environment: self.launcher.clone(),
             };
             if session.history.settings.as_ref() != Some(&settings) {
                 session.append(Record::Settings(settings))?;
@@ -1000,6 +1010,11 @@ fn name(serve: &mut View, name: Option<String>) -> Result<bool> {
 /// The browser cannot select a profile; choose it when starting the server.
 fn profile(_: &mut View, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
+}
+/// `/environment`: the launcher is edited in `$EDITOR`, which the terminal
+/// lh runs in has and a browser does not.
+fn environment(_: &mut View, _: Option<String>) -> Result<bool> {
+    Err(Error::new("EditorUnavailable"))
 }
 /// `/effort [VALUE]`: set the reasoning effort.
 fn effort(serve: &mut View, value: Option<String>) -> Result<bool> {
@@ -1873,7 +1888,6 @@ fn sessions(serve: &Arc<Mutex<View>>, stream: &mut Stream) -> Result<()> {
                     "name": entry.settings.as_ref().and_then(|settings| settings.name.clone()),
                     "profile": entry.settings.as_ref().map(|settings| settings.profile.clone()),
                     "created_ms": entry.created_ms,
-                    "cwd": entry.cwd.to_string_lossy(),
                     "current": entry.id == current,
                     "busy": session::busy(&entry.path),
                 })
@@ -1885,7 +1899,7 @@ fn sessions(serve: &Arc<Mutex<View>>, stream: &mut Stream) -> Result<()> {
         list.insert(
             0,
             json!({"id": current, "name": serve.name, "profile": serve.cfg.name,
-            "cwd": serve.cfg.cwd.to_string_lossy(), "current": true, "busy": serve.busy}),
+            "current": true, "busy": serve.busy}),
         );
         list.truncate(SESSION_LIMIT);
     }
@@ -2253,7 +2267,7 @@ mod tests {
     fn remade(dir: &Path, url: &str, policy: Value, model: &str) {
         let config = config(json!({
             "allow_http": true,
-            "cwd": dir,
+
             "environment": ["/bin/sh", "-c"],
             "endpoint": format!("{url}/model"),
             "model": model,
@@ -2511,8 +2525,7 @@ mod tests {
         let (mut log, _) = session::Session::open(&state.path).unwrap();
         log.start(
             session::Header {
-                cwd: state.cfg.cwd.clone(),
-                environment: state.cfg.file.environment.clone(),
+                environment: state.cfg.profile.environment.clone(),
                 created_ms: 0,
             },
             turn::frame(&state.cfg, &[]),
@@ -3656,8 +3669,7 @@ mod tests {
         let (mut log, _) = session::Session::open(&path).unwrap();
         log.start(
             session::Header {
-                cwd: tmp.path().into(),
-                environment: cfg.file.environment.clone(),
+                environment: cfg.profile.environment.clone(),
                 created_ms: 0,
             },
             turn::frame(&cfg, &[]),
@@ -3667,6 +3679,7 @@ mod tests {
             name: None,
             profile: cfg.name.clone(),
             effort: cfg.effort,
+            environment: None,
         }))
         .unwrap();
         drop(log);
@@ -4345,6 +4358,8 @@ mod tests {
         assert_eq!(list["sessions"][0]["profile"], "fixture");
         assert_eq!(list["sessions"][0]["current"], true);
         assert_eq!(list["sessions"][0]["busy"], false);
+        // A place is the launcher's, not the session's: no directory is listed.
+        assert!(list["sessions"][0].get("cwd").is_none(), "{list}");
     }
 
     #[test]
@@ -4402,7 +4417,11 @@ mod tests {
     fn answers_are_once_only_and_never_apply_to_the_next_turn() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([call(0, "first", "touch first")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "first",
+                &format!("touch {}/first", tmp.path().display())
+            )])))),
             response(&chat(None)),
             response(&chat(Some(json!([call(0, "second", "touch never")])))),
             response(&chat(None)),
@@ -4470,7 +4489,11 @@ mod tests {
     fn the_browser_answers_a_terminal_started_turn_and_queues_in_the_same_runtime() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([call(0, "shared", "touch approved")])))),
+            response(&chat(Some(json!([call(
+                0,
+                "shared",
+                &format!("touch {}/approved", tmp.path().display())
+            )])))),
             response(&chat(None)),
         ]);
         let server = server(tmp.path(), &peer.url, json!({}));
@@ -4942,6 +4965,7 @@ mod tests {
             name: None,
             profile: "other".into(),
             effort: None,
+            environment: None,
         }))
         .unwrap();
         drop(view);
@@ -4986,6 +5010,8 @@ mod tests {
             ("/bogus", "UnknownCommand"),
             ("/q", "UnsupportedCommand"),
             ("/profile fixture", "UnsupportedCommand"),
+            // An editor belongs to the terminal lh runs in, not to a browser.
+            ("/environment", "EditorUnavailable"),
         ] {
             let (status, body) =
                 server.request("POST", "/prompt", Some(&json!({"text": line}).to_string()));
@@ -5013,6 +5039,7 @@ mod tests {
             name: Some(name.into()),
             profile: "fixture".into(),
             effort: None,
+            environment: None,
         })
     }
     /// Another view of the session this server serves, holding its log.

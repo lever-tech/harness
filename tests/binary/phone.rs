@@ -27,7 +27,7 @@ fn configure(root: &Path, endpoint: &str) {
         &root.join("phone.json"),
         support::config(json!({
             "endpoint": endpoint, "model": "phone-fixture", "wire": "chat_completions",
-            "allow_http": true, "cwd": root, "policy": {},
+            "allow_http": true, "policy": {},
         })),
     );
 }
@@ -926,7 +926,7 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     configure(tmp.path(), &provider.peer.url);
     let config_path = tmp.path().join("phone.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["environment"] = json!(["/bin/sh", "-c"]);
+    config["profiles"]["fixture"]["environment"] = json!(["/bin/sh", "-c"]);
     support::write(&config_path, config);
 
     let session = tmp.path().join("state/lh/sessions/terminal-phone");

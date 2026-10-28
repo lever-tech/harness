@@ -20,8 +20,8 @@ use crate::{
     cancel,
     clock::Clock,
     config::{Config, Paths},
-    error::{Error, Result, home},
-    executor,
+    error::{Error, Result},
+    executor::{self, Argv},
     file::{self, Directory},
     media::{self, Media},
     session::{self, Entry, Frame, History, Record, Settings},
@@ -111,7 +111,9 @@ fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta 
         compact_at: cfg.profile.compact_threshold.map(|n| n.0.into()),
         http: cfg.file.allow_http,
         snippets: cfg.file.snippets.clone(),
-        cwd: cfg.cwd.clone(),
+        // Local files a prompt names resolve against lh's own directory,
+        // which is the one a spawned command inherits.
+        cwd: std::env::current_dir().unwrap_or_default(),
         home: std::env::var_os("HOME").map(PathBuf::from),
         described: cfg.file.command_descriptions,
         notify: cfg.file.notify,
@@ -176,6 +178,9 @@ struct Ui<'a> {
     /// Instructions edited with ctrl-g, here or in another view: this
     /// session's own until it applies the config or another opens.
     instructions: Option<String>,
+    /// The launcher the session's commands run through, once `/environment`
+    /// or a profile switch changed it from the header's.
+    launcher: Option<Argv>,
     path: PathBuf,
     /// The log could not be read whole. Noted once; reads go on each tick.
     lost: bool,
@@ -295,6 +300,7 @@ impl<'a> Ui<'a> {
             settled: None,
             reframe: Reframe::default(),
             instructions: None,
+            launcher: None,
             path: PathBuf::new(),
             lost: false,
             #[cfg(test)]
@@ -363,6 +369,11 @@ impl<'a> Ui<'a> {
     /// Show the log's newest records again, as a replay does, which is how a
     /// new width finds the rows it reflowed.
     fn relaid(&mut self) -> Result<()> {
+        // Before the first turn there is no session directory to read, and the
+        // screen a program left is all there was to replace.
+        if !self.path.exists() {
+            return Ok(());
+        }
         let (history, follow) = session::follow_all(&self.path, &cancel::CANCELLED)?;
         self.state.replay(&history);
         if let Some(worker) = &self.worker {
@@ -531,12 +542,12 @@ impl<'a> Ui<'a> {
         Ok(false)
     }
     /// What the executable snippet at `path` prints: run locally, never
-    /// through the environment, in the working directory with the commands'
+    /// through the environment, in lh's own directory with the commands'
     /// variables and time limit.
     /// A turn goes on meanwhile; Ctrl-C stops the snippet.
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
         let mut command = std::process::Command::new(path);
-        command.current_dir(&self.cfg.cwd).env_clear();
+        command.env_clear();
         command.envs(turn::scrub(&self.cfg.variables, &[], None));
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
@@ -582,7 +593,7 @@ impl<'a> Ui<'a> {
     /// cannot be read leaves the last.
     fn refresh(&mut self) {
         let fresh = Config::load(self.config_path, Some(&self.cfg.name))
-            .and_then(|cfg| turn::continued(cfg, &self.cfg.cwd, self.cfg.effort));
+            .and_then(|cfg| turn::continued(cfg, self.cfg.effort));
         match fresh {
             Ok(mut fresh) => {
                 if let Some(instructions) = &self.instructions {
@@ -785,7 +796,13 @@ impl<'a> Ui<'a> {
         if command.name == "q" {
             return true;
         }
-        if let Err(error) = self.command(command, confirmed) {
+        // `/environment` is the one command that needs the terminal an
+        // editor takes over, so it is answered here.
+        let result = match command.name {
+            "environment" => self.edit_environment(term),
+            _ => self.command(command, confirmed),
+        };
+        if let Err(error) = result {
             self.state.fail(&error);
         }
         self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
@@ -970,6 +987,7 @@ impl<'a> Ui<'a> {
             name: self.name.clone(),
             profile: self.cfg.name.clone(),
             effort: self.cfg.effort,
+            environment: self.launcher.clone(),
         }
     }
     /// Record the settings the user changed here, if any, and the frame
@@ -1103,6 +1121,7 @@ impl<'a> Ui<'a> {
         if self.settled.as_ref() == Some(&settings) {
             return;
         }
+        self.launcher.clone_from(&settings.environment);
         if settings.name != self.name {
             self.name = settings.name.clone();
             match &self.name {
@@ -1112,7 +1131,7 @@ impl<'a> Ui<'a> {
         }
         if settings.profile != self.cfg.name || settings.effort != self.cfg.effort {
             let next = Config::load(self.config_path, Some(&settings.profile))
-                .and_then(|cfg| turn::continued(cfg, &self.cfg.cwd, settings.effort));
+                .and_then(|cfg| turn::continued(cfg, settings.effort));
             match next {
                 Ok(next) => {
                     if next.name != self.cfg.name {
@@ -1212,7 +1231,6 @@ impl<'a> Ui<'a> {
     /// drops, if any.
     fn next(&self, name: &str) -> Result<(Config, Option<Effort>)> {
         let mut next = Config::load(self.config_path, Some(name))?;
-        next.cwd = self.cfg.cwd.clone();
         let effort = self.cfg.effort;
         let dropped = effort.filter(|effort| !next.efforts().contains(effort));
         if let (Some(effort), None) = (effort, dropped) {
@@ -1222,12 +1240,11 @@ impl<'a> Ui<'a> {
     }
     /// Re-read the configuration and adopt a profile, the current one too:
     /// its whole frame is recorded, so where requests go and what the model
-    /// sees follow it. The working directory stays with the session.
+    /// sees follow it, and the session runs through that profile's launcher.
     /// A switch that costs something asks first, unless `confirmed`.
     fn switch(&mut self, name: &str, confirmed: bool) -> Result<()> {
         let (next, dropped) = self.next(name)?;
         // Everything that can fail comes before anything changes.
-        crate::file::directory(&next.cwd)?;
         let cache = self.cache(&next);
         if let Some(cost) = cache.as_ref().filter(|_| !confirmed) {
             let question = format!("profile {}: {cost}", next.name);
@@ -1254,13 +1271,16 @@ impl<'a> Ui<'a> {
             ..Reframe::default()
         };
         self.state.keys = next.file.keys.clone();
+        // The switch is the user's, so it moves the session to the new
+        // profile's place, replacing an `/environment` override.
+        self.launcher = Some(next.profile.environment.clone());
         (self.cfg, self.reframe, self.instructions) = (next, whole, None);
         self.settle();
         Ok(())
     }
     /// Use the session at `path` with `cfg`, named `name` if given. A
-    /// recorded session supplies its working directory; a missing one
-    /// starts here. Nothing changes on failure.
+    /// recorded session supplies its own launcher; a missing one starts with
+    /// the profile's. Nothing changes on failure.
     fn open(&mut self, cfg: Config, path: PathBuf, name: Option<String>) -> Result<()> {
         let opened = self.prepare(cfg, path, name)?;
         let worker = Worker::connect(
@@ -1277,7 +1297,7 @@ impl<'a> Ui<'a> {
         Ok(())
     }
     /// The checks and reads of `open`; nothing is written.
-    fn prepare(&self, mut cfg: Config, path: PathBuf, name: Option<String>) -> Result<Opened> {
+    fn prepare(&self, cfg: Config, path: PathBuf, name: Option<String>) -> Result<Opened> {
         let existing = match std::fs::symlink_metadata(&path) {
             Ok(_) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -1285,10 +1305,7 @@ impl<'a> Ui<'a> {
         };
         let (history, seen) = if existing {
             let (history, follow) = session::follow_all(&path, &cancel::CANCELLED)?;
-            let recorded = history.header().ok_or(Error::new("InvalidSession"))?;
-            cfg.cwd = recorded.cwd.clone();
-            let back = crate::file::directory(&cfg.cwd);
-            back.map_err(|error| error.during("returning to the session's directory"))?;
+            history.header().ok_or(Error::new("InvalidSession"))?;
             (history, follow.bytes())
         } else {
             (session::History::default(), 0)
@@ -1313,6 +1330,7 @@ impl<'a> Ui<'a> {
         } = opened;
         let recorded = history.settings.as_ref();
         self.name = name.or_else(|| recorded?.name.clone());
+        self.launcher = recorded.and_then(|recorded| recorded.environment.clone());
         // Opening changes neither the profile nor the frame, even where the
         // config no longer has the profile the session used last.
         self.settled = recorded.map(|recorded| Settings {
@@ -1343,9 +1361,8 @@ impl<'a> Ui<'a> {
         // line; a later one is a note, since the UI owns the screen by then.
         if std::mem::replace(&mut self.opened, true) {
             let new = if existing { "" } else { "new " };
-            let cwd = home(&cfg.cwd);
             (self.state).note(&format!(
-                "{new}session {} · {cwd}",
+                "{new}session {}",
                 session::id(self.sessions, &path)
             ));
         }
@@ -1379,7 +1396,7 @@ impl<'a> Ui<'a> {
                 let name = settings.and_then(|s| s.name.clone());
                 let profile = settings.map_or("-", |s| s.profile.as_str());
                 let date = line::date(entry.created_ms);
-                let mut detail = vec![date, home(&entry.cwd), profile.to_owned()];
+                let mut detail = vec![date, profile.to_owned()];
                 if name.is_some() {
                     detail.insert(0, entry.id.clone());
                 }
@@ -1461,7 +1478,7 @@ impl<'a> Ui<'a> {
                 self.state.note("edit discarded");
                 return Ok(());
             };
-            let (cwd, kinds) = (&self.cfg.cwd, &self.cfg.profile.media);
+            let (cwd, kinds) = (&self.state.meta.cwd, &self.cfg.profile.media);
             let mut add = |path: &str| attach(path, cwd, kinds, &self.path);
             let parsed = edit::parse(&back, messages, &mut add);
             let applied = parsed.and_then(|edit| match edit.entries.clone() {
@@ -1559,6 +1576,79 @@ impl<'a> Ui<'a> {
         let editor = program(&["VISUAL", "EDITOR"], "vi");
         self.lend(term, &editor, &file.0, "EditorFailed")?;
         crate::file::read(&file.0, limit)
+    }
+    /// `/environment`: edit the launcher this session's commands run through
+    /// in `$EDITOR`, one word per line, the program first. Text that reads
+    /// back unchanged, or not at all, changes nothing and says why, and the
+    /// note names the launcher in effect, which is what the editor showed.
+    fn edit_environment(&mut self, term: &mut Terminal) -> Result<()> {
+        let current = self.launcher_in_effect();
+        if current.program.to_str().is_none() {
+            let note = "environment unchanged: its program is not text";
+            self.state.note(note);
+            return Ok(());
+        }
+        let text = edit::launcher(&current);
+        // The launcher in effect must fit the one grammar an editor shows, or
+        // an edit would split a word and run something else.
+        match edit::argv(&text) {
+            Ok(read) if read == current => {}
+            Ok(_) => {
+                self.state.note("environment unchanged: a word holds a line break");
+                return Ok(());
+            }
+            Err(error) => {
+                let name = error.name();
+                self.state.note(&format!("environment unchanged: {name}"));
+                return Ok(());
+            }
+        }
+        let back = self.edit_text(term, &text, edit::LIMIT)?;
+        if back == text {
+            self.state.note("environment unchanged");
+            return Ok(());
+        }
+        let next = match edit::argv(&back) {
+            Ok(next) => next,
+            Err(error) => {
+                let name = error.name();
+                self.state.note(&format!("environment unchanged: {name}"));
+                return Ok(());
+            }
+        };
+        self.launcher = Some(next.clone());
+        if session::recorded(&self.path).is_err() {
+            // No header yet, so no record to append to: the runtime holds the
+            // launcher until the header the first turn writes takes it.
+            self.cfg.profile.environment.clone_from(&next);
+            let mut base = self.settings();
+            base.environment = None;
+            let settled = self.settings();
+            let result = self
+                .worker
+                .as_ref()
+                .ok_or(Error::new("RuntimeUnavailable"))
+                .and_then(|worker| worker.settle(Some(&base), &settled, self.reframe.effort));
+            match result {
+                Ok(()) => self.settled = Some(settled),
+                Err(error) => self.state.fail(&error),
+            }
+        }
+        self.settle();
+        let words: Vec<String> = (next.words().iter())
+            .map(|word| crate::text::shell_word(word))
+            .collect();
+        self.state.note(&format!("environment {}", words.join(" ")));
+        Ok(())
+    }
+    /// The launcher this session's commands run through: the one recorded
+    /// here or by another view, else the header's, else the profile's.
+    fn launcher_in_effect(&self) -> Argv {
+        if let Some(launcher) = &self.launcher {
+            return launcher.clone();
+        }
+        let header = session::recorded(&self.path).map(|(header, _)| header.environment);
+        header.unwrap_or_else(|_| self.cfg.profile.environment.clone())
     }
 }
 
@@ -1664,13 +1754,19 @@ mod tests {
                 "other": {"endpoint": endpoint, "model": "other", "cost": rates},
                 "far": {"endpoint": format!("{url}/far"), "model": "far"}
             },
-            "allow_http": true, "cwd": root,
+            "allow_http": true,
             "policy": {"shell": {"(pwd|true)( [^;&|<>$`()\n]*)?": "allow"}}
         });
         for (field, value) in extra.as_object().unwrap() {
             match field.as_str() {
-                // Rules are a profile's own, so the fixture's go to `fixture`.
+                // Rules and a launcher are a profile's own, so the fixture's
+                // go with it; a place is a profile, so every one takes it.
                 "rules" => file["profiles"]["fixture"][field] = value.clone(),
+                "environment" => {
+                    for profile in file["profiles"].as_object_mut().unwrap().values_mut() {
+                        profile[field] = value.clone();
+                    }
+                }
                 _ => file[field] = value.clone(),
             }
         }
@@ -1813,14 +1909,15 @@ mod tests {
         let path = ui.path.clone();
         let start = log(&path);
         assert!(start[0]["created_ms"].as_u64().unwrap() > 0);
-        assert_eq!(start[0]["cwd"], tmp.path().to_str().unwrap());
+        assert_eq!(start[0]["environment"], json!(["bash", "-c"]));
         // The frame follows the header: what every request carries.
         assert_eq!(start[1]["type"], "frame");
         assert_eq!(
             (&start[1]["model"], &start[1]["effort"]),
             (&json!("fixture"), &json!("high"))
         );
-        let expected = json!({"type":"settings","name":"parser","profile":"fixture","effort":null});
+        let expected = json!({"type":"settings","name":"parser","profile":"fixture","effort":null,
+            "environment":null});
         assert_eq!(settings(&path), expected);
         // Effort: listed, changed in place with what it costs the cache, and
         // back to the provider's own; each change records a frame.
@@ -1998,7 +2095,6 @@ mod tests {
         ];
         let peer = Peer::start(replies.to_vec());
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
-        let root = home(tmp.path());
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
         // A provider's cost wins over local rates.
@@ -2063,8 +2159,8 @@ mod tests {
         assert_eq!(
             ui.list("/session"),
             [
-                format!("› * planning  {a} · {date} · {root} · far"),
-                format!("    {c}  {date} · {root} · far"),
+                format!("› * planning  {a} · {date} · far"),
+                format!("    {c}  {date} · far"),
                 "2/2".to_owned(),
             ]
         );
@@ -2080,7 +2176,7 @@ mod tests {
         ui.enter("/profile other");
         assert!(
             ui.enter(&format!("/session {c}"))
-                .ends_with(&format!("session {c} · {root}\n"))
+                .ends_with(&format!("session {c}\n"))
         );
         assert_eq!((ui.name.as_deref(), ui.cfg.name.as_str()), (None, "far"));
         // A unique match opens, and an id as typed in any case.
@@ -2088,7 +2184,7 @@ mod tests {
         assert_eq!(ui.path, third);
         assert!(
             ui.enter(&format!("/session {}", c.to_uppercase()))
-                .ends_with(&format!("session {c} · {root}\n"))
+                .ends_with(&format!("session {c}\n"))
         );
         assert_eq!(ui.path, first);
         let unknown = ui.enter("/session zzzzzzzz");
@@ -2142,7 +2238,7 @@ mod tests {
         let tmp = tempdir();
         let peer = Peer::start(vec![text("one"), text("two")]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
-        let root = home(tmp.path());
+        // A session note no longer names a directory: no OS gives one.
         crate::file::create_dir(&sessions).unwrap();
         let (padded, three) = (sessions.join("01"), sessions.join("3"));
         Ui::test(&config, &sessions, Some(&padded), None).enter("one");
@@ -2153,16 +2249,9 @@ mod tests {
         assert!(listed[0].starts_with("› * 3  "), "{listed:?}");
         assert!(listed[1].starts_with("    01  "), "{listed:?}");
         // An id is the session of that name, digits or not.
-        let opened = ui.enter("/session 01");
-        assert!(
-            opened.ends_with(&format!("session 01 · {root}\n")),
-            "{opened}"
-        );
+        assert!(ui.enter("/session 01").ends_with("session 01\n"));
         assert_eq!(ui.path, padded);
-        assert!(
-            ui.enter("/session 3")
-                .ends_with(&format!("session 3 · {root}\n"))
-        );
+        assert!(ui.enter("/session 3").ends_with("session 3\n"));
         assert_eq!(ui.path, three);
         // Anything that is not an id is refused as an argument.
         assert!(ui.enter("/session ..").starts_with("InvalidArgument"));
@@ -2597,8 +2686,12 @@ mod tests {
             std::ffi::CString::new(tmp.path().join("wait").as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: fifo is a NUL-terminated path in this test's private directory.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let command = "printf ready > started; read value < wait; printf wrong > completed";
-        let peer = Peer::start(vec![calls(command), text("done")]);
+        // A command has no directory of its own: it writes where lh runs.
+        let command = format!(
+            "printf ready > {0}/started; read value < {0}/wait; printf wrong > {0}/completed",
+            tmp.path().display()
+        );
+        let peer = Peer::start(vec![calls(&command), text("done")]);
         let (config, sessions) = setup(
             tmp.path(),
             &peer.url,
@@ -3230,9 +3323,10 @@ mod tests {
         crate::test_support::write(&config, file);
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.state.meta.cwd = tmp.path().to_owned();
         ui.enter("hi");
         let history = session::history(&ui.path, &cancel::CANCELLED).unwrap();
-        let media = attach("shot.png", &ui.cfg.cwd, &ui.cfg.profile.media, &ui.path).unwrap();
+        let media = attach("shot.png", &ui.state.meta.cwd, &ui.cfg.profile.media, &ui.path).unwrap();
         let mut look = Message::text(Role::User, "look".into());
         look.files = vec![media.clone()];
         let mut entries: Vec<_> = (0..history.messages.len()).map(Entry::Keep).collect();
@@ -3273,7 +3367,10 @@ mod tests {
     fn a_file_the_user_attached_is_input_by_its_name() {
         use crate::conversation::{Message, Role};
         let tmp = tempdir();
-        let arguments = json!({"command": "cmp - shot.png && echo same", "input": "shot.png"});
+        let arguments = json!({
+            "command": format!("cmp - {}/shot.png && echo same", tmp.path().display()),
+            "input": "shot.png"
+        });
         let call = json!({"index":0,"id":"read","type":"function",
             "function":{"name":"shell","arguments":arguments.to_string()}});
         let delta = json!({"content": "", "tool_calls": [call]});
@@ -3286,12 +3383,13 @@ mod tests {
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.state.meta.cwd = tmp.path().to_owned();
         ui.enter("hi");
         // The user adds the file in the editor, under a block of their own.
         let history = session::history(&ui.path, &cancel::CANCELLED).unwrap();
         let mut look = Message::text(Role::User, "look".into());
         let kinds = &ui.cfg.profile.media;
-        look.files = vec![attach("shot.png", &ui.cfg.cwd, kinds, &ui.path).unwrap()];
+        look.files = vec![attach("shot.png", &ui.state.meta.cwd, kinds, &ui.path).unwrap()];
         let mut entries: Vec<_> = (0..history.messages.len()).map(Entry::Keep).collect();
         entries.push(Entry::New(Box::new(look)));
         let messages = &history.messages;
@@ -3307,7 +3405,6 @@ mod tests {
         let mut log = super::session::Session::open(path).unwrap().0;
         log.start(
             super::session::Header {
-                cwd: std::fs::canonicalize(path.parent().unwrap()).unwrap(),
                 environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                 created_ms: 0,
             },

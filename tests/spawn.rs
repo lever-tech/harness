@@ -79,7 +79,6 @@ fn shell_call(environment: &Argv, command: &str, timeout_s: u32) -> ShellCall {
         tool_call_id: "call".into(),
         command: command.into(),
         description: String::new(),
-        cwd: std::env::temp_dir(),
         environment: environment.clone(),
         timeout_s,
         input: None,
@@ -90,40 +89,26 @@ fn shell_call(environment: &Argv, command: &str, timeout_s: u32) -> ShellCall {
 /// Runs `steps`, the last of them the command, and reports it as output 7,
 /// with the output in memory.
 fn run(steps: &[&str], timeout_s: u32, limit: usize, flag: &Flag) -> (ToolResult, String) {
-    run_in(
-        steps,
-        &std::env::temp_dir(),
-        timeout_s,
-        (limit, 64 * 1024),
-        flag,
-    )
+    run_in(steps, timeout_s, (limit, 64 * 1024), flag)
 }
 fn run_in(
     steps: &[&str],
-    cwd: &Path,
     timeout_s: u32,
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
     let (command, steps) = steps.split_last().expect("a command");
-    let call = ShellCall {
-        cwd: cwd.into(),
-        ..shell_call(&environment(steps), command, timeout_s)
-    };
+    let call = shell_call(&environment(steps), command, timeout_s);
     run_call(&call, bounds, flag)
 }
 fn run_with(
     environment: &Argv,
     command: &str,
-    cwd: &Path,
     timeout_s: u32,
     bounds: (usize, usize),
     flag: &Flag,
 ) -> (ToolResult, String) {
-    let call = ShellCall {
-        cwd: cwd.into(),
-        ..shell_call(environment, command, timeout_s)
-    };
+    let call = shell_call(environment, command, timeout_s);
     run_call(&call, bounds, flag)
 }
 fn run_call(call: &ShellCall, bounds: (usize, usize), flag: &Flag) -> (ToolResult, String) {
@@ -364,16 +349,12 @@ fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
     assert!(text.ends_with("bye"), "{text:?}");
 }
 #[test]
-fn a_missing_cwd_is_named() {
-    let flag = Flag::new(false);
-    let missing = std::env::temp_dir().join("lh-missing-cwd");
-    let (result, text) = run_in(&["stdout=x"], &missing, 1, (1024, 1024), &flag);
-    assert_eq!(
-        (result.status, result.error.as_deref()),
-        (Status::Failed, Some("SpawnFailed"))
-    );
-    let note = format!("\ncwd {} is not a directory", missing.display());
-    assert_eq!(text, "the shell failed to start".to_owned() + &note);
+fn a_call_inherits_the_directory_lh_runs_in() {
+    // Nothing sets a directory on the child: every OS gives it its parent's.
+    let (result, text) = run(&["cwd"], 5, 1024, &Flag::new(false));
+    assert_eq!(result.status, Status::Exited);
+    let here = std::env::current_dir().expect("a directory");
+    assert_eq!(text, format!("exit 0\n\n{}\n", here.display()));
 }
 #[test]
 fn a_shell_that_cannot_start_says_why() {
@@ -381,7 +362,7 @@ fn a_shell_that_cannot_start_says_why() {
     let cwd = std::env::temp_dir();
     // A directory exists but cannot be executed, and the command never runs.
     let program = Path::new(cwd.to_str().unwrap());
-    let (result, text) = run_with(&argv(program, &[]), "pwd", &cwd, 1, (1024, 1024), &flag);
+    let (result, text) = run_with(&argv(program, &[]), "pwd", 1, (1024, 1024), &flag);
     assert_eq!(
         (result.status, result.error.as_deref()),
         (Status::Failed, Some("SpawnFailed"))
@@ -393,8 +374,7 @@ fn a_shell_that_cannot_start_says_why() {
 #[test]
 fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
-    let run =
-        |steps: &[&str], keep| run_in(steps, &std::env::temp_dir(), 5, (1 << 20, keep), &flag);
+    let run = |steps: &[&str], keep| run_in(steps, 5, (1 << 20, keep), &flag);
     let (_, text) = run(&[r"stdout=a\xffb"], 1024);
     let full = "the whole output is input \"7\"";
     assert_eq!(
@@ -594,7 +574,6 @@ fn inherited_fd_case(mode: &str, probe: &str) {
                 "model": "fixture",
                 "wire": "chat_completions",
                 "environment": [worker(), "fd-probe=closed"],
-                "cwd": path,
                 "policy": {"shell": "allow"},
             })),
         );

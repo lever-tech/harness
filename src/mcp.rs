@@ -43,22 +43,20 @@ const QUEUE: usize = 4;
 /// How long stopped servers get to exit before KILL.
 const GRACE: Duration = Duration::from_millis(200);
 
-/// How a server starts: its program and arguments, where it runs, its whole
-/// environment, and the directory its stderr log goes to; without one, as
-/// for `lh mcp tools`, its stderr is lh's.
+/// How a server starts: its program and arguments, its whole environment,
+/// and the directory its stderr log goes to; without one, as for
+/// `lh mcp tools`, its stderr is lh's. It runs in lh's own directory.
 pub struct Launch<'a> {
     pub program: &'a Path,
     pub args: &'a [String],
-    pub cwd: &'a Path,
     pub environment: Vec<(OsString, OsString)>,
     pub logs: Option<&'a Directory>,
 }
 /// What a running server was started with: other settings start it again.
-type Settings = (PathBuf, Vec<String>, PathBuf, Vec<(OsString, OsString)>);
+type Settings = (PathBuf, Vec<String>, Vec<(OsString, OsString)>);
 impl Launch<'_> {
     fn settings(&self) -> Settings {
-        let (program, args, cwd) = (self.program.into(), self.args.into(), self.cwd.into());
-        (program, args, cwd, self.environment.clone())
+        (self.program.into(), self.args.into(), self.environment.clone())
     }
 }
 /// The log of server `name`'s stderr, in the session directory.
@@ -216,7 +214,6 @@ impl Server {
         let mut command = Command::new(launch.program);
         command
             .args(launch.args)
-            .current_dir(launch.cwd)
             .env_clear()
             .envs(launch.environment.iter().cloned())
             .stdin(Stdio::piped())
@@ -736,7 +733,6 @@ mod tests {
             Launch {
                 program: Path::new(&self.command[0]),
                 args: &self.command[1..],
-                cwd: self.dir.path(),
                 environment: std::env::vars_os().collect(),
                 logs: Some(&self.logs),
             }

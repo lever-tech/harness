@@ -471,7 +471,7 @@ fn an_idle_turn_uses_the_submitting_views_path_marker_and_environment() {
     configure(tmp.path(), &provider.url());
     let config = tmp.path().join("config/lh/config.yaml");
     let mut value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    value["environment"] = json!(["shared-launcher", "-c"]);
+    value["profiles"]["fixture"]["environment"] = json!(["shared-launcher", "-c"]);
     write(&config, value);
     let first = tmp.path().join("first-bin");
     let second = tmp.path().join("second-bin");
@@ -1055,7 +1055,10 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     let child = parent.join("agents/w");
     let child_id = format!("{}/w", parent.file_name().unwrap().to_str().unwrap());
     a.send(format!("/session {child_id}\r").as_bytes());
-    a.until(&format!("session {child_id} · "));
+    // The delegating row already named the child; the switch's own note is the
+    // second time it is drawn.
+    a.until(&format!("session {child_id}"));
+    a.until(&format!("session {child_id}"));
     a.quit();
 
     // Reopen only after navigation and the last view's detach. Receiving a new

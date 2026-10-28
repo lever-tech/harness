@@ -582,7 +582,6 @@ fn spawn(root: &Path, _clock: Clock) -> Result<Arc<AtomicBool>> {
         .arg("__runtime")
         .arg("--root")
         .arg(root)
-        .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1389,7 +1388,7 @@ mod tests {
         test_support::write(
             &config_path,
             test_support::config(json!({
-                "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic", "cwd": tmp.path(), "command_descriptions": false,
+                "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic", "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -1768,7 +1767,7 @@ mod tests {
                 &config_path,
                 test_support::config(json!({
                     "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
-                    "cwd": tmp.path(), "command_descriptions": false,
+                    "command_descriptions": false,
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
@@ -1952,14 +1951,14 @@ mod tests {
         let path = sessions.join(OsString::from_vec(b"session-\xfe".to_vec()));
         assert!(sessions.to_str().is_none());
         assert!(path.to_str().is_none());
-        // Keep config/cwd UTF-8: this regression is specifically the Open
-        // transport, not JSON configuration or a session-record path field.
+        // Keep the config path UTF-8: this regression is specifically the
+        // Open transport, not JSON configuration.
         let config_path = tmp.path().join("config.json");
         test_support::write(
             &config_path,
             test_support::config(json!({
                 "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
-                "cwd": tmp.path(), "command_descriptions": false,
+                "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2052,7 +2051,7 @@ mod tests {
                 &config_path,
                 test_support::config(json!({
                     "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
-                    "cwd":tmp.path(), "command_descriptions":false,
+                    "command_descriptions":false,
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2174,7 +2173,7 @@ mod tests {
         test_support::write(
             &config_path,
             test_support::config(
-                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","cwd":tmp.path(),"command_descriptions":false}),
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","command_descriptions":false}),
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2271,7 +2270,7 @@ mod tests {
         test_support::write(
             &config_path,
             test_support::config(
-                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","cwd":tmp.path(),"command_descriptions":false}),
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","command_descriptions":false}),
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2389,7 +2388,7 @@ mod tests {
             &config_path,
             test_support::config(json!({
                 "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
-                "cwd": tmp.path(), "command_descriptions": false,
+                "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2539,7 +2538,7 @@ mod tests {
             &config_path,
             test_support::config(json!({
                 "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
-                "cwd":tmp.path(), "command_descriptions":false,
+                "command_descriptions":false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2679,7 +2678,7 @@ mod tests {
                 &config_path,
                 test_support::config(json!({
                     "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
-                    "cwd": tmp.path(), "command_descriptions": false,
+                    "command_descriptions": false,
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2842,7 +2841,7 @@ mod tests {
             &config_path,
             test_support::config(json!({
                 "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
-                "cwd": tmp.path(), "command_descriptions": false,
+                "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
