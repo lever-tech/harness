@@ -1080,6 +1080,13 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     b.until("cancelled · ");
     controller.idle();
     b.idle();
+    // A view draws the turn's `Done` from the log a poll before it stops
+    // treating the run it saw as its own: the row naming the key that cancels
+    // a turn is what says the next prompt is admitted, rather than refused as
+    // the turn that just ended. Both prompts below follow this cancellation.
+    for view in [&mut controller, &mut b] {
+        view.absent("ctrl-c cancels");
+    }
     worker.expect_closed();
     for session in [&parent, &child] {
         let records = log(session);
