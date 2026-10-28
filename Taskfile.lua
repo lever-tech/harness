@@ -25,7 +25,11 @@ task("clean", cargo("clean"))
 
 -- The fast gate: `mk check` after every change. Offline and lockfile-pinned.
 task("clippy", step(45, "cargo", "clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"))
-task("test", step(30, "cargo", "test", "--offline", "--locked"))
+-- A build is paid outside the window: the gate times the run, not rustc.
+task("test", seq(
+  cargo("test", "--offline", "--locked", "--no-run"),
+  step(30, "cargo", "test", "--offline", "--locked")
+))
 task("test-client", step(5, "node", "--test", "src/serve/client.test.cjs"))
 task("check", needs("fmt-check", "clippy", "test", "test-client"))
 
