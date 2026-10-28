@@ -1911,6 +1911,28 @@ mod tests {
             let lines = self.state.take().into_iter().map(|line| line.text() + "\n");
             lines.collect::<String>() + &std::mem::take(&mut self.state.message)
         }
+        /// What it shows, taken as it comes, until `done` says the rows shown
+        /// so far hold what is waited for: a wait on the rows themselves,
+        /// bounded by `HANG` as `pump` is.
+        fn shown_until(&mut self, mut done: impl FnMut(&str) -> bool) -> String {
+            let mut shown = String::new();
+            self.pump(|ui| {
+                ui.follow();
+                shown += &ui.shown();
+                done(&shown).then_some(())
+            });
+            shown
+        }
+        /// Wait until it has read its log to its end, with no turn in flight:
+        /// what another view does next is checked against that, and a view
+        /// records its settings as another view's turn ends.
+        fn read_to_end(&mut self) {
+            let log = self.path.join("conversation.jsonl");
+            self.pump(|ui| {
+                let end = fs::metadata(&log).map_or(0, |meta| meta.len());
+                (!ui.working() && ui.worker.as_ref().map_or(0, Worker::seen) >= end).then_some(())
+            });
+        }
         /// Take the turn's events until `done` says so.
         fn pump<T>(&mut self, mut done: impl FnMut(&mut Self) -> Option<T>) -> T {
             let deadline = Instant::now() + HANG;
@@ -3217,19 +3239,26 @@ mod tests {
         assert!(a.enter("five").contains("failed: SessionBusy"));
         assert_eq!(a.state.prompt.text, "five");
         drop(turn);
-        // An edit of its own is not shown again; another view says so.
-        a.enter("/rewind 1");
-        assert!(!a.follow());
-        // This otherwise-undrained view can still have the old run cached
-        // behind its bounded display channel. Apply its notices before
-        // asserting the idle tail-reader's edit observation.
-        b.pump(|ui| {
-            ui.follow();
-            (!ui.working()).then_some(())
-        });
-        let shown = b.shown();
+        // Another view shows that turn too, as its own reader reaches it: a
+        // read no edit below can be ordered against, so wait for its rows.
+        let followed = b.shown_until(|shown| shown.lines().any(|row| row == "fourth"));
+        assert!(followed.lines().any(|row| row == "four"), "{followed}");
+        // Both views hold the log this edit changes before it is made.
+        b.read_to_end();
+        a.read_to_end();
+        // An edit of its own is not shown again, and another view says so,
+        // showing the log again without the rows the edit turned back.
+        let rewound = a.enter("/rewind 1");
+        assert!(rewound.contains("rewound 1 prompt"), "{rewound}");
+        a.follow();
+        let own = a.shown();
+        assert!(!own.contains("the log changed"), "{own}");
+        let note = "the log changed; shown again";
+        let shown = b.shown_until(|shown| shown.lines().any(|row| row == note));
         assert!(
-            !shown.contains("fourth") && !shown.lines().any(|line| line == "four"),
+            shown.lines().any(|row| row == "three")
+                && shown.lines().any(|row| row == "third")
+                && !shown.contains("fourth"),
             "{shown}"
         );
         // A log that no longer goes on from what was read is shown again.
@@ -3241,9 +3270,8 @@ mod tests {
             .unwrap()
             .set_len(len - 1)
             .unwrap();
-        assert!(b.follow());
-        let shown = b.shown();
-        assert!(shown.contains("the log changed; shown again\n"), "{shown}");
+        let shown = b.shown_until(|shown| shown.lines().any(|row| row == note));
+        assert!(shown.contains(note), "{shown}");
         assert_eq!(peer.finish().len(), 4);
     }
 
