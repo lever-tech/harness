@@ -7,7 +7,7 @@ set -u
 window=${1:?usage: budget SECONDS COMMAND...}
 shift
 start=$(date +%s%N)
-timeout --foreground "$window" "$@"
+timeout "$window" "$@"
 status=$?
 elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
 printf 'budget: %s ms of %s s -- %s\n' "$elapsed" "$window" "$*" >&2
