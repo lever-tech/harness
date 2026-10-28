@@ -20,7 +20,7 @@ pub use history::{
     Attempt, Child, Entry, Failure, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT,
     Record, Settings,
 };
-pub use id::{argument, find, id, locate, new_id, valid_id};
+pub use id::{argument, find, id, locate, new_id, under_root, valid_id};
 pub use list::{Inventory, Listing, inventory, recorded};
 pub use spending::{Agent, Snapshot, Spending};
 pub use trace::{Build, Origin, Trace};
@@ -373,6 +373,15 @@ pub fn fresh(sessions: &Path) -> Result<PathBuf> {
         }
     }
 }
+/// Delete the session at `path` under `sessions`: its log, its files, and the
+/// child sessions in its `agents`. A directory lh did not make under the
+/// sessions root is the user's own, and lh never deletes it.
+pub fn remove(sessions: &Path, path: &Path) -> Result<()> {
+    if !under_root(sessions, path) {
+        return Err(Error::new("SessionNotOwned").path(path));
+    }
+    std::fs::remove_dir_all(path).map_err(|error| Error::from(error).path(path))
+}
 /// Open the log to read it, without a lock: a turn may be writing it.
 fn reader(path: &Path) -> Result<File> {
     Directory::open(path)?.file(LOG, Open::Read)
@@ -669,6 +678,34 @@ mod tests {
         assert_eq!(complete_end(&path).unwrap_err().name(), "RecordLimit");
         log.set_len(HISTORY_LIMIT as u64 + 1).unwrap();
         assert_eq!(complete_end(&path).unwrap_err().name(), "HistoryLimit");
+    }
+    #[test]
+    fn remove_takes_a_session_and_its_children_but_never_one_outside_the_root() {
+        let tmp = tempdir();
+        let sessions = tmp.path().join("sessions");
+        crate::file::create_dir(&sessions).unwrap();
+        let path = sessions.join("abc");
+        let mut session = start(&path);
+        message(&mut session, Message::text(Role::User, "q".into()));
+        drop(session);
+        let child = path.join("agents").join("review");
+        crate::file::create_dir(&child).unwrap();
+        crate::file::create_file(&child.join(LOG), b"").unwrap();
+        let mut child_session = start(&child);
+        message(&mut child_session, Message::text(Role::User, "q".into()));
+        drop(child_session);
+        remove(&sessions, &path).unwrap();
+        assert!(!path.exists());
+        // A directory lh did not make under the root stays as it is.
+        let outside = tmp.path().join("mine");
+        let mut own = start(&outside);
+        message(&mut own, Message::text(Role::User, "q".into()));
+        drop(own);
+        assert_eq!(
+            remove(&sessions, &outside).unwrap_err().name(),
+            "SessionNotOwned"
+        );
+        assert!(outside.join(LOG).is_file());
     }
     fn message(session: &mut Session, message: Message) {
         session.append(Record::Message { message }).unwrap();

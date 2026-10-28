@@ -71,6 +71,7 @@ const COMMANDS: &[(&str, CommandAction)] = &[
     ("effort", CommandAction::Apply(effort)),
     ("session", CommandAction::Session),
     ("rewind", CommandAction::Apply(rewind)),
+    ("remove", CommandAction::Apply(remove)),
     ("compact", CommandAction::Compact),
     ("help", CommandAction::Apply(help)),
     ("q", CommandAction::Apply(quit)),
@@ -972,6 +973,12 @@ fn help(serve: &mut View, _: Option<String>) -> Result<bool> {
 }
 /// `/q` quits the terminal UI. The server stops with Ctrl-C in its terminal.
 fn quit(_: &mut View, _: Option<String>) -> Result<bool> {
+    Err(Error::new("UnsupportedCommand"))
+}
+/// `/remove` deletes a session; the terminal UI owns that. A page is bound to
+/// its session's id, and deleting it under the other pages of a shared
+/// session is not one viewer's call.
+fn remove(_: &mut View, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
 /// `/name [TEXT]`: name this session, or clear the name.
@@ -4986,6 +4993,7 @@ mod tests {
             ("/bogus", "UnknownCommand"),
             ("/q", "UnsupportedCommand"),
             ("/profile fixture", "UnsupportedCommand"),
+            ("/remove", "UnsupportedCommand"),
         ] {
             let (status, body) =
                 server.request("POST", "/prompt", Some(&json!({"text": line}).to_string()));

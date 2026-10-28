@@ -18,6 +18,7 @@ ctrl+p opens every command over what is typed, filling the prompt with the choic
 /effort [VALUE]     set reasoning effort, or pick one
 /session [TEXT]     open a session by id, name, directory, or profile, or pick one
 /rewind [N]         drop the last N prompts and edit the first, or pick how many
+/remove             delete this session, its files and its child sessions, then start a new one
 /compact [TEXT]     summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
 /help               show this
 /q                  quit";
@@ -99,6 +100,8 @@ mod tests {
             command("profile", Some("GLM 5.3 Flash"))
         );
         assert_eq!(parse("rewind 2"), command("rewind", Some("2")));
+        assert_eq!(parse("remove"), command("remove", None));
+        assert_eq!(parse(" remove "), command("remove", None));
         assert_eq!(
             parse("session k7m2x9qd"),
             command("session", Some("k7m2x9qd"))
@@ -113,7 +116,7 @@ mod tests {
             parse("compact  keep the plan\n and the tests\n"),
             command("compact", text)
         );
-        for bad in ["rewind x y", "help y", "rewind x", "q q"] {
+        for bad in ["rewind x y", "help y", "rewind x", "remove now", "q q"] {
             assert_eq!(parse(bad).unwrap_err().name(), "InvalidArgument", "{bad}");
         }
         for unknown in ["nope", "resume", "tool", "thinking", ""] {
@@ -126,6 +129,11 @@ mod tests {
         let entries: Vec<_> = entries().collect();
         assert_eq!(entries.len(), usages().count());
         assert!(entries.contains(&("profile", "profile [TEXT]", "switch profile, or pick one")));
+        assert!(entries.contains(&(
+            "remove",
+            "remove",
+            "delete this session, its files and its child sessions, then start a new one"
+        )));
         assert!(entries.contains(&("q", "q", "quit")));
     }
 }

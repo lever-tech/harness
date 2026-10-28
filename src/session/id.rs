@@ -89,6 +89,11 @@ pub fn argument(sessions: Option<&Path>, path: &Path) -> String {
     (sessions.and_then(|sessions| under(sessions, path)))
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
+/// Whether `path` is a session or a child session under `sessions`: lh made
+/// it there, so its files are lh's to delete with it.
+pub fn under_root(sessions: &Path, path: &Path) -> bool {
+    under(sessions, path).is_some()
+}
 /// The id that `find` maps to `path`, if `path` is a session or a child
 /// under `sessions`.
 fn under(sessions: &Path, path: &Path) -> Option<String> {
