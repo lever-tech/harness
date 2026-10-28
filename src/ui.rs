@@ -802,6 +802,7 @@ impl<'a> Ui<'a> {
             ("new", name) => self.new_session(name)?,
             // Mutations of the selected history still need its writer free.
             _ if self.working() => return Err(Error::new("Busy")),
+            ("remove", _) => self.remove(confirmed)?,
             ("compact", text) => {
                 // Like every command, not echoed: the turn shows its note.
                 self.state.begin();
@@ -1364,6 +1365,48 @@ impl<'a> Ui<'a> {
         }
         let (cfg, _) = self.next(&self.cfg.name)?;
         self.open(cfg, session::fresh(self.sessions)?, name)
+    }
+    /// `/remove`: delete this session, its files and its child sessions, then
+    /// start a new one, asking first. A session with no log has nothing to
+    /// delete; one outside the sessions root is the user's own directory,
+    /// which lh leaves alone.
+    fn remove(&mut self, confirmed: bool) -> Result<()> {
+        if session::busy(&self.path) {
+            return Err(Error::new("Busy"));
+        }
+        if !self.path.exists() {
+            self.state.note("nothing to remove: this session has no log");
+            return Ok(());
+        }
+        if !session::under_root(self.sessions, &self.path) {
+            self.state
+                .note("not removed: this session is outside the sessions root");
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let id = session::id(self.sessions, &path);
+        if !confirmed {
+            let question = match session::children(&path).len() {
+                0 => format!("remove session {id}: its log and files, no undo"),
+                n => format!(
+                    "remove session {id} and {}: their logs and files, no undo",
+                    plural(n, "child session")
+                ),
+            };
+            let command = Command {
+                name: "remove",
+                arg: None,
+            };
+            self.state.confirm(question, command);
+            return Ok(());
+        }
+        // The next session stands up before this one's files go: the view is
+        // never between sessions, and the old worker is dropped, joining its
+        // reader, so nothing reads the directory being deleted.
+        self.new_session(None)?;
+        session::remove(self.sessions, &path)?;
+        self.state.note(&format!("removed session {id}"));
+        Ok(())
     }
     /// The newest sessions: each its name, else its id, then its id, the day
     /// it began, where, and its profile.
@@ -2714,6 +2757,94 @@ mod tests {
             !last.contains("delta") && !last.contains("Summarize"),
             "{last}"
         );
+    }
+
+    #[test]
+    fn remove_asks_then_deletes_the_session_and_starts_a_new_one() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one"), text("two")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("one");
+        ui.enter("/name plan");
+        let old = ui.path.clone();
+        let id = session::id(&sessions, &old);
+        assert!(old.join("conversation.jsonl").is_file());
+        // A child session goes with it, and the question counts them.
+        let child = old.join("agents").join("review");
+        crate::file::create_dir(&child).unwrap();
+        // Nothing goes until the question is answered, and no keeps it.
+        let question = format!(
+            "remove session {id} and 1 child session: their logs and files, no undo"
+        );
+        assert_eq!(ui.enter("/remove"), "");
+        assert_eq!(ui.state.question(), Some(question.as_str()));
+        ui.press(Code::Char('n'));
+        assert!(old.exists());
+        let shown = ui.confirmed("/remove");
+        let new = ui.path.clone();
+        let new_id = session::id(&sessions, &new);
+        assert_ne!(new, old);
+        assert!(!old.exists(), "the session's directory is gone, its child too");
+        assert!(!child.exists());
+        assert!(!new.exists(), "a new session is written by its first turn");
+        assert_eq!(ui.name, None, "the name went with the session");
+        assert_eq!(ui.state.meta.id, new_id);
+        assert!(shown.contains(&format!("new session {new_id}")), "{shown}");
+        assert!(shown.ends_with(&format!("removed session {id}\n")), "{shown}");
+        // The next turn writes the new session, and the old one stays gone.
+        ui.enter("two");
+        assert!(new.join("conversation.jsonl").is_file());
+        assert!(!old.exists());
+        // The picker lists what is on disk, and this id is not.
+        assert!(!ui.list("/session").iter().any(|row| row.contains(&id)));
+        assert!(ui.enter(&format!("/session {id}")).contains("UnknownSession"));
+        peer.finish();
+    }
+
+    #[test]
+    fn remove_leaves_a_session_lh_did_not_make_and_one_with_no_log() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        // Nothing was written, so there is nothing to delete.
+        assert_eq!(
+            ui.enter("/remove"),
+            "nothing to remove: this session has no log\n"
+        );
+        assert!(!ui.path.exists());
+        ui.enter("one");
+        let old = ui.path.clone();
+        drop(ui);
+        // A session opened by its own path is not under the sessions root.
+        let outside = tmp.path().join("mine");
+        fs::rename(&old, &outside).unwrap();
+        let mut ui = Ui::test(&config, &sessions, Some(&outside), None);
+        ui.shown();
+        assert_eq!(
+            ui.enter("/remove"),
+            "not removed: this session is outside the sessions root\n"
+        );
+        assert!(outside.join("conversation.jsonl").is_file());
+        assert_eq!(ui.path, outside);
+        peer.finish();
+    }
+
+    #[test]
+    fn remove_needs_the_log_free() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![text("one")]);
+        let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
+        let mut ui = Ui::test(&config, &sessions, None, None);
+        ui.enter("one");
+        let log = fs::File::open(ui.path.join("conversation.jsonl")).unwrap();
+        assert!(file::lock(&log).unwrap());
+        assert_eq!(ui.enter("/remove"), "Busy");
+        assert!(ui.path.exists());
+        file::unlock(&log);
+        assert_eq!(ui.enter("/remove"), "", "the question waits once it can");
+        peer.finish();
     }
 
     #[test]
