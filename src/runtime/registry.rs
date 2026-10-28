@@ -73,6 +73,10 @@ pub(super) struct Registry {
     pub budget: Arc<QuestionBudget>,
     pub reaper: Arc<Reaper>,
     incarnation: String,
+    /// Runs between this pass's snapshot and its eviction, so a test can
+    /// create an owner the way a concurrent caller gives birth to one.
+    #[cfg(test)]
+    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Registry {
     pub fn new(sessions: Option<PathBuf>, clock: Clock, approvals: bool) -> Result<Arc<Self>> {
@@ -100,6 +104,8 @@ impl Registry {
             // named for it, so both name the same thing.
             incarnation: crate::file::random()
                 .unwrap_or_else(|_| format!("{:x}", std::process::id())),
+            #[cfg(test)]
+            after_snapshot: Mutex::new(None),
         })
     }
     pub fn incarnation(&self) -> &str {
@@ -171,12 +177,31 @@ impl Registry {
         for (index, session) in sessions.iter().enumerate() {
             session.maintain_settings(index == settings);
         }
+        // This pass's own references end here, so from now on one strong
+        // count means the map alone holds the owner.
+        drop(sessions);
+        #[cfg(test)]
+        {
+            let hook = self
+                .after_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let removed = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let idle: Vec<_> = entries
                 .iter()
                 .filter(|(_, session)| {
-                    Arc::strong_count(session) == 2
+                    // Only the map holds this owner. A caller that created it
+                    // and still holds it is about to start its first run, and
+                    // the map alone never starts one: evicting under that
+                    // caller leaves the run it admits outside the registry,
+                    // where no view or parent can route to it.
+                    Arc::strong_count(session) == 1
                         && !session.attached()
                         && !session.retained()
                         && session.retire()
@@ -502,6 +527,38 @@ mod tests {
         drop(owner);
         registry.maintain();
         assert!(weak.upgrade().is_none());
+        assert!(registry.snapshot().is_empty());
+    }
+
+    #[test]
+    fn maintenance_keeps_an_owner_a_concurrent_caller_created_and_still_holds() {
+        let tmp = tempdir();
+        let registry = Registry::new(None, Clock::test(None), true).unwrap();
+        let path = tmp.path().join("started");
+        let held: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
+        let (created, start) = (held.clone(), registry.clone());
+        *registry
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            *created.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(start.session(&path).unwrap());
+        }));
+        registry.maintain();
+        let owner = held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Arc::downgrade)
+            .expect("a caller mid-start keeps its owner registered");
+        assert_eq!(registry.snapshot().len(), 1);
+        assert!(owner.upgrade().is_some());
+        held.lock().unwrap_or_else(|e| e.into_inner()).take();
+        registry.maintain();
+        assert!(
+            owner.upgrade().is_none(),
+            "an owner nobody holds is released on the next pass"
+        );
         assert!(registry.snapshot().is_empty());
     }
 
