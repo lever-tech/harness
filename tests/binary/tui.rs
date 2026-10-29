@@ -684,9 +684,10 @@ fn running(row: &str) -> bool {
 /// The program and its version, taken from the crate so the tests follow the
 /// one value the startup line, the window title, and `--version` share.
 const NAME: &str = lh::NAME;
-/// A fresh TUI is ready once its startup line, `NAME · <id>`, is out.
+/// A fresh TUI is ready once the banner that opens it is out: the program's
+/// name and version, on its own or beside the big logo.
 fn ready() -> String {
-    format!("{NAME} \u{b7} ")
+    format!("{} v{}", lh::TITLE, lh::VERSION)
 }
 
 #[test]
@@ -864,7 +865,7 @@ fn a_click_acts_on_the_row_it_lands_on() {
     let tmp = support::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[]);
-    tui.until(&format!("{NAME} \u{b7} parser \u{b7} "));
+    tui.until("session parser \u{b7} ");
     // The bottom rule is the row above the status line, and the session's
     // name ends three cells before the frame's right edge: a press there runs
     // `/session`, which says this unsaved session has no list to show.
@@ -883,7 +884,7 @@ fn a_drag_over_the_text_a_click_cannot_act_on_copies_it() {
     let tmp = support::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[]);
-    tui.until(&format!("{NAME} \u{b7} parser \u{b7} "));
+    tui.until("session parser \u{b7} ");
     // The prompt's row is the one above the bottom rule: it holds no target,
     // so the primary button held from its first cell across the word, then
     // let go, is a selection of exactly that word.
@@ -1543,13 +1544,27 @@ fn the_banner_the_title_and_the_badge_show_the_session() {
         &["--name", "parser"],
         &[("COLORTERM", "truecolor")],
     );
-    tui.until(&format!("{NAME} \u{b7} parser \u{b7} "));
-    // The banner is the screen's first row: the program, the name, and the
-    // session's id, eight characters.
+    tui.until("session parser \u{b7} ");
+    // The banner is a blank row, then the screen's next three rows: the logo
+    // and the program and version, then the session with its id, eight
+    // characters, then the launcher, inset two cells from each side.
     let shown = tui.shown();
-    let banner = shown.lines().next().unwrap_or_default();
-    let id = banner.rsplit_once(" \u{b7} ").unwrap().1;
-    assert_eq!(id.len(), 8, "{banner:?}");
+    let rows: Vec<&str> = shown.lines().collect();
+    assert_eq!(rows.first().copied(), Some(""), "{shown:?}");
+    let banner = rows.get(1).copied().unwrap_or_default();
+    assert!(
+        banner.ends_with("lever harness v0.0.0"),
+        "the program and version open it: {banner:?}"
+    );
+    assert!(banner.starts_with("  "), "the logo is inset: {banner:?}");
+    let session = rows.get(2).copied().unwrap_or_default();
+    let id = session.rsplit_once(" \u{b7} ").unwrap().1;
+    assert_eq!(id.len(), 8, "{session:?}");
+    assert!(
+        rows.get(3)
+            .is_some_and(|row| row.ends_with("environment /bin/sh -c")),
+        "the launcher is the third row: {shown:?}"
+    );
     // The name is in the title, which the frame writes before its rows, and
     // on the badge: the row's background sets its text, and the accent the
     // badge.
@@ -1613,7 +1628,7 @@ fn the_input_sits_on_the_last_rows_of_the_screen() {
         "the top rule is above it: {shown:?}"
     );
     assert!(
-        rows[6..20].iter().all(|row| row.is_empty()),
+        rows[9..20].iter().all(|row| row.is_empty()),
         "a short transcript leaves blank rows above the input: {shown:?}"
     );
     tui.quit();

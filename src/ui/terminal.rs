@@ -170,6 +170,9 @@ pub(super) struct Terminal {
     screen: Screen<CrosstermBackend<Stdout>>,
     /// The rows the log has given so far, oldest first, as they were built.
     log: Log,
+    /// The banner at the log's front, as the frame drew it: its form depends
+    /// on the size, and a name or launcher can change as the session runs.
+    head: Vec<Line>,
     /// The reader asked for rows older than the ones kept.
     wants: bool,
     /// `log` broken into screen rows at the width of the last frame, and how
@@ -210,6 +213,7 @@ impl Terminal {
         Ok(Self {
             screen: Screen::new(CrosstermBackend::new(io::stdout()))?,
             log: Log::default(),
+            head: Vec::new(),
             wants: false,
             rows: Vec::new(),
             wrapped: 0,
@@ -252,6 +256,10 @@ impl Terminal {
         state.width = usize::from(width.clamp(1, 1000));
         let height = usize::from(height.clamp(2, 500));
         state.height = height;
+        // The banner takes a form its rows fit: three beside the logo, or one
+        // after its glyphs. Rebuilt here, where the size is known.
+        state.banner();
+        let head: Vec<Line> = state.head().to_vec();
         // The bell first, as the question it is for appears.
         let bell = state.take_notification();
         let finished = state.take();
@@ -270,8 +278,10 @@ impl Terminal {
             self.broken = true;
             // The banner is the log's first row: one place writes it, at
             // open, on a switch, and on every repaint.
-            let head: Vec<Line> = state.head().to_vec();
-            self.push(head, 0);
+            self.push(head.clone(), 0);
+            self.head = head;
+        } else if head != self.head {
+            self.replace_head(head);
         }
         self.broken |= resized || !finished.is_empty();
         self.push(finished, read);
@@ -472,7 +482,40 @@ impl Terminal {
         if evicted {
             self.rows.clear();
             self.wrapped = 0;
+            self.head.clear();
         }
+    }
+    /// Swap the banner the log opens with for `head`, when a resize or a
+    /// name or launcher change gives it another form. Once the row budget
+    /// has pushed the old banner out, the log begins after it and the new
+    /// one is not put back: the reader is past it.
+    fn replace_head(&mut self, head: Vec<Line>) {
+        let old = std::mem::take(&mut self.head);
+        let shown = !old.is_empty()
+            && old.len() <= self.log.len()
+            && (self.log.rows.iter().take(old.len())).eq(old.iter());
+        if !shown {
+            return;
+        }
+        for _ in 0..old.len() {
+            let line = self.log.rows.pop_front().unwrap();
+            self.log.starts.pop_front();
+            self.log.bytes -= line.text().len();
+        }
+        self.log.bytes += (head.iter()).map(|line| line.text().len()).sum::<usize>();
+        for line in head.iter().rev() {
+            self.log.rows.push_front(line.clone());
+            self.log.starts.push_front(0);
+        }
+        if let Some(index) = self.log.user {
+            self.log.user = Some(index.saturating_sub(old.len()) + head.len());
+        }
+        self.log.user_screen = None;
+        self.head = head;
+        self.rows.clear();
+        self.wrapped = 0;
+        self.wrapped_width = 0;
+        self.broken = true;
     }
     /// The oldest row kept began at `at`: what a read back that added no row
     /// has covered, so the next one continues before it.
@@ -842,6 +885,7 @@ pub(super) mod tests {
         std::mem::ManuallyDrop::new(Terminal {
             screen,
             log: Log::default(),
+            head: Vec::new(),
             wants: false,
             rows: Vec::new(),
             wrapped: 0,
@@ -953,6 +997,33 @@ pub(super) mod tests {
         term.refresh();
         assert_eq!(term.log.user, None, "the message left with its row");
         assert_eq!(term.log.user_screen, None);
+    }
+
+    #[test]
+    fn a_changed_banner_replaces_the_rows_the_log_opens_with() {
+        let row = |text: &str| Line::new(Style::Plain, text);
+        // The one-row banner gives way to the three-row form, and the
+        // transcript under it keeps its place.
+        let mut term = quiet();
+        let small = vec![row("small"), Line(Vec::new())];
+        term.push(small.clone(), 0);
+        term.head = small;
+        term.push([row("q0")], 1);
+        let big = vec![row("a"), row("b"), row("c"), Line(Vec::new())];
+        term.replace_head(big.clone());
+        assert_eq!(term.texts(), ["a", "b", "c", "", "q0"]);
+        assert_eq!(term.head, big);
+        // Once the budget has pushed the banner out, nothing puts it back:
+        // the reader is past it.
+        let mut term = quiet();
+        term.budget(4);
+        let head = vec![row("head")];
+        term.push(head.clone(), 0);
+        term.head = head;
+        term.push([row("q0"), row("q1")], 1);
+        assert!(term.head.is_empty());
+        term.replace_head(vec![row("a"), row("b")]);
+        assert_eq!(term.texts(), ["q0", "q1"]);
     }
 
     #[test]

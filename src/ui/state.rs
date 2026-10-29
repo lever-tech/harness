@@ -39,6 +39,27 @@ const OUTPUTS: usize = 512;
 const COMPACTING: &str = "compaction: the reply is the summary";
 /// Shown where a resume prompt went, after a compaction cut a turn.
 const RESUMING: &str = "resumed after the compaction";
+/// The logo, six rows of art drawn two rows to a cell with half blocks: `#`
+/// is foreground and `.` background.
+///
+/// ```text
+/// .....#.....#
+/// ....##....##
+/// ...###...###
+/// ..####..####
+/// .#####.#####
+/// ############
+/// ```
+const LOGO: [&str; 3] = ["    ▄█    ▄█", "  ▄███  ▄███", "▄█████▄█████"];
+/// The cells the logo takes, and the space between it and the facts.
+const LOGO_WIDTH: usize = 12;
+const LOGO_GAP: usize = 2;
+/// The cells the banner keeps clear at each side of the screen.
+const BANNER_SIDE: usize = 2;
+/// What a screen needs before the big banner leaves the conversation room:
+/// its three rows, the blank rows over and under them, the input's rows, and
+/// some of the conversation.
+const BANNER_MIN_HEIGHT: usize = 13;
 
 /// What the terminal side must do after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -195,6 +216,9 @@ pub struct Meta {
     /// The session's id as the startup line shows it, for a notification
     /// when it has no name.
     pub id: String,
+    /// The launcher the session's commands run through, as its banner
+    /// shows it: the program and its arguments, shell-quoted.
+    pub environment: String,
     /// The UI runs inside tmux, so a notification goes through it.
     pub tmux: bool,
 }
@@ -443,16 +467,86 @@ impl State {
             self.row(Line(Vec::new()));
         }
     }
-    /// The row that opens a session: the program, then the name when the
-    /// session has one, then its id; and one blank row, so the transcript is
-    /// set apart from it as it is from rows above.
-    fn banner(&mut self) {
+    /// The rows that open a session: a logo with the program and version, the
+    /// session and its launcher beside it when the screen has room, inset two
+    /// cells at each side and set off by a blank row over and under it; else
+    /// the same facts on one row after the name's own glyphs, with the one
+    /// blank row that sets the transcript apart.
+    pub(super) fn banner(&mut self) {
+        self.head = match self.big_banner() {
+            Some(rows) => {
+                let mut head = vec![Line(Vec::new())];
+                head.extend(rows);
+                head
+            }
+            None => vec![self.small_banner()],
+        };
+        self.head.push(Line(Vec::new()));
+    }
+    /// The facts the banner shows, one to a row: the program and its version,
+    /// the session's name and id, and the launcher its commands run through.
+    fn facts(&self) -> [Line; 3] {
+        let title = Line(vec![
+            (Style::Plain, safe(crate::TITLE)),
+            (Style::Secondary, format!(" v{}", crate::VERSION)),
+        ]);
+        let mut session = vec![(Style::Secondary, "session ".to_owned())];
+        match &self.meta.name {
+            Some(name) => {
+                session.push((Style::Plain, safe(name)));
+                session.push((Style::Secondary, " \u{b7} ".to_owned()));
+                session.push((Style::Secondary, safe(&self.meta.id)));
+            }
+            None => session.push((Style::Secondary, safe(&self.meta.id))),
+        }
+        let environment = Line(vec![(
+            Style::Secondary,
+            safe(&format!("environment {}", self.meta.environment)),
+        )]);
+        [title, Line(session), environment]
+    }
+    /// The banner when the screen fits it: three rows holding the logo's
+    /// pixels beside the facts, inset two cells from each side. The logo is
+    /// twelve cells wide, and every fact has to fit beside it with that
+    /// margin too.
+    fn big_banner(&self) -> Option<Vec<Line>> {
+        let facts = self.facts();
+        let widest = (facts.iter())
+            .map(|line| columns(&line.text()))
+            .max()
+            .unwrap_or(0);
+        let fits = self.width >= BANNER_SIDE * 2 + LOGO_WIDTH + LOGO_GAP + widest
+            && self.height >= BANNER_MIN_HEIGHT;
+        if !fits {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(LOGO.len());
+        for (art, facts) in LOGO.iter().zip(facts) {
+            let mut parts = vec![
+                (Style::Plain, " ".repeat(BANNER_SIDE)),
+                (Style::Plain, (*art).to_owned()),
+                (Style::Secondary, " ".repeat(LOGO_GAP)),
+            ];
+            parts.extend(facts.0);
+            rows.push(Line(parts));
+        }
+        Some(rows)
+    }
+    /// The banner a screen too small for the big one shows: the name with its
+    /// glyphs, then the same facts, all on one row at the left edge.
+    fn small_banner(&self) -> Line {
         let mut parts = vec![(Style::Plain, safe(crate::NAME))];
         if let Some(name) = &self.meta.name {
             parts.push((Style::Secondary, safe(name)));
         }
         parts.push((Style::Secondary, safe(&self.meta.id)));
-        self.head = vec![Line::parts(parts), Line(Vec::new())];
+        if !self.meta.environment.is_empty() {
+            parts.push((
+                Style::Secondary,
+                safe(&format!("environment {}", self.meta.environment)),
+            ));
+        }
+        Line::parts(parts)
     }
     /// The rows above the transcript: the banner, and the blank row under it.
     pub fn head(&self) -> &[Line] {
@@ -1840,6 +1934,7 @@ mod tests {
         State::new(
             Meta {
                 head: "fast".into(),
+                environment: "bash -c".into(),
                 described: true,
                 ..Meta::default()
             },
@@ -3904,9 +3999,9 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_is_the_first_row_of_the_log() {
-        // A session opens with the program, its name when it has one, and
-        // its id, and one blank row sets the transcript apart from it.
+    fn the_banner_is_the_first_rows_of_the_log() {
+        // A screen with room opens on the logo, three rows tall, with the
+        // program, the session and its launcher on the rows beside it.
         let mut ui = state();
         ui.meta.name = Some("parser".into());
         ui.meta.id = "k7m2x9qd".into();
@@ -3914,8 +4009,11 @@ mod tests {
         assert_eq!(
             texts(ui.head()),
             [
-                format!("{} \u{b7} parser \u{b7} k7m2x9qd", crate::NAME),
-                String::new()
+                "",
+                "      \u{2584}\u{2588}    \u{2584}\u{2588}  lever harness v0.0.0",
+                "    \u{2584}\u{2588}\u{2588}\u{2588}  \u{2584}\u{2588}\u{2588}\u{2588}  session parser \u{b7} k7m2x9qd",
+                "  \u{2584}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2584}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}  environment bash -c",
+                "",
             ]
         );
         assert_eq!(texts(&ui.take()), ["go"]);
@@ -3925,11 +4023,47 @@ mod tests {
         ui.meta.id = "k7m2x9qd".into();
         replay(&mut ui, &[]);
         assert_eq!(
-            texts(ui.head()),
-            [format!("{} \u{b7} k7m2x9qd", crate::NAME), String::new()]
+            texts(ui.head())[2],
+            "    \u{2584}\u{2588}\u{2588}\u{2588}  \u{2584}\u{2588}\u{2588}\u{2588}  session k7m2x9qd"
         );
         ui.user("again");
         assert_eq!(texts(&ui.take()), ["again"], "one blank row, not two");
+    }
+    #[test]
+    fn a_small_screen_keeps_the_banner_on_one_row() {
+        // The facts are the same; the name's glyphs are the logo, and one
+        // row holds the program, the session and its launcher.
+        let mut ui = state();
+        ui.meta.name = Some("parser".into());
+        ui.meta.id = "k7m2x9qd".into();
+        // The name and launcher need 43 cells with the logo, the gap and the
+        // two cells at each side; 42 keeps them on one row at the left edge.
+        ui.width = 42;
+        replay(&mut ui, &[]);
+        assert_eq!(
+            texts(ui.head()),
+            [
+                format!(
+                    "{} \u{b7} parser \u{b7} k7m2x9qd \u{b7} environment bash -c",
+                    crate::NAME
+                ),
+                String::new(),
+            ]
+        );
+        // A screen too short shows it too, however wide it is.
+        ui.width = 80;
+        ui.height = 11;
+        ui.banner();
+        assert_eq!(
+            texts(ui.head()),
+            [
+                format!(
+                    "{} \u{b7} parser \u{b7} k7m2x9qd \u{b7} environment bash -c",
+                    crate::NAME
+                ),
+                String::new(),
+            ]
+        );
     }
 
     /// Each row the frame draws fits the width it is drawn at, at the widths
