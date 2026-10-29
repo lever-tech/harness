@@ -198,7 +198,20 @@ impl State {
             }
             self.outputs.insert(line.text(), output.clone());
         }
-        self.block_row(Row::Text, line);
+        self.call_row(call, line, result.and_then(|r| r.elapsed_ms), !fine);
+    }
+    /// What a call shows as itself: the model's one sentence when
+    /// descriptions are on, else the command's first line, with an ellipsis
+    /// for more. Escaped by the rows that show it, never here.
+    pub(super) fn label(&self, call: &Call) -> String {
+        if self.meta.described && !call.description.is_empty() {
+            return call.description.clone();
+        }
+        let mut text = call.command.lines().next().unwrap_or("").to_owned();
+        if call.command.contains('\n') {
+            text.push_str(" …");
+        }
+        text
     }
     /// One logical line: prefix, tool label, description (or command), and
     /// metadata. Scrollback wrapping belongs to the terminal, not the log.
@@ -207,15 +220,7 @@ impl State {
             "shell" => String::new(),
             tool => format!("{tool} "),
         };
-        if self.meta.described && !call.description.is_empty() {
-            text.push_str(&call.description);
-        } else {
-            // A literal command shows its first line, with an ellipsis for more.
-            text.push_str(call.command.lines().next().unwrap_or(""));
-            if call.command.contains('\n') {
-                text.push_str(" …");
-            }
-        }
+        text.push_str(&self.label(call));
         let mut line = Line::raw(Style::Secondary, format!("{prefix}{}", safe(&text)));
         if let Some(note) = note {
             line.0.extend(note.0);
@@ -347,6 +352,15 @@ impl State {
                 match live {
                     true => self.unsent(attempt.unsent_thinking),
                     false => self.unsent = attempt.unsent_thinking,
+                }
+                // What the model reasoned before its answer began: it reads
+                // between the calls, and folds with them.
+                if attempt.error.is_none()
+                    && let Some(ms) = attempt.thinking()
+                {
+                    self.flush();
+                    let text = format!("Thinking {}", duration(Duration::from_millis(ms), false));
+                    self.think_row(Line::raw(Style::Secondary, text));
                 }
                 if live && attempt.retry_ms.is_some() {
                     self.activity = Some("retrying");

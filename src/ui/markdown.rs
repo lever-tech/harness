@@ -1,6 +1,7 @@
 //! Markdown in the transcript: the markers come out and their text takes a
 //! style, so a copied reply reads as the model wrote it. A fence keeps its
-//! own rows, backticks and tag one to one, with its content as written. A
+//! own rows, backticks and tag one to one, its backticks in the secondary
+//! color and its content, tag included, in the foreground one, as written. A
 //! table's rows are buffered and laid out in a box, a cell wraps inside its
 //! column rather than the row breaking across the table, and a rule parts
 //! each row from the next. A list keeps its marker in the accent, a quote is
@@ -80,23 +81,24 @@ impl Blocks {
             self.blank = true;
             return rows;
         }
-        // Inside a fence every row is code, shown as written, until the row
-        // that closes it: its tag is the fence's own and shows once.
+        // Inside a fence every row is code, in the foreground color and
+        // shown as written, until the row that closes it: its tag is the
+        // fence's own and shows once.
         if let Block::Fence(_) = self.block {
             self.blank = false;
             match fence(text) {
                 Some(_) => {
                     self.block = Block::Text;
-                    rows.push(Line::raw(Style::Accent, text.to_owned()));
+                    rows.push(fence_row(text));
                 }
-                None => rows.push(Line::raw(Style::Secondary, text.to_owned())),
+                None => rows.push(Line::raw(Style::Plain, text.to_owned())),
             }
             return rows;
         }
         // A row that opens a fence, carrying the tag the model wrote.
         if let Some(tag) = fence(text) {
             rows.extend(self.close());
-            rows.push(Line::raw(Style::Accent, text.to_owned()));
+            rows.push(fence_row(text));
             self.block = Block::Fence(tag);
             self.blank = false;
             return rows;
@@ -171,13 +173,12 @@ impl Blocks {
             rows.extend(self.pending.take());
             self.block = Block::Text;
             self.blank = false;
-            let hashes = text.len() - rest.len();
             if rest.trim().is_empty() {
                 return rows;
             }
-            let mut line = Line::raw(Style::Accent, text[..hashes].to_owned());
-            line.0.extend(spans(rest, style).0);
-            rows.push(line);
+            // The whole row is the heading, not only its `#`s: the text is
+            // parsed, its own markup and all, over the accent.
+            rows.push(spans(text, Style::Accent));
             return rows;
         }
         // A text row waits: the next row may be the underline that makes it a
@@ -220,6 +221,20 @@ impl Blocks {
         }
         rows
     }
+}
+
+/// A fence's own row: its backticks in the secondary color, so they read as
+/// the fence's frame, and the tag after them in the foreground color, as the
+/// content under it is.
+fn fence_row(text: &str) -> Line {
+    let indent = text.len() - text.trim_start_matches(' ').len();
+    let rest = &text[indent..];
+    let size = rest.bytes().take_while(|byte| *byte == b'`').count();
+    let mut line = Line::raw(Style::Plain, text[..indent].to_owned());
+    line.0.push((Style::Secondary, rest[..size].to_owned()));
+    line.0.push((Style::Plain, rest[size..].to_owned()));
+    line.0.retain(|(_, text)| !text.is_empty());
+    line
 }
 
 /// The tag of a fence row: three or more backticks, after at most three
@@ -865,24 +880,38 @@ mod tests {
     }
 
     #[test]
-    fn a_heading_keeps_its_hashes_and_a_tag_is_text() {
+    fn a_heading_row_is_accent_throughout_and_keeps_its_hashes() {
         assert_eq!(
-            spans("## Notes"),
-            [
-                (Style::Accent, "##".into()),
-                (Style::Plain, " Notes".into()),
-            ]
+            all("# Title"),
+            [Line::raw(Style::Accent, "# Title".into())],
+            "the whole row is the heading, not only its `#`s"
         );
-        // Its own inline markup is parsed, under the `#`s that stay.
+        // Its own inline markup is parsed over the accent.
         assert_eq!(
-            spans("## a **b**"),
-            [
-                (Style::Accent, "##".into()),
-                (Style::Plain, " a ".into()),
-                (Style::Bold, "b".into()),
-            ]
+            all("## a **b**")[0].0,
+            [(Style::Accent, "## a ".into()), (Style::Bold, "b".into()),]
+        );
+        assert_eq!(all("#notes"), [Line::raw(Style::Plain, "#notes".into())]);
+    }
+
+    #[test]
+    fn a_heading_keeps_its_hashes_and_a_tag_is_text() {
+        // A heading row's `#`s are part of its accent, so its level reads in
+        // the transcript and in a copy; its own markup is parsed on top.
+        assert_eq!(
+            all("## Notes"),
+            [Line::raw(Style::Accent, "## Notes".into())]
+        );
+        assert_eq!(
+            all("## a **b**")[0].0,
+            [(Style::Accent, "## a ".into()), (Style::Bold, "b".into())]
         );
         assert_eq!(spans("#notes"), [(Style::Plain, "#notes".into())]);
+        assert_eq!(
+            all("#notes"),
+            [Line::raw(Style::Plain, "#notes".into())],
+            "not a heading: no space after the hash"
+        );
         assert_eq!(
             spans("####### seven"),
             [(Style::Plain, "####### seven".into())]
@@ -922,19 +951,20 @@ mod tests {
     #[test]
     fn a_fence_keeps_its_rows_and_its_tag_one_to_one() {
         let mut blocks = Blocks::default();
-        // The opening row keeps the tag the model wrote, in the accent.
+        // The opening row keeps the tag the model wrote, in the foreground
+        // color, under backticks in the secondary one.
         assert_eq!(
             blocks.push("```json", Style::Plain, WIDE),
-            [Line::raw(Style::Accent, "```json".into())]
+            [Line::raw(Style::Secondary, "```".into()).and(Style::Plain, "json".into())]
         );
-        // Its content is shown as written, unparsed, in the secondary color.
+        // Its content is shown as written, unparsed, in the foreground color.
         assert_eq!(
             blocks.push("let x = **raw**; `y`", Style::Plain, WIDE),
-            [Line::raw(Style::Secondary, "let x = **raw**; `y`".into())]
+            [Line::raw(Style::Plain, "let x = **raw**; `y`".into())]
         );
         assert_eq!(
             blocks.push("```", Style::Plain, WIDE),
-            [Line::raw(Style::Accent, "```".into())]
+            [Line::raw(Style::Secondary, "```".into())]
         );
         // The fence holds nothing after its closing row.
         assert!(blocks.pending().is_none());

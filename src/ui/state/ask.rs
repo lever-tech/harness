@@ -29,7 +29,6 @@ impl State {
         question.why = crate::text::escape(&question.why, &[]);
         self.asking.push_back(Ask {
             question,
-            live: true,
             ready: now + GUARD,
         });
         // Only the first question is a new call for the user's attention:
@@ -42,20 +41,14 @@ impl State {
         }
     }
     /// Present the next question after any blocking answer call returns.
+    /// It stays in the strip above the input, where it is drawn with its
+    /// keys, and never joins the transcript: what it asked is the call's own
+    /// row once it is answered.
     pub fn show(&mut self, now: Instant) {
         self.flush();
-        let Some(ask) = self.asking.front() else {
-            return;
-        };
-        let rows = self.request(ask);
-        // With the answer keys and the status line. One taller than half the
-        // terminal goes to the transcript, so all of it stays in view.
-        let tall = rows.len() + 2 > self.height / 2;
-        if tall {
-            self.out.extend(rows);
+        if let Some(ask) = self.asking.front_mut() {
+            ask.ready = now + GUARD;
         }
-        let ask = self.asking.front_mut().unwrap();
-        (ask.live, ask.ready) = (!tall, now + GUARD);
     }
     /// The bell, then a desktop notification (OSC 777) that names the
     /// session and `event`, never the command: notification centers keep

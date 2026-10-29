@@ -271,6 +271,15 @@ impl Attempt {
             ..server
         }
     }
+    /// How long the attempt reasoned before its answer began, when the
+    /// provider counted reasoning and timed both spans. Thinking that took
+    /// under a second is a burst, not a section of a turn, and yields none.
+    pub fn thinking(&self) -> Option<u64> {
+        self.usage?.reasoning_tokens.filter(|count| *count > 0)?;
+        let [output, _] = self.output_ms?;
+        let [answer, _] = self.answer_ms?;
+        answer.checked_sub(output).filter(|ms| *ms >= 1_000)
+    }
     /// What it adds to `total`: a reply's tokens and speed; or, for one that
     /// failed after output began, tokens spent but never counted.
     pub fn count(&self, total: &mut UsageTotal) {
@@ -884,6 +893,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn reasoning_is_timed_by_the_span_before_the_answer_began() {
+        let timed = |reasoning, output_ms, answer_ms| Attempt {
+            usage: Some(Usage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: reasoning,
+                cost_usd: None,
+            }),
+            output_ms,
+            answer_ms,
+            ..Attempt::default()
+        };
+        // Reasoning counted, and the answer began four seconds after the
+        // output did.
+        assert_eq!(
+            timed(Some(30), Some([100, 5_000]), Some([4_100, 5_000])).thinking(),
+            Some(4_000)
+        );
+        // Under a second of it is a burst, not a section of a turn.
+        assert_eq!(
+            timed(Some(30), Some([100, 900]), Some([800, 900])).thinking(),
+            None
+        );
+        // No reasoning counted, or no span to time it by.
+        assert_eq!(
+            timed(None, Some([100, 5_000]), Some([4_100, 5_000])).thinking(),
+            None
+        );
+        assert_eq!(timed(Some(30), Some([100, 5_000]), None).thinking(), None);
+        assert_eq!(
+            timed(Some(0), Some([100, 5_000]), Some([4_100, 5_000])).thinking(),
+            None
+        );
     }
 
     #[test]

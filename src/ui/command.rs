@@ -1,28 +1,48 @@
 //! The `/` commands: their help, which is also their grammar, and parsing.
 use crate::error::{Error, Result};
 
-/// The keys, then the `/` commands. Each command line is its grammar: the
-/// name, then its argument, bracketed when optional: `N` a number, `TEXT`
-/// the rest of the line, `A|B` a word of either kind.
+/// The keys, then the `/` commands. Each line is one key or group of them and
+/// what it does, or one command: its name, then its argument, bracketed when
+/// optional: `N` a number, `TEXT` the rest of the line, `A|B` a word of
+/// either kind. Two spaces part the name from what it does, so both halves
+/// read as columns.
 pub const HELP: &str = "\
-default keys: enter sends, or queues while a turn runs; with empty input, interrupts and sends queued messages · shift-enter adds a line · esc closes a list, else returns to the newest row, else twice cancels a turn or clears the prompt · ctrl-g edits the conversation in $EDITOR · ctrl-c cancels, clears (up brings it back), or exits · ctrl-d exits
-pgup and pgdn read the transcript further back and nearer the newest row, as shift-up and shift-down and the wheel do
-ctrl-w ctrl-u delete a word, to the line start · ctrl-a ctrl-e jump to the line's start or end
-left, right, home, end, backspace and delete move and edit
-up and down move between lines, then step through sent prompts at the edges
-typing / lists the commands, filtered as you type · tab completes a / command or $ snippet, or lists them · in a list, typing filters, up and down move, enter picks, tab fills in, esc closes
-ctrl+p opens every command over what is typed, filling the prompt with the choice and never sending it
-/new [TEXT]         start a new session, named TEXT
-/name [TEXT]        name this session, or clear the name
-/profile [TEXT]     switch profile, or pick one
-/effort [VALUE]     set reasoning effort, or pick one
-/environment        edit the launcher in effect for this session, one word per line; /profile replaces it
-/session [TEXT]     open a session by id, name, or profile, or pick one
-/rewind [N]         drop the last N prompts and edit the first, or pick how many
-/remove             delete this session, its files and its child sessions, then start a new one
-/compact [TEXT]     summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
-/help               show this
-/q                  quit";
+keys
+enter  send; while a turn runs, queue for its next pause
+enter (empty prompt)  interrupt and send every queued message
+shift-enter, alt-enter, ctrl-j  add a line
+esc  close a list, else return to the newest row; twice: cancel a turn, then clear the prompt
+ctrl-g  edit the whole conversation in $VISUAL or $EDITOR
+ctrl-c  cancel the turn; else clear the prompt, which up brings back; else exit
+ctrl-d  exit
+up, down  move between lines, then through sent prompts
+pgup, pgdn, shift-up, shift-down, wheel  read the transcript further back or nearer the newest row
+left, right, home, end, backspace, delete  move and edit
+ctrl-w, ctrl-u  delete a word, or to the line's start
+ctrl-a, ctrl-e  jump to the line's start or end
+typing /  list the commands, filtered as you type
+tab  complete a / command or $ snippet, or list them
+ctrl-p  open every command over the prompt, filling it and never sending it
+in a list  typing filters, up and down move, enter picks, tab fills in, esc closes
+commands
+/new [TEXT]  start a new session, named TEXT
+/name [TEXT]  name this session, or clear the name
+/profile [TEXT]  switch profile, or pick one
+/effort [VALUE]  set reasoning effort, or pick one
+/environment  edit the launcher in effect for this session, one word per line; /profile replaces it
+/session [TEXT]  open a session by id, name, or profile, or pick one
+/rewind [N]  drop the last N prompts and edit the first, or pick how many
+/remove  delete this session, its files and its child sessions, then start a new one
+/compact [TEXT]  summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
+/help  show the keys and the commands
+/q  quit";
+
+/// Each key, or group of them, and what it does, from HELP.
+pub fn keys() -> impl Iterator<Item = (&'static str, &'static str)> {
+    HELP.lines()
+        .filter_map(row)
+        .filter(|(name, _)| !name.starts_with('/'))
+}
 
 /// Each command's name and argument, from HELP.
 pub fn usages() -> impl Iterator<Item = (&'static str, Option<&'static str>)> {
@@ -44,6 +64,19 @@ pub fn entries() -> impl Iterator<Item = (&'static str, &'static str, &'static s
         let name = usage.split_whitespace().next()?;
         Some((name, usage, what.trim()))
     })
+}
+
+/// One help row: the name or usage, then what it does. A heading row, which
+/// names a part of HELP, has no second column.
+fn row(line: &'static str) -> Option<(&'static str, &'static str)> {
+    let (name, what) = line.split_once("  ")?;
+    (!name.is_empty() && !what.trim().is_empty()).then(|| (name, what.trim()))
+}
+
+/// The headings of HELP's two parts.
+pub fn headings() -> impl Iterator<Item = &'static str> {
+    HELP.lines()
+        .filter(|line| !line.is_empty() && !line.contains("  "))
 }
 
 /// A `/` line that fits its usage.
@@ -128,6 +161,27 @@ mod tests {
         for unknown in ["nope", "resume", "tool", "thinking", ""] {
             assert_eq!(parse(unknown).unwrap_err().name(), "UnknownCommand");
         }
+    }
+
+    #[test]
+    fn every_help_line_is_a_heading_or_a_name_with_what_it_does() {
+        assert_eq!(headings().collect::<Vec<_>>(), ["keys", "commands"]);
+        let named: Vec<_> = keys().collect();
+        assert!(named.contains(&(
+            "ctrl-g",
+            "edit the whole conversation in $VISUAL or $EDITOR"
+        )));
+        assert!(
+            named
+                .iter()
+                .all(|(name, what)| !name.starts_with('/') && !what.trim().is_empty()),
+            "{named:?}"
+        );
+        // Every line with a second column is one row or the other: the two
+        // halves of the help read the same way.
+        let rows = HELP.lines().filter(|line| line.contains("  ")).count();
+        assert_eq!(named.len() + entries().count(), rows);
+        assert_eq!(usages().count(), entries().count());
     }
 
     #[test]
