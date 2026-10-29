@@ -724,6 +724,10 @@ pub struct Config {
     pub prompts: Prompts,
     /// The configuration file, which an error names.
     pub path: PathBuf,
+    /// `--auto`: every call is allowed without consulting `policy`. A
+    /// process flag, never a field of the configuration file, and it follows
+    /// this process's turns, including the children they start.
+    pub auto: bool,
 }
 impl Config {
     /// The file at `path`, merged, with `profile` or else the one the file
@@ -864,6 +868,7 @@ impl Config {
             name,
             variables,
             effort: None,
+            auto: false,
             file,
             path: path.to_owned(),
         };

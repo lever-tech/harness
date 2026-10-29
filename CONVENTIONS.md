@@ -113,7 +113,9 @@
   Keep local control private. External login/TLS must not be bypassable by
   untrusted network clients through direct backend access.
 - One `policy` decides every call: whole-text regexes, last match wins, none
-  matches asks. Server hints never decide.
+  matches asks. Server hints never decide. `--auto` allows every call and
+  records an allow that names no rule; it is a process flag, never
+  configuration, and the status line names it.
 - Never write your own TLS, DNS, JSON, crypto, or regex engine. Pick
   dependencies by whole-system cost.
 - A data table names its source and rule.

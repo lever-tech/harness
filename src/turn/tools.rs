@@ -271,6 +271,14 @@ impl Turn<'_, '_> {
         if let Err(error) = cancel::check(flag) {
             return stopped(error);
         }
+        // `--auto` allows every call: no rule, no program, no approval. The
+        // record says so by naming no rule.
+        if self.cfg.auto {
+            return Decided {
+                decision: Some(Action::Allow),
+                ..Decided::default()
+            };
+        }
         let policy = &self.cfg.file.policy;
         let (tool, text, rules) = match request {
             // Stdin is part of what runs: a rule sees it as a redirect, which

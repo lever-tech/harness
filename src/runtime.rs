@@ -683,6 +683,8 @@ struct Launch {
     effort: Option<Effort>,
     effort_override: Option<Effort>,
     variables: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `--auto`, which belongs to the submitting process, not the file.
+    auto: bool,
 }
 impl Launch {
     fn capture(cfg: &Config) -> Result<Self> {
@@ -693,6 +695,7 @@ impl Launch {
             model: cfg.profile.model.clone(),
             effort: cfg.profile.reasoning_effort,
             effort_override: cfg.effort,
+            auto: cfg.auto,
             variables: cfg
                 .variables
                 .iter()
@@ -748,6 +751,7 @@ impl Launch {
         cfg.profile.model.clone_from(&self.model);
         cfg.profile.reasoning_effort = self.effort;
         cfg.effort = self.effort_override;
+        cfg.auto = self.auto;
         Ok(cfg)
     }
 }

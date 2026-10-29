@@ -103,7 +103,7 @@ Claude through OpenRouter has offline fixture coverage only.
 ## Terminal UI
 
 ```text
-lh [--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]
+lh [--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto]
 ```
 
 Plain `lh` starts or joins a private local runtime under the state root; no
@@ -307,7 +307,7 @@ runtime-wide, including descendants; further approval requests fail with
 ## Web client
 
 ```text
-lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N] [--socket PATH --origin URL]
+lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--bind ADDR] [--port N] [--socket PATH --origin URL]
 ```
 
 `lh serve` is an explicitly persistent browser entry to the same private local
@@ -632,6 +632,14 @@ append to, and the launcher the first turn's header saves is the edited one.
   call.
 - A profile's `policy` replaces the file's whole, and the file's replaces
   the default's, which allows every `agent` call.
+- `--auto` on `lh`, `lh run`, or `lh serve` allows every shell, mcp, and
+  agent call: no rule decides, no program rule runs, and no approval is
+  asked. The policy record names no rule, and the terminal's status line says
+  `auto`. It belongs to the process, so it covers the turns that process
+  starts and the children they start, and a config read again or a profile
+  switch keeps it. No config field sets it, and the browser has no command
+  for it: start `lh serve --auto` to allow its pages' calls. `lh policy check`
+  still reports the configured policy.
 - `( [^;&|<>$`()\n]*)?` after a command allows arguments but no second
   command, redirect, or substitution. `.*` does not: `git status.*` allows
   `git status; rm -rf ~`.

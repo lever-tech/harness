@@ -291,7 +291,10 @@ impl<'a> Ui<'a> {
         }
     }
     /// Make `cfg` the config, with the keys it binds.
-    fn use_config(&mut self, cfg: Config) {
+    fn use_config(&mut self, mut cfg: Config) {
+        // A config read again keeps this process's `--auto`: only the user
+        // who passed it can lift it.
+        cfg.auto = self.cfg.auto;
         self.state.keys = cfg.file.keys.clone();
         self.cfg = cfg;
     }
@@ -306,6 +309,9 @@ impl<'a> Ui<'a> {
             .filter(|e| *e != Effort::Default)
         {
             head.push(effort.label().into());
+        }
+        if self.cfg.auto {
+            head.push("auto".into());
         }
         Meta {
             name: self.name.clone(),
@@ -1253,7 +1259,8 @@ impl<'a> Ui<'a> {
     /// sees follow it, and the session runs through that profile's launcher.
     /// A switch that costs something asks first, unless `confirmed`.
     fn switch(&mut self, name: &str, confirmed: bool) -> Result<()> {
-        let (next, dropped) = self.next(name)?;
+        let (mut next, dropped) = self.next(name)?;
+        next.auto = self.cfg.auto;
         // Everything that can fail comes before anything changes.
         let cache = self.cache(&next);
         if let Some(cost) = cache.as_ref().filter(|_| !confirmed) {
@@ -1331,13 +1338,16 @@ impl<'a> Ui<'a> {
     }
     fn adopt(&mut self, opened: Opened) {
         let Opened {
-            cfg,
+            mut cfg,
             path,
             existing,
             history,
             seen,
             name,
         } = opened;
+        // The status line and every turn keep this process's `--auto`; a
+        // session opened later was read from a file that has no such field.
+        cfg.auto = self.cfg.auto;
         let recorded = history.settings.as_ref();
         let profile = cfg.name.clone();
         self.name = name.or_else(|| recorded?.name.clone());
@@ -1825,6 +1835,15 @@ mod tests {
         }
         crate::test_support::write(&root.join("config.json"), file);
         (root.join("config.json"), root.join("sessions"))
+    }
+    #[test]
+    fn the_status_line_names_auto() {
+        let tmp = crate::test_support::tempdir();
+        let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:1", json!({}));
+        let cfg = Config::load(&config, None).unwrap();
+        let mut ui = Ui::new(cfg, &config, &sessions, crate::clock::Clock::test(None));
+        ui.cfg.auto = true;
+        assert_eq!(ui.meta().head, "fixture high auto");
     }
     fn body(request: &Captured) -> String {
         String::from_utf8_lossy(&request.body).into_owned()
