@@ -59,9 +59,14 @@
 - The terminal UI takes the alternate screen and writes every row of it each
   frame, so nothing reaches the terminal's own scrollback and a row the
   conversation drops leaves the screen with it. The banner is the transcript's
-  first row, `lh · <name> · <id>`, and the name is left out when the session
-  has none. The input is pinned under the transcript, never after it. One
-  strip sits above the input's top rule: the question an approval waits on,
+  first rows: a logo three rows tall, drawn from half blocks, with the program
+  and its version, the session's name and id, and its launcher on the rows
+  beside it when the screen fits them, a blank row over and under it and two
+  cells clear at each side; else the same facts on one row at the left edge,
+  as the name's own glyphs, `lh · <name> · <id> · environment <launcher>`. The
+  name is left out when the session has none. The input is pinned under the
+  transcript, never after it.
+  One strip sits above the input's top rule: the question an approval waits on,
   the running children, then `↓ latest message · <key>` while the reader is
   scrolled back. The top rule carries the turn's phase three cells in, as in
   `───⢄ generating 12s`, and the bottom rule the session's name, or its id, at

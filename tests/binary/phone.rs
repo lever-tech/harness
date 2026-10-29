@@ -940,7 +940,7 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
             session.to_str().unwrap(),
         ],
     );
-    terminal.until(&format!("{} · ", lh::NAME));
+    terminal.until(&format!("{} v{}", lh::TITLE, lh::VERSION));
     let terminal_prompt = "let the private phone approve this terminal turn";
     terminal.send(format!("{terminal_prompt}\r").as_bytes());
     let call_id = "terminal-private-phone-approval";

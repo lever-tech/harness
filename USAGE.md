@@ -159,9 +159,14 @@ for upgrades and recovery when the old executable is missing.
 
 The UI takes the alternate screen and writes every row of it each frame, so
 nothing reaches the terminal's own scrollback and a row the conversation drops
-leaves the screen with it. The banner is the transcript's first row,
-`lh · <name> · <id>`, and the input is pinned to the screen's last rows, never
-after the transcript. The top rule carries the turn's phase three cells in, as
+leaves the screen with it. The banner is the transcript's first rows: a
+three-row logo of half blocks beside the program and its version, the session's
+name and id, and its launcher, when the screen is wide and tall enough, set off
+by a blank row above and below and inset two cells at each side; otherwise the
+same facts on one row at the left edge after the name's glyphs,
+`lh · <name> · <id> · environment <launcher>`. The name is left out when the
+session has none. The input is pinned to the screen's last rows, never after
+the transcript. The top rule carries the turn's phase three cells in, as
 in `───⢄ generating 12s`, and the bottom rule carries the session's name, or
 its id when it has none, at its right end. Both rules and the phase are the
 accent; the typed prompt between them is not.

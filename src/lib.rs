@@ -3,6 +3,10 @@
 //! each uses only modules listed before it.
 #![cfg(unix)]
 
+/// The program's name, without the glyphs the one-row banner draws before it.
+pub const TITLE: &str = "lever harness";
+/// The package's version, the same one the user agent carries.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The program and its version, as the line that opens a session, the window
 /// title, and `--version` show them: `🭊🭊 lever harness v0.0.0`. The glyphs
 /// are part of the name; the version is the package's, the same one the user

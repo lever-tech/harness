@@ -93,34 +93,13 @@ const CTRL_C: Key = Key {
     ..Key::new(Code::Char('c'))
 };
 
-fn meta(cfg: &Config, name: Option<&str>, path: &Path, sessions: &Path) -> Meta {
-    let mut head = vec![cfg.name.clone()];
-    if let Some(effort) = cfg
-        .profile
-        .reasoning_effort
-        .filter(|e| *e != Effort::Default)
-    {
-        head.push(effort.label().into());
-    }
-    Meta {
-        name: name.map(str::to_owned),
-        // One status part: spaces, not the ` · ` between parts.
-        head: head.join(" "),
-        // The line measures against the compaction threshold, not the
-        // model's window: that is the number the user acts on.
-        compact_at: cfg.profile.compact_threshold.map(|n| n.0.into()),
-        http: cfg.file.allow_http,
-        snippets: cfg.file.snippets.clone(),
-        // Local files a prompt names resolve against lh's own directory,
-        // which is the one a spawned command inherits.
-        cwd: std::env::current_dir().unwrap_or_default(),
-        home: std::env::var_os("HOME").map(PathBuf::from),
-        described: cfg.file.command_descriptions,
-        notify: cfg.file.notify,
-        id: session::id(sessions, path),
-        // Set by tmux itself in every pane it runs.
-        tmux: std::env::var_os("TMUX").is_some(),
-    }
+/// The launcher as one row shows it: its words, shell-quoted, one after the
+/// next.
+fn launcher_line(argv: &Argv) -> String {
+    (argv.words().iter())
+        .map(|word| crate::text::shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the user changed here in what the model sees, still to be recorded:
@@ -315,6 +294,39 @@ impl<'a> Ui<'a> {
     fn use_config(&mut self, cfg: Config) {
         self.state.keys = cfg.file.keys.clone();
         self.cfg = cfg;
+    }
+    /// What the banner and the status line show of this session: its name,
+    /// the profile facts, and the launcher its commands run through.
+    fn meta(&self) -> Meta {
+        let mut head = vec![self.cfg.name.clone()];
+        if let Some(effort) = self
+            .cfg
+            .profile
+            .reasoning_effort
+            .filter(|e| *e != Effort::Default)
+        {
+            head.push(effort.label().into());
+        }
+        Meta {
+            name: self.name.clone(),
+            // One status part: spaces, not the ` · ` between parts.
+            head: head.join(" "),
+            // The line measures against the compaction threshold, not the
+            // model's window: that is the number the user acts on.
+            compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
+            http: self.cfg.file.allow_http,
+            snippets: self.cfg.file.snippets.clone(),
+            // Local files a prompt names resolve against lh's own directory,
+            // which is the one a spawned command inherits.
+            cwd: std::env::current_dir().unwrap_or_default(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            described: self.cfg.file.command_descriptions,
+            notify: self.cfg.file.notify,
+            id: session::id(self.sessions, &self.path),
+            environment: launcher_line(&self.launcher_in_effect()),
+            // Set by tmux itself in every pane it runs.
+            tmux: std::env::var_os("TMUX").is_some(),
+        }
     }
     /// The command that reopens this session; it keeps its own profile and
     /// model.
@@ -802,7 +814,7 @@ impl<'a> Ui<'a> {
         if let Err(error) = result {
             self.state.fail(&error);
         }
-        self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
+        self.state.meta = self.meta();
         term.colors = self.colors();
         false
     }
@@ -1149,7 +1161,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.settled = Some(self.settings());
-        self.state.meta = meta(&self.cfg, self.name.as_deref(), &self.path, self.sessions);
+        self.state.meta = self.meta();
     }
     /// Take the instructions of a frame another view of the session
     /// recorded: ones it edited with ctrl-g are this session's here too, so a
@@ -1327,6 +1339,7 @@ impl<'a> Ui<'a> {
             name,
         } = opened;
         let recorded = history.settings.as_ref();
+        let profile = cfg.name.clone();
         self.name = name.or_else(|| recorded?.name.clone());
         self.launcher = recorded.and_then(|recorded| recorded.environment.clone());
         // Opening changes neither the profile nor the frame, even where the
@@ -1338,9 +1351,10 @@ impl<'a> Ui<'a> {
         });
         (self.reframe, self.instructions) = (Reframe::default(), None);
         self.state.select();
-        self.state.meta = meta(&cfg, self.name.as_deref(), &path, self.sessions);
+        (self.cfg, self.path) = (cfg, path);
+        self.state.meta = self.meta();
         self.state.replay(&history);
-        if let Some(gone) = recorded.filter(|recorded| recorded.profile != cfg.name) {
+        if let Some(gone) = recorded.filter(|recorded| recorded.profile != profile) {
             let profile = &gone.profile;
             self.state.note(&format!(
                 "profile {profile} is not in the config: the session keeps its frame \
@@ -1361,10 +1375,9 @@ impl<'a> Ui<'a> {
             let new = if existing { "" } else { "new " };
             (self.state).note(&format!(
                 "{new}session {}",
-                session::id(self.sessions, &path)
+                session::id(self.sessions, &self.path)
             ));
         }
-        (self.cfg, self.path) = (cfg, path);
     }
     /// This session's id, as the startup line and the notes show it.
     /// Start a session here, optionally named, with this profile read anew.
@@ -1677,10 +1690,8 @@ impl<'a> Ui<'a> {
             }
         }
         self.settle();
-        let words: Vec<String> = (next.words().iter())
-            .map(|word| crate::text::shell_word(word))
-            .collect();
-        self.state.note(&format!("environment {}", words.join(" ")));
+        self.state
+            .note(&format!("environment {}", launcher_line(&next)));
         Ok(())
     }
     /// The launcher this session's commands run through: the one recorded
@@ -1968,6 +1979,8 @@ mod tests {
         assert_eq!(ui.enter("/name parser"), "name parser\n");
         assert_eq!(ui.enter("/name .hidden"), "InvalidName");
         assert_eq!(ui.state.meta.name.as_deref(), Some("parser"));
+        // The banner names the launcher the profile's commands go through.
+        assert_eq!(ui.state.meta.environment, "bash -c");
         assert!(!ui.path.exists());
         ui.enter("run it");
         let path = ui.path.clone();
