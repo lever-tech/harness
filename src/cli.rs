@@ -27,38 +27,68 @@ use std::{
 };
 
 type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
-/// Each command's words, usage, and handler. The usage is also the grammar:
+/// Each command's words, usage, what it is for in one line, and its handler.
+/// The usage is also the grammar:
 /// every `--name` is an option and takes the value named after it in
 /// capitals, `A|B` for a value of either kind. A bare option is required;
 /// `(a | b)` takes exactly one of its options and `[a | b]` at most one.
 /// Capitals after no option are values in that order, `[A]` an optional one;
 /// after `--`, every argument is a value.
-const SPECS: &[(&str, &str, Handler)] = &[
+const SPECS: &[(&str, &str, &str, Handler)] = &[
     (
         "",
         "[--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto]",
+        "open the terminal UI in a new session, or in the one --session names",
         tui,
     ),
     (
         "run",
         "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--json]",
+        "send one message and print the reply, then stop at the first approval",
         headless,
     ),
     (
         "serve",
         "[--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--bind ADDR] [--port N] [--socket PATH] [--origin URL]",
+        "print a private startup link and keep browser or phone entry available",
         serve,
     ),
     (
         "policy check",
         "[--config FILE] [--profile NAME] TOOL TEXT",
+        "say which rule decides one call: shell, mcp, or agent",
         check,
     ),
-    ("mcp tools", "[--config FILE] [SERVER]", tools),
-    ("auth login", "[--auth-dir DIR] [--config FILE]", login),
-    ("auth token", "[--auth-dir DIR] [--config FILE]", token),
-    ("init", "[--config FILE] [--force]", init),
-    ("config show", "[--config FILE] [--profile NAME]", show),
+    (
+        "mcp tools",
+        "[--config FILE] [SERVER]",
+        "list each MCP tool and its state per profile",
+        tools,
+    ),
+    (
+        "auth login",
+        "[--auth-dir DIR] [--config FILE]",
+        "sign in, and keep what the providers need",
+        login,
+    ),
+    (
+        "auth token",
+        "[--auth-dir DIR] [--config FILE]",
+        "print the stored access token",
+        token,
+    ),
+    (
+        "init",
+        "[--config FILE] [--force]",
+        "write the default config",
+        init,
+    ),
+    (
+        "config show",
+        "[--config FILE] [--profile NAME]",
+        "print the config that applies",
+        show,
+    ),
 ];
 /// The groups of a usage line: whether one option is required, and each
 /// option's name and whether it takes a value.
@@ -99,7 +129,7 @@ fn positionals(usage: &str) -> Vec<(&str, bool)> {
         .collect()
 }
 struct Invocation<'a> {
-    spec: &'static (&'static str, &'static str, Handler),
+    spec: &'static (&'static str, &'static str, &'static str, Handler),
     options: BTreeMap<&'a str, &'a str>,
     /// The values that follow no option, in order.
     values: Vec<&'a str>,
@@ -133,7 +163,7 @@ impl<'a> Invocation<'a> {
     }
 }
 /// The command whose words start `args`. Bare options open the UI.
-fn spec(args: &[String]) -> Option<&'static (&'static str, &'static str, Handler)> {
+fn spec(args: &[String]) -> Option<&'static (&'static str, &'static str, &'static str, Handler)> {
     let given = |words: &str| {
         let count = words.split(' ').count();
         !words.is_empty()
@@ -194,32 +224,164 @@ fn parse(args: &[String]) -> Result<Invocation<'_>> {
     }
     Ok(invocation)
 }
+/// The facts the help text adds to the commands: what a reader needs before
+/// the first one, and where the rest is.
+const NOTES: &[&str] = &[
+    "Bare lh opens the terminal UI in a new session; --session resumes one, by \
+     id or by a path that starts with /, ./, ../ or ~/.",
+    "run sends one message through the shared authority and stops at the \
+     first approval; a busy session is refused. --prompt-file - reads stdin.",
+    "Views of one session share its execution, queued input, approvals and \
+     cancellation, through one private local runtime. Closing a view does \
+     not cancel accepted work.",
+    "SIGINT and SIGTERM request cancellation; HUP or lost output detach \
+     without one, and the work goes on. An uncertain shared status is not a \
+     task-done claim, and is never retried.",
+    "serve --bind/--port takes only 127.0.0.1 or ::1, and prints a private \
+     startup link to open in desktop Chrome or Brave. --socket PATH --origin \
+     URL is for the phone, behind authenticated TLS.",
+    "--auto on lh, run or serve allows every call without consulting the \
+     policy, including its programs, and records no rule; the terminal shows \
+     it in the status line. policy check still reports the configured policy.",
+    "Policy rules are regexes over a call's whole text: the last match wins, \
+     and a call none matches asks. Rules are not a sandbox.",
+    "A session keeps its launcher and host directory, and needs format 10: \
+     older logs are not converted.",
+];
+/// The row above the commands, and the row that says where the rest of the
+/// reference is: both wrapped with the prose they are.
+const TITLE: &str = "lh — lever harness: streaming inference, rule-checked commands, private logs";
+const DETAILS: &str =
+    "The config, the policy, sessions, and the browser and phone entry are in USAGE.md.";
+/// The column the help text wraps at, and what sets its rows apart: a
+/// command's usage continues under its own words, what it does under those,
+/// and a note's continuation under its text.
+const HELP_WIDTH: usize = 78;
+const DESCRIPTION_INDENT: &str = "    ";
+const NOTE_INDENT: &str = "  ";
+
+/// What `--help` prints: every command with its usage line, which is also the
+/// grammar, a one-line description of each, and the notes a reader needs first.
 fn help(out: &mut dyn Write) -> Result<()> {
-    writeln!(
-        out,
-        "lh — lever harness: streaming inference, rule-checked shell commands, and private logs\n"
-    )?;
-    for (words, usage, _) in SPECS {
-        let space = if words.is_empty() { "" } else { " " };
-        writeln!(out, "  lh {words}{space}{usage}")?;
+    for row in wrap(TITLE, HELP_WIDTH) {
+        writeln!(out, "{row}")?;
     }
-    writeln!(
-        out,
-        "  lh --help\n  lh --version\n\nBare lh opens the terminal UI with a new session; --session resumes one,\nby id or by a path that starts with /, ./, ../ or ~/. run sends one\nmessage through the shared authority and stops at the first approval; a busy\nsession is refused. --prompt-file - reads stdin. Other views can watch/cancel run;\nSIGINT/TERM request cancellation, while HUP or lost output detach without cancelling.\nAn uncertain shared status is not a task-done claim and is never retried.\nrun checks that an explicit --profile, --model or --effort change can send the\nconversation before recording it. UI previews show omitted reasoning counts or\nwhy the target cannot send. init writes the\ndefault config; config show prints what applies. Terminal views of one session
-share its execution, queued input, approvals and cancellation through an automatically
-started private local runtime. Closing a view does not cancel accepted work.
-serve keeps browser entry available: loopback --bind/--port writes a private
-startup-link file: open it in desktop Chrome or Brave; a new tab needs the link.
-Local --bind accepts only 127.0.0.1 or ::1 and owns both; --port 80 is refused.
-It prints only that path, never a credential. Phone entry uses
---socket PATH --origin https://HOST behind authenticated TLS ingress. --auto on lh,
-run or serve allows every call without consulting policy, including its programs,\nand records no rule; the terminal shows it in the status line. policy check still\nreports the configured policy. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nSessions keep their saved command launcher and host directory across config/profile
-changes. To edit those fields, finish all work, close its views, edit the session
-source, then reopen it. Session format 10 is required; older logs are not converted.
-Rules are not a sandbox. See USAGE.md."
-    )?;
+    writeln!(out, "\ncommands:")?;
+    for (words, usage, what, _) in SPECS {
+        let space = if words.is_empty() { "" } else { " " };
+        // The usage line is the grammar and stays whole: it breaks at its
+        // spaces, and what follows lines up under it.
+        let lead = format!("  lh {words}{space}");
+        let hang = " ".repeat(lead.len());
+        let room = HELP_WIDTH.saturating_sub(lead.len()).max(COMPACT);
+        for (index, row) in wrap(usage, room).into_iter().enumerate() {
+            let lead = if index == 0 { &lead } else { &hang };
+            writeln!(out, "{lead}{row}")?;
+        }
+        let room = HELP_WIDTH
+            .saturating_sub(DESCRIPTION_INDENT.len())
+            .max(COMPACT);
+        for row in wrap(what, room) {
+            writeln!(out, "{DESCRIPTION_INDENT}{row}")?;
+        }
+    }
+    for (usage, what) in [
+        ("lh --help", "print this text"),
+        ("lh --version", "print the program's name"),
+    ] {
+        writeln!(out, "  {usage}")?;
+        writeln!(out, "{DESCRIPTION_INDENT}{what}")?;
+    }
+    writeln!(out, "\nnotes:")?;
+    let room = HELP_WIDTH
+        .saturating_sub(NOTE_INDENT.len() + 2)
+        .max(COMPACT);
+    for note in NOTES {
+        for (index, row) in wrap(note, room).into_iter().enumerate() {
+            let lead = if index > 0 { NOTE_INDENT } else { "- " };
+            writeln!(out, "{lead}{row}")?;
+        }
+    }
+    writeln!(out)?;
+    for row in wrap(DETAILS, HELP_WIDTH) {
+        writeln!(out, "{row}")?;
+    }
     out.flush()?;
     Ok(())
+}
+/// The narrowest a help row of prose gets, however narrow the screen the text
+/// is read on: the text wraps for the reader, never for the writer.
+const COMPACT: usize = 20;
+
+/// `text` broken at its spaces into rows of at most `width` columns. A word
+/// wider than a row keeps a row of its own; every help word is one cell.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for unit in units(text) {
+        // A unit wider than the whole row, a long option and its value, is
+        // broken after all: the row has to fit.
+        let pieces: Vec<String> = match unit.len() > width {
+            true => (unit.split(' ')).map(str::to_owned).collect(),
+            false => vec![unit],
+        };
+        for word in &pieces {
+            let row = rows.last_mut().unwrap();
+            if used > 0 && used + 1 + word.len() > width {
+                rows.push(word.clone());
+                used = word.len();
+            } else {
+                if used > 0 {
+                    row.push(' ');
+                    used += 1;
+                }
+                row.push_str(word);
+                used += word.len();
+            }
+        }
+    }
+    rows
+}
+
+/// The units of `text`: its words, except that a `[…]` or `(…)` group is one
+/// unit however many words it holds, so a usage line never breaks between an
+/// option and the value it takes.
+fn units(text: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    let mut unit = String::new();
+    let mut close = None;
+    for word in text.split(' ') {
+        if !unit.is_empty() {
+            unit.push(' ');
+        }
+        unit.push_str(word);
+        match close {
+            // Inside a group, which ends with the word that closes it.
+            Some(end) => {
+                if word.contains(end) {
+                    close = None;
+                    units.push(std::mem::take(&mut unit));
+                }
+            }
+            None => {
+                let end = match word.chars().find(|ch| *ch == '[' || *ch == '(') {
+                    Some('[') => Some(']'),
+                    Some(_) => Some(')'),
+                    None => None,
+                };
+                match end {
+                    None => units.push(std::mem::take(&mut unit)),
+                    // A group that opens and closes in one word is whole.
+                    Some(end) if word.contains(end) => units.push(std::mem::take(&mut unit)),
+                    Some(end) => close = Some(end),
+                }
+            }
+        }
+    }
+    if !unit.is_empty() {
+        units.push(unit);
+    }
+    units
 }
 pub fn main() -> u8 {
     // The config named, for a hint that reopens the session.
@@ -249,7 +411,7 @@ pub fn main() -> u8 {
             _ => {
                 let invocation = parse(&args)?;
                 config = invocation.get("config").map(str::to_owned);
-                (invocation.spec.2)(&invocation, &mut out)
+                (invocation.spec.3)(&invocation, &mut out)
             }
         }
     })();
@@ -1202,6 +1364,58 @@ mod tests {
             bind(&parse(&args).unwrap()).unwrap_err().name(),
             "InvalidArgument"
         );
+    }
+
+    #[test]
+    fn the_help_text_is_generated_from_the_commands() {
+        let mut out = Vec::new();
+        help(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        for (words, _, what, _) in SPECS {
+            let space = if words.is_empty() { "" } else { " " };
+            let lead = format!("  lh {words}{space}");
+            assert!(text.contains(&lead), "no command line for {words:?}");
+            // What it does is under its own usage, and every word of it is
+            // there: the text wraps, and never drops a word.
+            let at = text.find(&lead).unwrap();
+            let under = &text[at..];
+            let said = (under.lines().skip(1))
+                .skip_while(|line| line.starts_with(&" ".repeat(lead.len())))
+                .take(3)
+                .map(|line| line.trim_start())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(said.contains(what), "{words:?} says {said:?}");
+            assert!(
+                under.lines().nth(1).is_some_and(|line| {
+                    line.starts_with(&" ".repeat(lead.len()))
+                        || line.starts_with(DESCRIPTION_INDENT)
+                }),
+                "{words:?}: the usage and what it does are set apart"
+            );
+            assert!(!what.is_empty() && !what.ends_with('.'), "{what:?}");
+        }
+        // Every row fits the width the text wraps at.
+        for line in text.lines() {
+            assert!(line.chars().count() <= HELP_WIDTH, "{line:?}");
+        }
+        assert!(usage_is_whole(&text, "serve"));
+    }
+
+    /// Whether `words`' usage line is all there, in order, wrapped: the
+    /// grammar the command parses is the grammar the help prints.
+    fn usage_is_whole(text: &str, words: &str) -> bool {
+        let spec = SPECS.iter().find(|spec| spec.0 == words).unwrap();
+        let flat = (text.split_whitespace()).collect::<Vec<_>>().join(" ");
+        let flat = flat.replace(&format!("{words} "), " ");
+        flat.contains(&spec.1.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    #[test]
+    fn prose_wraps_at_its_spaces_and_a_long_word_keeps_a_row() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("ab abcdefgh", 4), ["ab", "abcdefgh"]);
+        assert_eq!(wrap("", 40), [""]);
     }
 
     #[test]

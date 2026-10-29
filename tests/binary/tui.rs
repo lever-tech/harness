@@ -10,7 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::{Peer, events, response, write};
+use support::{HANG, Peer, events, response, write};
 
 pub(super) struct Pty {
     root: std::path::PathBuf,
@@ -201,6 +201,28 @@ impl Pty {
         }
     }
 
+    /// Wait until the view draws nothing for longer than its idle poll. A
+    /// turn ends for it at the reader's word, which comes a frame or two after
+    /// the phase row leaves: a key that reads that word waits here first.
+    pub(super) fn quiet(&mut self) {
+        let deadline = Instant::now() + support::HANG;
+        let mut seen = self.output.len();
+        let mut last = Instant::now();
+        loop {
+            self.read();
+            if self.output.len() != seen {
+                seen = self.output.len();
+                last = Instant::now();
+            }
+            if last.elapsed() >= Duration::from_millis(200) {
+                self.mark = self.output.len();
+                self.seen = self.mark;
+                return;
+            }
+            assert!(Instant::now() < deadline, "it never went quiet");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     /// Wait until the whole screen holds no `text`: not that no frame wrote
     /// it, but that no row shows it any more, so a blanked row counts.
     pub(super) fn absent(&mut self, text: &str) {
@@ -239,15 +261,12 @@ impl Pty {
     /// The reply streams before the turn's last records and the phase row
     /// leaves at the response's end, so the stats row that turn wrote is what
     /// says it is over. The view learns from the poll after that one that no
-    /// turn runs, and the next command is checked against it: the row that
-    /// says so is the one naming the key that would cancel the turn, so wait
-    /// for that row to leave instead of for time to pass.
+    /// turn runs, and the next command is checked against it.
     fn turn(&mut self, prompt: &str, reply: &str) {
         self.send(format!("{prompt}\r").as_bytes());
         self.until(reply);
         self.until(" in, ");
         self.idle();
-        self.absent("ctrl-c cancels");
     }
     /// Quit with Ctrl-D and check the terminal is restored.
     pub(super) fn quit(&mut self) {
@@ -926,7 +945,7 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
         stream.write_all(first.as_bytes()).unwrap();
         stream.flush().unwrap();
         let _ = release.send(());
-        gate.lock().unwrap().recv().unwrap();
+        gate.lock().unwrap().recv_timeout(HANG).unwrap();
         stream.write_all(rest.as_bytes()).unwrap();
         stream.flush().unwrap();
     });
@@ -943,7 +962,7 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
         "the reply was still streaming: {}",
         tui.shown()
     );
-    waiting.recv().unwrap();
+    waiting.recv_timeout(HANG).unwrap();
     go.send(()).unwrap();
     tui.until("and the second half");
     tui.idle();
@@ -1004,12 +1023,14 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("hello");
     tui.until("world");
     tui.until("Checking.");
-    // The finished call leads with `$`, then its metadata, never output.
-    tui.until("$ sh -c 'for w in top");
+    // The finished call is the row the reply folds: `$` and its metadata
+    // while it stands, `▸ 1 call · …` once the text below it arrives. Either
+    // way its output never comes with it.
+    tui.until("sh -c 'for w in top");
     tui.until("plain reply");
     // Each turn ends with its time, tokens, and cost.
-    tui.until("s · 2k in, 200 out · ~$0.0024");
-    tui.until("1.1k/8k ctx · ~$0.0024");
+    tui.until("s · 2k in, 200 out · $0.002");
+    tui.until("1.1k/8k ctx · $0.002");
     tui.idle();
     // Output is never printed to the chat; it stays in the session's file.
     assert!(!tui.output.contains("top-row"));
@@ -1019,8 +1040,8 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.idle();
     tui.send(b"\r");
     tui.until("second reply");
-    tui.until("s · 1k in, 100 out · ~$0.0012");
-    tui.until("~$0.0036");
+    tui.until("s · 1k in, 100 out · $0.001");
+    tui.until("$0.004");
     tui.idle();
     let session = session_path(tmp.path());
     tui.quit();
@@ -1038,13 +1059,57 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let mut reopened = Pty::start(tmp.path(), &["--session", id]);
     reopened.until("hello");
     reopened.until("second reply");
-    reopened.until("~$0.0036");
+    reopened.until("$0.004");
     reopened.idle();
     reopened.quit();
     assert_eq!(
         before,
         fs::read(session.join("conversation.jsonl")).unwrap(),
         "opening history wrote to it"
+    );
+}
+
+#[test]
+fn a_block_of_calls_folds_into_one_row_a_click_opens() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        chat(Some("printf one"), "Running it."),
+        chat(None, "all done"),
+    ]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    tui.send(b"go\r");
+    tui.until("all done");
+    tui.idle();
+    // The reply that follows the call folds it into one row, which answers
+    // with the call it holds rather than the command's own row.
+    let shown = tui.shown();
+    let row = (shown.lines())
+        .position(|row| row.contains("▸ 1 call · printf one"))
+        .unwrap_or_else(|| panic!("no folded row: {shown:?}"));
+    assert!(
+        !shown.lines().any(|row| row.starts_with("$ printf one")),
+        "the block stands open under the reply: {shown:?}"
+    );
+    // A press on that row opens it: the rows it folded come back under it.
+    tui.send(format!("\x1b[<0;2;{}M", row + 1).as_bytes());
+    tui.until("▾ 1 call · printf one");
+    tui.until("$ printf one");
+    tui.idle();
+    // A press on the opened row folds it again.
+    let shown = tui.shown();
+    let row = (shown.lines())
+        .position(|row| row.contains("▾ 1 call · printf one"))
+        .unwrap_or_else(|| panic!("no opened row: {shown:?}"));
+    tui.send(format!("\x1b[<0;2;{}M", row + 1).as_bytes());
+    tui.until("▸ 1 call · printf one");
+    tui.idle();
+    tui.quit();
+    assert_eq!(
+        peer.finish().len(),
+        2,
+        "opening a row asks the model nothing"
     );
 }
 
@@ -1208,11 +1273,15 @@ fn ctrl_g_edits_the_whole_conversation() {
     let editor = tmp.path().join("editor.sh");
     // Text without blocks is discarded, even when the editor repeats it.
     fs::write(&editor, "printf 'nothing\\n' > \"$1\"\n").unwrap();
+    // ctrl-g edits the whole conversation only once the view holds no turn:
+    // the reader's word on that comes a frame after the phase row leaves.
+    tui.quiet();
     tui.send(b"\x07");
     tui.until("edit discarded");
     // A mistake reopens the text with the problem on top; the same text
     // again gives up.
     fs::write(&editor, "printf '::: user 1\\n' > \"$1\"\n").unwrap();
+    tui.quiet();
     tui.send(b"\x07");
     tui.until("edit discarded");
     let session = session_path(tmp.path());
@@ -1224,6 +1293,7 @@ fn ctrl_g_edits_the_whole_conversation() {
          mv \"$1.new\" \"$1\"\nprintf 'gamma\\n' >> \"$1\"\n",
     )
     .unwrap();
+    tui.quiet();
     tui.send(b"\x07");
     // The instructions are the session's frame: an edit records a new one.
     tui.until("edited: 3 changed; re-reads");
@@ -1653,8 +1723,7 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
         tui.send(format!("prompt {n}\r").as_bytes());
         tui.until(&format!("reply {n}"));
         // The view learns the turn ended from its next poll, and only then
-        // takes another prompt: its status row is what says so.
-        tui.absent("ctrl-c cancels");
+        // takes another prompt.
         tui.idle();
     }
     // Three turns fill more rows than the transcript has: the first is gone.
@@ -1753,11 +1822,11 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     tui.send(b"first prompt\r");
     tui.until("first reply");
     // The turn's end, not its last reply: the view learns idle from its next
-    // poll, and its own status row says so.
-    tui.absent("ctrl-c cancels");
+    // poll.
+    tui.idle();
     tui.send(b"second prompt\r");
     tui.until("second reply");
-    tui.absent("ctrl-c cancels");
+    tui.idle();
     let session = session_path(tmp.path());
     assert_eq!(log(&session)[0]["environment"], json!([edited, "-c"]));
     assert_eq!(
@@ -1771,7 +1840,10 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
         log(&session)
     );
     // A switch is the user's too, and replaces the edit with its own profile's
-    // launcher: the record says so and the next call runs through it.
+    // launcher: the record says so and the next call runs through it. A
+    // command that changes the session needs a view that holds no turn, and
+    // the view learns that from its next poll: it says nothing until then.
+    tui.quiet();
     tui.send(b"/profile there\r");
     tui.until("profile there");
     tui.idle();
@@ -1782,7 +1854,7 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     );
     tui.send(b"third prompt\r");
     tui.until("third reply");
-    tui.absent("ctrl-c cancels");
+    tui.idle();
     assert_eq!(
         fs::read_to_string(tmp.path().join("ran")).unwrap(),
         "edited\nthere\n"

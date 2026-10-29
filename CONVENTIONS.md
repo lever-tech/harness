@@ -51,11 +51,15 @@
   one choice acts at once. An action with a cost asks y/n first.
 - The transcript stays quiet: calls are single secondary `$` lines with
   inline metadata, left to the terminal to wrap without hanging indents or
-  spacing of their own; a user message is set apart by one
-  blank line; a running call shows a spinner in place of `$`. Model activity
-  shows only `requested` before the first output, `generating` afterward,
-  `tooling` while the calls it made run, and `agenting` while one of them
-  waits on a child, never during a retry. Thinking itself is never shown.
+  spacing of their own; a user message, and a call block, are set apart by one
+  blank line; a running call shows a spinner in place of `$`. A call block —
+  the calls and the `Thinking Ns` rows between them — folds into one row when
+  a row the user can read follows it, and stands folded until a click on that
+  row opens it; a block that held a failed call keeps the accent, so folding
+  never hides one. The row is `▸ 3 calls · 1.2s · <last label>`, `▾` when
+  open. Model activity shows only `requested` before the first output,
+  `generating` afterward, `tooling` while the calls it made run, and
+  `agenting` while one of them waits on a child, never during a retry.
 - The terminal UI takes the alternate screen and writes every row of it each
   frame, so nothing reaches the terminal's own scrollback and a row the
   conversation drops leaves the screen with it. The banner is the transcript's
@@ -67,7 +71,8 @@
   name is left out when the session has none. The input is pinned under the
   transcript, never after it.
   One strip sits above the input's top rule: the question an approval waits on,
-  the running children, then `↓ latest message · <key>` while the reader is
+  drawn there in one row with its keys and never in the transcript, then the
+  running children, then `↓ latest message · <key>` while the reader is
   scrolled back. The top rule carries the turn's phase three cells in, as in
   `───⢄ generating 12s`, and the bottom rule the session's name, or its id, at
   its right end; both rules and the phase are the accent, and the typed prompt
@@ -76,6 +81,8 @@
   middle of the rules around it, `↑ N more` above and `↓ N more` below, one
   column for both. A picker opens under the bottom rule, and the status line
   under that.
+- A turn ends here when its live file has said so and its `Done` is read:
+  until then the view holds its run, and a prompt is checked against it.
 - The reader scrolls with the keys HELP names, and the offset counts back
   from the newest row, so a turn that keeps writing moves nothing that is
   being read. Rows leave the view past 16 MiB and are read back from the log a
@@ -88,11 +95,12 @@
   reply.
 - Nothing shown is a placeholder. Counts put the number first.
 - Reply text loses its Markdown markers and gains color: a fence keeps its
-  tag row, in the accent, and shows its content in the secondary color
-  unparsed, a list's marker takes the accent, a table is laid out as a closed
-  box as wide as the screen, its header bold and every row parted from the
-  next by a rule, its cells wrapped inside their columns rather than clipped,
-  a quote and indented code are secondary, a rule is one row, and a setext
+  backticks in the secondary color and its tag as written, and shows its
+  content in the foreground color unparsed, a list's marker takes the accent,
+  a table is laid out as a closed box as wide as the screen, its header bold
+  and every row parted from the next by a rule, its cells wrapped inside their
+  columns rather than clipped, a quote and indented code are secondary, a rule
+  is one row, a heading takes the accent for its whole row, and a setext
   underline makes the row above it a heading. Only two things stay
   deliberately visible, a heading's `#`s, which name its level in the
   transcript and in a copy, and a link's URL, which follows the text that

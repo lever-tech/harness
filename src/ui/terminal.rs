@@ -140,6 +140,20 @@ impl Log {
     fn start(&self) -> u64 {
         self.starts.front().copied().unwrap_or(0)
     }
+    /// Take the newest `rows` rows back: a block of calls they showed folded
+    /// into one row, which takes their place. The row a user message is
+    /// pinned by leaves with its message.
+    fn take_back(&mut self, rows: usize) {
+        for _ in 0..rows.min(self.rows.len()) {
+            let Some(line) = self.rows.pop_back() else {
+                break;
+            };
+            self.starts.pop_back();
+            self.bytes -= line.text().len();
+        }
+        self.user = self.user.filter(|index| *index < self.rows.len());
+        self.user_screen = None;
+    }
 }
 
 /// The terminal settings before raw mode, for every restore.
@@ -260,6 +274,12 @@ impl Terminal {
         // The bell first, as the question it is for appears.
         let bell = state.take_notification();
         let finished = state.take();
+        // A block of calls folds: the rows it showed leave the log, and the
+        // one row that says how many takes their place.
+        let back = state.take_retract();
+        if back > 0 {
+            self.take_back(back);
+        }
         // A repaint replaces the log: the transcript was read again, so a row
         // the conversation dropped leaves the screen with it. Every cell of
         // the screen is written again each frame, so no erase is needed, and
@@ -521,6 +541,15 @@ impl Terminal {
             *start = at;
         }
     }
+    /// Take the newest `rows` rows of the log back, and build the frame's
+    /// rows again: they no longer end where the log does.
+    fn take_back(&mut self, rows: usize) {
+        self.log.take_back(rows);
+        self.rows.clear();
+        self.wrapped = 0;
+        self.log.user_screen = None;
+        self.broken = true;
+    }
     /// Rows older than the ones kept, put back in front of them.
     pub(super) fn prepend(&mut self, rows: Vec<Line>, at: u64) {
         let count = rows.len();
@@ -552,6 +581,19 @@ impl Terminal {
     #[cfg(test)]
     pub(super) fn budget(&mut self, bytes: usize) {
         self.log.budget = bytes;
+    }
+    /// The rows the last frame drew, as text.
+    #[cfg(test)]
+    pub(super) fn framed(&self) -> Vec<String> {
+        (self.rows.iter())
+            .map(|row| {
+                (row.spans.iter())
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
     }
     /// The rows the view holds, oldest first, as text.
     #[cfg(test)]
@@ -722,7 +764,8 @@ impl Drop for Terminal {
 /// instead, the accent, with the text in the row's background color: the badge
 /// is set on top of it, so it keeps the row's shade of the accent. With a
 /// `default` background, reverse video puts the terminal's own background into
-/// the text and the accent behind it. A `default` accent leaves the name plain.
+/// the text and the accent behind it. The name is bold, so it reads as the
+/// session's own label, and a `default` accent leaves it bold and plain.
 /// A link's URL is its own text, so its target is what the row already shows:
 /// ratatui has no OSC 8, and a row that carries its target as text copies as a
 /// link where the terminal takes one.
@@ -747,13 +790,17 @@ fn text(line: &Line, colors: &Drawn, width: usize) -> Text<'static> {
             let mut pen = Pen::default().fg(paint(foreground)).bg(paint(row));
             match style {
                 Style::Name if colors.accent != Color::Default && row != Color::Default => {
-                    pen = Pen::default().fg(paint(row)).bg(paint(colors.accent));
+                    pen = Pen::default()
+                        .fg(paint(row))
+                        .bg(paint(colors.accent))
+                        .add_modifier(Modifier::BOLD);
                 }
                 Style::Name if colors.accent != Color::Default => {
                     pen = Pen::default()
                         .fg(paint(colors.accent))
-                        .add_modifier(Modifier::REVERSED);
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD);
                 }
+                Style::Name => pen = pen.add_modifier(Modifier::BOLD),
                 Style::Bold => pen = pen.add_modifier(Modifier::BOLD),
                 Style::Italic => pen = pen.add_modifier(Modifier::ITALIC),
                 Style::BoldItalic => {
@@ -1024,6 +1071,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_row_taken_back_leaves_the_frame_built_again() {
+        let row = |text: &str| Line::raw(Style::Plain, text.into());
+        let mut term = quiet();
+        term.push([row("banner"), Line(Vec::new()), row("$ a"), row("$ b")], 0);
+        term.refresh();
+        // A block of calls folds: the rows it showed go, and the one row that
+        // counts them takes their place.
+        term.take_back(2);
+        term.push([row("▸ 2 calls")], 0);
+        term.refresh();
+        assert_eq!(term.texts(), ["banner", "", "▸ 2 calls"]);
+        assert_eq!(
+            term.framed(),
+            ["banner", "", "▸ 2 calls"],
+            "the frame's rows are built again, never appended to the old ones"
+        );
+        // A user message keeps the row the top of the transcript pins, and a
+        // take back that reaches it lets it go with the message.
+        let ask = |text: &str| Line::raw(Style::User, text.into());
+        let mut term = quiet();
+        term.push([row("banner"), ask("go"), row("$ a")], 0);
+        term.refresh();
+        term.take_back(1);
+        assert_eq!(term.texts(), ["banner", "go"]);
+        assert_eq!(term.log.user, Some(1));
+        term.take_back(2);
+        assert!(term.texts().is_empty());
+        assert_eq!(term.log.user, None);
+        assert_eq!(term.start(), 0, "nothing older is read again");
+    }
+
+    #[test]
     fn two_chunks_meet_with_one_blank_row() {
         let row = |text: &str| Line::raw(Style::Plain, text.into());
         // A chunk that opens with a message carries the blank row before it,
@@ -1089,13 +1168,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_name_badge_uses_accent_over_the_terminals_default_background() {
+    fn a_bold_name_badge_uses_accent_over_the_terminals_default_background() {
         let line = Line::raw(Style::Name, " parser ".into()).and(Style::Secondary, " rest".into());
         // Reverse video uses the terminal's own background for the text,
         // without knowing its RGB value. It ends before the next span.
         let drawn = text(&line, &Drawn::default(), 80);
         assert_eq!(drawn.spans[0].style.fg, Some(Paint::Indexed(9)));
-        assert_eq!(drawn.spans[0].style.add_modifier, Modifier::REVERSED);
+        assert_eq!(
+            drawn.spans[0].style.add_modifier,
+            Modifier::REVERSED | Modifier::BOLD
+        );
         assert_eq!(drawn.spans[1].style.fg, Some(Paint::Indexed(8)));
         assert_eq!(drawn.spans[1].style.add_modifier, Modifier::empty());
         // Over a row with its own background, the accent is the background
@@ -1153,7 +1235,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_default_accent_keeps_the_name_plain() {
+    fn a_default_accent_keeps_the_name_bold_and_plain() {
         let line = Line::raw(Style::Name, " parser ".into());
         for background in [Color::Default, Color::Rgb(10, 20, 30)] {
             let colors = Drawn {
@@ -1164,7 +1246,7 @@ pub(super) mod tests {
             let drawn = text(&line, &colors, 80);
             assert_eq!(drawn.spans[0].style.fg, Some(Paint::Reset));
             assert_eq!(drawn.spans[0].style.bg, Some(paint(background)));
-            assert_eq!(drawn.spans[0].style.add_modifier, Modifier::empty());
+            assert_eq!(drawn.spans[0].style.add_modifier, Modifier::BOLD);
         }
     }
 }

@@ -327,6 +327,9 @@ impl<'a> Ui<'a> {
             cwd: std::env::current_dir().unwrap_or_default(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             described: self.cfg.file.command_descriptions,
+            // The profile's rates are what a price is made from: none, no
+            // price.
+            cost: self.cfg.profile.cost.is_some(),
             notify: self.cfg.file.notify,
             id: session::id(self.sessions, &self.path),
             environment: launcher_line(&self.launcher_in_effect()),
@@ -410,6 +413,11 @@ impl<'a> Ui<'a> {
             let folded = self.worker.as_ref().map_or(0, Worker::seen);
             dirty |= self.drain(term)?;
             dirty |= self.released();
+            // A change the turn deferred applies as soon as this view learns
+            // the turn is over, whatever ended it.
+            if !self.working() {
+                self.settle();
+            }
             // A resize moves the rows a reflow put elsewhere; the next draw
             // writes every row again at the new width.
             dirty |= term.resized()?;
@@ -464,17 +472,17 @@ impl<'a> Ui<'a> {
                         // `transcript_row` answers nothing for the rows the
                         // pinned block holds, so a press there is a target's,
                         // never a call's.
-                        let name = (mouse.code == Code::Click)
+                        let action = (mouse.code == Code::Click)
                             .then(|| term.transcript_row(mouse.row))
                             .flatten()
-                            .and_then(|text| self.state.call_output(&text).map(str::to_owned));
-                        match name {
-                            Some(name) => Action::View(name),
-                            None if mouse.code == Code::Click => {
+                            .map(|text| self.state.row_click(&text))
+                            .unwrap_or(Action::None);
+                        match action {
+                            Action::None if mouse.code == Code::Click => {
                                 self.state.hold(&mouse);
                                 Action::None
                             }
-                            None => Action::None,
+                            action => action,
                         }
                     }
                 },
@@ -538,6 +546,13 @@ impl<'a> Ui<'a> {
             }
             Action::Edit => self.edit(term),
             Action::View(name) => self.view(&name, term),
+            Action::Relay => {
+                // The reader keeps the place they were reading, counted back
+                // from the newest row, which folding the block leaves.
+                let scroll = self.state.scroll;
+                self.relaid()?;
+                self.state.scroll = scroll;
+            }
             Action::Snippet(start, path, room, runs) => {
                 let text = snippet::text(&path, room, runs, || self.output(&path, room, term));
                 self.state.insert(start, text);
@@ -826,7 +841,7 @@ impl<'a> Ui<'a> {
     }
     fn command(&mut self, command: Command, confirmed: bool) -> Result<()> {
         match (command.name, command.arg) {
-            ("help", _) => self.state.note(command::HELP),
+            ("help", _) => self.state.help(),
             (name @ ("profile" | "effort" | "session" | "rewind"), arg) => {
                 self.choose(name, arg.as_deref().unwrap_or(""), true, confirmed)?;
             }
@@ -1911,7 +1926,24 @@ mod tests {
             self.key(line);
             // The authority can go idle before its completion is rendered.
             self.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
+            self.settled();
             self.shown()
+        }
+        /// Take what the reader posts about a turn after its end: a turn ends
+        /// when its log says so, and what the authority reports about it,
+        /// its returned prompts and its warnings, is posted a poll later. The
+        /// reader polls every sixteen milliseconds, so three rounds of twelve
+        /// with nothing to apply mean its next poll found nothing to say.
+        fn settled(&mut self) {
+            let mut quiet = 0;
+            for _ in 0..64 {
+                let drained = self.drain(&mut terminal::tests::quiet()).unwrap();
+                quiet = if drained { 0 } else { quiet + 1 };
+                if quiet >= 3 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
         }
         /// Take what the reader posted until it goes quiet, as the running
         /// UI takes it on each tick. True if it applied something about the
@@ -1971,7 +2003,14 @@ mod tests {
                 if let Some(value) = done(self) {
                     return value;
                 }
-                assert!(Instant::now() < deadline, "the turn never got there");
+                assert!(
+                    Instant::now() < deadline,
+                    "the turn never got there: working {} activity {:?} since {} following {}",
+                    self.working(),
+                    self.state.activity,
+                    self.state.since.is_some(),
+                    self.state.following
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -2102,11 +2141,16 @@ mod tests {
         file["default"] = json!("other");
         crate::test_support::write(&config, file);
         let mut b = Ui::test(&config, &sessions, Some(&path), None);
+        // The wire the session sends with is in its frame, and the reader
+        // applies it on a poll: what `/effort` answers is checked after that.
+        b.read_to_end();
         let before = b.settings();
-        let rejected = b.enter("/effort none");
-        assert!(rejected.ends_with("InvalidEffort"), "{rejected}");
+        // The status line is the newest thing said, and the authority's
+        // warnings replace it: the answer is read where the key gives it.
+        b.key("/effort none");
+        assert_eq!(b.state.message, "InvalidEffort");
         assert_eq!(b.settings(), before);
-        assert!(b.enter("/effort high").starts_with("effort high"));
+        assert!(b.enter("/effort high").contains("effort high"));
         let frame = log(&path).into_iter().rfind(|r| r["type"] == "frame");
         assert_eq!(frame.unwrap()["effort"], "high");
         assert_eq!(peer.finish().len(), 1);
@@ -2193,8 +2237,9 @@ mod tests {
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
-        // A provider's cost wins over local rates.
-        assert!(ui.state.status(200).text().contains("$0.0042"));
+        // The fixture profile gives no rates, so the line shows no price,
+        // even for a cost the provider itself reported.
+        assert!(!ui.state.status(200).text().contains('$'));
         let first = ui.path.clone();
         // Each profile says what switching does to the provider's cache.
         assert_eq!(
@@ -2202,13 +2247,13 @@ mod tests {
             [
                 "    far      far · changes endpoint, model, effort; re-reads ~1000 tokens",
                 "› * fixture  fixture · keeps cache",
-                "    other    other · changes model, effort; re-reads ~1000 tokens, ~$0.002",
+                "    other    other · changes model, effort; re-reads ~1000 tokens, $0.002",
                 "3/3",
             ]
         );
         // A switch that costs asks first, with the cost; no keeps everything.
         assert_eq!(ui.enter("/profile oth"), "", "a unique match is enough");
-        let question = "profile other: changes model, effort; re-reads ~1000 tokens, ~$0.002";
+        let question = "profile other: changes model, effort; re-reads ~1000 tokens, $0.002";
         assert_eq!(ui.state.question(), Some(question));
         ui.press(Code::Char('n'));
         assert_eq!(
@@ -2217,7 +2262,7 @@ mod tests {
         );
         // Another model at the same endpoint continues the session.
         let shown = ui.confirmed("/profile other");
-        let note = "profile other; changes model, effort; re-reads ~1000 tokens, ~$0.002\n";
+        let note = "profile other; changes model, effort; re-reads ~1000 tokens, $0.002\n";
         assert_eq!(shown, note);
         assert_eq!(ui.path, first);
         ui.enter("two");
@@ -2310,7 +2355,10 @@ mod tests {
         drop(ui);
         let reopened = Ui::test(&config, &sessions, Some(&first), Some("titled"));
         assert_eq!(settings(&first)["name"], "titled");
-        assert!(reopened.state.status(200).text().contains("$0.0072"));
+        // Both attempts were priced, and the log keeps their sum; the
+        // profiles the session ran with give no rates, so no line shows it.
+        assert_eq!(reopened.state.usage.cost_usd, 0.0072);
+        assert!(!reopened.state.status(200).text().contains('$'));
         assert_eq!(count(&sessions), 2);
         let requests = peer.finish();
         let sent: Vec<_> = (requests.iter())
@@ -2463,7 +2511,8 @@ mod tests {
         session::settle(&path, None, &a.settings(), Some(&edited), flag).unwrap();
         a.enter("/effort default");
         assert_eq!(newest(), (json!("default"), json!("mine\n")));
-        assert!(a.follow());
+        // The frame another view settled is read here before the next turn.
+        a.read_to_end();
         let shown = a.enter("three");
         assert!(!shown.contains("config changed"), "{shown}");
         // Applying the config says what it changes, and that the edited
@@ -2604,7 +2653,7 @@ mod tests {
         // and the next attempt use its rates.
         assert_eq!(
             ui.confirmed("/profile other"),
-            "profile other; changes model, effort; re-reads ~1000 tokens, ~$0.004\n"
+            "profile other; changes model, effort; re-reads ~1000 tokens, $0.004\n"
         );
         ui.enter("two");
         let estimates: Vec<_> = (log(&ui.path).iter())
@@ -2656,7 +2705,7 @@ mod tests {
         let (go, gate) = mpsc::channel();
         let peer = Peer::serve(3, move |n, stream| {
             let _ = arrived.send(n);
-            if gate.recv().is_ok() {
+            if gate.recv_timeout(HANG).is_ok() {
                 let _ = std::io::Write::write_all(stream, &replies[n]);
             }
         });
@@ -2681,7 +2730,7 @@ mod tests {
                 .unwrap()
         );
         ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
-        assert!(ui.shown().contains("returned 1 queued prompt"));
+        ui.shown_until(|shown| shown.contains("returned 1 queued prompt"));
         assert_eq!(ui.state.prompt.text, "fourth");
         drop(go);
         let requests = peer.finish();
@@ -2882,10 +2931,8 @@ mod tests {
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
         ui.enter("gamma");
         // Without text, `/compact` sends the built-in compaction prompt.
-        assert!(
-            ui.enter("/compact")
-                .contains("compacted: 4 messages removed")
-        );
+        let shown = ui.enter("/compact");
+        assert!(shown.contains("compacted: 4 messages removed"), "{shown:?}");
         ui.enter("delta");
         assert!(ui.enter("/compact keep names").contains("compacted: "));
         ui.enter("epsilon");
@@ -3202,6 +3249,7 @@ mod tests {
         ui.act(Action::Cancel, &mut terminal::tests::quiet())
             .unwrap();
         ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
+        ui.settled();
         assert_eq!(ui.state.prompt.text, "undelivered\nfull text");
         assert!(ui.state.activity.is_none());
         assert!(log(&ui.path).contains(&json!({"type":"edit","messages":[0,1,2]})));
@@ -3463,8 +3511,8 @@ mod tests {
             (logged["name"].as_str(), logged["effort"].as_str()),
             (Some("shared"), Some("low"))
         );
-        assert!(a.follow());
-        shown += &a.shown();
+        // The change the other view made reached this one, and its own came
+        // after the reading of it.
         assert!(shown.contains("effort low"), "{shown}");
         assert!(b.follow());
         assert_eq!(b.name.as_deref(), Some("shared"));
