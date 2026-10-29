@@ -561,6 +561,9 @@ fn configuration(
         }
     };
     cfg.variables = parent.variables.clone();
+    // A child works under the same gate its parent does, and no config edit
+    // can lift one the user did not lift here.
+    cfg.auto = parent.auto;
     Ok(cfg)
 }
 

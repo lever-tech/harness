@@ -233,11 +233,12 @@ impl Serve {
         {
             return Err(Error::new("SessionProfileMismatch"));
         }
-        let cfg = turn::resume(&self.config_path, &path, None, true)?
+        let mut cfg = turn::resume(&self.config_path, &path, None, true)?
             .ok_or(Error::new("UnknownSession"))?;
         if cfg.name != self.cfg.name {
             return Err(Error::new("SessionProfileMismatch"));
         }
+        cfg.auto = self.cfg.auto;
         let view = Arc::new(Mutex::new(View::new(
             cfg,
             &self.config_path,
@@ -706,7 +707,8 @@ impl View {
             let next = Config::load(&self.config_path, Some(&settings.profile))
                 .and_then(|cfg| turn::continued(cfg, settings.effort));
             match next {
-                Ok(next) => {
+                Ok(mut next) => {
+                    next.auto = self.cfg.auto;
                     let notes = [
                         (next.name != self.cfg.name).then(|| format!("profile {}", next.name)),
                         (next.effort != self.cfg.effort).then(|| {
@@ -891,7 +893,8 @@ impl View {
     }
     /// Send from `cfg` from now on. What the model sees is recorded when the
     /// session exists, so the next request carries it.
-    fn adopt(&mut self, cfg: Config) -> Result<()> {
+    fn adopt(&mut self, mut cfg: Config) -> Result<()> {
+        cfg.auto = self.cfg.auto;
         self.follow();
         if self.busy {
             let settings = Settings {

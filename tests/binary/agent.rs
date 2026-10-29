@@ -999,6 +999,36 @@ exit 0
         .next_back();
     assert_eq!(last, Some((json!("ask"), json!(1))));
 }
+/// `--auto` allows what the configured policy denies, and its record names no
+/// rule, so a log tells the bypass from a rule that decided.
+#[test]
+fn auto_allows_what_policy_denies_and_its_record_names_no_rule() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "ran", "touch made")])))),
+        response(&chat(None)),
+    ]);
+    configure(
+        tmp.path(),
+        json!({"version":1,"endpoint":&peer.url,"model":"fixture","allow_http":true,
+            "policy":{"shell":{"touch .*":"deny"}}}),
+    );
+    let output = support::output(
+        lh(tmp.path())
+            .args(turn("config", "./auto", "go"))
+            .arg("--auto"),
+    );
+    support::succeeded(&output);
+    let requests = peer.finish();
+    assert_eq!(tool_result(&requests[1], "ran"), "exit 0");
+    assert!(tmp.path().join("made").exists());
+    let last = (support::records(&tmp.path().join("auto/conversation.jsonl")))
+        .into_iter()
+        .rfind(|record| record["type"] == "policy")
+        .unwrap();
+    assert_eq!(last["decision"], json!("allow"), "{last}");
+    assert!(last.get("rule").is_none(), "{last}");
+}
 /// A launcher belongs to a profile: a file-level one is refused, naming the
 /// field and the file, in `lh run` and in a command that only reads the file.
 #[test]

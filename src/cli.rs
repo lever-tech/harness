@@ -36,17 +36,17 @@ type Handler = fn(&Invocation<'_>, &mut dyn Write) -> Result<u8>;
 const SPECS: &[(&str, &str, Handler)] = &[
     (
         "",
-        "[--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT]",
+        "[--config FILE] [--session ID|DIR] [--prompt TEXT | --prompt-file FILE] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto]",
         tui,
     ),
     (
         "run",
-        "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--json]",
+        "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--json]",
         headless,
     ),
     (
         "serve",
-        "[--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--bind ADDR] [--port N] [--socket PATH] [--origin URL]",
+        "[--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--bind ADDR] [--port N] [--socket PATH] [--origin URL]",
         serve,
     ),
     (
@@ -212,7 +212,8 @@ serve keeps browser entry available: loopback --bind/--port writes a private
 startup-link file: open it in desktop Chrome or Brave; a new tab needs the link.
 Local --bind accepts only 127.0.0.1 or ::1 and owns both; --port 80 is refused.
 It prints only that path, never a credential. Phone entry uses
---socket PATH --origin https://HOST behind authenticated TLS ingress. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nSessions keep their saved command launcher and host directory across config/profile
+--socket PATH --origin https://HOST behind authenticated TLS ingress. --auto on lh,
+run or serve allows every call without consulting policy, including its programs,\nand records no rule; the terminal shows it in the status line. policy check still\nreports the configured policy. Policy rules are regexes that match a\ncall's whole text; the last match wins and a call none matches asks. policy check\nTOOL TEXT says which rule decides (TOOL is shell, mcp, or agent, whose text is the\nchild's profile); mcp tools lists each tool's state per profile.\nSessions keep their saved command launcher and host directory across config/profile
 changes. To edit those fields, finish all work, close its views, edit the session
 source, then reopen it. Session format 10 is required; older logs are not converted.
 Rules are not a sandbox. See USAGE.md."
@@ -726,9 +727,11 @@ fn start(path: &Path, paths: &Paths, invocation: &Invocation<'_>) -> Result<Conf
     }
     Ok(cfg)
 }
-/// The invocation's `--model` and `--effort` over the loaded profile.
+/// The invocation's `--model` and `--effort` over the loaded profile, and
+/// its `--auto`, which no profile or config edit can turn on.
 fn apply(cfg: Result<Config>, invocation: &Invocation<'_>) -> Result<Config> {
     let mut cfg = cfg?;
+    cfg.auto = invocation.has("auto");
     if let Some(model) = invocation.get("model") {
         cfg.profile.model = model.into();
     }
@@ -1214,6 +1217,7 @@ mod tests {
                 (false, one("model", true)),
                 (false, one("effort", true)),
                 (false, one("name", true)),
+                (false, one("auto", false)),
                 (false, one("json", false)),
             ]
         );
@@ -1221,6 +1225,12 @@ mod tests {
         let line = args("run --config x --session ./s --prompt-file - --json");
         let run = parse(&line).unwrap();
         assert!(run.get("prompt-file") == Some("-") && run.has("json"));
+        // `--auto` takes no value and belongs to the three turn commands.
+        let auto = args("run --config x --session ./s --prompt a --auto");
+        assert!(parse(&auto).unwrap().has("auto"));
+        assert!(parse(&args("--auto")).unwrap().has("auto"));
+        assert!(parse(&args("serve --auto")).unwrap().has("auto"));
+        assert!(parse(&args("policy check --auto shell ls")).is_err());
         // `run` names its session like the UI does, with the same grammar.
         let named = args("run --config x --session ./s --prompt a --name parser");
         let named = parse(&named).unwrap();
