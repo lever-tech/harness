@@ -13,12 +13,28 @@
       # build asks for them: they spawn the binary and bind loopback, which
       # the sandbox allows.
       lh = system: doCheck:
-        (pkgsFor system).rustPlatform.buildRustPackage {
+        let
+          pkgs = pkgsFor system;
+          inherit (pkgs) lib;
+        in
+        pkgs.rustPlatform.buildRustPackage {
           pname = "lh";
           version = "0.0.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           inherit doCheck;
+          nativeBuildInputs = [ pkgs.installShellFiles ];
+          # The page `man lh` reads is the one the binary prints, captured
+          # while the build has it, so nothing in the tree is a second copy of
+          # it. A build that cannot run its own binary, a cross build, installs
+          # no page rather than a stale one.
+          postInstall = lib.optionalString
+            (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform)
+            ''
+              $out/bin/lh --man > lh.1
+              test -s lh.1
+              installManPage lh.1
+            '';
           meta.mainProgram = "lh";
           __darwinAllowLocalNetworking = true;
         };

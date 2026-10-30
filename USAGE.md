@@ -1,9 +1,10 @@
 # Usage
 
 Current CLI and operational reference. Run `lh --help` for invocation syntax,
-`/help` in either UI for its command grammar, and `lh config show` for the
-effective configuration. See the [default config](src/config.yaml) for field
-comments.
+`lh --man` for that and the config manual as a man page (`man lh` once
+installed), `/help` in either UI for its command grammar, `lh config help` for
+every config field and what it accepts, and `lh config show` for the effective
+configuration.
 
 ## Quick start
 
@@ -612,10 +613,12 @@ local stdio bridge.
 ## Configuration
 
 YAML, where `#` starts a comment. Each field comes from the profile, else
-the file, else the [default config](src/config.yaml), which explains its
-fields. `lh config show` prints what applies and where each value comes from,
-naming the file that set it. `--profile` picks a profile, else `default`, else
-the only one not hidden.
+the file, else the built-in default. `lh config help` is the manual: every
+field, what it accepts, the layer that may set it, and the blocks a field
+takes. `lh config default` prints the [built-in file](src/config.yaml)
+without writing it, and `lh config show` prints what applies and where each
+value comes from, naming the file that set it. `--profile` picks a profile,
+else `default`, else the only one not hidden.
 
 A setting shared by several profiles is written once: `&name` marks a block,
 `*name` reuses it whole, and `<<: *name` adds fields to a copy of it. Files
@@ -630,24 +633,8 @@ at its line. A policy rule's key is an implicit key, which YAML reads only up
 to 1024 characters; a longer regex is written in the explicit form, `? key`
 then `: allow` on the next line.
 
-| Field | Meaning |
-| --- | --- |
-| `endpoint`, `model` | Required, per profile |
-| `wire` | `chat_completions` (default), `openai_responses`, `anthropic_messages` |
-| `api_key_command` | Command that prints the key |
-| `max_tokens`, `reasoning_effort` | Output cap; effort, `none` to `max` |
-| `cost` | USD per million tokens, for the cost shown: two decimals, or as many as the first significant digit needs, so a spent fraction never reads as zero; without these rates the status line and a turn's end show no price |
-| `context_tokens`, `compact_threshold` | Context window; when to compact, and what the status line measures against |
-| `policy` | Rules for each tool call (see below) |
-| `environment` | Launcher a session's commands run through; a profile's own, never the file's; default `["bash", "-c"]`, found on `PATH` |
-| `media` | File types the model may read with `view`, such as `image/png` |
-| `agents`, `mcp` | Profiles it may start; MCP servers it may use |
-| `rules`, `compact`, `resume`, `tool_descriptions` | Files that replace a built-in prompt; `rules` is a profile's own, never the file's |
-| `snippets` | Where Tab finds `$name` |
-| `allow_http`, `ca_file`, `proxy_env` | Network: plain HTTP beyond loopback, CA roots, proxies |
-| `extra_body` | Fields merged into each request |
-| `tracing` | Additional local execution metadata; off by default, nothing uploaded |
-| `colors` | Four UI colors; `accent` may be a list a session picks from; `NO_COLOR` turns them off |
+What follows is how the fields behave together. Each one's accepted values
+and layer are in the manual.
 
 `accent` takes one color or a list of them. With a list, each session picks
 one color by its session id and keeps it, in every view and every rerun, so

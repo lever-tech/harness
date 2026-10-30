@@ -1,7 +1,8 @@
-# lh configuration: YAML, where # starts a comment. USAGE.md lists the main
-# fields under "Configuration". A field this file leaves out takes the value
-# lh has built in, which is this file as `lh init` wrote it; `lh config show`
-# prints what applies and where each value comes from.
+# lh configuration: YAML, where # starts a comment. `lh config help` is the
+# manual: every field, what it accepts, and where it may be set. A field this
+# file leaves out takes the value lh has built in, which is this file as
+# `lh init` wrote it; `lh config show` prints what applies and where each
+# value comes from.
 # A file may take settings from others: include: [shared.yaml] applies each
 # listed file beneath this one, later ones over earlier ones, every path
 # relative to the file that names it. Only this file includes, one level, so

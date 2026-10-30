@@ -16,6 +16,7 @@ use crate::{
     wire::{CacheTtl, Effort, Native, Wire},
     yaml,
 };
+use lh_fields::Fields;
 use serde::{
     Deserialize, Serialize,
     de::{self, Unexpected, Visitor},
@@ -32,6 +33,9 @@ const LIMIT: usize = 1024 * 1024;
 /// The configuration built in: every field a file leaves out comes from it,
 /// and `lh init` writes it.
 pub const DEFAULT: &str = include_str!("config.yaml");
+/// The prose of the manual `lh config help` prints, with `{{fields}}` where
+/// the field reference goes: that part is built from the fields themselves.
+pub const MANUAL: &str = include_str!("config.md");
 /// The built-in prompts, each of which a field may replace: unset, the one
 /// built in applies, so a new version's prompts reach every config that
 /// left them alone.
@@ -161,133 +165,309 @@ impl<'de> Deserialize<'de> for Accent {
     }
 }
 
-/// One layer of settings as a file writes it: the built-in default, the
-/// file, or one of its profiles. Each field it sets replaces the whole field
-/// of the layer under it; `over` stacks them.
-macro_rules! layer {
-    ($($(#[$doc:meta])* $field:ident: $type:ty,)*) => {
-        #[derive(Clone, Default, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct Layer {
-            $($(#[$doc])* pub $field: Option<$type>,)*
-        }
-        impl Layer {
-            /// Every field, in the order `lh config show` prints them.
-            const FIELDS: &[&str] = &[$(stringify!($field)),*];
-            /// This layer over `under`: a field set here wins whole.
-            fn over(self, under: Self) -> Self {
-                Self {
-                    $($field: self.$field.or(under.$field),)*
-                }
-            }
-            /// Whether this layer sets `field`.
-            fn sets(&self, field: &str) -> bool {
-                match field {
-                    $(stringify!($field) => self.$field.is_some(),)*
-                    _ => false,
-                }
-            }
-        }
-    };
-}
-layer! {
-    /// Profile used when no `--profile` is given; required when there is
-    /// more than one profile. The file's own.
-    default: String,
-    /// The file's own: the default's are only examples `lh init` writes.
-    profiles: BTreeMap<String, Layer>,
-    /// Files this one takes settings from, applied beneath it. The file's
-    /// own, and one level: a file it includes cannot include.
-    include: Vec<PathBuf>,
-    endpoint: String,
-    model: String,
-    wire: Wire,
-    /// A shell command that prints the API key, run once per turn.
-    api_key_command: String,
-    /// Output cap. The provider is the authority on its own ceiling and
-    /// names it in a 400, so only zero and values past `u32` fail here.
-    /// Claude requires one.
-    max_tokens: Int<1, { u32::MAX }>,
-    /// How long Claude keeps the cached prompt; only on its wire.
-    cache_ttl: CacheTtl,
-    reasoning_effort: Effort,
-    /// Allowlist of efforts this model accepts, in picker order.
-    reasoning_efforts: Vec<Effort>,
-    /// Local rates for a cost estimate when the provider reports none.
-    cost: Cost,
-    /// Context window, the source of the default `compact_threshold`;
-    /// the status line shows the last response's tokens against that
-    /// threshold, which is the number the user acts on.
-    context_tokens: Int<1, 1_000_000_000>,
-    /// Compact mid-turn, after a batch, once the last response's tokens
-    /// reach this, which the status line shows too; unset, four fifths of
-    /// what the window leaves beside `max_tokens`.
-    compact_threshold: Int<1, 1_000_000_000>,
-    /// Bytes of each command's output the model reads, from its start and
-    /// end; the output file keeps all of it.
-    command_output_bytes: Int<1024, 1_048_576>,
-    /// Types of file the model takes. With any, `shell` offers `view`.
-    media: Vec<Kind>,
-    /// The MCP servers and tools the model may use; none when unset.
-    mcp: Vec<McpEntry>,
-    /// The profiles this one may start as children; none when unset.
-    agents: Vec<String>,
-    /// Children of this profile that may run at once.
-    max_running_agents: Int<1, 64>,
-    /// Left out of what lh lists and picks on its own; naming it still
-    /// works. A profile's own.
-    hidden: bool,
-    extra_body: Map<String, Value>,
-    /// The rules, which are the system message: these files, joined byte
-    /// for byte, in place of the one built in. A profile's own, never the
-    /// file's.
-    rules: Vec<PathBuf>,
-    /// The compaction prompt, and the one after a mid-turn compaction.
-    compact: Vec<PathBuf>,
-    resume: Vec<PathBuf>,
-    tool_descriptions: ToolDescriptions,
-    /// Dirs and files a `$name` in the prompt reads on Tab.
-    snippets: Vec<PathBuf>,
-    /// MCP servers a profile's `mcp` may name, by name. The file's own.
-    mcp_servers: BTreeMap<ServerName, McpServer>,
+/// One layer of settings as a file writes it: the built-in default, the file,
+/// or one of its profiles. Each field it sets replaces the whole field of the
+/// layer under it; `over` stacks them. Every field is optional, so a layer
+/// names only what it sets, and each field's doc comment is its row in
+/// `lh config help`, with what its type takes.
+#[derive(Clone, Default, Deserialize, Fields)]
+#[serde(deny_unknown_fields)]
+pub struct Layer {
+    /// The profile used when no `--profile` is given; required once more than
+    /// one is offered. The file's own.
+    pub default: Option<String>,
+    /// Each profile is a provider and a model, and may set any field the
+    /// reference marks both or profile, never one it marks file. The file's
+    /// own.
+    pub profiles: Option<BTreeMap<String, Layer>>,
+    /// Files applied beneath this one, later over earlier, each path relative
+    /// to the file that names it. One level: an included file cannot include.
+    /// A setting an included file makes can be overridden, never removed.
+    pub include: Option<Vec<PathBuf>>,
+    /// Left out of what lh lists and picks on its own; naming it still works.
+    pub hidden: Option<bool>,
+    /// A URL: where requests go, required. Plain http is refused to any host
+    /// but a loopback one unless `allow_http`, as is anything a URL would have
+    /// to escape.
+    pub endpoint: Option<String>,
+    /// The model's id at the provider; required, 1 to 256 bytes.
+    pub model: Option<String>,
+    /// The request and reply format; default `chat_completions`.
+    pub wire: Option<Wire>,
+    /// A shell command that prints the key, at most 4096 bytes. It runs once
+    /// per turn, in the config's directory, outside the launcher. Left out
+    /// for a server that wants no key.
+    pub api_key_command: Option<String>,
+    /// Output cap; required on `anthropic_messages`. The provider is the
+    /// authority on its own smaller ceiling, and names it in a 400.
+    pub max_tokens: Option<Int<1, { u32::MAX }>>,
+    /// How long Claude keeps the cached prompt; default `1h`. Only on
+    /// `anthropic_messages`, and refused on any other wire.
+    pub cache_ttl: Option<CacheTtl>,
+    /// The effort sent to the provider; `default` leaves the parameter out.
+    /// Claude takes no `none` or `minimal`.
+    pub reasoning_effort: Option<Effort>,
+    /// The efforts this model accepts, in picker order: at most eight, no
+    /// repeats, and it must hold `reasoning_effort`. None offers no effort
+    /// setting.
+    pub reasoning_efforts: Option<Vec<Effort>>,
+    /// Fields merged into each request body, at most 4096 bytes of JSON. A key
+    /// that names a field the wire owns is refused.
+    pub extra_body: Option<Map<String, Value>>,
+    /// Further attempts per model call; default 4. Retries and continuations
+    /// after a broken stream share this budget.
+    pub retry_max: Option<Int<0, 16>>,
+    /// The longest silence allowed while waiting for a response or its next
+    /// chunk, in seconds; default 120.
+    pub idle_timeout_s: Option<Int<1, 600>>,
+    /// USD per million tokens, for the price a turn shows. Without the rates
+    /// there is no price, and it is never a bill; see Cost below.
+    pub cost: Option<Cost>,
+    /// The model's window. The source of the default `compact_threshold`,
+    /// which the status line measures the last response's tokens against.
+    pub context_tokens: Option<Int<1, 1_000_000_000>>,
+    /// Compact mid-turn, after a batch, once the last response's tokens reach
+    /// this.
+    pub compact_threshold: Option<Int<1, 1_000_000_000>>,
+    /// Bytes of each command's output the model reads, from its start and its
+    /// end; default 32768. The output file keeps all of it.
+    pub command_output_bytes: Option<Int<1024, 1_048_576>>,
+    /// Types of file the model takes with `view`; no repeats. With any, the
+    /// `shell` tool offers `view`.
+    pub media: Option<Vec<Kind>>,
+    /// The MCP tools the model may use. `SERVER` alone is every tool of it;
+    /// `PATTERN` is a tool name or a start ending in `*`, and `*` alone is
+    /// every tool.
+    pub mcp: Option<Vec<McpEntry>>,
+    /// The servers `mcp` may name, and how to start each. The file's own; see
+    /// MCP servers below.
+    pub mcp_servers: Option<BTreeMap<ServerName, McpServer>>,
+    /// The profiles this one may start as children with the `agent` tool.
+    pub agents: Option<Vec<String>>,
+    /// Children that may run at once; default 4.
+    pub max_running_agents: Option<Int<1, 64>>,
+    /// The system message: these files, joined byte for byte, in place of the
+    /// one built in. A model writes its own, so a file cannot set this.
+    pub rules: Option<Vec<PathBuf>>,
+    /// The compaction prompt, and the prompt after a mid-turn compaction.
+    pub compact: Option<Vec<PathBuf>>,
+    /// The prompt that resumes a conversation.
+    pub resume: Option<Vec<PathBuf>>,
+    /// Each tool's description, in place of the one built in; lh adds the
+    /// facts it knows, such as limits.
+    pub tool_descriptions: Option<ToolDescriptions>,
+    /// Where Tab finds a `$name`: the first match under these entries gives a
+    /// file's text, or what it prints if the file is executable.
+    pub snippets: Option<Vec<PathBuf>>,
     /// For each tool, regexes that match a call's whole text and what each
-    /// does: allow, ask, deny, or a program that decides. The last match
-    /// wins; a call none matches asks.
-    policy: Policy,
-    /// A profile's launcher: a program and its first arguments, and the
-    /// command last. A session keeps the launcher it saved, which
-    /// `/environment` edits.
-    environment: Argv,
-    ca_file: PathBuf,
-    /// Plain HTTP to any host, keys included; to a loopback host it is
-    /// always allowed.
-    allow_http: bool,
-    proxy_env: bool,
-    /// Longest silence allowed while waiting for a response or its next
-    /// chunk, in seconds.
-    idle_timeout_s: Int<1, 600>,
-    /// Default time limit for a shell call, in seconds.
-    command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
-    /// Each call shows the model's one-sentence description. Off shows the
-    /// command itself and drops the field from the tool schema.
-    command_descriptions: bool,
-    /// The UI rings the bell and posts a desktop notification: for an
-    /// approval that waits, and for a turn that ends.
-    notify: bool,
-    /// Record additional local execution metadata for later analysis.
-    /// Disabled by default. Nothing is uploaded.
-    tracing: bool,
-    /// Further attempts per model call after the first. Retries and
-    /// continuations after a broken stream share this budget.
-    retry_max: Int<0, 16>,
-    colors: Colors,
-    /// Each key's actions, in the order they are tried; a key listed here
-    /// replaces its built-in actions, and `[]` leaves it unbound.
-    keys: BTreeMap<String, Chain>,
-    /// Other names for the `/` commands: each alias, and the command it
-    /// runs. The file's own, so every profile reads the same words.
-    commands: BTreeMap<String, String>,
+    /// does; see Policy below. A profile's replaces the file's whole, and the
+    /// file's replaces the default's, which allows every `agent` call.
+    pub policy: Option<Policy>,
+    /// The launcher a profile's commands run through: the program, then its
+    /// arguments, with the command appended last. A session keeps the launcher
+    /// it saved, which `/environment` edits.
+    pub environment: Option<Argv>,
+    /// Allow plain HTTP to any host, keys included; a loopback host needs no
+    /// setting.
+    pub allow_http: Option<bool>,
+    /// CA roots to trust, in place of the system's.
+    pub ca_file: Option<PathBuf>,
+    /// Take `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` from the
+    /// environment; off by default.
+    pub proxy_env: Option<bool>,
+    /// The default time limit for a shell call, in seconds; default 60.
+    pub command_timeout_s: Option<Int<1, { crate::conversation::TIMEOUT_LIMIT }>>,
+    /// Each call shows the model's one-sentence description of it; off shows
+    /// the command itself and drops the field from the tool schema.
+    pub command_descriptions: Option<bool>,
+    /// Ring the bell and post a desktop notification: for an approval that
+    /// waits, and for a turn that ends.
+    pub notify: Option<bool>,
+    /// Record additional local execution metadata for later analysis; nothing
+    /// is uploaded.
+    pub tracing: Option<bool>,
+    /// The UI's four colors; see Colors below.
+    pub colors: Option<Colors>,
+    /// Each key's actions, in the order they are tried. The file's own; see
+    /// Keys below.
+    pub keys: Option<BTreeMap<String, Chain>>,
+    /// Other names for the `/` commands. The file's own, so every profile
+    /// reads the same words; see Slash commands below.
+    pub commands: Option<BTreeMap<String, String>>,
 }
+
+/// What a field of this type takes, in the manual's words: the type says it,
+/// so no field says it twice.
+pub trait Accepts {
+    fn accepts() -> String;
+}
+/// The types whose phrase is fixed: one literal each, in the order the manual
+/// prints them.
+macro_rules! takes {
+    ($($type:ty => $words:literal),* $(,)?) => {$(
+        impl Accepts for $type {
+            fn accepts() -> String {
+                $words.to_owned()
+            }
+        }
+    )*};
+}
+takes! {
+    bool => "true or false",
+    String => "text",
+    PathBuf => "PATH",
+    Vec<Effort> => "[EFFORT...]",
+    Vec<PathBuf> => "[PATH...]",
+    Vec<String> => "[NAME...]",
+    Vec<McpEntry> => "[SERVER or SERVER PATTERN...]",
+    Map<String, Value> => "a map of JSON",
+    BTreeMap<String, Layer> => "NAME to a profile",
+    BTreeMap<String, Chain> => "KEY to actions",
+    BTreeMap<String, String> => "ALIAS to COMMAND",
+    BTreeMap<ServerName, McpServer> => "NAME to a server",
+    Colors => "a [color block](#colors)",
+    Cost => "a [cost block](#cost)",
+    Policy => "a map of `shell`, `mcp`, `agent` to [rules](#policy)",
+    ToolDescriptions => "a map of `shell`, `mcp`, `agent` to FILE",
+    Argv => "[PROGRAM, ARG...]",
+}
+/// An optional field takes what its type takes: left out is no value.
+impl<T: Accepts> Accepts for Option<T> {
+    fn accepts() -> String {
+        T::accepts()
+    }
+}
+/// A number's own bounds, which the type carries.
+impl<const MIN: u32, const MAX: u32> Accepts for Int<MIN, MAX> {
+    fn accepts() -> String {
+        format!("{MIN} to {MAX}")
+    }
+}
+/// A closed set names itself, so a rename reaches the manual.
+impl Accepts for Wire {
+    fn accepts() -> String {
+        either(&spelled(&Wire::ALL))
+    }
+}
+impl Accepts for Effort {
+    fn accepts() -> String {
+        either(&spelled(&Effort::ALL))
+    }
+}
+impl Accepts for CacheTtl {
+    fn accepts() -> String {
+        either(&spelled(&[CacheTtl::FiveMinutes, CacheTtl::OneHour]))
+    }
+}
+impl Accepts for Vec<Kind> {
+    fn accepts() -> String {
+        format!("[{}]", either(&spelled(&crate::media::KINDS)))
+    }
+}
+/// A closed set's names, in the order given, spelled as the file writes them:
+/// the serde name each type already answers to.
+fn spelled<T: Serialize>(all: &[T]) -> Vec<String> {
+    (all.iter())
+        .filter_map(|value| match serde_json::to_value(value) {
+            Ok(Value::String(name)) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+/// A choice as the manual lists it: `a or b`.
+fn either(names: &[String]) -> String {
+    (names.iter())
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// One field as the manual prints it: its name, what its type takes, and its
+/// doc comment.
+pub struct Field {
+    pub name: &'static str,
+    /// What the type takes, which the derive reads off the field's type.
+    pub accepts: fn() -> String,
+    doc: &'static str,
+}
+impl Field {
+    /// Its doc comments as one line, which the manual prints as its row, and a
+    /// test holds to a table cell.
+    fn doc(&self) -> &'static str {
+        self.doc.trim()
+    }
+}
+
+/// The field reference: one row per field, in the order the struct writes
+/// them, so a field's doc comment is its row.
+fn reference() -> String {
+    let mut out =
+        String::from("| Field | Takes | Set in | What it does |\n| --- | --- | --- | --- |\n");
+    for field in Layer::FIELDS {
+        out += &format!(
+            "| `{}` | {} | {} | {} |\n",
+            field.name,
+            (field.accepts)(),
+            scope(field.name),
+            field.doc()
+        );
+    }
+    out
+}
+
+/// The layer a field may be set in, as the reference says it.
+fn scope(name: &str) -> &'static str {
+    if FILE_ONLY.contains(&name) {
+        "file"
+    } else if PROFILE_ONLY.contains(&name) {
+        "profile"
+    } else {
+        "both"
+    }
+}
+
+/// The manual `lh config help` prints: the prose in `config.md`, with the field
+/// reference built from the fields themselves at the line that says
+/// `{{fields}}`.
+pub fn manual() -> String {
+    MANUAL.replace("{{fields}}", &reference())
+}
+
+/// The same manual as a page `man` prints: the prose with the macros it reads,
+/// and the field reference as one tagged entry per field, since a page has no
+/// room for a table.
+pub fn man() -> String {
+    let (before, after) = MANUAL
+        .split_once("{{fields}}")
+        .expect("the manual marks where the fields go");
+    format!(
+        "{}{}{}",
+        crate::roff::prose(before),
+        reference_man(),
+        crate::roff::prose(after)
+    )
+}
+
+/// The field reference as a page reads it: the field's name on its own line,
+/// what its type takes and the layer that may set it under it, then its doc
+/// comment, indented two columns in.
+///
+/// Two columns is one fewer than the shortest name, so a name never shares its
+/// line with the phrase, and every entry reads the same.
+fn reference_man() -> String {
+    let mut out = String::new();
+    for field in Layer::FIELDS {
+        out += &format!(
+            ".IP \"\\fB{}\\fP\" 2\n.I {} \\(en {}\n.br\n{}\n",
+            crate::roff::text(field.name),
+            crate::roff::inline(&(field.accepts)()),
+            scope(field.name),
+            crate::roff::inline(field.doc()),
+        );
+    }
+    out
+}
+
 /// Fields only the file itself may set, never a profile.
 const FILE_ONLY: [&str; 6] = [
     "default",
@@ -297,6 +477,9 @@ const FILE_ONLY: [&str; 6] = [
     "keys",
     "commands",
 ];
+/// Fields only a profile may set, never the file: `hidden` where a document is
+/// read, the other two in the merge.
+const PROFILE_ONLY: [&str; 3] = ["hidden", "rules", "environment"];
 /// A key's actions: one name, or a list of them.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -852,15 +1035,11 @@ impl Config {
         if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
             return Err(Error::new("InvalidConfig").field(field));
         }
-        // Rules belong to a profile: a file-level list would be a default no
-        // model wrote, so a model never inherits another's.
-        if file.rules.is_some() {
-            return Err(Error::new("InvalidConfig").field("rules"));
-        }
-        // A launcher belongs to a profile: a file-level one would start a
-        // session through a program no profile named.
-        if file.environment.is_some() {
-            return Err(Error::new("InvalidConfig").field("environment"));
+        // Rules and a launcher belong to a profile: a file-level list would be
+        // a default no model wrote, and a file-level launcher a program no
+        // profile named.
+        if let Some(field) = PROFILE_ONLY.into_iter().find(|field| file.sets(field)) {
+            return Err(Error::new("InvalidConfig").field(field));
         }
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
@@ -967,11 +1146,12 @@ impl Config {
         );
         for field in Layer::FIELDS
             .iter()
-            .filter(|field| !matches!(**field, "profiles" | "include"))
+            .filter(|field| !matches!(field.name, "profiles" | "include"))
         {
+            let name = field.name;
             let mut found = None;
             if let Some(profile) = selected
-                && let Some(value) = profile.get(*field).filter(|value| !value.is_null())
+                && let Some(value) = profile.get(name).filter(|value| !value.is_null())
             {
                 found = Some((value, "profile".to_owned()));
             }
@@ -979,7 +1159,7 @@ impl Config {
                 // The file's own setting, else the last include that sets it.
                 let own = parsed.len() - 1;
                 for (index, (document, value)) in parsed.iter().enumerate().rev() {
-                    if let Some(set) = value.get(*field).filter(|value| !value.is_null()) {
+                    if let Some(set) = value.get(name).filter(|value| !value.is_null()) {
                         let source = match index == own {
                             true => "file".to_owned(),
                             false => crate::error::home(&document.path),
@@ -990,18 +1170,18 @@ impl Config {
                 }
             }
             if found.is_none()
-                && !FILE_ONLY.contains(field)
-                && let Some(value) = default.get(*field).filter(|value| !value.is_null())
+                && !FILE_ONLY.contains(&name)
+                && let Some(value) = default.get(name).filter(|value| !value.is_null())
             {
                 found = Some((value, "default".to_owned()));
             }
             if let Some((value, source)) = found {
                 // Rules print in the order lh read them, which a map sorts.
-                let value = match *field {
+                let value = match name {
                     "policy" => cfg.file.policy.json(),
                     _ => yaml::flow(value),
                 };
-                out += &format!("  {field:?}: {value}, // {source}\n");
+                out += &format!("  {name:?}: {value}, // {source}\n");
             }
         }
         out += "}\n";
@@ -2859,5 +3039,80 @@ profiles:
                 .facts()
                 .contains(&crate::error::Fact::Os(libc::ENOENT))
         );
+    }
+    /// The page says each field as an entry of its own: its name, what its type
+    /// takes, the layer that may set it, and its doc comment.
+    #[test]
+    fn the_page_says_every_field_and_what_it_takes() {
+        let page = man();
+        assert!(!page.contains("{{fields}}"), "the marker is not replaced");
+        assert!(
+            page.contains(".SH \"FIELDS\"\n"),
+            "the manual's own heading"
+        );
+        for field in Layer::FIELDS {
+            let entry = format!(
+                ".IP \"\\fB{}\\fP\" 2\n.I {} \\(en {}\n.br\n",
+                field.name,
+                crate::roff::inline(&(field.accepts)()),
+                scope(field.name)
+            );
+            assert!(page.contains(&entry), "{}: {entry}", field.name);
+            // Two columns is one fewer than the shortest name, so no name ever
+            // shares its line with the phrase under it.
+            assert!(
+                field.name.len() > 2,
+                "{} is too narrow for the indent",
+                field.name
+            );
+        }
+        assert!(!page.contains("| ---"), "a table is not a page");
+    }
+
+    /// The manual is built from the fields: each row is a field's own doc
+    /// comment, and what it takes is its type's, so a field added to `Layer`
+    /// reaches the manual without a second text to edit.
+    #[test]
+    fn the_manual_is_built_from_the_fields_themselves() {
+        let manual = manual();
+        assert_eq!(MANUAL.matches("{{fields}}").count(), 1);
+        assert!(!manual.contains("{{fields}}"), "the marker is not replaced");
+        let mut files: Vec<&str> = Vec::new();
+        for field in Layer::FIELDS {
+            let text = field.doc();
+            let takes = (field.accepts)();
+            let row = format!(
+                "| `{}` | {takes} | {} | {text} |",
+                field.name,
+                scope(field.name)
+            );
+            assert!(manual.contains(&row), "{row}");
+            assert!(!takes.is_empty(), "{} takes nothing", field.name);
+            assert!(!text.is_empty(), "{} has no doc comment", field.name);
+            let clean = !text.contains(['|', '"', '\\', '\n']);
+            assert!(clean, "{}: {text}", field.name);
+            if scope(field.name) == "file" {
+                files.push(field.name);
+            }
+        }
+        // The layer the reference names is the one the loader enforces.
+        assert_eq!(files, FILE_ONLY.to_vec(), "the file's own fields agree");
+        // Every name a field takes comes from the type that reads it.
+        let name = |value: Value| value.as_str().expect("a name a file writes").to_owned();
+        let mut values: Vec<String> = (Wire::ALL.into_iter())
+            .map(|wire| name(json!(wire)))
+            .collect();
+        values.extend((Effort::ALL.iter()).map(|effort| name(json!(effort))));
+        values.extend(
+            [CacheTtl::FiveMinutes, CacheTtl::OneHour]
+                .into_iter()
+                .map(|ttl| name(json!(ttl))),
+        );
+        values.extend((crate::media::KINDS.iter()).map(|kind| name(json!(kind))));
+        values.extend((crate::keys::NAMES.iter()).map(|(action, _)| (*action).to_owned()));
+        for value in values {
+            let quoted = format!("`{value}`");
+            assert!(manual.contains(&quoted), "{quoted} is not in the manual");
+        }
     }
 }

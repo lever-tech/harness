@@ -18,6 +18,9 @@ pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSI
 // Text checks and escaping.
 pub mod text;
 
+// The manual as a page, for `man`.
+pub mod roff;
+
 // Error names, never secrets.
 pub mod error;
 

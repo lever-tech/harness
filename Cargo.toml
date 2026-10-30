@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lh-core", "crates/lh-wasm"]
+members = ["crates/lh-core", "crates/lh-fields", "crates/lh-wasm"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -42,6 +42,7 @@ serde_yaml = "0.9.34"
 termion = "4"
 unicode-width = { workspace = true }
 lh-core = { path = "crates/lh-core" }
+lh-fields = { path = "crates/lh-fields" }
 
 [profile.release]
 lto = "thin"

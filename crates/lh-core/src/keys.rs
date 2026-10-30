@@ -212,7 +212,8 @@ pub enum Bound {
     SessionNext,
 }
 
-const NAMES: &[(&str, Bound)] = &[
+/// Every action, by the name a config writes. `lh config help` lists them.
+pub const NAMES: &[(&str, Bound)] = &[
     ("list.close", Bound::ListClose),
     ("list.up", Bound::ListUp),
     ("list.down", Bound::ListDown),
