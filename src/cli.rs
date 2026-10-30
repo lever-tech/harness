@@ -12,6 +12,7 @@ use crate::{
     output,
     policy::{Action, Rules, Verdict},
     record::Failure,
+    roff,
     session::{self, Attempt, Outcome, PolicyRecord, Record},
     text,
     turn::{self, Event, Task},
@@ -89,6 +90,18 @@ const SPECS: &[(&str, &str, &str, Handler)] = &[
         "[--config FILE] [--profile NAME]",
         "print the config that applies",
         show,
+    ),
+    (
+        "config help",
+        "",
+        "print the manual: every config field and what it accepts",
+        manual,
+    ),
+    (
+        "config default",
+        "",
+        "print the built-in config `lh init` writes",
+        default_config,
     ),
 ];
 /// The groups of a usage line: whether one option is required, and each
@@ -252,14 +265,32 @@ const NOTES: &[&str] = &[
 /// The row above the commands, and the row that says where the rest of the
 /// reference is: both wrapped with the prose they are.
 const TITLE: &str = "lh — lever harness: streaming inference, rule-checked commands, private logs";
-const DETAILS: &str =
-    "The config, the policy, sessions, and the browser and phone entry are in USAGE.md.";
+const DETAILS: &str = "lh config help covers every config field. The policy, \
+     sessions, and the browser and phone entry are in USAGE.md.";
+/// The flags that are not commands: what each does, as the help text and the
+/// page both list it.
+const FLAGS: &[(&str, &str)] = &[
+    ("lh --help", "print this text"),
+    ("lh --version", "print the program's name"),
+    ("lh --man", "print this manual as a man page"),
+];
 /// The column the help text wraps at, and what sets its rows apart: a
 /// command's usage continues under its own words, what it does under those,
 /// and a note's continuation under its text.
 const HELP_WIDTH: usize = 78;
 const DESCRIPTION_INDENT: &str = "    ";
 const NOTE_INDENT: &str = "  ";
+
+/// The words a command's row opens with: its own, then a space before the
+/// usage when it has one, so a command with no options ends its words.
+fn row_lead(words: &str, usage: &str) -> String {
+    let space = if words.is_empty() || usage.is_empty() {
+        ""
+    } else {
+        " "
+    };
+    format!("  lh {words}{space}")
+}
 
 /// What `--help` prints: every command with its usage line, which is also the
 /// grammar, a one-line description of each, and the notes a reader needs first.
@@ -269,10 +300,9 @@ fn help(out: &mut dyn Write) -> Result<()> {
     }
     writeln!(out, "\ncommands:")?;
     for (words, usage, what, _) in SPECS {
-        let space = if words.is_empty() { "" } else { " " };
         // The usage line is the grammar and stays whole: it breaks at its
         // spaces, and what follows lines up under it.
-        let lead = format!("  lh {words}{space}");
+        let lead = row_lead(words, usage);
         let hang = " ".repeat(lead.len());
         let room = HELP_WIDTH.saturating_sub(lead.len()).max(COMPACT);
         for (index, row) in wrap(usage, room).into_iter().enumerate() {
@@ -286,10 +316,7 @@ fn help(out: &mut dyn Write) -> Result<()> {
             writeln!(out, "{DESCRIPTION_INDENT}{row}")?;
         }
     }
-    for (usage, what) in [
-        ("lh --help", "print this text"),
-        ("lh --version", "print the program's name"),
-    ] {
+    for (usage, what) in FLAGS {
         writeln!(out, "  {usage}")?;
         writeln!(out, "{DESCRIPTION_INDENT}{what}")?;
     }
@@ -310,6 +337,50 @@ fn help(out: &mut dyn Write) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+/// What `--man` prints: one page, the one `man lh` shows, with the commands,
+/// the notes they need, and the config manual below them. Its prose is never
+/// wrapped here: a page wraps for the width whoever reads it has.
+fn man_page(out: &mut dyn Write) -> Result<()> {
+    writeln!(out, ".TH LH 1")?;
+    writeln!(out, ".SH NAME")?;
+    writeln!(out, "{}", TITLE.replacen(" — ", " \\- ", 1))?;
+    writeln!(out, ".SH SYNOPSIS")?;
+    writeln!(out, ".B lh")?;
+    writeln!(out, ".RI [ command ]")?;
+    writeln!(out, ".RI [ options ]")?;
+    writeln!(out, ".SH COMMANDS")?;
+    for (words, usage, what, _) in SPECS {
+        let words = match words.is_empty() {
+            true => "lh".to_owned(),
+            false => format!("lh {words}"),
+        };
+        entry(out, &words, usage, what)?;
+    }
+    for (usage, what) in FLAGS {
+        entry(out, usage, "", what)?;
+    }
+    writeln!(out, ".SH NOTES")?;
+    for note in NOTES {
+        writeln!(out, ".IP \\[bu] 2")?;
+        writeln!(out, "{}", roff::inline(note))?;
+    }
+    out.write_all(config::man().as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+/// One command or flag as a page entry: its words on the tag line, the usage
+/// it takes, then what it does.
+fn entry(out: &mut dyn Write, words: &str, usage: &str, what: &str) -> Result<()> {
+    writeln!(out, ".TP")?;
+    writeln!(out, ".B \"{}\"", roff::text(words))?;
+    if !usage.is_empty() {
+        writeln!(out, "{}", roff::text(usage))?;
+        writeln!(out, ".br")?;
+    }
+    writeln!(out, "{}", roff::inline(what))?;
+    Ok(())
+}
+
 /// The narrowest a help row of prose gets, however narrow the screen the text
 /// is read on: the text wraps for the reader, never for the writer.
 const COMPACT: usize = 20;
@@ -405,6 +476,7 @@ pub fn main() -> u8 {
         let mut out = output::Stdout::new()?;
         match args.as_slice() {
             [arg] if arg == "--help" => help(&mut out).map(|()| 0),
+            [arg] if arg == "--man" => man_page(&mut out).map(|()| 0),
             [arg] if arg == "--version" => {
                 writeln!(out, "{}", crate::NAME)?;
                 Ok(0)
@@ -1309,6 +1381,22 @@ fn show(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     Ok(0)
 }
 
+/// `config help`: the manual for the file, from the binary itself, so a
+/// reader needs neither the repository nor the source.
+fn manual(_invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    out.write_all(config::manual().as_bytes())?;
+    out.flush()?;
+    Ok(0)
+}
+
+/// `config default`: the built-in file, comments included, without writing
+/// anything.
+fn default_config(_invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
+    out.write_all(config::DEFAULT.as_bytes())?;
+    out.flush()?;
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1367,14 +1455,51 @@ mod tests {
         );
     }
 
+    /// The page is the one `man lh` shows: a name, a synopsis, every command
+    /// with the usage it takes, the notes, and the config manual under them.
+    /// A page has no table anywhere, and no prose wrapped by the writer.
+    #[test]
+    fn the_man_page_holds_every_command_and_every_field() {
+        let mut out = Vec::new();
+        man_page(&mut out).unwrap();
+        let page = String::from_utf8(out).unwrap();
+        assert!(page.starts_with(".TH LH 1\n"), "{page}");
+        for section in [".SH NAME", ".SH SYNOPSIS", ".SH COMMANDS", ".SH NOTES"] {
+            assert!(page.contains(&format!("{section}\n")), "{section}");
+        }
+        for (words, _, what, _) in SPECS {
+            let words = match words.is_empty() {
+                true => "lh".to_owned(),
+                false => format!("lh {words}"),
+            };
+            let words = roff::text(&words);
+            assert!(page.contains(&format!(".B \"{words}\"\n")), "{words}");
+            assert!(page.contains(&roff::inline(what)), "{words}: {what}");
+        }
+        for (usage, what) in FLAGS {
+            let usage = roff::text(usage);
+            assert!(page.contains(&format!(".B \"{usage}\"\n")), "{usage}");
+            assert!(page.contains(&roff::inline(what)), "{usage}: {what}");
+        }
+        for note in NOTES {
+            assert!(page.contains(&roff::inline(note)), "{note}");
+        }
+        for field in config::Layer::FIELDS {
+            let entry = format!(".IP \"\\fB{}\\fP\" 2\n", field.name);
+            assert!(page.contains(&entry), "{}", field.name);
+        }
+        assert!(!page.contains("| ---"), "a table is not a page");
+        assert!(!page.contains("{{fields}}"), "a marker reached the page");
+        assert!(page.ends_with('\n'));
+    }
+
     #[test]
     fn the_help_text_is_generated_from_the_commands() {
         let mut out = Vec::new();
         help(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
-        for (words, _, what, _) in SPECS {
-            let space = if words.is_empty() { "" } else { " " };
-            let lead = format!("  lh {words}{space}");
+        for (words, usage, what, _) in SPECS {
+            let lead = row_lead(words, usage);
             assert!(text.contains(&lead), "no command line for {words:?}");
             // What it does is under its own usage, and every word of it is
             // there: the text wraps, and never drops a word.
@@ -1515,6 +1640,8 @@ mod tests {
             "init --force x",
             "config",
             "config show --force",
+            "config help --force",
+            "config default now",
             "session inspect",
             "auth status --auth-dir x",
             "models --auth-dir x",
@@ -1546,6 +1673,8 @@ mod tests {
             ("init --force", "init"),
             ("config show", "config show"),
             ("config show --config c --profile p", "config show"),
+            ("config help", "config help"),
+            ("config default", "config default"),
             ("--effort high", ""),
             ("--session abc_DEF-123", ""),
             ("--session a/b", ""),
@@ -1556,6 +1685,21 @@ mod tests {
             ),
         ] {
             assert_eq!(parse(&args(line)).unwrap().spec.0, expected, "{line}");
+        }
+    }
+    /// Both print what the binary holds, so a reader needs no repository.
+    #[test]
+    fn config_help_and_config_default_print_the_built_in_texts() {
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        for (line, expected) in [
+            ("config help", config::manual()),
+            ("config default", config::DEFAULT.to_owned()),
+        ] {
+            let words = args(line);
+            let invocation = parse(&words).unwrap();
+            let mut out = Vec::new();
+            assert_eq!((invocation.spec.3)(&invocation, &mut out).unwrap(), 0);
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{line}");
         }
     }
     #[test]

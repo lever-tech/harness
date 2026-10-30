@@ -29,6 +29,12 @@ pub enum Wire {
     AnthropicMessages,
 }
 impl Wire {
+    /// Every wire, in the order a picker offers them.
+    pub const ALL: [Self; 3] = [
+        Self::ChatCompletions,
+        Self::OpenaiResponses,
+        Self::AnthropicMessages,
+    ];
     /// Efforts the wire takes: Claude has no `none` or `minimal`.
     pub fn efforts(self) -> &'static [Effort] {
         match self {

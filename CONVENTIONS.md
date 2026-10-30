@@ -36,6 +36,14 @@
 - Change the compaction prompt's rules only after a new seeded eval.
 - A grammar lives in its help text, not in tables; each front end says what
   it does with every command, and a test holds the two together.
+- The config manual is `src/config.md`, printed by `lh config help`. Its field
+  reference is generated from `Layer` itself: a field's doc comment is its row,
+  its type says what it takes (`Accepts`), and the layer that may set it comes
+  from `FILE_ONLY` and `PROFILE_ONLY`. A field without a doc comment does not
+  compile, and a type without `Accepts` does not either.
+- One page, from the same text: `lh --man` prints the commands and that manual
+  as roff, and the build captures what the binary prints as `lh.1`, so no page
+  is kept here and none can fall behind.
 - One event schema, one `:` grammar, one log format: a second front end
   renders what the first one already reports, and unknown events generically.
 - A view of a session reads its log: a turn in flight shows from the
