@@ -44,7 +44,12 @@ impl Turn<'_, '_> {
             });
         }
         let endpoint = &self.frame().endpoint;
-        headers.extend(backend(endpoint, self.key.as_deref(), &self.path));
+        headers.extend(backend(
+            endpoint,
+            self.key.as_deref(),
+            &self.path,
+            self.codex_turn_state.as_deref(),
+        ));
         Ok(headers)
     }
     /// One model call: up to `retry_max + 1` attempts, plus one after a 401
@@ -54,13 +59,13 @@ impl Turn<'_, '_> {
     /// Claude takes no reply to continue, so there a retry drops that text.
     /// A failure of the request itself sets `request_failed`.
     pub(super) fn respond(&mut self) -> Result<ModelResult> {
-        let request = self
-            .headers()
-            .and_then(|headers| Ok((headers, self.body()?)));
-        let (mut headers, mut body) = request.inspect_err(|_| self.request_failed = true)?;
+        let mut body = self.body().inspect_err(|_| self.request_failed = true)?;
         let (mut attempt, mut retries, mut renewed) = (0, 0, false);
         loop {
             cancel::check(self.flag)?;
+            // A response head may have supplied routing state even when its
+            // body failed. Every attempt must see the first captured value.
+            let headers = self.headers().inspect_err(|_| self.request_failed = true)?;
             self.emit(Event::Requested)?;
             let started = self.client.clock().moment();
             let Exchange {
@@ -159,7 +164,6 @@ impl Turn<'_, '_> {
             if renew {
                 self.renew_key()
                     .inspect_err(|_| self.request_failed = true)?;
-                headers = self.headers()?;
                 renewed = true;
             } else {
                 retries += 1;
@@ -177,6 +181,9 @@ impl Turn<'_, '_> {
             .as_deref()
             .unwrap_or_default();
         let key = super::api_key(self.cfg, command, self.flag, self.client.clock())?;
+        // An opaque key cannot prove it still names the same auth owner.
+        // Conservatively drop routing state on every successful renewal.
+        self.codex_turn_state = None;
         self.key = Some(key);
         Ok(())
     }
@@ -229,10 +236,12 @@ impl Turn<'_, '_> {
         };
         let mut decoder = D::default();
         let endpoint = self.frame().endpoint.clone();
+        let chatgpt = backend_host(&endpoint).as_deref() == Some("chatgpt.com");
         let flag = self.flag;
         // No record is written while an attempt streams, so one mark before
         // it holds for every line the attempt reports.
         self.mark();
+        let turn_state = &mut self.codex_turn_state;
         // Streamed text is a live line too: report it the way the turn
         // reports everything else.
         let mut emit = |event: Event| self.sink.report(event);
@@ -246,6 +255,9 @@ impl Turn<'_, '_> {
             .and_then(|mut response| {
                 status = response.status;
                 request_id = response.request_id.take();
+                if chatgpt && turn_state.is_none() {
+                    *turn_state = response.codex_turn_state.take();
+                }
                 // Only a wait for a fault that may pass counts.
                 retry_after = (response.retry_after)
                     .filter(|_| matches!(status, 429 | 500..=599))
@@ -496,27 +508,39 @@ fn session_id(session: &Path) -> String {
 /// request. Every other endpoint takes `reasoning`, as OpenAI-compatible
 /// servers stream it.
 fn reasoning(endpoint: &str) -> Reasoning {
-    let host = Url::parse(endpoint)
-        .ok()
-        .filter(|url| url.scheme == "https")
-        .map(|url| url.host);
-    match host.as_deref() {
+    match backend_host(endpoint).as_deref() {
         Some("opencode.ai") => Reasoning::Content,
         _ => Reasoning::Text,
     }
 }
 /// OpenCode routes and caches by a per-conversation ID and asks clients to
 /// send one in a header. No other origin receives that header.
+/// ChatGPT needs `session-id` as well as the Responses body cache key.
 /// The headers a known backend wants, by its HTTPS host.
-fn backend(endpoint: &str, key: Option<&str>, path: &Path) -> Vec<(String, String)> {
-    let url = Url::parse(endpoint)
-        .ok()
-        .filter(|url| url.scheme == "https");
-    match url.as_ref().map(|url| url.host.as_str()) {
+fn backend(
+    endpoint: &str,
+    key: Option<&str>,
+    path: &Path,
+    turn_state: Option<&str>,
+) -> Vec<(String, String)> {
+    match backend_host(endpoint).as_deref() {
         Some("opencode.ai") => vec![("x-opencode-session".into(), session_id(path))],
-        Some("chatgpt.com") => auth::chatgpt::headers(key),
+        Some("chatgpt.com") => {
+            let mut headers = auth::chatgpt::headers(key);
+            headers.push(("session-id".into(), session_id(path)));
+            headers.extend(turn_state.map(|value| ("x-codex-turn-state".into(), value.into())));
+            headers
+        }
         _ => Vec::new(),
     }
+}
+
+/// One HTTPS host policy for backend headers, reasoning and routing state.
+fn backend_host(endpoint: &str) -> Option<String> {
+    Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.scheme == "https")
+        .map(|url| url.host)
 }
 
 /// Faults that left no reply and may leave one on a repeat: drops, timeouts,
@@ -571,6 +595,583 @@ fn backoff(attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        cancel::Flag,
+        clock::Clock,
+        executor::Variables,
+        mcp::Servers,
+        queue::Queue,
+        session::Outcome,
+        test_support::{
+            Captured, Peer, call, config, read_request, responses as stream, tempdir, tls_acceptor,
+            write,
+        },
+        turn::{Sink, Task},
+    };
+    use serde_json::json;
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    const CODEX: &str = "https://chatgpt.com/backend-api/codex/responses";
+    const PRIVATE: &str = "synthetic-routing-";
+
+    /// A real TLS exchange for the exact ChatGPT hostname, with normal SAN
+    /// verification and only a loopback CONNECT peer. No test-only host bypass.
+    struct CodexPeer {
+        proxy: Peer,
+        requests: Arc<Mutex<Vec<Captured>>>,
+    }
+    impl CodexPeer {
+        fn start(replies: Vec<Vec<u8>>) -> Self {
+            let tls = tls_acceptor("chatgpt.pem");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let proxy = Peer::serve(replies.len(), move |n, socket| {
+                socket.write_all(b"HTTP/1.1 200 Connection established\r\nx-codex-turn-state: synthetic-routing-proxy\r\n\r\n").unwrap();
+                let connection = rustls::ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                captured.lock().unwrap().push(read_request(&mut stream));
+                stream.write_all(&replies[n]).unwrap();
+                stream.flush().unwrap();
+            });
+            Self { proxy, requests }
+        }
+        fn finish(self) -> Vec<Captured> {
+            self.proxy.finish();
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+    fn codex_config(root: &Path, peer: &CodexPeer) -> Config {
+        let path = root.join("config.json");
+        write(
+            &path,
+            config(json!({
+                "endpoint": CODEX, "model": "fixture", "wire": "openai_responses",
+                "proxy_env": true, "retry_max": 1, "tracing": true,
+                "ca_file": concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata/chatgpt.pem"),
+                "environment": ["/bin/sh", "-c"], "policy": {"shell": "allow"}
+            })),
+        );
+        let mut cfg = Config::load(&path, None).unwrap();
+        cfg.variables = Arc::new(Variables::new(vec![
+            ("HOME".into(), root.into()),
+            ("XDG_CONFIG_HOME".into(), root.into()),
+            ("XDG_STATE_HOME".into(), root.into()),
+            ("XDG_CACHE_HOME".into(), root.into()),
+            ("https_proxy".into(), peer.proxy.url.clone().into()),
+        ]));
+        cfg
+    }
+    fn reply(status: u16, state: Option<&str>, body: &str) -> Vec<u8> {
+        let state = state.map_or(String::new(), |value| {
+            format!("x-codex-turn-state: {value}\r\n")
+        });
+        format!("HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\n{state}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+    }
+    fn header<'a>(request: &'a Captured, name: &str) -> Option<&'a str> {
+        request.head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+    fn private_files(path: &Path) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                private_files(&path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes
+                        .windows(PRIVATE.len())
+                        .any(|part| part == PRIVATE.as_bytes()),
+                    "routing state persisted in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    /// Direct model calls in a valid, logged turn, without running tools.
+    fn in_turn<T>(cfg: &Config, path: &Path, inspect: impl FnOnce(&mut Turn<'_, '_>) -> T) -> T {
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let servers = Servers::new(clock.clone());
+        let mut emit = |event: Event| {
+            assert!(!serde_json::to_string(&event).unwrap().contains(PRIVATE));
+            Ok(())
+        };
+        let mut sink = Sink {
+            origin: None,
+            spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+            emit: &mut emit,
+            live: None,
+            incarnation: None,
+            run: 0,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: None,
+        };
+        let task = Task::Prompt("ask".into());
+        let mut turn = Turn::open(cfg, &task, path, &mut sink, &flag, &clock).unwrap();
+        assert!(turn.codex_turn_state.is_none());
+        turn.log(Record::Started {
+            at_ms: clock.wall_ms(),
+        })
+        .unwrap();
+        turn.record(Message::text(Role::User, "ask".into()))
+            .unwrap();
+        let result = inspect(&mut turn);
+        turn.log(Record::done(&Ok(Outcome::Completed), 0)).unwrap();
+        result
+    }
+
+    #[test]
+    fn codex_state_survives_retries_tools_and_queued_input_but_not_the_next_turn() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        let tmp = tempdir();
+        let calls = json!([call(
+            0,
+            "c1",
+            "printf '%s' \"$X_CODEX_TURN_STATE$x_codex_turn_state\""
+        )]);
+        let peer = CodexPeer::start(vec![
+            reply(500, Some("synthetic-routing-first"), ""),
+            reply(200, Some("synthetic-routing-ignored"), &stream(Some(calls))),
+            reply(200, None, &stream(None)),
+            reply(200, Some("synthetic-routing-also-ignored"), &stream(None)),
+            reply(200, None, &stream(None)),
+        ]);
+        let cfg = codex_config(tmp.path(), &peer);
+        let path = tmp.path().join("session");
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let servers = Servers::new(clock.clone());
+        let queue = Queue::default();
+        let mut queued = false;
+        let mut emit = |event: Event| {
+            assert!(!serde_json::to_string(&event).unwrap().contains(PRIVATE));
+            if let Event::Record(Record::Message { message }) = &event
+                && message.role == Role::Assistant
+                && message.tool_calls.is_empty()
+                && !queued
+            {
+                queued = true;
+                queue.push("queued while running").unwrap();
+            }
+            Ok(())
+        };
+        let mut sink = Sink {
+            origin: None,
+            spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+            emit: &mut emit,
+            live: None,
+            incarnation: Some("aa"),
+            run: 1,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: Some(&queue),
+            seen: None,
+        };
+        for (n, prompt) in ["first", "next turn"].into_iter().enumerate() {
+            sink.run = n as u64 + 1;
+            let result = crate::turn::run(
+                &cfg,
+                &Task::Prompt(prompt.into()),
+                &path,
+                None,
+                &mut sink,
+                &flag,
+                &clock,
+            )
+            .unwrap();
+            assert_eq!(result, Outcome::Completed);
+        }
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 5);
+        let states: Vec<_> = requests
+            .iter()
+            .map(|r| header(r, "x-codex-turn-state"))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                None,
+                Some("synthetic-routing-first"),
+                Some("synthetic-routing-first"),
+                Some("synthetic-routing-first"),
+                None
+            ]
+        );
+        // Routing changes headers only: an HTTP retry leaves the body exact.
+        assert_eq!(requests[0].body, requests[1].body);
+        for request in &requests {
+            let body = json::value(&request.body).unwrap();
+            assert_eq!(
+                body["prompt_cache_key"].as_str(),
+                header(request, "session-id")
+            );
+            assert!(!String::from_utf8_lossy(&request.body).contains(PRIVATE));
+        }
+        let history = crate::session::history(&path, &Flag::new(false)).unwrap();
+        let tool = history
+            .messages
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .unwrap();
+        let result = tool.result.as_ref().unwrap();
+        assert_eq!(result.status, crate::conversation::Status::Exited);
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(
+            result.output_bytes, 0,
+            "routing state never enters tool variables"
+        );
+        private_files(tmp.path());
+    }
+
+    #[test]
+    fn codex_state_is_late_bound_and_survives_compaction_and_rollback() {
+        let tmp = tempdir();
+        let peer = CodexPeer::start(vec![
+            reply(200, None, &stream(None)),
+            reply(200, Some("synthetic-routing-first"), &stream(None)),
+            reply(400, Some("synthetic-routing-ignored"), ""),
+            reply(200, Some("synthetic-routing-ignored"), &stream(None)),
+            reply(200, None, &stream(None)),
+            reply(200, None, &stream(None)),
+        ]);
+        let mut cfg = codex_config(tmp.path(), &peer);
+        cfg.profile.compact_threshold = Some(crate::json::Int(1));
+        in_turn(&cfg, &tmp.path().join("session"), |turn| {
+            let response = turn.respond().unwrap();
+            turn.record(response.message).unwrap();
+            assert!(turn.codex_turn_state.is_none());
+            let response = turn.respond().unwrap();
+            turn.record(response.message).unwrap();
+            let before = serde_json::to_value(&turn.session.history.messages).unwrap();
+            let error = turn.compact("summarize".into()).unwrap_err();
+            assert_eq!(error.name(), "HttpStatus");
+            assert!(!error.to_string().contains(PRIVATE));
+            assert_eq!(
+                serde_json::to_value(&turn.session.history.messages).unwrap(),
+                before
+            );
+            turn.compact("summarize".into()).unwrap();
+            turn.record(Message::text(Role::User, "more work".into()))
+                .unwrap();
+            turn.session.history.usage.last = Some(
+                crate::usage::Usage::parse(&json!({
+                    "prompt_tokens": 1, "completion_tokens": 0
+                }))
+                .unwrap(),
+            );
+            turn.auto_compact(true).unwrap();
+            turn.respond().unwrap();
+        });
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 6);
+        let states: Vec<_> = requests
+            .iter()
+            .map(|r| header(r, "x-codex-turn-state"))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                None,
+                None,
+                Some("synthetic-routing-first"),
+                Some("synthetic-routing-first"),
+                Some("synthetic-routing-first"),
+                Some("synthetic-routing-first")
+            ]
+        );
+        private_files(tmp.path());
+    }
+
+    #[test]
+    fn renewing_an_opaque_auth_owner_drops_old_state_before_the_retry() {
+        if !Path::new("/bin/sh").is_file() {
+            eprintln!("skipping: /bin/sh is not available");
+            return;
+        }
+        for same_key in [false, true] {
+            let tmp = tempdir();
+            let peer = CodexPeer::start(vec![
+                reply(500, Some("synthetic-routing-old-owner"), ""),
+                reply(401, Some("synthetic-routing-ignored"), ""),
+                reply(200, Some("synthetic-routing-new-owner"), &stream(None)),
+                reply(200, Some("synthetic-routing-ignored"), &stream(None)),
+            ]);
+            let mut cfg = codex_config(tmp.path(), &peer);
+            let renewed_key = if same_key {
+                "synthetic-owner-old"
+            } else {
+                "synthetic-owner-new"
+            };
+            cfg.profile.api_key_command = Some(format!(
+                "if [ -f renewed ]; then printf '%s' {renewed_key}; else : > renewed; printf synthetic-owner-old; fi"
+            ));
+            in_turn(&cfg, &tmp.path().join("session"), |turn| {
+                turn.respond().unwrap();
+                turn.respond().unwrap();
+            });
+            let requests = peer.finish();
+            assert_eq!(requests.len(), 4);
+            let states: Vec<_> = requests
+                .iter()
+                .map(|r| header(r, "x-codex-turn-state"))
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    None,
+                    Some("synthetic-routing-old-owner"),
+                    None,
+                    Some("synthetic-routing-new-owner")
+                ]
+            );
+            for (n, request) in requests.iter().enumerate() {
+                let owner = if n < 2 || same_key {
+                    "Bearer synthetic-owner-old"
+                } else {
+                    "Bearer synthetic-owner-new"
+                };
+                assert_eq!(header(request, "authorization"), Some(owner));
+                assert_eq!(request.body, requests[0].body);
+            }
+            private_files(tmp.path());
+        }
+    }
+
+    #[test]
+    fn codex_state_from_a_broken_stream_reaches_the_retry_unchanged() {
+        let tmp = tempdir();
+        let broken = crate::test_support::events(&[json!({
+            "type": "response.created", "response": {"id": "broken"}
+        })]);
+        let peer = CodexPeer::start(vec![
+            reply(200, Some("synthetic-routing-broken-stream"), &broken),
+            reply(200, Some("synthetic-routing-ignored"), &stream(None)),
+        ]);
+        let cfg = codex_config(tmp.path(), &peer);
+        in_turn(&cfg, &tmp.path().join("session"), |turn| {
+            turn.respond().unwrap();
+            assert_eq!(
+                turn.codex_turn_state.as_deref(),
+                Some("synthetic-routing-broken-stream")
+            );
+        });
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(header(&requests[0], "x-codex-turn-state"), None);
+        assert_eq!(
+            header(&requests[1], "x-codex-turn-state"),
+            Some("synthetic-routing-broken-stream")
+        );
+        assert_eq!(requests[0].body, requests[1].body);
+        private_files(tmp.path());
+    }
+
+    #[test]
+    fn ignored_metadata_does_not_prevent_later_capture_or_overwrite_the_first_state() {
+        let too_long = "s".repeat(4097);
+        for invalid in [
+            None,
+            Some(""),
+            Some("non-ASCII-\u{e9}"),
+            Some("a\r\nX-Codex-Turn-State: b"),
+            Some(too_long.as_str()),
+        ] {
+            let tmp = tempdir();
+            let peer = CodexPeer::start(vec![
+                reply(200, invalid, &stream(None)),
+                reply(200, Some("synthetic-routing-valid"), &stream(None)),
+                reply(200, Some("synthetic-routing-ignored"), &stream(None)),
+            ]);
+            let cfg = codex_config(tmp.path(), &peer);
+            in_turn(&cfg, &tmp.path().join("session"), |turn| {
+                turn.respond().unwrap();
+                assert!(turn.codex_turn_state.is_none());
+                turn.respond().unwrap();
+                turn.respond().unwrap();
+                assert_eq!(
+                    turn.codex_turn_state.as_deref(),
+                    Some("synthetic-routing-valid")
+                );
+            });
+            let requests = peer.finish();
+            assert_eq!(requests.len(), 3);
+            let states: Vec<_> = requests
+                .iter()
+                .map(|r| header(r, "x-codex-turn-state"))
+                .collect();
+            assert_eq!(states, [None, None, Some("synthetic-routing-valid")]);
+            private_files(tmp.path());
+        }
+    }
+
+    #[test]
+    fn concurrent_parent_and_child_turns_never_share_routing_state() {
+        let tmp = tempdir();
+        let peer = CodexPeer::start(
+            (0..6)
+                .map(|n| reply(200, Some(&format!("synthetic-routing-{n}")), &stream(None)))
+                .collect(),
+        );
+        let cfg = codex_config(tmp.path(), &peer);
+        // A real child starts below an already initialized parent, never an
+        // arbitrary pre-existing directory without a conversation log.
+        let parent = tmp.path().join("parent");
+        in_turn(&cfg, &parent, |_| {});
+        Directory::create(&parent.join("agents")).unwrap();
+        let (ready, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut release = Vec::new();
+            for path in [
+                tmp.path().join("parent"),
+                tmp.path().join("parent/agents/child"),
+            ] {
+                let cfg = &cfg;
+                let ready = ready.clone();
+                let (resume, wait) = std::sync::mpsc::channel();
+                release.push(resume);
+                scope.spawn(move || {
+                    in_turn(cfg, &path, |turn| {
+                        turn.respond().unwrap();
+                        let first = turn.codex_turn_state.clone().unwrap();
+                        ready.send(()).unwrap();
+                        wait.recv_timeout(crate::test_support::HANG).unwrap();
+                        for _ in 0..2 {
+                            turn.respond().unwrap();
+                            assert_eq!(turn.codex_turn_state.as_deref(), Some(first.as_str()));
+                        }
+                    })
+                });
+            }
+            // Both owners hold a token before either is allowed to reuse it.
+            for _ in 0..2 {
+                received.recv_timeout(crate::test_support::HANG).unwrap();
+            }
+            for resume in release {
+                resume.send(()).unwrap();
+            }
+        });
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 6);
+        let mut states = std::collections::HashMap::new();
+        for (n, request) in requests.iter().enumerate() {
+            let id = header(request, "session-id").unwrap();
+            assert_eq!(
+                header(request, "x-codex-turn-state"),
+                states.get(id).map(String::as_str)
+            );
+            states
+                .entry(id.to_owned())
+                .or_insert_with(|| format!("synthetic-routing-{n}"));
+        }
+        assert_eq!(states.len(), 2);
+        private_files(tmp.path());
+    }
+
+    #[test]
+    fn cancellation_and_terminal_failure_leave_no_state_for_a_resumed_turn() {
+        for cancel in [false, true] {
+            let tmp = tempdir();
+            let answer = stream(None);
+            let peer = CodexPeer::start(vec![
+                reply(
+                    if cancel { 200 } else { 400 },
+                    Some("synthetic-routing-failed"),
+                    if cancel { &answer } else { "" },
+                ),
+                reply(200, None, &stream(None)),
+            ]);
+            let cfg = codex_config(tmp.path(), &peer);
+            let path = tmp.path().join("session");
+            let flag = Flag::new(false);
+            let clock = Clock::test(None);
+            let servers = Servers::new(clock.clone());
+            let mut emit = |event: Event| {
+                assert!(!serde_json::to_string(&event).unwrap().contains(PRIVATE));
+                if cancel && matches!(event, Event::Generating) {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
+            };
+            let mut sink = Sink {
+                origin: None,
+                spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+                emit: &mut emit,
+                live: None,
+                incarnation: Some("aa"),
+                run: 1,
+                approve: None,
+                servers: &servers,
+                sessions: None,
+                queued: None,
+                seen: None,
+            };
+            let error = crate::turn::run(
+                &cfg,
+                &Task::Prompt("ask".into()),
+                &path,
+                None,
+                &mut sink,
+                &flag,
+                &clock,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.name(),
+                if cancel { "Cancelled" } else { "HttpStatus" }
+            );
+            assert!(!error.to_string().contains(PRIVATE));
+            drop(sink);
+            in_turn(&cfg, &path, |turn| {
+                turn.respond().unwrap();
+            });
+            let requests = peer.finish();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| header(r, "x-codex-turn-state").is_none())
+            );
+            private_files(tmp.path());
+        }
+    }
+
+    #[test]
+    fn a_non_chatgpt_response_cannot_seed_or_receive_codex_state() {
+        let tmp = tempdir();
+        let peer = CodexPeer::start(vec![
+            reply(200, Some("synthetic-routing-other-host"), &stream(None)),
+            reply(200, Some("synthetic-routing-other-host"), &stream(None)),
+        ]);
+        let mut cfg = codex_config(tmp.path(), &peer);
+        cfg.profile.endpoint = "https://fixture.test/responses".into();
+        in_turn(&cfg, &tmp.path().join("session"), |turn| {
+            for _ in 0..2 {
+                turn.respond().unwrap();
+                assert!(turn.codex_turn_state.is_none());
+            }
+        });
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(header(request, "x-codex-turn-state").is_none());
+            assert!(header(request, "session-id").is_none());
+        }
+        private_files(tmp.path());
+    }
+
     #[test]
     fn a_provider_message_is_one_bounded_safe_line() {
         assert_eq!(
@@ -595,9 +1196,56 @@ mod tests {
         assert_ne!(session_id(Path::new("/other")), value);
     }
     #[test]
+    fn chatgpt_affinity_matches_the_body_key_and_is_session_scoped() {
+        let frame = Frame {
+            endpoint: "https://chatgpt.com/backend-api/codex/responses".into(),
+            wire: Wire::OpenaiResponses,
+            model: "fixture".into(),
+            effort: None,
+            max_tokens: None,
+            instructions: "rules".into(),
+            tools: Vec::new(),
+            extra_body: None,
+            cache_ttl: None,
+        };
+        let messages = [frame.system(), Message::text(Role::User, "go".into())];
+        let mut followup = messages.to_vec();
+        followup.extend([
+            Message::text(Role::Assistant, "answer".into()),
+            Message::text(Role::User, "continue".into()),
+        ]);
+        let mut identities = Vec::new();
+        for path in [
+            "/sessions/parent",
+            "/sessions/other",
+            "/sessions/parent/agents/review",
+        ] {
+            let path = Path::new(path);
+            let headers = backend(&frame.endpoint, None, path, None);
+            let identity = &headers
+                .iter()
+                .find(|(name, _)| name == "session-id")
+                .unwrap()
+                .1;
+            assert_eq!(identity.len(), 43);
+            assert!(!identities.contains(identity));
+            // Rebuilding headers after a restart or credential refresh keeps affinity.
+            assert_eq!(
+                backend(&frame.endpoint, Some("synthetic-token"), path, None),
+                headers
+            );
+            for history in [&messages[..], &followup[..]] {
+                let body = body(&frame, history, &mut Urls::default(), path).unwrap();
+                let sent = json::value(&body.bytes).unwrap();
+                assert_eq!(sent["prompt_cache_key"].as_str(), Some(identity.as_str()));
+            }
+            identities.push(identity.clone());
+        }
+    }
+    #[test]
     fn backend_headers_go_only_to_their_host() {
         let names = |endpoint: &str, key: Option<&str>| -> Vec<String> {
-            let headers = backend(endpoint, key, Path::new("/s"));
+            let headers = backend(endpoint, key, Path::new("/s"), None);
             headers
                 .into_iter()
                 .map(|(name, value)| format!("{name}={value}"))
@@ -606,16 +1254,55 @@ mod tests {
         let opencode = |endpoint: &str| names(endpoint, None).len() == 1;
         assert!(opencode("https://opencode.ai/zen/go/v1/chat/completions"));
         let codex = "https://chatgpt.com/backend-api/codex/responses";
-        assert_eq!(names(codex, Some("opaque")), ["originator=harness"]);
+        let session = format!("session-id={}", session_id(Path::new("/s")));
+        let plain = ["originator=harness", session.as_str()];
+        assert_eq!(names(codex, None), plain);
+        assert_eq!(names(codex, Some("opaque")), plain);
+        let sticky = backend(
+            codex,
+            None,
+            Path::new("/s"),
+            Some("synthetic-private-state"),
+        );
+        assert_eq!(
+            sticky.last().unwrap(),
+            &(
+                "x-codex-turn-state".into(),
+                "synthetic-private-state".into()
+            )
+        );
+        assert_eq!(
+            backend(
+                "https://opencode.ai/v1",
+                None,
+                Path::new("/s"),
+                Some("private")
+            ),
+            backend("https://opencode.ai/v1", None, Path::new("/s"), None)
+        );
         let claims = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-1"}}"#;
         let jwt = format!("e30.{}.sig", base64::encode(claims.as_bytes()));
-        let both = ["originator=harness", "chatgpt-account-id=acct-1"];
+        let both = [
+            "originator=harness",
+            "chatgpt-account-id=acct-1",
+            session.as_str(),
+        ];
         assert_eq!(names(codex, Some(&jwt)), both);
         let bad = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"a
 x: y"}}"#;
         let jwt = format!("e30.{}.sig", base64::encode(bad.as_bytes()));
-        assert_eq!(names(codex, Some(&jwt)), ["originator=harness"]);
-        assert!(names("http://chatgpt.com/backend-api/codex/responses", Some("k")).is_empty());
+        assert_eq!(names(codex, Some(&jwt)), plain);
+        for other in [
+            "http://chatgpt.com/backend-api/codex/responses",
+            "https://api.chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com.example.com/backend-api/codex/responses",
+            "https://api.openai.com/v1/responses",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "http://127.0.0.1:8080/v1/responses",
+        ] {
+            assert!(names(other, Some(&jwt)).is_empty(), "{other}");
+            assert!(backend(other, Some(&jwt), Path::new("/s"), Some("private")).is_empty());
+        }
         for other in [
             "http://opencode.ai/zen/go/v1/chat/completions",
             "https://api.opencode.ai/v1/chat/completions",

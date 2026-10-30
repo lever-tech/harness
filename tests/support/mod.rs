@@ -229,6 +229,26 @@ pub fn read_request(stream: &mut impl Read) -> Captured {
     stream.read_exact(&mut body).unwrap();
     Captured { head, body }
 }
+/// A synthetic TLS server using a fixture chain and the public test key.
+/// The caller must explicitly trust that chain; no system trust is changed.
+pub fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let fixtures = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata"));
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
+    let certs = rustls::pki_types::CertificateDer::pem_file_iter(fixtures.join(certificate))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    Arc::new(tls)
+}
+
 pub fn response(body: &str) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
 }
