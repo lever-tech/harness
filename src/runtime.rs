@@ -14,7 +14,7 @@ use crate::{
     error::{Error, Result},
     executor::Variables,
     policy::Approval,
-    session::{Outcome, Settings},
+    session::Settings,
     turn::{Request, Task},
     wire::Effort,
 };
@@ -26,144 +26,145 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// A concrete presentation of an unchanged execution request. No opened stdin
-/// file or permission grant ever crosses the socket.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Question {
-    pub id: u64,
-    pub run: u64,
-    pub tool_call_id: String,
-    pub call: String,
-    pub description: String,
-    pub details: String,
-    pub child: Option<String>,
-    pub why: String,
-}
-impl Question {
-    /// Replace a complete snapshot. Resolve removed/replaced questions before
-    /// presenting the added IDs. A run change never reuses the old target.
-    /// Keys sort by global question ID, then run, preserving authority order.
-    /// Keep delivery and answers out of this fold: views are not approvers.
-    pub(crate) fn replace(
-        current: &mut std::collections::BTreeMap<(u64, u64), Self>,
-        questions: Vec<Self>,
-    ) -> (Vec<Self>, Vec<(u64, u64)>) {
-        let next: std::collections::BTreeMap<_, _> =
-            questions.into_iter().map(|q| ((q.id, q.run), q)).collect();
-        let added = next
-            .keys()
-            .filter(|id| !current.contains_key(*id))
-            .copied()
-            .collect();
-        let resolved = std::mem::replace(current, next)
-            .into_iter()
-            .filter_map(|(id, old)| (!current.contains_key(&id)).then_some(old))
-            .collect();
-        (resolved, added)
-    }
-    pub(crate) fn new(
-        id: u64,
-        run: u64,
-        request: &Request,
-        child: Option<String>,
-        why: String,
-    ) -> Self {
-        let (call, details) = match request {
-            Request::Shell(call) => {
-                let words = call.environment.words();
-                let environment = words
-                    .iter()
-                    .map(|word| crate::text::shell_word(word))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let input = call
-                    .input
-                    .as_ref()
-                    .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
-                    .unwrap_or_default();
-                (
-                    call.command.clone(),
-                    format!(
-                        "environment {environment} · timeout {}s{input}{}",
-                        call.timeout,
-                        if call.view {
-                            " · view: stdout goes to the model as a file"
-                        } else {
-                            ""
-                        },
-                    ),
-                )
-            }
-            Request::Mcp(call) => {
-                let arguments =
-                    serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
-                let text = format!(
-                    "{} {}\n{}",
-                    call.server,
-                    call.tool.as_deref().unwrap_or_default(),
-                    serde_json::to_string_pretty(&arguments).unwrap_or_default()
-                );
-                let words = std::iter::once(call.program.to_string_lossy().into_owned())
-                    .chain(call.args.clone())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                (
-                    text,
-                    format!(
-                        "MCP server {}: {words} · timeout {}s",
-                        call.server, call.timeout
-                    ),
-                )
-            }
-            Request::Agent(call) => {
-                let text = match &call.action {
-                    crate::conversation::AgentAction::Send {
-                        name,
-                        profile,
-                        prompt,
-                        input,
-                    } => {
-                        format!(
-                            "agent {name} ({}){}\n{prompt}",
-                            profile.as_deref().unwrap_or_default(),
-                            input
-                                .as_ref()
-                                .map(|input| format!(" · input {input}"))
-                                .unwrap_or_default()
-                        )
-                    }
-                    action => crate::conversation::agent_text(action),
-                };
-                (
-                    text,
-                    "a child: it runs its own turns with its profile's policy".into(),
-                )
-            }
-        };
-        Self {
-            id,
-            run,
-            tool_call_id: request.tool_call_id().into(),
-            call,
-            description: request.description().into(),
-            details,
-            child,
-            why,
+/// A question read out of the request that asks it: the request holds the
+/// open stdin a call reads, so what it shows is worked out here, and the
+/// value that carries it is portable.
+pub(crate) fn question(
+    id: u64,
+    run: u64,
+    request: &Request,
+    child: Option<String>,
+    why: String,
+) -> Question {
+    let (call, details) = match request {
+        Request::Shell(call) => {
+            let words = call.environment.words();
+            let environment = words
+                .iter()
+                .map(|word| crate::text::shell_word(word))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let input = call
+                .input
+                .as_ref()
+                .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
+                .unwrap_or_default();
+            (
+                call.command.clone(),
+                format!(
+                    "environment {environment} · timeout {}s{input}{}",
+                    call.timeout,
+                    if call.view {
+                        " · view: stdout goes to the model as a file"
+                    } else {
+                        ""
+                    },
+                ),
+            )
         }
+        Request::Mcp(call) => {
+            let arguments = serde_json::Value::Object(call.arguments.clone().unwrap_or_default());
+            let text = format!(
+                "{} {}\n{}",
+                call.server,
+                call.tool.as_deref().unwrap_or_default(),
+                serde_json::to_string_pretty(&arguments).unwrap_or_default()
+            );
+            let words = std::iter::once(call.program.to_string_lossy().into_owned())
+                .chain(call.args.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (
+                text,
+                format!(
+                    "MCP server {}: {words} · timeout {}s",
+                    call.server, call.timeout
+                ),
+            )
+        }
+        Request::Agent(call) => {
+            let text = match &call.action {
+                crate::conversation::AgentAction::Send {
+                    name,
+                    profile,
+                    prompt,
+                    input,
+                } => {
+                    format!(
+                        "agent {name} ({}){}\n{prompt}",
+                        profile.as_deref().unwrap_or_default(),
+                        input
+                            .as_ref()
+                            .map(|input| format!(" · input {input}"))
+                            .unwrap_or_default()
+                    )
+                }
+                action => crate::conversation::agent_text(action),
+            };
+            (
+                text,
+                "a child: it runs its own turns with its profile's policy".into(),
+            )
+        }
+    };
+    Question {
+        call,
+        description: request.description().into(),
+        details,
+        child,
+        ..Question::new(id, run, request.tool_call_id().into(), why)
     }
 }
 
-/// Identity is (client, id), stable across accepted follow-up runs. `run`
-/// names the admission run, not a target for controlling a later follow-up.
-/// A parent-forwarded initial prompt uses reserved client "parent", id == run,
-/// queued == false; it is not recoverable input owned by an attached view.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Receipt {
-    pub client: String,
-    pub id: u64,
-    pub run: u64,
-    pub queued: bool,
+pub(crate) use lh_core::authority::Diagnostic;
+/// The authority's values: the portable core's, re-exported so this process,
+/// the socket, and a view fold one vocabulary.
+pub use lh_core::authority::{Failure, Finished, Question, Receipt, Returned};
+
+/// `error`'s local diagnostics: its pretty report, and the raw path a failed
+/// turn would reopen. Only the host can name a path's bytes.
+pub(crate) fn diagnostic(error: &Error) -> Diagnostic {
+    let files = error
+        .facts()
+        .iter()
+        .find_map(|fact| match fact {
+            crate::error::Fact::Files(path) => Some(path.as_os_str().as_bytes()),
+            _ => None,
+        })
+        .filter(|bytes| bytes.len() <= DIAGNOSTIC_LIMIT)
+        .map(Vec::from);
+    Diagnostic {
+        report: crate::text::prefix(&error.report(false), DIAGNOSTIC_LIMIT).to_owned(),
+        files,
+    }
 }
+/// Bytes of a diagnostic's report.
+pub(crate) const DIAGNOSTIC_LIMIT: usize = 16 * 1024;
+
+/// Everything a view cannot read from the session's files, asked whole: the
+/// authority it belongs to, the run holding the session, the log length that
+/// run published, the prompts waiting to be delivered, the complete set of
+/// approvals waiting for an answer, and the inputs sent back to it. There is
+/// no cursor: a view that joined late reads the reply and the turn's live
+/// file, and asks again.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Status {
+    pub incarnation: String,
+    pub busy: Option<u64>,
+    pub seen: Option<u64>,
+    pub queued: Vec<Receipt>,
+    pub questions: Vec<Question>,
+    pub returned: Vec<Returned>,
+    /// The run that ended last and what it reported, when no `Done` of the
+    /// log says it. Kept until the next run starts.
+    pub failure: Option<Failure>,
+    /// The warnings since the view last asked, with the sequence each was
+    /// published at. A warning can echo what the provider said or what was
+    /// asked, so no file holds one: they live in this process's memory,
+    /// bounded, and a view that joins after them still reads them here.
+    pub warnings: Vec<(u64, String)>,
+}
+
 /// A test-only snapshot of the authority, at one moment: the questions, the
 /// completed runs and the waiting input, with the log length they stood at.
 #[cfg(test)]
@@ -187,148 +188,6 @@ pub struct Admission {
     pub log_end: Option<u64>,
     // A separate bounded completion replay stream; not a public run target.
     finished_cursor: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Returned {
-    pub receipt: Receipt,
-    pub text: String,
-    /// Call Client::acknowledge only after applying the complete text to
-    /// user-owned state or writing it to the receiving browser socket. Merely
-    /// polling never acknowledges delivery. Acknowledgment does not replay
-    /// work. The original receipt stays intact when another view recovers it;
-    /// the delivery sequence may advance for a newly receiving view.
-    pub sequence: u64,
-}
-/// Private local completion diagnostics, not a public HTTP event. Keep the
-/// typed error's pretty field lines and raw reopen path; Done.detail is a
-/// separate one-line presentation and cannot reconstruct either.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Diagnostic {
-    pub(crate) report: String,
-    pub(crate) files: Option<Vec<u8>>,
-}
-impl Diagnostic {
-    const LIMIT: usize = 16 * 1024;
-    fn new(error: &Error) -> Self {
-        let files = error
-            .facts()
-            .iter()
-            .find_map(|fact| match fact {
-                crate::error::Fact::Files(path) => Some(path.as_os_str().as_bytes()),
-                _ => None,
-            })
-            .filter(|bytes| bytes.len() <= Self::LIMIT)
-            .map(Vec::from);
-        Self {
-            report: crate::text::prefix(&error.report(false), Self::LIMIT).to_owned(),
-            files,
-        }
-    }
-}
-impl std::fmt::Debug for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Diagnostic").finish_non_exhaustive()
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Finished {
-    pub run: u64,
-    /// This run published a verified log-backed Done at log_end. When false,
-    /// the result is transient; adapters must not assume a Done event exists.
-    pub recorded: bool,
-    /// The original Done only when it was not written to the log. Preserve
-    /// its dynamic error/detail exactly; durable Done is read from the log.
-    /// None is possible if the engine unwound without emitting a Done.
-    pub done: Option<crate::session::Record>,
-    /// The original Err presentation, for local scripted stderr only.
-    pub(crate) diagnostic: Option<Diagnostic>,
-    pub outcome: Option<Outcome>,
-    /// A name only, never credentials, provider bodies, or Error facts.
-    pub error: Option<String>,
-    pub log_end: Option<u64>,
-    pub sequence: u64,
-}
-impl std::fmt::Debug for Finished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never turn captured dynamic failure details into runtime diagnostics.
-        f.debug_struct("Finished")
-            .field("run", &self.run)
-            .field("recorded", &self.recorded)
-            .field("done", &self.done.is_some())
-            .field("diagnostic", &self.diagnostic.is_some())
-            .field("outcome", &self.outcome)
-            .field("error", &self.error)
-            .field("log_end", &self.log_end)
-            .field("sequence", &self.sequence)
-            .finish()
-    }
-}
-/// Everything a view cannot read from the session's files, asked whole: the
-/// authority it belongs to, the run holding the session, the log length that
-/// run published, the prompts waiting to be delivered, the complete set of
-/// approvals waiting for an answer, and the inputs sent back to it. There is
-/// no cursor: a view that joined late reads the reply and the turn's live
-/// file, and asks again.
-/// What the turn that just ended reported, when the log's own `Done` cannot
-/// say it: a refused request or an unwind never wrote one. Memory only,
-/// because it may echo what the provider said, which no file holds.
-#[derive(Clone, Deserialize, Serialize)]
-pub struct Failure {
-    pub run: u64,
-    /// The log holds this run's `Done`: the file is the record, not this.
-    pub recorded: bool,
-    /// The `Done` the turn reported and the log does not hold, exactly as the
-    /// turn built it. A view draws the row from it, so a refused turn ends on
-    /// screen as it would have in the log.
-    pub done: Option<crate::session::Record>,
-    pub outcome: Option<Outcome>,
-    pub error: Option<String>,
-    /// The original error's pretty fields and reopen path. Never credentials
-    /// or provider bodies.
-    pub(crate) diagnostic: Option<Diagnostic>,
-}
-impl Failure {
-    /// What the turn reported, in the shape a caller keeps: an outcome, or
-    /// the name of the error the authority may not spell out. These three
-    /// say something the view acts on; anything else is the turn's own
-    /// failure, which the log or this record already told it.
-    pub fn result(&self) -> Result<Outcome> {
-        match self.error.as_deref() {
-            None => Ok(self.outcome.unwrap_or(Outcome::Completed)),
-            Some("Cancelled") => Err(Error::new("Cancelled")),
-            Some("SessionChanged") => Err(Error::new("SessionChanged")),
-            Some("SessionBusy") => Err(Error::new("SessionBusy")),
-            Some(_) => Err(Error::new("RemoteTurnFailed")),
-        }
-    }
-}
-impl std::fmt::Debug for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Failure")
-            .field("run", &self.run)
-            .field("outcome", &self.outcome)
-            .field("error", &self.error)
-            .field("diagnostic", &self.diagnostic.is_some())
-            .finish()
-    }
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Status {
-    pub incarnation: String,
-    pub busy: Option<u64>,
-    pub seen: Option<u64>,
-    pub queued: Vec<Receipt>,
-    pub questions: Vec<Question>,
-    pub returned: Vec<Returned>,
-    /// The run that ended last and what it reported, when no `Done` of the
-    /// log says it. Kept until the next run starts.
-    pub failure: Option<Failure>,
-    /// The warnings since the view last asked, with the sequence each was
-    /// published at. A warning can echo what the provider said or what was
-    /// asked, so no file holds one: they live in this process's memory,
-    /// bounded, and a view that joins after them still reads them here.
-    pub warnings: Vec<(u64, String)>,
 }
 
 /// Clones share a command connection and polling cursor; they are safe for a
@@ -872,7 +731,7 @@ mod tests {
     }
     #[test]
     fn private_finished_diagnostic_roundtrips_pretty_fields_raw_first_files_path_and_original_at() {
-        use crate::error::Fact;
+        use crate::error::{Fact, PathLabel};
         let raw = b"/synthetic/reopen-\xff".to_vec();
         let error = Error::new("SyntheticDiagnostic")
             .field("model")
@@ -886,7 +745,7 @@ mod tests {
             run: 7,
             recorded: false,
             done: Some(done),
-            diagnostic: Some(Diagnostic::new(&error)),
+            diagnostic: Some(diagnostic(&error)),
             outcome: None,
             error: Some(error.name().into()),
             log_end: Some(0),
@@ -915,15 +774,15 @@ mod tests {
     fn private_diagnostic_bounds_pretty_utf8_report_and_never_truncates_a_reopen_path() {
         use crate::error::Fact;
         let error = Error::new("SyntheticDiagnostic")
-            .with(Fact::Detail("while", "é".repeat(Diagnostic::LIMIT)))
+            .with(Fact::Detail("while", "é".repeat(DIAGNOSTIC_LIMIT)))
             .with(Fact::Files(PathBuf::from(OsString::from_vec(vec![
                 b'p';
-                Diagnostic::LIMIT
+                DIAGNOSTIC_LIMIT
                     + 1
             ]))))
             .with(Fact::Files("/must-not-substitute-a-later-path".into()));
-        let diagnostic = Diagnostic::new(&error);
-        assert!(diagnostic.report.len() <= Diagnostic::LIMIT);
+        let diagnostic = diagnostic(&error);
+        assert!(diagnostic.report.len() <= DIAGNOSTIC_LIMIT);
         assert!(diagnostic.files.is_none());
         let encoded = crate::json::encode(&diagnostic, 64 * 1024).unwrap();
         let actual: Diagnostic = crate::json::parse(&encoded).unwrap();
@@ -1028,7 +887,7 @@ mod tests {
             }),
             output: None,
         });
-        let question = Question::new(2, 7, &request, Some("child".into()), "why\nraw".into());
+        let question = super::question(2, 7, &request, Some("child".into()), "why\nraw".into());
         let bytes = crate::json::encode(&question, 4096).unwrap();
         let decoded: Question = crate::json::parse(&bytes).unwrap();
         assert_eq!(decoded.call, "printf '\u{1b}'\nsecond line");
@@ -1058,7 +917,7 @@ mod tests {
             output: None,
         });
         assert!(
-            Question::new(3, 7, &agent, None, "why".into())
+            super::question(3, 7, &agent, None, "why".into())
                 .call
                 .ends_with(&prompt)
         );

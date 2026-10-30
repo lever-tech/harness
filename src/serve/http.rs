@@ -431,21 +431,32 @@ fn read(stream: &mut impl Read, gate: &dyn Fn(&Request) -> Result<()>) -> Result
     Ok(request)
 }
 
+/// The policy every response that is not a page gets: it loads nothing, and
+/// it cannot be framed or run a worker.
+const DEFAULT_POLICY: &str = "frame-ancestors 'none'; worker-src 'none'";
+/// The policy the browser bundle's page and assets get: no inline script or
+/// style, no worker, no frame, and the module may instantiate WebAssembly.
+/// `script-src 'self'` is why the page carries no inline script at all.
+pub const APP_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+     style-src 'self'; connect-src 'self'; worker-src 'none'; frame-ancestors 'none'; \
+     object-src 'none'; base-uri 'none'; form-action 'none'";
+
 /// Write one response and flush it: the connection closes after it.
 pub fn reply(stream: &mut Stream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
-    response(stream, status, content_type, body, "")
+    response(stream, status, content_type, body, DEFAULT_POLICY, "")
 }
 fn response(
     stream: &mut Stream,
     status: u16,
     content_type: &str,
     body: &[u8],
+    policy: &str,
     extra: &str,
 ) -> Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
          cache-control: no-store\r\nx-content-type-options: nosniff\r\n\
-         content-security-policy: frame-ancestors 'none'; worker-src 'none'\r\nx-frame-options: DENY\r\n\
+         content-security-policy: {policy}\r\nx-frame-options: DENY\r\n\
          referrer-policy: no-referrer\r\n{extra}connection: close\r\n\r\n",
         reason(status),
         body.len()
@@ -456,28 +467,33 @@ fn response(
     stream.shutdown();
     Ok(())
 }
-/// Static browser shell: no session lookup or private metadata. Only its
-/// shipped inline script may execute; inline styles are presentation only.
-pub fn html(stream: &mut Stream, client: &str, script: &str) -> Result<()> {
-    let hash = crate::base64::standard(&file::sha256(script.as_bytes()));
+/// The page the portable core runs in: its own modules, its own stylesheet,
+/// and the one stream it reads. Nothing inline, so nothing needs a hash.
+pub fn app(stream: &mut Stream, page: &str) -> Result<()> {
     response(
         stream,
         200,
         "text/html; charset=utf-8",
-        client.as_bytes(),
-        &format!(
-            "content-security-policy: default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; worker-src 'none'\r\n"
-        ),
+        page.as_bytes(),
+        APP_POLICY,
+        "",
     )
 }
-/// A local, strictly validated session-page location, never a supplied URL.
-pub fn redirect(stream: &mut Stream, location: &str) -> Result<()> {
+/// One file of the browser bundle, at the origin root: bytes as they ship,
+/// never cached, and never sniffed into something else.
+pub fn asset(stream: &mut Stream, content_type: &str, body: &[u8]) -> Result<()> {
+    response(stream, 200, content_type, body, APP_POLICY, "")
+}
+/// A bundle file this build does not carry: one line saying so, under the
+/// same policy, and never a page that could run something.
+pub fn missing_asset(stream: &mut Stream, note: &str) -> Result<()> {
     response(
         stream,
-        303,
+        501,
         "text/plain; charset=utf-8",
-        b"",
-        &format!("location: {location}\r\n"),
+        note.as_bytes(),
+        APP_POLICY,
+        "",
     )
 }
 /// A JSON response.
@@ -489,12 +505,22 @@ pub fn json(stream: &mut Stream, status: u16, value: &impl Serialize) -> Result<
         &serde_json::to_vec(value)?,
     )
 }
-/// The head of an event stream: no length, since only its end ends it.
-pub fn events(stream: &mut Stream) -> Result<()> {
-    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                cache-control: no-store\r\nx-accel-buffering: no\r\n\
-                x-content-type-options: nosniff\r\ncontent-security-policy: frame-ancestors 'none'; worker-src 'none'\r\n\
-                x-frame-options: DENY\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n\r\n";
+/// The head of the authority's event stream. It names the schema it speaks,
+/// so a client that reads a newer one knows what it is reading.
+pub fn view_events(stream: &mut Stream) -> Result<()> {
+    stream_head(stream, Some("lh-wire-1"))
+}
+fn stream_head(stream: &mut Stream, wire: Option<&str>) -> Result<()> {
+    let wire = match wire {
+        Some(wire) => format!("x-lh-wire: {wire}\r\n"),
+        None => String::new(),
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+         cache-control: no-store\r\nx-accel-buffering: no\r\n\
+         x-content-type-options: nosniff\r\ncontent-security-policy: {DEFAULT_POLICY}\r\n\
+         x-frame-options: DENY\r\nreferrer-policy: no-referrer\r\n{wire}connection: close\r\n\r\n"
+    );
     stream.write_all(head.as_bytes())?;
     stream.flush()?;
     Ok(())
@@ -541,6 +567,7 @@ fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         413 => "Content Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Error",
     }
@@ -731,7 +758,7 @@ mod tests {
     fn raw_destinations_duplicate_guards_and_supported_bodies_are_preserved() {
         for target in [
             "/cancel#ignored",
-            "/events?from=7#raw",
+            "/view?from=7#raw",
             "http://localhost/cancel",
             "/a/../%63ancel",
             "/é",

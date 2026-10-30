@@ -43,6 +43,11 @@ impl Env {
             truecolor: colorterm.is_some_and(|value| value == "truecolor" || value == "24bit"),
         }
     }
+    /// Whether `NO_COLOR` asks for no colour at all: a page keeps its own
+    /// tokens then, and a terminal draws everything in the foreground's.
+    pub fn plain(&self) -> bool {
+        self.no_color
+    }
     pub fn from_env() -> Self {
         Self::new(
             std::env::var_os("NO_COLOR").as_deref(),

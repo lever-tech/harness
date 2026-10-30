@@ -4,7 +4,7 @@ use crate::{
     base64,
     cancel::{self, Flag},
     clock::Clock,
-    error::{Error, Fact, Result},
+    error::{Error, Fact, PathLabel, Result},
 };
 use std::{
     ffi::CString,
@@ -242,7 +242,7 @@ impl Directory {
     }
     /// `error`, naming `name` inside this directory.
     fn named(&self, name: &str, error: Error) -> Error {
-        error.path(&self.path.join(name))
+        error.path(self.path.join(name))
     }
     pub fn file(&self, name: &str, open: Open) -> Result<File> {
         self.open_file(name, open)

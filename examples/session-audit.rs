@@ -193,14 +193,6 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../src/runtime/transport.rs"),
     ),
     ("src/serve.rs", include_bytes!("../src/serve.rs")),
-    (
-        "src/serve/client.html",
-        include_bytes!("../src/serve/client.html"),
-    ),
-    (
-        "src/serve/client.test.cjs",
-        include_bytes!("../src/serve/client.test.cjs"),
-    ),
     ("src/serve/http.rs", include_bytes!("../src/serve/http.rs")),
     (
         "src/serve/local.rs",
@@ -254,6 +246,7 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/turn/model.rs", include_bytes!("../src/turn/model.rs")),
     ("src/turn/tools.rs", include_bytes!("../src/turn/tools.rs")),
     ("src/ui.rs", include_bytes!("../src/ui.rs")),
+    ("src/ui/canvas.rs", include_bytes!("../src/ui/canvas.rs")),
     ("src/ui/command.rs", include_bytes!("../src/ui/command.rs")),
     ("src/ui/edit.rs", include_bytes!("../src/ui/edit.rs")),
     ("src/ui/input.rs", include_bytes!("../src/ui/input.rs")),

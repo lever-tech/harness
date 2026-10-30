@@ -1,0 +1,11 @@
+[package]
+name = "lh-core"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Portable front-end values and scene for lh"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-width = { workspace = true }

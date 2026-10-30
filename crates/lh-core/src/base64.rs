@@ -1,0 +1,93 @@
+//! URL-safe base64 without padding (RFC 4648 section 5): random IDs, PKCE, and
+//! login token claims. Standard base64 with padding (section 4) for data URLs.
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn encode(bytes: &[u8]) -> String {
+    encode_with(bytes, ALPHABET, false)
+}
+/// Standard base64 with `+`, `/`, and padding.
+pub fn standard(bytes: &[u8]) -> String {
+    encode_with(bytes, STANDARD, true)
+}
+fn encode_with(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut group = 0u32;
+        for (i, &byte) in chunk.iter().enumerate() {
+            group |= u32::from(byte) << (16 - 8 * i);
+        }
+        for i in 0..=chunk.len() {
+            out.push(char::from(
+                alphabet[((group >> (18 - 6 * i)) & 63) as usize],
+            ));
+        }
+        if pad {
+            out.extend(std::iter::repeat_n('=', 3 - chunk.len()));
+        }
+    }
+    out
+}
+/// `None` for padding, any other character, a cut group, or stray low bits.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    for chunk in text.as_bytes().chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut group = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            let value = ALPHABET.iter().position(|&a| a == c)? as u32;
+            group |= value << (18 - 6 * i);
+        }
+        let len = chunk.len() - 1;
+        if group & (0xff_ffff >> (8 * len)) != 0 {
+            return None;
+        }
+        out.extend_from_slice(&group.to_be_bytes()[1..=len]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_rfc_vectors_and_rejects_the_rest() {
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg"),
+            (b"fo", "Zm8"),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg"),
+            (b"fooba", "Zm9vYmE"),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff], "-_8"),
+        ] {
+            assert_eq!(encode(bytes), text);
+            assert_eq!(decode(text).as_deref(), Some(bytes), "{text}");
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(decode(&encode(&all)), Some(all));
+        for text in ["Zg==", "Z", "Zm9vY", "Zh", "Zm9=", "+/8", "Zm 9v", "Zm9v\n"] {
+            assert_eq!(decode(text), None, "{text}");
+        }
+    }
+    #[test]
+    fn standard_matches_rfc_vectors_with_padding() {
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff], "+/8="),
+        ] {
+            assert_eq!(standard(bytes), text);
+        }
+    }
+}

@@ -1,10 +1,11 @@
 //! The terminal UI, on the alternate screen: the transcript from the top down,
 //! and the input with the status line under its last row.
+mod canvas;
 pub mod command;
 mod edit;
 mod input;
 mod line;
-mod markdown;
+pub mod markdown;
 mod palette;
 mod pick;
 mod prompt;
@@ -14,26 +15,29 @@ mod terminal;
 mod width;
 mod worker;
 
+pub use lh_core::meta::Colors;
+pub use palette::Env as ColorEnv;
+pub use state::Meta as MetaFacts;
 pub use terminal::require_terminal;
 
 use crate::{
     cancel,
     clock::Clock,
     config::{Config, Paths},
-    error::{Error, Result},
+    error::{Error, PathLabel, Result},
     executor::{self, Argv},
     file::{self, Directory},
-    media::{self, Media},
+    media::{self, Media, Store},
     session::{self, Entry, Frame, History, Record, Settings},
     turn::{self, Task},
     wire::{Effort, Wire},
 };
 use command::Command;
 use input::{Code, Input, Key};
-use line::{Line, plural};
+use line::{Line, Row, RowKind, plural};
 use palette::Drawn;
 use pick::{Item, Kind, Pick};
-use state::{Action, Meta, State};
+use state::{Action, Host, Meta, State};
 use std::{
     io::{self},
     path::{Path, PathBuf},
@@ -61,12 +65,7 @@ const BACKFILL: u64 = 2 * 1024 * 1024;
 /// dropped. The blank row a message puts before it belongs to the slice it
 /// opens, and reaches back over the one before it, so two slices meet with the
 /// one blank row a whole fold leaves.
-fn backfilled(
-    path: &Path,
-    state: &State,
-    begin: u64,
-    end: u64,
-) -> Result<Option<(u64, Vec<Line>)>> {
+fn backfilled(path: &Path, state: &State, begin: u64, end: u64) -> Result<Option<(u64, Vec<Row>)>> {
     let records = session::range(path, begin, end)?;
     let cut = (records.iter()).position(|(_, record)| matches!(record, Record::Message { .. }));
     let (at, from) = match cut {
@@ -83,7 +82,7 @@ fn backfilled(
     }
     // The first row of the session has nothing above it to be set apart from.
     if begin > 0 {
-        rows.insert(0, Line(Vec::new()));
+        rows.insert(0, Row::new(0, RowKind::Paragraph, Line(Vec::new())));
     }
     Ok(Some((at, rows)))
 }
@@ -268,7 +267,7 @@ fn noted(note: String, cache: Option<String>) -> String {
 impl<'a> Ui<'a> {
     fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
         let keys = cfg.file.keys.clone();
-        let mut state = State::new(Meta::default(), clock.clone());
+        let mut state = State::new(Meta::default(), Host::default(), clock.clone());
         state.keys = keys;
         Ui {
             env: palette::Env::from_env(),
@@ -300,7 +299,7 @@ impl<'a> Ui<'a> {
     }
     /// What the banner and the status line show of this session: its name,
     /// the profile facts, and the launcher its commands run through.
-    fn meta(&self) -> Meta {
+    fn meta(&self) -> (Meta, Host) {
         let mut head = vec![self.cfg.name.clone()];
         if let Some(effort) = self
             .cfg
@@ -313,7 +312,7 @@ impl<'a> Ui<'a> {
         if self.cfg.auto {
             head.push("auto".into());
         }
-        Meta {
+        let meta = Meta {
             name: self.name.clone(),
             // One status part: spaces, not the ` · ` between parts.
             head: head.join(" "),
@@ -321,18 +320,24 @@ impl<'a> Ui<'a> {
             // model's window: that is the number the user acts on.
             compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
             http: self.cfg.file.allow_http,
+            described: self.cfg.file.command_descriptions,
+            notify: self.cfg.file.notify,
+            id: session::id(self.sessions, &self.path),
+            environment: launcher_line(&self.launcher_in_effect()),
+            auto: self.cfg.auto,
+            // The terminal keeps the colours it draws; a page reads the meta.
+            colors: None,
+        };
+        let host = Host {
             snippets: self.cfg.file.snippets.clone(),
             // Local files a prompt names resolve against lh's own directory,
             // which is the one a spawned command inherits.
             cwd: std::env::current_dir().unwrap_or_default(),
             home: std::env::var_os("HOME").map(PathBuf::from),
-            described: self.cfg.file.command_descriptions,
-            notify: self.cfg.file.notify,
-            id: session::id(self.sessions, &self.path),
-            environment: launcher_line(&self.launcher_in_effect()),
             // Set by tmux itself in every pane it runs.
             tmux: std::env::var_os("TMUX").is_some(),
-        }
+        };
+        (meta, host)
     }
     /// The command that reopens this session; it keeps its own profile and
     /// model.
@@ -366,21 +371,21 @@ impl<'a> Ui<'a> {
     /// Read the log older than the rows the view kept, fold it into rows the
     /// way a replay would, and put them in front of the ones it has, so
     /// scrolling back reaches the session's first row (D19).
-    fn backfill(&mut self, term: &mut Terminal) -> Result<()> {
+    fn backfill(&mut self) -> Result<()> {
         loop {
-            let end = term.start();
+            let end = self.state.core.start();
             if end == 0 {
-                term.done();
+                self.state.core.done();
                 return Ok(());
             }
             let begin = end.saturating_sub(BACKFILL);
             match backfilled(&self.path, &self.state, begin, end)? {
                 Some((at, rows)) => {
-                    term.prepend(rows, at);
+                    self.state.core.prepend(rows, at);
                     return Ok(());
                 }
                 // Nothing to show in this chunk: the read goes on before it.
-                None => term.retract(begin),
+                None => self.state.core.retract(begin),
             }
         }
     }
@@ -407,7 +412,6 @@ impl<'a> Ui<'a> {
             cancel::check(&cancel::CANCELLED)?;
             // The rows this tick adds began at the log length it read from:
             // a read back continues where the oldest of them started.
-            let folded = self.worker.as_ref().map_or(0, Worker::seen);
             dirty |= self.drain(term)?;
             dirty |= self.released();
             // A resize moves the rows a reflow put elsewhere; the next draw
@@ -416,10 +420,10 @@ impl<'a> Ui<'a> {
             let now = self.state.tick();
             dirty |= std::mem::replace(&mut tick, now) != now;
             if dirty {
-                term.draw(&mut self.state, folded)?;
+                term.draw(&mut self.state)?;
                 dirty = false;
-                if term.wants() {
-                    self.backfill(term)?;
+                if term.wants() && !self.state.core.exhausted {
+                    self.backfill()?;
                     dirty = true;
                 }
             }
@@ -438,7 +442,7 @@ impl<'a> Ui<'a> {
                 // A drag holds the cells it crossed: the selection a press
                 // on a row with no target began.
                 Input::Mouse(mouse) if mouse.code == Code::Drag => {
-                    self.state.drag(&mouse);
+                    self.state.local.drag(&mouse);
                     Action::None
                 }
                 Input::Mouse(mouse) if mouse.code == Code::Release => {
@@ -451,7 +455,7 @@ impl<'a> Ui<'a> {
                     // the row is the target's, so nothing is selected.
                     None if self
                         .state
-                        .hit(mouse.column, mouse.row, self.state.height)
+                        .hit(mouse.column, mouse.row, self.state.local.height)
                         .is_some() =>
                     {
                         Action::None
@@ -465,13 +469,13 @@ impl<'a> Ui<'a> {
                         // pinned block holds, so a press there is a target's,
                         // never a call's.
                         let name = (mouse.code == Code::Click)
-                            .then(|| term.transcript_row(mouse.row))
+                            .then(|| term.transcript_row(&self.state.local.rows, mouse.row))
                             .flatten()
                             .and_then(|text| self.state.call_output(&text).map(str::to_owned));
                         match name {
                             Some(name) => Action::View(name),
                             None if mouse.code == Code::Click => {
-                                self.state.hold(&mouse);
+                                self.state.local.hold(&mouse);
                                 Action::None
                             }
                             None => Action::None,
@@ -500,7 +504,8 @@ impl<'a> Ui<'a> {
                     Ok(true) => self.state.queued(&text),
                     Ok(false) => {
                         self.state.activity = Some("working");
-                        self.state.since = self.worker.as_ref().map(|worker| worker.started);
+                        self.state.since = (self.worker.as_ref())
+                            .map(|worker| self.clock.moment_at(worker.started));
                     }
                     Err(error) => {
                         self.state.fail(&error);
@@ -538,8 +543,15 @@ impl<'a> Ui<'a> {
             }
             Action::Edit => self.edit(term),
             Action::View(name) => self.view(&name, term),
-            Action::Snippet(start, path, room, runs) => {
-                let text = snippet::text(&path, room, runs, || self.output(&path, room, term));
+            Action::Snippet(start, word, room, runs) => {
+                // The word is the core's; the file it names is this host's.
+                let text = match snippet::complete(&word, &self.state.host) {
+                    Ok(Some(snippet::Found::One { path, .. })) => {
+                        snippet::text(&path, room, runs, || self.output(&path, room, term))
+                    }
+                    Ok(_) => Err(Error::new("FileNotFound")),
+                    Err(error) => Err(error),
+                };
                 self.state.insert(start, text);
             }
             Action::Answer { run, id, choice } => {
@@ -569,10 +581,7 @@ impl<'a> Ui<'a> {
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
         self.state.message = "running the snippet; Ctrl-C stops it".into();
-        term.draw(
-            &mut self.state,
-            self.worker.as_ref().map_or(0, Worker::seen),
-        )?;
+        term.draw(&mut self.state)?;
         std::thread::scope(|scope| {
             let bounds = (limit, timeout);
             let run = scope
@@ -602,7 +611,7 @@ impl<'a> Ui<'a> {
             .ok_or(Error::new("RuntimeUnavailable"))?;
         worker.start(&self.cfg, task, seen)?;
         self.state.activity = Some("working");
-        self.state.since = Some(worker.started);
+        self.state.since = Some(self.clock.moment_at(worker.started));
         Ok(())
     }
     /// Read the config again before a turn: what it says applies at once,
@@ -801,7 +810,7 @@ impl<'a> Ui<'a> {
         }
         if self.working() && self.state.activity.is_none() {
             self.state.activity = Some("working");
-            self.state.since = Some(self.clock.now());
+            self.state.since = Some(self.clock.moment());
         }
         Ok(changed)
     }
@@ -820,7 +829,7 @@ impl<'a> Ui<'a> {
         if let Err(error) = result {
             self.state.fail(&error);
         }
-        self.state.meta = self.meta();
+        (self.state.meta, self.state.host) = self.meta();
         term.colors = self.colors();
         false
     }
@@ -1013,7 +1022,7 @@ impl<'a> Ui<'a> {
     /// not stop the command; the status line says why.
     fn settle(&mut self) {
         let settings = self.settings();
-        if self.settled.as_ref() == Some(&settings) && !self.reframe.pending() {
+        if !settings.differs(self.settled.as_ref()) && !self.reframe.pending() {
             return;
         }
         if self.working() {
@@ -1134,7 +1143,7 @@ impl<'a> Ui<'a> {
     /// profile, and effort. One this view cannot take is noted,
     /// and its own kept, but not recorded: the user did not change it.
     fn take_settings(&mut self, settings: Settings) {
-        if self.settled.as_ref() == Some(&settings) {
+        if !settings.differs(self.settled.as_ref()) {
             return;
         }
         self.launcher.clone_from(&settings.environment);
@@ -1167,7 +1176,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.settled = Some(self.settings());
-        self.state.meta = self.meta();
+        (self.state.meta, self.state.host) = self.meta();
     }
     /// Take the instructions of a frame another view of the session
     /// recorded: ones it edited with ctrl-g are this session's here too, so a
@@ -1269,7 +1278,7 @@ impl<'a> Ui<'a> {
                 name: "profile",
                 arg: Some(name.into()),
             };
-            self.state.confirm(question, command);
+            self.state.local.confirm(question, command);
             return Ok(());
         }
         if let Some(effort) = dropped {
@@ -1362,7 +1371,7 @@ impl<'a> Ui<'a> {
         (self.reframe, self.instructions) = (Reframe::default(), None);
         self.state.select();
         (self.cfg, self.path) = (cfg, path);
-        self.state.meta = self.meta();
+        (self.state.meta, self.state.host) = self.meta();
         self.state.replay(&history);
         if let Some(gone) = recorded.filter(|recorded| recorded.profile != profile) {
             let profile = &gone.profile;
@@ -1435,7 +1444,7 @@ impl<'a> Ui<'a> {
                 name: "remove",
                 arg: None,
             };
-            self.state.confirm(question, command);
+            self.state.local.confirm(question, command);
             return Ok(());
         }
         // The next session stands up before this one's files go: the view is
@@ -1503,7 +1512,7 @@ impl<'a> Ui<'a> {
     /// A release ends the selection a drag made: what it covered is on the
     /// terminal's clipboard, and the frame draws none of it reversed.
     fn copy(&mut self, term: &Terminal) {
-        let Some(selection) = self.state.released() else {
+        let Some(selection) = self.state.local.released() else {
             return;
         };
         let Some(text) = term.selected(&selection) else {
@@ -1542,7 +1551,7 @@ impl<'a> Ui<'a> {
                 self.state.note("edit discarded");
                 return Ok(());
             };
-            let (cwd, kinds) = (&self.state.meta.cwd, &self.cfg.profile.media);
+            let (cwd, kinds) = (&self.state.host.cwd, &self.cfg.profile.media);
             let mut add = |path: &str| attach(path, cwd, kinds, &self.path);
             let parsed = edit::parse(&back, messages, &mut add);
             let applied = parsed.and_then(|edit| match edit.entries.clone() {
@@ -1606,6 +1615,10 @@ impl<'a> Ui<'a> {
                         }
                     }
                     self.state.edited(edit.prompt);
+                    // Keys typed while the editor had the terminal belong to
+                    // it, not to the screen it came back to.
+                    term.keys.drain()?;
+                    term.keys.resume();
                     return Ok(());
                 }
                 Err(error) => {
@@ -1843,7 +1856,7 @@ mod tests {
         let cfg = Config::load(&config, None).unwrap();
         let mut ui = Ui::new(cfg, &config, &sessions, crate::clock::Clock::test(None));
         ui.cfg.auto = true;
-        assert_eq!(ui.meta().head, "fixture high auto");
+        assert_eq!(ui.meta().0.head, "fixture high auto");
     }
     fn body(request: &Captured) -> String {
         String::from_utf8_lossy(&request.body).into_owned()
@@ -1868,7 +1881,7 @@ mod tests {
         ) -> Self {
             let cfg = Config::load(config, None).unwrap();
             let mut ui = Ui::new(cfg.clone(), config, sessions, Clock::test(None));
-            ui.state.width = 1000;
+            ui.state.local.width = 1000;
             let path = path.map_or_else(|| session::fresh(sessions).unwrap(), Path::to_owned);
             ui.open(cfg, path, name.map(str::to_owned)).unwrap();
             ui
@@ -2808,7 +2821,7 @@ mod tests {
             .start(&ui.cfg, Task::Prompt("first".into()), seen)
             .unwrap();
         ui.state.activity = Some("working");
-        ui.state.since = Some(worker.started);
+        ui.state.since = Some(ui.clock.moment_at(worker.started));
         ui.pump(|_| tmp.path().join("started").is_file().then_some(()));
         ui.key("second");
         ui.key("third");
@@ -3329,7 +3342,7 @@ mod tests {
         assert!(b.state.following);
         // Started proves a busy turn, not a model request: the phase is the
         // top rule's, never a row.
-        b.state.width = 60;
+        b.state.local.width = 60;
         b.clock.advance(Duration::from_secs(75));
         let phase = b.state.top_rule().text();
         assert!(phase.contains("working 1m15s"), "{phase:?}");
@@ -3521,12 +3534,12 @@ mod tests {
         crate::test_support::write(&config, file);
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut ui = Ui::test(&config, &sessions, None, None);
-        ui.state.meta.cwd = tmp.path().to_owned();
+        ui.state.host.cwd = tmp.path().to_owned();
         ui.enter("hi");
         let history = session::history(&ui.path, &cancel::CANCELLED).unwrap();
         let media = attach(
             "shot.png",
-            &ui.state.meta.cwd,
+            &ui.state.host.cwd,
             &ui.cfg.profile.media,
             &ui.path,
         )
@@ -3587,13 +3600,13 @@ mod tests {
         let (config, sessions) = setup(tmp.path(), &peer.url, extra);
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut ui = Ui::test(&config, &sessions, None, None);
-        ui.state.meta.cwd = tmp.path().to_owned();
+        ui.state.host.cwd = tmp.path().to_owned();
         ui.enter("hi");
         // The user adds the file in the editor, under a block of their own.
         let history = session::history(&ui.path, &cancel::CANCELLED).unwrap();
         let mut look = Message::text(Role::User, "look".into());
         let kinds = &ui.cfg.profile.media;
-        look.files = vec![attach("shot.png", &ui.state.meta.cwd, kinds, &ui.path).unwrap()];
+        look.files = vec![attach("shot.png", &ui.state.host.cwd, kinds, &ui.path).unwrap()];
         let mut entries: Vec<_> = (0..history.messages.len()).map(Entry::Keep).collect();
         entries.push(Entry::New(Box::new(look)));
         let messages = &history.messages;
@@ -3653,34 +3666,36 @@ mod tests {
                 described: true,
                 ..Meta::default()
             },
+            Host::default(),
             Clock::test(None),
         );
-        state.width = 40;
+        state.local.width = 40;
         // The whole log, as a replay reads it.
         let whole: Vec<Record> = (session::range(&path, 0, end).unwrap())
             .into_iter()
             .map(|(_, record)| record)
             .collect();
-        let expected: Vec<String> = (state.fold(&whole)).iter().map(Line::text).collect();
+        let expected: Vec<String> = (state.fold(&whole)).iter().map(Row::text).collect();
 
         // The same log read back in 4 KiB chunks, as the reader scrolling to
-        // the top reads it, and joined as the view joins them.
-        let mut term = terminal::tests::quiet();
+        // the top reads it, and joined as the window joins them.
+        let mut window = state;
         let mut at = end;
         while at > 0 {
             let begin = at.saturating_sub(4096);
-            match backfilled(&path, &state, begin, at).unwrap() {
+            match backfilled(&path, &window, begin, at).unwrap() {
                 Some((start, rows)) => {
-                    term.prepend(rows, start);
+                    window.core.prepend(rows, start);
                     at = start;
                 }
                 None => {
-                    term.retract(begin);
+                    window.core.retract(begin);
                     at = begin;
                 }
             }
         }
-        assert_eq!(term.texts(), expected);
+        let texts: Vec<String> = (window.core.body.iter()).map(Row::text).collect();
+        assert_eq!(texts, expected);
     }
     #[test]
     fn a_session_longer_than_the_row_budget_scrolls_to_its_first_prompt() {
@@ -3705,29 +3720,30 @@ mod tests {
                 described: true,
                 ..Meta::default()
             },
+            Host::default(),
             Clock::test(None),
         );
-        state.width = 40;
+        state.local.width = 40;
         // The view as it opens: the newest rows, folded, at a budget far
         // under the session's size.
-        let mut term = terminal::tests::quiet();
-        term.budget(4096);
-        let (at, rows) = backfilled(&path, &state, end.saturating_sub(4096), end)
+        let mut window = state;
+        window.core.window = 4096;
+        let (at, rows) = backfilled(&path, &window, end.saturating_sub(4096), end)
             .unwrap()
             .unwrap();
-        term.push(rows, at);
+        window.core.prepend(rows, at);
         // The reader at the oldest row kept asks for more, and the view reads
         // the log back a chunk at a time until the session's first prompt is
         // in it, keeping no more than the budget as it goes.
-        while term.start() > 0 {
-            let end = term.start();
+        while window.core.start() > 0 {
+            let end = window.core.start();
             let begin = end.saturating_sub(4096);
-            match backfilled(&path, &state, begin, end).unwrap() {
-                Some((at, rows)) => term.prepend(rows, at),
-                None => term.retract(begin),
+            match backfilled(&path, &window, begin, end).unwrap() {
+                Some((at, rows)) => window.core.prepend(rows, at),
+                None => window.core.retract(begin),
             }
         }
-        let texts = term.texts();
+        let texts: Vec<String> = (window.core.body.iter()).map(Row::text).collect();
         assert_eq!(texts.first().map(String::as_str), Some("q0"));
         assert!(
             texts.iter().any(|text| text == "q59"),
@@ -3735,16 +3751,20 @@ mod tests {
         );
         // The rows the log gave while the session ran are bounded by the
         // budget, the newest kept: the oldest leave first.
-        let wide: Vec<Line> = (0..200)
-            .map(|n| Line::raw(line::Style::Plain, format!("row {n} {:60}", "")))
-            .collect();
-        term.push(wide, end);
-        let kept: usize = term.texts().iter().map(String::len).sum();
+        for n in 0..200 {
+            window
+                .core
+                .row(Line::raw(line::Style::Plain, format!("row {n} {:60}", "")));
+        }
+        let held: Vec<String> = (window.core.body.iter()).map(Row::text).collect();
+        let kept: usize = held.iter().map(String::len).sum();
         assert!(kept <= 4096 + 61, "the view held {kept} bytes");
-        let newest = term.texts().pop().unwrap();
         assert!(
-            newest.starts_with("row 199 "),
-            "the newest row left: {newest}"
+            held.iter().any(|row| row.starts_with("row 199 ")),
+            "the newest row left"
         );
+        // Rows that leave say so, once, in a note under what is left.
+        let note = held.last().unwrap();
+        assert!(note.ends_with("left this view"), "{note}");
     }
 }

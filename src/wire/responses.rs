@@ -403,12 +403,6 @@ pub fn summary(replay: &Replay) -> Option<String> {
     }
     found.then(|| parts.join("\n\n"))
 }
-/// The state of an edited reply: only its reasoning items, or none.
-pub fn edited(replay: &Replay) -> Option<Replay> {
-    let output = (replay.output.iter()).filter(|item| item["type"] == "reasoning");
-    super::kept(replay, output.cloned().collect(), None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,7 +607,7 @@ mod tests {
             )
             .is_err()
         );
-        edited_reply.provider_state = edited(&state);
+        edited_reply.provider_state = Wire::OpenaiResponses.edited(&state);
         let body = request(
             "test",
             tool(),
@@ -634,7 +628,11 @@ mod tests {
         let replay = |output| Replay::new(Wire::OpenaiResponses, output);
         assert_eq!(summary(&replay(vec![hidden])).as_deref(), Some(""));
         assert_eq!(summary(&replay(vec![message.clone()])), None);
-        assert!(edited(&replay(vec![message])).is_none());
+        assert!(
+            Wire::OpenaiResponses
+                .edited(&replay(vec![message]))
+                .is_none()
+        );
         edited_reply.provider_state = None;
         assert!(
             request(

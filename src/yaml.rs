@@ -70,6 +70,19 @@ fn walk(value: &Value, depth: usize, merged: &mut bool) -> Result<()> {
     }
 }
 
+/// The parser's position: the name and where it failed, never its message,
+/// which can quote the values it read.
+fn named(error: &serde_yaml::Error) -> Error {
+    let yaml = Error::new("InvalidYaml");
+    match error.location() {
+        Some(at) => yaml.with(Fact::Line {
+            line: at.line(),
+            column: at.column(),
+        }),
+        None => yaml,
+    }
+}
+
 /// The parser's reason without the position the `Error` carries, cut to
 /// what a report shows.
 fn reason(error: serde_yaml::Error) -> Error {
@@ -79,7 +92,7 @@ fn reason(error: serde_yaml::Error) -> Error {
         None => String::new(),
     };
     let text = text.strip_suffix(&position).unwrap_or(&text).to_owned();
-    let named = Error::from(error);
+    let named = named(&error);
     match text.is_empty() {
         true => named,
         false => {

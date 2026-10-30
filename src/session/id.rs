@@ -1,5 +1,5 @@
 //! Session ids: new ones, and the session an id names.
-use crate::error::{Error, Result};
+use crate::error::{Error, PathLabel, Result};
 use std::path::{Path, PathBuf};
 
 /// Crockford's base32, lowercase: digits and letters but i, l, o, and u.
@@ -72,7 +72,7 @@ pub fn locate(sessions: &Path, argument: &str) -> Result<PathBuf> {
         return Err(Error::new("InvalidArgument"));
     }
     find(sessions, argument)
-        .ok_or_else(|| Error::new("UnknownSession").path(&sessions.join(argument)))
+        .ok_or_else(|| Error::new("UnknownSession").path(sessions.join(argument)))
 }
 
 /// The id of the session at `path` under `sessions`: its directory's name,

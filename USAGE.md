@@ -27,7 +27,10 @@ mk fetch          # download dependencies once
 mk                # fmt-check, clippy, Rust and client tests
 mk ci             # nix flake check: the same, as hermetic builds
 mk build          # release build, at target/release/lh
-mk test-client    # the browser event renderer, in Node with a fake DOM
+mk test-client    # page, renderer, and composer in Node with a fake DOM
+mk wasm-core      # build the portable core for wasm32-unknown-unknown
+mk wasm-test      # build and test the real WebAssembly module in Node
+mk wasm-size      # enforce 1 MiB raw / 350 KiB gzip and name the artifact
 mk test-bin       # the binary tests; LH_BIN=PATH tests another build
 mk fuzz           # the seeded tests, 20 times over on new seeds
 mk run -- ARGS    # run lh
@@ -374,9 +377,56 @@ reads and writes have 30-second per-operation timeouts, not an overall
 connection deadline. A slow peer or an event-stream reader can retain one
 of the 16 connection slots; these limits are not a safe public-ingress boundary.
 
-The page shows the transcript, an input line, a palette built from `/help`,
-and buttons for approvals; it prints reply text as the model wrote it, markers
-and all, having no renderer of its own. Routes below are relative to `/s/ID/`.
+The page is a WebAssembly client at `/s/ID/` and `/s/ID/app.html`. It loads
+one copy of `/lh.wasm` from the origin root, folds `/view` events in the
+portable `lh-core`, and renders the transcript as a **document**, not a grid:
+paragraphs, headings, lists, fences, tables, calls, notes and queued prompts
+are real elements the browser lays out, so they reflow, copy, link and read
+on a phone. Every word comes from the core.
+
+The core polls twice per frame. Poll kind 3 carries the transcript window:
+`{schema, gen, window_first, live_gen, rows, live}`. `rows` are logical rows
+(`paragraph`, `heading`, `list`, `quote`, `rule`, `fence_open/body/close`,
+`table`, `call`, `output`, `note`, `queued`, `user`) with their runs, their
+link ranges (byte offsets into the row's text, covering a link's label) and
+their spacing. A row keeps the `(url)` a terminal needs after a label; the page
+drops that decoration and turns the label into an anchor, because the range is
+what says where the link goes. The first
+poll, and any poll after `gen` changes, carries the whole window; later polls
+carry only the rows that follow the last id the page holds, and `window_first`
+rides on every poll so a trim reaches the page. `live` is the streaming block:
+the unfinished reply row, the running calls and the queued prompts. It has no
+ids, is replaced wholesale, and is re-sent only when `live_gen` changes. Poll
+kind 2 carries the state: the session's facts and colours, the turn, the status
+tokens with their ranks, the prompt and its limit, the queued count, the
+approval with the core's own display lines, and the picker with its matches.
+
+The composer is a visible textarea and the editing authority: one `TextEdit`
+per change, one `setRangeText` for a change the core makes, and composition
+that never reaches the core. Enter sends (and queues while a turn runs),
+Shift-Enter and Ctrl-J keep a newline, Ctrl-P and Ctrl-K open the palette over
+the draft, Esc closes the picker and returns to the newest row, and Ctrl-C
+cancels the turn (twice within a second clears the draft). The approval card is
+pinned above the composer with **allow**, **skip this call**, and **cancel
+turn**: the third is cancellation, never an answer. A page shows no picker of
+its own for sessions, profiles or rewinds; those lists are the terminal's, and
+`/session ID` and `/new` stay server commands.
+
+Page colours come from the config's RGB values and the session's accent;
+palette-index and default colours fall back to the page's own tokens, because
+an index belongs to the terminal that draws it. `NO_COLOR` leaves the page its
+own tokens.
+
+The first poll and the state packet are served from the same core the terminal
+folds: one reducer, one window, no second document model. The startup link goes
+through `/`, a capability hop that sends this tab to its session page; the
+fragment never enters the session page's visible URL.
+
+Routes below are relative to `/s/ID/`. `/view` is an SSE stream of
+`AuthorityEvent` (`x-lh-wire: lh-wire-1`): a bounded snapshot, then redacted
+records and live lines. Frame instructions, trace records, provider state, and
+reasoning text never cross it. A stale cursor resets from a bounded snapshot
+instead of guessing.
 `POST prompt` carries `text`; inference, `/compact` and `/rewind` also require
 `target: {incarnation, run, seen}` from the browser's observed control state.
 An explicit `run: null` means idle; `seen` is the observed log byte boundary,
@@ -394,12 +444,10 @@ an admission receipt. Full undelivered text is recoverable (in terminal Up histo
 if its combined display exceeds the input limit), not silently put into
 model history. Background polling does not acknowledge recovery: the terminal
 first retains complete text, and the browser entry waits for a successful SSE
-write. A successful write is not proof someone read it. Browser returned-input
-cards keep complete editable copies separately from transcript resets, using
-this tab's `sessionStorage` across reloads (128 entries / 512 Ki characters).
-That storage contains prompt text; closing the tab ends its lifetime, subject
-to the browser's session-restore behavior. Storage failure is shown; keep the
-page open to retain its copies. Restoring an input never submits it.
+write. A successful write is not proof someone read it. Returned input is
+merged into the page's prompt and announced with one transcript note; the page
+keeps no prompt text in `sessionStorage`, so a reload keeps only what the core
+holds. Restoring a prompt never submits it.
 Transport failure can leave admission uncertain; clients do not
 retry it automatically. Every command carries a 16-byte key the client
 generates, and the runtime keeps the last 128 receipts, so a command resent
@@ -407,6 +455,18 @@ under the same key reads the reply it was owed instead of running twice.
 Event-stream cursors are opaque and generation-qualified.
 A replay gap or server restart resets the view from a bounded log snapshot and
 current approvals. A call's output is at `/artifact/tool-N.bin`.
+
+## Embedding the core
+
+`lh-core` is a plain Rust library. `lh-wasm` is a small C ABI over one `View` per
+instance: `lh_new`, `lh_dispatch`, `lh_poll`, `lh_alloc`, `lh_dealloc`,
+`lh_dispose`, and `lh_abi_version`. Messages and commands are JSON; poll kind 0
+returns the packed `LHS1` frame, kind 1 the commands from the last dispatch,
+kind 2 the state packet, and kind 3 the document the page paints. A host
+supplies the clock in `tick`, the stream
+as `authority` messages, and performs commands such as submit, answer, cancel,
+wait, notify, and copy. No credentials, filesystem, or network access belongs
+in the module. The ABI version and frame schema are checked, not guessed.
 
 Closing a browser, leaving the terminal, switching sessions or stopping the HTTP
 listener detaches that view; it does not cancel accepted work. Work continues to

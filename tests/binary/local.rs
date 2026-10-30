@@ -292,8 +292,13 @@ fn decoded(response: Captured, expected: u16) -> Value {
     serde_json::from_slice(&response.body).unwrap()
 }
 fn public_shell(local: &Local, page: &str, prompt: &str) -> Vec<u8> {
+    // `/` serves the client that shipped before the page, and every session
+    // path serves one page: the two must each be the same for every id, and
+    // neither may name the session it was served for.
+    let (root, _) = local.request("GET", "/", &[], None);
+    assert_eq!(status(&root), 200);
     let mut shell = None;
-    for path in ["/", page, "/s/nonexistent-local-session/"] {
+    for path in [page, "/s/nonexistent-local-session/"] {
         let (response, _) = local.request("GET", path, &[], None);
         assert_eq!(status(&response), 200, "{path}");
         let text = String::from_utf8_lossy(&response.body);
@@ -309,7 +314,9 @@ fn public_shell(local: &Local, page: &str, prompt: &str) -> Vec<u8> {
             shell = Some(response.body);
         }
     }
-    shell.unwrap()
+    let shell = shell.unwrap();
+    assert_ne!(root.body, shell, "/ keeps the client it shipped with");
+    shell
 }
 fn exact_authority(local: &Local, page: &str) {
     let origin = format!("http://{}", local.host);
@@ -360,7 +367,7 @@ fn unauthorized(local: &Local, page: &str, unchanged: Option<(&Path, &[u8])>) {
         ("POST", page.to_owned()),
         ("GET", "/commands".to_owned()),
         ("GET", format!("{page}sessions")),
-        ("GET", format!("{page}events")),
+        ("GET", format!("{page}view")),
         ("GET", format!("{page}artifact/tool-0.bin")),
         ("POST", format!("{page}prompt")),
         ("POST", format!("{page}answer")),
@@ -449,7 +456,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
     );
     let fresh = navigation["navigate"].as_str().unwrap();
     assert_ne!(fresh, page);
-    let (events, stream) = local.authorized("GET", &format!("{fresh}events"), None);
+    let (events, stream) = local.authorized("GET", &format!("{fresh}view"), None);
     assert_eq!(status(&events), 200);
     let observed = decoded(
         local.authorized("GET", &format!("{fresh}sessions"), None).0,

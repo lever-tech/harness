@@ -11,9 +11,14 @@ use crate::{
     sse::{Event, Events},
     usage::{Speed, Usage},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, io::BufRead};
+
+/// The protocol values the portable core owns; a request body, the stream
+/// decoding, and the prefix hash stay here.
+pub use lh_core::wire::{CacheTtl, Effort, Reasoning, Wire};
+
+use lh_core::wire::thinking;
 
 /// Bytes of one reply's provider state.
 const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
@@ -48,17 +53,6 @@ fn sealed(mut message: Message, replay: Replay) -> Result<Message> {
     }
     message.provider_state = Some(replay);
     Ok(message)
-}
-/// What an edited reply keeps of `replay`: `output`, its reasoning, after
-/// `prefix`; none when that is empty.
-fn kept(replay: &Replay, output: Vec<Value>, prefix: Option<String>) -> Option<Replay> {
-    (!output.is_empty()).then(|| Replay {
-        output,
-        endpoint: replay.endpoint.clone(),
-        wire: replay.wire,
-        model: replay.model.clone(),
-        prefix,
-    })
 }
 /// A reply's state must say exactly what its message says, as `assemble`
 /// reads it, or be reasoning an edit kept, as `edit` checks it.
@@ -125,33 +119,6 @@ impl std::io::Write for Prefix {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Wire {
-    #[default]
-    ChatCompletions,
-    OpenaiResponses,
-    AnthropicMessages,
-}
-/// The name a backend reads a replayed reply's reasoning under. On the chat
-/// wire, most take `reasoning`; a gateway whose thinking mode checks every
-/// assistant message takes `reasoning_content`, present even when the reply
-/// had no reasoning text.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Reasoning {
-    #[default]
-    Text,
-    Content,
-}
-impl Reasoning {
-    /// The request field the reasoning goes in.
-    fn field(self) -> &'static str {
-        match self {
-            Self::Text => "reasoning",
-            Self::Content => "reasoning_content",
-        }
-    }
-}
 /// Where a request goes and what it carries besides the tools and the
 /// conversation. `cache_key` routes every turn of a session to the same
 /// prompt cache, where the wire has one; `cache_ttl` is how long Claude keeps
@@ -192,9 +159,24 @@ pub fn check(message: &Message) -> Result<()> {
         Wire::AnthropicMessages => anthropic::validate_replay(message),
     }
 }
-impl Wire {
+/// The request side of a wire: the bodies the provider encoders write are the
+/// host's, and an inherent method cannot be added to the core's `Wire`.
+pub(crate) trait Native {
     /// The request body to `to`.
-    pub fn request(
+    fn request(
+        self,
+        to: &Target,
+        tools: Vec<Value>,
+        messages: &[Message],
+        urls: &mut Urls,
+    ) -> Result<Request>;
+    /// Body fields the harness writes itself: those of a request with every
+    /// option set. `extra_body` may not replace them.
+    fn reserved(self, key: &str) -> bool;
+}
+impl Native for Wire {
+    /// The request body to `to`.
+    fn request(
         self,
         to: &Target,
         tools: Vec<Value>,
@@ -213,10 +195,10 @@ impl Wire {
         // Whether each message's seal goes, worked out once. One that does
         // not is left out: the reply goes as its text, reasoning, and calls.
         let seals: Vec<bool> = (messages.iter())
-            .map(|m| self.seals(endpoint, model, m))
+            .map(|m| seals(self, endpoint, model, m))
             .collect();
         let unsent = (messages.iter().zip(&seals))
-            .filter(|(m, sealed)| !**sealed && self.drops(m))
+            .filter(|(m, sealed)| !**sealed && drops(self, m))
             .count();
         let left = |(m, sealed): (&Message, &bool)| m.provider_state.is_some() && !sealed;
         let messages: Cow<[Message]> = match messages.iter().zip(&seals).any(left) {
@@ -252,48 +234,9 @@ impl Wire {
         request.unsent += unsent;
         Ok(request)
     }
-    /// Whether `message`'s seal, the provider's own copy, goes in a request
-    /// to `endpoint` and `model`: only to the endpoint and wire that wrote it,
-    /// except on Claude only to the same model, only while the reasoning still
-    /// says what the seal does, and only while the seal still matches the
-    /// reply's text and calls (`check`). Claude's API keeps what another model
-    /// can read. Whether the prefix holds is checked as each wire builds the
-    /// request.
-    fn seals(self, endpoint: &str, model: &str, message: &Message) -> bool {
-        let Some(replay) = &message.provider_state else {
-            return false;
-        };
-        // Chat's details do not say their text; an edit clears them (`edited` gives none).
-        let said = (replay.wire == Self::ChatCompletions)
-            || summary(replay).unwrap_or_default() == message.reasoning.as_deref().unwrap_or("");
-        replay.endpoint == endpoint
-            && replay.wire == self
-            && (self == Self::AnthropicMessages || replay.model == model)
-            && said
-            && check(message).is_ok()
-    }
-    /// How many replies' reasoning a request to `endpoint` and `model` leaves
-    /// out. Responses and Claude send reasoning only in their own seal, so
-    /// every other reply with reasoning counts. Chat sends reasoning as text,
-    /// so only a sealed reply with no reasoning text counts.
-    #[cfg(test)]
-    fn unsent(self, endpoint: &str, model: &str, messages: &[Message]) -> usize {
-        (messages.iter())
-            .filter(|m| !self.seals(endpoint, model, m) && self.drops(m))
-            .count()
-    }
-    /// Whether `message` loses reasoning when its seal does not go.
-    fn drops(self, message: &Message) -> bool {
-        let sealed = (message.provider_state.as_ref())
-            .is_some_and(|r| r.wire == Self::ChatCompletions || summary(r).is_some());
-        match self {
-            Self::ChatCompletions => sealed && message.reasoning.is_none(),
-            _ => sealed || message.reasoning.is_some(),
-        }
-    }
     /// Body fields the harness writes itself: those of a request with every
     /// option set. `extra_body` may not replace them.
-    pub fn reserved(self, key: &str) -> bool {
+    fn reserved(self, key: &str) -> bool {
         let effort = Some(Effort::High);
         let system = Message::text(Role::System, "-".into());
         let to = Target {
@@ -304,21 +247,45 @@ impl Wire {
         let body = self.request(&to, vec![json!({})], &[system], &mut Urls::default());
         body.is_ok_and(|request| request.body.get(key).is_some())
     }
-    /// The seal an edited reply keeps: its reasoning items, which go back
-    /// while the reasoning still says what they do. Chat keeps none.
-    pub fn edited(self, replay: &Replay) -> Option<Replay> {
-        match self {
-            Self::ChatCompletions => None,
-            Self::OpenaiResponses => responses::edited(replay),
-            Self::AnthropicMessages => anthropic::edited(replay),
-        }
-    }
-    /// Efforts the wire takes: Claude has no `none` or `minimal`.
-    pub fn efforts(self) -> &'static [Effort] {
-        match self {
-            Self::AnthropicMessages => &Effort::ANTHROPIC,
-            _ => &Effort::ALL,
-        }
+}
+
+/// Whether `message`'s seal, the provider's own copy, goes in a request
+/// to `endpoint` and `model`: only to the endpoint and wire that wrote it,
+/// except on Claude only to the same model, only while the reasoning still
+/// says what the seal does, and only while the seal still matches the
+/// reply's text and calls (`check`). Claude's API keeps what another model
+/// can read. Whether the prefix holds is checked as each wire builds the
+/// request.
+fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
+    let Some(replay) = &message.provider_state else {
+        return false;
+    };
+    // Chat's details do not say their text; an edit clears them (`edited` gives none).
+    let said = (replay.wire == Wire::ChatCompletions)
+        || summary(replay).unwrap_or_default() == message.reasoning.as_deref().unwrap_or("");
+    replay.endpoint == endpoint
+        && replay.wire == wire
+        && (wire == Wire::AnthropicMessages || replay.model == model)
+        && said
+        && check(message).is_ok()
+}
+/// How many replies' reasoning a request to `endpoint` and `model` leaves
+/// out. Responses and Claude send reasoning only in their own seal, so
+/// every other reply with reasoning counts. Chat sends reasoning as text,
+/// so only a sealed reply with no reasoning text counts.
+#[cfg(test)]
+fn unsent(wire: Wire, endpoint: &str, model: &str, messages: &[Message]) -> usize {
+    (messages.iter())
+        .filter(|m| !seals(wire, endpoint, model, m) && drops(wire, m))
+        .count()
+}
+/// Whether `message` loses reasoning when its seal does not go.
+fn drops(wire: Wire, message: &Message) -> bool {
+    let sealed = (message.provider_state.as_ref())
+        .is_some_and(|r| r.wire == Wire::ChatCompletions || summary(r).is_some());
+    match wire {
+        Wire::ChatCompletions => sealed && message.reasoning.is_none(),
+        _ => sealed || message.reasoning.is_some(),
     }
 }
 /// The readable reasoning a reply's state holds: `None` without any, empty
@@ -328,78 +295,6 @@ pub fn summary(replay: &Replay) -> Option<String> {
         Wire::OpenaiResponses => responses::summary(replay),
         Wire::AnthropicMessages => anthropic::summary(replay),
         Wire::ChatCompletions => None,
-    }
-}
-
-/// How long Claude keeps a cached prefix.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum CacheTtl {
-    #[serde(rename = "5m")]
-    FiveMinutes,
-    #[default]
-    #[serde(rename = "1h")]
-    OneHour,
-}
-
-/// Reasoning effort sent to the provider. `Default` is explicit: the parameter
-/// is omitted, which is also what an absent profile default means. `Disabled`
-/// is the wire's explicit `none`; models with mandatory reasoning reject it.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Effort {
-    #[serde(rename = "default")]
-    Default,
-    #[serde(rename = "none")]
-    Disabled,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    #[serde(rename = "xhigh")]
-    XHigh,
-    Max,
-}
-impl Effort {
-    /// The OpenAI-compatible vocabulary, in picker order.
-    pub const ALL: [Self; 8] = [
-        Self::Default,
-        Self::Disabled,
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-    /// Claude's vocabulary, in picker order.
-    pub const ANTHROPIC: [Self; 6] = [
-        Self::Default,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|effort| effort.label() == value)
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Disabled => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-        }
-    }
-    pub fn wire(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            other => Some(other.label()),
-        }
     }
 }
 
@@ -672,12 +567,15 @@ mod tests {
         let body = send(Wire::ChatCompletions, "n", &chat);
         assert_eq!(body["messages"][1]["reasoning"], "t");
         assert_eq!(body["messages"][1].get("reasoning_details"), None);
-        assert_eq!(Wire::ChatCompletions.unsent("https://a", "n", &chat), 0);
+        assert_eq!(unsent(Wire::ChatCompletions, "https://a", "n", &chat), 0);
         // Details with no reasoning text do not go to another model, so the
         // reply counts as unsent there.
         let mut textless = chat.clone();
         textless[1].reasoning = None;
-        assert_eq!(Wire::ChatCompletions.unsent("https://a", "n", &textless), 1);
+        assert_eq!(
+            unsent(Wire::ChatCompletions, "https://a", "n", &textless),
+            1
+        );
         // Responses' seal goes to Responses only: Chat gets the reasoning
         // text, and Claude gets neither the seal nor the text.
         let responses = sealed(
@@ -708,7 +606,7 @@ mod tests {
         let body = send(Wire::OpenaiResponses, "m", &claude);
         assert!(!body.to_string().contains("sig-synthetic"));
         assert!(!body.to_string().contains("thought-synthetic"));
-        assert_eq!(Wire::OpenaiResponses.unsent("https://a", "m", &claude), 1);
+        assert_eq!(unsent(Wire::OpenaiResponses, "https://a", "m", &claude), 1);
         let body = send(Wire::AnthropicMessages, "m", &claude);
         assert!(body.to_string().contains("sig-synthetic"));
     }

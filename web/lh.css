@@ -1,0 +1,382 @@
+/* The session as a document: one column, hairlines, one accent. Every colour
+   is a token; the page sets the accent from the session's own, and nothing
+   else here is a value a session chooses. */
+
+:root {
+  color-scheme: light dark;
+  --lh-fg: #e6e6e6;
+  --lh-dim: #b6bcc8;
+  --lh-bg: #14161a;
+  --lh-band: #1f2530;
+  --lh-line: #6b6f77;
+  --lh-accent: #7fb3ff;
+  --lh-accent-text: #a8c8ff;
+  --lh-warn: #e0b341;
+  --lh-bad: #e06c75;
+  --lh-ok: #7fb37f;
+  --lh-focus: #7fb3ff;
+  --lh-font: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --lh-measure: 66ch;
+  --lh-gap: 12px;
+  --lh-step: 4px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --lh-fg: #1b1d21;
+    --lh-dim: #4a515d;
+    --lh-bg: #fafafa;
+    --lh-band: #eceff4;
+    --lh-line: #8a8f98;
+    /* Text that carries a colour earns 4.5:1 on this page's own ground. */
+    --lh-accent: #1f5fbf;
+    --lh-accent-text: #14509f;
+    --lh-warn: #7a5200;
+    --lh-bad: #a3242b;
+    --lh-ok: #2f6b34;
+    --lh-focus: #1f5fbf;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--lh-bg);
+  color: var(--lh-fg);
+}
+
+body {
+  font-family: var(--lh-font);
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  font-variant-ligatures: none;
+  min-height: 100dvh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  /* The transcript is the scroller: the composer and the session's facts stay
+     where they are. */
+  overflow: hidden;
+  overscroll-behavior-y: contain;
+}
+
+.lh-skip {
+  position: absolute;
+  left: -999px;
+  top: 0;
+  padding: 8px;
+  background: var(--lh-band);
+  color: var(--lh-fg);
+}
+.lh-skip:focus { left: 8px; z-index: 4; }
+
+/* The page's root is the column the document fills: the transcript scrolls,
+   and the facts and the composer stay put. */
+#lh {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.lh-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: var(--lh-measure);
+  margin: 0 auto;
+  padding: 0 16px;
+}
+
+/* The banner is the first block and scrolls away with the transcript. */
+.lh-banner { padding: calc(var(--lh-step) * 4) 0 calc(var(--lh-step) * 2); }
+.lh-name { font-size: 1.05rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.lh-program, .lh-facts, .lh-note { margin: 2px 0 0; color: var(--lh-dim); }
+.lh-facts { overflow-wrap: anywhere; }
+
+.lh-transcript {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  padding-bottom: var(--lh-gap);
+}
+
+.lh-user {
+  background: var(--lh-band);
+  border-left: 2px solid var(--lh-line);
+  margin: var(--lh-gap) 0;
+  padding: 6px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.lh-p, .lh-heading, .lh-quote, .lh-call, .lh-output, .lh-note, .lh-queued {
+  margin: 0 0 var(--lh-gap);
+  overflow-wrap: anywhere;
+}
+.lh-p:empty { display: none; }
+
+.lh-facts:empty { display: none; }
+.lh-heading { font-size: 1.15em; font-weight: 700; margin-top: calc(var(--lh-gap) * 1.5); }
+.lh-heading-marker { color: var(--lh-dim); font-weight: 400; margin-right: 0.35em; }
+h3.lh-heading { font-size: 1.1em; }
+h4.lh-heading, h5.lh-heading, h6.lh-heading { font-size: 1.02em; }
+
+.lh-quote {
+  border-left: 2px solid var(--lh-line);
+  padding-left: 10px;
+  color: var(--lh-dim);
+}
+
+.lh-list { margin: 0 0 var(--lh-gap); padding-left: 0; list-style: none; }
+.lh-item { margin: 0 0 2px calc(var(--lh-depth, 0) * 16px); }
+.lh-marker { color: var(--lh-accent-text); }
+
+.lh-fence {
+  position: relative;
+  margin: 0 0 var(--lh-gap);
+  max-width: min(100%, 100ch);
+}
+.lh-fence-code {
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--lh-band);
+  border: 1px solid var(--lh-line);
+  overflow-x: auto;
+}
+.lh-fence code { white-space: pre; }
+
+/* A table scrolls inside its own box: a wrapper keeps the display a table. */
+.lh-table-wrap {
+  margin: 0 0 var(--lh-gap);
+  max-width: min(100%, 100ch);
+  overflow-x: auto;
+}
+.lh-table {
+  border-collapse: collapse;
+  display: table;
+}
+.lh-table th, .lh-table td {
+  border: 1px solid var(--lh-line);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.lh-table th { font-weight: 700; }
+
+.lh-call {
+  border-left: 2px solid var(--lh-line);
+  padding: 2px 0 2px 10px;
+  color: var(--lh-dim);
+}
+.lh-call.lh-attention { border-left-color: var(--lh-bad); }
+.lh-call.lh-running { border-left-color: var(--lh-accent); }
+.lh-copy, .lh-save {
+  margin-left: 8px;
+  font: inherit;
+  font-size: 0.75rem;
+  color: var(--lh-accent-text);
+  background: var(--lh-bg);
+  border: 1px solid var(--lh-line);
+  padding: 0 6px;
+  cursor: pointer;
+}
+.lh-fence > .lh-copy { position: absolute; top: 4px; right: 6px; margin: 0; }
+
+.lh-note, .lh-queued { color: var(--lh-dim); }
+.lh-warn { color: var(--lh-warn); }
+
+.lh-live {
+  border-top: 1px dashed var(--lh-line);
+  padding-top: 2px;
+}
+.lh-live:empty { border-top: 0; }
+
+.lh-secondary { color: var(--lh-dim); }
+.lh-accent, .lh-link { color: var(--lh-accent-text); }
+.lh-code {
+  color: var(--lh-accent-text);
+  background: var(--lh-band);
+  padding: 0 3px;
+}
+.lh-bold { font-weight: 700; }
+.lh-italic { font-style: italic; }
+.lh-bold_italic { font-weight: 700; font-style: italic; }
+.lh-name { color: var(--lh-accent-text); }
+a { color: var(--lh-accent-text); text-decoration: underline; text-underline-offset: 2px; }
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--lh-line);
+  margin: var(--lh-gap) 0;
+}
+
+/* The composer and one thin status row, always visible. */
+/* The composer and what waits for an answer sit under the document: the
+   transcript is the only scroller, so nothing here is pinned or sticky. */
+.lh-foot {
+  /* Beside the document, and on the same measure: the page's footer. A
+     keyboard, an approval and a picker can all be tall at once; the footer
+     scrolls before it pushes the transcript off an unscrollable page. */
+  width: 100%;
+  max-width: var(--lh-measure);
+  max-height: 60dvh;
+  overflow-y: auto;
+  flex: 0 0 auto;
+  margin: 0 auto;
+  background: var(--lh-bg);
+  border-top: 1px solid var(--lh-line);
+  padding: 8px 16px max(8px, env(safe-area-inset-bottom));
+}
+
+.lh-prompt { display: flex; gap: 8px; align-items: flex-end; }
+
+.lh-field {
+  flex: 1 1 auto;
+  min-height: 2.2rem;
+  max-height: 40dvh;
+  resize: none;
+  font: inherit;
+  color: var(--lh-fg);
+  background: var(--lh-band);
+  border: 1px solid var(--lh-line);
+  border-radius: 2px;
+  padding: 6px 8px;
+  overflow-y: auto;
+}
+.lh-field:focus-visible, button:focus-visible, .lh-transcript:focus-visible {
+  outline: 2px solid var(--lh-focus);
+  outline-offset: 2px;
+}
+
+.lh-send, .lh-button {
+  font: inherit;
+  color: var(--lh-fg);
+  background: var(--lh-band);
+  border: 1px solid var(--lh-line);
+  border-radius: 2px;
+  padding: 6px 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+.lh-send[aria-disabled="true"], .lh-send:disabled { opacity: 0.5; cursor: not-allowed; }
+.lh-allow { border-color: var(--lh-ok); }
+.lh-cancel { border-color: var(--lh-bad); }
+
+.lh-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: baseline;
+  font-size: 0.8125rem;
+  color: var(--lh-dim);
+  padding-top: 6px;
+  min-height: 1.2em;
+}
+.lh-token {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: default;
+}
+.lh-cancel-token {
+  color: var(--lh-bad);
+  border-bottom: 1px dotted currentColor;
+  cursor: pointer;
+}
+.lh-sep { opacity: 0.6; }
+
+.lh-chip {
+  position: fixed;
+  right: 16px;
+  bottom: 96px;
+  font: inherit;
+  color: var(--lh-bg);
+  background: var(--lh-accent-text);
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.lh-approval {
+  border: 1px solid var(--lh-line);
+  border-left: 3px solid var(--lh-warn);
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+.lh-approval pre {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+  font: inherit;
+}
+.lh-approval-q { margin: 0 0 6px; color: var(--lh-warn); }
+.lh-approval-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.lh-picker { border-top: 1px solid var(--lh-line); margin-bottom: 8px; }
+.lh-pick-head { margin: 6px 0 2px; color: var(--lh-dim); }
+.lh-pick-list { list-style: none; margin: 0; padding: 0; max-height: 30dvh; overflow-y: auto; }
+.lh-pick-button {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--lh-fg);
+  background: none;
+  border: 0;
+  padding: 4px 6px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.lh-pick-item[aria-selected="true"] { background: var(--lh-band); }
+.lh-pick-list:focus-visible { outline: 2px solid var(--lh-focus); outline-offset: 2px; }
+.lh-pick-label { color: var(--lh-accent-text); min-width: 0; }
+.lh-pick-detail { color: var(--lh-dim); min-width: 0; overflow-wrap: anywhere; }
+.lh-pick-count { margin: 2px 0 6px; color: var(--lh-dim); font-size: 0.8125rem; }
+
+.lh-announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 599px) {
+  .lh-main { padding: 0 12px; }
+  .lh-foot { padding: 8px 12px max(8px, env(safe-area-inset-bottom)); }
+  .lh-banner { padding-top: 8px; }
+  .lh-name { font-size: 1em; }
+  .lh-banner .lh-facts { display: none; }
+  .lh-send { min-width: 44px; }
+  .lh-chip { bottom: 84px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+
+@media (forced-colors: active) {
+  .lh-user, .lh-quote, .lh-call { border-left: 2px solid CanvasText; }
+  .lh-marker, .lh-accent, .lh-link, .lh-pick-label { color: CanvasText; }
+  .lh-pick-item[aria-selected="true"] {
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
+  }
+}

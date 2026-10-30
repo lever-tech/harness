@@ -117,6 +117,11 @@ pub(super) fn safe_ancestors(parent: &Path) -> Result<()> {
     // SAFETY: geteuid takes no pointers and has no memory effects.
     let uid = unsafe { libc::geteuid() };
     for path in parent.ancestors().skip(1) {
+        // Root cannot be renamed or replaced by any other user, even when a
+        // sandbox gives it an unusual owner or mode.
+        if path.parent().is_none() {
+            continue;
+        }
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_dir()
             || (meta.uid() != 0 && meta.uid() != uid)

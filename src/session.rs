@@ -17,18 +17,19 @@ pub use live::{
 };
 
 pub use history::{
-    Attempt, Child, Entry, Failure, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT,
-    Record, Settings,
+    Attempt, Child, Entry, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record,
+    Settings,
 };
 pub use id::{argument, find, id, locate, new_id, under_root, valid_id};
 pub use list::{Inventory, Listing, inventory, recorded};
 pub use spending::{Agent, Snapshot, Spending};
+pub(crate) use trace::turn;
 pub use trace::{Build, Origin, Trace};
 
 use crate::{
     cancel::{self, Flag},
     conversation::Message,
-    error::{Error, Fact, Result},
+    error::{Error, Fact, PathLabel, Result},
     executor::Argv,
     file::{self, Directory, Open},
     json,

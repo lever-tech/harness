@@ -1,5 +1,10 @@
-//! Capture source provenance at build time, never while answering a prompt.
-use std::{env, path::Path, process::Command};
+//! Capture source provenance at build time, never while answering a prompt,
+//! and carry the WebAssembly client into the binary when a build has one.
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -15,6 +20,7 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    wasm();
     let sources = ["src", "Cargo.toml", "Cargo.lock", "build.rs", "flake.nix"];
     for path in sources {
         println!("cargo:rerun-if-changed={path}");
@@ -66,5 +72,31 @@ fn main() {
     args.extend(sources);
     if let Some(status) = git(&args) {
         println!("cargo:rustc-env=LH_BUILD_DIRTY={}", !status.is_empty());
+    }
+}
+
+/// Copy the WebAssembly client into `OUT_DIR`, or leave an empty file:
+/// `serve` embeds whatever is there and answers 501 without it, so no build of
+/// `lh` needs the toolchain that makes it. `LH_WASM` names an artifact a build
+/// produced elsewhere; a `web/lh.wasm` beside the sources is used as it stands.
+fn wasm() {
+    let out = env::var_os("OUT_DIR").expect("cargo runs a build script with OUT_DIR");
+    let asset = Path::new(&out).join("lh.wasm");
+    let local = Path::new("web/lh.wasm").to_owned();
+    // The build that embeds the asset must notice a new one.
+    println!("cargo:rerun-if-env-changed=LH_WASM");
+    println!("cargo:rerun-if-changed=web/lh.wasm");
+    let named = env::var_os("LH_WASM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| local.clone());
+    if named != local {
+        println!("cargo:rerun-if-changed={}", named.display());
+    }
+    let copied = named
+        .is_file()
+        .then(|| fs::copy(&named, &asset).ok())
+        .flatten();
+    if copied.is_none() {
+        fs::write(&asset, b"").expect("write the empty wasm asset");
     }
 }
