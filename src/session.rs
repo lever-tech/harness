@@ -21,7 +21,7 @@ pub use history::{
     Settings,
 };
 pub use id::{argument, find, id, locate, new_id, under_root, valid_id};
-pub use list::{Inventory, Listing, inventory, recorded};
+pub use list::{Inventory, Listing, checked, inventory, recorded, unchecked, working};
 pub use spending::{Agent, Snapshot, Spending};
 pub(crate) use trace::turn;
 pub use trace::{Build, Origin, Trace};
@@ -369,14 +369,23 @@ pub fn fresh(sessions: &Path) -> Result<PathBuf> {
         }
     }
 }
-/// Delete the session at `path` under `sessions`: its log, its files, and the
-/// child sessions in its `agents`. A directory lh did not make under the
-/// sessions root is the user's own, and lh never deletes it.
-pub fn remove(sessions: &Path, path: &Path) -> Result<()> {
-    if !under_root(sessions, path) {
-        return Err(Error::new("SessionNotOwned").path(path));
+/// The file that marks a session removed: it and its children stay on disk,
+/// and the picker leaves them out.
+pub const REMOVED: &str = ".removed";
+
+/// Mark `path` removed, and its children with it: nothing is deleted, so a
+/// session's files stay readable by their id.
+pub fn removed_by(path: &Path) -> Result<()> {
+    std::fs::write(path.join(REMOVED), "").map_err(|error| Error::from(error).path(path))?;
+    for (_, child) in children(path) {
+        removed_by(&child)?;
     }
-    std::fs::remove_dir_all(path).map_err(|error| Error::from(error).path(path))
+    Ok(())
+}
+
+/// Whether `path` is marked removed.
+pub fn is_removed(path: &Path) -> bool {
+    path.join(REMOVED).exists()
 }
 /// Open the log to read it, without a lock: a turn may be writing it.
 fn reader(path: &Path) -> Result<File> {
@@ -678,11 +687,9 @@ mod tests {
         assert_eq!(complete_end(&path).unwrap_err().name(), "HistoryLimit");
     }
     #[test]
-    fn remove_takes_a_session_and_its_children_but_never_one_outside_the_root() {
+    fn removed_by_marks_a_session_and_its_children_and_deletes_nothing() {
         let tmp = tempdir();
-        let sessions = tmp.path().join("sessions");
-        crate::file::create_dir(&sessions).unwrap();
-        let path = sessions.join("abc");
+        let path = tmp.path().join("abc");
         let mut session = start(&path);
         message(&mut session, Message::text(Role::User, "q".into()));
         drop(session);
@@ -692,18 +699,11 @@ mod tests {
         let mut child_session = start(&child);
         message(&mut child_session, Message::text(Role::User, "q".into()));
         drop(child_session);
-        remove(&sessions, &path).unwrap();
-        assert!(!path.exists());
-        // A directory lh did not make under the root stays as it is.
-        let outside = tmp.path().join("mine");
-        let mut own = start(&outside);
-        message(&mut own, Message::text(Role::User, "q".into()));
-        drop(own);
-        assert_eq!(
-            remove(&sessions, &outside).unwrap_err().name(),
-            "SessionNotOwned"
-        );
-        assert!(outside.join(LOG).is_file());
+        assert!(!is_removed(&path) && !is_removed(&child));
+        removed_by(&path).unwrap();
+        // The marker hides both, and both keep every file they had.
+        assert!(is_removed(&path) && is_removed(&child));
+        assert!(path.join(LOG).is_file() && child.join(LOG).is_file());
     }
     fn message(session: &mut Session, message: Message) {
         session.append(Record::Message { message }).unwrap();

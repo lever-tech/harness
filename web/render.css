@@ -45,6 +45,7 @@
 .lh-bold-italic { font-weight: 700; font-style: italic; }
 
 /* Row fills; a user message reads as a rectangle to the grid's width. */
+.lh-badge { background: var(--lh-secondary, var(--lh-dim, #8b93a1)); color: var(--lh-fg, #e6e6e6); }
 .lh-fill-user { background: var(--lh-user, #1f2530); }
 .lh-fill-badge { background: var(--lh-accent, #7fb3ff); color: var(--lh-bg, #14161a); }
 

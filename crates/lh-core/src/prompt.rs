@@ -29,6 +29,9 @@ pub struct Prompt {
     history: Texts<String, { usize::MAX }, HISTORY_LIMIT>,
     /// The text typed before stepping.
     draft: String,
+    /// How many rows above the cursor the window over the prompt is shown:
+    /// zero follows the cursor, and any edit brings it back.
+    pub scroll: usize,
 }
 impl Prompt {
     /// Replace the whole text: an `$EDITOR` result, a recalled prompt, or
@@ -99,9 +102,18 @@ impl Prompt {
             false => self.text.len(),
         });
     }
+    /// Move the window over the prompt one row further back, or nearer the
+    /// cursor, within the `total` rows the text takes.
+    pub fn window(&mut self, back: bool, total: usize) {
+        self.scroll = match back {
+            true => (self.scroll + 1).min(total.saturating_sub(1)),
+            false => self.scroll.saturating_sub(1),
+        };
+    }
     /// Move the cursor without changing the text.
     fn focus(&mut self, at: usize) {
         self.cursor = at;
+        self.scroll = 0;
         debug_assert!(self.text.is_char_boundary(self.cursor));
     }
     fn type_text(&mut self, text: &str) -> Result<()> {

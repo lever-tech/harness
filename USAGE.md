@@ -142,10 +142,17 @@ read, stale input is refused and returned rather than run against unseen
 settings. Local disks are supported; slow/network filesystems and
 uninterruptible kernel I/O are not qualified. Such stalls cannot guarantee a
 shutdown deadline, stopped provider billing or forced cleanup.
-Only working descendants appear on the strip above the input's top rule,
-as `/session PARENT/NAME`.
+Only working descendants appear on the strip above the input's top rule: one
+row each, the agent spinner in the secondary colour, then the child's name,
+what it is doing, and how long, as `⠋ reviewer · generating · 12s`. What it is
+doing is the parent's own word for the phase, `generating`, `tooling` or
+`agenting`. More children than the strip has rows leave `N more agents`. A
+click on a row opens that child.
 Idle children remain accessible through `/session`. Open one to inspect or
 message it; busy input queues for the next pause, and idle input starts work.
+While the parent waits for children, the first child to finish ends the wait:
+the model reads what that one said and decides whether to act or to wait again
+for the rest.
 While the parent waits for children,
 busy input ends that wait at once; the children keep running. Active parent cancellation still reaches linked
 children; later independent work is not silently linked to an old parent.
@@ -175,18 +182,21 @@ its id when it has none, at its right end. Both rules and the phase are the
 accent; the typed prompt between them is not.
 
 One strip sits above the top rule: the question an approval waits on, the
-running children as `/session PARENT/NAME`, and, while the reader is scrolled
-back, `↓ latest message · esc`. `pgup` and `pgdn` read further back and nearer
-the newest row, as `shift-up`, `shift-down` and the wheel do; the offset
-counts back from the newest row, so a turn that keeps writing moves nothing
-the reader is looking at. The view keeps 16 MiB of rows and reads the log back
-2 MiB at a time as the reader asks for more, so a session of any length
-scrolls to its first prompt. `esc` returns to the newest row.
+running children, and, while the reader is scrolled back, the badge
+`↓ latest message · ctrl+down`, on the secondary colour behind the
+foreground's words and only as wide as they are. `pgup` and `pgdn` read
+further back and nearer the newest row, as `shift-up`, `shift-down` and the
+wheel do; the offset counts back from the newest row, so a turn that keeps
+writing moves nothing the reader is looking at. The view keeps 16 MiB of rows
+and reads the log back 2 MiB at a time as the reader asks for more, so a
+session of any length scrolls to its first prompt. `ctrl+down` returns to the
+newest row.
 
 The prompt's rows are capped at half the screen or three, whichever is more,
 and a longer prompt counts what is out of sight on the middle of the rules
 around it, `↑ N more` above and `↓ N more` below in one column, with the
-cursor's row always in sight. A picker opens under the bottom rule and the
+cursor's row always in sight. `alt+up` and `alt+down` scroll the prompt's own
+rows, and a click on a `↑ N more` count puts the cursor at that end. A picker opens under the bottom rule and the
 status line under that. `/rewind` and an editor edit repaint the
 transcript from the log, and a switch to another session or a new width reads
 it again and writes it from the top.
@@ -238,7 +248,9 @@ retry delays, and local cancellation. Hidden provider reasoning without
 streamed output leaves it at `requested`. A busy turn recovered from the log
 alone shows no model phase until a request event arrives.
 Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
-show once they end; a finished call joins the transcript as a secondary row.
+show once they end, and a running `agent` call turns through a second set
+(cli-spinners `dots`), so a row that waits on an agent never reads as a call
+that runs; a finished call joins the transcript as a secondary row.
 Reasoning shows as the time it took, `Thinking 4s`, in the block of calls it
 led to; what it said is never shown, and Ctrl-G shows it in the editor.
 
@@ -256,12 +268,15 @@ without queued messages does nothing.
 | --- | --- |
 | Enter | Send; while a turn runs, queue for its next pause, or end a wait for children at once. With empty input, interrupt and send all queued messages now |
 | Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
-| Esc | Return to the newest row; else close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
-| Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR` |
+| Esc | Close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
+| Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR`; a chat with no messages opens with its system message |
 | Up, Down | Move between lines, then through sent prompts |
 | PgUp, PgDn, Shift-Up, Shift-Down, wheel | Read the transcript further back or nearer the newest row |
+| Ctrl-Down | Return to the newest row |
+| Alt-Up, Alt-Down | Scroll the prompt's own rows, when it holds more than fit |
+| Ctrl-Left, Ctrl-Right | Step back or on through the sessions that run or wait |
 | `/` | Open the command list at once; each letter filters it |
-| Ctrl-P | Open every command over the prompt, filling it and never sending it |
+| Ctrl-P | Close a list, or open every command over what is typed: Enter runs one and leaves the draft, Tab fills it in |
 | Tab | Complete a `/` command or `$name` snippet; several open a list |
 | Ctrl-W, Ctrl-U, Ctrl-A, Ctrl-E | Delete a word or to the line's start; jump to the line's start or end |
 | Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
@@ -275,8 +290,19 @@ name opens the session list, a call's row opens the file its output went to,
 and a folded block's row opens or folds the block. A drag over anything a click does not act on selects the cells it covers,
 shown reversed, and letting go copies them as they are drawn to the terminal's
 clipboard, through OSC 52: a terminal that does not take that sequence copies
-nothing, and tmux needs `set-clipboard on`. Shift+drag is the terminal's own
+nothing. Inside tmux the text also goes to tmux itself, as its newest buffer,
+which the version that can writes to the terminal outside tmux too; a tmux
+without that keeps the buffer alone, so paste inside tmux works and paste
+elsewhere needs `set-clipboard on`. Shift+drag is the terminal's own
 selection, over every row.
+
+The `commands` section of the config gives the `/` commands other names:
+`{"s": "session", "delete": "remove"}` makes `/s` and `/delete` work as
+`/session` and `/remove`. An alias is 1 to 32 letters, digits, `-` and `_`,
+starts with a letter or a digit, and names a command the help lists, never
+another alias. The command list and the palette show each alias after the
+commands, with the usage of the command it runs, and Tab completes it; the
+help keeps one row per command, since an alias names no command of its own.
 
 The `keys` section of the config binds each key to actions, tried in order:
 the first whose condition holds runs, and a key none applies to types as
@@ -294,15 +320,16 @@ cancellation.
 | `/profile [TEXT]` | Switch profile and apply the config, or pick one |
 | `/effort [VALUE]` | Set reasoning effort, or pick one |
 | `/environment` | Edit the launcher in effect for this session, one word per line; `/profile` replaces it |
-| `/session [TEXT]` | Open a session by id, name, or profile, or pick one |
+| `/session [TEXT]` | Open a session by id, name, or profile, or pick one; the list puts the sessions that run, or finished unseen, first, marked `⢄` and `✓` |
 | `/rewind [N]` | Drop the last N prompts and their replies, or pick N |
-| `/remove` | Delete this session, its files and its child sessions, then start a new one |
+| `/remove` | Hide this session, and its child sessions, then start a new one; their files stay |
 | `/compact [TEXT]` | Summarize and drop the work so far |
 | `/help`, `/q` | Help, quit |
 
 In a list, typing filters it, Up and Down move, Enter picks, Tab fills the
 choice into the prompt, and Esc closes it. Text that matches one choice acts
-at once. A profile switch that re-reads the conversation shows its cost and
+at once. In the palette Enter runs the command it names and leaves the draft
+as it is, and Tab fills it in instead, for a draft the user is still writing. A profile switch that re-reads the conversation shows its cost and
 waits for **y**.
 
 In the editor each message is a `::: kind` block; change, delete, or add
@@ -494,8 +521,8 @@ does not restart accepted work. Unknown IDs create nothing.
 
 `/profile` and `/q` are refused; choose a profile by restarting
 `lh serve --profile NAME`. `/remove` is refused too: a page is bound to its
-session's id, and deleting it under the other pages of a shared session is not
-one viewer's call. Delete a session from the terminal UI. `/effort VALUE`
+session's id, and hiding it under the other pages of a shared session is not
+one viewer's call. Hide a session from the terminal UI. `/effort VALUE`
 requires an explicit value.
 `/session ID` requires an ID, not a terminal name/path picker, and only opens
 sessions with the current profile. Bare `/rewind` drops one

@@ -30,9 +30,33 @@ fn header_of(log: &File) -> Result<Header> {
 /// log goes; `None` when there is none. Unchecked: the picker shows them and
 /// a resume takes its profile from them.
 fn settings(log: &File) -> Option<Settings> {
+    match newest(log, &[SETTINGS]) {
+        Some(Record::Settings(settings)) => Some(settings),
+        _ => None,
+    }
+}
+
+/// How the newest turn of a session stands: `Some(true)` when it ended and
+/// `Some(false)` while it runs, from the last `started` or `done` record;
+/// `None` when the log holds neither.
+fn settled(log: &File) -> Option<bool> {
+    match newest(log, &[STARTED, DONE]) {
+        Some(Record::Done { .. }) => Some(true),
+        Some(Record::Started { .. }) => Some(false),
+        _ => None,
+    }
+}
+
+const SETTINGS: &[u8] = b"\n{\"type\":\"settings\"";
+const STARTED: &[u8] = b"\n{\"type\":\"started\"";
+const DONE: &[u8] = b"\n{\"type\":\"done\"";
+
+/// The newest record whose line begins with any of `marks`, read backward
+/// from the end, a chunk at a time, as far as a log goes. Only the record's
+/// kind matters to callers, so what comes back is the newest one parsed.
+fn newest(log: &File, marks: &[&[u8]]) -> Option<Record> {
     const CHUNK: usize = 64 * 1024;
     let end = log.metadata().ok()?.len() as usize;
-    let mark = b"\n{\"type\":\"settings\"";
     let (mut tail, mut start) = (Vec::new(), end);
     while start > 0 && end - start < HISTORY_LIMIT {
         let step = start.min(CHUNK);
@@ -43,24 +67,72 @@ fn settings(log: &File) -> Option<Settings> {
         // the chunk cuts can still hold a mark that starts in it.
         chunk.extend_from_slice(&tail);
         tail = chunk;
-        // Only marks that begin in the new chunk are new. A line without
-        // its end is still being written.
-        let found = (0..step).rev().filter(|&at| tail[at..].starts_with(mark));
+        // Only marks that begin in the new chunk are new, newest first. A
+        // line without its end is still being written.
+        let found = (0..step)
+            .rev()
+            .filter(|&at| marks.iter().any(|mark| tail[at..].starts_with(mark)));
         for at in found {
             let line = &tail[at + 1..];
             let Some(end) = line.iter().position(|&b| b == b'\n') else {
                 continue;
             };
-            return match json::parse(&line[..=end]).ok()? {
-                Record::Settings(settings) => Some(settings),
-                _ => None,
-            };
+            return json::parse(&line[..=end]).ok();
         }
         if let Some(cut) = tail.iter().position(|&b| b == b'\n') {
             tail.truncate(cut + 1);
         }
     }
     None
+}
+
+/// What a running session is doing now, in the words a turn's phase uses, and
+/// when the turn it runs began: `None` when its log shows no turn in flight.
+/// A call it waits on names `tooling`, or `agenting` for a child of its own,
+/// and its model's own work is `generating`.
+pub fn working(path: &Path) -> Result<Option<(&'static str, Option<u64>)>> {
+    let flag = crate::cancel::Flag::new(false);
+    let history = super::history(path, &flag)?;
+    if !history.open {
+        return Ok(None);
+    }
+    let activity = match history.transcript.pending().front() {
+        None => "generating",
+        Some(id) => {
+            let call = (history.messages.iter())
+                .flat_map(|message| &message.tool_calls)
+                .find(|call| &call.id == id);
+            match call.map(|call| call.function.name.as_str()) {
+                Some("agent") => "agenting",
+                _ => "tooling",
+            }
+        }
+    };
+    Ok(Some((activity, history.started_ms)))
+}
+
+/// The file a view leaves when it has shown a session: the log's own write
+/// time is compared with it, so a turn that ended after it is news.
+pub const SEEN: &str = ".seen";
+
+/// `path`'s newest turn ended after a view last showed it, and none runs: a
+/// session that is done and not checked yet.
+pub fn unchecked(path: &Path) -> bool {
+    let modified = |name: &str| std::fs::metadata(path.join(name)).and_then(|file| file.modified());
+    let Ok(log) = modified(LOG) else {
+        return false;
+    };
+    let seen = modified(SEEN);
+    match seen {
+        Ok(seen) => log > seen,
+        Err(_) => true,
+    }
+}
+
+/// Note that a view showed `path` as it stands: what it does after this is
+/// news. A session whose directory cannot be written stays unchecked.
+pub fn checked(path: &Path) {
+    let _ = std::fs::write(path.join(SEEN), "");
 }
 
 /// One picker row.
@@ -73,6 +145,8 @@ pub struct Listing {
     pub settings: Option<Settings>,
     /// A turn holds the session's log: another view is running it.
     pub busy: bool,
+    /// Its newest turn ended, and no view has shown it since.
+    pub done: bool,
 }
 pub struct Inventory {
     pub entries: Vec<Listing>,
@@ -97,6 +171,11 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
             continue;
         };
         let path = entry.path();
+        // A session a view marked removed is out of the picker; its files
+        // stay where they are.
+        if super::is_removed(&path) {
+            continue;
+        }
         let modified = std::fs::metadata(path.join(LOG))
             .and_then(|metadata| metadata.modified())
             .ok();
@@ -119,14 +198,22 @@ pub fn inventory(sessions: &Path, limit: usize) -> Result<Inventory> {
 /// One session's row, then its children's.
 fn list(entries: &mut Vec<Listing>, unavailable: &mut usize, id: String, path: PathBuf) {
     let log = reader(&path);
+    let ended = (log.as_ref().ok()).and_then(settled);
     match log.and_then(|log| Ok((header_of(&log)?, settings(&log)))) {
-        Ok((header, settings)) => entries.push(Listing {
-            id: id.clone(),
-            path: path.clone(),
-            created_ms: header.created_ms,
-            settings,
-            busy: super::busy(&path),
-        }),
+        Ok((header, settings)) => {
+            let busy = super::busy(&path);
+            // A session another view runs is not one that finished unseen;
+            // only its log's newest turn says whether it ended at all.
+            let done = !busy && ended == Some(true) && unchecked(&path);
+            entries.push(Listing {
+                id: id.clone(),
+                path: path.clone(),
+                created_ms: header.created_ms,
+                settings,
+                busy,
+                done,
+            });
+        }
         Err(_) => *unavailable += 1,
     }
     for (name, child) in super::children(&path) {

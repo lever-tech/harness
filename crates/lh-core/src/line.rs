@@ -26,6 +26,10 @@ pub enum Style {
     /// Inline code: the terminal inks it as the accent, and a page sets it in
     /// its code face.
     Code,
+    /// A floating piece of its own, such as the way back from a scroll: the
+    /// secondary color behind the foreground's text, only as wide as the
+    /// words it holds.
+    Badge,
 }
 
 /// One link a row's text holds: the byte range of `Line::text()` that covers
@@ -225,38 +229,118 @@ impl Line {
         self.0.retain(|(_, text)| !text.is_empty());
         self
     }
-    /// The rows `self` takes at `width` columns, spans and styles kept: a row
-    /// ends wherever it is full, as the terminal would break it, and a cell
-    /// wider than the row keeps one of its own. A line with no text is one
+    /// The rows `self` takes at `width` columns, spans and styles kept. A row
+    /// breaks at the last space that fits, so a word stays whole where it can,
+    /// and a word wider than a row is cut where the row fills. A row's own
+    /// indentation hangs under every row it takes. A line with no text is one
     /// blank row.
     pub fn wrap(&self, width: usize) -> Vec<Line> {
-        let width = width.max(1);
         // A row with no cells keeps the spans it has: a blank row of the
         // user's message still carries the style that fills it.
         if self.0.iter().all(|(_, text)| text.is_empty()) {
             return vec![self.clone()];
         }
-        let mut rows = vec![Line(Vec::new())];
-        let mut column = 0;
-        let mut cell = String::new();
-        for (style, text) in &self.0 {
-            for ch in text.chars() {
-                cell.clear();
-                shown(ch, &mut cell);
-                let cells = columns(&cell);
-                if column + cells > width && column > 0 {
-                    rows.push(Line(Vec::new()));
-                    column = 0;
+        (self.rows(width).into_iter()).map(Line::of_cells).collect()
+    }
+    /// The rows this line takes at `width`, as cells and styles: what `wrap`
+    /// makes, before the cells are joined into spans.
+    fn rows(&self, width: usize) -> Vec<Vec<(char, Style)>> {
+        let width = width.max(1);
+        let words = self.words();
+        if words.iter().all(|word| word.is_empty()) {
+            return vec![self.cells()];
+        }
+        // The line's own indentation, kept under every row it takes: an
+        // indented row stays indented, and a wrapped one reads as its own.
+        let mut hang: Vec<(char, Style)> = Vec::new();
+        if let Some(first) = words.first().filter(|word| is_gap(word)) {
+            let cells: usize = first.iter().map(|(ch, _)| char_columns(*ch)).sum();
+            if cells < width {
+                hang.clone_from(first);
+            }
+        }
+        let hang_width = hang_width(&hang);
+        let mut rows: Vec<Vec<(char, Style)>> = vec![Vec::new()];
+        let mut used = 0;
+        for word in &words {
+            let cells: usize = word.iter().map(|(ch, _)| char_columns(*ch)).sum();
+            if is_gap(word) {
+                // A gap goes where it fits, and one that does not fit goes:
+                // a row never starts with the space it broke at.
+                if used + cells <= width {
+                    rows.last_mut().unwrap().extend(word.iter().cloned());
+                    used += cells;
                 }
+                continue;
+            }
+            if used + cells > width && used > hang_width {
                 let row = rows.last_mut().unwrap();
-                match row.0.last_mut() {
-                    Some((last, run)) if last == style => run.push_str(&cell),
-                    _ => row.0.push((*style, cell.clone())),
+                while row.last().is_some_and(|(ch, _)| *ch == ' ') {
+                    row.pop();
                 }
-                column += cells;
+                rows.push(hang.clone());
+                used = hang_width;
+            }
+            for (ch, style) in word {
+                let cells = char_columns(*ch);
+                if used + cells > width && used > hang_width {
+                    let row = rows.last_mut().unwrap();
+                    while row.last().is_some_and(|(ch, _)| *ch == ' ') {
+                        row.pop();
+                    }
+                    rows.push(hang.clone());
+                    used = hang_width;
+                }
+                rows.last_mut().unwrap().push((*ch, *style));
+                used += cells;
             }
         }
         rows
+    }
+    /// The line's cells, as they are.
+    fn cells(&self) -> Vec<(char, Style)> {
+        (self.0.iter())
+            .flat_map(|(style, text)| text.chars().map(|ch| (ch, *style)))
+            .collect()
+    }
+    /// The line as words and as the gaps between them, each keeping its own
+    /// styles: a break can then drop a gap and keep a word whole.
+    fn words(&self) -> Vec<Vec<(char, Style)>> {
+        let mut words: Vec<Vec<(char, Style)>> = Vec::new();
+        let mut word: Vec<(char, Style)> = Vec::new();
+        for (style, text) in &self.0 {
+            for ch in text.chars() {
+                if ch == ' ' {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    match words.last_mut() {
+                        Some(last) if is_gap(last) => last.push((ch, *style)),
+                        _ => words.push(vec![(ch, *style)]),
+                    }
+                } else {
+                    word.push((ch, *style));
+                }
+            }
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words
+    }
+    /// The line from cells, their styles joined into spans and runs of one
+    /// style kept together.
+    fn of_cells(cells: Vec<(char, Style)>) -> Line {
+        let mut line = Line(Vec::new());
+        for (ch, style) in cells {
+            let mut cell = String::new();
+            shown(ch, &mut cell);
+            match line.0.last_mut() {
+                Some((last, run)) if *last == style => run.push_str(&cell),
+                _ => line.0.push((style, cell)),
+            }
+        }
+        line
     }
 }
 
@@ -273,6 +357,16 @@ fn shown(ch: char, out: &mut String) {
         '\t' => out.push_str("    "),
         ch => text::push(out, ch, &[]),
     }
+}
+
+/// The cells `cells` take.
+fn hang_width(cells: &[(char, Style)]) -> usize {
+    cells.iter().map(|(ch, _)| char_columns(*ch)).sum()
+}
+/// Whether these cells are one run of a row's own blank: the gap a break
+/// drops rather than carries.
+fn is_gap(cells: &[(char, Style)]) -> bool {
+    cells.first().is_some_and(|(ch, _)| *ch == ' ')
 }
 /// The longest prefix that fits in `width` columns.
 pub fn clip(text: &str, width: usize) -> String {
@@ -308,11 +402,40 @@ pub fn plural(count: usize, word: &str) -> String {
     format!("{count} {word}{s}")
 }
 
+/// Where a row's trailing gap begins: its byte, its column, and how many
+/// marks the row holds, so a word that does not fit takes the gap with it.
+type Gap = (usize, usize, usize);
+
+/// One row of a laid-out text: what it holds, and the byte offset, column and
+/// width of every character of the text on it.
+struct Wrapped {
+    text: String,
+    marks: Vec<(usize, usize, usize)>,
+}
+impl Wrapped {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            marks: Vec::new(),
+        }
+    }
+    /// Where the gap this row ends with begins.
+    fn gap(&self) -> Gap {
+        (self.text.len(), columns(&self.text), self.marks.len())
+    }
+    /// Drop the gap this row ends with.
+    fn cut(&mut self, (bytes, _, marks): Gap) {
+        self.text.truncate(bytes);
+        self.marks.truncate(marks);
+    }
+}
+
 /// `text` after `prefix`, broken into rows of `width` columns at its own
-/// newlines and wherever a row is full, with `hang` starting every row after
-/// the first; the cell of byte offset `at` comes back with them. Every
-/// control and bidi character is escaped, so nothing printed can move the
-/// cursor or reorder a row.
+/// newlines and between its words, with `hang` starting every row after the
+/// first; the cell of byte offset `at` comes back with them. A word wider than
+/// a row is cut where the row fills, and the space a row breaks at is dropped.
+/// Every control and bidi character is escaped, so nothing printed can move
+/// the cursor or reorder a row.
 pub fn layout(
     text: &str,
     prefix: &str,
@@ -320,36 +443,77 @@ pub fn layout(
     width: usize,
     at: usize,
 ) -> (Vec<String>, usize, usize) {
-    let mut rows = vec![String::from(prefix)];
-    let mut column = columns(prefix);
-    let mut cursor = (0, column);
+    let width = width.max(1);
+    let hang_width = columns(hang);
+    // Each row's text, and the offset and column of every character it holds:
+    // a byte the rows dropped, such as the space a break took, asks for the
+    // row that preceded it.
+    let mut rows: Vec<Wrapped> = vec![Wrapped::new(String::from(prefix))];
+    let mut used = columns(prefix);
+    // Where the row's trailing gap began: the place a word that does not fit
+    // breaks, so the gap goes with it.
+    let mut gap: Option<Gap> = None;
     let mut cell = String::new();
     for (index, ch) in text.char_indices() {
         if ch == '\n' {
-            if index == at {
-                cursor = (rows.len() - 1, column);
-            }
-            rows.push(String::from(hang));
-            column = columns(hang);
+            rows.push(Wrapped::new(String::from(hang)));
+            used = hang_width;
+            gap = None;
             continue;
         }
         cell.clear();
         shown(ch, &mut cell);
         let cells = columns(&cell);
-        if column + cells > width && column > columns(hang) {
-            rows.push(String::from(hang));
-            column = columns(hang);
+        if ch == ' ' {
+            // A gap that does not fit goes: a row never starts with the
+            // space it broke at.
+            if used + cells > width {
+                continue;
+            }
+            if gap.is_none() {
+                let row = rows.last().unwrap();
+                gap = Some(row.gap());
+            }
+        } else if used + cells > width && used > hang_width {
+            if let Some(gap) = gap.take() {
+                rows.last_mut().unwrap().cut(gap);
+            }
+            rows.push(Wrapped::new(String::from(hang)));
+            used = hang_width;
         }
-        if index == at {
-            cursor = (rows.len() - 1, column);
+        // A gap is only a gap at the row's end: a word after it makes it
+        // part of the row.
+        if ch != ' ' {
+            gap = None;
         }
-        rows.last_mut().unwrap().push_str(&cell);
-        column += cells;
+        let row = rows.last_mut().unwrap();
+        row.marks.push((index, used, cells));
+        row.text.push_str(&cell);
+        used += cells;
     }
+    let mut cursor = (0, columns(prefix));
+    'rows: for (index, row) in rows.iter().enumerate() {
+        for &(offset, column, cells) in &row.marks {
+            if offset == at {
+                cursor = (index, column);
+                break 'rows;
+            }
+            if offset > at {
+                break 'rows;
+            }
+            cursor = (index, column + cells);
+        }
+    }
+    // The end of the text is the end of the row it left open, which no
+    // character of the text holds.
     if at == text.len() {
-        cursor = (rows.len() - 1, column);
+        cursor = (rows.len() - 1, used);
     }
-    (rows, cursor.0, cursor.1)
+    (
+        rows.into_iter().map(|row| row.text).collect(),
+        cursor.0,
+        cursor.1,
+    )
 }
 
 #[cfg(test)]
@@ -493,16 +657,16 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_keeps_every_style_and_breaks_where_the_row_fills() {
+    fn wrapping_keeps_every_style_and_breaks_between_words() {
         let line = Line::raw(Style::Accent, "$ ".into())
-            .and(Style::Plain, "abcdef".into())
-            .and(Style::Bold, "gh".into());
-        let rows = line.wrap(4);
+            .and(Style::Plain, "ls -la file".into())
+            .and(Style::Bold, " done".into());
+        let rows = line.wrap(8);
         let texts: Vec<String> = rows.iter().map(Line::text).collect();
-        assert_eq!(texts, ["$ ab", "cdef", "gh"]);
+        assert_eq!(texts, ["$ ls -la", "file", "done"]);
         assert_eq!(rows[0].0[0], (Style::Accent, "$ ".into()));
-        assert_eq!(rows[1].0, [(Style::Plain, "cdef".into())]);
-        assert_eq!(rows[2].0, [(Style::Bold, "gh".into())]);
+        assert_eq!(rows[1].0, [(Style::Plain, "file".into())]);
+        assert_eq!(rows[2].0, [(Style::Bold, "done".into())]);
         // What already fits is the line itself; no text is one blank row.
         assert_eq!(line.wrap(80), std::slice::from_ref(&line));
         assert_eq!(Line(Vec::new()).wrap(10), [Line(Vec::new())]);
@@ -510,6 +674,30 @@ mod tests {
         let wide = Line::raw(Style::Plain, "\u{17d8}a".into());
         assert_eq!(wide.wrap(1).len(), 2);
         assert_eq!(wide.wrap(1)[1].text(), "a");
+    }
+
+    #[test]
+    fn a_word_wider_than_the_row_is_cut_and_an_indented_row_stays_indented() {
+        // A word no row can hold is cut where the row fills.
+        let url = Line::raw(Style::Plain, "see https://example.com/a/b now".into());
+        let texts = |line: &Line, width| -> Vec<String> {
+            (line.wrap(width).iter()).map(Line::text).collect()
+        };
+        assert_eq!(
+            texts(&url, 10),
+            ["see", "https://ex", "ample.com/", "a/b now"]
+        );
+        // The line's own indentation hangs under every row it takes, as an
+        // indented code row reads.
+        let code = Line::raw(Style::Secondary, "    one two three".into());
+        assert_eq!(texts(&code, 9), ["    one", "    two", "    three"]);
+        // A break never leaves the space it broke at at a row's end, and a
+        // row never starts with it.
+        let prose = Line::raw(Style::Plain, "one two   three".into());
+        assert_eq!(texts(&prose, 5), ["one", "two", "three"]);
+        // Wide characters count their columns.
+        let wide = Line::raw(Style::Plain, "中文字 ab".into());
+        assert_eq!(texts(&wide, 7), ["中文字", "ab"]);
     }
 
     #[test]

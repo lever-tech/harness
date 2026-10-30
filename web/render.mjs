@@ -14,6 +14,7 @@ const STYLE_CLASS = {
   bold_italic: "lh-bold-italic",
   link: "lh-link",
   code: "lh-code",
+  badge: "lh-badge",
 };
 const BLOCK = new Set(["none", "banner", "user", "reply", "call", "output", "note", "input", "status"]);
 const FILL_CLASS = { user: "lh-fill-user", badge: "lh-fill-badge" };

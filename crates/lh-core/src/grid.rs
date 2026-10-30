@@ -3,7 +3,7 @@
 //! frame at a time. A rule takes the frame's width, a table is boxed, and a
 //! queued prompt that is too long ends in an ellipsis.
 use crate::line::{Line, Row, RowKind, Style};
-use crate::width::{char_columns, columns};
+use crate::width::columns;
 
 /// A table's box: the pipe down its sides and between its cells, the dash of
 /// its rules, and the left, crossing and right characters of each rule.
@@ -16,8 +16,9 @@ const MIDDLE: (char, char, char) = ('\u{251c}', '\u{253c}', '\u{2524}');
 /// `└ ┴ ┘`, the rule under the last row.
 const BOTTOM: (char, char, char) = ('\u{2514}', '\u{2534}', '\u{2518}');
 /// The narrowest a table's column is squeezed to before its rows show as they
-/// were written; a cell wider than its column wraps, so nothing is lost.
-const CELL: usize = 3;
+/// were written; a cell wider than its column wraps, so nothing is lost and
+/// the box keeps its borders however narrow the screen is.
+const CELL: usize = 1;
 
 /// Rows at `width` columns: a rule takes the width, a run of table rows one
 /// box, and every other row as many screen rows as its text needs.
@@ -193,79 +194,10 @@ fn edge(widths: &[usize], (left, cross, right): (char, char, char)) -> Line {
     Line::raw(Style::Plain, rule)
 }
 
-/// The rows a cell's spans take in `width` columns: a row ends after the last
-/// space that fits, and a word longer than the row is cut where the row fills,
-/// so the cell's text is all kept and the column never opens.
+/// The rows a cell takes in `width` columns: its own words, kept whole where
+/// they fit, and cut where a word alone is wider than the column.
 fn wrap_cell(cell: &Line, width: usize) -> Vec<Line> {
-    let width = width.max(1);
-    // The cell as words, each with the styles it keeps, and each space a word
-    // of its own so a break can drop it.
-    let mut words: Vec<Vec<(char, Style)>> = Vec::new();
-    let mut word: Vec<(char, Style)> = Vec::new();
-    for (style, text) in &cell.0 {
-        for ch in text.chars() {
-            match ch {
-                ' ' => {
-                    if !word.is_empty() {
-                        words.push(std::mem::take(&mut word));
-                    }
-                    words.push(vec![(ch, *style)]);
-                }
-                _ => word.push((ch, *style)),
-            }
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    let mut rows: Vec<Vec<(char, Style)>> = vec![Vec::new()];
-    let mut used = 0;
-    for word in words {
-        let cells: usize = word.iter().map(|(ch, _)| char_columns(*ch)).sum();
-        let space = word.len() == 1 && word[0].0 == ' ';
-        if used > 0 {
-            if used + cells <= width {
-                rows.last_mut().unwrap().extend(word);
-                used += cells;
-                continue;
-            }
-            // The word starts the next row, and the space it broke at goes.
-            rows.push(Vec::new());
-            used = 0;
-            if space {
-                continue;
-            }
-        } else if space {
-            continue;
-        }
-        // A word wider than its column is cut where the row fills.
-        for (ch, style) in word {
-            let cells = char_columns(ch);
-            if used + cells > width && used > 0 {
-                rows.push(Vec::new());
-                used = 0;
-            }
-            rows.last_mut().unwrap().push((ch, style));
-            used += cells;
-        }
-    }
-    (rows.into_iter())
-        .map(|row| {
-            let mut line = Line(Vec::new());
-            for (ch, style) in row {
-                push(&mut line, style, ch.to_string());
-            }
-            line
-        })
-        .collect()
-}
-
-/// Add one span, onto the span before it when that one is styled the same.
-fn push(line: &mut Line, style: Style, text: String) {
-    match line.0.last_mut() {
-        Some((last, held)) if *last == style => held.push_str(&text),
-        _ => line.0.push((style, text)),
-    }
+    cell.wrap(width.max(1))
 }
 
 #[cfg(test)]
@@ -366,7 +298,71 @@ mod tests {
             },
             Line::raw(Style::Plain, "| a | b | c | d |".into()),
         )];
-        assert_eq!(texts(&rows(&body, 8)).concat(), "| a | b | c | d |");
+        assert_eq!(
+            texts(&rows(&body, 8)).concat(),
+            "| a | b| c | d|",
+            "a row too narrow for its columns shows as it was written"
+        );
+    }
+
+    #[test]
+    fn a_table_keeps_its_borders_however_narrow_the_screen_is() {
+        let body = vec![
+            row(
+                0,
+                RowKind::Table {
+                    header: true,
+                    cells: vec![cell("name"), cell("state"), cell("note")],
+                },
+                Line::raw(Style::Plain, "| name | state | note |".into()),
+            ),
+            row(
+                1,
+                RowKind::Table {
+                    header: false,
+                    cells: vec![cell("parser"), cell("done"), cell("a long note that wraps")],
+                },
+                Line::raw(Style::Plain, "| parser | done | a long note |".into()),
+            ),
+        ];
+        // Three columns need `4 + 3 + 6 = 13` cells for a box; below that the
+        // rows show as they were written.
+        for width in 13..=60 {
+            let shown = texts(&rows(&body, width));
+            assert!(
+                shown.iter().all(|row| columns(row) <= width),
+                "{width}: {shown:?}"
+            );
+            // Every row of the box is one width: the pipes line up through
+            // the rows that wrap inside it.
+            let wide = columns(&shown[0]);
+            for row in &shown {
+                assert_eq!(columns(row), wide, "{width}: a warped border: {shown:?}");
+                if row.starts_with('\u{2502}') {
+                    assert!(row.ends_with('\u{2502}'), "{width}: {row:?}");
+                }
+            }
+            assert!(shown[0].starts_with('\u{250c}'), "{width}: {shown:?}");
+            assert!(shown[1].starts_with('\u{2502}'), "{width}: {shown:?}");
+            assert_eq!(shown.len() > 4, true, "{width}: {shown:?}");
+        }
+        // A cell's words stay whole while its column can hold them, and its
+        // text is all there however narrow it gets.
+        let joined = texts(&rows(&body, 30)).join("\n");
+        for word in ["parser", "done", "long", "note"] {
+            assert!(joined.contains(word), "{word} at 30: {joined}");
+        }
+        // At a cell a column, the letters are all there, a row of each cell
+        // at a time. Nothing is dropped for the box.
+        let letters = |text: &str| -> String {
+            let mut letters: Vec<char> = text.chars().filter(char::is_ascii_alphanumeric).collect();
+            letters.sort_unstable();
+            letters.into_iter().collect()
+        };
+        assert_eq!(
+            letters(&texts(&rows(&body, 13)).join("")),
+            letters("namestatenoteparserdonealongnotethatwraps")
+        );
     }
 
     #[test]

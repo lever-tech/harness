@@ -10,6 +10,8 @@ pub const ROWS: usize = 8;
 /// The mark of a session that is running: the spinner's first frame, held,
 /// so a list reads as still.
 const RUNNING: char = '\u{2884}';
+/// The mark of a session that finished and was not shown since.
+const DONE: char = '\u{2713}';
 /// Columns before a label: the marker and the current flag.
 const MARKERS: usize = 4;
 /// Columns between a label and its description.
@@ -30,6 +32,8 @@ pub struct Item {
     pub current: bool,
     /// A session another view runs: it shows a spinner and says so first.
     pub running: bool,
+    /// A session that finished and was not shown since: it ticks.
+    pub done: bool,
 }
 
 /// What a pick does with its value once it is in the prompt.
@@ -153,6 +157,7 @@ impl Pick {
                     "detail": item.detail,
                     "current": item.current,
                     "running": item.running,
+                    "done": item.done,
                 })
             }).collect::<Vec<_>>(),
         })
@@ -181,11 +186,13 @@ impl Pick {
                 false => ("  ", Style::Secondary),
             };
             // The flag column: the current mark, else the spinner of a
-            // session that is running.
-            let current = match (item.current, item.running) {
-                (true, _) => Line::raw(Style::Secondary, "* ".into()),
-                (false, true) => Line::raw(Style::Accent, format!("{RUNNING} ")),
-                (false, false) => Line::raw(Style::Secondary, "  ".into()),
+            // session that is running, else the tick of one that finished
+            // and was not shown since.
+            let current = match (item.current, item.running, item.done) {
+                (true, _, _) => Line::raw(Style::Secondary, "* ".into()),
+                (false, true, _) => Line::raw(Style::Accent, format!("{RUNNING} ")),
+                (false, false, true) => Line::raw(Style::Accent, format!("{DONE} ")),
+                (false, false, false) => Line::raw(Style::Secondary, "  ".into()),
             };
             let label = safe(&item.label);
             let pad = match aligned && !item.detail.is_empty() {

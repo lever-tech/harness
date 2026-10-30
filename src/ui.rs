@@ -34,6 +34,7 @@ use crate::{
 };
 use command::Command;
 use input::{Code, Input, Key};
+use lh_core::state::Child;
 use line::{Line, Row, RowKind, plural};
 use palette::Drawn;
 use pick::{Item, Kind, Pick};
@@ -256,6 +257,24 @@ fn attach(
     stored.map_err(|error| format!("{path}: {} while storing it", error.name()))?;
     Ok(media)
 }
+/// The item to step to among `open`, the sessions that run or finished
+/// unseen, from `here`, the one this view shows: the next, or the one before,
+/// wrapping round. `None` when that is the only such session, and the first or
+/// the last when this view shows none of them.
+fn stepped(open: &[usize], here: Option<usize>, back: bool) -> Option<usize> {
+    let Some(at) = here.and_then(|here| open.iter().position(|&index| index == here)) else {
+        return Some(match back {
+            true => open[open.len() - 1],
+            false => open[0],
+        });
+    };
+    let step = match back {
+        true => (at + open.len() - 1) % open.len(),
+        false => (at + 1) % open.len(),
+    };
+    (step != at).then_some(open[step])
+}
+
 /// `note`, then what it does to the provider's cache, if anything.
 fn noted(note: String, cache: Option<String>) -> String {
     match cache {
@@ -266,9 +285,8 @@ fn noted(note: String, cache: Option<String>) -> String {
 
 impl<'a> Ui<'a> {
     fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
-        let keys = cfg.file.keys.clone();
         let mut state = State::new(Meta::default(), Host::default(), clock.clone());
-        state.keys = keys;
+        Self::bound(&mut state, &cfg);
         Ui {
             env: palette::Env::from_env(),
             cfg,
@@ -294,8 +312,14 @@ impl<'a> Ui<'a> {
         // A config read again keeps this process's `--auto`: only the user
         // who passed it can lift it.
         cfg.auto = self.cfg.auto;
-        self.state.keys = cfg.file.keys.clone();
+        Self::bound(&mut self.state, &cfg);
         self.cfg = cfg;
+    }
+    /// The keys this view answers to and the other names its commands
+    /// answer to: the config's own, read once it changes.
+    fn bound(state: &mut State, cfg: &Config) {
+        state.keys = cfg.file.keys.clone();
+        state.core.aliases = cfg.file.commands.clone();
     }
     /// What the banner and the status line show of this session: its name,
     /// the profile facts, and the launcher its commands run through.
@@ -573,6 +597,11 @@ impl<'a> Ui<'a> {
                 self.state.show(self.clock.now());
             }
             Action::Cancel => self.cancel(),
+            Action::Step(back) => {
+                if let Err(error) = self.step(back) {
+                    self.state.fail(&error);
+                }
+            }
             Action::Quit => return Ok(true),
         }
         Ok(false)
@@ -787,19 +816,41 @@ impl<'a> Ui<'a> {
                         self.state.finished(&failure.result());
                     }
                     self.settle();
+                    // A turn that ends here is one the reader has seen.
+                    if self.path.exists() {
+                        session::checked(&self.path);
+                    }
                 }
                 Message::Spending(snapshot) => {
                     let mut agents: Vec<_> = snapshot
                         .agents
                         .into_iter()
                         .map(|agent| {
-                            (
-                                session::argument(Some(self.sessions), &agent.path),
-                                agent.busy,
-                            )
+                            let id = session::argument(Some(self.sessions), &agent.path);
+                            let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
+                            // A running child says what it is doing, as the
+                            // turn's own rule names it; an idle one says
+                            // nothing and keeps no strip row.
+                            let (activity, since) = match agent.busy {
+                                true => session::working(&agent.path).ok().flatten(),
+                                false => None,
+                            }
+                            .map_or(
+                                (None, None),
+                                |(activity, since)| {
+                                    (Some(activity), since.map(lh_core::Moment::from_millis))
+                                },
+                            );
+                            Child {
+                                id,
+                                name,
+                                busy: agent.busy,
+                                activity,
+                                since,
+                            }
                         })
                         .collect();
-                    agents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    agents.sort_by(|a, b| b.busy.cmp(&a.busy).then_with(|| a.name.cmp(&b.name)));
                     // The same counts and children are no news: a view that
                     // is told them again has nothing to redraw.
                     if self.state.children == snapshot.total && self.state.agents == agents {
@@ -1378,6 +1429,8 @@ impl<'a> Ui<'a> {
         (self.reframe, self.instructions) = (Reframe::default(), None);
         self.state.select();
         (self.cfg, self.path) = (cfg, path);
+        let cfg = self.cfg.clone();
+        Self::bound(&mut self.state, &cfg);
         (self.state.meta, self.state.host) = self.meta();
         self.state.replay(&history);
         if let Some(gone) = recorded.filter(|recorded| recorded.profile != profile) {
@@ -1391,9 +1444,13 @@ impl<'a> Ui<'a> {
             unpriced: !history.children.is_empty(),
             ..crate::usage::UsageTotal::default()
         };
-        // What the replay showed is read: the reader goes on from here.
+        // What the replay showed is read: the reader goes on from here, and
+        // nothing this view has shown counts as unseen.
         if let Some(worker) = &self.worker {
             worker.rendered(Some(seen));
+        }
+        if existing {
+            session::checked(&self.path);
         }
         // The first open already printed this on stdout as the startup
         // line; a later one is a note, since the UI owns the screen by then.
@@ -1419,10 +1476,10 @@ impl<'a> Ui<'a> {
         let (cfg, _) = self.next(&self.cfg.name)?;
         self.open(cfg, session::fresh(self.sessions)?, name)
     }
-    /// `/remove`: delete this session, its files and its child sessions, then
-    /// start a new one, asking first. A session with no log has nothing to
-    /// delete; one outside the sessions root is the user's own directory,
-    /// which lh leaves alone.
+    /// `/remove`: hide this session, and its child sessions, then start a new
+    /// one, asking first. Its files stay, so nothing a model wrote is lost;
+    /// a session with no log has nothing to hide, and one outside the sessions
+    /// root is the user's own directory, which lh leaves alone.
     fn remove(&mut self, confirmed: bool) -> Result<()> {
         if session::busy(&self.path) {
             return Err(Error::new("Busy"));
@@ -1441,9 +1498,9 @@ impl<'a> Ui<'a> {
         let id = session::id(self.sessions, &path);
         if !confirmed {
             let question = match session::children(&path).len() {
-                0 => format!("remove session {id}: its log and files, no undo"),
+                0 => format!("remove session {id} from the list: its files stay"),
                 n => format!(
-                    "remove session {id} and {}: their logs and files, no undo",
+                    "remove session {id} and {} from the list: their files stay",
                     plural(n, "child session")
                 ),
             };
@@ -1454,12 +1511,13 @@ impl<'a> Ui<'a> {
             self.state.local.confirm(question, command);
             return Ok(());
         }
-        // The next session stands up before this one's files go: the view is
-        // never between sessions, and the old worker is dropped, joining its
-        // reader, so nothing reads the directory being deleted.
+        // The next session stands up first: the view is never between
+        // sessions. Nothing is deleted: the session and its children are
+        // marked removed, so the picker leaves them out and their files stay.
         self.new_session(None)?;
-        session::remove(self.sessions, &path)?;
-        self.state.note(&format!("removed session {id}"));
+        session::removed_by(&path)?;
+        self.state
+            .note(&format!("removed session {id}: its files stay"));
         Ok(())
     }
     /// The newest sessions: each its name, else its id, then its id, the day
@@ -1470,7 +1528,7 @@ impl<'a> Ui<'a> {
         if inventory.entries.is_empty() {
             return Err(Error::new("NoSessions"));
         }
-        let items = (inventory.entries.iter())
+        let mut items: Vec<Item> = (inventory.entries.iter())
             .map(|entry| {
                 let settings = entry.settings.as_ref();
                 let name = settings.and_then(|s| s.name.clone());
@@ -1480,9 +1538,12 @@ impl<'a> Ui<'a> {
                 if name.is_some() {
                     detail.insert(0, entry.id.clone());
                 }
-                // A session another view runs says so first, before its id.
+                // A session another view runs says so first, before its id,
+                // and one that finished unseen says it ended.
                 if entry.busy {
                     detail.insert(0, "running".into());
+                } else if entry.done {
+                    detail.insert(0, "done".into());
                 }
                 Item {
                     value: entry.id.clone(),
@@ -1490,10 +1551,36 @@ impl<'a> Ui<'a> {
                     detail: detail.join(" · "),
                     current: entry.path == self.path,
                     running: entry.busy,
+                    done: entry.done,
                 }
             })
             .collect();
+        // The sessions that want a reader first: the ones that run, then the
+        // ones that finished unseen; the rest keep the newest first.
+        items.sort_by_key(|item| (!item.running, !item.done));
         Ok(items)
+    }
+    /// The session after this one, or before it, among those that run or
+    /// finished unseen: Ctrl-Left and Ctrl-Right walk them, and the list
+    /// wraps. A view of no such session starts at the first, or the last.
+    fn step(&mut self, back: bool) -> Result<()> {
+        let items = self.sessions()?;
+        let open: Vec<usize> = (items.iter().enumerate())
+            .filter(|(_, item)| item.running || item.done)
+            .map(|(at, _)| at)
+            .collect();
+        if open.is_empty() {
+            self.state
+                .note("no other session runs or waits: nothing to step to");
+            return Ok(());
+        }
+        let here = items.iter().position(|item| item.current);
+        let Some(target) = stepped(&open, here, back) else {
+            self.state
+                .note("that is the only session that runs or waits");
+            return Ok(());
+        };
+        self.resume(&items[target].value)
     }
     /// Open the session with id `arg`, as typed in any case.
     fn resume(&mut self, arg: &str) -> Result<()> {
@@ -1503,10 +1590,10 @@ impl<'a> Ui<'a> {
         self.open(cfg, path, None)
     }
     /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
-    /// During a turn, or before the first, only the prompt. Failures show in
-    /// the status line.
+    /// During a turn, only the prompt: the conversation is the turn's.
+    /// Failures show in the status line.
     fn edit(&mut self, term: &mut Terminal) {
-        let result = if self.working() || !self.path.exists() {
+        let result = if self.working() {
             let text = self.state.prompt.text.clone();
             (self.edit_text(term, &text, prompt::INPUT_LIMIT)).map(|text| self.state.edited(text))
         } else {
@@ -1525,7 +1612,7 @@ impl<'a> Ui<'a> {
         let Some(text) = term.selected(&selection) else {
             return;
         };
-        if let Err(error) = term.copy(&text) {
+        if let Err(error) = term.copy(&text, self.state.host.tmux) {
             self.state.fail(&error);
         }
     }
@@ -1547,7 +1634,22 @@ impl<'a> Ui<'a> {
     /// Reopens the text with the problem on top until it reads back. Text
     /// without blocks, or unchanged since the problem, is discarded.
     fn edit_conversation(&mut self, term: &mut Terminal) -> Result<()> {
-        let history = session::history(&self.path, &cancel::CANCELLED)?;
+        // A session with no log yet holds the system message and nothing
+        // else: the rules this turn would send stand in for it, so a chat can
+        // be framed before its first prompt.
+        let mut history = match session::history(&self.path, &cancel::CANCELLED) {
+            Ok(history) => history,
+            Err(error) if error.name() == "FileNotFound" => History::default(),
+            Err(error) => return Err(error),
+        };
+        let fresh = history.messages.is_empty();
+        if fresh {
+            let system = crate::conversation::Message::text(
+                crate::conversation::Role::System,
+                self.cfg.prompts.instructions.clone(),
+            );
+            history.messages.push(system);
+        }
         let messages = &history.messages;
         let mut text = edit::render(messages, &self.state.prompt.text);
         let mut previous = None;
@@ -1562,6 +1664,12 @@ impl<'a> Ui<'a> {
             let mut add = |path: &str| attach(path, cwd, kinds, &self.path);
             let parsed = edit::parse(&back, messages, &mut add);
             let applied = parsed.and_then(|edit| match edit.entries.clone() {
+                // Nothing to change yet: a new chat takes its system message,
+                // and its first prompt writes the rest.
+                Some(_) if fresh => Err(
+                    "a chat with no messages cannot take one: write its system block, then send the first prompt"
+                        .to_owned(),
+                ),
                 None => Ok((edit, None)),
                 Some(entries) => session::edit(&self.path, messages, entries, &cancel::CANCELLED)
                     .map(|edited| (edit, Some(edited)))
@@ -1737,6 +1845,25 @@ impl<'a> Ui<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stepping_takes_the_next_or_the_previous_open_session_and_wraps() {
+        // Rows 1 and 3 of the list run or finished unseen.
+        let open = [1, 3];
+        assert_eq!(super::stepped(&open, Some(1), false), Some(3));
+        assert_eq!(super::stepped(&open, Some(1), true), Some(3), "it wraps");
+        assert_eq!(super::stepped(&open, Some(3), true), Some(1));
+        assert_eq!(super::stepped(&open, Some(3), false), Some(1));
+        // The session in view is one of the others: the step starts at the
+        // first or the last of them, never at itself.
+        assert_eq!(super::stepped(&open, None, false), Some(1));
+        assert_eq!(super::stepped(&open, None, true), Some(3));
+        assert_eq!(super::stepped(&open, Some(0), false), Some(1));
+        // Nothing else runs or waits.
+        assert_eq!(super::stepped(&[1], Some(1), false), None);
+        assert_eq!(super::stepped(&[1], Some(1), true), None);
+        assert_eq!(super::stepped(&[1], None, false), Some(1));
+    }
+
     /// A PNG of 2x1 pixels, as far as lh checks one.
     fn png() -> Vec<u8> {
         let chunk = |kind: &[u8], data: &[u8]| {
@@ -2958,9 +3085,9 @@ mod tests {
     }
 
     #[test]
-    fn remove_asks_then_deletes_the_session_and_starts_a_new_one() {
+    fn remove_hides_the_session_and_starts_a_new_one() {
         let tmp = tempdir();
-        let peer = Peer::start(vec![text("one"), text("two")]);
+        let peer = Peer::start(vec![text("one")]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
@@ -2973,38 +3100,32 @@ mod tests {
         crate::file::create_dir(&child).unwrap();
         // Nothing goes until the question is answered, and no keeps it.
         let question =
-            format!("remove session {id} and 1 child session: their logs and files, no undo");
+            format!("remove session {id} and 1 child session from the list: their files stay");
         assert_eq!(ui.enter("/remove"), "");
         assert_eq!(ui.state.question(), Some(question.as_str()));
         ui.press(Code::Char('n'));
-        assert!(old.exists());
+        assert!(!old.join(session::REMOVED).exists());
         let shown = ui.confirmed("/remove");
         let new = ui.path.clone();
         let new_id = session::id(&sessions, &new);
         assert_ne!(new, old);
-        assert!(
-            !old.exists(),
-            "the session's directory is gone, its child too"
-        );
-        assert!(!child.exists());
+        // Marked, never deleted: the session, its log and its child stay.
+        assert!(old.join("conversation.jsonl").is_file());
+        assert!(old.join(session::REMOVED).is_file());
+        assert!(child.join(session::REMOVED).is_file());
         assert!(!new.exists(), "a new session is written by its first turn");
         assert_eq!(ui.name, None, "the name went with the session");
         assert_eq!(ui.state.meta.id, new_id);
         assert!(shown.contains(&format!("new session {new_id}")), "{shown}");
         assert!(
-            shown.ends_with(&format!("removed session {id}\n")),
+            shown.ends_with(&format!("removed session {id}: its files stay\n")),
             "{shown}"
         );
-        // The next turn writes the new session, and the old one stays gone.
+        // The next turn writes the new session, and the old one stays listed
+        // nowhere while its files stay readable.
         ui.enter("two");
         assert!(new.join("conversation.jsonl").is_file());
-        assert!(!old.exists());
-        // The picker lists what is on disk, and this id is not.
         assert!(!ui.list("/session").iter().any(|row| row.contains(&id)));
-        assert!(
-            ui.enter(&format!("/session {id}"))
-                .contains("UnknownSession")
-        );
         peer.finish();
     }
 

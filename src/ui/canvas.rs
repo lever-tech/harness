@@ -292,6 +292,7 @@ fn ink(style: Style, colors: &Drawn, background: Color) -> Ink {
         | Style::Italic
         | Style::BoldItalic => colors.foreground,
         Style::Secondary => colors.secondary,
+        Style::Badge => colors.foreground,
         Style::Accent | Style::Link | Style::Code => colors.accent,
     };
     let mut ink = Ink {
@@ -310,6 +311,10 @@ fn ink(style: Style, colors: &Drawn, background: Color) -> Ink {
             ink.foreground = colors.accent;
             ink.reverse = true;
         }
+        Style::Badge if colors.secondary != Color::Default => {
+            ink.background = colors.secondary;
+        }
+        Style::Badge => ink.reverse = true,
         Style::Bold => ink.bold = true,
         Style::Italic => ink.italic = true,
         Style::BoldItalic => {
@@ -333,6 +338,7 @@ fn core_ink(style: lh_core::scene::Style, colors: &Drawn, background: Color) -> 
         lh_core::scene::Style::BoldItalic => Style::BoldItalic,
         lh_core::scene::Style::Link => Style::Link,
         lh_core::scene::Style::Code => Style::Code,
+        lh_core::scene::Style::Badge => Style::Badge,
     };
     ink(style, colors, background)
 }
