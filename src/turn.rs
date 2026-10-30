@@ -460,7 +460,7 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
 }
 
 /// What applying `cfg` to the session `history` holds changes, in words,
-/// such as "changes model, tools; re-reads ~N tokens, ~$X": the frame's
+/// such as "changes model, tools; re-reads ~N tokens, $X": the frame's
 /// fields, then what `change` says.
 pub fn note(cfg: &Config, history: &History, session: &Path) -> Option<String> {
     match check(cfg, history, session) {
@@ -519,7 +519,7 @@ fn check(cfg: &Config, history: &History, session: &Path) -> Result<Option<Strin
     Ok(Some(format!("changes {}; {cache}", changed.join(", "))))
 }
 /// What recording `new` over the newest frame in `history` does to the
-/// provider's cache, in words, such as "re-reads ~N tokens, ~$X": `None`
+/// provider's cache, in words, such as "re-reads ~N tokens, $X": `None`
 /// when it changes nothing. N is the last request's prompt, unknown after an
 /// edit; $X its price as a cache write, else as input, at `cost`'s rates
 /// for a prompt of N. It also says how many replies' reasoning the target
@@ -577,7 +577,7 @@ fn project(
                 .cache_write_usd_per_million
                 .unwrap_or(rates.input_usd_per_million);
             let price = crate::usage::dollars(n as f64 * rate / 1e6);
-            format!("{verb} ~{n} tokens, ~{price}")
+            format!("{verb} ~{n} tokens, {price}")
         }
     };
     if unsent > 0 {

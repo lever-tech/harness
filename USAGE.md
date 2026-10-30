@@ -195,15 +195,24 @@ Each call shows as one dimmed line: `$ git status · 1.2s` for the shell,
 `$ mcp SERVER TOOL …` and `$ agent NAME …` for the others; only a failure such
 as `exit 1` stands out. A call is one logical line, with metadata inline and
 no hanging indent, wrapped by the view to the frame's width. One blank line
-sets a user message apart from the reply and its calls; a user message fills
-its rows to the screen's width, so it reads as a rectangle.
+sets a user message apart from the reply and its calls, and a block of calls
+apart from the text around it; a user message fills its rows to the screen's
+width, so it reads as a rectangle.
+
+The calls between two rows you can read, and the `Thinking 4s` rows between
+them, fold into one row: `▸ 1 call · 1.2s · git status`, or `▸ 3 calls …` with
+what they took together and the last thing they ran. A block stays open while
+nothing follows it, and a click on a folded row opens it under a `▾`, the rows
+it holds coming back, and folds it again. A block that held a failed call
+keeps its arrow and count in the accent, so folding never hides a failure.
 
 Reply text reads as Markdown: `**bold**`, `*italic*` and `***both***` take the
 styles they name and nest inside each other either way, `` `code` `` the
-accent color, a `#` heading keeps its hashes on an accented line so the level
-still reads, and a setext underline makes the row above it a heading. A fence
-keeps its opening row, the backticks and the tag the model wrote, in the
-accent, and shows its content in the secondary color as written. A list's `-`,
+accent color, a `#` heading takes the accent for its whole row, hashes
+included, so the level still reads, and a setext underline makes the row above
+it a heading. A fence keeps its opening row, the backticks in the secondary
+color and the tag the model wrote, and shows its content in the foreground
+color as written. A list's `-`,
 `*`, `+`, `N.` or `N)` marker takes the accent and its rows are indented by
 the level. A table's rows starting and ending with `|` are laid out in a
 closed box drawn with `│`, `─` and `┼`, as wide as the screen allows, its
@@ -222,14 +231,16 @@ shows `requested` in the top rule until its first text, reasoning, or
 tool-argument output arrives, then `generating` through the rest of the
 stream, with the turn's elapsed time. A call the request made names the phase
 instead: `tooling` while it runs, and `agenting` while one of the calls waits
-on a child, in the accent like the word it replaces. `ctrl-c cancels` sits on
-the status line while a turn runs. The phase is absent during approval waits,
+on a child, in the accent like the word it replaces. The status line names no
+key of its own: the phase in the top rule is what says a turn runs. It is
+absent during approval waits,
 retry delays, and local cancellation. Hidden provider reasoning without
 streamed output leaves it at `requested`. A busy turn recovered from the log
 alone shows no model phase until a request event arrives.
 Running calls have a Braille spinner (cli-spinners `dots10`) where `$` will
 show once they end; a finished call joins the transcript as a secondary row.
-Thinking itself is never shown; Ctrl-G shows it in the editor.
+Reasoning shows as the time it took, `Thinking 4s`, in the block of calls it
+led to; what it said is never shown, and Ctrl-G shows it in the editor.
 
 With queued messages and empty input, Enter interrupts the model response,
 cancels running commands and child work, and sends all undelivered messages
@@ -260,8 +271,8 @@ A click acts on what its row says: the turn's phase cancels it, a `↑ N more`
 or `↓ N more` count puts the cursor at the start or the end of the prompt,
 `↓ latest message` returns to the newest row, a list's row is chosen and a
 second click takes it, a question's hint answers with that key, the session's
-name opens the session list, and a call's row opens the file its output went
-to. A drag over anything a click does not act on selects the cells it covers,
+name opens the session list, a call's row opens the file its output went to,
+and a folded block's row opens or folds the block. A drag over anything a click does not act on selects the cells it covers,
 shown reversed, and letting go copies them as they are drawn to the terminal's
 clipboard, through OSC 52: a terminal that does not take that sequence copies
 nothing, and tmux needs `set-clipboard on`. Shift+drag is the terminal's own
@@ -598,7 +609,7 @@ then `: allow` on the next line.
 | `wire` | `chat_completions` (default), `openai_responses`, `anthropic_messages` |
 | `api_key_command` | Command that prints the key |
 | `max_tokens`, `reasoning_effort` | Output cap; effort, `none` to `max` |
-| `cost` | USD per million tokens, for the cost shown |
+| `cost` | USD per million tokens, for the cost shown: two decimals, or as many as the first significant digit needs, so a spent fraction never reads as zero; without these rates the status line and a turn's end show no price |
 | `context_tokens`, `compact_threshold` | Context window; when to compact, and what the status line measures against |
 | `policy` | Rules for each tool call (see below) |
 | `environment` | Launcher a session's commands run through; a profile's own, never the file's; default `["bash", "-c"]`, found on `PATH` |

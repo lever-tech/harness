@@ -339,29 +339,38 @@ impl UsageTotal {
         self.estimated |= other.estimated;
         self.unpriced |= other.unpriced;
     }
-    /// The cost so far: `$X` when every response was priced by its
-    /// provider, `~$X` when some were estimated from local rates, and
-    /// `≥ $X` when some had no price at all. Nothing when none had one.
+    /// The cost so far: `$X` when the responses had a price, `≥ $X` when
+    /// some had none at all, so the sum is a lower bound. Nothing when no
+    /// response had a price.
     pub fn cost(&self) -> Option<String> {
         let dollars = dollars(self.cost_usd);
-        match (self.priced, self.unpriced, self.estimated) {
-            (false, ..) => None,
-            (true, true, _) => Some(format!("≥ {dollars}")),
-            (true, false, true) => Some(format!("~{dollars}")),
-            (true, false, false) => Some(dollars),
+        match (self.priced, self.unpriced) {
+            (false, _) => None,
+            (true, true) => Some(format!("≥ {dollars}")),
+            (true, false) => Some(dollars),
         }
     }
 }
-/// Dollars: in cents from a cent (`$0.12`, `$3.40`), else to three
-/// significant digits (`$0.00583`, `$0.0004`), so a small cost keeps its size.
+/// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`); below
+/// that, down to the first digit that is not zero (`$0.002`, `$0.0004`), so a
+/// spend never reads as `$0.00`.
 pub fn dollars(cost: f64) -> String {
-    // From here, three digits round to a cent.
-    if cost >= 0.009995 || cost <= 0.0 {
-        return format!("${cost:.2}");
+    if !cost.is_finite() || cost <= 0.0 {
+        return "$0.00".into();
     }
-    let decimals = (2 - cost.log10().floor() as i32) as usize;
+    // Two decimals show a cent from half of one; below that they show
+    // nothing, and the count goes on to the first digit that is not zero.
+    let cents = format!("{cost:.2}");
+    if cents != "0.00" {
+        return format!("${cents}");
+    }
+    let decimals = (-cost.log10().floor() as i32).clamp(2, 12) as usize;
     let text = format!("{cost:.decimals$}");
-    format!("${}", text.trim_end_matches('0'))
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    match text.is_empty() || text == "0" {
+        true => "$0.00".into(),
+        false => format!("${text}"),
+    }
 }
 
 /// Local per-million-token USD rates for one profile, used only for a TUI
@@ -429,14 +438,14 @@ const MAX_RATE: f64 = 1_000_000.0;
 mod tests {
     use super::*;
     #[test]
-    fn costs_show_cents_from_a_cent_and_three_digits_below() {
+    fn costs_show_cents_from_a_cent_and_the_first_digit_below() {
         let costs = [
             (0.0, "$0.00"),
-            (0.0000123, "$0.0000123"),
+            (0.0000123, "$0.00001"),
             (0.0004, "$0.0004"),
-            (0.0024, "$0.0024"),
-            (0.005832, "$0.00583"),
-            (0.009994, "$0.00999"),
+            (0.0024, "$0.002"),
+            (0.005832, "$0.01"),
+            (0.009994, "$0.01"),
             (0.009996, "$0.01"),
             (0.1234, "$0.12"),
             (0.1, "$0.10"),
@@ -694,7 +703,7 @@ mod tests {
         total.add(Some(usage(Some(0.5))), Some(9.0));
         assert_eq!(total.cost().as_deref(), Some("$0.50"));
         total.add(Some(usage(None)), Some(0.25));
-        assert_eq!(total.cost().as_deref(), Some("~$0.75"));
+        assert_eq!(total.cost().as_deref(), Some("$0.75"));
         total.add(Some(usage(None)), None);
         assert_eq!(total.cost().as_deref(), Some("≥ $0.75"));
         // Spent but never counted is no price either.
@@ -722,7 +731,7 @@ mod tests {
         // recorded with it is the price, and the total says so.
         let mut total = UsageTotal::default();
         total.add(Some(usage(1_000, Some(0.0))), Some(0.0004));
-        assert_eq!(total.cost().as_deref(), Some("~$0.0004"));
+        assert_eq!(total.cost().as_deref(), Some("$0.0004"));
         // With no rates to fall back on, a zero is no price at all, never a
         // free request.
         let mut total = UsageTotal::default();

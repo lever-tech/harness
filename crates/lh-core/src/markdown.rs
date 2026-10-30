@@ -62,18 +62,19 @@ impl Blocks {
             self.blank = true;
             return rows;
         }
-        // Inside a fence every row is code, shown as written, until the row
-        // that closes it: its tag is the fence's own and shows once.
+        // Inside a fence every row is code, in the foreground color and
+        // shown as written, until the row that closes it: its tag is the
+        // fence's own and shows once.
         if let Block::Fence(_) = self.block {
             self.blank = false;
-            let (kind, style) = match fence(text) {
+            let (kind, line) = match fence(text) {
                 Some(_) => {
                     self.block = Block::Text;
-                    (RowKind::FenceClose, Style::Accent)
+                    (RowKind::FenceClose, fence_row(text))
                 }
-                None => (RowKind::FenceBody, Style::Secondary),
+                None => (RowKind::FenceBody, Line::raw(Style::Plain, text.to_owned())),
             };
-            rows.push(row(kind, Line::raw(style, text.to_owned())));
+            rows.push(row(kind, line));
             return rows;
         }
         // A row that opens a fence, carrying the tag the model wrote.
@@ -81,7 +82,7 @@ impl Blocks {
             rows.extend(self.close());
             rows.push(row(
                 RowKind::FenceOpen { lang: tag.clone() },
-                Line::raw(Style::Accent, text.to_owned()),
+                fence_row(text),
             ));
             self.block = Block::Fence(tag);
             self.blank = false;
@@ -173,18 +174,9 @@ impl Blocks {
             if rest.trim().is_empty() {
                 return rows;
             }
-            let (shown, links) = spans_with(rest, style);
-            // The row keeps its `#`s, so a link's range moves by them: this
-            // is the only kind whose text starts with a marker.
-            let links: Vec<Link> = (links.into_iter())
-                .map(|mut link| {
-                    link.start += hashes;
-                    link.end += hashes;
-                    link
-                })
-                .collect();
-            let mut line = Line::raw(Style::Accent, text[..hashes].to_owned());
-            line.0.extend(shown.0);
+            // The whole row is the heading, not only its `#`s: its own
+            // markup is parsed over the accent.
+            let (line, links) = spans_with(text, Style::Accent);
             let mut held = row(
                 RowKind::Heading {
                     level: hashes as u8,
@@ -242,6 +234,20 @@ impl Blocks {
 /// A row the parser built, before the transcript gives it an id.
 fn row(kind: RowKind, line: Line) -> Row {
     Row::new(0, kind, line)
+}
+
+/// A fence's own row: its backticks in the secondary color, so they read as
+/// the fence's frame, and the tag after them in the foreground color, as the
+/// content under it is.
+fn fence_row(text: &str) -> Line {
+    let indent = text.len() - text.trim_start_matches(' ').len();
+    let rest = &text[indent..];
+    let size = rest.bytes().take_while(|byte| *byte == b'`').count();
+    let mut line = Line::raw(Style::Plain, text[..indent].to_owned());
+    line.0.push((Style::Secondary, rest[..size].to_owned()));
+    line.0.push((Style::Plain, rest[size..].to_owned()));
+    line.0.retain(|(_, text)| !text.is_empty());
+    line
 }
 
 /// The tag of a fence row: three or more backticks, after at most three
@@ -786,21 +792,11 @@ mod tests {
 
     #[test]
     fn a_heading_keeps_its_hashes_and_a_tag_is_text() {
-        assert_eq!(
-            spans("## Notes"),
-            [
-                (Style::Accent, "##".into()),
-                (Style::Plain, " Notes".into()),
-            ]
-        );
-        // Its own inline markup is parsed, under the `#`s that stay.
+        assert_eq!(spans("## Notes"), [(Style::Accent, "## Notes".into())]);
+        // Its own inline markup is parsed over the accent the row carries.
         assert_eq!(
             spans("## a **b**"),
-            [
-                (Style::Accent, "##".into()),
-                (Style::Plain, " a ".into()),
-                (Style::Bold, "b".into()),
-            ]
+            [(Style::Accent, "## a ".into()), (Style::Bold, "b".into()),]
         );
         assert_eq!(spans("#notes"), [(Style::Plain, "#notes".into())]);
         assert_eq!(
@@ -842,7 +838,7 @@ mod tests {
     #[test]
     fn a_fence_keeps_its_rows_and_its_tag_one_to_one() {
         let mut blocks = Blocks::default();
-        // The opening row keeps the tag the model wrote, in the accent.
+        // The opening row keeps the tag the model wrote, frame apart.
         let open = blocks.push("```json", Style::Plain);
         assert_eq!(open.len(), 1);
         assert_eq!(
@@ -851,17 +847,20 @@ mod tests {
                 lang: "json".into()
             }
         );
-        assert_eq!(open[0].line, Line::raw(Style::Accent, "```json".into()));
-        // Its content is shown as written, unparsed, in the secondary color.
+        assert_eq!(
+            open[0].line,
+            Line::raw(Style::Secondary, "```".into()).and(Style::Plain, "json".into())
+        );
+        // Its content is shown as written, unparsed.
         let body = blocks.push("let x = **raw**; `y`", Style::Plain);
         assert_eq!(body[0].kind, RowKind::FenceBody);
         assert_eq!(
             body[0].line,
-            Line::raw(Style::Secondary, "let x = **raw**; `y`".into())
+            Line::raw(Style::Plain, "let x = **raw**; `y`".into())
         );
         let close = blocks.push("```", Style::Plain);
         assert_eq!(close[0].kind, RowKind::FenceClose);
-        assert_eq!(close[0].line, Line::raw(Style::Accent, "```".into()));
+        assert_eq!(close[0].line, Line::raw(Style::Secondary, "```".into()));
         // The fence holds nothing after its closing row.
         assert!(blocks.pending().is_none());
         assert_eq!(blocks.push("plain **text**", Style::Plain), []);

@@ -367,7 +367,7 @@ impl View {
             }
             Action::Cancel => self.cancel(out),
             // A page keeps no process to exit and no queue of its own to send.
-            Action::Quit | Action::SendNow => {}
+            Action::Quit | Action::SendNow | Action::Relay => {}
             Action::None
             | Action::Send(_)
             | Action::Run(_)

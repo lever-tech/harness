@@ -102,10 +102,9 @@ pub struct State {
     pub host: Host,
     /// Times the turn and its calls.
     clock: Clock,
-    /// How many of the core's rows a test has already read with `take`, and
-    /// the layout generation they were read at.
+    /// The id of the newest core row a test has already read with `take`.
     #[cfg(test)]
-    taken: (usize, u64),
+    taken: Option<u64>,
 }
 
 impl Deref for State {
@@ -166,27 +165,32 @@ impl State {
             host,
             clock,
             #[cfg(test)]
-            taken: (0, 0),
+            taken: None,
         }
+    }
+    /// What `/help` shows, from the one core both front ends print.
+    pub fn help(&mut self) {
+        self.core.help(self.local.width);
     }
     /// The rows the transcript gained since the last call, as lines: a test's
     /// window into what a turn wrote, now that the window itself is the
     /// core's.
     #[cfg(test)]
     pub fn take(&mut self) -> Vec<Line> {
-        // A window that was reset or trimmed has no rows in common with the
-        // one last read: every row is new.
-        let (read, generation) = self.taken;
-        let from = if generation == self.core.body_gen && read <= self.core.body.len() {
-            read
-        } else {
-            0
-        };
+        // A fold takes rows back and puts a newly numbered header in their
+        // place, so read what is newer than the last row seen, not by index.
+        let from = self.taken.map_or(0, |last| {
+            self.core
+                .body
+                .iter()
+                .position(|row| row.id > last)
+                .unwrap_or(self.core.body.len())
+        });
         let rows: Vec<Line> = (self.core.body[from..])
             .iter()
             .map(|row| row.line.clone())
             .collect();
-        self.taken = (self.core.body.len(), self.core.body_gen);
+        self.taken = self.core.body.last().map(|row| row.id).or(self.taken);
         rows
     }
     /// The running turn's time on this view's clock.
@@ -689,6 +693,12 @@ impl State {
         let open = self.local.confirm.is_some() || self.local.pick.is_some();
         self.core.answer(input, moment, open)
     }
+    /// A click on a row of the transcript: the file a finished call wrote, or
+    /// a block of calls the row folds or opens. `Relay` reads the transcript
+    /// again, which is how a folded block comes back and an open one folds.
+    pub fn row_click(&mut self, text: &str) -> Action {
+        self.core.row_click(text)
+    }
     /// What a click at `column` of `row`, counted from the screen's top,
     /// does: the pinned rows' own answer.
     pub fn hit(&self, column: usize, row: usize, height: usize) -> Option<Click> {
@@ -776,6 +786,7 @@ mod tests {
                 head: "fast".into(),
                 environment: "bash -c".into(),
                 described: true,
+                cost: true,
                 ..Meta::default()
             },
             Host::default(),
@@ -804,6 +815,9 @@ mod tests {
     }
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
+    }
+    fn row_texts(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|row| row.line.text()).collect()
     }
     fn environment(argv: &[&str]) -> crate::executor::Argv {
         let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
@@ -1850,19 +1864,14 @@ mod tests {
                 (Style::Code, "code".into()),
             ]
         );
-        // A heading keeps its `#`s, so its level is still there to read.
-        assert_eq!(
-            lines[1].0,
-            [
-                (Style::Accent, "#".into()),
-                (Style::Plain, " Heading".into()),
-            ]
-        );
-        // The fence's own rows keep their backticks, and its content is as
-        // the model wrote it.
-        assert_eq!(lines[2].0, [(Style::Accent, "```".into())]);
-        assert_eq!(lines[3].0, [(Style::Secondary, "raw **x**".into())]);
-        assert_eq!(lines[4].0, [(Style::Accent, "```".into())]);
+        // A heading keeps its `#`s, so its level is still there to read, and
+        // the whole row carries the accent.
+        assert_eq!(lines[1].0, [(Style::Accent, "# Heading".into())]);
+        // The fence's own rows keep their backticks in the secondary color,
+        // and its content is as the model wrote it, in the foreground one.
+        assert_eq!(lines[2].0, [(Style::Secondary, "```".into())]);
+        assert_eq!(lines[3].0, [(Style::Plain, "raw **x**".into())]);
+        assert_eq!(lines[4].0, [(Style::Secondary, "```".into())]);
         // A fence left open ends with the message that opened it: the next
         // reply is plain text again.
         ui.update(Event::Text {
@@ -1876,7 +1885,7 @@ mod tests {
         // The closing row never came, so the only rows are the opening one
         // and the code under it.
         assert_eq!(texts(&open), ["```", "still code"]);
-        assert_eq!(open[1].0, [(Style::Secondary, "still code".into())]);
+        assert_eq!(open[1].0, [(Style::Plain, "still code".into())]);
         ui.update(Event::Text {
             content: "plain\n".into(),
         });
@@ -1893,9 +1902,16 @@ mod tests {
         });
         let rows = ui.take();
         assert_eq!(texts(&rows), ["```json", "{\"a\": 1}", "```"]);
-        assert_eq!(rows[0].0, [(Style::Accent, "```json".into())]);
-        assert_eq!(rows[1].0, [(Style::Secondary, "{\"a\": 1}".into())]);
-        assert_eq!(rows[2].0, [(Style::Accent, "```".into())]);
+        assert_eq!(
+            rows[0].0,
+            [
+                (Style::Secondary, "```".into()),
+                (Style::Plain, "json".into()),
+            ],
+            "the fence's backticks are secondary, its tag foreground"
+        );
+        assert_eq!(rows[1].0, [(Style::Plain, "{\"a\": 1}".into())]);
+        assert_eq!(rows[2].0, [(Style::Secondary, "```".into())]);
         assert!(ui.tail().is_empty(), "the fence left nothing live");
     }
 
@@ -1939,8 +1955,8 @@ mod tests {
         ui.local.width = 40;
         assert_eq!(
             texts(&ui.tail()),
-            ["⢄ print 1..4  0s"],
-            "a running call has no model activity row"
+            ["", "⢄ print 1..4  0s"],
+            "a running call is a block of its own, set apart from the text"
         );
         assert_eq!(
             texts(&ui.input(10).0)[..2],
@@ -1957,11 +1973,11 @@ mod tests {
         let lines = ui.take();
         assert_eq!(
             texts(&lines),
-            ["$ print 1..4"],
+            ["", "$ print 1..4"],
             "`$` leads, then the description; no output is printed"
         );
         assert!(
-            lines[0]
+            lines[1]
                 .0
                 .iter()
                 .all(|(style, _)| *style == Style::Secondary),
@@ -2003,14 +2019,17 @@ mod tests {
         ui.local.width = 34;
         finish(&mut ui, Err(Error::new("Cancelled")), 0);
         let lines = ui.take();
-        assert_eq!(texts(&lines), ["cancelled · 0.0s"]);
-        assert_eq!(
-            lines[0]
-                .0
-                .iter()
-                .map(|(style, _)| *style)
-                .collect::<Vec<_>>(),
-            [Style::Secondary, Style::Secondary, Style::Secondary],
+        // The end of the turn is a row the user reads: the calls above it
+        // fold into one row, and the end line follows it.
+        assert_eq!(lines.len(), 2, "{:?}", texts(&lines));
+        assert!(
+            texts(&lines)[0].starts_with("▸ 2 calls · x"),
+            "{:?}",
+            texts(&lines)[0]
+        );
+        assert_eq!(texts(&lines)[1], "cancelled · 0.0s");
+        assert!(
+            (lines[1].0.iter()).all(|(style, _)| *style == Style::Secondary),
             "a record, so all of it is secondary"
         );
         assert_eq!(ui.activity, None);
@@ -2288,6 +2307,7 @@ mod tests {
         }
         let result = || ToolResult {
             exit_code: Some(0),
+            elapsed_ms: Some(600),
             ..ToolResult::new(crate::conversation::Status::Exited)
         };
         let messages = [
@@ -2300,8 +2320,16 @@ mod tests {
         replay(&mut ui, &messages);
         assert_eq!(
             texts(&ui.take()),
-            ["go", "", "looking", "$ run", "$ run", "done"],
-            "calls are plain rows like reply text; the user's message is set apart"
+            [
+                "go",
+                "",
+                "looking",
+                "",
+                "▸ 2 calls · 1.2s · run",
+                "",
+                "done"
+            ],
+            "a block of calls is set apart from the text on either side"
         );
         // A call block still ends the turn with nothing after it.
         let mut ui = state();
@@ -2317,6 +2345,139 @@ mod tests {
             ["go", "", "$ true  no result: it may have run"],
             "a call is separated from the user message"
         );
+    }
+
+    #[test]
+    fn a_block_of_calls_folds_into_one_row_and_a_click_opens_it() {
+        let mut ui = state();
+        ui.local.width = 60;
+        let mut reply = Message::text(Role::Assistant, String::new());
+        for id in ["one", "two"] {
+            reply.tool_calls.push(ToolCall::shell(
+                id.into(),
+                r#"{"command":"true","description":"run"}"#.into(),
+            ));
+        }
+        let result = || ToolResult {
+            exit_code: Some(0),
+            elapsed_ms: Some(600),
+            ..ToolResult::new(crate::conversation::Status::Exited)
+        };
+        let messages = [
+            Message::text(Role::User, "go".into()),
+            reply,
+            Message::tool("one".into(), result(), "exit 0".into()),
+            Message::tool("two".into(), result(), "exit 0".into()),
+            Message::text(Role::Assistant, "done".into()),
+        ];
+        let records: Vec<Record> = (messages.iter().cloned())
+            .map(|message| Record::Message { message })
+            .collect();
+        // A session opens with the transcript read once, as the view reads
+        // it: the row a folded block folds into is the one a click acts on.
+        replay(&mut ui, &messages);
+        let folded = "▸ 2 calls · 1.2s · run";
+        assert_eq!(texts(&ui.take()), ["go", "", folded, "", "done"]);
+        assert_eq!(
+            row_texts(&ui.fold(&records)),
+            ["go", "", folded, "", "done"]
+        );
+        // The row a click lands on opens the block again: the rows it showed
+        // come back under it, and its arrow turns over.
+        assert_eq!(ui.row_click(folded), Action::Relay);
+        let opened = "▾ 2 calls · 1.2s · run";
+        assert_eq!(
+            row_texts(&ui.fold(&records)),
+            ["go", "", opened, "$ run  0.6s", "$ run  0.6s", "", "done"],
+            "opening it shows the rows it folded"
+        );
+        // The opened row folds it again, and a row that folds nothing does
+        // what a row of the transcript does.
+        assert_eq!(ui.row_click(opened), Action::Relay);
+        assert_eq!(
+            row_texts(&ui.fold(&records)),
+            ["go", "", folded, "", "done"]
+        );
+        assert_eq!(ui.row_click("$ run"), Action::None);
+    }
+
+    #[test]
+    fn a_folding_block_takes_back_the_rows_the_screen_shows() {
+        let mut ui = state();
+        ui.local.width = 60;
+        let mut reply = Message::text(Role::Assistant, String::new());
+        for id in ["one", "two"] {
+            reply.tool_calls.push(ToolCall::shell(
+                id.into(),
+                r#"{"command":"true","description":"run"}"#.into(),
+            ));
+        }
+        say(&mut ui, Message::text(Role::User, "go".into()));
+        say(&mut ui, reply);
+        let result = || ToolResult {
+            exit_code: Some(0),
+            elapsed_ms: Some(600),
+            ..ToolResult::new(crate::conversation::Status::Exited)
+        };
+        for id in ["one", "two"] {
+            say(&mut ui, Message::tool(id.into(), result(), "exit 0".into()));
+        }
+        // No row the user reads follows the calls yet: they stand, and the
+        // view has nothing to take back.
+        assert_eq!(
+            texts(&ui.take()),
+            ["go", "", "$ run  0.6s", "$ run  0.6s"],
+            "the rows stand while nothing the user reads follows them"
+        );
+        say(&mut ui, Message::text(Role::Assistant, "done".into()));
+        // The reply folds them: the rows the screen shows go back, and the one
+        // row that counts them takes their place.
+        assert_eq!(texts(&ui.take()), ["▸ 2 calls · 1.2s · run", "", "done"]);
+    }
+
+    #[test]
+    fn thinking_between_calls_reads_in_their_block() {
+        let mut ui = state();
+        ui.local.width = 60;
+        let reasoning = |output_ms, answer_ms| Attempt {
+            usage: Some(Usage {
+                prompt_tokens: 900,
+                completion_tokens: 40,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: Some(30),
+                cost_usd: None,
+            }),
+            output_ms: Some(output_ms),
+            answer_ms: Some(answer_ms),
+            ..Attempt::default()
+        };
+        say(&mut ui, Message::text(Role::User, "go".into()));
+        attempt(&mut ui, reasoning([120, 5_000], [4_120, 5_000]));
+        assert_eq!(texts(&ui.take()), ["go", "", "Thinking 4s"]);
+        // Reasoning that took under a second is a burst, not a section.
+        attempt(&mut ui, reasoning([100, 900], [600, 900]));
+        assert!(ui.take().is_empty(), "a burst of thinking says nothing");
+        // Thinking between calls is part of their block, and folds with it.
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"true","description":"run"}"#.into(),
+        ));
+        say(&mut ui, reply);
+        let result = ToolResult {
+            exit_code: Some(0),
+            elapsed_ms: Some(100),
+            ..ToolResult::new(crate::conversation::Status::Exited)
+        };
+        say(
+            &mut ui,
+            Message::tool("one".into(), result, "exit 0".into()),
+        );
+        assert_eq!(texts(&ui.take()), ["$ run  0.1s"]);
+        say(&mut ui, Message::text(Role::Assistant, "done".into()));
+        assert_eq!(texts(&ui.take()), ["▸ 1 call · 0.1s · run", "", "done"]);
     }
 
     #[test]
@@ -2723,8 +2884,13 @@ mod tests {
                 "  is long"
             ]
         );
-        // Nothing is lost: the rows rebuild the text apart from the width.
-        let rebuilt: String = rows[at..(at + 8)]
+        // Every row of the question, before the screen's height decides how
+        // many the strip shows: nothing is lost but the width's breaks, and
+        // the keys are the last row of it.
+        let all = texts(&ui.question_rows(19, None));
+        assert_eq!(all[0], "? echo \u{4e16}\u{754c}");
+        assert!(all.last().unwrap().starts_with("y runs it once"));
+        let rebuilt: String = all[..(all.len() - 1)]
             .iter()
             .map(|row| {
                 row.strip_prefix("? ")
@@ -2734,7 +2900,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(rebuilt.starts_with("echo \u{4e16}\u{754c}second line that is long"));
-        assert!(rebuilt.contains("environment /bin/sh -c · timeout 1s"));
+        assert!(rebuilt.contains("timeout 1s"));
         assert!(rebuilt.ends_with("no shell rule matches: ask"));
     }
 
@@ -2769,16 +2935,13 @@ mod tests {
             [
                 "? curl -H 'token: synthetic'",
                 "  fetch the build log\\u{1b}[2J",
-                "  environment /bin/sh -c · timeout 1s",
+                "  timeout 1s",
             ]
         );
         // No description, or one the user does not read: no row either way.
         for rows in [shown(true, ""), shown(false, "fetch the build log")] {
             let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
-            assert_eq!(
-                rows[command + 1].as_str(),
-                "  environment /bin/sh -c · timeout 1s"
-            );
+            assert_eq!(rows[command + 1].as_str(), "  timeout 1s");
         }
     }
 
@@ -2819,13 +2982,7 @@ mod tests {
         // Present the next only after the authority call returns.
         ui.show(later);
         // The next waits its own guard, and says which child asks.
-        assert_eq!(
-            shown(&ui),
-            [
-                "? second",
-                "  child w · environment /bin/sh -c · timeout 1s"
-            ]
-        );
+        assert_eq!(shown(&ui), ["? second", "  child w · timeout 1s"]);
         assert!(matches!(ui.answer(&yes, later), Action::None));
         let after = later + Duration::from_secs(1);
         assert!(matches!(
@@ -2874,7 +3031,7 @@ mod tests {
             [
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
-                "  environment /bin/sh -c · timeout 1s",
+                "  timeout 1s",
                 "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
@@ -2889,7 +3046,8 @@ mod tests {
             ["", rule.as_str()],
             "no hint while the turn runs"
         );
-        // Too tall for half the terminal: the transcript keeps all of it.
+        // Too tall for half the terminal: the strip keeps its first row and
+        // its keys, and the transcript is left as it was.
         ui.answered();
         ui.local.height = 6;
         ui.ask(
@@ -2911,20 +3069,18 @@ mod tests {
             WHY,
             Instant::now(),
         );
-        assert_eq!(
-            texts(&ui.take()),
-            [
-                "? cat",
-                "  environment ssh -T 'box 1' · timeout 1s · input list: 4 bytes",
-                "  no shell rule matches: ask",
-            ]
+        assert!(
+            ui.take().is_empty(),
+            "a question never joins the transcript"
         );
         let (live, row, _) = ui.input(6);
         let shown = texts(&live);
-        assert_eq!(shown.len(), 5, "{shown:?}");
+        // The command, then the keys: the details between them are what a
+        // screen this short gives up.
+        assert_eq!(shown[0], "? cat", "{shown:?}");
         assert_eq!(
-            shown[0], "y runs it once · n declines · esc cancels the turn",
-            "a question too tall for the screen keeps its keys"
+            shown[1], "y runs it once · n declines · esc cancels the turn",
+            "{shown:?}"
         );
         assert_eq!(live[row].text(), "", "and the prompt keeps its row");
     }
@@ -3095,10 +3251,10 @@ mod tests {
             }),
             Some(0.0012),
         );
-        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · ~$0.0012");
+        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · $0.001");
         // The name leaves the status line for the end of the bottom rule.
         ui.meta.name = Some("parser".into());
-        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · ~$0.0012");
+        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · $0.001");
         let bottom = ui.bottom_rule().text();
         assert!(bottom.contains(" parser "), "{bottom}");
         assert!(
@@ -3112,8 +3268,8 @@ mod tests {
         ui.meta.http = true;
         assert_eq!(
             ui.status(41).text(),
-            "1.1k/10k ctx · ~$0.0012 · HTTP allowed",
-            "the way to cancel drops before the facts do"
+            "1.1k/10k ctx · $0.001 · HTTP allowed",
+            "a narrow line drops the cost before the facts"
         );
         let status = ui.status(30);
         assert_eq!(status.text(), "1.1k/10k ctx · HTTP allowed");
@@ -3167,7 +3323,7 @@ mod tests {
         say(&mut ui, Message::text(Role::Assistant, "ok".into()));
         finish(&mut ui, Ok(Outcome::Completed), 3240);
         // No reply reported a cache read, so the part is left out entirely.
-        let end = "3.2s · 850 in, 2.5k out · 800/s enc, ~5.3/s dec · ~$0.00585";
+        let end = "3.2s · 850 in, 2.5k out · 800/s enc, ~5.3/s dec · $0.01";
         assert_eq!(texts(&ui.take()), ["hi", "", "ok", end]);
         // Only turns are set apart.
         ui.user("again");
@@ -3186,11 +3342,9 @@ mod tests {
         ui.activity = Some("working");
         ui.since = Some(ui.clock.moment());
         ui.update(Event::Requested);
-        // A turn runs: the line names the key that stops it.
-        assert_eq!(
-            ui.status(80).text(),
-            "work high · HTTP allowed · ctrl-c cancels"
-        );
+        // A turn runs: the top rule's phase is the only hint, and the line
+        // holds no key of its own.
+        assert_eq!(ui.status(80).text(), "work high · HTTP allowed");
         ui.clock.advance(Duration::from_secs(75));
         ui.prompt.set(String::new());
         assert!(
@@ -3292,6 +3446,46 @@ mod tests {
         assert_eq!(control(&mut ui, 'p'), Action::None);
         assert!(chosen(&ui) < low, "ctrl+p steps the list up");
         assert_eq!(ui.local.pick.as_ref().unwrap().kind, Kind::Command);
+    }
+
+    #[test]
+    fn help_shows_the_keys_and_the_commands_in_two_columns() {
+        let mut ui = state();
+        ui.local.width = 100;
+        ui.help();
+        let rows = texts(&ui.take());
+        // A heading, then the name and what it does on one row each.
+        assert_eq!(rows[0], "keys");
+        assert!(rows.contains(&"commands".to_string()));
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("enter ") && row.ends_with("queue for its next pause")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("/remove ") && row.ends_with("then start a new one")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|row| columns(row) < 100), "{rows:?}");
+        // A narrow screen puts what a key does under it, losing nothing.
+        ui.local.width = 24;
+        ui.help();
+        let narrow = texts(&ui.take());
+        assert!(narrow.iter().any(|row| row == "/remove"), "{narrow:?}");
+        assert!(
+            narrow
+                .iter()
+                .any(|row| row.starts_with("  delete this session")),
+            "{narrow:?}"
+        );
+        let joined = (narrow.join(" ").split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.contains("its child sessions, then start a new one"),
+            "{narrow:?}"
+        );
     }
 
     #[test]
@@ -3943,31 +4137,44 @@ mod tests {
         );
     }
 
-    /// The status line names the key that stops a running turn, and gives it
-    /// up before any fact.
+    /// A running turn says so in the top rule's phase: the status line keeps
+    /// the facts and no key hint of its own.
     #[test]
-    fn the_status_line_says_which_key_cancels_the_turn() {
+    fn the_status_line_names_no_key_and_no_price_without_rates() {
         let mut ui = state();
         ui.meta.http = true;
-        assert_eq!(
-            ui.status(80).text(),
-            "fast \u{b7} HTTP allowed",
-            "nothing runs, so no key to stop it"
-        );
+        assert_eq!(ui.status(80).text(), "fast \u{b7} HTTP allowed");
         begin(&mut ui);
         ui.since = Some(ui.clock.moment());
+        assert_eq!(ui.status(80).text(), "fast \u{b7} HTTP allowed");
+        assert!(!ui.status(80).text().contains("ctrl-c"));
+        finish(&mut ui, Ok(Outcome::Completed), 10);
+        assert_eq!(ui.status(80).text(), "fast \u{b7} HTTP allowed");
+        // A profile with no rates shows no price, even when the provider
+        // reported one.
+        ui.meta.cost = false;
+        ui.usage.add(
+            Some(Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 100,
+                cached_tokens: None,
+                cache_write_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: Some(0.42),
+            }),
+            None,
+        );
         assert_eq!(
             ui.status(80).text(),
-            "fast \u{b7} HTTP allowed \u{b7} ctrl-c cancels"
+            "fast \u{b7} 1.1k ctx \u{b7} HTTP allowed",
+            "no price line without the profile's rates"
         );
+        ui.meta.cost = true;
         assert_eq!(
-            ui.status(20).text(),
-            "fast \u{b7} HTTP allowed",
-            "a narrow line gives the key up first"
+            ui.status(80).text(),
+            "fast \u{b7} 1.1k ctx \u{b7} $0.42 \u{b7} HTTP allowed"
         );
-        // The turn ends, and the key leaves with it.
-        finish(&mut ui, Ok(Outcome::Completed), 10);
-        assert!(!ui.status(80).text().contains("ctrl-c"));
     }
 
     /// The M2 budget probe: fold a 10 MB log, wrap it, assemble the frame, and
