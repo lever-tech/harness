@@ -672,17 +672,16 @@ compaction quality. Neither case changes production prompt rules.
 ## Compaction
 
 Compaction checks the last response's prompt plus completion tokens against
-`compact_threshold` (by default four fifths of what `context_tokens` leaves
-beside `max_tokens`). The check runs after a tool batch and before the next
-user prompt, not on a timer; reaching the threshold there with new work to
-compact triggers compaction. lh asks for one summary response without
-executing tools. Only a usable summary replaces the earlier history; the log
-keeps the original records. Failed, empty or tool-calling summaries restore
-the original conversation when the log remains writable; a failed log write
-aborts the turn and reports its error. A compaction prompt written before the
-failure can remain active. A later user prompt continues from that history;
-no tool calls are rerun automatically. The status line shows the last
-response's tokens against that threshold. `/compact [TEXT]` summarizes and
-stops unless more work is queued; TEXT replaces the compaction prompt.
-Automatic compaction continues the ongoing task.
-`compact` and `resume` replace the built-in prompts.
+`compact_threshold` (by default `context_tokens` minus 16,000). The check runs
+after a tool batch and before the next user prompt, not on a timer; reaching
+the threshold there with new work to compact triggers compaction. lh asks for
+one summary response without executing tools. Only a usable summary replaces
+the earlier history; the log keeps the original records. Failed, empty or
+tool-calling summaries restore the original conversation when the log remains
+writable; a failed log write aborts the turn and reports its error. A
+compaction prompt written before the failure can remain active. A later user
+prompt continues from that history; no tool calls are rerun automatically. The
+status line shows the last response's tokens against that threshold. `/compact
+[TEXT]` summarizes and stops unless more work is queued; TEXT replaces the
+compaction prompt. Automatic compaction continues the ongoing task. `compact`
+and `resume` replace the built-in prompts.

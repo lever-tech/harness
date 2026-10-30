@@ -156,8 +156,8 @@ layer! {
     /// threshold, which is the number the user acts on.
     context_tokens: Int<1, 1_000_000_000>,
     /// Compact mid-turn, after a batch, once the last response's tokens
-    /// reach this, which the status line shows too; unset, four fifths of
-    /// what the window leaves beside `max_tokens`.
+    /// reach this, which the status line shows too; unset, the window less
+    /// 16,000 tokens.
     compact_threshold: Int<1, 1_000_000_000>,
     /// Bytes of each command's output the model reads, from its start and
     /// end; the output file keeps all of it.
@@ -441,12 +441,9 @@ impl Profile {
     fn take(layer: &mut Layer) -> Result<Self> {
         let max_tokens = layer.max_tokens;
         let context_tokens = layer.context_tokens;
-        // What the window leaves beside the reply, with a fifth to spare
-        // for the turn that crosses it.
-        let room = context_tokens.map(|window| {
-            let room = window.0.saturating_sub(max_tokens.map_or(0, |n| n.0));
-            Int((room / 5 * 4).max(1))
-        });
+        // The window less 16k, so the turn that crosses the threshold fits.
+        let default_threshold =
+            context_tokens.map(|window| Int(window.0.saturating_sub(16_000).max(1)));
         Ok(Self {
             endpoint: need(layer.endpoint.take(), "endpoint")?,
             model: need(layer.model.take(), "model")?,
@@ -458,7 +455,7 @@ impl Profile {
             reasoning_efforts: layer.reasoning_efforts.take(),
             cost: layer.cost,
             context_tokens,
-            compact_threshold: layer.compact_threshold.or(room),
+            compact_threshold: layer.compact_threshold.or(default_threshold),
             command_output_bytes: need(layer.command_output_bytes, "command_output_bytes")?,
             media: layer.media.take().unwrap_or_default(),
             mcp: layer.mcp.take().unwrap_or_default(),
@@ -1228,18 +1225,20 @@ mod tests {
     }
 
     #[test]
-    fn compaction_starts_at_four_fifths_of_what_the_window_leaves() {
+    fn compaction_starts_16k_tokens_before_the_window_ends() {
         let threshold = |fields: Value| {
             let cfg = config(profile(fields)).unwrap();
             cfg.profile.compact_threshold.map(|n| n.0)
         };
         assert_eq!(threshold(json!({})), None);
-        assert_eq!(threshold(json!({"context_tokens": 10000})), Some(8000));
-        let capped = json!({"context_tokens": 10000, "max_tokens": 5000});
-        assert_eq!(threshold(capped), Some(4000));
-        let full = json!({"context_tokens": 10000, "max_tokens": 10000});
-        assert_eq!(threshold(full), Some(1));
-        let set = json!({"context_tokens": 10000, "compact_threshold": 9000});
+        assert_eq!(threshold(json!({"context_tokens": 272000})), Some(256000));
+        // The reply cap is not part of the reserve.
+        let capped = json!({"context_tokens": 272000, "max_tokens": 32000});
+        assert_eq!(threshold(capped), Some(256000));
+        assert_eq!(threshold(json!({"context_tokens": 20000})), Some(4000));
+        // Never below one token.
+        assert_eq!(threshold(json!({"context_tokens": 10000})), Some(1));
+        let set = json!({"context_tokens": 272000, "compact_threshold": 9000});
         assert_eq!(threshold(set), Some(9000));
     }
 
