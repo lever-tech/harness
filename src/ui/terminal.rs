@@ -160,9 +160,6 @@ impl Terminal {
         if !bell.is_empty() {
             show(&bell)?;
         }
-        // Every frame starts as the last one did, so a reader can tell them
-        // apart and no frame is taken for part of another.
-        show(MARK)?;
         let selection = state.local.selection;
         let Self { drawn, colors, .. } = self;
         let mut canvas = Canvas::new(
@@ -177,12 +174,20 @@ impl Terminal {
             canvas.select(top, left, bottom, right);
         }
         *drawn = canvas.drawn();
-        show(HIDE)?;
-        show(&canvas.ansi())?;
+        // One write a frame, opening with the mark that tells frames apart and
+        // ending where the cursor is, or with the hide that says the frame has
+        // none. A hide of its own is not written before the paint: the
+        // terminal reads it alone and leaves the cursor gone for a render, and
+        // a running turn repaints forty times a second, so that is a blink.
+        let mut out = String::from(MARK);
+        out.push_str(&canvas.ansi());
         match canvas.cursor() {
-            Some((column, row)) => show(&format!("\x1b[{};{}H{SHOW}", row + 1, column + 1))?,
-            None => show(HIDE)?,
+            Some((column, row)) => {
+                out.push_str(&format!("\x1b[{};{}H{SHOW}", row + 1, column + 1));
+            }
+            None => out.push_str(HIDE),
         }
+        show(&out)?;
         Ok(())
     }
     /// The text a selection covers: the cells of the last frame, from one

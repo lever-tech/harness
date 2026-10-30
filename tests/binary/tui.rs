@@ -1751,6 +1751,36 @@ fn the_input_sits_on_the_last_rows_of_the_screen() {
     peer.finish();
 }
 
+/// A frame is one write that ends at the input's cursor and never hides it on
+/// the way. A hide the terminal reads on its own leaves the cursor gone for a
+/// render, and a running turn repaints forty times a second, so it blinks.
+#[test]
+fn a_frame_never_hides_the_cursor_the_input_shows() {
+    let tmp = support::tempdir();
+    configure(tmp.path(), "http://127.0.0.1:1/model");
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    // Keys the input takes, each on a frame of its own that moves the cursor.
+    tui.send(b"typing");
+    tui.until("typing");
+    tui.quiet();
+    let frames: Vec<&str> = tui.output.split("\x1b(B").skip(1).collect();
+    assert!(frames.len() > 1, "the view drew {} frames", frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        assert!(
+            !frame.contains("\x1b[?25l"),
+            "frame {index} hides the cursor"
+        );
+        assert!(
+            frame.contains("\x1b[?25h"),
+            "frame {index} leaves the cursor unshown"
+        );
+    }
+    // Clear the draft, then quit with Ctrl-D.
+    tui.send(b"\x15");
+    tui.quit();
+}
+
 /// Paging back reads older rows and leaves the input taking keys; `esc`
 /// returns to the newest row, and the old row leaves the screen with it.
 #[test]
