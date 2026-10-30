@@ -120,7 +120,11 @@
   cells clear at each side; else the same facts on one row at the left edge,
   as the name's own glyphs, `lh · <name> · <id> · environment <launcher>`. The
   name is left out when the session has none. The input is pinned under the
-  transcript, never after it.
+  transcript, never after it. A frame is one write: it opens with the mark
+  that tells two frames apart and ends where the cursor is, or with the hide
+  that says it has none, and nothing hides the cursor before the paint, since
+  a hide the terminal reads on its own leaves the cursor gone for a render and
+  a running turn repaints forty times a second.
   One strip sits above the input's top rule: the question an approval waits on,
   drawn there in one row with its keys and never in the transcript, then the
   running children, one row each as `<agent spinner> <name> · <activity> ·
