@@ -644,6 +644,7 @@ fn row_json(row: &Row) -> serde_json::Value {
         "space": match row.space {
             crate::line::Spacing::User => "user",
             crate::line::Spacing::Text => "text",
+            crate::line::Spacing::Call => "call",
         },
         "runs": row.line.0.iter().map(|(style, text)| {
             serde_json::json!({ "s": style_name(*style), "t": text })

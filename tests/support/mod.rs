@@ -119,19 +119,37 @@ impl Peer {
     }
     /// The requests, once every reply went out.
     pub fn finish(mut self) -> Vec<Captured> {
-        self.thread.take().unwrap().join().unwrap()
+        (self.taken())
+            .map(|reader| reader.join().unwrap())
+            .unwrap_or_default()
     }
     /// The requests so far, for a client that is done.
     pub fn stop(mut self) -> Vec<Captured> {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.take().unwrap().join().unwrap()
+        (self.taken())
+            .map(|reader| reader.join().unwrap())
+            .unwrap_or_default()
+    }
+    /// The reader, once it stopped or the hang bound passed. A test that
+    /// failed leaves its handler waiting for a gate that will never open, and
+    /// a failed test must report, not hang: a reader still going stays with
+    /// the process, and the requests it took are not here to be read.
+    fn taken(&mut self) -> Option<JoinHandle<Vec<Captured>>> {
+        let reader = self.thread.take()?;
+        let deadline = Instant::now() + HANG;
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reader.is_finished().then_some(reader)
     }
 }
 impl Drop for Peer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // A reader that failed is the test's own failure to report, and a
+        // panic here would abort the run instead of naming it.
+        if let Some(reader) = self.taken() {
+            let _ = reader.join();
         }
     }
 }

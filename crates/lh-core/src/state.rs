@@ -27,7 +27,7 @@ use crate::{
     usage::{Rate, UsageTotal},
     width::columns,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 /// How long after a question appears an answer counts, in milliseconds: typing
@@ -37,6 +37,30 @@ pub const GUARD: u64 = 400;
 pub const COMPACTING: &str = "compaction: the reply is the summary";
 /// Shown where a resume prompt went, after a compaction cut a turn.
 pub const RESUMING: &str = "resumed after the compaction";
+
+/// `text` in rows of at most `width` columns, each cut after the last space
+/// that fits; a word wider than a row keeps a row of its own, to be cut where
+/// the row fills.
+fn words(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for word in text.split(' ') {
+        let size = columns(word);
+        let row = rows.last_mut().unwrap();
+        if used > 0 && used + 1 + size > width {
+            rows.push(word.to_owned());
+            used = size;
+        } else {
+            if used > 0 {
+                row.push(' ');
+                used += 1;
+            }
+            row.push_str(word);
+            used += size;
+        }
+    }
+    rows
+}
 
 /// `45/s`, tokens per second, when known; `~` when measured.
 pub fn rate(rate: Rate) -> Option<String> {
@@ -55,6 +79,14 @@ pub const WINDOW_BYTES: usize = 16 * 1024 * 1024;
 /// last: a session's whole history needs no row here, the transcript shows
 /// only what the view holds.
 const OUTPUTS: usize = 512;
+/// The rows one block of calls keeps before it folds on its own: a turn's
+/// calls are a few hundred rows at most, and the block is held twice, once in
+/// the transcript and once for the row it folds into.
+const BLOCK: usize = 256;
+/// The narrowest a `/help` description gets beside the name it belongs to.
+const HELP_DESCRIPTION: usize = 20;
+/// The widest the names of `/help` take, so what they do keeps the room.
+const HELP_NAME: usize = 26;
 /// The logo, six rows of art drawn two rows to a cell with half blocks: `#`
 /// is foreground and `.` background.
 ///
@@ -207,6 +239,16 @@ pub struct Core {
     /// Each finished call's row, as the transcript shows it, and the file its
     /// output went to: a click on the row opens that file.
     pub outputs: BTreeMap<String, String>,
+    /// The block of calls since the last row the user can read, while it is
+    /// open: what a row arriving now folds into one row.
+    group: Option<Group>,
+    /// The blocks the reader opened, by the key of the call they began with.
+    opened: BTreeSet<String>,
+    /// The blocks that folded, by their key.
+    groups: BTreeMap<String, Group>,
+    /// The row each block folds into, by its text, either way it reads: a
+    /// click on it folds the block again.
+    folds: BTreeMap<String, String>,
     /// The transcript this view keeps, oldest first, with no width in it.
     pub body: Vec<Row>,
     /// The bytes `body` holds, so trimming it is not a scan.
@@ -319,6 +361,9 @@ pub enum Action {
     /// Show the file a finished call wrote: `View` names it as the session
     /// stored it.
     View(String),
+    /// Show the transcript again: a block of calls the reader folded or
+    /// opened no longer reads the way the log alone would.
+    Relay,
     /// Replace the `$` word from this start to the cursor with the snippet
     /// that word names, in at most this many bytes; `runs` when an executable
     /// one gives what it prints.
@@ -554,6 +599,35 @@ pub struct Call {
     pub tool: &'static str,
     /// When it was asked for, on the session's clock.
     pub since: Moment,
+}
+
+/// The calls and the thinking between them printed since the last row the
+/// user can read: they fold into one row when one arrives, a row a click
+/// opens again.
+#[derive(Clone, Default)]
+struct Group {
+    /// The first call's id: with the count and the label, what the row the
+    /// block folds into is keyed by.
+    first: String,
+    /// The calls, not the thinking rows: a block without one has nothing to
+    /// fold.
+    calls: usize,
+    /// The rows the block printed, as they were printed.
+    rows: Vec<Row>,
+    /// The first body index the block occupies.
+    start: usize,
+    /// What the calls took, as their results timed them.
+    elapsed: Duration,
+    /// The last thing the block ran: the model's description or the command.
+    label: String,
+    /// A call failed, an exit code or an edit the user cannot see folded away.
+    attention: bool,
+}
+
+/// What a block of calls is keyed by: its first call, its count and the last
+/// thing it ran, so two blocks are one only when they read the same.
+fn group_key(group: &Group) -> String {
+    format!("{}:{}:{}", group.first, group.calls, group.label)
 }
 
 /// What a replay reads of a session: the messages it offers as history, the
@@ -845,6 +919,10 @@ impl Core {
         self.begun = false;
         self.blank = false;
         self.streamed = false;
+        self.group = None;
+        self.opened.clear();
+        self.groups.clear();
+        self.folds.clear();
         self.generation = self.generation.wrapping_add(1);
         self.body_gen = self.body_gen.wrapping_add(1);
         self.live_gen = self.live_gen.wrapping_add(1);
@@ -965,7 +1043,7 @@ impl Core {
         // Calls take the block after the reply, set apart from the transcript
         // above. The turn's phase shows in the input's top rule, not here.
         if !calls.is_empty() {
-            if self.last.is_some_and(|last| last != Spacing::Text) {
+            if self.last.is_some_and(|last| last != Spacing::Call) {
                 rows.push(Row::new(0, RowKind::Paragraph, Line(Vec::new())));
             }
             rows.extend(calls);
@@ -1000,6 +1078,7 @@ impl Core {
     }
     /// A note, at the level the transcript shows it.
     pub fn note_row(&mut self, line: Line) {
+        self.close_group();
         self.last = None;
         self.append(
             RowKind::Note {
@@ -1008,15 +1087,297 @@ impl Core {
             line,
         );
     }
+    /// One row of a block of calls: the block the rows since the last row
+    /// the user can read fold into when one arrives.
+    fn call_row(&mut self, call: &Call, line: Line, elapsed: Option<u64>, attention: bool) {
+        let label = match self.meta.described && !call.description.is_empty() {
+            true => call.description.clone(),
+            false => call.command.lines().next().unwrap_or("").to_owned(),
+        };
+        let group = self.open_group(Some(&call.id));
+        group.calls += 1;
+        group.attention |= attention;
+        group.elapsed += Duration::from_millis(elapsed.unwrap_or(0));
+        if !label.is_empty() {
+            group.label = label;
+        }
+        let kind = RowKind::Call {
+            tool: CallTool::of(call.tool),
+            status: match attention {
+                true => CallStatus::Attention,
+                false => CallStatus::Done,
+            },
+            artifact: call.output.clone(),
+        };
+        let row = Row::new(0, kind.clone(), line.clone());
+        self.block_row(Spacing::Call, kind, line);
+        if let Some(group) = self.group.as_mut() {
+            group.rows.push(row);
+        }
+    }
+    /// A row of the model's thinking between calls: part of the same block,
+    /// which is why it costs no room once the block folds.
+    fn think_row(&mut self, line: Line) {
+        let kind = RowKind::Call {
+            tool: CallTool::Shell,
+            status: CallStatus::Done,
+            artifact: None,
+        };
+        let row = Row::new(0, kind.clone(), line.clone());
+        self.open_group(None).rows.push(row);
+        self.block_row(Spacing::Call, kind, line);
+    }
+    /// The block the next row of calls belongs to, opened with a call's id
+    /// when it has none yet. A block keeps `BLOCK` rows at most: what it
+    /// holds so far folds before the next row joins it.
+    fn open_group(&mut self, key: Option<&str>) -> &mut Group {
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| group.rows.len() >= BLOCK)
+        {
+            self.close_group();
+        }
+        let start = self.body.len();
+        let group = self.group.get_or_insert_with(|| Group {
+            start,
+            ..Group::default()
+        });
+        if group.first.is_empty() {
+            group.first = key.unwrap_or_default().to_owned();
+        }
+        group
+    }
+    /// The block of calls ends: a row the user can read follows it, so the
+    /// rows it printed fold into the one row that opens it.
+    fn close_group(&mut self) {
+        let Some(group) = self.group.take() else {
+            return;
+        };
+        if group.calls == 0 {
+            return;
+        }
+        // The blank that sets the block apart stays where it is; the header
+        // takes the place of the calls under it. Without one, the row before
+        // the block keeps its spacing, and `block_row` adds the blank.
+        let apart = self
+            .body
+            .get(group.start)
+            .is_some_and(|row| row.line.0.is_empty());
+        let keep = group.start + usize::from(apart);
+        let last = match apart {
+            true => Some(Spacing::Call),
+            false => group
+                .start
+                .checked_sub(1)
+                .and_then(|index| self.body.get(index))
+                .map(|row| row.space),
+        };
+        self.body.truncate(keep);
+        self.body_bytes = (self.body.iter()).map(Row::bytes).sum();
+        let key = group_key(&group);
+        let header = self.header(&group, self.opened.contains(&key));
+        if self.groups.len() >= OUTPUTS {
+            self.groups.clear();
+            self.folds.clear();
+        }
+        for opened in [false, true] {
+            let line = self.header(&group, opened);
+            self.folds.insert(line.text(), key.clone());
+        }
+        let kind = RowKind::Call {
+            tool: CallTool::Shell,
+            status: match group.attention {
+                true => CallStatus::Attention,
+                false => CallStatus::Done,
+            },
+            artifact: None,
+        };
+        let opened = self.opened.contains(&key);
+        self.last = last;
+        self.block_row(Spacing::Call, kind, header);
+        if opened {
+            for row in &group.rows {
+                self.append(row.kind.clone(), row.line.clone());
+            }
+        }
+        self.groups.insert(key, group);
+        self.last = Some(Spacing::Call);
+        self.generation = self.generation.wrapping_add(1);
+        self.body_gen = self.body_gen.wrapping_add(1);
+    }
+    /// What a block of calls folds into: how many it made, what they took, the
+    /// last thing they ran, and the arrow a click turns. A call that failed
+    /// stays in the accent, so folding never hides it.
+    fn header(&self, group: &Group, opened: bool) -> Line {
+        let attention = match group.attention {
+            true => Style::Accent,
+            false => Style::Plain,
+        };
+        let count = match group.attention {
+            true => Style::Accent,
+            false => Style::Secondary,
+        };
+        let mut parts = vec![
+            (attention, if opened { "▾ " } else { "▸ " }.to_owned()),
+            (count, plural(group.calls, "call")),
+        ];
+        if group.elapsed > Duration::ZERO {
+            parts.push((Style::Secondary, duration(group.elapsed, true)));
+        }
+        if !group.label.is_empty() {
+            parts.push((Style::Secondary, safe(&group.label)));
+        }
+        let mut line = Line(Vec::new());
+        for (index, (style, text)) in parts.into_iter().enumerate() {
+            if index > 1 {
+                line.0.push((Style::Secondary, " · ".into()));
+            }
+            line.0.push((style, text));
+        }
+        line
+    }
+    /// A click on a row of the transcript: the file a finished call wrote, or
+    /// a block of calls the row folds or opens. `Relay` reads the transcript
+    /// again, which is how a folded block comes back and an open one folds.
+    pub fn row_click(&mut self, text: &str) -> Action {
+        if let Some(output) = self.call_output(text) {
+            return Action::View(output.to_owned());
+        }
+        let Some(key) = self.folds.get(text).cloned() else {
+            return Action::None;
+        };
+        if !self.opened.remove(&key) {
+            if self.opened.len() >= OUTPUTS {
+                self.opened.clear();
+            }
+            self.opened.insert(key.clone());
+        }
+        self.relay(&key);
+        Action::Relay
+    }
+    /// Replace one block's header with the rows it folds or opens.
+    fn relay(&mut self, key: &str) {
+        let Some(group) = self.groups.get(key).cloned() else {
+            return;
+        };
+        let Some(index) = self
+            .body
+            .iter()
+            .position(|row| self.folds.get(&row.line.text()) == Some(&key.to_owned()))
+        else {
+            return;
+        };
+        let opened = self.opened.contains(key);
+        self.body.remove(index);
+        let mut rows = vec![Row::new(
+            0,
+            RowKind::Call {
+                tool: CallTool::Shell,
+                status: match group.attention {
+                    true => CallStatus::Attention,
+                    false => CallStatus::Done,
+                },
+                artifact: None,
+            },
+            self.header(&group, opened),
+        )];
+        if opened {
+            rows.extend(group.rows.iter().cloned());
+        }
+        self.body.splice(index..index, rows);
+        for row in &mut self.body[index..] {
+            row.id = self.next_row;
+            self.next_row = self.next_row.wrapping_add(1);
+        }
+        self.body_bytes = (self.body.iter()).map(Row::bytes).sum();
+        self.body_gen = self.body_gen.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        self.live_gen = self.live_gen.wrapping_add(1);
+        self.last = Some(Spacing::Call);
+    }
+
+    /// What `/help` shows: the keys, then the commands, in two columns where
+    /// the screen has the room, and what a row does under its name where it
+    /// has not. Two spaces part the columns, as in the help text they come
+    /// from, and a description breaks at a space, never inside a word.
+    pub fn help(&mut self, width: usize) {
+        let room = width.saturating_sub(1).max(2);
+        let mut headings = crate::command::headings();
+        let named = |rows: Vec<(&'static str, &'static str)>| -> Vec<(String, &'static str)> {
+            (rows.into_iter())
+                .map(|(name, what)| (format!("/{name}"), what))
+                .collect()
+        };
+        let listed = |rows: Vec<(&'static str, &'static str)>| -> Vec<(String, &'static str)> {
+            (rows.into_iter())
+                .map(|(name, what)| (name.to_owned(), what))
+                .collect()
+        };
+        for (heading, rows) in [
+            (
+                headings.next().unwrap_or("keys"),
+                listed(crate::command::keys().collect()),
+            ),
+            (
+                headings.next().unwrap_or("commands"),
+                named(
+                    (crate::command::entries())
+                        .map(|(_, usage, what)| (usage, what))
+                        .collect(),
+                ),
+            ),
+        ] {
+            if self.body.last().is_some() {
+                self.row(Line(Vec::new()));
+            }
+            self.row(Line::new(Style::Accent, heading));
+            let roomy = room.saturating_sub(2 + HELP_DESCRIPTION).max(4);
+            let column = (rows
+                .iter()
+                .map(|(name, _)| columns(name))
+                .max()
+                .unwrap_or(0))
+            .min(HELP_NAME)
+            .clamp(4, roomy);
+            for (name, what) in rows {
+                // No room beside the name: what it does goes under it.
+                let (lead, hang) =
+                    if columns(&name) > column || room < column + 2 + HELP_DESCRIPTION {
+                        self.row(Line::new(Style::Plain, &name));
+                        ("  ".to_owned(), "  ".to_owned())
+                    } else {
+                        let lead = format!("{name:<column$}  ");
+                        let hang = " ".repeat(columns(&lead));
+                        (lead, hang)
+                    };
+                let width = room.saturating_sub(columns(&lead)).max(HELP_DESCRIPTION);
+                let mut lead = lead;
+                for row in words(what, width) {
+                    // A word wider than the row is cut where the row fills.
+                    for piece in Line::new(Style::Secondary, &row).wrap(width) {
+                        let mut line = Line::raw(Style::Plain, std::mem::take(&mut lead));
+                        line.0.extend(piece.0);
+                        self.row(line);
+                        lead.clone_from(&hang);
+                    }
+                }
+            }
+        }
+    }
     /// A row that is neither call nor text: a prompt, a turn's end. The next
     /// call row is not set apart from it.
     pub fn row(&mut self, line: Line) {
+        self.close_group();
         self.last = None;
         self.append(RowKind::Paragraph, line);
     }
     /// A transcript block. One blank line separates unlike spacing; rows in
     /// one block stay together.
     pub fn block_row(&mut self, space: Spacing, kind: RowKind, line: Line) {
+        if !matches!(kind, RowKind::Call { .. }) {
+            self.close_group();
+        }
         if self.last.replace(space).is_some_and(|last| last != space) {
             self.append(RowKind::Paragraph, Line(Vec::new()));
         }
@@ -1117,6 +1478,7 @@ impl Core {
     }
     /// A line that needs attention.
     pub fn alert(&mut self, text: &str) {
+        self.close_group();
         self.last = None;
         self.append(
             RowKind::Note {
@@ -1266,7 +1628,9 @@ impl Core {
             if !speeds.is_empty() {
                 parts.push(speeds.join(", "));
             }
-            parts.extend(self.turn.cost());
+            if self.meta.cost {
+                parts.extend(self.turn.cost());
+            }
         }
         match (outcome, error) {
             (_, Some("Cancelled")) => parts.insert(0, "cancelled".into()),
@@ -1314,15 +1678,7 @@ impl Core {
             let note = "  no result: it may have run";
             let note = Line::raw(Style::Accent, note.into());
             let line = self.call(&call, Some(note), "$ ");
-            self.block_row(
-                Spacing::Text,
-                RowKind::Call {
-                    tool: CallTool::of(call.tool),
-                    status: CallStatus::Attention,
-                    artifact: call.output.clone(),
-                },
-                line,
-            );
+            self.call_row(&call, line, None, true);
         }
     }
 
@@ -1475,19 +1831,8 @@ impl Core {
             }
             self.outputs.insert(line.text(), output.clone());
         }
-        let status = match fine {
-            true => CallStatus::Done,
-            false => CallStatus::Attention,
-        };
-        self.block_row(
-            Spacing::Text,
-            RowKind::Call {
-                tool: CallTool::of(call.tool),
-                status,
-                artifact: call.output.clone(),
-            },
-            line,
-        );
+        let elapsed = result.and_then(|r| r.elapsed_ms);
+        self.call_row(call, line, elapsed, !fine);
     }
     pub fn update(&mut self, event: Event, now: Moment) {
         match event {
@@ -1580,6 +1925,15 @@ impl Core {
                 match live {
                     true => self.unsent(attempt.unsent_thinking),
                     false => self.unsent = attempt.unsent_thinking,
+                }
+                // What the model reasoned before its answer began: it reads
+                // between the calls, and folds with them.
+                if attempt.error.is_none()
+                    && let Some(ms) = attempt.thinking()
+                {
+                    self.flush();
+                    let text = format!("Thinking {}", duration(Duration::from_millis(ms), false));
+                    self.think_row(Line::raw(Style::Secondary, text));
                 }
                 if live && attempt.retry_ms.is_some() {
                     self.activity = Some("retrying");
@@ -1734,6 +2088,7 @@ impl Core {
             ..Core::default()
         };
         canvas.replaying = true;
+        canvas.opened = self.opened.clone();
         for record in records {
             canvas.record_event(record.clone(), now);
         }
@@ -1785,23 +2140,15 @@ impl Core {
         }
     }
     /// Present the next question after any blocking answer call returns.
-    pub fn show(&mut self, local: &Local, now: Moment) {
+    pub fn show(&mut self, _local: &Local, now: Moment) {
         self.flush();
-        let Some(ask) = self.asking.front() else {
+        let Some(ask) = self.asking.front_mut() else {
             return;
         };
-        let rows = self.request(ask, local.limit());
-        // With the answer keys and the status line. One taller than half the
-        // terminal goes to the transcript, so all of it stays in view.
-        let tall = rows.len() + 2 > local.height / 2;
-        if tall {
-            for line in rows {
-                self.row(line);
-            }
-        }
-        let ready = now.after(GUARD);
-        let ask = self.asking.front_mut().unwrap();
-        (ask.live, ask.ready) = (!tall, ready);
+        // A question never enters the transcript. The strip keeps its first
+        // row and its keys, and gives up the details between them on a short
+        // screen.
+        (ask.live, ask.ready) = (true, now.after(GUARD));
     }
     /// An answer in another view resolves this exact call. Keep unrelated
     /// descendant questions and redraw the next one without treating any
@@ -1977,8 +2324,9 @@ impl Core {
             action: None,
             rank: 2,
         }));
-        // No cost before this session or a child reports one: zero is noise.
-        if filled.is_some() || self.children.priced || self.children.unpriced {
+        // No cost before this session or a child reports one, and none at
+        // all when the profile gives no rates: zero is noise.
+        if self.meta.cost && (filled.is_some() || self.children.priced || self.children.unpriced) {
             let mut total = self.usage.clone();
             total.spent(&self.children);
             parts.extend(total.cost().map(|cost| Token {
@@ -2002,16 +2350,6 @@ impl Core {
                 style: Style::Secondary,
                 action: None,
                 rank: 2,
-            });
-        }
-        // A turn this view can stop says which key does it: the phase's own
-        // key, on the line, and the first thing a narrow line gives up.
-        if self.since.is_some() {
-            parts.push(Token {
-                text: "ctrl-c cancels".into(),
-                style: Style::Secondary,
-                action: Some("cancel"),
-                rank: 5,
             });
         }
         parts

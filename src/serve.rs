@@ -1792,6 +1792,7 @@ impl View {
                 compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
                 http: self.cfg.file.allow_http,
                 described: self.cfg.file.command_descriptions,
+                cost: self.cfg.profile.cost.is_some(),
                 notify: self.cfg.file.notify,
                 id: session::id(&self.sessions, &self.path),
                 environment,

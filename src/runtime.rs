@@ -38,21 +38,17 @@ pub(crate) fn question(
 ) -> Question {
     let (call, details) = match request {
         Request::Shell(call) => {
-            let words = call.environment.words();
-            let environment = words
-                .iter()
-                .map(|word| crate::text::shell_word(word))
-                .collect::<Vec<_>>()
-                .join(" ");
             let input = call
                 .input
                 .as_ref()
                 .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
                 .unwrap_or_default();
+            // The launcher is the session's, not news: the command, its
+            // limit and what it takes are what the reader decides on.
             (
                 call.command.clone(),
                 format!(
-                    "environment {environment} · timeout {}s{input}{}",
+                    "timeout {}s{input}{}",
                     call.timeout,
                     if call.view {
                         " · view: stdout goes to the model as a file"

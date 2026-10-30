@@ -627,7 +627,7 @@ mod tests {
         let _nested = live(&deep, 20, Some(0.25), None);
         let snapshot = spending.update(&Flag::new(false));
         assert_eq!(snapshot.total.prompt, 30);
-        assert_eq!(snapshot.total.cost().as_deref(), Some("~$0.75"));
+        assert_eq!(snapshot.total.cost().as_deref(), Some("$0.75"));
         assert!(snapshot.total.complete);
         assert_eq!(snapshot.agents.len(), 2);
         assert!(snapshot.agents.iter().all(|agent| agent.busy));

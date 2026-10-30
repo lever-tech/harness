@@ -15,6 +15,9 @@ pub struct Meta {
     /// Whether each call's line shows the model's description instead of
     /// the command.
     pub described: bool,
+    /// The profile gives rates, so a price is shown: the status line and a
+    /// turn's end carry no cost when it gives none.
+    pub cost: bool,
     /// An approval rings the bell and posts a notification.
     pub notify: bool,
     /// The session's id as the startup line shows it, for a notification

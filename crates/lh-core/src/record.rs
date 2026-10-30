@@ -273,6 +273,15 @@ impl Attempt {
             ..server
         }
     }
+    /// How long the attempt reasoned before its answer began, when the
+    /// provider counted reasoning and timed both spans. Thinking that took
+    /// under a second is a burst, not a section of a turn, and yields none.
+    pub fn thinking(&self) -> Option<u64> {
+        self.usage?.reasoning_tokens.filter(|count| *count > 0)?;
+        let [output, _] = self.output_ms?;
+        let [answer, _] = self.answer_ms?;
+        answer.checked_sub(output).filter(|ms| *ms >= 1_000)
+    }
     /// What it adds to `total`: a reply's tokens and speed; or, for one that
     /// failed after output began, tokens spent but never counted.
     pub fn count(&self, total: &mut UsageTotal) {

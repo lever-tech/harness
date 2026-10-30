@@ -45,6 +45,9 @@ pub enum Spacing {
     User,
     #[default]
     Text,
+    /// A finished call, which sets itself apart from reply text and from a
+    /// note, and folds with the calls beside it.
+    Call,
 }
 
 /// The tool a call row names.
