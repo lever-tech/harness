@@ -404,33 +404,60 @@ impl Turn<'_, '_> {
         );
         Ok((text, false))
     }
-    /// Wait until `names` are idle, for at most `timeout`: how each
-    /// stands. Never fails for a child; a cancel stops the wait.
+    /// Wait until one of `names` is idle, for at most `timeout`: how each
+    /// stands. One child's answer is enough to act on, so a wait that still
+    /// has children running says which, and the model calls `wait` again when
+    /// it wants theirs. Never fails for a child; a cancel stops the wait.
     fn wait(&mut self, names: &[String], timeout: Option<u32>) -> Result<(String, bool)> {
         let clock = self.client.clock().clone();
         let deadline = timeout.map(|s| clock.now() + Duration::from_secs(s.into()));
-        let (mut looks, mut external) = (0, false);
+        let (mut looks, mut external) = (0, Vec::new());
+        // Which children ran when the wait began: the ones whose finishing
+        // ends it. A child that was done before the wait is read, not waited
+        // on: it would end every wait at once.
+        let mut started: Vec<bool> = Vec::new();
+        let mut finished: Option<String> = None;
         loop {
             self.agents.reap();
             cancel::check(self.flag)?;
             // A child another window drives is read from its log, now and then.
             if looks % POLL == 0 {
-                external = (names.iter()).any(|name| {
-                    !self
-                        .agents
-                        .running
-                        .get(name)
-                        .is_some_and(|running| running.work.running())
-                        && session::busy(&self.child(name))
-                });
+                external = (names.iter())
+                    .map(|name| {
+                        !self
+                            .agents
+                            .running
+                            .get(name)
+                            .is_some_and(|running| running.work.running())
+                            && session::busy(&self.child(name))
+                    })
+                    .collect();
             }
-            let here = names.iter().any(|name| {
-                self.agents
-                    .running
-                    .get(name)
-                    .is_some_and(|running| running.work.running())
-            });
-            if !here && !external {
+            let runs: Vec<bool> = (names.iter().zip(&external))
+                .map(|(name, external)| {
+                    *external
+                        || self
+                            .agents
+                            .running
+                            .get(name)
+                            .is_some_and(|running| running.work.running())
+                })
+                .collect();
+            if started.is_empty() {
+                started = runs.clone();
+            }
+            if !runs.iter().any(|runs| *runs) {
+                break;
+            }
+            // A child of the wait is done: the model reads it now, and calls
+            // `wait` for the others when it wants them.
+            if let Some(name) = (names.iter().zip(started.iter().zip(&runs)))
+                .find(|(_, (started, runs))| **started && !**runs)
+                .map(|(name, _)| name)
+            {
+                if (runs.iter()).any(|runs| *runs) {
+                    finished = Some(name.clone());
+                }
                 break;
             }
             // A prompt the user sent goes in at once: the wait ends with how
@@ -447,7 +474,17 @@ impl Turn<'_, '_> {
         let sections = (names.iter())
             .map(|name| self.section(name))
             .collect::<Result<Vec<_>>>()?;
-        Ok((sections.join("\n\n") + "\n", false))
+        let mut text = sections.join("\n\n") + "\n";
+        if let Some(name) = finished {
+            let running: Vec<String> = (names.iter())
+                .filter(|other| self.running(other))
+                .map(|other| format!("\"{other}\""))
+                .collect();
+            let wait = format!("{{\"wait\": [{}]}}", running.join(", "));
+            text =
+                format!("{name} is done; the others still run: {wait} waits for them\n\n") + &text;
+        }
+        Ok((text, false))
     }
     /// How the child `name` stands, in a line, then its last answer when it
     /// is idle.

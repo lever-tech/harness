@@ -28,6 +28,8 @@ pub enum Style {
     BoldItalic = 7,
     Link = 8,
     Code = 9,
+    /// The secondary color behind the foreground's text: a badge.
+    Badge = 10,
 }
 
 /// What a row belongs to. Stable on the wire.
@@ -92,6 +94,8 @@ pub enum HitKind {
     JumpEnd = 6,
     Cancel = 7,
     Pick = 8,
+    /// A running child's row: the session of `value`.
+    Child = 9,
 }
 
 /// Styled text. `text` is already safe to print.

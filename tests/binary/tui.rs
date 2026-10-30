@@ -694,11 +694,12 @@ fn phase(row: &str) -> bool {
 }
 
 /// A row that says this view's turn runs: the phase, or a call waiting for
-/// its result. A running child says "working · /session" in a row of its
-/// own instead, and a picker's flag marks a running session.
+/// its result. A running child has a row of its own instead, with the agent
+/// spinner and the word for what it does, and a picker's flag marks a running
+/// session.
 fn running(row: &str) -> bool {
     let call = SPINNER.iter().any(|spin| row.starts_with(*spin));
-    row.starts_with(RULE) || (call && !row.contains("working · /session"))
+    row.starts_with(RULE) || (call && !row.contains(" · agenting · "))
 }
 /// The program and its version, taken from the crate so the tests follow the
 /// one value the startup line, the window title, and `--version` share.
@@ -1029,8 +1030,9 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("sh -c 'for w in top");
     tui.until("plain reply");
     // Each turn ends with its time, tokens, and cost.
-    tui.until("s · 2k in, 200 out · $0.002");
-    tui.until("1.1k/8k ctx · $0.002");
+    // A cost rounds up: 2k in and 200 out is $0.0024, shown as $0.003.
+    tui.until("s · 2k in, 200 out · $0.003");
+    tui.until("1.1k/8k ctx · $0.003");
     tui.idle();
     // Output is never printed to the chat; it stays in the session's file.
     assert!(!tui.output.contains("top-row"));
@@ -1040,7 +1042,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.idle();
     tui.send(b"\r");
     tui.until("second reply");
-    tui.until("s · 1k in, 100 out · $0.001");
+    tui.until("s · 1k in, 100 out · $0.002");
     tui.until("$0.004");
     tui.idle();
     let session = session_path(tmp.path());
@@ -1324,6 +1326,50 @@ fn ctrl_g_edits_the_whole_conversation() {
     assert_eq!(edit["messages"][0], 0);
     assert_eq!(edit["messages"][1]["content"], "ALPHA");
     assert_eq!(edit["messages"][2], 2);
+}
+
+#[test]
+fn a_chat_with_no_messages_opens_in_the_editor_with_its_system_message() {
+    let tmp = support::tempdir();
+    let peer = Peer::start(vec![chat(None, "first reply")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let shown = tmp.path().join("shown");
+    fs::write(
+        tmp.path().join("editor.sh"),
+        format!(
+            "cp \"$1\" '{shown}'\n\
+             sed 's/^# SYSTEM INSTRUCTIONS$/# FRAMED CHAT/' \"$1\" > \"$1.new\"\n\
+             mv \"$1.new\" \"$1\"\n",
+            shown = shown.display()
+        ),
+    )
+    .unwrap();
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    // Before the first prompt the editor holds the system message and the
+    // prompt, and no message to edit.
+    tui.send(b"\x07");
+    tui.until("edited: 1 changed");
+    let text = fs::read_to_string(&shown).unwrap();
+    assert!(
+        text.starts_with("::: system 0\n# SYSTEM INSTRUCTIONS\n"),
+        "{text}"
+    );
+    assert!(!text.contains("::: user"), "{text}");
+    assert!(text.trim_end().ends_with("::: prompt"), "{text}");
+    // Nothing of the edit is written yet: a chat not started has no log.
+    assert!(
+        fs::read_dir(tmp.path().join("state/lh/sessions"))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true)
+    );
+    // The chat starts framed: its first turn sends the edited system message.
+    tui.turn("first prompt", "first reply");
+    tui.quit();
+    let requests = peer.finish();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.starts_with("# FRAMED CHAT\n"), "{system}");
 }
 
 #[test]
@@ -1736,8 +1782,14 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     // The input still takes keys while the reader looks back.
     tui.send(b"typing");
     tui.until("typing");
-    // `esc` returns to the newest row, and the row in sight leaves the screen.
-    tui.send(b"\x1b");
+    // The badge says which key returns to the newest row, and it does: the
+    // row in sight leaves the screen.
+    assert!(
+        tui.shown().contains("↓ latest message · ctrl+down"),
+        "{:?}",
+        tui.shown()
+    );
+    tui.send(b"\x1b[1;5B");
     tui.absent("reply 0");
     // Clear the draft, then quit with Ctrl-D.
     tui.send(b"\x03");

@@ -10,7 +10,7 @@ use super::line::{Style, safe};
 #[cfg(test)]
 use super::width::columns;
 use super::{
-    command::{Command, entries, parse, usages},
+    command::{Command, parse},
     input::{Code, Input, Key, Mouse},
     line::{Row, plural},
     pick::{Item, Kind, Pick},
@@ -63,19 +63,6 @@ pub struct Host {
     pub home: Option<PathBuf>,
     /// The UI runs inside tmux, so a notification goes through it.
     pub tmux: bool,
-}
-
-/// The `/` commands, each as a choice in their list.
-fn command_items() -> Vec<Item> {
-    entries()
-        .map(|(name, usage, what)| Item {
-            value: name.into(),
-            label: usage.into(),
-            detail: what.into(),
-            current: false,
-            ..Item::default()
-        })
-        .collect()
 }
 
 /// The turn a run of records leaves running: the newest `Started` with no
@@ -361,6 +348,17 @@ impl State {
                 self.local.scroll = 0;
                 Action::None
             }
+            // The prompt's hidden rows: the window moves, the cursor stays.
+            Bound::InputUp | Bound::InputDown => {
+                let back = bound == Bound::InputUp;
+                let (rows, ..) = self.core.prompt_rows(self.local.limit(), usize::MAX);
+                self.prompt.window(back, rows.len().max(1));
+                Action::None
+            }
+            // The sessions that run, or finished unseen: the host names them.
+            Bound::SessionPrevious | Bound::SessionNext => {
+                Action::Step(bound == Bound::SessionPrevious)
+            }
             _ => return None,
         };
         Some(action)
@@ -368,20 +366,7 @@ impl State {
     /// A `/` line whose command name is being typed opens the list of the
     /// commands that name matches. No match, or a space, leaves it closed.
     fn open_commands(&mut self) {
-        if self.local.pick.is_some() {
-            return;
-        }
-        let (text, cursor) = (&self.prompt.text, self.prompt.cursor);
-        let word = (text.strip_prefix('/'))
-            .filter(|_| !text.contains('\n'))
-            .and_then(|_| text.get(1..cursor));
-        let Some(word) = word.filter(|word| !word.contains(char::is_whitespace)) else {
-            return;
-        };
-        let pick = Pick::new(Kind::Command, "/", command_items(), word);
-        if !pick.matches().is_empty() {
-            self.local.pick = Some(pick);
-        }
+        self.core.commands(&mut self.local);
     }
     /// The command palette: the fold opens it, so a page and a terminal show
     /// one palette over one draft (D16).
@@ -463,6 +448,11 @@ impl State {
         let Some(item) = pick.chosen().cloned() else {
             return Action::None;
         };
+        // Enter on the palette runs the command it names, leaving the draft
+        // as it is: a draft in hand is not lost to a command.
+        if pick.kind == Kind::Palette && run {
+            return self.run_choice(&item.value);
+        }
         let cursor = self.prompt.cursor;
         if let Err(error) = self.prompt.splice(pick.start, cursor, &item.value) {
             self.fail(&error);
@@ -471,9 +461,9 @@ impl State {
         match (pick.kind, run) {
             (Kind::Snippet, true) => self.snippet(false),
             (Kind::Snippet, false) => Action::None,
-            // The palette fills the prompt whatever key picked it, and never
-            // sends what the model, not the user, chose.
-            (Kind::Palette, _) => {
+            // Tab on the palette fills the prompt and sends nothing: the
+            // words are the user's to change before they run.
+            (Kind::Palette, false) => {
                 self.space(&item.value);
                 Action::None
             }
@@ -483,6 +473,18 @@ impl State {
                 Action::None
             }
             (Kind::Argument, false) => Action::None,
+        }
+    }
+    /// A command the palette chose, run by its name while the prompt keeps
+    /// whatever its author wrote.
+    fn run_choice(&mut self, value: &str) -> Action {
+        let name = value.trim_start_matches('/');
+        match parse(name, &self.aliases) {
+            Ok(command) => Action::Run(command),
+            Err(error) => {
+                self.fail(&error);
+                Action::None
+            }
         }
     }
     /// Open a list for `/name`'s argument, with the prompt as `/name TEXT`.
@@ -512,7 +514,7 @@ impl State {
             return Action::None;
         }
         let parsed = match text.strip_prefix('/') {
-            Some(line) => parse(line).map(Action::Run),
+            Some(line) => parse(line, &self.aliases).map(Action::Run),
             None => Ok(Action::Send(text.clone())),
         };
         let action = match parsed {
@@ -530,38 +532,12 @@ impl State {
     /// Tab on a `/` line. A command name with one match completes; several
     /// open a list. A command whose argument has choices asks for them.
     fn complete(&mut self) -> Action {
-        let line = self.prompt.text.clone();
-        let text = line[1..].trim_start();
-        let start = line.len() - text.len();
-        let name = text.split_whitespace().next().unwrap_or("");
-        let rest = text[name.len()..].trim_start();
-        if text.len() > name.len() {
-            // The argument of a command that has choices for it.
-            return match usages().find(|(n, _)| *n == name) {
-                Some((name @ ("profile" | "effort" | "session" | "rewind"), _)) => {
-                    Action::Pick(name, rest.to_owned())
-                }
-                _ => Action::None,
-            };
-        }
-        let found: Vec<_> = entries().filter(|(n, _, _)| n.starts_with(name)).collect();
-        match found[..] {
-            [] => {}
-            [(one, _, _)] => {
-                let takes = usages().any(|(n, arg)| n == one && arg.is_some());
-                let space = if takes { " " } else { "" };
-                self.prompt.set(format!("/{one}{space}"));
+        match self.core.complete(&mut self.local) {
+            Some((name @ ("profile" | "effort" | "session" | "rewind"), argument)) => {
+                Action::Pick(name, argument)
             }
-            _ => {
-                self.local.pick = Some(Pick::new(
-                    Kind::Command,
-                    &line[..start],
-                    command_items(),
-                    name,
-                ));
-            }
+            _ => Action::None,
         }
-        Action::None
     }
 
     /// The turn's thread ended; its `done` record already drew the line.
@@ -684,7 +660,8 @@ impl State {
     /// the status line as the last row.
     #[cfg(test)]
     pub fn input(&self, height: usize) -> (Vec<Line>, usize, usize) {
-        self.core.input(&self.local, self.turn_time(), height)
+        self.core
+            .input(&self.local, self.clock.moment(), self.turn_time(), height)
     }
     /// What `input`, read at `now`, does to the call waiting: the core's own
     /// answer, with this view's clock mark and the lists it has open.
@@ -741,6 +718,11 @@ impl State {
                 name: "session",
                 arg: None,
             })),
+            // A running child's row changes the session shown.
+            Click::Child(id) => Some(Action::Run(Command {
+                name: "session",
+                arg: Some(id),
+            })),
             Click::Answer(yes) => {
                 let key = Key::new(Code::Char(match yes {
                     true => 'y',
@@ -762,7 +744,8 @@ impl State {
     /// The rows pinned under the transcript, what a click on each does, and
     /// the cursor's place among them.
     pub fn pinned(&self, height: usize) -> Pinned {
-        self.core.pinned(&self.local, self.turn_time(), height)
+        self.core
+            .pinned(&self.local, self.clock.moment(), self.turn_time(), height)
     }
 }
 
@@ -774,6 +757,7 @@ mod tests {
         executor::ShellCall,
         keys::Bindings,
         session::Attempt,
+        ui::command::{entries, usages},
         ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
@@ -792,6 +776,16 @@ mod tests {
             Host::default(),
             Clock::test(None),
         )
+    }
+    /// A child agent of the session, as the strip shows it.
+    fn child(id: &str, busy: bool) -> lh_core::state::Child {
+        lh_core::state::Child {
+            id: id.into(),
+            name: id.rsplit('/').next().unwrap_or(id).into(),
+            busy,
+            activity: busy.then_some("generating"),
+            since: None,
+        }
     }
     fn press(state: &mut State, keys: &str) -> Action {
         let mut last = Action::None;
@@ -1459,16 +1453,14 @@ mod tests {
     fn only_working_children_are_above_input_without_moving_its_cursor() {
         let mut ui = state();
         ui.meta.id = "parent".into();
-        ui.agents = vec![
-            ("parent/draft".into(), false),
-            ("parent/review".into(), true),
-        ];
+        ui.agents = vec![child("parent/draft", false), child("parent/review", true)];
         let (rows, row, column) = ui.input(8);
         let rule = rule(&ui);
         let rows = texts(&rows);
         assert_eq!(
             rows[..2],
-            ["⢄ working · /session parent/review", rule.as_str()]
+            ["⠋ review · generating", rule.as_str()],
+            "a child's row names it, what it does, and spins with its own frames"
         );
         assert_eq!(rows[2], "", "an empty prompt is blank");
         assert_eq!((row, column), (2, 0));
@@ -1485,7 +1477,9 @@ mod tests {
     fn idle_children_leave_no_strip_or_overflow() {
         let mut ui = state();
         let (without_agents, _, _) = ui.input(8);
-        ui.agents = (0..10).map(|i| (format!("parent/{i}"), false)).collect();
+        ui.agents = (0..10)
+            .map(|i| child(&format!("parent/{i}"), false))
+            .collect();
         let (rows, _, _) = ui.input(8);
         assert_eq!(texts(&rows), texts(&without_agents));
     }
@@ -1494,25 +1488,25 @@ mod tests {
     fn agent_strip_overflow_counts_only_working_children() {
         let mut ui = state();
         ui.agents = (0..10)
-            .map(|i| (format!("parent/{i}"), i % 2 == 1))
+            .map(|i| child(&format!("parent/{i}"), i % 2 == 1))
             .collect();
         let (rows, row, column) = ui.input(8);
         let rule = rule(&ui);
         assert_eq!(
             texts(&rows)[..4],
             [
-                "⢄ working · /session parent/1",
-                "⢄ working · /session parent/3",
-                "3 more agents · /session",
+                "⠋ 1 · generating",
+                "⠋ 3 · generating",
+                "3 more agents",
                 rule.as_str(),
             ]
         );
         assert_eq!((row, column), (4, 0), "the caret is on the prompt");
-        for (_, busy) in &mut ui.agents {
-            *busy = false;
+        for agent in &mut ui.agents {
+            agent.busy = false;
         }
         let (rows, _, _) = ui.input(8);
-        assert!(!texts(&rows).iter().any(|line| line.contains("/session")));
+        assert!(!texts(&rows).iter().any(|line| line.contains("agents")));
     }
 
     #[test]
@@ -1931,15 +1925,17 @@ mod tests {
         assert!(ui.take().is_empty());
         assert_eq!(
             texts(&ui.tail()),
-            ["hello worl", "d and more", "next is a "]
+            ["hello", "world and", "more", "next is a "],
+            "the row that fills is held, as the row under it may underline it"
         );
         ui.update(Event::Text {
             content: "longer row".into(),
         });
         let live = ui.tail();
         assert_eq!(
-            texts(&live[..4]),
-            ["hello worl", "d and more", "next is a ", "longer row"]
+            texts(&live[..5]),
+            ["hello", "world and", "more", "next is a", "longer row"],
+            "the row breaks at the space it filled, which it does not keep"
         );
         let mut message = Message::text(Role::Assistant, "hello world and more\nnext".into());
         message.tool_calls.push(ToolCall::shell(
@@ -2500,7 +2496,8 @@ mod tests {
         }
         assert_eq!(
             texts(&ui.tail())[..3],
-            ["⢄ run  0s", "⢄ mcp run  0s", "⢄ agent run  0s"]
+            // An agent turns as an agent does: a second set of frames.
+            ["⢄ run  0s", "⢄ mcp run  0s", "⠋ agent run  0s"]
         );
         for width in 2..=24 {
             ui.local.width = width;
@@ -2516,7 +2513,7 @@ mod tests {
         assert_eq!(ui.tick(), Some((0, 1)));
         assert_eq!(
             texts(&ui.tail())[..3],
-            ["⢂ run  0s", "⢂ mcp run  0s", "⢂ agent run  0s"]
+            ["⢂ run  0s", "⢂ mcp run  0s", "⠙ agent run  0s"]
         );
         let result = ToolResult {
             exit_code: Some(0),
@@ -2527,7 +2524,7 @@ mod tests {
             Message::tool("one".into(), result, "exit 0".into()),
         );
         assert_eq!(texts(&ui.take()), ["$ run"]);
-        assert_eq!(texts(&ui.tail())[..2], ["⢂ mcp run  0s", "⢂ agent run  0s"]);
+        assert_eq!(texts(&ui.tail())[..2], ["⢂ mcp run  0s", "⠙ agent run  0s"]);
         ui.unanswered();
         assert_eq!(
             texts(&ui.take()),
@@ -2607,8 +2604,8 @@ mod tests {
         let live = ui.tail();
         assert_eq!(
             texts(&live)[..3],
-            ["⢄ git commit -m 'fi", "x the long thing'  ", "0s"],
-            "live screen rows have no injected indentation or metadata row"
+            ["⢄ git commit -m", "'fix the long", "thing'  0s"],
+            "live screen rows break between words, with no injected indentation"
         );
     }
 
@@ -2878,11 +2875,7 @@ mod tests {
         // the width wraps, still hanging.
         assert_eq!(
             rows[at..at + 3],
-            [
-                "? echo \u{4e16}\u{754c}",
-                "  second line that ",
-                "  is long"
-            ]
+            ["? echo \u{4e16}\u{754c}", "  second line that", "  is long"]
         );
         // Every row of the question, before the screen's height decides how
         // many the strip shows: nothing is lost but the width's breaks, and
@@ -2899,7 +2892,9 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("");
-        assert!(rebuilt.starts_with("echo \u{4e16}\u{754c}second line that is long"));
+        // The rows are the command's, but for the spaces the width broke at.
+        let text = |text: &str| -> String { text.split_whitespace().collect() };
+        assert!(text(&rebuilt).starts_with(&text("echo \u{4e16}\u{754c}second line that is long")));
         assert!(rebuilt.contains("timeout 1s"));
         assert!(rebuilt.ends_with("no shell rule matches: ask"));
     }
@@ -3179,8 +3174,8 @@ mod tests {
                 reasoning_tokens: None,
                 cost_usd: None,
             });
-            ui.agents = vec![(
-                "explore-the-repository-for-the-flag-never-read".into(),
+            ui.agents = vec![child(
+                "explore-the-repository-for-the-flag-never-read",
                 true,
             )];
             ui.local.scroll = 3;
@@ -3251,10 +3246,10 @@ mod tests {
             }),
             Some(0.0012),
         );
-        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · $0.001");
+        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · $0.002");
         // The name leaves the status line for the end of the bottom rule.
         ui.meta.name = Some("parser".into());
-        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · $0.001");
+        assert_eq!(ui.status(80).text(), "fast · 1.1k/10k ctx · $0.002");
         let bottom = ui.bottom_rule().text();
         assert!(bottom.contains(" parser "), "{bottom}");
         assert!(
@@ -3268,7 +3263,7 @@ mod tests {
         ui.meta.http = true;
         assert_eq!(
             ui.status(41).text(),
-            "1.1k/10k ctx · $0.001 · HTTP allowed",
+            "1.1k/10k ctx · $0.002 · HTTP allowed",
             "a narrow line drops the cost before the facts"
         );
         let status = ui.status(30);
@@ -3386,6 +3381,38 @@ mod tests {
     }
 
     #[test]
+    fn alt_up_and_alt_down_scroll_the_prompt_and_keep_the_cursor() {
+        let mut ui = state();
+        ui.local.width = 20;
+        ui.prompt.set("one\ntwo\nthree\nfour\nfive\nsix".into());
+        // The prompt holds more rows than the three it is given: the window
+        // follows the cursor, which sits at the end.
+        let at = ui.prompt.text.len();
+        let (rows, _, _, above, total) = ui.core.prompt_rows(ui.local.limit(), 3);
+        assert_eq!(texts(&rows), ["four", "five", "six"]);
+        assert_eq!((above, total), (3, 6));
+        // Alt-Up walks it back a row at a time, and the cursor stays put.
+        ui.key(Key {
+            alt: true,
+            ..Key::new(Code::Up)
+        });
+        let (rows, _, _, above, _) = ui.core.prompt_rows(ui.local.limit(), 3);
+        assert_eq!(texts(&rows), ["three", "four", "five"]);
+        assert_eq!(above, 2);
+        assert_eq!(ui.prompt.cursor, at, "the cursor stays");
+        // Alt-Down comes back, and never past the rows that fit.
+        for _ in 0..8 {
+            ui.key(Key {
+                alt: true,
+                ..Key::new(Code::Down)
+            });
+        }
+        let (rows, _, _, above, _) = ui.core.prompt_rows(ui.local.limit(), 3);
+        assert_eq!(texts(&rows), ["four", "five", "six"]);
+        assert_eq!(above, 3);
+    }
+
+    #[test]
     fn ctrl_p_opens_the_commands_over_the_typed_text() {
         let mut ui = state();
         ui.prompt.set("look at this session".into());
@@ -3407,24 +3434,71 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_inserts_a_command_and_never_sends() {
+    fn tab_on_the_palette_fills_the_prompt_and_enter_runs_the_command() {
         let mut ui = state();
         ui.prompt.set("look at ".into());
         control(&mut ui, 'p');
         // Typing after the key filters the list.
+        ui.key(Key::new(Code::Char('h')));
+        let rows = ui.listed().unwrap();
+        assert!(rows.iter().any(|row| row.contains("help")), "{rows:?}");
+        // Tab fills the prompt where the cursor is and runs nothing: the
+        // words are the user's to change before they run.
+        assert_eq!(ui.key(Key::new(Code::Tab)), Action::None);
+        assert_eq!(ui.prompt.text, "look at /help");
+        assert!(ui.local.pick.is_none());
+        // Enter runs the command it names and leaves the draft as it was.
+        ui.prompt.set("look at ".into());
+        control(&mut ui, 'p');
+        ui.key(Key::new(Code::Char('h')));
+        let draft = ui.prompt.text.clone();
+        assert_eq!(
+            ui.key(Key::new(Code::Enter)),
+            Action::Run(Command {
+                name: "help",
+                arg: None
+            })
+        );
+        assert_eq!(ui.prompt.text, draft, "the draft is still there");
+    }
+
+    #[test]
+    fn an_alias_runs_the_command_it_names_and_shows_in_the_palette() {
+        let aliases = || {
+            crate::ui::command::Aliases::new(&std::collections::BTreeMap::from([(
+                "s".to_owned(),
+                "session".to_owned(),
+            )]))
+            .unwrap()
+        };
+        // Typed, an alias runs the command it stands for.
+        let mut ui = state();
+        ui.core.aliases = aliases();
+        ui.prompt.set("/s plan".into());
+        assert_eq!(
+            ui.key(Key::new(Code::Enter)),
+            Action::Run(Command {
+                name: "session",
+                arg: Some("plan".into())
+            })
+        );
+        // The list names it, and says which command it runs.
+        let mut ui = state();
+        ui.core.aliases = aliases();
+        ui.key(Key::new(Code::Char('/')));
         ui.key(Key::new(Code::Char('s')));
-        ui.key(Key::new(Code::Char('e')));
         let rows = ui.listed().unwrap();
         assert!(
-            rows.iter().any(|row| row.contains("session [TEXT]")),
+            rows.iter()
+                .any(|row| row.contains("s [TEXT]") && row.contains("/session:")),
             "{rows:?}"
         );
-        assert!(!rows.iter().any(|row| row.contains("compact")), "{rows:?}");
-        // Enter fills the prompt where the cursor is and never sends it: the
-        // choice came from the model's list, not from the user's keyboard.
-        assert_eq!(ui.key(Key::new(Code::Enter)), Action::None);
-        assert_eq!(ui.prompt.text, "look at /session ");
-        assert!(ui.local.pick.is_none());
+        // Tab completes the alias, and gives it the space its argument takes.
+        let mut ui = state();
+        ui.core.aliases = aliases();
+        ui.prompt.set("/s".into());
+        assert_eq!(ui.key(Key::new(Code::Tab)), Action::None);
+        assert_eq!(ui.prompt.text, "/s ");
     }
 
     #[test]
@@ -3464,7 +3538,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|row| row.starts_with("/remove ") && row.ends_with("then start a new one")),
+                .any(|row| row.starts_with("/remove ") && row.ends_with("their files stay")),
             "{rows:?}"
         );
         assert!(rows.iter().all(|row| columns(row) < 100), "{rows:?}");
@@ -3476,14 +3550,14 @@ mod tests {
         assert!(
             narrow
                 .iter()
-                .any(|row| row.starts_with("  delete this session")),
+                .any(|row| row.starts_with("  hide this session")),
             "{narrow:?}"
         );
         let joined = (narrow.join(" ").split_whitespace())
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            joined.contains("its child sessions, then start a new one"),
+            joined.contains("and its child sessions, then start a new one; their files stay"),
             "{narrow:?}"
         );
     }
@@ -3494,7 +3568,10 @@ mod tests {
         ui.message = "FileNotFound".into();
         ui.compacting = true;
         ui.local.pick = Some(Pick::new(Kind::Command, "/he", items(&["/help"], ""), "he"));
-        ui.local.confirm("run it?".into(), parse("help").unwrap());
+        ui.local.confirm(
+            "run it?".into(),
+            parse("help", &crate::ui::command::Aliases::default()).unwrap(),
+        );
         ui.prompt.remember("a prompt of the old session");
         ui.prompt.set("a draft".into());
         ui.select();
@@ -4071,7 +4148,7 @@ mod tests {
         let mut ui = state();
         ui.local.width = 60;
         ui.local.height = 24;
-        ui.agents = vec![("parent/review".into(), true)];
+        ui.agents = vec![child("parent/review", true)];
         ui.local.scroll = 2;
         ui.local.scroll_max = 2;
         begin(&mut ui);
@@ -4095,11 +4172,18 @@ mod tests {
         );
         // The strip sits above the top rule, the status line under the bottom.
         assert_eq!(top, 2, "{shown:?}");
-        assert_eq!(shown[0], "\u{2884} working \u{b7} /session parent/review");
+        assert_eq!(
+            shown[0], "\u{280b} review \u{b7} generating",
+            "the child's row"
+        );
+        assert_eq!(
+            shown[top - 1],
+            "\u{2193} latest message \u{b7} ctrl+down",
+            "the way back is a piece of its own, not a row of the frame"
+        );
         assert!(
-            shown[top - 1].ends_with("\u{2193} latest message \u{b7} esc"),
-            "{:?}",
-            shown[top - 1]
+            (rows[top - 1].0.iter()).all(|(style, _)| *style == Style::Badge),
+            "the piece fills its own background behind the foreground's words"
         );
         assert_eq!(bottom + 1, shown.len() - 1, "the status line is last");
         assert!(shown[bottom + 1].starts_with("fast"), "{shown:?}");

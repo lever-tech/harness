@@ -11,6 +11,7 @@ use crate::{
     media::Kind,
     policy::Policy,
     text,
+    ui::command::Aliases,
     usage::Cost,
     wire::{CacheTtl, Effort, Native, Wire},
     yaml,
@@ -283,9 +284,19 @@ layer! {
     /// Each key's actions, in the order they are tried; a key listed here
     /// replaces its built-in actions, and `[]` leaves it unbound.
     keys: BTreeMap<String, Chain>,
+    /// Other names for the `/` commands: each alias, and the command it
+    /// runs. The file's own, so every profile reads the same words.
+    commands: BTreeMap<String, String>,
 }
 /// Fields only the file itself may set, never a profile.
-const FILE_ONLY: [&str; 5] = ["default", "profiles", "include", "mcp_servers", "keys"];
+const FILE_ONLY: [&str; 6] = [
+    "default",
+    "profiles",
+    "include",
+    "mcp_servers",
+    "keys",
+    "commands",
+];
 /// A key's actions: one name, or a list of them.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -358,6 +369,8 @@ pub struct File {
     pub retry_max: Int<0, 16>,
     pub colors: Colors,
     pub keys: Bindings,
+    /// The other names the `/` commands answer to.
+    pub commands: Aliases,
 }
 /// A field the merged layers must set: the default sets all but the
 /// endpoint and model.
@@ -391,6 +404,7 @@ impl File {
                     .map(|(key, chain)| (key, chain.names()))
                     .collect(),
             )?,
+            commands: Aliases::new(&layer.commands.take().unwrap_or_default())?,
         })
     }
 }
@@ -2526,6 +2540,36 @@ profiles:
             .map(|(key, chain)| (key, chain.names()))
             .collect();
         assert_eq!(keys, table, "config.yaml and keys.rs DEFAULTS agree");
+    }
+
+    #[test]
+    fn the_file_names_the_commands_and_its_profiles_may_not() {
+        let mut file = profile(json!({}));
+        file["commands"] = json!({"s": "session", "delete": "remove"});
+        let aliases = config(file.clone()).unwrap().file.commands;
+        assert_eq!(aliases.canonical("s"), Some("session"));
+        assert_eq!(aliases.canonical("delete"), Some("remove"));
+        assert_eq!(aliases.canonical("session"), Some("session"));
+        assert_eq!(aliases.canonical("nope"), None);
+        // A profile may not rename what the file names, and a refused alias
+        // names its own word.
+        let mut refused = file.clone();
+        refused["profiles"]["a"]["commands"] = json!({"s": "session"});
+        let failed = config(refused).err().unwrap();
+        assert_eq!(failed.name(), "InvalidConfig");
+        assert!(failed.report(false).contains("`commands`"), "{failed}");
+        for (alias, command) in [
+            ("session", "new"),
+            ("s", "nope"),
+            ("", "new"),
+            ("a b", "new"),
+        ] {
+            let mut bad = profile(json!({}));
+            bad["commands"] = json!({alias: command});
+            let failed = config(bad).err().unwrap();
+            assert_eq!(failed.name(), "InvalidAlias", "{alias} {command}");
+            assert!(failed.report(false).contains(alias), "{failed}");
+        }
     }
 
     #[test]

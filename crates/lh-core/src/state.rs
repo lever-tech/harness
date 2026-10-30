@@ -130,8 +130,12 @@ pub struct Ask {
     pub ready: Moment,
 }
 
-/// The spinner's frames (cli-spinners `dots10`). Each one stands for `SPIN` of a turn's time.
+/// The spinner's frames for work that is not an agent (cli-spinners
+/// `dots10`). Each one stands for `SPIN` of a turn's time.
 pub const FRAMES: [char; 7] = ['⢄', '⢂', '⢁', '⡁', '⡈', '⡐', '⡠'];
+/// The spinner's frames for a child agent (cli-spinners `dots`): a second
+/// set, so a row that waits on an agent never reads as a call that runs.
+pub const AGENT_FRAMES: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 /// How long one spinner frame stands for.
 pub const SPIN: Duration = Duration::from_millis(80);
 
@@ -139,6 +143,12 @@ pub const SPIN: Duration = Duration::from_millis(80);
 pub fn frame(elapsed: Duration) -> char {
     let step = elapsed.as_millis() / SPIN.as_millis();
     FRAMES[step as usize % FRAMES.len()]
+}
+
+/// The spinner's frame for a child agent that has run `elapsed`.
+pub fn agent_frame(elapsed: Duration) -> char {
+    let step = elapsed.as_millis() / SPIN.as_millis();
+    AGENT_FRAMES[step as usize % AGENT_FRAMES.len()]
 }
 
 /// `12s`, or `12.3s` with `tenths`; `1m15s` from a minute; `1h02m05s` from an
@@ -227,11 +237,13 @@ pub struct Core {
     pub following: bool,
     /// What each key does, from config.
     pub keys: Bindings,
+    /// The names a config gives the `/` commands.
+    pub aliases: crate::command::Aliases,
     pub usage: UsageTotal,
     /// What the session's children spent, and theirs, as last read.
     pub children: UsageTotal,
     /// Live/idle descendants of the selected session, not historical parents.
-    pub agents: Vec<(String, bool)>,
+    pub agents: Vec<Child>,
     /// What the running or last turn used.
     pub turn: UsageTotal,
     /// Prompts sent while the turn runs, waiting for its next pause.
@@ -375,16 +387,21 @@ pub enum Action {
         choice: Approval,
     },
     Cancel,
+    /// Show the session before this one, or after it, among those that run
+    /// or finished unseen: the host names the list.
+    Step(bool),
     Quit,
 }
 
 /// What a click on a row of the frame does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Click {
     /// The row that says a scroll is in effect: back to the newest row.
     Latest,
     /// The session's name in the bottom rule: the list of sessions.
     Session,
+    /// A running child's row: that child's session.
+    Child(String),
     /// A hint of the question that waits: answered as that key would.
     Answer(bool),
     /// A count of the rows the prompt hides: the cursor to the prompt's
@@ -397,7 +414,7 @@ pub enum Click {
 }
 
 /// One clickable span of a frame row: from `start`, before `end`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub start: usize,
     pub end: usize,
@@ -422,7 +439,7 @@ impl Pinned {
         let spans = self.hits.get(row.checked_sub(top)?)?;
         (spans.iter())
             .find(|hit| hit.start <= column && column < hit.end)
-            .map(|hit| hit.click)
+            .map(|hit| hit.click.clone())
     }
 }
 
@@ -512,11 +529,12 @@ impl Frame {
                     .into_iter()
                     .flatten()
                     .map(|hit| crate::scene::Hit {
-                        kind: core_hit(hit.click),
+                        kind: core_hit(&hit.click),
                         start: hit.start as u32,
                         end: hit.end as u32,
-                        value: match hit.click {
+                        value: match &hit.click {
                             Click::Pick(index) => index.to_string().into(),
+                            Click::Child(id) => id.clone().into(),
                             _ => "".into(),
                         },
                     })
@@ -553,12 +571,14 @@ fn core_style(style: Style) -> crate::scene::Style {
         Style::BoldItalic => crate::scene::Style::BoldItalic,
         Style::Link => crate::scene::Style::Link,
         Style::Code => crate::scene::Style::Code,
+        Style::Badge => crate::scene::Style::Badge,
     }
 }
-fn core_hit(click: Click) -> HitKind {
+fn core_hit(click: &Click) -> HitKind {
     match click {
         Click::Latest => HitKind::Latest,
         Click::Session => HitKind::Session,
+        Click::Child(_) => HitKind::Child,
         Click::Answer(true) => HitKind::AnswerYes,
         Click::Answer(false) => HitKind::AnswerNo,
         Click::Jump(true) => HitKind::JumpStart,
@@ -599,6 +619,21 @@ pub struct Call {
     pub tool: &'static str,
     /// When it was asked for, on the session's clock.
     pub since: Moment,
+}
+
+/// One child agent of the session, as the strip above the prompt shows it:
+/// its name, the word for what it is doing, and when its turn began.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    /// The child's session id, as `/session` names it.
+    pub id: String,
+    /// Its name within the session, its id's last part.
+    pub name: String,
+    pub busy: bool,
+    /// What it is doing now, in the phases a turn's rule names.
+    pub activity: Option<&'static str>,
+    /// When the turn it runs began, on the session's clock.
+    pub since: Option<Moment>,
 }
 
 /// The calls and the thinking between them printed since the last row the
@@ -674,12 +709,13 @@ impl Core {
     pub fn palette(&mut self, local: &mut Local) {
         if self.prompt.text.is_empty() {
             self.prompt.set("/".into());
-            local.pick = Some(Pick::new(Kind::Command, "/", crate::command::items(), ""));
+            let items = crate::command::items(&self.aliases);
+            local.pick = Some(Pick::new(Kind::Command, "/", items, ""));
             return;
         }
         let at = self.prompt.cursor.min(self.prompt.text.len());
         let head = self.prompt.text[..at].to_owned();
-        let items = (crate::command::items().into_iter())
+        let items = (crate::command::items(&self.aliases).into_iter())
             .map(|item| crate::pick::Item {
                 value: format!("/{}", item.value),
                 ..item
@@ -687,12 +723,74 @@ impl Core {
             .collect();
         local.pick = Some(Pick::new(Kind::Palette, &head, items, ""));
     }
-    /// A `/` command that takes an argument gets its space.
+    /// A `/` command, or an alias of one, that takes an argument gets its
+    /// space.
     pub fn space(&mut self, name: &str) {
         let name = name.strip_prefix('/').unwrap_or(name);
-        if usages().any(|(known, arg)| known == name && arg.is_some()) {
+        let Some(command) = self.aliases.canonical(name) else {
+            return;
+        };
+        if usages().any(|(known, arg)| known == command && arg.is_some()) {
             let _ = self.prompt.insert(" ");
         }
+    }
+    /// The list a `/` line opens while its name is typed: the commands and
+    /// the aliases that match it. A space, a line break, or no match leaves it
+    /// closed.
+    pub fn commands(&mut self, local: &mut Local) {
+        if local.pick.is_some() {
+            return;
+        }
+        let (text, cursor) = (&self.prompt.text, self.prompt.cursor);
+        let word = (text.strip_prefix('/'))
+            .filter(|_| !text.contains('\n'))
+            .and_then(|_| text.get(1..cursor));
+        let Some(word) = word.filter(|word| !word.contains(char::is_whitespace)) else {
+            return;
+        };
+        let items = crate::command::items(&self.aliases);
+        let pick = Pick::new(Kind::Command, "/", items, word);
+        if !pick.matches().is_empty() {
+            local.pick = Some(pick);
+        }
+    }
+    /// Tab on a `/` line whose name stands alone: one match completes it,
+    /// several open the list. `Some` when the line already names a command
+    /// whose argument may have choices the host holds.
+    pub fn complete(&mut self, local: &mut Local) -> Option<(&'static str, String)> {
+        let line = self.prompt.text.clone();
+        let text = line.strip_prefix('/')?.trim_start();
+        let name = text.split_whitespace().next().unwrap_or("");
+        if text.len() > name.len() {
+            let rest = text[name.len()..].trim_start().to_owned();
+            return self.aliases.canonical(name).map(|command| (command, rest));
+        }
+        // A name typed whole completes to itself, even when it starts
+        // another: `/s` is the alias, never the start of `/session`.
+        let names = crate::command::names(&self.aliases);
+        let exact: Vec<(String, bool)> = (names.iter())
+            .filter(|(known, _)| known == name)
+            .cloned()
+            .collect();
+        let found: Vec<(String, bool)> = match exact.len() {
+            0 => (names.into_iter())
+                .filter(|(known, _)| known.starts_with(name))
+                .collect(),
+            _ => exact,
+        };
+        match &found[..] {
+            [] => {}
+            [(one, takes)] => {
+                let space = if *takes { " " } else { "" };
+                self.prompt.set(format!("/{one}{space}"));
+            }
+            _ => {
+                let start = line.len() - text.len();
+                let items = crate::command::items(&self.aliases);
+                local.pick = Some(Pick::new(Kind::Command, &line[..start], items, name));
+            }
+        }
+        None
     }
     /// One logical line: prefix, tool label, description (or command), and
     /// metadata. Scrollback wrapping belongs to the terminal, not the log.
@@ -1027,7 +1125,12 @@ impl Core {
                 let elapsed = Duration::from_millis(now.since(call.since));
                 let note = Line::raw(Style::Secondary, format!("  {}", duration(elapsed, false)));
                 // The spinner stands where the `$` of its finished row will.
-                let prefix = format!("{} ", frame(elapsed));
+                // An agent call turns as an agent does, so the two are never
+                // mistaken for each other.
+                let prefix = match call.tool {
+                    "agent" => format!("{} ", agent_frame(elapsed)),
+                    _ => format!("{} ", frame(elapsed)),
+                };
                 let line = self.call(call, Some(note), &prefix);
                 Row::new(
                     0,
@@ -2281,8 +2384,10 @@ impl Core {
                 .collect();
             return (rows, row, column, 0, total);
         }
-        // As many rows above the cursor as fit, never past the first or last.
-        let start = (row + 1).saturating_sub(cap).min(total - cap);
+        // As many rows above the cursor as fit, never past the first or last,
+        // and the rows the reader scrolled away from the cursor.
+        let follow = (row + 1).saturating_sub(cap).min(total - cap);
+        let start = follow.saturating_sub(prompt.scroll).min(total - cap);
         let shown: Vec<Line> = (rows[start..start + cap].iter())
             .map(|text| Line::raw(Style::Plain, text.clone()))
             .collect();
@@ -2490,49 +2595,68 @@ impl Core {
             .and(Style::Name, badge)
             .and(Style::Accent, "\u{2500}".repeat(3))
     }
-    /// The session's working children, one row each, the spinner standing
-    /// where a task's `$` does; and how many are out of sight, count first.
-    pub fn children(&self, elapsed: Option<Duration>, width: usize, room: usize) -> Vec<Line> {
-        let working: Vec<&String> = (self.agents.iter())
-            .filter(|(_, busy)| *busy)
-            .map(|(name, _)| name)
-            .collect();
+    /// The session's working children, one row each: the agent spinner in the
+    /// secondary color a call's spinner takes, then the child's name, what it
+    /// is doing, and how long, and a click on the row that opens it; then how
+    /// many are out of sight, count first.
+    pub fn children(
+        &self,
+        now: Moment,
+        elapsed: Option<Duration>,
+        width: usize,
+        room: usize,
+    ) -> Vec<(Line, Click)> {
+        let working: Vec<&Child> = (self.agents.iter()).filter(|child| child.busy).collect();
         let count = working.len();
         let room = room.min(4);
         if room == 0 || count == 0 {
             return Vec::new();
         }
         let show = room.saturating_sub(usize::from(count > room));
-        let frame = elapsed.map_or(FRAMES[0], frame);
-        let mut rows: Vec<Line> = (working.iter().take(show))
-            .map(|name| {
-                Line::raw(Style::Accent, format!("{frame} "))
-                    .and(
-                        Style::Secondary,
-                        format!("working \u{b7} /session {}", safe(name)),
-                    )
-                    .clip(width)
+        let spinner = agent_frame(elapsed.unwrap_or_default());
+        let mut rows: Vec<(Line, Click)> = (working.iter().take(show))
+            .map(|child| {
+                let mut line = Line::raw(Style::Secondary, format!("{spinner} "))
+                    .and(Style::Accent, safe(&child.name));
+                let activity = child.activity.unwrap_or("working");
+                let mut said = format!(" \u{b7} {activity}");
+                if let Some(since) = child.since {
+                    let ran = Duration::from_millis(now.since(since));
+                    said.push_str(&format!(" \u{b7} {}", duration(ran, false)));
+                }
+                line = line.and(Style::Secondary, said).clip(width);
+                (line, Click::Child(child.id.clone()))
             })
             .collect();
         if show < count {
-            let more = format!("{} more agents \u{b7} /session", count - show);
-            rows.push(Line::raw(Style::Secondary, more).clip(width));
+            let more = format!("{} more agents", count - show);
+            rows.push((
+                Line::raw(Style::Secondary, more).clip(width),
+                Click::Session,
+            ));
         }
         rows
     }
-    /// The way back to the newest row, right-aligned, while scrolled back.
+    /// The way back to the newest row, while scrolled back: a piece of its
+    /// own, the secondary color behind the foreground's words, only as wide
+    /// as the words it holds.
     pub fn scrolled(&self, width: usize) -> Line {
         let key = self
             .keys
             .first(Bound::ScrollLatest)
-            .map_or_else(|| "esc".to_owned(), |key| key.name());
+            .map_or_else(|| "ctrl+down".to_owned(), |key| key.name());
         let text = format!("\u{2193} latest message \u{b7} {key}");
-        let pad = width.saturating_sub(columns(&text));
-        Line::raw(Style::Accent, format!("{}{text}", " ".repeat(pad)))
+        Line::raw(Style::Badge, text).clip(width)
     }
     /// The rows pinned under the transcript, what a click on each does, and
     /// the cursor's place among them.
-    pub fn pinned(&self, local: &Local, elapsed: Option<Duration>, height: usize) -> Pinned {
+    pub fn pinned(
+        &self,
+        local: &Local,
+        now: Moment,
+        elapsed: Option<Duration>,
+        height: usize,
+    ) -> Pinned {
         let width = local.limit();
         // The status line is the last row, and a question that waits for an
         // answer is never dropped.
@@ -2581,29 +2705,37 @@ impl Core {
         let fixed = status + approval.len() + 3 + prompt.len() + picker.len();
         // The strip: the question, the working children, then the way back
         // from a scroll. Nothing else sits above the top rule.
-        let mut strip = approval;
+        let mut strip: Vec<(Line, Vec<Hit>)> = (approval.into_iter())
+            .map(|line| {
+                let hits = answers(&line);
+                (line, hits)
+            })
+            .collect();
         let room = height.saturating_sub(fixed + usize::from(local.scroll > 0));
-        let children = self.children(elapsed, width, room.min(4));
-        strip.extend(children);
-        let back = (local.scroll > 0 && strip.len() + fixed < height).then(|| {
-            strip.push(self.scrolled(width));
-            strip.len() - 1
-        });
+        strip.extend((self.children(now, elapsed, width, room).into_iter()).map(
+            |(line, click)| {
+                let hits = vec![Hit {
+                    start: 0,
+                    end: width,
+                    click,
+                }];
+                (line, hits)
+            },
+        ));
+        if local.scroll > 0 && strip.len() + fixed < height {
+            let line = self.scrolled(width);
+            let hits = vec![Hit {
+                start: 0,
+                end: line.text().len(),
+                click: Click::Latest,
+            }];
+            strip.push((line, hits));
+        }
         let below = total.saturating_sub(above + prompt.len());
         // A strip row of its own already sets the block off: the way back
         // from a scroll is mostly blank, so a blank above it reads as two.
         let gap = usize::from(strip.is_empty());
         let mut row = gap + strip.len() + 1 + row;
-        // What a click on each row does, in the order the rows are added: the
-        // question's keys, and then the row that says a scroll is in effect.
-        let mut strip_hits: Vec<Vec<Hit>> = strip.iter().map(answers).collect();
-        if let Some(index) = back {
-            strip_hits[index] = vec![Hit {
-                start: 0,
-                end: width,
-                click: Click::Latest,
-            }];
-        }
         // The picker's last row is its count, which a click does not act on.
         let items = picker.len().saturating_sub(1);
         let pick = local.pick.as_ref().map(|pick| (pick, (height / 2).max(2)));
@@ -2616,7 +2748,7 @@ impl Core {
         for _ in 0..gap {
             add(Line(Vec::new()), Vec::new());
         }
-        for (line, line_hits) in strip.into_iter().zip(strip_hits) {
+        for (line, line_hits) in strip {
             add(line, line_hits);
         }
         // One row's tightness is the other's: both counts say `more` or
@@ -2674,10 +2806,11 @@ impl Core {
     pub fn input(
         &self,
         local: &Local,
+        now: Moment,
         elapsed: Option<Duration>,
         height: usize,
     ) -> (Vec<Line>, usize, usize) {
-        let pinned = self.pinned(local, elapsed, height);
+        let pinned = self.pinned(local, now, elapsed, height);
         (pinned.rows, pinned.row, pinned.column)
     }
     /// The rows that open a session: a logo with the program and version, the
@@ -2780,7 +2913,7 @@ impl Core {
         // The live rows wrap where the body does, so nothing moves when one
         // lands in the transcript.
         let tail = grid::rows(&self.tail(now), local.limit());
-        let pinned = self.pinned(local, elapsed, height);
+        let pinned = self.pinned(local, now, elapsed, height);
         let (below, row, column, below_hits) =
             (pinned.rows, pinned.row, pinned.column, pinned.hits);
         let pinned_len = below.len().min(height);

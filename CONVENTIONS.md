@@ -87,10 +87,23 @@
 - UI colors are roles; add a role before a color.
 - A choice is picked from a list the typed text filters; text that matches
   one choice acts at once. An action with a cost asks y/n first.
+- Enter on the palette runs the command it names and leaves the draft as it
+  is; Tab fills it in. A draft the user wrote is never spent by a command.
+- A command is typed by its name or by an alias of it, and parses to one
+  canonical name: an alias carries no behaviour of its own. An alias is a name
+  of 1 to 32 letters, digits, `-` and `_`, starting with a letter or a digit,
+  that no command holds, and it names a command the help lists.
+- A session's files are never deleted by a command: `/remove` writes the
+  `.removed` marker that hides the session and its children, and `/session`
+  stops listing them. A session that ended and was not opened since gets the
+  `.seen` marker when opened, and the picker puts what runs, then what
+  finished unseen, first, marked `⢄` and `✓`.
 - The transcript stays quiet: calls are single secondary `$` lines with
   inline metadata, left to the terminal to wrap without hanging indents or
   spacing of their own; a user message, and a call block, are set apart by one
-  blank line; a running call shows a spinner in place of `$`. A call block —
+  blank line; a running call shows a spinner in place of `$`, and a running
+  `agent` call turns through `AGENT_FRAMES` while every other runs through
+  `FRAMES`, so a row that waits on an agent never reads as a call that runs. A call block —
   the calls and the `Thinking Ns` rows between them — folds into one row when
   a row the user can read follows it, and stands folded until a click on that
   row opens it; a block that held a failed call keeps the accent, so folding
@@ -110,8 +123,11 @@
   transcript, never after it.
   One strip sits above the input's top rule: the question an approval waits on,
   drawn there in one row with its keys and never in the transcript, then the
-  running children, then `↓ latest message · <key>` while the reader is
-  scrolled back. The top rule carries the turn's phase three cells in, as in
+  running children, one row each as `<agent spinner> <name> · <activity> ·
+  <time>`, the spinner secondary and a click on the row opening that child,
+  then the badge `↓ latest message · <key>` while the reader is scrolled back:
+  its own piece, the secondary colour behind foreground words, as wide as the
+  words and no wider. The top rule carries the turn's phase three cells in, as in
   `───⢄ generating 12s`, and the bottom rule the session's name, or its id, at
   its right end; both rules and the phase are the accent, and the typed prompt
   between them is not. The prompt's rows cap at half the screen or three,
@@ -143,6 +159,10 @@
   deliberately visible, a heading's `#`s, which name its level in the
   transcript and in a copy, and a link's URL, which follows the text that
   names it and which a terminal that takes OSC 8 makes clickable.
+- Text wraps between words, never through one, and a row that starts indented
+  hangs its later rows under its first word; a word wider than the row is cut.
+  A table cell wraps by that same rule, so a table keeps its borders at every
+  width, however narrow the screen.
 - Validate external data with errors; assert only invariants.
 - Bound every buffer, request, tool call, retry sequence and transport wait;
   test each limit. Pending approval is a user-input boundary, never permission

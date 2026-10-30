@@ -351,26 +351,37 @@ impl UsageTotal {
         }
     }
 }
-/// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`); below
-/// that, down to the first digit that is not zero (`$0.002`, `$0.0004`), so a
-/// spend never reads as `$0.00`.
+/// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below
+/// that down to the first digit that is not zero (`$0.002`, `$0.0004`). Every
+/// amount is rounded up, never down, so a spend never reads as less than it
+/// was and never as `$0.00`.
 pub fn dollars(cost: f64) -> String {
     if !cost.is_finite() || cost <= 0.0 {
         return "$0.00".into();
     }
     // Two decimals show a cent from half of one; below that they show
     // nothing, and the count goes on to the first digit that is not zero.
-    let cents = format!("{cost:.2}");
-    if cents != "0.00" {
-        return format!("${cents}");
+    let decimals = match cost >= 0.005 {
+        true => 2,
+        false => (-cost.log10().floor() as i32).clamp(2, 12) as u32,
+    };
+    let factor = 10u128.pow(decimals);
+    let scaled = cost * factor as f64;
+    let mut units = scaled.round() as u128;
+    // The nearest unit is not enough when it rounds down: the price is the
+    // one above. The comparison keeps a hair of slack for what the binary
+    // fraction cannot hold, so a tenth stays a tenth.
+    if (units as f64) / (factor as f64) < cost * (1.0 - 1e-12) {
+        units += 1;
     }
-    let decimals = (-cost.log10().floor() as i32).clamp(2, 12) as usize;
-    let text = format!("{cost:.decimals$}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    match text.is_empty() || text == "0" {
-        true => "$0.00".into(),
-        false => format!("${text}"),
+    let (whole, fraction) = (units / factor, units % factor);
+    let mut text = format!("{whole}.{fraction:0width$}", width = decimals as usize);
+    if decimals > 2 {
+        while text.ends_with('0') {
+            text.pop();
+        }
     }
+    format!("${text}")
 }
 
 /// Local per-million-token USD rates for one profile, used only for a TUI
@@ -438,17 +449,19 @@ const MAX_RATE: f64 = 1_000_000.0;
 mod tests {
     use super::*;
     #[test]
-    fn costs_show_cents_from_a_cent_and_the_first_digit_below() {
+    fn costs_are_rounded_up_from_half_a_cent_and_below() {
         let costs = [
             (0.0, "$0.00"),
-            (0.0000123, "$0.00001"),
+            (0.0000123, "$0.00002"),
             (0.0004, "$0.0004"),
-            (0.0024, "$0.002"),
+            (0.000999, "$0.001"),
+            (0.0024, "$0.003"),
+            (0.005, "$0.01"),
             (0.005832, "$0.01"),
             (0.009994, "$0.01"),
-            (0.009996, "$0.01"),
-            (0.1234, "$0.12"),
+            (0.1234, "$0.13"),
             (0.1, "$0.10"),
+            (1.001, "$1.01"),
             (12.346, "$12.35"),
         ];
         for (cost, text) in costs {

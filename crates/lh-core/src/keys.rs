@@ -201,7 +201,15 @@ pub enum Bound {
     /// Read the transcript further back, or nearer the newest row.
     ScrollUp,
     ScrollDown,
+    /// Back to the newest row, from a scroll.
     ScrollLatest,
+    /// Read the prompt's rows the window hides, older or newer.
+    InputUp,
+    InputDown,
+    /// The session before or after this one among those that run or finished
+    /// unseen.
+    SessionPrevious,
+    SessionNext,
 }
 
 const NAMES: &[(&str, Bound)] = &[
@@ -220,6 +228,10 @@ const NAMES: &[(&str, Bound)] = &[
     ("scroll.up", Bound::ScrollUp),
     ("scroll.down", Bound::ScrollDown),
     ("scroll.latest", Bound::ScrollLatest),
+    ("input.up", Bound::InputUp),
+    ("input.down", Bound::InputDown),
+    ("session.previous", Bound::SessionPrevious),
+    ("session.next", Bound::SessionNext),
 ];
 
 impl Bound {
@@ -237,12 +249,7 @@ impl Bound {
 pub const DEFAULTS: &[(&str, &[&str])] = &[
     (
         "esc",
-        &[
-            "scroll.latest",
-            "list.close",
-            "twice:turn.cancel",
-            "twice:prompt.clear",
-        ],
+        &["list.close", "twice:turn.cancel", "twice:prompt.clear"],
     ),
     (
         "ctrl+c",
@@ -260,6 +267,14 @@ pub const DEFAULTS: &[(&str, &[&str])] = &[
     ("pgdn", &["scroll.down"]),
     ("shift+up", &["scroll.up"]),
     ("shift+down", &["scroll.down"]),
+    // Back to the newest row, off Esc, which closes and cancels.
+    ("ctrl+down", &["scroll.latest"]),
+    // The prompt's hidden rows, off Up and Down, which move the cursor.
+    ("alt+up", &["input.up"]),
+    ("alt+down", &["input.down"]),
+    // The sessions that run, or finished unseen, one press apart.
+    ("ctrl+left", &["session.previous"]),
+    ("ctrl+right", &["session.next"]),
 ];
 
 /// One action in a key's list. `twice` acts only on a second press of the
@@ -404,11 +419,11 @@ mod tests {
         assert_eq!(
             chain("esc"),
             [
-                once(Bound::ScrollLatest),
                 once(Bound::ListClose),
                 twice(Bound::TurnCancel),
                 twice(Bound::PromptClear)
-            ]
+            ],
+            "Esc closes, cancels, and clears; the way back is its own key"
         );
         for (key, bound) in [
             ("pgup", Bound::ScrollUp),
@@ -421,7 +436,7 @@ mod tests {
         // The wheel scrolls, and no binding names it.
         assert_eq!(
             bindings.first(Bound::ScrollLatest).map(|key| key.name()),
-            Some("esc".into())
+            Some("ctrl+down".into())
         );
         assert_eq!(chain("ctrl+g"), [once(Bound::EditorOpen)]);
         assert_eq!(

@@ -11,7 +11,7 @@ use crate::{
     event::AuthorityEvent,
     input::{Input, Mouse},
     keys::{Code, Key},
-    pick::{Item, Kind, Pick},
+    pick::Kind,
     policy::Approval,
     prompt::INPUT_LIMIT,
     scene::{HitKind, Scene},
@@ -272,22 +272,28 @@ impl View {
                 self.core.prompt.leap(false);
                 None
             }
-            HitKind::Session => {
-                let command = Command {
-                    name: "session".into(),
-                    arg: None,
-                };
-                let (incarnation, run, seen) = self.identity();
-                let id = self.next();
-                Some(Cmd::Command {
-                    id,
-                    command,
-                    incarnation,
-                    run,
-                    seen,
-                })
-            }
+            HitKind::Session => Some(self.session_command(None)),
+            // A running child's row opens that child's session.
+            HitKind::Child if !value.is_empty() => Some(self.session_command(Some(value.into()))),
+            HitKind::Child => None,
             HitKind::None => None,
+        }
+    }
+
+    /// `/session`, with the id a row names when it names one: the command the
+    /// host runs to change the session shown.
+    fn session_command(&mut self, arg: Option<String>) -> Cmd {
+        let (incarnation, run, seen) = self.identity();
+        let id = self.next();
+        Cmd::Command {
+            id,
+            command: Command {
+                name: "session".into(),
+                arg,
+            },
+            incarnation,
+            run,
+            seen,
         }
     }
 
@@ -367,7 +373,7 @@ impl View {
             }
             Action::Cancel => self.cancel(out),
             // A page keeps no process to exit and no queue of its own to send.
-            Action::Quit | Action::SendNow | Action::Relay => {}
+            Action::Quit | Action::SendNow | Action::Relay | Action::Step(_) => {}
             Action::None
             | Action::Send(_)
             | Action::Run(_)
@@ -392,9 +398,18 @@ impl View {
                         pick.step(down);
                     }
                 }
-                // Shift and the arrows read the transcript, as the page keys do.
+                // Shift and the arrows read the transcript, as the page keys do,
+                // and Ctrl-Down is the way back to its newest row.
                 Code::Up | Code::Down if key.shift => self.scroll(key.code == Code::Down),
+                Code::Down if key.control => self.local.scroll = 0,
+                // Alt and the arrows read the prompt's own hidden rows.
+                Code::Up | Code::Down if key.alt => self.window(key.code == Code::Down),
                 Code::PageUp | Code::PageDown => self.scroll(key.code == Code::Down),
+                // A page has no sessions of its own to step through; the
+                // list it can open is what it offers.
+                Code::Left | Code::Right if key.control => {
+                    out.push(self.session_command(None));
+                }
                 Code::Tab => self.complete_key(out),
                 _ => self.edit_key(key),
             },
@@ -460,6 +475,22 @@ impl View {
         }
     }
 
+    /// Move the window over the prompt one row further back, or nearer the
+    /// cursor: what Alt and the arrows do.
+    fn window(&mut self, down: bool) {
+        let width = self.local.width.max(1);
+        let rows = crate::line::layout(
+            &self.core.prompt.text,
+            "",
+            "",
+            width,
+            self.core.prompt.cursor,
+        )
+        .0
+        .len();
+        self.core.prompt.window(!down, rows);
+    }
+
     /// Read the transcript a page further back, or nearer its newest row.
     fn scroll(&mut self, down: bool) {
         let page = self.local.page();
@@ -497,7 +528,7 @@ impl View {
         // A line that names no command sends nothing, and keeps its text for
         // its author to fix.
         let parsed = match text.strip_prefix('/') {
-            Some(line) => match command::parse(line) {
+            Some(line) => match command::parse(line, &self.core.aliases) {
                 Ok(command) => Some(command),
                 Err(error) => {
                     self.core.fail(&error);
@@ -613,47 +644,13 @@ impl View {
     /// list. A line that already names its argument leaves the choices to the
     /// host, which holds them.
     fn complete(&mut self) {
-        let line = self.core.prompt.text.clone();
-        let text = line[1..].trim_start();
-        let name = text.split_whitespace().next().unwrap_or("");
-        if text.len() > name.len() {
-            return;
-        }
-        let found: Vec<_> = (command::entries())
-            .filter(|(entry, _, _)| entry.starts_with(name))
-            .collect();
-        match found[..] {
-            [] => {}
-            [(one, _, _)] => {
-                let takes = command::usages().any(|(entry, arg)| entry == one && arg.is_some());
-                let space = if takes { " " } else { "" };
-                self.core.prompt.set(format!("/{one}{space}"));
-            }
-            _ => {
-                let start = line.len() - text.len();
-                let pick = Pick::new(Kind::Command, &line[..start], command_items(), name);
-                self.local.pick = Some(pick);
-            }
-        }
+        self.core.complete(&mut self.local);
     }
 
     /// A `/` line whose name is being typed opens the commands it matches.
     /// No match, or a space, leaves the list closed.
     fn open_commands(&mut self) {
-        if self.local.pick.is_some() {
-            return;
-        }
-        let (text, cursor) = (&self.core.prompt.text, self.core.prompt.cursor);
-        let word = (text.strip_prefix('/'))
-            .filter(|_| !text.contains('\n'))
-            .and_then(|_| text.get(1..cursor));
-        let Some(word) = word.filter(|word| !word.contains(char::is_whitespace)) else {
-            return;
-        };
-        let pick = Pick::new(Kind::Command, "/", command_items(), word);
-        if !pick.matches().is_empty() {
-            self.local.pick = Some(pick);
-        }
+        self.core.commands(&mut self.local);
     }
 
     /// The word the open list filters by, or `None` once the prompt left it:
@@ -699,6 +696,11 @@ impl View {
         let Some(item) = pick.chosen().cloned() else {
             return;
         };
+        // Enter on the palette runs the command it names, leaving the draft
+        // as it is: a draft in hand is not lost to a command.
+        if pick.kind == Kind::Palette && run {
+            return self.run_choice(&item.value, out);
+        }
         let cursor = self.core.prompt.cursor;
         if let Err(error) = self.core.prompt.splice(pick.start, cursor, &item.value) {
             self.core.fail(&error);
@@ -710,13 +712,32 @@ impl View {
                 self.snippet(&text, cursor, out);
             }
             (Kind::Snippet, false) => {}
-            // The palette fills the prompt whatever key picked it, and never
-            // sends what the model, not the user, chose.
-            (Kind::Palette, _) => self.core.space(&item.value),
+            // Tab on the palette fills the prompt and sends nothing: the
+            // words are the user's to change before they run.
+            (Kind::Palette, false) => self.core.space(&item.value),
             (_, true) => self.submit(out),
             (Kind::Command, false) => self.core.space(&item.value),
             (Kind::Argument, false) => {}
         }
+    }
+
+    /// A command the palette chose, run by its name while the prompt keeps
+    /// whatever its author wrote.
+    fn run_choice(&mut self, value: &str, out: &mut Vec<Cmd>) {
+        let name = value.trim_start_matches('/');
+        let command = match command::parse(name, &self.core.aliases) {
+            Ok(command) => command,
+            Err(error) => return self.core.fail(&error),
+        };
+        let (incarnation, run, seen) = self.identity();
+        let id = self.next();
+        out.push(Cmd::Command {
+            id,
+            command: command.into(),
+            incarnation,
+            run,
+            seen,
+        });
     }
 
     /// One authority event, folded. A question that arrives while the session
@@ -833,19 +854,6 @@ impl View {
         let name: String = name.chars().take(FAILED).collect();
         self.core.message = name;
     }
-}
-
-/// The `/` commands, each as a choice in their list.
-fn command_items() -> Vec<Item> {
-    (command::entries())
-        .map(|(name, usage, what)| Item {
-            value: name.into(),
-            label: usage.into(),
-            detail: what.into(),
-            current: false,
-            ..Item::default()
-        })
-        .collect()
 }
 
 /// The `$` word that ends at `cursor`: where its `$` is, and the name typed
@@ -1048,6 +1056,67 @@ mod tests {
                 seen: 12,
             }]
         );
+    }
+
+    #[test]
+    fn enter_on_the_palette_runs_its_command_and_leaves_the_draft() {
+        let mut view = a_view();
+        view.core.prompt.set("look at ".into());
+        view.core.palette(&mut view.local);
+        // Typing after the key filters the list, and stays in the draft.
+        type_text(&mut view, "he");
+        assert_eq!(
+            view.dispatch(key(Code::Enter)),
+            vec![Cmd::Command {
+                id: 1,
+                command: Command {
+                    name: "help".into(),
+                    arg: None,
+                },
+                incarnation: "inc-7".into(),
+                run: Some(4),
+                seen: 12,
+            }]
+        );
+        assert_eq!(
+            view.core.prompt.text, "look at he",
+            "the draft the user wrote is still there"
+        );
+        assert!(view.local.pick.is_none(), "the list closed");
+    }
+
+    #[test]
+    fn an_alias_is_typed_and_listed_as_the_command_it_names() {
+        let mut view = a_view();
+        view.core.aliases = command::Aliases::new(&std::collections::BTreeMap::from([(
+            "s".to_owned(),
+            "session".to_owned(),
+        )]))
+        .unwrap();
+        type_text(&mut view, "/s k7m2x9qd");
+        assert_eq!(
+            view.dispatch(key(Code::Enter)),
+            vec![Cmd::Command {
+                id: 1,
+                command: Command {
+                    name: "session".into(),
+                    arg: Some("k7m2x9qd".into()),
+                },
+                incarnation: "inc-7".into(),
+                run: Some(4),
+                seen: 12,
+            }]
+        );
+        // The palette lists it, and say whose name it is.
+        let mut view = a_view();
+        view.core.aliases = command::Aliases::new(&std::collections::BTreeMap::from([(
+            "s".to_owned(),
+            "session".to_owned(),
+        )]))
+        .unwrap();
+        view.core.palette(&mut view.local);
+        let items = (view.local.pick.as_ref().unwrap().matches()).len();
+        assert_eq!(items, command::items(&view.core.aliases).len());
     }
 
     #[test]
@@ -1266,15 +1335,15 @@ mod tests {
     #[test]
     fn the_question_a_costly_command_waits_on_runs_it_when_the_user_says_yes() {
         let mut view = a_view();
-        let command = command::parse("remove").unwrap();
+        let command = command::parse("remove", &command::Aliases::default()).unwrap();
         view.local
-            .confirm("delete this session and its files".into(), command);
+            .confirm("hide this session: its files stay".into(), command);
         // Any other key closes the question and runs nothing.
         assert_eq!(view.dispatch(key(Code::Char('n'))), Vec::new());
         assert!(view.local.confirm.is_none());
         view.local.confirm(
-            "delete this session and its files".into(),
-            command::parse("remove").unwrap(),
+            "hide this session: its files stay".into(),
+            command::parse("remove", &command::Aliases::default()).unwrap(),
         );
         assert_eq!(
             view.dispatch(key(Code::Char('y'))),

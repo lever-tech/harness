@@ -788,6 +788,7 @@ pub fn style_name(style: crate::line::Style) -> &'static str {
         crate::line::Style::BoldItalic => "bold_italic",
         crate::line::Style::Link => "link",
         crate::line::Style::Code => "code",
+        crate::line::Style::Badge => "badge",
     }
 }
 

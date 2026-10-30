@@ -190,15 +190,21 @@ impl Terminal {
     pub(super) fn selected(&self, selection: &Selection) -> Option<String> {
         selected_text(&self.drawn, selection)
     }
-    /// Put `text` on the terminal's clipboard, as OSC 52 carries it: the
-    /// sequence every terminal with a copy path reads, and one that needs no
-    /// program of its own.
-    pub(super) fn copy(&self, text: &str) -> Result<()> {
+    /// Put `text` on the clipboard, as OSC 52 carries it: the sequence every
+    /// terminal with a copy path reads, and one that needs no program of its
+    /// own. A view inside tmux hands it the text too, since OSC 52 stops at
+    /// the pane tmux holds.
+    pub(super) fn copy(&self, text: &str, tmux: bool) -> Result<()> {
         show(&format!(
             "\x1b]52;c;{}\x1b\\",
             crate::base64::standard(text.as_bytes())
         ))?;
         io::stdout().flush()?;
+        if tmux {
+            // A tmux that refuses is no clipboard of tmux's, and it already
+            // has the sequence above: nothing here is worth failing a copy.
+            let _ = tmux_copy(text);
+        }
         Ok(())
     }
     /// The text of the drawn row `row` of the screen, counted from the top,
@@ -282,6 +288,32 @@ fn show(frame: &str) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+/// Hand `text` to the tmux the view runs in, which keeps it as its newest
+/// buffer and, on a tmux that can, writes it to the terminal outside tmux:
+/// the clipboard a selection is expected on. `-w` is newer than the pane, so
+/// a tmux without it keeps the buffer alone.
+fn tmux_copy(text: &str) -> Option<()> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let attempts: [&[&str]; 2] = [&["load-buffer", "-w", "-"], &["load-buffer", "-"]];
+    for flags in attempts {
+        let mut child = (Command::new("tmux"))
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        child.stdin.as_mut()?.write_all(text.as_bytes()).ok()?;
+        // Closing the buffer is what tells tmux the text is whole.
+        drop(child.stdin.take());
+        if child.wait().is_ok_and(|status| status.success()) {
+            return Some(());
+        }
+    }
+    None
+}
+
 /// Columns and rows.
 fn size() -> Result<(u16, u16)> {
     // SAFETY: TIOCGWINSZ fills the zeroed winsize it is given.

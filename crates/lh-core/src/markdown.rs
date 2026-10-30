@@ -1147,7 +1147,14 @@ mod tests {
         // Twenty columns leave no room for a cell at all, so the rows show as
         // they were written.
         let wide = format!("|{}", " x |".repeat(20));
-        assert_eq!(texts(&all(&wide)).concat(), wide, "the row as written");
+        let shown = texts(&all(&wide));
+        // The cells stay in the order they were written; only the spaces its
+        // rows broke at are gone.
+        assert_eq!(
+            shown.concat().split_whitespace().collect::<String>(),
+            wide.split_whitespace().collect::<String>(),
+            "the row as written: {shown:?}"
+        );
     }
 
     #[test]

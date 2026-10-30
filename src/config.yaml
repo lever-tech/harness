@@ -127,11 +127,11 @@ colors:
 # ctrl+h and a bare letter are refused). Actions: list.close, list.up,
 # list.down, list.pick, list.fill, prompt.send, prompt.complete,
 # prompt.clear, app.quit, turn.cancel, editor.open,
-# palette.open, scroll.up, scroll.down, scroll.latest. Confirmation and
-# approval keys are fixed, including single-Esc approval cancellation.
+# palette.open, scroll.up, scroll.down, scroll.latest, input.up, input.down,
+# session.previous, session.next. Confirmation and approval keys are fixed,
+# including single-Esc approval cancellation.
 keys:
   esc:
-    - scroll.latest
     - list.close
     - twice:turn.cancel
     - twice:prompt.clear
@@ -167,3 +167,20 @@ keys:
     - scroll.up
   shift+down:
     - scroll.down
+  ctrl+down:
+    - scroll.latest
+  alt+up:
+    - input.up
+  alt+down:
+    - input.down
+  ctrl+left:
+    - session.previous
+  ctrl+right:
+    - session.next
+
+# Other names for the / commands, each an alias and the command it runs:
+# {"s": "session", "delete": "remove"} makes /s and /delete work as /session
+# and /remove. An alias is 1 to 32 letters, digits, - and _, starting with a
+# letter or a digit, and names a command the help lists, never another alias.
+# The command list and the palette show each one after the commands.
+commands: {}

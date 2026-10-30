@@ -4464,6 +4464,77 @@ fn a_child_runs_with_its_own_profile_and_policy_and_wait_gives_its_answer() {
 }
 
 #[test]
+fn a_wait_returns_when_one_child_is_done_and_leaves_the_rest_running() {
+    let tmp = support::tempdir();
+    let lead = Peer::start(vec![
+        response(&chat(Some(json!([
+            agent(
+                0,
+                "start-a",
+                json!({"name":"a","profile":"a","prompt":"look"})
+            ),
+            agent(
+                1,
+                "start-b",
+                json!({"name":"b","profile":"b","prompt":"look too"})
+            ),
+            agent(2, "wait", json!({"wait":["a","b"]})),
+        ])))),
+        // What the model does with the answer: it acts on `a` and stops `b`.
+        response(&chat(Some(json!([agent(
+            0,
+            "stop-b",
+            json!({"name":"b","stop":true})
+        )])))),
+        response(&chat(None)),
+    ]);
+    let first = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "go", "true")])))),
+        response(&chat(None)),
+    ]);
+    // The second child holds until a file that never comes, so it still runs
+    // when its sibling is done.
+    let second = Peer::start(vec![
+        response(&chat(Some(json!([call(0, "hold", &hold(tmp.path()))])))),
+        response(&chat(None)),
+    ]);
+    write(
+        &tmp.path().join("config"),
+        json!({
+            "default": "lead",
+            "allow_http": true,
+            "policy": {"shell": "allow", "agent": "allow"},
+            "profiles": {
+                "lead": {"endpoint": lead.url, "model": "lead-model",
+                    "agents": ["a", "b"], "environment": ["/bin/sh", "-c"]},
+                "a": {"endpoint": first.url, "model": "a-model",
+                    "environment": ["/bin/sh", "-c"]},
+                "b": {"endpoint": second.url, "model": "b-model",
+                    "environment": ["/bin/sh", "-c"]},
+            }
+        }),
+    );
+    let output = run(tmp.path(), "delegate");
+    support::succeeded(&output);
+    let lead = lead.finish();
+    // The result carries the exit line first, then what the wait says.
+    let answer = tool_result(&lead[1], "wait");
+    // The wait ended on the child that finished, and said which one still
+    // runs and how to wait for it again.
+    assert!(
+        answer.contains("a is done; the others still run"),
+        "{answer}"
+    );
+    assert!(answer.contains("{\"wait\": [\"b\"]}"), "{answer}");
+    assert!(answer.contains("a (a): done"), "{answer}");
+    assert!(answer.contains("b (b): running"), "{answer}");
+    // The model chose to act: it stopped the child it did not need.
+    assert!(tool_result(&lead[2], "stop-b").contains("b stopped"));
+    first.finish();
+    second.stop();
+}
+
+#[test]
 fn new_children_inherit_the_parent_environment_and_existing_children_keep_their_own() {
     if !has_probe_shell() {
         return;
@@ -4883,7 +4954,9 @@ fn stopped_by(signal: libc::c_int) {
                 session.to_str().unwrap(),
             ],
         );
-        terminal.until("working · /session");
+        // The child's own row, with what it does and how long: the parent
+        // shows no request of its own while it waits.
+        terminal.until("w · tooling · ");
         // A child wait is busy but has no model request/activity row.
         // SAFETY: signal 0 only probes the same fixture command, after the
         // new real view has attached to this exact still-running session.

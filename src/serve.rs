@@ -18,7 +18,7 @@ use crate::{
     runtime::{Client, Failure, Question, Receipt, Returned},
     session::{self, Entry, Record, Settings},
     turn::{self, Task},
-    ui::command::{self, Command},
+    ui::command::{self, Aliases, Command},
     wire::Effort,
 };
 use http::Stream;
@@ -1056,9 +1056,9 @@ fn help(serve: &mut View, _: Option<String>) -> Result<bool> {
 fn quit(_: &mut View, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
-/// `/remove` deletes a session; the terminal UI owns that. A page is bound to
-/// its session's id, and deleting it under the other pages of a shared
-/// session is not one viewer's call.
+/// `/remove` hides a session; the terminal UI owns that. A page is bound to
+/// its session's id, and hiding it under the other pages of a shared session
+/// is not one viewer's call.
 fn remove(_: &mut View, _: Option<String>) -> Result<bool> {
     Err(Error::new("UnsupportedCommand"))
 }
@@ -1349,7 +1349,7 @@ struct Asked {
 impl Asked {
     /// Validate before looking up/admitting a cached adapter. Local commands
     /// stay lazy; requests that accept work require an actual observation.
-    fn command(&self) -> Result<Option<Command>> {
+    fn command(&self, aliases: &Aliases) -> Result<Option<Command>> {
         if !crate::text::valid(&self.text, PROMPT_LIMIT) {
             return Err(Error::new("InvalidPrompt"));
         }
@@ -1359,7 +1359,7 @@ impl Asked {
         let command = self
             .text
             .strip_prefix('/')
-            .map(command::parse)
+            .map(|line| command::parse(line, aliases))
             .transpose()?;
         if (command.is_none()
             || command
@@ -1465,7 +1465,7 @@ fn route(
                 let page = BOOT.replace("@SESSION@", id);
                 return http::app(&mut stream, &page);
             }
-            ("GET", "/commands") => return commands(&mut stream),
+            ("GET", "/commands") => return commands(&server.cfg.file.commands, &mut stream),
             (_, "/" | "/commands") => return Err(Error::new("MethodNotAllowed")),
             ("GET", asset) if is_asset(asset) => return asset_of(&mut stream, asset),
             (_, asset) if is_asset(asset) => return Err(Error::new("MethodNotAllowed")),
@@ -1492,7 +1492,7 @@ fn route(
         match (method, action) {
             ("POST", "prompt") => {
                 let asked: Asked = body(&request)?;
-                let command = asked.command()?;
+                let command = asked.command(&server.cfg.file.commands)?;
                 let view = server.view(id)?;
                 prompt(server, &view, asked, command, &mut stream)
             }
@@ -2381,9 +2381,11 @@ fn watch(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream)
 }
 
 /// `GET /commands`: the `/` grammar, for the client's palette.
-fn commands(stream: &mut Stream) -> Result<()> {
-    let list: Vec<Value> = (command::entries())
-        .map(|(name, usage, what)| json!({"name": name, "usage": usage, "what": what}))
+fn commands(aliases: &Aliases, stream: &mut Stream) -> Result<()> {
+    // Each command the help lists, then the other names the config gives
+    // them, so a script reads what it may type.
+    let list: Vec<Value> = (command::items(aliases).into_iter())
+        .map(|item| json!({"name": item.value, "usage": item.label, "what": item.detail}))
         .collect();
     http::json(stream, 200, &list)
 }
@@ -2615,7 +2617,7 @@ mod tests {
                         !text.starts_with('/')
                             || text
                                 .strip_prefix('/')
-                                .and_then(|line| command::parse(line).ok())
+                                .and_then(|line| command::parse(line, &Aliases::default()).ok())
                                 .is_some_and(|command| matches!(command.name, "compact" | "rewind"))
                     })
             {

@@ -44,6 +44,8 @@ pub struct History {
     pub settings: Option<Settings>,
     /// Turns begun, and whether the last one has no `done` yet.
     pub turns: u64,
+    /// When the newest turn began, as its record timed it.
+    pub started_ms: Option<u64>,
     pub open: bool,
     /// Metadata validation state, reset at every turn boundary.
     traced: bool,
@@ -173,9 +175,10 @@ impl History {
             }
             Record::Settings(settings) => self.settings = Some(settings),
             // After a crash a turn may begin while the last one never ended.
-            Record::Started { .. } => {
+            Record::Started { at_ms } => {
                 (self.turns, self.open) = (self.turns + 1, true);
                 self.traced = false;
+                self.started_ms = Some(at_ms);
             }
             Record::Trace(_) => self.traced = true,
             Record::Attempt(attempt) => attempt.count(&mut self.usage),
