@@ -71,6 +71,19 @@ impl Head {
         let valid = !value.is_empty() && value.len() <= 128 && value.iter().all(plain);
         valid.then(|| String::from_utf8_lossy(value).into_owned())
     }
+    /// Private routing state, echoed only by the ChatGPT caller. Ignore
+    /// ambiguous duplicates, empty/non-ASCII values and anything over one
+    /// line's byte budget; never put an invalid value in an error.
+    pub fn codex_turn_state(&self) -> Option<String> {
+        let mut values = self.values("x-codex-turn-state");
+        let value = values.next()?;
+        let text = |b: &u8| *b == b'\t' || (b' '..=b'~').contains(b);
+        let valid = values.next().is_none()
+            && !value.is_empty()
+            && value.len() <= LINE_LIMIT as usize
+            && value.iter().all(text);
+        valid.then(|| String::from_utf8_lossy(value).into_owned())
+    }
     /// How the body ends. Conflicting or unknown framing is a failure.
     pub fn framing(&self) -> Result<Framing> {
         let lengths: Vec<_> = self.values("content-length").collect();
@@ -344,6 +357,46 @@ mod tests {
             assert_eq!(head(line).request_id(), None, "{line}");
         }
         assert_eq!(head("x: y").request_id(), None);
+    }
+
+    #[test]
+    fn codex_state_is_one_bounded_forwardable_value_from_the_final_head() {
+        let head = |lines: &str| parse(&format!("HTTP/1.1 200 OK\r\n{lines}\r\n\r\n")).unwrap();
+        let value = "opaque+/= ;,\tstate";
+        assert_eq!(
+            head(&format!("X-Codex-Turn-State: {value}"))
+                .codex_turn_state()
+                .as_deref(),
+            Some(value)
+        );
+        let maximum = "s".repeat(LINE_LIMIT as usize);
+        assert_eq!(
+            head(&format!("x-codex-turn-state: {maximum}")).codex_turn_state(),
+            Some(maximum)
+        );
+        for lines in [
+            "x: y".into(),
+            "x-codex-turn-state: \t ".into(),
+            "x-codex-turn-state: non-ASCII-\u{e9}".into(),
+            format!(
+                "x-codex-turn-state: {}",
+                "s".repeat(LINE_LIMIT as usize + 1)
+            ),
+            "x-codex-turn-state: first\r\nX-Codex-Turn-State: second".into(),
+            "x-codex-turn-state: same\r\nx-codex-turn-state: same".into(),
+        ] {
+            assert_eq!(head(&lines).codex_turn_state(), None);
+        }
+        let final_head = parse(
+            "HTTP/1.1 100 Continue\r\nx-codex-turn-state: interim\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(final_head.codex_turn_state(), None);
+        let error = parse("HTTP/1.1 200 OK\r\nx-codex-turn-state: private\u{1}value\r\n\r\n")
+            .err()
+            .unwrap();
+        assert_eq!(error, failed());
+        assert!(!error.to_string().contains("private"));
     }
 
     #[test]

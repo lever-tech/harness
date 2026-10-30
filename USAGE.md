@@ -97,7 +97,19 @@ a claim of superior quality.
   mode checks every replayed reply for `reasoning_content`, so lh sends that
   field there, empty when a reply had no thinking, instead of `reasoning`.
 - **ChatGPT** subscription: `lh auth login`, then the `chatgpt` profile of
-  the default config.
+  the default config. HTTPS requests to `chatgpt.com` include a `session-id`
+  header matching the Responses `prompt_cache_key` for cache affinity. Both
+  use the session path's hash, stable across turns and restarts; different
+  session paths, including children, get distinct IDs. Within one running
+  turn, the first valid `x-codex-turn-state` response header is echoed unchanged
+  on later requests, including retries, tool continuations, queued input and
+  compaction. It is private in-memory state, never saved or inherited by
+  children; a new turn (also after cancellation/restart) starts without it.
+  Credential renewal conservatively clears it, even if the key command returns
+  the same key. Empty, duplicate, non-forwardable or over-4,096-byte values are
+  ignored; normal HTTP syntax/head limits still apply. Neither routing header
+  is sent to other hosts or plaintext ChatGPT URLs. Cache hits still depend on
+  the provider; local dollar estimates are not ChatGPT subscription charges.
 
 Earlier documentation reports live tests of OpenCode Go on both wires and the
 ChatGPT login. The maintainer reports live-tested, daily use of native

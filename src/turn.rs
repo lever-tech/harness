@@ -679,6 +679,9 @@ struct Turn<'a, 'b> {
     /// loaded session's settings record, else its header.
     environment: Argv,
     key: Option<String>,
+    /// First server routing token for this Started..Done interval, including
+    /// queued input and compaction. Private: never recorded or inherited.
+    codex_turn_state: Option<String>,
     agents: agents::Agents,
     /// The last model call failed by its request: the network, the provider,
     /// or what the provider sent; not lh, its log, or a cancel.
@@ -764,6 +767,7 @@ impl<'a, 'b> Turn<'a, 'b> {
             path,
             environment,
             key,
+            codex_turn_state: None,
             agents: agents::Agents::default(),
             request_failed: false,
             sink,

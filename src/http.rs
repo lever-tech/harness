@@ -69,6 +69,8 @@ pub struct Response<'a> {
     pub retry_after: Option<u64>,
     /// The provider's ID for this request, for its support.
     pub request_id: Option<String>,
+    /// Private, transient ChatGPT routing state. Never log or persist it.
+    pub codex_turn_state: Option<String>,
     /// Whether the body may be an event stream, by its `content-type`.
     pub event_stream: bool,
     /// Body bytes read so far.
@@ -222,6 +224,7 @@ impl<'a> Unsent<'a> {
             status: head.status,
             retry_after: head.retry_after(),
             request_id: head.request_id(),
+            codex_turn_state: head.codex_turn_state(),
             event_stream: head.event_stream(),
             bytes: 0,
             body: Body {
@@ -305,31 +308,10 @@ impl Read for Response<'_> {
 mod tests {
     use super::*;
     use crate::test_support::{Peer, read_request, response, until_closed};
-    use rustls::pki_types::pem::PemObject;
     use std::{io::Write, net::TcpListener, sync::atomic::Ordering, thread};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata");
 
-    /// A TLS server for `localhost`, signed by the fixture root.
-    fn acceptor() -> Arc<rustls::ServerConfig> {
-        let key =
-            rustls::pki_types::PrivateKeyDer::from_pem_file(Path::new(FIXTURES).join("server.key"))
-                .unwrap();
-        let certs = rustls::pki_types::CertificateDer::pem_file_iter(
-            Path::new(FIXTURES).join("server.pem"),
-        )
-        .unwrap()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
-        Arc::new(tls)
-    }
     fn proxied(var: &str, value: &str, ca: Option<&Path>) -> Client {
         let proxies = Proxies::parse(|name| (name == var).then(|| value.to_owned())).unwrap();
         Client::with(ca, proxies, Clock::test(None)).unwrap()
@@ -390,6 +372,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_routing_metadata_never_comes_from_interim_heads_or_trailers() {
+        let peer = Peer::start(vec![b"HTTP/1.1 100 Continue\r\nx-codex-turn-state: private-interim\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nx-codex-turn-state: private-trailer\r\n\r\n".to_vec()]);
+        let client = Client::new(None, false, Clock::test(None)).unwrap();
+        let flag = Flag::new(false);
+        let mut response = client.post(&peer.url, Request::default(), &flag).unwrap();
+        let mut bytes = Vec::new();
+        response.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"hello");
+        assert!(response.codex_turn_state.is_none());
+        peer.finish();
+    }
+
+    #[test]
     fn plain_http_through_a_proxy_names_the_whole_url() {
         let proxy = Peer::start(vec![response("via proxy")]);
         let client = proxied("http_proxy", &proxy.url, None);
@@ -433,7 +428,7 @@ mod tests {
         for refuse in [false, true] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let tls = acceptor();
+            let tls = crate::test_support::tls_acceptor("server.pem");
             let proxy = thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -532,7 +527,7 @@ mod tests {
             // `::1`, whose port another program can hold.
             let listener = TcpListener::bind((host, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let tls = acceptor();
+            let tls = crate::test_support::tls_acceptor("server.pem");
             let peer = thread::spawn(move || {
                 let (socket, _) = listener.accept().unwrap();
                 socket
