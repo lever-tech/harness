@@ -8,7 +8,6 @@
 //! orders these lines and the log's records as one stream. Nothing here is
 //! fsynced and nothing here is the record: a line that fails to land costs a
 //! display, never a turn.
-use super::Failure;
 use crate::{
     error::{Error, Result},
     file::{self, Directory, Open},
@@ -34,105 +33,9 @@ const TAIL: u64 = 4 * 1024;
 /// How many finished files a session keeps.
 const KEPT: usize = 4;
 
-/// What the turn reported before it said anything. It replaces the log's
-/// `requested`, `generating`, `dropped`, `compacting` and `compacted`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    Requested,
-    Generating,
-    /// The text streamed so far is not kept; the reply starts over.
-    Dropping,
-    Compacting,
-}
-
-/// What a `delta` streams.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Chunk {
-    Text,
-    Reasoning,
-}
-
-/// How loudly a `note` shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Level {
-    Warning,
-    Detail,
-}
-
-/// How a turn ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Disposition {
-    Done,
-    Failed,
-    Aborted,
-}
-
-/// One line's own payload. Every line also carries its run, turn and offset.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Kind {
-    State {
-        name: Phase,
-    },
-    Delta {
-        kind: Chunk,
-        content: String,
-        /// Since the attempt began, when this chunk arrived.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        elapsed_ms: Option<u64>,
-    },
-    Note {
-        content: String,
-        level: Level,
-    },
-    /// The end of a compaction, with the numbers a state line cannot carry.
-    /// `failure` is nested, not flattened: it carries its own `at`, and one
-    /// object may not hold two of them.
-    Compacted {
-        removed: usize,
-        failure: Failure,
-    },
-    /// A call waiting for the user: `id` is what an answer names, `call` is
-    /// the command, the MCP call, or the message to a child, as it is shown.
-    Approval {
-        id: u64,
-        tool_call_id: String,
-        call: String,
-        why: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        child: Option<String>,
-    },
-    /// Another view answered, or cancellation closed this question.
-    Resolved {
-        id: u64,
-    },
-    /// An accepted input was not sent. The text comes back for editing; it is
-    /// not permission to send it again.
-    Returned {
-        sequence: u64,
-        text: String,
-    },
-    /// The turn is over. `done_at` is the log length its `done` record ends
-    /// at, and `None` when the turn wrote none.
-    TurnEnd {
-        disposition: Disposition,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        done_at: Option<u64>,
-    },
-}
-impl Kind {
-    fn is_delta(&self) -> bool {
-        matches!(self, Self::Delta { .. })
-    }
-    /// Whether this line closes the turn.
-    pub fn ends(&self) -> bool {
-        matches!(self, Self::TurnEnd { .. })
-    }
-}
+/// The payloads a live file holds: the portable core's, re-exported so a
+/// writer, a reader, and a view fold one vocabulary.
+pub use lh_core::live::{Chunk, Disposition, Kind, Level, Phase};
 
 /// One line of a live file: its payload and where it belongs in the stream.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -416,6 +319,7 @@ fn ended(dir: &Directory, name: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::Failure;
     use crate::test_support::{TempDir, tempdir};
 
     fn open() -> (TempDir, Directory) {

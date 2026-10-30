@@ -44,6 +44,44 @@
 - One log per session, read with `jq`; totals are folds over it.
 - Extra tracing is local, opt-in, metadata-only, and outside provider frames.
   Reuse recorded evidence before adding fields; never log secrets or bodies.
+- One portable front end state: `lh-core::Core` is the session, `Local` is the
+  screen, and `View` is one view of the pair. Both the terminal and the page
+  fold the same `Event`/`AuthorityEvent`; a second renderer paints a `Scene` and
+  never reimplements a row, a count, an approval, or a status line.
+- The portable core does no I/O, reads no clock, and holds no path or secret.
+  Time arrives in a message or a `Moment`; work that needs the host leaves as a
+  correlated `Cmd` and comes back as a `Reply`. Every fold matches every known
+  variant: no wildcard arm hides a new event.
+- A `Scene` is a monospace frame at a size, not CSS-reflowable text. The host
+  may choose the font and the colors; the core chooses every cell, span,
+  block, cursor, hit, and row key. Width changes rebuild the local wrap cache.
+- The transcript is a document, not a screen: `Core` keeps one window of
+  logical rows (`Row`, `RowKind`, `Spacing`, `Link`) unwrapped, and width
+  lives only in projections. `grid` wraps, clips, expands a rule and boxes a
+  table for the terminal; the page groups the same rows into elements. Ingest
+  never clips and never knows a width, so a rotation costs the core nothing.
+- The window has one owner, `Core`: ids, `window_first`, the byte budget, the
+  trim, and the D19 read back (`prepend`, `retract`, `start`, `done`). `Local`
+  keeps the screen: the wrap cache, scroll, the picker, the banner's rows. A
+  page reads rows and a state packet, never a frame; a terminal reads the
+  frame. `gen` moves on a rebuild and `live_gen` on any change to the
+  streaming block: the page drops elements on the first and re-sends nothing
+  on the second unless it moved.
+- A page owns no word of its own. Every label, count, kind, phase, route,
+  prompt, picker item and approval line comes from the core; a page-side
+  command list, a page sentence about the session, or a cost gate is a second
+  owner and fails `scripts/web-lint.mjs`. Only RGB config colours reach CSS:
+  a palette index belongs to the terminal that draws it.
+- The browser textarea is the editing authority for local typing. It sends a
+  byte-range `TextEdit`; the core is the authority for programmatic changes
+  and the page applies those with `setRangeText`, never by replacing the value
+  under the user's caret. IME composition is never routed through the core.
+- A lent surface blocks painting, never the fold: approvals and worker
+  messages queue while the editor or pager is open. When it returns, the host
+  clears the key decoder, scroll, and wrap caches, asks for a full repaint, and
+  resumes folding. A view that cannot borrow the screen keeps its state.
+- The WASM boundary is the C ABI in `lh-wasm`, not `wasm-bindgen`. The module
+  stays under 1 MiB raw and 350 KiB gzip; the size check names the artifact.
 - UI logic is plain state, tested without a terminal. Editing is `$EDITOR`'s.
 - Snippets expand on Tab, never on send. Renaming changes no request.
 - UI colors are roles; add a role before a color.

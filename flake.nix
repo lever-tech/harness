@@ -27,14 +27,14 @@
       # and points cargo at them, so the pass runs offline with the very
       # sources the build uses. Its buildPhase is the check, and it installs
       # nothing: the derivation itself is the result.
-      lint = system: name: command:
+      lint = system: name: extraInputs: command:
         let pkgs = pkgsFor system; in
           pkgs.rustPlatform.buildRustPackage {
             pname = "lh-${name}-check";
             version = "0.0.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ];
+            nativeBuildInputs = [ pkgs.rustfmt pkgs.clippy ] ++ extraInputs;
             doCheck = false;
             buildPhase = command;
             installPhase = "touch $out";
@@ -76,7 +76,7 @@
             nativeBuildInputs = [ pkgs.nodejs ];
           } ''
             export HOME="$TMPDIR"
-            node --test ${./.}/src/serve/client.test.cjs
+            node --test ${./.}/web/render.test.mjs ${./.}/web/app.test.mjs ${./.}/web/page.test.mjs
             touch $out
           '';
           # `fmt` needs no dependencies, so it stays a plain command with
@@ -91,7 +91,44 @@
             cargo fmt --all -- --check
             touch $out
           '';
-          clippy = lint system "clippy" "cargo clippy --offline --locked --all-targets -- -D warnings";
+          clippy = lint system "clippy" [] "cargo clippy --offline --locked --all-targets -- -D warnings";
+          # The portable fold must build for the browser target and stay free
+          # of host calls. This is deliberately outside the fast `mk check`
+          # window; it is the permanent wasm fence.
+          wasm-core = lint system "wasm-core" [ pkgs.nodejs ] ''
+            cargo check --offline --locked -p lh-core --target wasm32-unknown-unknown
+            node scripts/core-lint.mjs crates/lh-core/src
+          '';
+          # The browser bundle and its Node tests, built hermetically.
+          wasm-test = (pkgsFor system).rustPlatform.buildRustPackage {
+            pname = "lh-wasm-test";
+            version = "0.0.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ (pkgsFor system).nodejs (pkgsFor system).lld.out ];
+            doCheck = false;
+            buildPhase = ''
+              export HOME="$TMPDIR"
+              cargo build --offline --locked -p lh-wasm --target wasm32-unknown-unknown --profile wasm
+              LH_WASM="$PWD/target/wasm32-unknown-unknown/wasm/lh_wasm.wasm" \
+                node --test web/lh.test.mjs web/app.test.mjs web/render.test.mjs
+            '';
+            installPhase = "touch $out";
+          };
+          wasm-size = (pkgsFor system).rustPlatform.buildRustPackage {
+            pname = "lh-wasm-size";
+            version = "0.0.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ (pkgsFor system).nodejs (pkgsFor system).lld.out ];
+            doCheck = false;
+            buildPhase = ''
+              export HOME="$TMPDIR"
+              cargo build --offline --locked -p lh-wasm --target wasm32-unknown-unknown --profile wasm
+              node scripts/wasm-size.mjs target/wasm32-unknown-unknown/wasm/lh_wasm.wasm
+            '';
+            installPhase = "touch $out";
+          };
         });
     };
 }

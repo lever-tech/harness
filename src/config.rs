@@ -2,7 +2,7 @@
 //! default built into lh. Exactly one profile is selected per invocation.
 use crate::{
     conversation::{PROMPT_LIMIT, server_named, tool_named},
-    error::{Error, Fact, Result},
+    error::{Error, Fact, PathLabel, Result},
     executor::{Argv, Variables},
     file::{self, absolute, read, resolve},
     http::Url,
@@ -12,7 +12,7 @@ use crate::{
     policy::Policy,
     text,
     usage::Cost,
-    wire::{CacheTtl, Effort, Wire},
+    wire::{CacheTtl, Effort, Native, Wire},
     yaml,
 };
 use serde::{
@@ -1349,11 +1349,7 @@ fn select(
 
 /// URL shape shared by configuration endpoints and session frames.
 pub fn endpoint_url(endpoint: &str) -> Result<Url> {
-    let url = Url::parse(endpoint)?;
-    if url.query.is_some() {
-        return Err(Error::new("InvalidEndpoint"));
-    }
-    Ok(url)
+    Url::endpoint(endpoint)
 }
 #[cfg(test)]
 mod tests {

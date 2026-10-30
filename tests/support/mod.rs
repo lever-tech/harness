@@ -55,7 +55,8 @@ pub struct Captured {
 /// How long a test waits for a program that should already be done. Only a
 /// hung program reaches it, so it costs a failing run and nothing else: every
 /// wait that reaches it polls at 5–10ms, and a healthy one ends far sooner.
-pub const HANG: Duration = Duration::from_secs(10);
+/// A loaded CI host can pause a run long enough that ten seconds is too strict.
+pub const HANG: Duration = Duration::from_secs(30);
 
 /// A server that answers each request with the next reply. Dropped, it stops
 /// waiting for requests that will not come.

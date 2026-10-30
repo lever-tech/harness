@@ -3,7 +3,7 @@
 //! `snippets` entries, and one that is executable gives what it prints. A
 //! path starts with `/`, `~/`, or `./`, and only ever gives its text: a
 //! file anyone could leave there never runs.
-use super::state::Meta;
+use super::state::Host;
 use crate::{
     error::{Error, Result},
     file,
@@ -36,11 +36,11 @@ pub enum Found {
 }
 
 /// What Tab on the word `rest` does. `None` when no snippet matches.
-pub fn complete(rest: &str, meta: &Meta) -> Result<Option<Found>> {
-    if let Some(path) = path(rest, meta)? {
+pub fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
+    if let Some(path) = path(rest, host)? {
         return Ok(Some(Found::One { path, runs: false }));
     }
-    let mut found = candidates(rest, &meta.snippets);
+    let mut found = candidates(rest, &host.snippets);
     Ok(match found.len() {
         0 => None,
         1 => found.pop().map(|(_, path)| Found::One { path, runs: true }),
@@ -49,12 +49,12 @@ pub fn complete(rest: &str, meta: &Meta) -> Result<Option<Found>> {
 }
 
 /// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
-pub(super) fn path(rest: &str, meta: &Meta) -> Result<Option<PathBuf>> {
+pub(super) fn path(rest: &str, host: &Host) -> Result<Option<PathBuf>> {
     if rest.starts_with('/') {
         return file::resolve(Path::new("/"), Path::new(rest)).map(Some);
     }
     if rest == "~" || rest.starts_with("~/") {
-        let home = meta.home.as_deref().ok_or(Error::new("InvalidPath"))?;
+        let home = host.home.as_deref().ok_or(Error::new("InvalidPath"))?;
         let tail = rest.strip_prefix("~/").unwrap_or("");
         if tail.is_empty() {
             return Ok(Some(home.to_path_buf()));
@@ -63,16 +63,16 @@ pub(super) fn path(rest: &str, meta: &Meta) -> Result<Option<PathBuf>> {
     }
     if let Some(tail) = rest.strip_prefix("./") {
         let tail = if tail.is_empty() { "." } else { tail };
-        return file::resolve(&meta.cwd, Path::new(tail)).map(Some);
+        return file::resolve(&host.cwd, Path::new(tail)).map(Some);
     }
     Ok(None)
 }
 
 /// Every name Tab can expand, each from the first entry that has it, in
 /// order: what a list of snippets offers.
-pub fn names(meta: &Meta) -> Vec<(String, PathBuf)> {
+pub fn names(host: &Host) -> Vec<(String, PathBuf)> {
     let mut names: Vec<(String, PathBuf)> = Vec::new();
-    for entry in &meta.snippets {
+    for entry in &host.snippets {
         for (name, path) in candidates("", std::slice::from_ref(entry)) {
             if !names.iter().any(|(seen, _)| *seen == name) {
                 names.push((name, path));
@@ -147,25 +147,25 @@ mod tests {
     use crate::test_support::tempdir;
     use std::os::unix::fs::PermissionsExt;
 
-    fn meta(dir: &Path) -> Meta {
-        Meta {
+    fn meta(dir: &Path) -> Host {
+        Host {
             snippets: vec![dir.to_path_buf()],
             cwd: dir.to_path_buf(),
             home: Some(dir.to_path_buf()),
-            ..Meta::default()
+            ..Host::default()
         }
     }
     /// What Tab on `rest` inserts; an executable prints "ran".
-    fn inserted(rest: &str, room: usize, meta: &Meta) -> Result<String> {
-        match complete(rest, meta)? {
+    fn inserted(rest: &str, room: usize, host: &Host) -> Result<String> {
+        match complete(rest, host)? {
             Some(Found::One { path, runs }) => text(&path, room, runs, || Ok(b"ran\n".to_vec())),
             _ => panic!("expected one file"),
         }
     }
     /// The names Tab on `rest` lists.
-    fn listed(rest: &str, meta: &Meta) -> Vec<String> {
-        assert!(matches!(complete(rest, meta), Ok(Some(Found::Many))));
-        let found = candidates(rest, &meta.snippets);
+    fn listed(rest: &str, host: &Host) -> Vec<String> {
+        assert!(matches!(complete(rest, host), Ok(Some(Found::Many))));
+        let found = candidates(rest, &host.snippets);
         found.into_iter().map(|(name, _)| name).collect()
     }
 
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(error("~/"), "NotRegularFile");
         assert_eq!(error("./"), "NotRegularFile");
         assert_eq!(error("./gone"), "FileNotFound");
-        let home_less = Meta { home: None, ..meta };
+        let home_less = Host { home: None, ..meta };
         assert_eq!(
             complete("~/x", &home_less).unwrap_err().name(),
             "InvalidPath"
@@ -258,14 +258,14 @@ mod tests {
         std::fs::write(tmp.path().join("stand.md"), "stand").unwrap();
         let other = tempdir();
         std::fs::write(other.path().join("stand.md"), "second").unwrap();
-        let meta = Meta {
+        let meta = Host {
             snippets: vec![other.path().to_path_buf(), tmp.path().join("stand.md")],
             ..meta(tmp.path())
         };
         // `other`, listed first, wins the name; the plain file entry has
         // the same name, so it only answers when no earlier entry matches.
         assert_eq!(inserted("sta", 100, &meta).unwrap(), "second");
-        let only_file = Meta {
+        let only_file = Host {
             snippets: vec![tmp.path().join("stand.md")],
             ..meta
         };

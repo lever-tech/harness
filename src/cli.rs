@@ -11,9 +11,10 @@ use crate::{
     mcp::{Failure as McpFailure, Launch, Servers},
     output,
     policy::{Action, Rules, Verdict},
+    record::Failure,
     session::{self, Attempt, Outcome, PolicyRecord, Record},
     text,
-    turn::{self, Event, Failure, Task},
+    turn::{self, Event, Task},
     ui,
     wire::Effort,
 };

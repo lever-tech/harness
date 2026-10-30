@@ -105,6 +105,13 @@ pub mod serve;
 // The command line.
 pub mod cli;
 
+// ======== The portable core's own names
+
+// One log record: a message, a policy decision, a done, and their failure.
+pub use lh_core::record;
+// What the session authority says over its socket: the run a turn left.
+pub use lh_core::authority;
+
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;

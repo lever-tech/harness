@@ -10,7 +10,7 @@ use crate::{
         AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message,
         OUTPUT_LIMIT, PROMPT_LIMIT, Role, Status, Tool,
     },
-    error::{Error, Fact, Result},
+    error::{Error, Fact, PathLabel, Result},
     executor::Run,
     file::Open,
     queue::Queue,
@@ -304,7 +304,7 @@ impl Turn<'_, '_> {
         let number = self.session.history.tool_index;
         let artifact = crate::conversation::artifact(number);
         let clock = self.client.clock().clone();
-        let started = clock.now();
+        let started = clock.moment();
         let file =
             cancel::check(self.flag).and_then(|()| self.session.dir.file(&artifact, Open::New));
         // Its policy record expects it to run: a cancel from here on fails it.
@@ -339,7 +339,7 @@ impl Turn<'_, '_> {
         }
         let keep = self.cfg.profile.command_output_bytes.0 as usize;
         let mut run = Run::of(ended, bytes, (OUTPUT_LIMIT, keep));
-        run.elapsed_ms = clock.since(started).as_millis() as u64;
+        run.elapsed_ms = clock.since_moment(started);
         let limit = self.cfg.file.command_timeout_s.0;
         let (result, text) = run.report((call.output.as_deref(), limit), number, None);
         let stop = result.stop();

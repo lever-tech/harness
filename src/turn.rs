@@ -15,7 +15,7 @@ use crate::{
     clock::Clock,
     config::Config,
     conversation::{self, AgentAction, Message, Role, Status, ToolResult},
-    error::{Error, Fact, Result},
+    error::{Error, Fact, PathLabel, Result},
     executor::{Argv, ShellCall},
     file,
     http::Client,
@@ -24,13 +24,12 @@ use crate::{
     queue::Queue,
     session::{
         Chunk, Disposition, Frame, Header, History, Kind, Level, Live, Origin, Outcome, Phase,
-        Record, Session, Settings, Trace,
+        Record, Session, Settings,
     },
     usage::Cost,
     wire::Effort,
 };
 pub use model::unsent;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},
@@ -41,88 +40,11 @@ use std::{
 };
 pub(crate) use tools::scrub;
 
-pub use crate::session::Failure;
+use crate::record::Failure;
 
-/// Everything a turn reports. `--json` prints these one per line and the UI
-/// draws them: each record as the log keeps it, and around them what the log
-/// never keeps, streamed text, warnings, and compaction.
-// A record is the common event and lives only until it is drawn or printed,
-// so boxing it saves nothing.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Event {
-    /// A model request is starting, before any output has arrived.
-    Requested,
-    /// The request's first output arrived: text, reasoning, or tool arguments.
-    Generating,
-    /// Streamed text. It is final once its message record arrives.
-    Text {
-        content: String,
-    },
-    Reasoning {
-        content: String,
-        /// Since the attempt began, when this delta arrived.
-        elapsed_ms: u64,
-    },
-    Warning {
-        content: String,
-    },
-    /// The text streamed so far is not kept: the retry starts the reply over.
-    Dropped,
-    /// A compaction prompt was sent; the reply that follows is its summary.
-    Compacting,
-    /// The end of compaction: the messages removed, or its failure. A failed
-    /// log can leave already-written messages active instead of restoring history.
-    Compacted {
-        removed: usize,
-        #[serde(flatten)]
-        failure: Failure,
-    },
-    /// A `/` command ran outside a turn; `content` says what it did. The
-    /// terminal UI shows this on its status line instead, so only the web
-    /// client receives one.
-    Note {
-        content: String,
-    },
-    /// A call waiting for the user's answer, which the web client gives
-    /// over HTTP: `id` is what its answer names, and `call` is the command,
-    /// the MCP call, or the message to a child, as it is shown.
-    Approval {
-        incarnation: String,
-        run: u64,
-        id: u64,
-        tool_call_id: String,
-        call: String,
-        why: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        child: Option<String>,
-    },
-    /// The exact authority/run this view may control; never a permission
-    /// grant. Stale actions are refused rather than retargeted.
-    Control {
-        incarnation: String,
-        run: Option<u64>,
-        /// Exact log boundary preceding this control observation.
-        seen: u64,
-    },
-    /// An accepted input was not sent. Restore the complete text for editing;
-    /// this disposition is not permission to retry it automatically.
-    Returned {
-        incarnation: String,
-        sequence: u64,
-        text: String,
-    },
-    /// Another view answered or cancellation closed this pending question.
-    Resolved {
-        id: u64,
-    },
-    /// Replay no longer covers this view: discard displayed state before
-    /// the bounded authoritative snapshot that follows.
-    Reset,
-    #[serde(untagged)]
-    Record(Record),
-}
+/// What a turn reports and what a run does: the portable core's, re-exported
+/// so the worker, `--json`, and both front ends read one vocabulary.
+pub use lh_core::authority::{Event, Task};
 
 /// A call the user may be asked about.
 #[derive(Clone)]
@@ -424,16 +346,6 @@ pub fn event(kind: &Kind, incarnation: &str, run: u64) -> Option<Event> {
     })
 }
 
-/// What a run does.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "type", content = "content", rename_all = "snake_case")]
-pub enum Task {
-    /// Answer a prompt.
-    Prompt(String),
-    /// Compact with this text, else the compaction prompt.
-    Compact(Option<String>),
-}
-
 /// Run `task` in the session at `path`, named `name` if given. Every run
 /// ends with a `done` record, kept in the log once the turn began.
 pub fn run(
@@ -445,13 +357,13 @@ pub fn run(
     flag: &Flag,
     clock: &Clock,
 ) -> Result<Outcome> {
-    let started = clock.now();
+    let started = clock.moment();
     let done = |result: &Result<Outcome>| {
-        let mut done = Record::done(result, clock.since(started).as_millis() as u64);
+        let mut done = Record::done(result, clock.since_moment(started));
         if cfg.file.tracing
             && let Record::Done { at_ms, .. } = &mut done
         {
-            *at_ms = Some(clock.wall_ms());
+            *at_ms = Some(clock.wall().millis());
         }
         done
     };
@@ -914,7 +826,7 @@ impl Turn<'_, '_> {
         self.sink.live = live;
         if self.cfg.file.tracing {
             let cost = rates(self.cfg, &self.frame().model);
-            let trace = Trace::turn(self.cfg, cost, self.sink.origin.clone());
+            let trace = crate::session::turn(self.cfg, cost, self.sink.origin.clone());
             self.log(Record::Trace(trace))?;
         }
         // A process that stopped mid-batch left calls without results. Record
@@ -1563,7 +1475,7 @@ mod tests {
                 body_sha256: "0123456789abcdef".into(),
                 ..crate::session::Attempt::default()
             }),
-            Record::Trace(Trace::turn(&cfg, None, None)),
+            Record::Trace(crate::session::turn(&cfg, None, None)),
             Record::Child {
                 name: "child".into(),
                 profile: "fixture".into(),

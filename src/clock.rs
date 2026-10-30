@@ -6,6 +6,7 @@ use crate::{
     cancel::{self, Flag},
     error::Result,
 };
+use lh_core::{Moment, Wall};
 use std::{
     fs,
     path::PathBuf,
@@ -23,8 +24,21 @@ pub const VARIABLE: &str = "LH_CLOCK";
 pub const TEST_START_MS: u64 = 1_700_000_000_000;
 
 /// The system's clock, or a test clock.
-#[derive(Clone, Default)]
-pub struct Clock(Option<Arc<Test>>);
+#[derive(Clone)]
+pub struct Clock {
+    /// Where this clock's portable marks start, so a `Moment` is a number and
+    /// not an `Instant` no core type may hold.
+    origin: Instant,
+    test: Option<Arc<Test>>,
+}
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            test: None,
+        }
+    }
+}
 
 /// Stands at its start plus what its test moved it and what the program
 /// slept.
@@ -50,33 +64,67 @@ impl Clock {
     /// milliseconds in `file` grows, the program sleeps, or a test calls
     /// [`advance`](Self::advance).
     pub fn test(file: Option<PathBuf>) -> Self {
-        Self(Some(Arc::new(Test {
-            start: Instant::now(),
-            file,
-            moved: AtomicU64::new(0),
-            slept: AtomicU64::new(0),
-        })))
+        Self {
+            origin: Instant::now(),
+            test: Some(Arc::new(Test {
+                start: Instant::now(),
+                file,
+                moved: AtomicU64::new(0),
+                slept: AtomicU64::new(0),
+            })),
+        }
     }
     pub fn now(&self) -> Instant {
-        match &self.0 {
+        match &self.test {
             Some(test) => test.start + Duration::from_millis(test.elapsed_ms()),
             None => Instant::now(),
         }
+    }
+    /// This clock as the portable mark core values carry: milliseconds since
+    /// the clock began, which is zero for a test clock at its start.
+    pub fn moment(&self) -> Moment {
+        match &self.test {
+            Some(test) => Moment::from_millis(test.elapsed_ms()),
+            None => Moment::from_millis(millis(self.since(self.origin))),
+        }
+    }
+    /// The milliseconds from `moment` to now, for a mark this clock gave.
+    pub fn since_moment(&self, moment: Moment) -> u64 {
+        self.moment().since(moment)
+    }
+    /// The mark this clock had when the wall clock read `ms`: a record's own
+    /// timestamp, so a view can time a turn another process started.
+    pub fn moment_of_wall(&self, ms: u64) -> Moment {
+        let behind = self.wall_ms().saturating_sub(ms);
+        Moment::from_millis(self.moment().millis().saturating_sub(behind))
+    }
+    /// The time from `moment` to now, for what a view shows: the same count
+    /// as [`since_moment`](Self::since_moment), as a duration.
+    pub fn elapsed(&self, moment: Moment) -> Duration {
+        Duration::from_millis(self.since_moment(moment))
+    }
+    /// The mark for a time this clock gave, for state that keeps marks where
+    /// it once kept instants. `moment_at(now())` is `moment()`.
+    pub fn moment_at(&self, at: Instant) -> Moment {
+        let elapsed = match &self.test {
+            Some(test) => at.saturating_duration_since(test.start),
+            None => at.saturating_duration_since(self.origin),
+        };
+        Moment::from_millis(millis(elapsed))
+    }
+    /// The wall clock as the portable value a session header or a `done`
+    /// carries.
+    pub fn wall(&self) -> Wall {
+        Wall::from_millis(self.wall_ms())
     }
     /// The time since `then`, a time this clock gave.
     pub fn since(&self, then: Instant) -> Duration {
         self.now().saturating_duration_since(then)
     }
-    /// The time this clock counted when the wall clock read `ms`: a record's
-    /// own timestamp, so a view can time a turn another process started.
-    pub fn at(&self, ms: u64) -> Instant {
-        let behind = Duration::from_millis(self.wall_ms().saturating_sub(ms));
-        self.now().checked_sub(behind).unwrap_or_else(|| self.now())
-    }
     /// The wall time in Unix milliseconds; 0 if the system's clock is
     /// before 1970.
     pub fn wall_ms(&self) -> u64 {
-        match &self.0 {
+        match &self.test {
             Some(test) => TEST_START_MS.saturating_add(test.elapsed_ms()),
             None => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -87,7 +135,7 @@ impl Clock {
     /// A test clock moves forward by it at once.
     pub fn sleep(&self, flag: &Flag, duration: Duration) -> Result<()> {
         cancel::check(flag)?;
-        if self.0.is_some() {
+        if self.test.is_some() {
             self.advance(duration);
             return Ok(());
         }
@@ -103,7 +151,7 @@ impl Clock {
     }
     /// Moves a test clock forward by `duration`.
     pub fn advance(&self, duration: Duration) {
-        let test = self.0.as_ref().expect("a test clock");
+        let test = self.test.as_ref().expect("a test clock");
         test.slept.fetch_add(millis(duration), Ordering::Relaxed);
     }
 }

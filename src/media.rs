@@ -1,165 +1,23 @@
 //! Files a model looks at: their type and size, read from their structure
 //! alone. Nothing is decoded; converting and resizing are the shell's job.
-use crate::{base64, file, text};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+//! The values are the portable core's; reading, hashing, and storing are the
+//! host's.
+pub use lh_core::media::{FILE_LIMIT, KINDS, Kind, Media, Urls, name, names};
 
-/// Bytes of one file: the most a 512 MiB request, the largest any provider
-/// takes, can carry in base64.
-pub const FILE_LIMIT: usize = 384 * 1024 * 1024;
+use crate::file;
 
-/// A type of file lh can send.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub enum Kind {
-    #[serde(rename = "image/png")]
-    Png,
-    #[serde(rename = "image/jpeg")]
-    Jpeg,
-    #[serde(rename = "image/webp")]
-    Webp,
-    #[serde(rename = "image/gif")]
-    Gif,
-    #[serde(rename = "application/pdf")]
-    Pdf,
-}
-pub const KINDS: [Kind; 5] = [Kind::Png, Kind::Jpeg, Kind::Webp, Kind::Gif, Kind::Pdf];
-impl Kind {
-    /// Its MIME type, its name in a sentence, and its file extension.
-    fn info(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Kind::Png => ("image/png", "PNG", "png"),
-            Kind::Jpeg => ("image/jpeg", "JPEG", "jpg"),
-            Kind::Webp => ("image/webp", "WebP", "webp"),
-            Kind::Gif => ("image/gif", "GIF", "gif"),
-            Kind::Pdf => ("application/pdf", "PDF", "pdf"),
-        }
-    }
-    /// Whether it is an image, with a width and a height.
-    pub fn pixels(self) -> bool {
-        self != Kind::Pdf
-    }
-    pub fn mime(self) -> &'static str {
-        self.info().0
-    }
-    pub fn name(self) -> &'static str {
-        self.info().1
-    }
-    pub fn extension(self) -> &'static str {
-        self.info().2
-    }
-}
-/// Names in a list for a sentence: `PNG, JPEG, or WebP`.
-pub fn names(kinds: &[Kind]) -> String {
-    let names: Vec<_> = kinds.iter().map(|k| k.name()).collect();
-    match names.as_slice() {
-        [] => String::new(),
-        [one] => (*one).into(),
-        [two, last] => format!("{two} or {last}"),
-        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
-    }
-}
-
-/// Data URLs of a conversation's files, by SHA-256, each with the number of
-/// places that still send it. The last place takes the URL itself, so a
-/// request body holds each copy once.
-#[derive(Default)]
-pub struct Urls(HashMap<String, (String, usize)>);
-impl Urls {
-    /// Count one more place that sends `sha256`; false if it has no URL yet.
-    pub fn again(&mut self, sha256: &str) -> bool {
-        self.0.get_mut(sha256).map(|(_, uses)| *uses += 1).is_some()
-    }
-    pub fn insert(&mut self, sha256: String, url: String) {
-        self.0.insert(sha256, (url, 1));
-    }
-    /// The URL for one place that sends `sha256`.
-    pub fn take(&mut self, sha256: &str) -> String {
-        let (url, uses) = self.0.get_mut(sha256).expect("each place was counted");
-        *uses -= 1;
-        if *uses > 0 {
-            return url.clone();
-        }
-        self.0.remove(sha256).expect("present").0
-    }
-}
-
-/// A file in the conversation, stored once in the session directory by its
-/// hash.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Media {
-    #[serde(rename = "type")]
-    pub kind: Kind,
-    pub bytes: usize,
-    /// Zero, and left out, for a document.
-    #[serde(default, skip_serializing_if = "zero")]
-    pub width: u32,
-    #[serde(default, skip_serializing_if = "zero")]
-    pub height: u32,
-    /// Lowercase hex.
-    pub sha256: String,
-    /// The base name of a file the user attached.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-fn zero(n: &u32) -> bool {
-    *n == 0
-}
-impl Media {
-    /// Its file in the session directory.
-    pub fn file(&self) -> String {
-        format!("media-{}.{}", self.sha256, self.kind.extension())
-    }
-    /// The name a provider gets with a document: the user's, else its file's.
-    pub fn filename(&self) -> String {
-        self.name.clone().unwrap_or_else(|| self.file())
-    }
+/// `Media::store` for the host: an inherent method cannot be added to the
+/// core's `Media` from here.
+pub trait Store {
     /// Store `bytes`, the file, in a session's directory.
-    pub fn store(&self, dir: &file::Directory, bytes: &[u8]) -> crate::error::Result<()> {
+    fn store(&self, dir: &file::Directory, bytes: &[u8]) -> crate::error::Result<()>;
+}
+impl Store for Media {
+    fn store(&self, dir: &file::Directory, bytes: &[u8]) -> crate::error::Result<()> {
         file::replace_with(dir, &self.file(), &[bytes])
     }
-    /// `bytes`, its stored file, as a data URL.
-    pub fn url(&self, bytes: &[u8]) -> String {
-        format!(
-            "data:{};base64,{}",
-            self.kind.mime(),
-            base64::standard(bytes)
-        )
-    }
-    /// What it is, in a few words: `image/png 1600x900, 812 KiB`, or
-    /// `application/pdf, 40 KiB`.
-    pub fn label(&self) -> String {
-        let size = match self.bytes {
-            0..1024 => format!("{} bytes", self.bytes),
-            1024..0xa0_0000 => format!("{} KiB", self.bytes.div_ceil(1024)),
-            _ => format!("{:.1} MiB", self.bytes as f64 / (1024.0 * 1024.0)),
-        };
-        let name = self
-            .name
-            .as_ref()
-            .map(|n| format!("{n}, "))
-            .unwrap_or_default();
-        let kind = match self.kind.pixels() {
-            true => format!("{} {}x{}", self.kind.mime(), self.width, self.height),
-            false => self.kind.mime().into(),
-        };
-        format!("{name}{kind}, {size}")
-    }
-    /// Whether a record's fields could describe a stored file.
-    pub fn valid(&self) -> bool {
-        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
-        (1..=FILE_LIMIT).contains(&self.bytes)
-            && (self.width > 0 && self.height > 0) == self.kind.pixels()
-            && (self.width == 0) == (self.height == 0)
-            && self.sha256.len() == 64
-            && self.sha256.chars().all(hex)
-            && self.name.as_deref().is_none_or(name)
-    }
 }
-/// A base name fit to show on one line.
-pub fn name(name: &str) -> bool {
-    text::valid(name, 255) && !name.contains('/') && !name.chars().any(text::moves)
-}
+
 /// The lowercase hex SHA-256 of `bytes`.
 pub fn sha256(bytes: &[u8]) -> String {
     file::sha256(bytes)

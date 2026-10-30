@@ -5,14 +5,14 @@ use crate::{
     auth, base64, cancel,
     config::Config,
     conversation::{Message, Role},
-    error::{Error, Fact, Result},
+    error::{Error, Fact, PathLabel, Result},
     file::{self, Directory, Open},
     http::{Request, Response, Url},
     json,
     media::{self, FILE_LIMIT, Urls},
     text,
     usage::Speed,
-    wire::{self, Decode, ModelResult, Reasoning, Wire, anthropic, chat, responses},
+    wire::{self, Decode, ModelResult, Native, Reasoning, Wire, anthropic, chat, responses},
 };
 use std::{
     io::{BufReader, Read},
@@ -62,7 +62,7 @@ impl Turn<'_, '_> {
         loop {
             cancel::check(self.flag)?;
             self.emit(Event::Requested)?;
-            let started = self.client.clock().now();
+            let started = self.client.clock().moment();
             let Exchange {
                 result,
                 content,
@@ -107,7 +107,7 @@ impl Turn<'_, '_> {
                 detail,
                 at,
                 bytes,
-                ms: self.client.clock().since(started).as_millis() as u64,
+                ms: self.client.clock().since_moment(started),
                 retry_ms: delay.map(|d| d.as_millis() as u64),
                 output_ms,
                 answer_ms,

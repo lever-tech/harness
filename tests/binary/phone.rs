@@ -187,16 +187,23 @@ impl Server {
     }
     fn landing(&self) -> String {
         let response = self.get("/");
-        assert_eq!(response.status(), 303);
-        let page = header(&response.head, "location").unwrap().to_owned();
-        assert!(page.starts_with("/s/") && page.ends_with('/'), "{page}");
-        page
+        assert_eq!(response.status(), 200);
+        let body = String::from_utf8(response.body).unwrap();
+        let id = body
+            .split_once("name=\"lh-session\" content=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        assert!(!id.is_empty());
+        format!("/s/{id}/")
     }
     fn events(&self, page: &str) -> Wire {
         let mut wire = Wire::request(
             &self.socket,
             "GET",
-            &format!("{page}events"),
+            &format!("{page}view"),
             None,
             Some(HOST),
             Some(ORIGIN),
@@ -488,11 +495,10 @@ impl Wire {
     fn done(&mut self) {
         loop {
             let event = self.event();
-            // Record events use the session record directly (untagged),
-            // exactly as the terminal JSON stream does.
-            if event["type"] == "done" {
-                assert_eq!(event["outcome"], "completed", "{event}");
-                assert!(event["error"].is_null(), "{event}");
+            // The portable wire wraps a log record in `recorded`.
+            if event["type"] == "recorded" && event["record"]["type"] == "done" {
+                assert_eq!(event["record"]["outcome"], "completed", "{event}");
+                assert!(event["record"]["error"].is_null(), "{event}");
                 return;
             }
         }
@@ -765,8 +771,13 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
     // private peer still needs the exact public Host; a wrong Origin is
     // rejected even for GET rather than treated like an omitted one.
     let landing = server.request("GET", "/", None, Some(HOST), None, None);
-    assert_eq!(landing.status(), 303);
-    assert_eq!(header(&landing.head, "location"), Some(page.as_str()));
+    assert_eq!(landing.status(), 200);
+    let landing_body = String::from_utf8(landing.body).unwrap();
+    assert!(landing_body.contains("/boot.mjs"), "{landing_body}");
+    assert!(
+        landing_body.contains(&format!("content=\"{}\"", &page[3..page.len() - 1])),
+        "{landing_body}"
+    );
     assert_eq!(
         server
             .request("GET", &page, None, Some(HOST), None, None)

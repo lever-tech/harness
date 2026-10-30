@@ -30,7 +30,7 @@ use std::{
 };
 
 pub(super) enum Message {
-    Event(Line),
+    Event(Seen),
     Approval(Question),
     Resolved(u64, u64),
     Resync,
@@ -365,11 +365,11 @@ struct Live {
 }
 /// One thing the view shows: a record the log holds, or an event a turn wrote
 /// to its live file, each at the log length it stood at.
-pub(super) struct Line {
+pub(super) struct Seen {
     pub log_end: Option<u64>,
     pub event: Event,
 }
-impl Line {
+impl Seen {
     /// Records at the cutoff are already shown; transient events at equality
     /// belong to the live reply after that record. Check when applying, not
     /// while reading: the view may have reread its log in the meantime.
@@ -502,7 +502,7 @@ impl Files {
         for (_, content) in status.warnings {
             post(
                 sender,
-                Message::Event(Line {
+                Message::Event(Seen {
                     log_end: None,
                     event: Event::Warning { content },
                 }),
@@ -558,7 +558,7 @@ fn stream(
             if let Some(event) = crate::turn::event(&line.kind, incarnation, live.run) {
                 post(
                     sender,
-                    Message::Event(Line {
+                    Message::Event(Seen {
                         log_end: Some(line.at),
                         event,
                     }),
@@ -608,7 +608,7 @@ fn records(
             for (end, record) in appended.records {
                 post(
                     sender,
-                    Message::Event(Line {
+                    Message::Event(Seen {
                         log_end: Some(end),
                         event: Event::Record(record),
                     }),
@@ -694,7 +694,12 @@ mod tests {
             panic!("missing question");
         };
         let now = Instant::now();
-        let mut state = State::new(super::super::state::Meta::default(), Clock::test(None));
+        let clock = Clock::test(None);
+        let mut state = State::new(
+            super::super::state::Meta::default(),
+            super::super::state::Host::default(),
+            clock,
+        );
         state.ask_display(question, now);
         assert!(matches!(
             state.answer(

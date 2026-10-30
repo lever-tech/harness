@@ -11,7 +11,7 @@ use crate::{
     executor::{self, Input, Run, ShellCall, Variables},
     file::Open,
     mcp::{self, Failure, Launch},
-    media::{self, Media},
+    media::{self, Media, Store},
     policy::{self, Action, Approval, Rules, Verdict},
     session::{McpRecord, PolicyRecord, Record},
 };

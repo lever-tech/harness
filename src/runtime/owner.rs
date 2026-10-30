@@ -3,7 +3,7 @@
 #[cfg(test)]
 use super::Update;
 use super::{
-    Admission, Diagnostic, Failure, Finished, Launch, Question, Receipt, Returned, Status,
+    Admission, Failure, Finished, Launch, Question, Receipt, Returned, Status,
     reaper::Reaper,
     registry::{Charge, Link, Parent, QuestionBudget, Registry},
 };
@@ -852,7 +852,7 @@ impl Session {
                     request,
                     child,
                     why,
-                } => state.question(Question::new(question, id, &request, child, why)),
+                } => state.question(super::question(question, id, &request, child, why)),
                 Notice::Resolved { id } => {
                     if let Some(pending) = state.questions.remove(&id) {
                         state.question_bytes -= pending.bytes;
@@ -955,7 +955,7 @@ impl Session {
             let diagnostic = if failed {
                 None
             } else {
-                result.as_ref().err().map(Diagnostic::new)
+                result.as_ref().err().map(crate::runtime::diagnostic)
             };
             let (outcome, error) = match result {
                 Ok(outcome) => (Some(outcome), None),
@@ -1487,7 +1487,7 @@ mod tests {
     struct Completion {
         recorded: bool,
         done: Option<Record>,
-        diagnostic: Option<Diagnostic>,
+        diagnostic: Option<crate::runtime::Diagnostic>,
         outcome: Option<Outcome>,
         error: Option<String>,
         seen: Option<u64>,
@@ -3474,12 +3474,13 @@ mod tests {
         assert!(diagnostic.files.is_none());
         assert!(!format!("{failed:?}").contains("found: 0"));
         assert_eq!(failed.log_end, admission.log_end);
-        let expected = session::Failure::of::<Outcome>(&Err(Error::new("UnsupportedVersion")
-            .with(crate::error::Fact::Detail("found", "0".into()))
-            .with(crate::error::Fact::Detail(
-                "expected",
-                session::VERSION.to_string(),
-            ))));
+        let expected =
+            crate::record::Failure::of::<Outcome>(&Err(Error::new("UnsupportedVersion")
+                .with(crate::error::Fact::Detail("found", "0".into()))
+                .with(crate::error::Fact::Detail(
+                    "expected",
+                    session::VERSION.to_string(),
+                ))));
         let Some(Record::Done {
             error, detail, at, ..
         }) = &failed.done

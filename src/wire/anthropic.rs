@@ -2,7 +2,7 @@
 //! back verbatim, thinking only while the history before it is unchanged.
 use super::{
     CacheTtl, Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Wire, append,
-    bounded,
+    bounded, thinking,
 };
 use crate::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
@@ -244,12 +244,6 @@ fn index(value: &Value) -> Result<usize> {
     super::index(value, "index")
 }
 
-fn thinking(block: &Value) -> bool {
-    matches!(
-        block["type"].as_str(),
-        Some("thinking" | "redacted_thinking")
-    )
-}
 /// Whether a thinking block can go back: with its text and signature, or
 /// its redacted data.
 fn whole(block: &Value) -> bool {
@@ -505,13 +499,6 @@ pub fn summary(replay: &Replay) -> Option<String> {
     }
     found.then(|| parts.join("\n\n"))
 }
-/// The state of an edited reply: its leading thinking, which still came
-/// after the same prefix, or none.
-pub fn edited(replay: &Replay) -> Option<Replay> {
-    let output = (replay.output.iter()).take_while(|block| thinking(block));
-    super::kept(replay, output.cloned().collect(), replay.prefix.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,7 +814,9 @@ mod tests {
         let mut history = vec![user];
         let reply = decoded(&calling()).unwrap().message;
         let mut reply = after(&history, reply);
-        let state = edited(reply.provider_state.as_ref().unwrap()).unwrap();
+        let state = Wire::AnthropicMessages
+            .edited(reply.provider_state.as_ref().unwrap())
+            .unwrap();
         assert_eq!(state.output.len(), 2);
         assert_eq!(state.prefix, reply.provider_state.as_ref().unwrap().prefix);
         reply.provider_state = Some(state);
@@ -845,7 +834,7 @@ mod tests {
             Wire::AnthropicMessages,
             vec![json!({"type":"text","text":"x"})],
         );
-        assert!(edited(&text).is_none());
+        assert!(Wire::AnthropicMessages.edited(&text).is_none());
     }
     #[test]
     fn empty_assistant_projections_are_omitted_without_empty_result_batches() {
@@ -887,7 +876,8 @@ mod tests {
     fn thinking_only_projection_is_kept_until_its_prefix_changes() {
         let mut history = vec![Message::text(Role::User, "list".into())];
         let mut reply = after(&history, decoded(&calling()).unwrap().message);
-        reply.provider_state = edited(reply.provider_state.as_ref().unwrap());
+        reply.provider_state =
+            Wire::AnthropicMessages.edited(reply.provider_state.as_ref().unwrap());
         reply.content = Some(String::new());
         reply.tool_calls.clear();
         history.push(reply);

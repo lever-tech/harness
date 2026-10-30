@@ -4,6 +4,8 @@ default("check")
 local cargo = bin("cargo")
 local nix = bin("nix")
 local node = bin("node")
+local target = os.getenv("CARGO_TARGET_DIR") or ((os.getenv("PWD") or ".") .. "/target")
+local wasm = target .. "/wasm32-unknown-unknown/wasm/lh_wasm.wasm"
 
 -- Every gate step runs inside a wall window, and a step over its window fails
 -- naming itself. `scripts/budget` measures it, so a test that waits on real
@@ -30,11 +32,33 @@ task("test", seq(
   cargo("test", "--offline", "--locked", "--no-run"),
   step(30, "cargo", "test", "--offline", "--locked")
 ))
-task("test-client", step(5, "node", "--test", "src/serve/client.test.cjs"))
-task("check", needs("fmt-check", "clippy", "test", "test-client"))
+task("test-client", step(20, "sh", "-c", "node --test web/render.test.mjs web/app.test.mjs web/page.test.mjs"))
+task("test-core", step(10, "cargo", "test", "--offline", "--locked", "-p", "lh-core"))
+task("wasm-core", step(30, "cargo", "check", "--offline", "--locked", "-p", "lh-core", "--target", "wasm32-unknown-unknown"))
+task("core-lint", step(10, "node", "scripts/core-lint.mjs", "crates/lh-core/src"))
+-- The page's source guard: no HTML parsing, no eval, no page-side command
+-- list, and a contrast table the sheet keeps.
+task("web-lint", step(10, "node", "scripts/web-lint.mjs", "web"))
+task("check", needs("fmt-check", "clippy", "test", "test-core", "test-client", "core-lint", "web-lint"))
 
 -- Slow checks. Run one only when you believe the task is finished and it is
 -- your last step, or when the user asks: they are not part of `mk check`.
+-- WebAssembly is additive: its build and tests stay out of `mk check`, and
+-- the source lint remains in the fast gate.
+task("wasm", seq(
+  cargo("build", "--offline", "--locked", "-p", "lh-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm"),
+  step(5, "sh", "-c", "cp " .. wasm .. " web/lh.wasm")
+))
+-- The page's own tests need the core compiled for the browser: an
+-- explicit file list, because `web/lh.test.mjs` reads `LH_WASM`.
+task("wasm-test", seq(
+  cargo("build", "--offline", "--locked", "-p", "lh-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm"),
+  step(40, "env", "LH_WASM=" .. wasm, "node", "--test", "web/lh.test.mjs", "web/app.test.mjs", "web/render.test.mjs")
+))
+task("wasm-size", seq(
+  cargo("build", "--offline", "--locked", "-p", "lh-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm"),
+  step(10, "node", "scripts/wasm-size.mjs", wasm)
+))
 task("test-release", cargo("test", "--offline", "--locked", "--release"))
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.

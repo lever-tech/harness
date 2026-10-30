@@ -17,11 +17,16 @@ use crate::{
     policy::Approval,
     runtime::{Client, Failure, Question, Receipt, Returned},
     session::{self, Entry, Record, Settings},
-    turn::{self, Event, Task},
+    turn::{self, Task},
     ui::command::{self, Command},
     wire::Effort,
 };
 use http::Stream;
+use lh_core::{
+    event::{AuthorityEvent, Cursor as WireCursor, Snapshot},
+    live::Kind as LiveLine,
+    wire::{Failed, Recorded, RecordedSettings, redact},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -49,8 +54,66 @@ const STREAM_WAIT: Duration = Duration::from_millis(40);
 /// How many such waits pass with nothing to say before the stream says it is
 /// there, so nothing in between takes it for gone.
 const STREAM_PING: usize = 25;
-/// The client: one file, no build step, served as it is.
-const CLIENT: &str = include_str!("serve/client.html");
+/// `/`: the capability hop. It carries only the session id, and the script
+/// moves the fragment capability to the session page, which strips it there.
+const BOOT: &str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="lh-session" content="@SESSION@">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lh</title>
+<body>
+<p>opening the session…</p>
+<script type="module" src="/boot.mjs"></script>
+</body>
+</html>
+"#;
+/// The page the portable core runs in, at `/s/ID/` and `/s/ID/app.html`: no
+/// inline script and no inline style, so its policy admits only this origin's
+/// files.
+const APP_PAGE: &str = "app.html";
+const APP: &str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="lh-access" content="capability">
+<meta name="lh-program" content="@PROGRAM@">
+<meta name="lh-title" content="@TITLE@">
+<meta name="lh-version" content="@VERSION@">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>lh</title>
+<link rel="stylesheet" href="/lh.css">
+<body>
+<div id="lh"></div>
+<noscript>this page needs JavaScript: the session is a document the browser draws.</noscript>
+<script type="module" src="/app.mjs"></script>
+</body>
+</html>
+"#;
+/// The meta a page reads to know how it is authorized: a local listener hands
+/// the tab a capability, and a proxy leaves authorization to itself.
+const ACCESS_META_CAPABILITY: &str = "name=\"lh-access\" content=\"capability\"";
+const ACCESS_META_PROXY: &str = "name=\"lh-access\" content=\"proxy\"";
+/// The browser bundle: the page's controller and the modules it imports, at
+/// the origin root so every session's page loads one copy.
+const APP_JS: &str = include_str!("../web/app.mjs");
+/// The transcript's painter: logical rows in, elements out.
+const DOCUMENT_JS: &str = include_str!("../web/document.mjs");
+/// The composer: one textarea, one diff, one edit.
+const COMPOSER_JS: &str = include_str!("../web/composer.mjs");
+/// `/`: the capability hop from the startup link to the session's page.
+const BOOT_JS: &str = include_str!("../web/boot.mjs");
+const TRANSPORT_JS: &str = include_str!("../web/transport.mjs");
+/// The browser bundle: the C ABI wrapper, the renderer an embedding host
+/// names, and one stylesheet for the page.
+const LH_JS: &str = include_str!("../web/lh.mjs");
+const RENDER_JS: &str = include_str!("../web/render.mjs");
+const RENDER_CSS: &str = include_str!("../web/render.css");
+const LH_CSS: &str = include_str!("../web/lh.css");
+/// The WebAssembly client this build embeds: `build.rs` copies the artifact
+/// `LH_WASM` names, and writes an empty file when no build of the core ran.
+const WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lh.wasm"));
+/// What `/lh.wasm` says when this build carries no client.
+const WASM_ABSENT: &str = "this build of lh serves no WebAssembly client: rebuild with LH_WASM set to a lh-wasm artifact\n";
 
 /// What one `/` command does here, and whether the client must read the
 /// session again.
@@ -423,10 +486,7 @@ fn selected(path: &str) -> Result<(&str, &str)> {
     let last = rest.rsplit_once('/').ok_or(Error::new("NotFound"))?;
     let (id, action) = if let Some(id) = rest.strip_suffix('/') {
         (id, "")
-    } else if matches!(
-        last.1,
-        "events" | "sessions" | "prompt" | "answer" | "cancel"
-    ) {
+    } else if matches!(last.1, "sessions" | "prompt" | "answer" | "cancel") {
         last
     } else if let Some((id, _)) = rest
         .rsplit_once("/artifact/")
@@ -487,6 +547,9 @@ struct View {
     /// Runtime-owned until the client that received the frame acknowledges
     /// it; then the authority may forget the text.
     returned: BTreeMap<u64, Returned>,
+    /// Inputs the authority accepted and has not started: what `/view` reads
+    /// as a status, so a page shows what waits without polling.
+    queued: Vec<Receipt>,
     run: Option<u64>,
     busy: bool,
     /// The run that ended last and what it reported, when the log holds no
@@ -528,6 +591,7 @@ impl View {
             streams: 0,
             skipped: 0,
             returned: BTreeMap::new(),
+            queued: Vec::new(),
             run: None,
             busy: false,
             failure: None,
@@ -565,6 +629,7 @@ impl View {
         // Drop without ACK: the runtime re-orphans anything not delivered.
         self.client = None;
         self.returned.clear();
+        self.queued.clear();
     }
     /// A client took every returned input through `sequence`: the authority
     /// may forget the text. Only a written frame acknowledges: a link that
@@ -691,7 +756,7 @@ impl View {
     /// profile, and effort. One this server cannot take is noted, and its own
     /// kept, but not recorded: the user did not change it here.
     fn take_settings(&mut self, settings: Settings) {
-        if self.settled.as_ref() == Some(&settings) {
+        if !settings.differs(self.settled.as_ref()) {
             return;
         }
         self.launcher.clone_from(&settings.environment);
@@ -814,6 +879,9 @@ impl View {
         // The whole pending set every time: a client that joined late reads
         // what waits, and one that answered elsewhere reads the removal.
         let (_, _) = Question::replace(&mut self.pending, status.questions);
+        // The whole waiting set every time, as the pending questions are:
+        // a status is what the authority holds now, not a delta.
+        self.queued = status.queued;
         for returned in status.returned {
             self.returned.insert(returned.sequence, returned);
         }
@@ -863,7 +931,7 @@ impl View {
     /// keeps them for its first turn.
     fn settle(&mut self) -> Result<()> {
         let settings = self.settings();
-        if self.settled.as_ref() == Some(&settings) {
+        if !settings.differs(self.settled.as_ref()) {
             return Ok(());
         }
         if self.busy {
@@ -1092,13 +1160,97 @@ impl Access {
     }
 }
 
-/// Only static shells are public. A header-bearing root request is the
-/// authenticated bootstrap, not a second login endpoint. No view lookup,
-/// body decoding, or cache admission precedes this default-protected gate.
+/// Only static shells and the bundle their pages load are public. A
+/// header-bearing root request is the authenticated bootstrap, not a second
+/// login endpoint. No view lookup, body decoding, or cache admission precedes
+/// this default-protected gate.
 fn public_page(request: &http::Request) -> bool {
     request.method == "GET"
         && (request.path() == "/"
-            || selected(request.path()).is_ok_and(|(_, action)| action.is_empty()))
+            || is_asset(request.path())
+            || selected(request.path())
+                .is_ok_and(|(_, action)| action.is_empty() || action == APP_PAGE))
+}
+/// The colours a page starts from: only RGB crosses, since a palette index
+/// belongs to the terminal that draws it. `NO_COLOR` takes them all away.
+fn page_colors(cfg: &Config) -> Option<crate::ui::Colors> {
+    if crate::ui::ColorEnv::from_env().plain() {
+        return None;
+    }
+    let colors = &cfg.file.colors;
+    let rgb = |color: crate::config::Color| match color {
+        crate::config::Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+        _ => None,
+    };
+    let seed = cfg.name.clone();
+    let colors = crate::ui::Colors {
+        accent: rgb(colors.accent.pick(&seed)),
+        foreground: rgb(colors.foreground),
+        secondary: rgb(colors.secondary),
+        background: rgb(colors.background),
+    };
+    (colors != crate::ui::Colors::default()).then_some(colors)
+}
+
+/// Whether a path is one of the bundle's files: the page's controller, the
+/// modules it imports, the WASM core, and the stylesheet, at the origin root
+/// and never under a session.
+fn is_asset(path: &str) -> bool {
+    matches!(
+        path,
+        "/app.mjs"
+            | "/document.mjs"
+            | "/composer.mjs"
+            | "/boot.mjs"
+            | "/transport.mjs"
+            | "/lh.mjs"
+            | "/lh.wasm"
+            | "/lh.css"
+            | "/render.mjs"
+            | "/render.css"
+    )
+}
+/// The WASM client this build embeds, or `None` when it was built without
+/// one: `mk check` never builds it, and `/lh.wasm` then says so.
+fn wasm_asset() -> Option<&'static [u8]> {
+    (!WASM.is_empty()).then_some(WASM)
+}
+/// `GET /app.mjs`, `/lh.mjs`, `/render.mjs`, `/lh.wasm`, `/lh.css`: the
+/// bundle, as it ships. Only the files named here may be read, and never as a
+/// session action.
+fn asset_of(stream: &mut Stream, path: &str) -> Result<()> {
+    match path {
+        "/app.mjs" => http::asset(stream, "text/javascript; charset=utf-8", APP_JS.as_bytes()),
+        "/transport.mjs" => http::asset(
+            stream,
+            "text/javascript; charset=utf-8",
+            TRANSPORT_JS.as_bytes(),
+        ),
+        "/document.mjs" => http::asset(
+            stream,
+            "text/javascript; charset=utf-8",
+            DOCUMENT_JS.as_bytes(),
+        ),
+        "/composer.mjs" => http::asset(
+            stream,
+            "text/javascript; charset=utf-8",
+            COMPOSER_JS.as_bytes(),
+        ),
+        "/boot.mjs" => http::asset(stream, "text/javascript; charset=utf-8", BOOT_JS.as_bytes()),
+        "/lh.mjs" => http::asset(stream, "text/javascript; charset=utf-8", LH_JS.as_bytes()),
+        "/render.mjs" => http::asset(
+            stream,
+            "text/javascript; charset=utf-8",
+            RENDER_JS.as_bytes(),
+        ),
+        "/lh.css" => http::asset(stream, "text/css; charset=utf-8", LH_CSS.as_bytes()),
+        "/render.css" => http::asset(stream, "text/css; charset=utf-8", RENDER_CSS.as_bytes()),
+        "/lh.wasm" => match wasm_asset() {
+            Some(wasm) => http::asset(stream, "application/wasm", wasm),
+            None => http::missing_asset(stream, WASM_ABSENT),
+        },
+        _ => Err(Error::new("NotFound")),
+    }
 }
 fn authorize(access: &Access, request: &http::Request) -> Result<()> {
     guard_authority(access, request)?;
@@ -1114,21 +1266,6 @@ fn authorize(access: &Access, request: &http::Request) -> Result<()> {
         }
     }
     content_type(request)
-}
-fn client(stream: &mut Stream, access: &Access) -> Result<()> {
-    let script = CLIENT
-        .split_once("<script>")
-        .and_then(|(_, rest)| rest.split_once("</script>"))
-        .expect("the static client has one inline script")
-        .0;
-    let html = match access {
-        Access::Local { .. } => CLIENT.to_owned(),
-        Access::Proxy { .. } => CLIENT.replace(
-            "name=\"lh-access\" content=\"capability\"",
-            "name=\"lh-access\" content=\"proxy\"",
-        ),
-    };
-    http::html(stream, &html, script)
 }
 
 /// Navigation omits Origin, but every supplied Origin is exact on every
@@ -1318,22 +1455,38 @@ fn route(
         let (method, path) = (request.method.as_str(), request.path());
         match (method, path) {
             ("GET", "/") => {
-                return match access {
-                    Access::Proxy { .. } => http::redirect(&mut stream, &server.landing()?),
-                    Access::Local { .. } if request.header("authorization").is_some() => {
-                        http::json(&mut stream, 200, &json!({"navigate": server.landing()?}))
-                    }
-                    Access::Local { .. } => client(&mut stream, access),
-                };
+                let landing = server.landing()?;
+                if matches!(access, Access::Local { .. })
+                    && request.header("authorization").is_some()
+                {
+                    return http::json(&mut stream, 200, &json!({"navigate": landing}));
+                }
+                let (id, _) = selected(&landing)?;
+                let page = BOOT.replace("@SESSION@", id);
+                return http::app(&mut stream, &page);
             }
             ("GET", "/commands") => return commands(&mut stream),
             (_, "/" | "/commands") => return Err(Error::new("MethodNotAllowed")),
+            ("GET", asset) if is_asset(asset) => return asset_of(&mut stream, asset),
+            (_, asset) if is_asset(asset) => return Err(Error::new("MethodNotAllowed")),
             _ => {}
         }
         let (id, action) = selected(path)?;
-        if method == "GET" && action.is_empty() {
-            return client(&mut stream, access);
+        if method == "GET" && (action == APP_PAGE || action.is_empty()) {
+            // The page says how this origin authorizes it; the rest is static.
+            let page = match access {
+                Access::Local { .. } => APP.to_owned(),
+                Access::Proxy { .. } => APP.replace(ACCESS_META_CAPABILITY, ACCESS_META_PROXY),
+            };
+            // The shell is the same bytes for every id: a session's own facts
+            // arrive, authenticated, with the first state packet.
+            let page = page
+                .replace("@PROGRAM@", crate::NAME)
+                .replace("@TITLE@", crate::TITLE)
+                .replace("@VERSION@", crate::VERSION);
+            return http::app(&mut stream, &page);
         }
+
         // Parse every mutation before cache admission/eviction or runtime
         // attachment. Missing or malformed exact targets have no effects.
         match (method, action) {
@@ -1355,14 +1508,14 @@ fn route(
                 let view = server.view(id)?;
                 cancel(&view, target, &mut stream)
             }
-            (_, "" | "events" | "sessions") if method != "GET" => {
+            (_, "" | "app.html" | "view" | "sessions") if method != "GET" => {
                 Err(Error::new("MethodNotAllowed"))
             }
             (_, "prompt" | "answer" | "cancel") => Err(Error::new("MethodNotAllowed")),
             _ => {
                 let view = server.view(id)?;
                 match (method, action) {
-                    ("GET", "events") => events(&view, &request, &mut stream),
+                    ("GET", "view") => view_stream(&view, &request, &mut stream),
                     ("GET", "sessions") => sessions(&view, &mut stream),
                     ("GET", name) if name.starts_with("artifact/") => {
                         artifact(&view, &name["artifact/".len()..], &mut stream)
@@ -1381,9 +1534,9 @@ fn route(
         ),
     }
 }
-/// `GET /events`: the events after `from`, then the ones that come. The
-/// stream ends with the connection; a client that reconnects sends the id of
-/// the last event it read.
+/// `GET /view`: the events after `from`, then the ones that
+/// come. The stream ends with the connection; a client that reconnects sends
+/// the id of the last event it read.
 /// Where one browser connection has read the session: the runtime that wrote
 /// it, the log's length, and how far into the live file of the run it read.
 /// It is the stream's id and the `?from=` a reconnecting page sends back, and
@@ -1440,10 +1593,65 @@ impl Cursor {
         )
     }
 }
+/// One thing a reading sends, before it is written in a dialect. `resume` is
+/// the place a client resumes at after this frame, and `None` for a bounded
+/// frame, which a client re-reads from the place it already had.
+struct Piece {
+    resume: Option<Cursor>,
+    body: Body,
+}
+/// What one piece says, in the vocabulary both wires share: a record, a live
+/// line, and the few things no file of the session holds.
+enum Body {
+    /// The bounded state a client starts from. A fresh connection is told
+    /// what it is attached to; a stale one is told to replace what it showed.
+    Start { reset: bool, snapshot: Snapshot },
+    /// One log record, at the log offset it ends at.
+    Record { at: u64, record: Record },
+    /// One live line of the run writing it, at the log offset it stands after.
+    Live {
+        incarnation: String,
+        run: u64,
+        at: u64,
+        kind: LiveLine,
+    },
+    /// What `/name`, `/profile`, or `/effort` now say.
+    Settings(Settings),
+    /// A call waits for the user's answer.
+    Approval {
+        incarnation: String,
+        run: u64,
+        question: Question,
+    },
+    /// Another view answered, or cancellation closed this question.
+    Resolved {
+        incarnation: String,
+        run: u64,
+        id: u64,
+    },
+    /// An accepted input was not sent.
+    Returned {
+        incarnation: String,
+        sequence: u64,
+        text: String,
+    },
+    /// The authority and run this view may control, never a permission grant.
+    Control {
+        incarnation: String,
+        run: Option<u64>,
+        seen: u64,
+    },
+    /// One ephemeral line, which no file holds and a reset clears.
+    Notice {
+        seq: u64,
+        level: crate::authority::Level,
+        text: String,
+    },
+}
 /// One SSE frame: the event, and the cursor that resumes after it. A frame
 /// without one is part of a snapshot: a client that breaks off inside one
 /// reconnects at the cursor it had and reads the session again.
-fn frame(id: Option<&str>, event: &Event) -> Result<Vec<u8>> {
+fn frame(id: Option<&str>, event: &impl serde::Serialize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if let Some(id) = id {
         bytes.extend_from_slice(format!("id: {id}\n").as_bytes());
@@ -1471,7 +1679,7 @@ impl Drop for Pinned {
         view.streams = view.streams.saturating_sub(1);
     }
 }
-/// The log's records through `end`, or to its end, each frame carrying the
+/// The log's records through `end`, or to its end, each piece carrying the
 /// cursor that resumes after it. `None` when the log no longer goes on from
 /// what this client read.
 fn records(
@@ -1479,7 +1687,7 @@ fn records(
     end: Option<u64>,
     cursor: &mut Cursor,
     seen: &mut Option<u64>,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<Piece>,
 ) -> Result<Option<Option<Settings>>> {
     let appended = match end {
         // The records before a line are the ones already read.
@@ -1493,7 +1701,10 @@ fn records(
     for (end, record) in appended.records {
         cursor.log = end;
         *seen = Some(seen.unwrap_or(0).max(end));
-        out.push(frame(Some(&cursor.id()), &Event::Record(record))?);
+        out.push(Piece {
+            resume: Some(cursor.clone()),
+            body: Body::Record { at: end, record },
+        });
     }
     Ok(Some(appended.settings))
 }
@@ -1511,13 +1722,15 @@ struct Reading {
     said: u64,
     returned: u64,
     control: Option<(String, Option<u64>)>,
-    /// The run whose failure this connection has been told about.
-    failed: Option<u64>,
     /// The run whose live file this connection read to its end.
     ended: Option<u64>,
     /// Inputs whose frame was built, and the one whose write is confirmed.
     ack: Option<u64>,
     done: Option<u64>,
+    /// Whether this connection has been told what it is attached to. A
+    /// session that has not begun keeps no log to read, so a fresh view is
+    /// sent once, and not again at every look.
+    started: bool,
 }
 impl Reading {
     fn new(cursor: Cursor) -> Self {
@@ -1531,10 +1744,10 @@ impl Reading {
             said: 0,
             returned: 0,
             control: None,
-            failed: None,
             ended: None,
             ack: None,
             done: None,
+            started: false,
         }
     }
     /// The frames just built reached the client: the inputs they carried may
@@ -1546,11 +1759,187 @@ impl Reading {
     }
 }
 impl View {
+    /// The session's facts as this server resolved them: what a page's banner
+    /// and its colour tokens read. It follows the snapshot, and says the same
+    /// thing on every connection.
+    fn facts(&self) -> AuthorityEvent {
+        let mut head = vec![self.cfg.name.clone()];
+        if let Some(effort) = self
+            .cfg
+            .profile
+            .reasoning_effort
+            .filter(|effort| *effort != crate::wire::Effort::Default)
+        {
+            head.push(effort.label().into());
+        }
+        if self.cfg.auto {
+            head.push("auto".into());
+        }
+        let environment = self
+            .launcher
+            .as_ref()
+            .map(|argv| {
+                (argv.words().iter())
+                    .map(|word| crate::text::shell_word(word))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        AuthorityEvent::Meta {
+            facts: crate::ui::MetaFacts {
+                name: self.name.clone(),
+                head: head.join(" "),
+                compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
+                http: self.cfg.file.allow_http,
+                described: self.cfg.file.command_descriptions,
+                notify: self.cfg.file.notify,
+                id: session::id(&self.sessions, &self.path),
+                environment,
+                auto: self.cfg.auto,
+                colors: page_colors(&self.cfg),
+            },
+            auto: self.cfg.auto,
+        }
+    }
+    /// What one browser connection reads next, written in the authority's
+    /// wire. A frame and a trace carry what no view may see.
+    fn frames(&mut self, reading: &mut Reading) -> Result<Vec<Vec<u8>>> {
+        let pieces = self.reading(reading)?;
+        self.encode(&pieces)
+    }
+    /// One batch, written: each piece as the authority says it, and what the
+    /// authority holds right now after it.
+    fn encode(&self, pieces: &[Piece]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for piece in pieces {
+            let id = piece.resume.as_ref().map(Cursor::id);
+            let id = id.as_deref();
+            let event = match &piece.body {
+                Body::Start { reset, snapshot } => {
+                    if *reset {
+                        Some(frame(
+                            None,
+                            &AuthorityEvent::Reset {
+                                snapshot: snapshot.clone(),
+                            },
+                        )?)
+                    } else {
+                        Some(frame(None, &AuthorityEvent::Snapshot(snapshot.clone()))?)
+                    }
+                }
+                Body::Record { at, record } => match Recorded::from_record(record) {
+                    Some(record) => Some(frame(id, &AuthorityEvent::Recorded { at: *at, record })?),
+                    None => None,
+                },
+                Body::Live {
+                    incarnation,
+                    run,
+                    at,
+                    kind,
+                } => Some(frame(id, &live_event(incarnation, *run, *at, kind))?),
+                Body::Settings(settings) => Some(frame(
+                    None,
+                    &AuthorityEvent::Settings(RecordedSettings::from(settings)),
+                )?),
+                Body::Approval {
+                    incarnation,
+                    run,
+                    question,
+                } => Some(frame(
+                    None,
+                    &AuthorityEvent::Approval {
+                        incarnation: incarnation.clone(),
+                        run: *run,
+                        id: question.id,
+                        tool_call_id: question.tool_call_id.clone(),
+                        call: question.call.clone(),
+                        why: question.why.clone(),
+                        child: question.child.clone(),
+                    },
+                )?),
+                Body::Resolved {
+                    incarnation,
+                    run,
+                    id: question,
+                } => Some(frame(
+                    None,
+                    &AuthorityEvent::Resolved {
+                        incarnation: incarnation.clone(),
+                        run: *run,
+                        id: *question,
+                    },
+                )?),
+                Body::Returned {
+                    incarnation,
+                    sequence,
+                    text,
+                } => Some(frame(
+                    None,
+                    &AuthorityEvent::Returned {
+                        incarnation: incarnation.clone(),
+                        sequence: *sequence,
+                        text: text.clone(),
+                    },
+                )?),
+                Body::Control {
+                    incarnation,
+                    run,
+                    seen,
+                } => Some(frame(
+                    id,
+                    &AuthorityEvent::Control {
+                        incarnation: incarnation.clone(),
+                        run: *run,
+                        seen: *seen,
+                    },
+                )?),
+                Body::Notice { seq, level, text } => Some(frame(
+                    None,
+                    &AuthorityEvent::Notice(crate::authority::Notice {
+                        seq: *seq,
+                        level: *level,
+                        text: text.clone(),
+                    }),
+                )?),
+            };
+            if let Some(bytes) = event {
+                out.push(bytes);
+                // A page reads the session's facts right after the snapshot:
+                // the banner's words, and the colours it starts from.
+                if matches!(&piece.body, Body::Start { .. }) {
+                    out.push(frame(None, &self.facts())?);
+                }
+            }
+        }
+        // What the authority holds after the batch: a page shows what waits,
+        // what came back, and how the last run ended without reading again.
+        if !out.is_empty() {
+            out.push(frame(None, &self.status())?);
+        }
+        Ok(out)
+    }
+    /// What the authority holds right now, as one status.
+    fn status(&self) -> AuthorityEvent {
+        AuthorityEvent::Status {
+            run: self.run,
+            busy: self.busy,
+            failure: self.failure.as_ref().map(Failed::of),
+            warnings: (self.warnings.iter())
+                .map(|(seq, text)| crate::authority::Notice {
+                    seq: *seq,
+                    level: crate::authority::Level::Warning,
+                    text: text.clone(),
+                })
+                .collect(),
+            queued: self.queued.clone(),
+            returned: self.returned.values().cloned().collect(),
+        }
+    }
     /// What one browser connection reads next: the session again from its
     /// bounded tail, or the records and live lines it has not read, and then
-    /// the little that no file of the session holds. Each frame carries the
+    /// the little that no file of the session holds. Each piece carries the
     /// cursor that resumes after it.
-    fn reading(&mut self, reading: &mut Reading) -> Result<Vec<Vec<u8>>> {
+    fn reading(&mut self, reading: &mut Reading) -> Result<Vec<Piece>> {
         if let Some(through) = reading.done.take() {
             self.acknowledge_returned(through);
         }
@@ -1561,22 +1950,19 @@ impl View {
         else {
             return Ok(Vec::new());
         };
-        // A page that opens the stream afresh has nothing to clear. Another
-        // runtime wrote what this client read: the log is the same file, but
-        // the live file of a run is not, so only that part starts over.
         // The authority and run this client may control, before the records
         // that belong to it: an admission is not a thing the log holds.
         let now = (incarnation.clone(), self.run);
         let mut out = Vec::new();
         if reading.control.is_some() && reading.control.as_ref() != Some(&now) {
-            out.push(frame(
-                Some(&reading.cursor.id()),
-                &Event::Control {
+            out.push(Piece {
+                resume: Some(reading.cursor.clone()),
+                body: Body::Control {
                     incarnation: incarnation.clone(),
                     run: self.run,
                     seen: reading.cursor.log,
                 },
-            )?);
+            });
         }
         if reading.cursor.incarnation.is_empty() || reading.cursor.log == 0 {
             out.extend(self.snapshot(reading, &incarnation, false)?);
@@ -1597,98 +1983,92 @@ impl View {
             self.pending.values().cloned().collect(),
         );
         for question in resolved {
-            out.push(frame(None, &Event::Resolved { id: question.id })?);
-        }
-        for key in added {
-            let question = self.pending[&key].clone();
-            out.push(frame(
-                None,
-                &Event::Approval {
+            out.push(Piece {
+                resume: None,
+                body: Body::Resolved {
                     incarnation: incarnation.clone(),
                     run: question.run,
                     id: question.id,
-                    tool_call_id: question.tool_call_id,
-                    call: question.call,
-                    why: question.why,
-                    child: question.child,
                 },
-            )?);
+            });
         }
-        // A refusal or an unwind before the turn's first record wrote no
-        // `Done`, so the log cannot say how it ended: this is the only way
-        // the client learns it, and only for the run it names.
-        if let Some(failure) = &self.failure
-            && !failure.recorded
-            && reading.failed != Some(failure.run)
-        {
-            reading.failed = Some(failure.run);
-            out.push(frame(
-                None,
-                &Event::Record(Record::Done {
-                    outcome: failure.outcome,
-                    error: failure.error.clone(),
-                    detail: None,
-                    at: None,
-                    ms: 0,
-                    at_ms: None,
-                }),
-            )?);
+        for key in added {
+            let question = self.pending[&key].clone();
+            out.push(Piece {
+                resume: None,
+                body: Body::Approval {
+                    incarnation: incarnation.clone(),
+                    run: question.run,
+                    question,
+                },
+            });
         }
         for (sequence, content) in &self.warnings {
             if *sequence > reading.warned {
                 reading.warned = *sequence;
-                out.push(frame(
-                    None,
-                    &Event::Warning {
-                        content: content.clone(),
+                out.push(Piece {
+                    resume: None,
+                    body: Body::Notice {
+                        seq: *sequence,
+                        level: crate::authority::Level::Warning,
+                        text: content.clone(),
                     },
-                )?);
+                });
             }
         }
         for (sequence, content) in &self.notes {
             if *sequence > reading.said {
                 reading.said = *sequence;
-                out.push(frame(
-                    None,
-                    &Event::Note {
-                        content: content.clone(),
+                out.push(Piece {
+                    resume: None,
+                    body: Body::Notice {
+                        seq: *sequence,
+                        level: crate::authority::Level::Detail,
+                        text: content.clone(),
                     },
-                )?);
+                });
             }
         }
         for (sequence, returned) in &self.returned {
             if *sequence > reading.returned {
                 reading.returned = *sequence;
                 reading.ack = Some(*sequence);
-                out.push(frame(
-                    None,
-                    &Event::Returned {
+                out.push(Piece {
+                    resume: None,
+                    body: Body::Returned {
                         incarnation: incarnation.clone(),
                         sequence: *sequence,
                         text: returned.text.clone(),
                     },
-                )?);
+                });
             }
         }
         // The exact authority and run this client may control, at the log
-        // length it has now read: never a permission grant.
-        if reading.control.as_ref() != Some(&now) || !out.is_empty() {
+        // length it has now read: never a permission grant. A settings change
+        // is no news for the target, so it brings no frame of its own.
+        let spoke = (out.iter()).any(|piece| {
+            !matches!(
+                piece.body,
+                Body::Settings(_) | Body::Start { reset: false, .. }
+            )
+        });
+        if reading.control.as_ref() != Some(&now) || spoke {
             reading.control = Some(now);
-            out.push(frame(
-                Some(&reading.cursor.id()),
-                &Event::Control {
+            out.push(Piece {
+                resume: Some(reading.cursor.clone()),
+                body: Body::Control {
                     incarnation,
                     run: self.run,
                     seen: reading.cursor.log,
                 },
-            )?);
+            });
         }
         Ok(out)
     }
     /// The records and the live lines this connection has not read. A log
     /// that no longer goes on from what it read sends it back to the bounded
     /// tail, and the frames before that point are dropped with it.
-    fn advance(&mut self, reading: &mut Reading, incarnation: &str) -> Result<Vec<Vec<u8>>> {
+    fn advance(&mut self, reading: &mut Reading, incarnation: &str) -> Result<Vec<Piece>> {
         if reading.tail.is_none() {
             reading.tail = Some(session::Tail::new(&self.path, reading.cursor.log));
         }
@@ -1729,7 +2109,7 @@ impl View {
                     )? {
                         Some(settings) => {
                             if let Some(settings) = settings {
-                                self.take_settings(settings);
+                                self.took_settings(&mut out, settings);
                             }
                         }
                         None => {
@@ -1744,12 +2124,18 @@ impl View {
                         reading.file = None;
                         reading.ended = Some(run);
                     }
-                    if line.run != run {
+                    if line.run != run || line.kind.ends() {
                         continue;
                     }
-                    if let Some(event) = turn::event(&line.kind, incarnation, run) {
-                        out.push(frame(Some(&reading.cursor.id()), &event)?);
-                    }
+                    out.push(Piece {
+                        resume: Some(reading.cursor.clone()),
+                        body: Body::Live {
+                            incarnation: incarnation.into(),
+                            run,
+                            at: line.at,
+                            kind: line.kind,
+                        },
+                    });
                 }
                 if reading.file.is_some() {
                     reading.live = Some(live);
@@ -1766,7 +2152,7 @@ impl View {
             Some(settings) => {
                 reading.tail = Some(tail);
                 if let Some(settings) = settings {
-                    self.take_settings(settings);
+                    self.took_settings(&mut out, settings);
                 }
             }
             // The log no longer goes on from what this client read, or a
@@ -1779,6 +2165,19 @@ impl View {
         }
         Ok(out)
     }
+    /// Take the settings another view recorded, and tell the client reading
+    /// now: the log holds the record, and this saves it reading again for what
+    /// the session calls itself.
+    fn took_settings(&mut self, out: &mut Vec<Piece>, settings: Settings) {
+        let changed = self.settled.as_ref() != Some(&settings);
+        self.take_settings(settings.clone());
+        if changed {
+            out.push(Piece {
+                resume: None,
+                body: Body::Settings(settings),
+            });
+        }
+    }
     /// Read the session again from the bounded tail a fresh view keeps: a
     /// client with no cursor, one this server did not write, and one whose
     /// log no longer goes on from what it had read. `reset` replaces what the
@@ -1788,7 +2187,7 @@ impl View {
         reading: &mut Reading,
         incarnation: &str,
         reset: bool,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<Piece>> {
         reading.cursor = Cursor {
             incarnation: incarnation.into(),
             ..Cursor::default()
@@ -1807,9 +2206,10 @@ impl View {
         let (history, tail) = match session::follow(&self.path, &cancel::CANCELLED) {
             Ok(read) => read,
             Err(error) if error.name() == "FileNotFound" => {
-                // A session that has not begun has nothing to show yet.
+                // A session that has not begun has nothing to show yet, but a
+                // client still learns once what it is attached to.
                 reading.tail = Some(session::Tail::new(&self.path, 0));
-                return Ok(Vec::new());
+                return Ok(self.begins(reading, reset));
             }
             Err(error) => return Err(error),
         };
@@ -1819,33 +2219,125 @@ impl View {
         self.seen = Some(self.seen.unwrap_or(0).max(log));
         self.skipped = history.skipped;
         let mut out = Vec::new();
-        if reset {
-            out.push(frame(None, &Event::Reset)?);
-        }
+        out.extend(self.begins(reading, reset));
         if self.skipped > 0 {
-            out.push(frame(
-                None,
-                &Event::Note {
-                    content: format!("{} earlier messages are not shown", self.skipped),
+            out.push(Piece {
+                resume: None,
+                body: Body::Notice {
+                    seq: 0,
+                    level: crate::authority::Level::Detail,
+                    text: format!("{} earlier messages are not shown", self.skipped),
                 },
-            )?);
+            });
         }
         for record in history.tail {
-            out.push(frame(None, &Event::Record(record))?);
+            out.push(Piece {
+                resume: None,
+                body: Body::Record { at: log, record },
+            });
         }
         Ok(out)
     }
+    /// Tell a client what it is attached to: the first time, and whenever
+    /// what it showed is replaced. A session with no log to read is looked at
+    /// again and again, so only a client that has not been told is.
+    fn begins(&mut self, reading: &mut Reading, reset: bool) -> Vec<Piece> {
+        if reading.started && !reset {
+            return Vec::new();
+        }
+        reading.started = true;
+        let settings = Settings {
+            name: self.name.clone(),
+            profile: self.cfg.name.clone(),
+            effort: self.cfg.effort,
+            environment: self.launcher.clone(),
+        };
+        vec![
+            Piece {
+                resume: None,
+                body: Body::Start {
+                    reset,
+                    snapshot: self.bounded(reading),
+                },
+            },
+            Piece {
+                resume: None,
+                body: Body::Settings(settings),
+            },
+        ]
+    }
+    /// The bounded state a client starts from: the authority it is attached
+    /// to, the run, the log boundary this server has read, whether a turn
+    /// still runs, and where this connection's own reading stopped.
+    fn bounded(&self, reading: &Reading) -> Snapshot {
+        Snapshot {
+            incarnation: reading.cursor.incarnation.clone(),
+            run: self.run,
+            seen: self.seen.unwrap_or(reading.cursor.log),
+            busy: self.busy,
+            cursor: WireCursor {
+                log: reading.cursor.log,
+                live: reading.cursor.live,
+            },
+        }
+    }
 }
-fn events(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream) -> Result<()> {
-    // A client that reconnects itself sends the id of the last event it
-    // read; one that opens the stream afresh says where from, or nowhere.
+/// One live line as the authority's wire carries it: the identity travels
+/// with a call, an answer, and a returned input, and reasoning text never
+/// does.
+fn live_event(incarnation: &str, run: u64, at: u64, kind: &LiveLine) -> AuthorityEvent {
+    match kind {
+        LiveLine::Approval {
+            id,
+            tool_call_id,
+            call,
+            why,
+            child,
+        } => AuthorityEvent::Approval {
+            incarnation: incarnation.into(),
+            run,
+            id: *id,
+            tool_call_id: tool_call_id.clone(),
+            call: call.clone(),
+            why: why.clone(),
+            child: child.clone(),
+        },
+        LiveLine::Resolved { id } => AuthorityEvent::Resolved {
+            incarnation: incarnation.into(),
+            run,
+            id: *id,
+        },
+        LiveLine::Returned { sequence, text } => AuthorityEvent::Returned {
+            incarnation: incarnation.into(),
+            sequence: *sequence,
+            text: text.clone(),
+        },
+        kind => AuthorityEvent::Live {
+            at,
+            live: redact(kind),
+        },
+    }
+}
+/// `GET /view`: the authority's own events from the same place in the
+/// session, for a client that folds them.
+fn view_stream(
+    serve: &Arc<Mutex<View>>,
+    request: &http::Request,
+    stream: &mut Stream,
+) -> Result<()> {
+    watch(serve, request, stream)
+}
+/// Read the session for one connection until it goes away. A client that
+/// reconnects itself sends the id of the last event it read; one that opens
+/// the stream afresh says where from, or nowhere.
+fn watch(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream) -> Result<()> {
     let mut reading = Reading::new(Cursor::parse(
         request
             .header("last-event-id")
             .or_else(|| request.query("from")),
     )?);
     let _pinned = Pinned::hold(serve);
-    http::events(stream)?;
+    http::view_events(stream)?;
     // A stream waits on real time, not on the session's clock: nothing tells
     // it that a line was written.
     let polling = Clock::default();
@@ -1859,7 +2351,7 @@ fn events(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream
         let frames = {
             let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
             view.connected()?;
-            view.reading(&mut reading)?
+            view.frames(&mut reading)?
         };
         if frames.is_empty() {
             // Nothing to say, and nothing said for a while: the client must
@@ -1886,6 +2378,7 @@ fn events(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream
     }
     Ok(())
 }
+
 /// `GET /commands`: the `/` grammar, for the client's palette.
 fn commands(stream: &mut Stream) -> Result<()> {
     let list: Vec<Value> = (command::entries())
@@ -2174,12 +2667,28 @@ mod tests {
             until: impl Fn(&[Value]) -> bool,
         ) -> Vec<Value> {
             let request = format!(
-                "GET /s/{}/events?from={} HTTP/1.1\r\nhost: {}\r\n\r\n",
+                "GET /s/{}/view?from={} HTTP/1.1\r\nhost: {}\r\n\r\n",
                 self.id,
                 self.at.borrow().as_str(),
                 self.host
             );
-            self.stream(&request, open, act, until)
+            self.stream(&request, legacy, open, act, until)
+        }
+        /// The authority's stream, as a client reads it: the same place in
+        /// the session, in the schema both front ends fold.
+        fn view(
+            &self,
+            open: impl FnOnce(),
+            act: impl FnMut(&[Value]),
+            until: impl Fn(&[Value]) -> bool,
+        ) -> Vec<Value> {
+            let request = format!(
+                "GET /s/{}/view?from={} HTTP/1.1\r\nhost: {}\r\n\r\n",
+                self.id,
+                self.at.borrow().as_str(),
+                self.host
+            );
+            self.stream(&request, |event| vec![event.clone()], open, act, until)
         }
         /// The stream a client that reconnects opens: it names the id of the
         /// last event it read, not a query.
@@ -2190,14 +2699,15 @@ mod tests {
             until: impl Fn(&[Value]) -> bool,
         ) -> Vec<Value> {
             let request = format!(
-                "GET /s/{}/events HTTP/1.1\r\nhost: {}\r\nlast-event-id: {last}\r\n\r\n",
+                "GET /s/{}/view HTTP/1.1\r\nhost: {}\r\nlast-event-id: {last}\r\n\r\n",
                 self.id, self.host
             );
-            self.stream(&request, || {}, act, until)
+            self.stream(&request, legacy, || {}, act, until)
         }
         fn stream(
             &self,
             request: &str,
+            wire: fn(&Value) -> Vec<Value>,
             open: impl FnOnce(),
             mut act: impl FnMut(&[Value]),
             until: impl Fn(&[Value]) -> bool,
@@ -2245,7 +2755,8 @@ mod tests {
                         self.at.replace(id.to_owned());
                     }
                     (None, None) if line.is_empty() && !data.is_empty() => {
-                        events.push(serde_json::from_str(&data).unwrap());
+                        let event: Value = serde_json::from_str(&data).unwrap();
+                        events.extend(wire(&event));
                         data.clear();
                         act(&events);
                     }
@@ -2292,7 +2803,11 @@ mod tests {
     }
     /// `dir/config.json` sending to `url` with `model`, as a file edit.
     fn remade(dir: &Path, url: &str, policy: Value, model: &str) {
-        let config = config(json!({
+        remade_wire(dir, url, policy, model, None);
+    }
+    /// `remade` with the provider protocol named, for the wire a test needs.
+    fn remade_wire(dir: &Path, url: &str, policy: Value, model: &str, wire: Option<&str>) {
+        let mut config = config(json!({
             "allow_http": true,
 
             "environment": ["/bin/sh", "-c"],
@@ -2300,11 +2815,20 @@ mod tests {
             "model": model,
             "policy": policy,
         }));
+        if let Some(wire) = wire {
+            config["profiles"]["fixture"]["wire"] = json!(wire);
+            // Claude needs a reply budget, and the other wires ignore one.
+            config["profiles"]["fixture"]["max_tokens"] = json!(128);
+        }
         write(&dir.join("config.json"), config);
     }
     /// `dir/config.json` sending to `url`, and a server over `dir`.
     fn start(dir: &Path, url: &str, policy: Value) -> Server {
         remade(dir, url, policy.clone(), "fixture");
+        listen(dir)
+    }
+    /// A server over the `dir/config.json` already written.
+    fn listen(dir: &Path) -> Server {
         let path = dir.join("config.json");
         let cfg = Config::load(&path, None).unwrap();
         let sessions = dir.join("sessions");
@@ -2502,7 +3026,7 @@ mod tests {
     /// The frames one browser connection reads, decoded.
     fn read(state: &mut View, reading: &mut Reading) -> Vec<Value> {
         state
-            .reading(reading)
+            .frames(reading)
             .unwrap()
             .iter()
             .map(|frame| {
@@ -2541,7 +3065,7 @@ mod tests {
             if batch.is_empty() {
                 return out;
             }
-            out.extend(batch);
+            out.extend(batch.iter().flat_map(legacy));
             reading.written();
         }
     }
@@ -2626,7 +3150,8 @@ mod tests {
         for (method, path) in [
             ("GET", "/commands".to_owned()),
             ("GET", format!("/s/{}/sessions", server.initial)),
-            ("GET", format!("/s/{}/events", server.initial)),
+            ("GET", format!("/s/{}/view", server.initial)),
+            ("GET", format!("/s/{}/view", server.initial)),
             ("GET", format!("/s/{}/artifact/tool-1.bin", server.initial)),
             ("POST", format!("/s/{}/prompt", server.initial)),
             ("POST", format!("/s/{}/answer", server.initial)),
@@ -2706,7 +3231,10 @@ mod tests {
                 assert_eq!(status, 200);
                 assert!(head.contains("cache-control: no-store"));
                 assert!(head.contains("referrer-policy: no-referrer"));
-                assert!(head.contains("script-src 'sha256-"));
+                // The page names no session and runs no inline script: every
+                // id gets one shell, admitted by `'self'` alone.
+                assert!(head.contains("script-src 'self'"));
+                assert!(!head.contains("script-src 'sha256-"));
                 assert!(head.contains("frame-ancestors 'none'"));
                 assert!(head.contains("worker-src 'none'"));
                 assert!(head.contains("x-content-type-options: nosniff"));
@@ -2714,15 +3242,27 @@ mod tests {
             }
             assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
             assert_eq!(server.views.lock().unwrap().used, used);
-            if matches!(access, Access::Local { .. }) {
-                let (_, root, _) =
-                    exchange_request(&server, &access, local_request("GET", "/", vec![]));
-                assert_eq!(root, bodies[0]);
-            } else {
-                let (status, _, head) = exchange(&server, &access, "GET", "/", None);
-                assert_eq!(status, 303);
-                assert!(head.contains(&format!("location: /s/{}/", server.initial)));
+            // `/` is the capability hop, never a session page and never an
+            // inline script: it names one session and loads `/boot.mjs`.
+            let mut request = local_request("GET", "/", vec![]);
+            if let Access::Proxy { host, origin } = &access {
+                request.headers[0].1 = host.clone();
+                request.headers[1].1 = origin.clone();
             }
+            let (status, root, head) = exchange_request(&server, &access, request);
+            assert_eq!(status, 200, "{head} {:?}", String::from_utf8_lossy(&root));
+            assert!(head.contains("script-src 'self'"), "{head}");
+            assert!(!head.contains("script-src 'sha256-"), "{head}");
+            assert_ne!(root, bodies[0], "the hop is not a session page");
+            let root = String::from_utf8_lossy(&root);
+            assert!(root.contains("/boot.mjs"), "{root}");
+            assert!(
+                root.contains(&format!(
+                    "name=\"lh-session\" content=\"{}\"",
+                    server.initial
+                )),
+                "{root}"
+            );
         }
         assert!(
             server
@@ -2816,7 +3356,7 @@ mod tests {
             ("GET", page(&server.initial)),
             ("GET", "/commands".into()),
             ("GET", format!("/s/{}/sessions", server.initial)),
-            ("GET", format!("/s/{}/events", server.initial)),
+            ("GET", format!("/s/{}/view", server.initial)),
             ("GET", format!("/s/{}/artifact/tool-0.bin", server.initial)),
             ("POST", format!("/s/{}/prompt", server.initial)),
             ("POST", format!("/s/{}/answer", server.initial)),
@@ -2955,7 +3495,7 @@ mod tests {
             "/s/%2e%2e/",
             "/s/one//two/",
             "/s/.hidden/",
-            "/s/name%2fchild/events",
+            "/s/name%2fchild/view",
         ] {
             assert_eq!(
                 exchange(&server, &Access::local(), "GET", path, None).0,
@@ -2965,12 +3505,8 @@ mod tests {
         }
         assert!(!tmp.path().join("sessions/unreserved").exists());
         assert_eq!(
-            selected("/s/parent/child/events").unwrap(),
-            ("parent/child", "events")
-        );
-        assert_eq!(
-            selected("/s/parent/artifact/events").unwrap(),
-            ("parent/artifact", "events")
+            selected("/s/parent/child/view").unwrap(),
+            ("parent/child", "view")
         );
         assert_eq!(
             selected("/s/parent/child/artifact/tool-0.bin").unwrap(),
@@ -3653,9 +4189,10 @@ mod tests {
         let receipt = RefCell::new(Value::Null);
         let events = server.stream(
             &format!(
-                "GET /s/{id}/events?from=0 HTTP/1.1\r\nhost: {}\r\n\r\n",
+                "GET /s/{id}/view?from=0 HTTP/1.1\r\nhost: {}\r\n\r\n",
                 server.host
             ),
+            legacy,
             || {
                 let (status, accepted) = server.request(
                     "POST",
@@ -4209,7 +4746,7 @@ mod tests {
             guard(&req).is_ok(),
             "navigation may omit Origin, never exact Host"
         );
-        for path in ["/events", "/sessions", "/artifact/tool-0.bin"] {
+        for path in ["/view", "/sessions", "/artifact/tool-0.bin"] {
             req.target = path.into();
             assert_eq!(guard(&req).unwrap_err().name(), "InvalidOrigin", "{path}");
         }
@@ -4223,7 +4760,10 @@ mod tests {
         for (method, path) in [
             ("GET", "/"),
             ("GET", "/sessions"),
-            ("GET", "/events"),
+            ("GET", "/view"),
+            ("GET", "/lh.mjs"),
+            ("GET", "/lh.wasm"),
+            ("GET", "/lh.css"),
             ("POST", "/prompt"),
             ("POST", "/answer"),
             ("POST", "/cancel"),
@@ -4266,24 +4806,22 @@ mod tests {
         let server = server(tmp.path(), &peer.url, json!({}));
         let (status, _) = server.request("GET", "/", None);
         assert_eq!(status, 200);
+        // `/` is the capability hop: one session id, one external script, no
+        // inline code and no stream of its own.
         let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         stream
-            .write_all(
-                format!(
-                    "GET /s/{}/ HTTP/1.1\r\nhost: {}\r\n\r\n",
-                    server.id, server.host
-                )
-                .as_bytes(),
-            )
+            .write_all(format!("GET / HTTP/1.1\r\nhost: {}\r\n\r\n", server.host).as_bytes())
             .unwrap();
         let mut page = String::new();
         stream.read_to_string(&mut page).unwrap();
+        assert!(page.contains("/boot.mjs"), "{page}");
+        assert!(!page.contains("new TextDecoder"), "{page}");
+        // One policy per page: the module's origin, and nothing framed.
         assert!(
-            page.contains("new TextDecoder") && !page.contains("new EventSource"),
-            "the authenticated streaming client, not something else"
+            page.contains("script-src 'self'") && page.contains("frame-ancestors 'none'"),
+            "{page}"
         );
-        assert!(page.contains("/events"), "{page}");
-        assert!(page.contains("content-security-policy: frame-ancestors 'none'"));
+        assert_eq!(page.matches("content-security-policy:").count(), 1);
         assert!(page.contains("x-frame-options: DENY"));
         assert!(page.contains("x-content-type-options: nosniff"));
         let (status, commands) = server.request("GET", "/commands", None);
@@ -5094,10 +5632,68 @@ mod tests {
         )
     }
     /// How many events of `kind` the stream sent.
+    /// The authority's events in the vocabulary the older serve tests use.
+    /// The production client reads the authority wire directly; this is only
+    /// the test stream's adapter.
+    fn legacy(event: &Value) -> Vec<Value> {
+        match event["type"].as_str() {
+            Some("recorded") => vec![event["record"].clone()],
+            Some("live") => {
+                let live = &event["live"];
+                match live["type"].as_str() {
+                    Some("state") => vec![json!({
+                        "type": match live["name"].as_str() {
+                            Some("requested" | "Requested") => "requested",
+                            Some("generating" | "Generating") => "generating",
+                            Some("dropping" | "Dropping") => "dropped",
+                            Some("compacting" | "Compacting") => "compacting",
+                            _ => "state",
+                        }
+                    })],
+                    Some("delta") => vec![json!({
+                        "type": if live["kind"] == "reasoning" { "reasoning" } else { "text" },
+                        "content": live["content"],
+                    })],
+                    Some("note") => vec![json!({
+                        "type": if live["level"] == "warning" { "warning" } else { "note" },
+                        "content": live["content"],
+                    })],
+                    Some("compacted") => vec![json!({
+                        "type": "compacted",
+                        "removed": live["removed"],
+                        "failure": live["failure"],
+                    })],
+                    Some("turn_end") => Vec::new(),
+                    _ => vec![live.clone()],
+                }
+            }
+            Some("notice") => vec![json!({
+                "type": if event["level"] == "warning" { "warning" } else { "note" },
+                "content": event["text"],
+            })],
+            Some("snapshot" | "settings" | "meta") => Vec::new(),
+            Some("reset") => vec![json!({"type": "reset"})],
+            _ => vec![event.clone()],
+        }
+    }
     fn count(events: &[Value], kind: &str) -> usize {
         (events.iter())
             .filter(|event| event["type"] == kind)
             .count()
+    }
+    /// The records the authority's wire carried: the wrapper names the log
+    /// offset, and the record keeps its own tag.
+    fn recorded(events: &[Value]) -> Vec<&Value> {
+        (events.iter())
+            .filter(|event| event["type"] == "recorded")
+            .map(|event| &event["record"])
+            .collect()
+    }
+    /// The wrapper a record came in, which is where its offset is.
+    fn recorded_with<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        (events.iter())
+            .filter(|event| event["type"] == "recorded" && event["record"]["type"] == kind)
+            .collect()
     }
     /// The prompts the stream sent, in order.
     fn asked(events: &[Value]) -> Vec<&str> {
@@ -5219,7 +5815,9 @@ mod tests {
         assert_eq!(asked(&refused), ["hello", "from the terminal"]);
         let failed = refused
             .iter()
-            .position(|event| event["type"] == "done" && event["error"] == "SessionChanged")
+            .position(|event| {
+                event["type"] == "status" && event["failure"]["error"] == "SessionChanged"
+            })
             .unwrap();
         let unseen = refused
             .iter()
@@ -5229,7 +5827,7 @@ mod tests {
         assert_eq!(
             refused
                 .iter()
-                .filter(|event| event["error"] == "SessionChanged")
+                .filter(|event| event["failure"]["error"] == "SessionChanged")
                 .count(),
             1
         );
@@ -5347,10 +5945,7 @@ mod tests {
             state.follow();
             let extra = read(&mut state, &mut reading);
             assert!(
-                extra.iter().all(|event| !matches!(
-                    serde_json::from_value::<Event>(event.clone()).unwrap(),
-                    Event::Record(_)
-                )),
+                extra.iter().all(|event| event["type"] != "recorded"),
                 "records repeated after completion: {extra:?}"
             );
         }
@@ -5387,5 +5982,604 @@ mod tests {
         let second = server.resumed(&last, |_| {}, |events| count(events, "message") == 1);
         assert_eq!(count(&second, "reset"), 0, "{second:?}");
         assert_eq!(asked(&second), ["two"], "{second:?}");
+    }
+
+    /// A Claude stream that thinks `secret`, then says "finished".
+    fn thinking(secret: &str) -> String {
+        let values = vec![
+            json!({"type":"message_start","message":{"id":"msg-fixture","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":secret}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"synthetic-signature"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"finished"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ];
+        crate::test_support::named(&values)
+    }
+
+    #[test]
+    fn the_view_stream_sends_a_bounded_snapshot_and_the_records_a_view_folds() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
+        let events = server.view(
+            || {
+                assert_eq!(
+                    server
+                        .request("POST", "/prompt", Some(r#"{"text":"hello"}"#))
+                        .0,
+                    200
+                );
+            },
+            |_| {},
+            |events| {
+                recorded_with(events, "done").len() == 1
+                    && events.last().is_some_and(|event| event["type"] == "status")
+            },
+        );
+        // The bounded state comes first, and it is not a reset: this client
+        // had no place in the session to replace.
+        assert_eq!(events[0]["type"], "snapshot", "{events:?}");
+        assert!(events[0]["incarnation"].is_string(), "{events:?}");
+        assert_eq!(events[0]["run"], Value::Null);
+        assert_eq!(events[0]["busy"], false);
+        assert_eq!(events[0]["cursor"], json!({"log": 0, "live": 0}));
+        assert_eq!(count(&events, "reset"), 0, "{events:?}");
+        // What the log holds, as the wire carries it: the prompt, the reply,
+        // and how the turn ended, each at the offset it ends at.
+        let messages: Vec<&Value> = (recorded(&events))
+            .into_iter()
+            .filter(|record| record["type"] == "message")
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|event| event["message"]["role"] == "user"
+                    && event["message"]["content"] == "hello"),
+            "{events:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|event| event["message"]["role"] == "assistant"
+                    && event["message"]["content"] == "finished"),
+            "{events:?}"
+        );
+        assert_eq!(recorded_with(&events, "started").len(), 1, "{events:?}");
+        let done = recorded_with(&events, "done");
+        assert_eq!(done.len(), 1, "{events:?}");
+        assert_eq!(done[0]["record"]["outcome"], "completed");
+        // The wrapper carries the log offset the record ends at.
+        assert!(done[0]["at"].as_u64().is_some(), "{}", done[0]);
+        // What no view may see stays in the authority.
+        let wire = serde_json::to_string(&events).unwrap();
+        assert!(!wire.contains("provider_state"), "{wire}");
+        assert!(
+            !wire.contains(r#""frame""#) && !wire.contains(r#""trace""#),
+            "{wire}"
+        );
+        // The live lines arrive as the authority wrote them, never as the
+        // old turn's own events.
+        for tag in ["text", "requested", "generating", "compacted", "warning"] {
+            assert_eq!(count(&events, tag), 0, "{tag} in {events:?}");
+        }
+        assert!(
+            events.iter().any(|event| event["type"] == "live"
+                && event["live"]["type"] == "delta"
+                && event["live"]["kind"] == "text"
+                && event["live"]["content"] == "finished"),
+            "{events:?}"
+        );
+        // The last word is what the authority holds now, not a delta.
+        let status = events.last().unwrap();
+        assert_eq!(status["type"], "status");
+        assert_eq!(status["returned"], json!([]));
+    }
+
+    #[test]
+    fn the_view_stream_redacts_reasoning_and_provider_state() {
+        const SECRET: &str = "synthetic-secret-0123456789";
+        let tmp = tempdir();
+        let (ready, reached) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let peer = Peer::serve(1, move |_, stream| {
+            ready.send(()).unwrap();
+            waiting.recv_timeout(HANG).unwrap();
+            let _ = stream.write_all(&response(&thinking(SECRET)));
+        });
+        remade_wire(
+            tmp.path(),
+            &peer.url,
+            json!({}),
+            "fixture",
+            Some("anthropic_messages"),
+        );
+        let server = listen(tmp.path());
+        let released = std::sync::atomic::AtomicBool::new(false);
+        let events = server.view(
+            || {
+                assert_eq!(
+                    server
+                        .request("POST", "/prompt", Some(r#"{"text":"think"}"#))
+                        .0,
+                    200
+                );
+                reached.recv_timeout(HANG).unwrap();
+            },
+            |events| {
+                // Held at the model, so the stream reports the thinking as it
+                // happens, which is where its text could leak.
+                if events
+                    .iter()
+                    .any(|event| event["type"] == "live" && event["live"]["type"] == "state")
+                    && !released.swap(true, Ordering::Relaxed)
+                {
+                    release.send(()).unwrap();
+                }
+            },
+            |events| {
+                recorded_with(events, "done").len() == 1
+                    && events.last().is_some_and(|event| event["type"] == "status")
+            },
+        );
+        let wire = serde_json::to_string(&events).unwrap();
+        assert!(!wire.contains(SECRET), "{wire}");
+        assert!(!wire.contains("provider_state"), "{wire}");
+        assert!(!wire.contains("synthetic-signature"), "{wire}");
+        // The activity is still there, without the words it arrived with.
+        assert!(
+            events.iter().any(|event| event["type"] == "live"
+                && event["live"]["kind"] == "reasoning"
+                && event["live"]["content"] == ""),
+            "{events:?}"
+        );
+        // The answer itself does arrive.
+        assert!(
+            recorded(&events)
+                .iter()
+                .any(|record| record["type"] == "message"
+                    && record["message"]["role"] == "assistant"
+                    && record["message"]["content"] == "finished"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_view_cursor_this_log_no_longer_holds_resets_from_a_bounded_snapshot() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let server = server(tmp.path(), &peer.url, json!({"shell": "allow"}));
+        turn_of(&server, "hello");
+        let (_, list) = server.request("GET", "/sessions", None);
+        let incarnation = list["incarnation"].as_str().unwrap().to_owned();
+        assert_eq!(incarnation.len(), 43);
+        let length = std::fs::read(server.session().join("conversation.jsonl"))
+            .unwrap()
+            .len() as u64;
+        // A place this log does not go on from: a client that shows what it
+        // had is told to replace it with the bounded session.
+        server
+            .at
+            .replace(format!("{incarnation}:{}:1:0", length + 10));
+        let events = server.view(
+            || {},
+            |_| {},
+            |events| events.last().is_some_and(|event| event["type"] == "status"),
+        );
+        assert_eq!(events[0]["type"], "reset", "{events:?}");
+        let snapshot = &events[0]["snapshot"];
+        assert_eq!(snapshot["incarnation"], incarnation.as_str());
+        assert_eq!(snapshot["cursor"]["live"], 0);
+        assert!(
+            snapshot["cursor"]["log"].as_u64().unwrap() > 0,
+            "{snapshot}"
+        );
+        assert_eq!(snapshot["seen"], snapshot["cursor"]["log"]);
+        assert_eq!(snapshot["busy"], false);
+        // A client with no cursor at all starts from the same bounded state,
+        // without being told to replace anything.
+        server.at.replace("0".into());
+        let fresh = server.view(
+            || {},
+            |_| {},
+            |events| events.last().is_some_and(|event| event["type"] == "status"),
+        );
+        assert_eq!(fresh[0]["type"], "snapshot", "{fresh:?}");
+        assert_eq!(count(&fresh, "reset"), 0, "{fresh:?}");
+        // The bounded session follows the reset, and the prompt is in it.
+        let prompts: Vec<&str> = (recorded(&events))
+            .into_iter()
+            .filter(|record| record["type"] == "message" && record["message"]["role"] == "user")
+            .filter_map(|record| record["message"]["content"].as_str())
+            .collect();
+        assert_eq!(prompts, ["hello"], "{events:?}");
+        assert_eq!(events.last().unwrap()["type"], "status");
+    }
+
+    #[test]
+    fn the_view_stream_reports_an_approval_answers_it_and_ends_with_status() {
+        let tmp = tempdir();
+        let calls = json!([call(0, "call-1", "echo asked")]);
+        let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let answered = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&answered);
+        let events = server.view(
+            || {
+                assert_eq!(
+                    server
+                        .request("POST", "/prompt", Some(r#"{"text":"run it"}"#))
+                        .0,
+                    200
+                );
+            },
+            |events| {
+                for event in (events.iter()).filter(|event| event["type"] == "approval") {
+                    // The identity travels with the call: an answer names the
+                    // run it saw, never the one that happens to run now.
+                    assert!(event["incarnation"].is_string(), "{event}");
+                    assert!(event["run"].as_u64().is_some(), "{event}");
+                    assert!(event["id"].as_u64().is_some(), "{event}");
+                    if !flag.swap(true, Ordering::Relaxed) {
+                        let body = answer_body(event, "allow");
+                        assert_eq!(server.request("POST", "/answer", Some(&body)).0, 200);
+                    }
+                }
+            },
+            |events| {
+                recorded_with(events, "done").len() == 1
+                    && events.last().is_some_and(|event| event["type"] == "status")
+            },
+        );
+        let approval = (events.iter())
+            .find(|event| event["type"] == "approval")
+            .expect("the call waits");
+        assert_eq!(approval["call"], "echo asked");
+        assert_eq!(approval["tool_call_id"], "call-1");
+        assert!(approval["why"].as_str().unwrap().contains("rule"));
+        // A status while it waited says a turn runs.
+        assert!(
+            events.iter().any(|event| event["type"] == "status"
+                && event["busy"] == true
+                && event["run"].as_u64().is_some()),
+            "{events:?}"
+        );
+        // The policy record is the wire form: the rule and the child profile
+        // stay in the authority.
+        let policy = recorded_with(&events, "policy");
+        assert_eq!(policy.len(), 1, "{events:?}");
+        let policy = &policy[0]["record"];
+        assert_eq!(policy["decision"], "ask");
+        assert_eq!(policy["approval"], "allow_once");
+        assert_eq!(policy["command"], "echo asked");
+        assert!(policy.get("rule").is_none(), "{policy}");
+        // What the wire carries of that record is the table's, whole: no
+        // detail, no request hash, and no place in the source.
+        let mut keys: Vec<&String> = policy.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["approval", "command", "decision", "tool_call_id", "type"],
+            "{policy}"
+        );
+    }
+
+    #[test]
+    fn the_authority_wire_carries_a_status_a_returned_input_and_a_failure() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        let server = entry(tmp.path(), &peer.url);
+        let id = server.initial.clone();
+        let view = server.view(&id).unwrap();
+        let mut state = view.lock().unwrap();
+        state.connected().unwrap();
+        let receipt = Receipt {
+            client: "browser".into(),
+            id: 3,
+            run: 1,
+            queued: false,
+        };
+        state.returned.insert(
+            7,
+            Returned {
+                receipt: receipt.clone(),
+                text: "unsent words".into(),
+                sequence: 7,
+            },
+        );
+        // A refusal before the turn began wrote no `Done`: the status is the
+        // only place a view learns it.
+        state.failure = Some(Failure {
+            run: 1,
+            recorded: false,
+            done: None,
+            outcome: None,
+            error: Some("RemoteTurnFailed".into()),
+            diagnostic: None,
+        });
+        state.queued = vec![Receipt {
+            queued: true,
+            ..receipt.clone()
+        }];
+        state.warnings.push((2, "careful".into()));
+        state.note("a note");
+        let mut reading = Reading::new(Cursor::default());
+        let events = read(&mut state, &mut reading);
+        assert_eq!(events[0]["type"], "snapshot", "{events:?}");
+        let returned = (events.iter())
+            .find(|event| event["type"] == "returned")
+            .expect("the input came back");
+        assert_eq!(returned["sequence"], 7);
+        assert_eq!(returned["text"], "unsent words");
+        // The old wire sends the failure as a record; the authority's carries
+        // it in the status, so no view mistakes it for what the log holds.
+        assert_eq!(recorded_with(&events, "done").len(), 0, "{events:?}");
+        assert!(
+            events.iter().any(|event| event["type"] == "notice"
+                && event["level"] == "warning"
+                && event["text"] == "careful"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "notice" && event["text"] == "a note"),
+            "{events:?}"
+        );
+        let status = events.last().unwrap();
+        assert_eq!(status["type"], "status");
+        assert_eq!(status["failure"]["error"], "RemoteTurnFailed");
+        assert_eq!(status["warnings"][0]["text"], "careful");
+        assert_eq!(status["returned"][0]["text"], "unsent words");
+        assert_eq!(status["queued"][0]["id"], 3, "{status}");
+        assert_eq!(status["queued"][0]["queued"], true, "{status}");
+        assert_eq!(status["busy"], false);
+        // Only a written frame acknowledges the input: until the batch is
+        // flushed, the authority keeps what it carries.
+        assert_eq!(reading.done, None);
+        reading.written();
+        assert_eq!(reading.done, Some(7));
+    }
+
+    #[test]
+    fn the_bundle_is_served_at_the_root_with_its_types_and_policy() {
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let access = Access::local();
+        let Access::Local { capability, .. } = &access else {
+            unreachable!()
+        };
+        let policy = format!("content-security-policy: {}", http::APP_POLICY);
+        for (path, kind) in [
+            ("/app.mjs", "text/javascript; charset=utf-8"),
+            ("/document.mjs", "text/javascript; charset=utf-8"),
+            ("/composer.mjs", "text/javascript; charset=utf-8"),
+            ("/boot.mjs", "text/javascript; charset=utf-8"),
+            ("/transport.mjs", "text/javascript; charset=utf-8"),
+            ("/lh.mjs", "text/javascript; charset=utf-8"),
+            ("/lh.css", "text/css; charset=utf-8"),
+            ("/render.mjs", "text/javascript; charset=utf-8"),
+            ("/render.css", "text/css; charset=utf-8"),
+        ] {
+            // No capability: the bundle is what the public shell loads.
+            let request = local_request("GET", path, vec![]);
+            let (status, body, head) = exchange_request(&server, &access, request);
+            assert_eq!(status, 200, "{path}");
+            assert!(head.contains(&format!("content-type: {kind}")), "{head}");
+            assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            assert!(head.contains(&policy), "{head}");
+            assert!(!body.is_empty(), "{path} is empty");
+            // A write is not an action and not a file to replace.
+            let request = local_request("POST", path, vec![capability.header()]);
+            let (status, _, _) = exchange_request(&server, &access, request);
+            assert_eq!(status, 405, "{path}");
+        }
+        let request = local_request("GET", "/lh.wasm", vec![]);
+        let (status, body, head) = exchange_request(&server, &access, request);
+        match wasm_asset() {
+            Some(wasm) => {
+                assert_eq!(status, 200);
+                assert!(head.contains("content-type: application/wasm"), "{head}");
+                assert_eq!(body, wasm);
+            }
+            None => {
+                assert_eq!(status, 501, "{head}");
+                assert!(
+                    head.contains("content-type: text/plain; charset=utf-8"),
+                    "{head}"
+                );
+                assert_eq!(body, WASM_ABSENT.as_bytes());
+                assert_eq!(
+                    body.iter().filter(|byte| **byte == b'\n').count(),
+                    1,
+                    "one line, not a page"
+                );
+            }
+        }
+        assert!(head.contains(&policy), "{head}");
+        // Never a session action: no route reads one as an id or an action.
+        for path in [
+            "/app.mjs",
+            "/document.mjs",
+            "/composer.mjs",
+            "/boot.mjs",
+            "/transport.mjs",
+            "/lh.mjs",
+            "/lh.wasm",
+            "/lh.css",
+            "/render.mjs",
+            "/render.css",
+        ] {
+            assert_eq!(selected(path).unwrap_err().name(), "NotFound", "{path}");
+            assert!(public_page(&local_request("GET", path, vec![])), "{path}");
+        }
+        // A file the bundle does not name is not a file this serves.
+        for path in ["/lh.js", "/lh.wasm.map", "/serve/lh.mjs"] {
+            let request = local_request("GET", path, vec![]);
+            let (status, _, _) = exchange_request(&server, &access, request);
+            assert!(
+                status == 400 || status == 401 || status == 404,
+                "{path}: {status}"
+            );
+        }
+        // No request here admitted a view or attached a runtime.
+        assert!(
+            server
+                .views
+                .lock()
+                .unwrap()
+                .entries
+                .values()
+                .all(|(view, _)| view.lock().unwrap().client.is_none())
+        );
+    }
+
+    #[test]
+    fn the_app_page_is_public_and_admits_only_the_assets_it_loads() {
+        // The exact policy, so a change to what may run is a changed test.
+        assert_eq!(
+            http::APP_POLICY,
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+             style-src 'self'; connect-src 'self'; worker-src 'none'; \
+             frame-ancestors 'none'; object-src 'none'; base-uri 'none'; \
+             form-action 'none'"
+        );
+        let tmp = tempdir();
+        let server = entry(tmp.path(), "http://127.0.0.1:1");
+        let access = Access::local();
+        let Access::Local { capability, .. } = &access else {
+            unreachable!()
+        };
+        let used = server.views.lock().unwrap().used;
+        for id in [server.initial.clone(), "invented".into()] {
+            let request = local_request("GET", &format!("/s/{id}/{APP_PAGE}"), vec![]);
+            let (status, body, head) = exchange_request(&server, &access, request);
+            assert_eq!(status, 200, "{head}");
+            let page = String::from_utf8(body).unwrap();
+            // One policy, and it is the bundle's.
+            assert_eq!(
+                head.matches("content-security-policy:").count(),
+                1,
+                "{head}"
+            );
+            assert!(
+                head.lines()
+                    .any(|line| line == format!("content-security-policy: {}", http::APP_POLICY)),
+                "{head}"
+            );
+            assert!(head.contains("cache-control: no-store"), "{head}");
+            assert!(head.contains("x-content-type-options: nosniff"), "{head}");
+            // No inline script and no inline style: 'self' admits the files,
+            // and a hash admits nothing.
+            assert!(!page.contains("script-src 'sha256-"), "{page}");
+            assert!(!page.contains("onclick"), "{page}");
+            assert!(!page.contains("<script>"), "{page}");
+            // Every file the page names is served, admitted by the policy's
+            // own origin, and never under a session.
+            let assets: Vec<&str> = (page.split(['"', ' ', '>']))
+                .filter(|word| word.starts_with('/'))
+                .collect();
+            assert!(
+                assets.contains(&"/app.mjs") && assets.contains(&"/lh.css"),
+                "{page}"
+            );
+            for asset in assets {
+                assert!(is_asset(asset), "{asset} is not one of the bundle's files");
+                assert!(
+                    head.contains("script-src 'self' 'wasm-unsafe-eval'")
+                        && head.contains("style-src 'self'")
+                        && head.contains("connect-src 'self'"),
+                    "{head}"
+                );
+                let request = local_request("GET", asset, vec![]);
+                let (status, _, head) = exchange_request(&server, &access, request);
+                assert!(status == 200 || status == 501, "{asset}: {status}");
+                assert!(head.contains("content-type: "), "{head}");
+            }
+        }
+        // The page says how this origin authorizes it: a local listener hands
+        // the tab a capability, and a proxy leaves authorization to itself.
+        let request = local_request("GET", &format!("/s/{}/{APP_PAGE}", server.initial), vec![]);
+        let (_, body, _) = exchange_request(&server, &access, request);
+        let page = String::from_utf8(body).unwrap();
+        assert!(
+            page.contains("name=\"lh-access\" content=\"capability\""),
+            "{page}"
+        );
+        let proxy = Access::proxy("https://lh.example").expect("a proxy origin");
+        let request = http::Request {
+            method: "GET".into(),
+            target: format!("/s/{}/{APP_PAGE}", server.initial),
+            headers: vec![
+                ("host".into(), "lh.example".into()),
+                ("origin".into(), "https://lh.example".into()),
+            ],
+            body: Vec::new(),
+        };
+        let (status, body, _) = exchange_request(&server, &proxy, request);
+        assert_eq!(status, 200);
+        let page = String::from_utf8(body).unwrap();
+        assert!(
+            page.contains("name=\"lh-access\" content=\"proxy\""),
+            "{page}"
+        );
+        assert!(!page.contains("content=\"capability\""), "{page}");
+        // A public shell admits no view, and the page never reads as an action.
+        assert_eq!(server.views.lock().unwrap().used, used);
+        let page = format!("/s/{}/{APP_PAGE}", server.initial);
+        let (id, action) = selected(&page).unwrap();
+        assert_eq!((id, action), (server.initial.as_str(), APP_PAGE));
+        let request = local_request("POST", &page, vec![capability.header()]);
+        let (status, _, _) = exchange_request(&server, &access, request);
+        assert_eq!(status, 405);
+    }
+
+    /// The head of a stream, read to its blank line and no further: the
+    /// stream itself never ends.
+    fn stream_head(server: &Server, action: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        stream.set_read_timeout(Some(HANG)).unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /s/{}/{} HTTP/1.1\r\nhost: {}\r\nauthorization: {}\r\n\r\n",
+                    server.id, action, server.host, server.authorization
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "{head}");
+            let end = line == "\r\n";
+            head.push_str(&line);
+            if end {
+                return head;
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_stream_names_the_wire_it_speaks() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let head = stream_head(&server, "view");
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("content-type: text/event-stream"), "{head}");
+        assert!(
+            head.lines().any(|line| line == "x-lh-wire: lh-wire-1"),
+            "{head}"
+        );
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert!(head.contains("x-accel-buffering: no"), "{head}");
     }
 }

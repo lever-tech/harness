@@ -1282,6 +1282,12 @@ fn probe_environment(name: &str) -> Value {
 fn probe_output(name: &str, cwd: &Path, command: &str) -> String {
     format!("{name}|{}\n[fixed arg][{command}]", cwd.display())
 }
+/// A real executable that delegates to the POSIX shell. A symlink to a shell
+/// that dispatches on its own name (busybox) fails when the name changes.
+fn shell_launcher(path: &Path) {
+    fs::write(path, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 fn has_probe_shell() -> bool {
     let found = Path::new("/bin/sh").is_file();
     if !found {
@@ -1319,7 +1325,7 @@ fn a_new_session_records_its_resolved_environment() {
     for dir in ["settings", "bin"] {
         fs::create_dir(tmp.path().join(dir)).unwrap();
     }
-    std::os::unix::fs::symlink("/bin/sh", tmp.path().join("bin/launcher")).unwrap();
+    shell_launcher(&tmp.path().join("bin/launcher"));
     // A command inherits lh's own directory; the process prints it.
     let here = tmp.path().canonicalize().unwrap();
     let peer = Peer::start(vec![
@@ -1379,8 +1385,7 @@ fn a_bare_saved_environment_program_is_looked_up_on_path_each_turn() {
     );
     for dir in ["first-bin", "second-bin"] {
         fs::create_dir(tmp.path().join(dir)).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", tmp.path().join(dir).join("fixture-launcher"))
-            .unwrap();
+        shell_launcher(&tmp.path().join(dir).join("fixture-launcher"));
     }
     let launch = |bin: &str, prompt: &str| {
         support::output(lh(tmp.path()).env("PATH", tmp.path().join(bin)).args(turn(

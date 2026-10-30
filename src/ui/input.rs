@@ -13,26 +13,7 @@ const SEQUENCE_LIMIT: usize = 64;
 /// How long the rest of a started sequence may take, so a lone Esc is a key.
 const SEQUENCE_WAIT: Duration = Duration::from_millis(30);
 
-pub use crate::keys::{Code, Key};
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Input {
-    Key(Key),
-    /// Pasted text, or `None` for a paste over the limit.
-    Paste(Option<String>),
-    /// The wheel, or the primary button pressed, dragged, or let go of on a
-    /// cell of the screen, counted from the top left corner.
-    Mouse(Mouse),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mouse {
-    /// `WheelUp`, `WheelDown`, `Click`, `Drag`, or `Release` for the primary
-    /// button, else `Other`.
-    pub code: Code,
-    pub column: usize,
-    pub row: usize,
-}
+pub use lh_core::input::{Code, Input, Key, Mouse};
 
 #[derive(Default)]
 pub struct Decoder {
@@ -120,12 +101,24 @@ impl Decoder {
 #[derive(Default)]
 pub struct Keys {
     decoder: Decoder,
+    /// A newline may be the Enter key a cooked terminal translated while
+    /// the screen was lent to another program. Take one for Enter.
+    resume: bool,
 }
 impl Keys {
     /// The next input, waiting at most about `wait`.
     pub fn read(&mut self, wait: Duration) -> Result<Option<Input>> {
         loop {
             if let Some(input) = self.decoder.next(false) {
+                if self.resume {
+                    self.resume = false;
+                    if let Input::Key(key) = &input
+                        && key.control
+                        && key.code == Code::Char('j')
+                    {
+                        return Ok(Some(Input::Key(Key::new(Code::Enter))));
+                    }
+                }
                 return Ok(Some(input));
             }
             let waiting = self.decoder.waiting();
@@ -146,6 +139,28 @@ impl Keys {
     /// Forget a partial sequence, as after lending the terminal.
     pub fn clear(&mut self) {
         self.decoder = Decoder::default();
+    }
+    /// Accept one translated Enter after the terminal comes back.
+    pub fn resume(&mut self) {
+        self.resume = true;
+    }
+    /// Drop keys that arrived while another program had the terminal.
+    pub fn drain(&mut self) -> Result<()> {
+        self.decoder = Decoder::default();
+        loop {
+            if !ready(Duration::ZERO)? {
+                return Ok(());
+            }
+            let mut bytes = [0; 4096];
+            // SAFETY: the buffer is valid for its length.
+            let count = unsafe { libc::read(0, bytes.as_mut_ptr().cast(), bytes.len()) };
+            match count {
+                1.. => {}
+                0 => return Err(Error::new("InputClosed")),
+                _ if interrupted() => {}
+                _ => return Err(Error::new("InputFailed")),
+            }
+        }
     }
 }
 /// Whether standard input has bytes within `wait`.

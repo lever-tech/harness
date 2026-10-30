@@ -12,7 +12,7 @@ use lh::{
     file::{self, Directory, Open},
     json::Int,
     mcp::Servers,
-    media::{Kind, Media},
+    media::{Kind, Media, Store},
     policy::Action,
     session::{self, Attempt, Frame, Header, Outcome, PolicyRecord, Record, Session, Settings},
     turn::{self, Event, Sink, Task},

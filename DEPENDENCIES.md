@@ -15,28 +15,52 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 | `libc` | Files, signals, process groups, the terminal |
 | `regex-lite` | Policy rules: linear-time regexes |
 | `unicode-width` (no default features) | Unicode 17 per-character terminal-column estimates |
-| `ratatui` (no default features, `crossterm_0_29`) | The frame: the buffer diff, layout rectangles, and the paragraph each row is drawn into |
-| `crossterm` | Terminal backend: the alternate screen and its commands, and the backend the frame draws through |
+| `termion` | The alternate screen and the raw-mode handover around `lh`'s own frame writer |
+
+The workspace has three layers: portable `lh-core` (`serde`, `serde_json`,
+`unicode-width`), a `lh-wasm` cdylib around it, and the native root package.
+`lh-core` owns values, the `Core`/`Local` fold, `View`, `Msg`/`Cmd`, text
+layout, columns, base64, and the semantic `Scene`. It has no clock, path,
+socket, process, or file access; `scripts/core-lint.mjs` enforces that and
+`cargo check -p lh-core --target wasm32-unknown-unknown` is the permanent
+fence. The native root re-exports portable modules and keeps `ring`, `rustls`,
+`httparse`, `libc`, `regex-lite`, and `serde_yaml`, plus every host action a
+`Cmd` names.
+
+The WebAssembly target is `wasm32-unknown-unknown`, built by the pinned rustc
+with `--profile wasm` (`opt-level = "z"`, `panic = "abort"`, LTO, stripped).
+There is no `wasm-bindgen`, `wasm-pack`, or `wasm-opt`: the browser speaks a
+small C ABI and decodes a packed `LHS1` frame in `web/lh.mjs`. `lh-wasm` has no
+I/O, clock, or secret access. The browser side has no build step and no
+framework: `web/lh.mjs` (ABI, frame decode, document and state polls),
+`web/document.mjs` (logical rows grouped into elements),
+`web/composer.mjs` (the textarea, one diff, one edit), `web/app.mjs`
+(transport, dispatch, one poll of each per frame, lifecycle), and
+`web/boot.mjs` (the `/` capability hop). `web/render.mjs` paints a `Scene`
+for an embedding host and the page no longer imports it.
+`web/transport.mjs` carries `/s/ID/view` `AuthorityEvent` frames, and `/` is
+the capability hop. `build.rs` embeds `web/lh.wasm` only when
+`LH_WASM` or that file exists, so `mk check` never builds the browser bundle.
+Current measured artifact: 763.5 KiB raw, 217.0 KiB gzip, inside the enforced
+1 MiB / 350 KiB budget (`scripts/wasm-size.mjs`).
 
 `serde_yaml` is archived upstream and pinned. It brings `indexmap` and
 `unsafe-libyaml`, a transliteration of libyaml; YAML is read only for files
 the user writes, while logs, wire bodies and runtime frames stay JSON.
 
 The terminal backend is a merge decision worth naming. `main` carried a commit
-that swapped crossterm for termion to shrink the tree; the frame renderer that
-followed draws a whole alternate-screen buffer each pass through `ratatui`,
-whose backend and event types are crossterm's, so crossterm returned and the
-crate count went back up. The swap is superseded, not reverted: the commit
-stays in history and `ratatui` plus `crossterm` replace both termion and the
-bare crossterm calls it had removed. Raw mode is still ours, on `libc`
-`termios`, and key decoding is still `src/ui/input.rs`.
+that swapped crossterm for termion to shrink the tree; a later renderer brought
+crossterm back through `ratatui`. The frame is now `lh`'s own: `src/ui/canvas.rs`
+writes every cell of every row, and `termion` supplies only the alternate
+screen and the raw-mode handover. Raw mode is still ours, on `libc` `termios`,
+and key decoding is still `src/ui/input.rs`.
 
 Written here instead:
 
 - HTTP/1.1 client (`src/http/`): blocking, on `std::net`, with `CONNECT`
   proxies.
-- Terminal (`src/ui/terminal.rs`, `src/ui/input.rs`): raw mode on `libc`
-  `termios`, the frame's own rows, and key decoding.
+- Terminal (`src/ui/terminal.rs`, `src/ui/canvas.rs`, `src/ui/input.rs`): raw
+  mode on `libc` `termios`, the frame's own cells and ANSI, and key decoding.
 - URL-safe base64 (`src/base64.rs`).
 - Test temporary directories (`tests/support`).
 - ChatGPT login (`src/auth/chatgpt.rs`), following OpenAI Codex
