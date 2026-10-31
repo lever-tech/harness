@@ -1,6 +1,11 @@
+//! The driver: replay material, jobs and billing. The policy's own tests
+//! are `lh_engine::warming`'s.
 use super::*;
 use crate::record::{Attempt, Record};
-use lh_testkit::{config, tempdir, write};
+use lh_core::usage::Usage;
+use lh_core::warming::{Phase, State};
+use lh_host::config::Config;
+use lh_testkit::{Peer, config, tempdir, write};
 use serde_json::json;
 use std::{sync::mpsc::SyncSender, time::Duration};
 
@@ -8,14 +13,14 @@ const SOURCE: u64 = 128;
 const TOKENS: u64 = 100_000;
 const DELAY_MS: u64 = 3_240_000;
 
-fn fixture() -> Config {
+fn fixture(endpoint: &str) -> Config {
     let dir = tempdir();
     let path = dir.path().join("config.yaml");
     write(
         &path,
         config(json!({
             "default": "fixture",
-            "endpoint": "http://127.0.0.1:1/v1/chat/completions",
+            "endpoint": endpoint,
             "model": "fixture",
             "proxy_env": false,
             "prompt_cache": {"short": 3600, "long": 3600},
@@ -30,57 +35,32 @@ fn fixture() -> Config {
 }
 
 fn prepared(cfg: &Config, source: u64) -> Prepared {
-    request::prepare(
-        cfg,
-        &lh_host::config::frame(cfg, &[]),
-        br#"{"model":"fixture","stream":true,"messages":[]}"#,
-        Vec::new(),
-        source,
-    )
-    .unwrap()
+    let warm = br#"{"model":"fixture","stream":true,"messages":[],"max_tokens":1}"#;
+    let frame = lh_host::config::frame(cfg, &[]);
+    request::prepare(cfg, &frame, &Arc::from(&warm[..]), "s", source).unwrap()
 }
 
-fn usage(tokens: u64) -> Usage {
-    Usage::parse(&json!({"prompt_tokens": tokens, "completion_tokens": 1})).unwrap()
-}
-
-fn configured(cfg: &Config) -> (Arc<Lane>, Clock) {
+/// A lane whose real request reported usage, sending to `endpoint`.
+fn ready(mode: Mode, endpoint: &str, notify: Arc<dyn Fn() + Send + Sync>) -> (Arc<Lane>, Clock) {
+    let cfg = fixture(endpoint);
     let clock = Clock::test(None);
-    let lane = Lane::new(clock.clone(), Arc::new(|| {}));
-    lane.configure(cfg).unwrap();
-    // Evaluate the real scheduler, but never allow a due tick (even a buggy
-    // one) to send traffic. Eligibility and diagnostics precede client lookup.
-    lock(&lane.inner).client = None;
+    let lane = Lane::new(clock.clone(), notify);
+    lane.configure(mode);
     lane.capacity(true);
+    let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
+    lane.real_request(prepared(&cfg, SOURCE), Some("synthetic-key".into()), client);
+    lane.real_usage(Some(TOKENS));
     (lane, clock)
 }
 
-fn ready(mode: Mode) -> (Arc<Lane>, Clock) {
-    let mut cfg = fixture();
-    cfg.file.cache_warming = mode;
-    let (lane, clock) = configured(&cfg);
-    lane.real_request(prepared(&cfg, SOURCE));
-    lane.real_usage(Some(usage(TOKENS)));
-    (lane, clock)
-}
+/// Nothing listens there: a refresh that ever ran would fail to connect.
+const NOWHERE: &str = "http://127.0.0.1:1/v1/chat/completions";
 
-fn tick(lane: &Lane, active: bool) {
-    let end = lock(&lane.inner).expected_end;
-    lane.tick(active, true, false, false, end);
-}
-
-fn inactive(lane: &Lane, reason: &str) {
-    let status = lane.status();
-    assert_eq!(status.state, State::Inactive);
-    assert_eq!(status.reason.as_deref(), Some(reason));
-    assert_eq!(status.next_at_ms, None);
-}
-
-fn metered(clock: &Clock, source: u64, error: Option<&str>) -> Warm {
+fn metered(clock: &Clock, error: Option<&str>) -> Warm {
     Warm {
         at_ms: clock.wall_ms(),
         phase: Phase::Streaming,
-        source,
+        source: SOURCE,
         exchange: Attempt {
             attempt: 1,
             http_status: 200,
@@ -101,321 +81,142 @@ fn metered(clock: &Clock, source: u64, error: Option<&str>) -> Warm {
     }
 }
 
-fn refresh(lane: &Lane, clock: &Clock, succeeded: bool) -> Warm {
-    let mut inner = lock(&lane.inner);
-    let generation = inner.generation;
-    let source = inner.snapshot.as_ref().unwrap().request.source;
-    let record = metered(clock, source, (!succeeded).then_some("IncompleteResponse"));
-    complete(
-        &mut inner,
-        generation,
-        record.clone(),
-        succeeded,
-        clock.moment().millis(),
-    );
-    record
-}
-
-// The worker cannot finish before release. finish_active joins it, so no
-// is_finished polling or scheduling-dependent completion notification is needed.
-fn fake_job(lane: &Lane, record: Warm, succeeded: bool) -> (Arc<Flag>, SyncSender<()>) {
+/// Launches the due refresh, then puts in its place a worker that cannot
+/// finish before release. finish_active joins it, so no completion timing
+/// is involved.
+fn fake_job(
+    lane: &Lane,
+    clock: &Clock,
+    result: Option<(Warm, bool)>,
+) -> (Arc<Flag>, SyncSender<()>) {
+    clock.advance(Duration::from_millis(DELAY_MS));
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert_eq!(lane.status().state, State::Refreshing);
     let flag = Arc::new(Flag::new(false));
     let (release, wait) = mpsc::sync_channel(1);
-    let (send, result) = mpsc::sync_channel(1);
-    let fallback = record.clone();
+    let (send, receiver) = mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
         if wait.recv().is_ok() {
-            let _ = send.send((record, succeeded));
+            let _ = send.send(result);
         }
     });
     let mut inner = lock(&lane.inner);
-    assert!(inner.job.is_none());
+    // The launched one goes nowhere: it is let go, never joined.
     inner.job = Some(Job {
         flag: flag.clone(),
         handle,
-        result,
-        generation: inner.generation,
-        started_ms: lane.clock.moment().millis(),
-        fallback,
+        result: receiver,
     });
     (flag, release)
 }
 
 #[test]
-fn default_active_policy_schedules_only_after_real_usage() {
-    let cfg = fixture();
-    assert_eq!(cfg.file.cache_warming, Mode::Streaming);
-    let request = prepared(&cfg, SOURCE);
-    assert_eq!(request.ttl_s, Some(3600));
-    assert!(request.cost.is_some());
-    assert!(!request.explicit_writes);
-    assert_eq!(request.prompt_tokens, None);
-    let (lane, clock) = configured(&cfg);
-    assert_eq!(lock(&lane.inner).mode, Mode::Streaming);
-    lane.real_request(request);
-    tick(&lane, true);
-    inactive(&lane, "real request in progress");
-    lane.real_usage(Some(usage(TOKENS)));
-    tick(&lane, true);
-    let status = lane.status();
-    assert_eq!(status.state, State::Scheduled);
-    assert_eq!(status.next_at_ms, Some(clock.wall_ms() + DELAY_MS));
-    let decision = status.decision.unwrap();
-    assert_eq!(decision.phase, Phase::Streaming);
-    assert_eq!(decision.continuation_probability, 1.0);
-    assert_eq!(decision.action, Action::Warm);
-    assert!(decision.expected_savings >= warming::MIN_EXPECTED_SAVINGS);
+fn a_due_refresh_sends_the_snapshot_with_the_current_key_and_bills_once() {
+    let stream = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100000,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+    let peer = Peer::start(vec![lh_testkit::response(stream)]);
+    let (done, finished) = mpsc::sync_channel(1);
+    let notify = Arc::new(move || {
+        let _ = done.try_send(());
+    });
+    let (lane, clock) = ready(Mode::Streaming, &peer.url, notify);
     clock.advance(Duration::from_millis(DELAY_MS - 1));
-    tick(&lane, true);
-    assert_eq!(lane.status().state, State::Scheduled);
-    assert!(lock(&lane.inner).job.is_none());
-    assert!(!lane.retained());
-}
-
-#[test]
-fn idle_is_opt_in_and_includes_active_warming() {
-    for mode in [Mode::Streaming, Mode::Idle] {
-        let (lane, clock) = ready(mode);
-        tick(&lane, false);
-        if mode == Mode::Streaming {
-            inactive(&lane, "idle warming disabled");
-        } else {
-            let status = lane.status();
-            assert_eq!(status.state, State::Scheduled);
-            assert_eq!(status.next_at_ms, Some(clock.wall_ms() + DELAY_MS));
-            let decision = status.decision.unwrap();
-            assert_eq!(decision.phase, Phase::Idle);
-            assert_eq!(decision.continuation_probability, 0.15);
-            assert_eq!(decision.action, Action::Warm);
-        }
-        tick(&lane, true);
-        assert_eq!(lane.status().state, State::Scheduled);
-        assert_eq!(lane.status().decision.unwrap().phase, Phase::Streaming);
-        assert!(!lane.retained());
-    }
-}
-
-#[test]
-fn disabled_policy_never_schedules_in_either_phase() {
-    let (lane, clock) = ready(Mode::Off);
-    for active in [true, false] {
-        tick(&lane, active);
-        inactive(&lane, "disabled");
-        clock.advance(Duration::from_millis(DELAY_MS));
-        tick(&lane, active);
-        inactive(&lane, "disabled");
-        assert!(lock(&lane.inner).job.is_none());
-    }
-    assert!(!lane.retained());
-}
-
-#[test]
-fn unknown_lifetime_prices_and_usage_never_schedule() {
-    let mut cfg = fixture();
-    cfg.file.cache_warming = Mode::Idle;
-    let base = prepared(&cfg, SOURCE);
-    let mut no_ttl = base.clone();
-    no_ttl.ttl_s = None;
-    let mut no_cost = base.clone();
-    no_cost.cost = None;
-    let mut no_read = base.clone();
-    no_read.cost.as_mut().unwrap().cache_read_usd_per_million = None;
-    let mut no_write = base.clone();
-    no_write.explicit_writes = true;
-    let mut short_ttl = base.clone();
-    short_ttl.ttl_s = Some(10);
-    for (request, reported, reason) in [
-        (no_ttl, Some(usage(TOKENS)), "cache lifetime unknown"),
-        (no_cost, Some(usage(TOKENS)), "cache prices unknown"),
-        (no_read, Some(usage(TOKENS)), "cache prices unknown"),
-        (no_write, Some(usage(TOKENS)), "cache prices unknown"),
-        (short_ttl, Some(usage(TOKENS)), "cache lifetime too short"),
-        (base.clone(), None, "prompt usage unknown"),
-        (base.clone(), Some(usage(0)), "prompt usage unknown"),
-        (base, Some(usage(100)), "uneconomic"),
-    ] {
-        let (lane, _) = configured(&cfg);
-        lane.real_request(request);
-        lane.real_usage(reported);
-        for active in [true, false] {
-            tick(&lane, active);
-            inactive(&lane, reason);
-            assert!(lock(&lane.inner).job.is_none());
-        }
-        assert!(!lane.retained());
-    }
-}
-
-#[test]
-fn real_busy_suppresses_even_an_overdue_refresh() {
-    let cfg = fixture();
-    let (lane, clock) = configured(&cfg);
-    lane.real_request(prepared(&cfg, SOURCE));
-    clock.advance(Duration::from_millis(DELAY_MS));
-    tick(&lane, true);
-    inactive(&lane, "real request in progress");
-    assert!(lock(&lane.inner).real_busy);
-    assert!(lock(&lane.inner).job.is_none());
-    lane.real_usage(Some(usage(TOKENS)));
-    tick(&lane, true);
-    assert_eq!(lane.status().state, State::Scheduled);
-    assert_eq!(lane.status().next_at_ms, Some(clock.wall_ms()));
-}
-
-#[test]
-fn successful_refreshes_never_extend_the_real_request_horizon() {
-    for (active, horizon) in [
-        (true, warming::ACTIVE_LIMIT_MS),
-        (false, warming::IDLE_LIMIT_MS),
-    ] {
-        let (lane, clock) = ready(Mode::Idle);
-        let real_at = clock.moment().millis();
-        // Simulate completions directly: no due refresh is executed.
-        for delta in [horizon / 3, horizon / 3, horizon / 3 - 1] {
-            clock.advance(Duration::from_millis(delta));
-            let record = refresh(&lane, &clock, true);
-            assert_eq!(lane.take_records(), vec![record]);
-            tick(&lane, active);
-            assert_eq!(lane.status().state, State::Scheduled);
-            assert_eq!(lock(&lane.inner).real_at_ms, real_at);
-            assert_eq!(lock(&lane.inner).refreshed_at_ms, clock.moment().millis());
-            assert_eq!(lane.status().next_at_ms, Some(clock.wall_ms() + DELAY_MS));
-        }
-        clock.advance(Duration::from_millis(1));
-        tick(&lane, active);
-        inactive(&lane, "real-request safety horizon reached");
-        assert_eq!(lock(&lane.inner).real_at_ms, real_at);
-        assert!(!lane.retained());
-        // Only another real request opens a fresh horizon.
-        let cfg = fixture();
-        lane.real_request(prepared(&cfg, SOURCE));
-        lane.real_usage(Some(usage(TOKENS)));
-        tick(&lane, active);
-        assert_eq!(lane.status().state, State::Scheduled);
-        assert_eq!(lock(&lane.inner).real_at_ms, clock.moment().millis());
-    }
-}
-
-#[test]
-fn an_external_log_boundary_invalidates_the_snapshot() {
-    // The owner reads a missing log as empty; `None` is a tick that did not look.
-    for changed in [Some(0), Some(SOURCE - 1), Some(SOURCE + 1)] {
-        let (lane, _) = ready(Mode::Idle);
-        lane.tick(false, true, false, false, changed);
-        inactive(&lane, "session changed");
-        assert!(lock(&lane.inner).snapshot.is_none());
-        assert_eq!(lock(&lane.inner).next_at_ms, None);
-        // Seeing the old boundary again cannot resurrect replay material.
-        lane.tick(false, true, false, false, Some(SOURCE));
-        assert!(lock(&lane.inner).snapshot.is_none());
-        assert!(!lane.retained());
-    }
-}
-
-#[test]
-fn a_known_local_boundary_preserves_snapshot_provenance() {
-    let (lane, clock) = ready(Mode::Idle);
-    let generation = lock(&lane.inner).generation;
-    lane.boundary(SOURCE + 64);
-    lane.tick(false, true, false, false, Some(SOURCE + 64));
-    assert_eq!(lane.status().state, State::Scheduled);
-    assert_eq!(lane.status().next_at_ms, Some(clock.wall_ms() + DELAY_MS));
-    let inner = lock(&lane.inner);
-    let snapshot = inner.snapshot.as_ref().unwrap();
-    assert_eq!(inner.generation, generation);
-    assert_eq!(snapshot.generation, generation);
-    assert_eq!(snapshot.request.source, SOURCE);
-    assert_eq!(inner.expected_end, Some(SOURCE + 64));
-}
-
-#[test]
-fn a_failed_refresh_blocks_retries_until_a_new_real_request() {
-    let (lane, clock) = ready(Mode::Streaming);
-    let record = refresh(&lane, &clock, false);
-    assert!(record.valid());
-    assert_eq!(lane.take_records(), vec![record]);
-    for delta in [0, DELAY_MS] {
-        clock.advance(Duration::from_millis(delta));
-        tick(&lane, true);
-        inactive(&lane, "refresh failed; waiting for real request");
-        assert!(lock(&lane.inner).blocked);
-        assert!(lock(&lane.inner).job.is_none());
-    }
-    let cfg = fixture();
-    lane.real_request(prepared(&cfg, SOURCE + 64));
-    lane.real_usage(Some(usage(TOKENS)));
-    tick(&lane, true);
-    assert!(!lock(&lane.inner).blocked);
-    assert_eq!(lane.status().state, State::Scheduled);
-}
-
-#[test]
-fn pending_billing_blocks_new_jobs_until_taken_and_never_retains_the_owner() {
-    let (lane, clock) = ready(Mode::Streaming);
-    let record = refresh(&lane, &clock, true);
-    clock.advance(Duration::from_millis(DELAY_MS));
-    tick(&lane, true);
-    inactive(&lane, "persisting refresh usage");
-    assert!(lock(&lane.inner).job.is_none());
-    assert!(!lane.retained(), "finished billing never holds the owner");
-    assert_eq!(lane.take_records(), vec![record]);
-    // Taken billing is the owner's to append or drop: the lane forgets it.
-    assert!(lane.take_records().is_empty());
-    lane.boundary(SOURCE + 64);
-    tick(&lane, true);
+    lane.tick(true, true, false, false, Some(SOURCE));
     assert_eq!(lane.status().state, State::Scheduled);
     assert!(!lane.retained());
-}
-
-#[test]
-fn pending_billing_keeps_older_bills_before_newer_ones() {
-    let (lane, clock) = ready(Mode::Streaming);
-    let first = refresh(&lane, &clock, true);
     clock.advance(Duration::from_millis(1));
-    let second = refresh(&lane, &clock, false);
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert!(lane.retained());
+    // Told when it ends, the writer takes its billing: the join only
+    // waits for the worker to exit.
+    finished.recv().unwrap();
+    let (records, warning) = lane.finish_active();
+    assert_eq!(warning, None);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].exchange.http_status, 200);
+    assert_eq!(records[0].source, SOURCE);
+    let requests = peer.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .head
+            .contains("authorization: Bearer synthetic-key\r\n")
+    );
+    assert!(!lane.retained());
+}
+
+#[test]
+fn a_refresh_that_never_connected_leaves_no_billing_and_blocks_replay() {
+    let (lane, clock) = ready(Mode::Streaming, NOWHERE, Arc::new(|| {}));
+    clock.advance(Duration::from_millis(DELAY_MS));
+    lane.tick(true, true, false, false, Some(SOURCE));
+    let (records, warning) = lane.finish_active();
+    assert!(records.is_empty(), "{records:?}");
+    assert_eq!(warning, None);
+    lane.set_active(false);
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert_eq!(
+        lane.status().reason.as_deref(),
+        Some("refresh failed; waiting for real request")
+    );
+    assert!(lock(&lane.inner).request.is_none());
+    assert!(
+        lock(&lane.inner).key.is_none(),
+        "no key kept without a snapshot"
+    );
+}
+
+#[test]
+fn pending_billing_blocks_new_jobs_until_taken_and_keeps_its_order() {
+    let (lane, clock) = ready(Mode::Streaming, NOWHERE, Arc::new(|| {}));
+    let (first, second) = (metered(&clock, None), metered(&clock, Some("Cancelled")));
+    lane.pend(vec![first.clone(), second.clone()]);
+    clock.advance(Duration::from_millis(DELAY_MS));
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert_eq!(
+        lane.status().reason.as_deref(),
+        Some("persisting refresh usage")
+    );
+    assert!(!lane.retained(), "finished billing never holds the owner");
     assert_eq!(lane.take_records(), vec![first, second]);
     assert!(lane.take_records().is_empty());
-    assert!(!lane.retained());
+}
+
+#[test]
+fn a_running_refresh_is_bounded_only_by_its_own_deadline() {
+    let (lane, clock) = ready(Mode::Streaming, NOWHERE, Arc::new(|| {}));
+    let record = metered(&clock, Some("RequestTimeout"));
+    let (flag, release) = fake_job(&lane, &clock, Some((record.clone(), false)));
+    clock.advance(Duration::from_secs(60));
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert!(
+        !flag.load(Ordering::Acquire),
+        "the lane never cancels for time"
+    );
+    assert_eq!(lane.status().state, State::Refreshing);
+    release.send(()).unwrap();
+    assert_eq!(lane.finish_active(), (vec![record], None));
 }
 
 #[test]
 fn real_request_preemption_keeps_stale_billing_without_changing_new_state() {
     for succeeded in [false, true] {
-        let (lane, clock) = ready(Mode::Streaming);
-        let old_generation = lock(&lane.inner).generation;
-        let record = metered(&clock, SOURCE, (!succeeded).then_some("Cancelled"));
-        let (flag, release) = fake_job(&lane, record.clone(), succeeded);
-        clock.advance(Duration::from_millis(1));
-        let cfg = fixture();
-        lane.real_request(prepared(&cfg, SOURCE + 64));
+        let (lane, clock) = ready(Mode::Streaming, NOWHERE, Arc::new(|| {}));
+        let record = metered(&clock, (!succeeded).then_some("Cancelled"));
+        let (flag, release) = fake_job(&lane, &clock, Some((record.clone(), succeeded)));
+        let cfg = fixture(NOWHERE);
+        let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
+        lane.real_request(prepared(&cfg, SOURCE + 64), None, client);
         assert!(flag.load(Ordering::Acquire));
-        assert_ne!(lock(&lane.inner).generation, old_generation);
-        tick(&lane, true);
-        inactive(&lane, "real request in progress");
-        lane.real_usage(Some(usage(TOKENS)));
-        let next = lock(&lane.inner).next_at_ms;
-        let real_at = lock(&lane.inner).real_at_ms;
+        lane.real_usage(Some(TOKENS));
         release.send(()).unwrap();
-        assert_eq!(lane.finish_active().unwrap(), vec![record]);
-        {
-            let inner = lock(&lane.inner);
-            assert!(
-                !inner.blocked,
-                "a stale failure must not block its replacement"
-            );
-            assert_eq!(inner.real_at_ms, real_at);
-            assert_eq!(inner.refreshed_at_ms, real_at);
-            assert_eq!(inner.next_at_ms, next);
-            assert_eq!(inner.snapshot.as_ref().unwrap().request.source, SOURCE + 64);
-        }
-        assert!(lane.take_records().is_empty());
-        assert!(lane.finish_active().unwrap().is_empty());
+        assert_eq!(lane.finish_active(), (vec![record], None));
         lane.set_active(false);
-        assert!(lock(&lane.inner).snapshot.is_none());
-        lane.real_request(prepared(&cfg, SOURCE + 64));
-        lane.real_usage(Some(usage(TOKENS)));
-        tick(&lane, true);
-        assert_eq!(lane.status().state, State::Scheduled);
+        lane.tick(true, true, false, false, Some(SOURCE + 64));
+        assert_eq!(
+            lane.status().state,
+            State::Inactive,
+            "streaming ends with the turn"
+        );
         assert!(!lane.retained());
     }
 }
@@ -431,10 +232,10 @@ fn lifecycle_preemption_cancels_without_forgetting_in_flight_usage() {
         "detached",
         "external",
     ] {
-        let (lane, clock) = ready(Mode::Streaming);
+        let (lane, clock) = ready(Mode::Idle, NOWHERE, Arc::new(|| {}));
         lane.set_active(true);
-        let record = metered(&clock, SOURCE, Some("Cancelled"));
-        let (flag, release) = fake_job(&lane, record.clone(), false);
+        let record = metered(&clock, Some("Cancelled"));
+        let (flag, release) = fake_job(&lane, &clock, Some((record.clone(), false)));
         match cause {
             "inactive" => lane.set_active(false),
             "invalidate" => lane.invalidate("frame changed"),
@@ -447,146 +248,84 @@ fn lifecycle_preemption_cancels_without_forgetting_in_flight_usage() {
         }
         assert!(flag.load(Ordering::Acquire), "{cause}");
         assert!(lane.retained(), "{cause}");
-        assert!(
-            lane.take_records().is_empty(),
-            "worker has not been released"
-        );
+        assert!(lane.take_records().is_empty(), "not released yet");
         release.send(()).unwrap();
-        assert_eq!(lane.finish_active().unwrap(), vec![record], "{cause}");
-        assert!(lane.finish_active().unwrap().is_empty(), "{cause}");
+        assert_eq!(lane.finish_active(), (vec![record], None), "{cause}");
+        assert_eq!(lane.finish_active(), (vec![], None), "{cause}");
         assert!(!lane.retained(), "{cause}");
     }
 }
 
 #[test]
-fn in_flight_refresh_timeout_uses_only_the_test_clock() {
-    let (lane, clock) = ready(Mode::Streaming);
-    let record = metered(&clock, SOURCE, Some("Cancelled"));
-    let (flag, release) = fake_job(&lane, record.clone(), false);
-    tick(&lane, true);
-    assert_eq!(lane.status().state, State::Refreshing);
-    clock.advance(Duration::from_millis(29_999));
-    tick(&lane, true);
-    assert!(!flag.load(Ordering::Acquire));
-    clock.advance(Duration::from_millis(1));
-    tick(&lane, true);
-    assert!(flag.load(Ordering::Acquire));
-    assert!(lane.retained());
-    release.send(()).unwrap();
-    assert_eq!(lane.finish_active().unwrap(), vec![record]);
-    assert!(!lane.retained());
-}
-
-#[test]
-fn finalization_cancels_and_meters_once_without_entering_inference_state() {
-    let (lane, clock) = ready(Mode::Streaming);
-    lane.set_active(true);
-    let record = metered(&clock, SOURCE, Some("Cancelled"));
+fn finalization_meters_once_without_entering_inference_state() {
+    let (lane, clock) = ready(Mode::Streaming, NOWHERE, Arc::new(|| {}));
+    let record = metered(&clock, Some("Cancelled"));
     assert!(record.valid());
-    let (flag, release) = fake_job(&lane, record.clone(), false);
+    let (flag, release) = fake_job(&lane, &clock, Some((record.clone(), false)));
     release.send(()).unwrap();
-    let records = lane.finish_active().unwrap();
+    let (records, _) = lane.finish_active();
     assert!(flag.load(Ordering::Acquire));
     assert_eq!(records, vec![record]);
-    assert!(!lock(&lane.inner).active);
-    assert!(!lock(&lane.inner).real_busy);
-    assert!(lock(&lane.inner).job.is_none());
-    assert!(!lane.retained(), "joined billing never holds the owner");
     let mut core = lh_front::Core::default();
-    core.usage.add(Some(usage(123)), None);
+    core.usage.add(
+        Some(Usage::parse(&json!({"prompt_tokens":123,"completion_tokens":1})).unwrap()),
+        None,
+    );
     core.turn = core.usage.clone();
-    let inference = core.usage.clone();
-    let turn = core.turn.clone();
-    let rows = core.body.len();
+    let (inference, turn, rows) = (core.usage.clone(), core.turn.clone(), core.body.len());
     for record in records {
         core.record_event(Record::Warm(record), clock.moment());
     }
-    assert!(lane.take_records().is_empty());
-    assert!(lane.finish_active().unwrap().is_empty());
     assert_eq!(core.warm_requests, 1);
     assert_eq!(core.warming_usage.prompt, TOKENS);
-    assert_eq!(core.warming_usage.completion, 1);
     assert_eq!(core.warming_usage.cached, TOKENS);
     assert_eq!(core.warming_usage.cost_usd, 0.125);
     assert_eq!(core.usage, inference);
     assert_eq!(core.turn, turn);
     assert!(core.model_activity.is_none());
-    assert!(core.activity.is_none());
     assert!(core.streamed_text.is_empty());
     assert_eq!(core.body.len(), rows);
-    assert!(!lane.retained());
-}
-
-#[test]
-fn insufficient_billing_capacity_blocks_even_a_due_refresh() {
-    let (lane, clock) = ready(Mode::Streaming);
-    lane.capacity(false);
-    clock.advance(Duration::from_millis(DELAY_MS));
-    tick(&lane, true);
-    inactive(&lane, "insufficient log capacity for billing");
-    assert!(lock(&lane.inner).job.is_none());
-    assert!(!lane.retained());
-    lane.capacity(true);
-    tick(&lane, true);
-    assert_eq!(lane.status().state, State::Scheduled);
-}
-
-#[test]
-fn active_writer_boundary_lag_does_not_look_like_an_external_edit() {
-    let (lane, _) = ready(Mode::Streaming);
-    lane.boundary(SOURCE + 64);
-    // The owner may still be looking at an older disk cursor while the
-    // active writer has already published its own append boundary.
-    lane.tick(true, true, false, false, Some(SOURCE));
-    assert_eq!(lane.status().state, State::Scheduled);
-    assert_eq!(
-        lock(&lane.inner).snapshot.as_ref().unwrap().request.source,
-        SOURCE
-    );
 }
 
 #[test]
 fn writer_handoff_stays_closed_after_billing_until_the_turn_is_inactive() {
-    let (lane, clock) = ready(Mode::Idle);
-    let record = metered(&clock, SOURCE, None);
-    let (flag, release) = fake_job(&lane, record.clone(), true);
+    let (lane, clock) = ready(Mode::Idle, NOWHERE, Arc::new(|| {}));
+    let record = metered(&clock, None);
+    let (_flag, release) = fake_job(&lane, &clock, Some((record.clone(), true)));
     release.send(()).unwrap();
-    assert_eq!(lane.finish_active().unwrap(), vec![record]);
-    assert!(flag.load(Ordering::Acquire));
-    tick(&lane, true);
-    inactive(&lane, "writer handoff");
-    assert!(lock(&lane.inner).job.is_none());
-    assert!(!lane.retained());
+    assert_eq!(lane.finish_active(), (vec![record], None));
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert_eq!(lane.status().reason.as_deref(), Some("writer handoff"));
     lane.set_active(false);
-    tick(&lane, false);
+    lane.tick(true, true, false, false, Some(SOURCE));
     assert_eq!(lane.status().state, State::Scheduled);
-    assert_eq!(lane.status().decision.unwrap().phase, Phase::Idle);
 }
 
 #[test]
-fn a_worker_without_a_result_cannot_be_retried_after_finalization() {
-    let (lane, clock) = ready(Mode::Idle);
-    let (send, result) = mpsc::sync_channel(1);
-    let handle = std::thread::spawn(move || drop(send));
-    {
-        let mut inner = lock(&lane.inner);
-        inner.job = Some(Job {
-            flag: Arc::new(Flag::new(false)),
-            handle,
-            result,
-            generation: inner.generation,
-            started_ms: lane.clock.moment().millis(),
-            fallback: metered(&clock, SOURCE, Some("WarmingWorkerFailed")),
-        });
-    }
-    // Either reporting a worker error or returning no records is acceptable;
-    // silently admitting another charged job against this snapshot is not.
-    let records = lane.finish_active().unwrap();
-    assert_eq!(records.len(), 1);
+fn a_failed_or_panicking_worker_warns_once_and_is_never_retried() {
+    let (lane, clock) = ready(Mode::Streaming, NOWHERE, Arc::new(|| {}));
+    let (_flag, release) = fake_job(&lane, &clock, None);
+    lane.panicking();
+    drop(release);
+    let (records, warning) = lane.finish_active();
+    assert!(records.is_empty());
+    assert_eq!(
+        warning.as_deref(),
+        Some("cache warming failed: WarmingWorkerFailed")
+    );
     lane.set_active(false);
-    tick(&lane, false);
-    assert!(lock(&lane.inner).blocked);
-    assert_eq!(lane.status().state, State::Inactive);
-    assert_eq!(lane.status().next_at_ms, None);
-    assert!(lock(&lane.inner).job.is_none());
+    lane.tick(true, true, false, false, Some(SOURCE));
+    assert_eq!(
+        lane.status().reason.as_deref(),
+        Some("refresh worker failed")
+    );
+    assert!(!lane.retained());
+    // Another failure, after a new real request, is not said again.
+    let cfg = fixture(NOWHERE);
+    let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
+    lane.real_request(prepared(&cfg, SOURCE), None, client);
+    lane.real_usage(Some(TOKENS));
+    let (_flag, release) = fake_job(&lane, &clock, None);
+    drop(release);
+    assert_eq!(lane.finish_active(), (vec![], None));
 }

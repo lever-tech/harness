@@ -16,9 +16,10 @@ use lh_core::{
     text,
     url::Url,
     usage::Speed,
+    warming::Mode,
     wire::{self, ModelResult, Reasoning, Wire},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 /// The first retry's delay, which each further one doubles up to the
 /// ceiling. A provider's longer wait than the ceiling fails at once.
@@ -36,6 +37,9 @@ pub struct Body {
     pub prefix: Option<String>,
     /// Replies whose thinking it leaves out.
     pub unsent: usize,
+    /// The refresh that keeps its prompt cache warm, when warming is on:
+    /// the same bytes but the output cap, or why it cannot be replayed.
+    pub warm: Option<Result<Arc<[u8]>>>,
 }
 
 /// One attempt as the engine asks for it. Credentials never cross: the host
@@ -219,7 +223,15 @@ impl Engine {
     fn request(&self, host: &mut dyn Host, frame: &Frame) -> Result<Body> {
         let mut urls = host.media(&self.settings.profile.media)?;
         let messages = &host.history().messages;
-        body(frame, messages, &mut urls, &self.cache_key, self.digest)
+        let warm = self.settings.file.cache_warming != Mode::Off;
+        body(
+            frame,
+            messages,
+            &mut urls,
+            &self.cache_key,
+            self.digest,
+            warm,
+        )
     }
 }
 
@@ -286,6 +298,7 @@ pub fn body(
     urls: &mut Urls,
     cache_key: &str,
     digest: Digest,
+    warm: bool,
 ) -> Result<Body> {
     let to = wire::Target {
         endpoint: &frame.endpoint,
@@ -302,7 +315,9 @@ pub fn body(
         body.extend(extra.clone());
     }
     let bytes = json::encode(&request.body, wire::BODY_LIMIT)?;
+    let warm = warm.then(|| wire::warm_body(frame.wire, &mut request.body).map(Arc::from));
     Ok(Body {
+        warm,
         sha256: hex(&digest(&bytes)[..8]),
         bytes,
         prefix: request.prefix,

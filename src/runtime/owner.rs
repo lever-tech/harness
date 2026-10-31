@@ -1251,11 +1251,7 @@ impl Session {
                 // accepted worker, outside both owner locks, like inference.
                 if configure_warming {
                     configure_warming = false;
-                    if let Err(error) = self.warming.configure(&cfg) {
-                        let result = Err(error);
-                        let _ = emit(Event::Record(Record::done(&result, 0)));
-                        return result;
-                    }
+                    self.warming.configure(cfg.file.cache_warming);
                 }
                 let mut sink = Sink {
                     faulted: false,
@@ -1268,7 +1264,9 @@ impl Session {
                     emit: &mut emit,
                     approve: interactive.then_some(&mut approve as &mut turn::Approve),
                     queued: Some(&queue),
-                    warming: Some(self.warming.clone()),
+                    // No lane when warming is off.
+                    warming: (cfg.file.cache_warming != lh_core::warming::Mode::Off)
+                        .then(|| self.warming.clone()),
                     servers: servers.as_deref().expect("active MCP set"),
                     sessions: self.sessions.as_deref(),
                     seen: run.seen,

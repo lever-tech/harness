@@ -69,19 +69,20 @@ impl Host for Turn<'_, '_> {
         let backend = backend_host(request.endpoint);
         let headers = self.headers(backend.as_deref(), request.affinity);
         if let Some(lane) = &self.sink.warming {
-            if self.cfg.file.cache_warming == lh_core::warming::Mode::Off {
-                lane.invalidate("disabled");
-            } else {
-                match crate::warming::request::prepare(
+            let prepared = match &request.body.warm {
+                None => Err(Error::new("disabled")),
+                Some(Err(error)) => Err(error.clone()),
+                Some(Ok(warm)) => crate::warming::request::prepare(
                     self.cfg,
                     self.frame(),
-                    &request.body.bytes,
-                    headers.clone(),
+                    warm,
+                    self.engine.cache_key(),
                     self.session.bytes(),
-                ) {
-                    Ok(prepared) => lane.real_request(prepared),
-                    Err(error) => lane.invalidate(error.name()),
-                }
+                ),
+            };
+            match prepared {
+                Ok(prepared) => lane.real_request(prepared, self.key.clone(), self.client.clone()),
+                Err(error) => lane.invalidate(error.name()),
             }
         }
         let chatgpt = backend.as_deref() == Some("chatgpt.com");
@@ -95,7 +96,7 @@ impl Host for Turn<'_, '_> {
             }
         };
         if let Some(lane) = &self.sink.warming {
-            lane.real_usage(metering);
+            lane.real_usage(metering.map(|usage| usage.prompt_tokens));
         }
         exchange
     }
@@ -121,25 +122,8 @@ impl Turn<'_, '_> {
     /// besides its body: the stream it accepts, the key, and the backend's
     /// own headers.
     fn headers(&self, backend: Option<&str>, affinity: Option<&str>) -> Vec<(String, String)> {
-        let mut headers = vec![("accept".into(), "text/event-stream".into())];
-        let claude = self.frame().wire == Wire::AnthropicMessages;
-        if claude {
-            headers.push(("anthropic-version".into(), "2023-06-01".into()));
-        }
-        if let Some(key) = &self.key {
-            headers.push(match claude {
-                true => ("x-api-key".into(), key.to_string()),
-                false => ("authorization".into(), format!("Bearer {key}")),
-            });
-        }
-        let session = self.engine.cache_key();
-        headers.extend(backend_headers(
-            backend,
-            self.key.as_deref(),
-            session,
-            affinity,
-        ));
-        headers
+        let (wire, key) = (self.frame().wire, self.key.as_deref());
+        headers(wire, backend, key, self.engine.cache_key(), affinity)
     }
     /// The newest frame, which a started session always has: where requests
     /// go, how, and what they carry.
@@ -343,7 +327,32 @@ pub fn dropped(frame: &Frame, messages: &[Message], path: &Path, taken: &[Kind])
     }
     let mut urls = urls(taken, &messages, &dir)?;
     let key = cache_key(file::sha256, path.as_os_str().as_bytes());
-    Ok(lh_engine::model::body(frame, &messages, &mut urls, &key, file::sha256)?.unsent)
+    Ok(lh_engine::model::body(frame, &messages, &mut urls, &key, file::sha256, false)?.unsent)
+}
+
+/// What a request of `wire` to the backend at HTTPS host `backend` carries
+/// besides its body: the stream it accepts, `key`, and the backend's own
+/// headers for `session` and the run's routing token.
+pub(crate) fn headers(
+    wire: Wire,
+    backend: Option<&str>,
+    key: Option<&str>,
+    session: &str,
+    affinity: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![("accept".into(), "text/event-stream".into())];
+    let claude = wire == Wire::AnthropicMessages;
+    if claude {
+        headers.push(("anthropic-version".into(), "2023-06-01".into()));
+    }
+    if let Some(key) = key {
+        headers.push(match claude {
+            true => ("x-api-key".into(), key.to_string()),
+            false => ("authorization".into(), format!("Bearer {key}")),
+        });
+    }
+    headers.extend(backend_headers(backend, key, session, affinity));
+    headers
 }
 
 /// OpenCode routes and caches by a per-conversation ID and asks clients to
@@ -417,7 +426,14 @@ mod tests {
         backend_headers(host.as_deref(), key, &session_id(path), affinity)
     }
     fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, path: &Path) -> Result<Body> {
-        lh_engine::model::body(frame, messages, urls, &session_id(path), file::sha256)
+        lh_engine::model::body(
+            frame,
+            messages,
+            urls,
+            &session_id(path),
+            file::sha256,
+            false,
+        )
     }
 
     const CODEX: &str = "https://chatgpt.com/backend-api/codex/responses";
