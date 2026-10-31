@@ -2095,3 +2095,7 @@ mod shared;
 
 #[path = "scripted.rs"]
 mod scripted;
+
+// Live control is another real CLI view; reuse the gated provider and PTY.
+#[path = "control.rs"]
+mod control;
