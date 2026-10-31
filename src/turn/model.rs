@@ -266,7 +266,7 @@ impl Turn<'_, '_> {
         let request = Request {
             body: &body.bytes,
             headers,
-            timeout_ms: crate::config::IDLE_TIMEOUT_S * 1000,
+            timeout_ms: lh_config::settings::IDLE_TIMEOUT_S * 1000,
             response_limit: STREAM_LIMIT,
             ..Request::default()
         };

@@ -42,6 +42,11 @@ const KEY: usize = 16;
 const WAIT: Duration = Duration::from_secs(3);
 const STARTS: usize = 3;
 const POLL: Duration = Duration::from_millis(20);
+/// How often a starting view looks for the authority it launched: often, as a
+/// failed look costs one refused connect. `STARTUP_LOOKS` of them bound the
+/// start at 5 s.
+const STARTUP_POLL: Duration = Duration::from_millis(2);
+const STARTUP_LOOKS: usize = 2500;
 const SHUTDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,7 +473,7 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
     let path = socket(root, &identity)?;
     let mut launched: Option<Arc<AtomicBool>> = None;
     let mut attempts = 0;
-    for _ in 0..250 {
+    for _ in 0..STARTUP_LOOKS {
         let connected = (|| -> Result<Connection> {
             check_socket(&path)?;
             let mut stream = connect_socket(&path)?;
@@ -519,7 +524,7 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
             }
             Err(error) => return Err(startup_error(error)),
         }
-        thread::park_timeout(POLL);
+        thread::park_timeout(STARTUP_POLL);
     }
     Err(Error::new("RuntimeStartup"))
 }
@@ -905,7 +910,8 @@ fn serve_with_registry(
         {
             return Ok(());
         }
-        thread::park_timeout(POLL);
+        // The next look comes with a connection, or after the poll interval.
+        crate::clock::readable(listener.as_raw_fd(), POLL);
     }
 }
 struct Saved {
@@ -1213,7 +1219,7 @@ fn read_command(
             ) {
                 return Err(error.into());
             }
-            if clock.sleep(stopping, POLL).is_err() {
+            if clock.readable(stopping, stream.as_raw_fd(), POLL).is_err() {
                 return Ok(None);
             }
             thread::yield_now();
@@ -1271,7 +1277,7 @@ fn exact(
         match error.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => {
-                clock.sleep(&running, left.min(POLL))?;
+                clock.readable(&running, stream.as_raw_fd(), left.min(POLL))?;
                 thread::yield_now();
             }
             _ => return Err(error.into()),

@@ -1121,9 +1121,8 @@ fn a_block_of_calls_folds_into_one_row_a_click_opens() {
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
-    tui.send(b"go\r");
-    tui.until("all done");
-    tui.idle();
+    // The fold comes with the turn's records, after the reply streamed.
+    tui.turn("go", "all done");
     // The reply that follows the call folds it into one row, which answers
     // with the call it holds rather than the command's own row.
     let shown = tui.shown();

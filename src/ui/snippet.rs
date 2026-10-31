@@ -51,7 +51,7 @@ pub fn complete(rest: &str, host: &Host) -> Result<Option<Found>> {
 /// A path form: `/`, `~/`, or `./`, folded; `None` when `rest` is a name.
 pub(super) fn path(rest: &str, host: &Host) -> Result<Option<PathBuf>> {
     if rest.starts_with('/') {
-        return file::resolve(Path::new("/"), Path::new(rest)).map(Some);
+        return lh_config::document::resolve(Path::new("/"), Path::new(rest)).map(Some);
     }
     if rest == "~" || rest.starts_with("~/") {
         let home = host.home.as_deref().ok_or(Error::new("InvalidPath"))?;
@@ -59,11 +59,11 @@ pub(super) fn path(rest: &str, host: &Host) -> Result<Option<PathBuf>> {
         if tail.is_empty() {
             return Ok(Some(home.to_path_buf()));
         }
-        return file::resolve(home, Path::new(tail)).map(Some);
+        return lh_config::document::resolve(home, Path::new(tail)).map(Some);
     }
     if let Some(tail) = rest.strip_prefix("./") {
         let tail = if tail.is_empty() { "." } else { tail };
-        return file::resolve(&host.cwd, Path::new(tail)).map(Some);
+        return lh_config::document::resolve(&host.cwd, Path::new(tail)).map(Some);
     }
     Ok(None)
 }

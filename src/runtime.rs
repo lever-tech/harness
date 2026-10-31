@@ -808,7 +808,7 @@ mod tests {
         let mut cfg = config_at(tmp.path());
         cfg.profile.model = "effective-model".into();
         cfg.effort = Some(Effort::Low);
-        cfg.prompts = crate::config::Prompts {
+        cfg.prompts = lh_config::prompts::Prompts {
             instructions: "effective instructions\nkept exactly".into(),
             compact: "effective compact\nkept exactly".into(),
             resume: "effective resume\nkept exactly".into(),

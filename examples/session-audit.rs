@@ -103,9 +103,39 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/cancel.rs", include_bytes!("../src/cancel.rs")),
     ("src/cli.rs", include_bytes!("../src/cli.rs")),
     ("src/clock.rs", include_bytes!("../src/clock.rs")),
-    ("src/config.md", include_bytes!("../src/config.md")),
-    ("src/config.yaml", include_bytes!("../src/config.yaml")),
+    (
+        "crates/lh-config/src/config.md",
+        include_bytes!("../crates/lh-config/src/config.md"),
+    ),
+    (
+        "crates/lh-config/src/config.yaml",
+        include_bytes!("../crates/lh-config/src/config.yaml"),
+    ),
     ("src/config.rs", include_bytes!("../src/config.rs")),
+    (
+        "crates/lh-config/src/document.rs",
+        include_bytes!("../crates/lh-config/src/document.rs"),
+    ),
+    (
+        "crates/lh-config/src/layer.rs",
+        include_bytes!("../crates/lh-config/src/layer.rs"),
+    ),
+    (
+        "crates/lh-config/src/manual.rs",
+        include_bytes!("../crates/lh-config/src/manual.rs"),
+    ),
+    (
+        "crates/lh-config/src/prompts.rs",
+        include_bytes!("../crates/lh-config/src/prompts.rs"),
+    ),
+    (
+        "crates/lh-config/src/settings.rs",
+        include_bytes!("../crates/lh-config/src/settings.rs"),
+    ),
+    (
+        "crates/lh-config/src/show.rs",
+        include_bytes!("../crates/lh-config/src/show.rs"),
+    ),
     ("src/control.rs", include_bytes!("../src/control.rs")),
     ("src/error.rs", include_bytes!("../src/error.rs")),
     ("src/executor.rs", include_bytes!("../src/executor.rs")),
@@ -148,28 +178,28 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../crates/lh-core/src/policy.rs"),
     ),
     (
-        "src/prompts/agent.md",
-        include_bytes!("../src/prompts/agent.md"),
+        "crates/lh-config/src/prompts/agent.md",
+        include_bytes!("../crates/lh-config/src/prompts/agent.md"),
     ),
     (
         "src/prompts/compact.md",
         include_bytes!("../src/prompts/compact.md"),
     ),
     (
-        "src/prompts/instructions.md",
-        include_bytes!("../src/prompts/instructions.md"),
+        "crates/lh-config/src/prompts/instructions.md",
+        include_bytes!("../crates/lh-config/src/prompts/instructions.md"),
     ),
     (
-        "src/prompts/mcp.md",
-        include_bytes!("../src/prompts/mcp.md"),
+        "crates/lh-config/src/prompts/mcp.md",
+        include_bytes!("../crates/lh-config/src/prompts/mcp.md"),
     ),
     (
         "src/prompts/resume.md",
         include_bytes!("../src/prompts/resume.md"),
     ),
     (
-        "src/prompts/shell.md",
-        include_bytes!("../src/prompts/shell.md"),
+        "crates/lh-config/src/prompts/shell.md",
+        include_bytes!("../crates/lh-config/src/prompts/shell.md"),
     ),
     ("src/queue.rs", include_bytes!("../src/queue.rs")),
     ("src/runtime.rs", include_bytes!("../src/runtime.rs")),
@@ -229,7 +259,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         "src/session/trace.rs",
         include_bytes!("../src/session/trace.rs"),
     ),
-    ("src/roff.rs", include_bytes!("../src/roff.rs")),
+    (
+        "crates/lh-config/src/roff.rs",
+        include_bytes!("../crates/lh-config/src/roff.rs"),
+    ),
     (
         "crates/lh-core/src/sse.rs",
         include_bytes!("../crates/lh-core/src/sse.rs"),
@@ -282,7 +315,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         "crates/lh-core/src/wire/responses.rs",
         include_bytes!("../crates/lh-core/src/wire/responses.rs"),
     ),
-    ("src/yaml.rs", include_bytes!("../src/yaml.rs")),
+    (
+        "crates/lh-config/src/yaml.rs",
+        include_bytes!("../crates/lh-config/src/yaml.rs"),
+    ),
 ];
 fn recipe() -> String {
     let mut digest = Context::new(&SHA256);

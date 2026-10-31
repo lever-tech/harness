@@ -2,7 +2,7 @@
 //! terminal's own, a palette index, or RGB, and the accent pool a session
 //! picks its colour from.
 use serde::{
-    Deserialize,
+    Deserialize, Serialize,
     de::{self, Unexpected, Visitor},
 };
 
@@ -17,6 +17,26 @@ pub enum Color {
 impl<'de> Deserialize<'de> for Color {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
         decoder.deserialize_any(Color::Default)
+    }
+}
+/// Written as the file spells it, so a written colour reads back the same.
+impl Serialize for Color {
+    fn serialize<S: serde::Serializer>(&self, encoder: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Default => encoder.serialize_str("default"),
+            Self::Index(index) => encoder.serialize_u8(*index),
+            Self::Rgb(..) => encoder.serialize_str(&self.hex().unwrap_or_default()),
+        }
+    }
+}
+impl Color {
+    /// The colour as `#rrggbb`, when it is RGB: what a page can draw, since
+    /// the rest belong to the terminal.
+    pub fn hex(self) -> Option<String> {
+        match self {
+            Self::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+            _ => None,
+        }
     }
 }
 impl Visitor<'_> for Color {
@@ -45,7 +65,7 @@ impl Visitor<'_> for Color {
 /// The UI's only colors. By default it uses the terminal's own background and
 /// text colors, palette 8 for secondary, and one of the six bright entries of
 /// the reader's own theme for accent.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Colors {
     pub background: Color,
@@ -81,7 +101,7 @@ pub const ACCENTS: [Color; 6] = [
 /// A session's accent: one color, or a pool of them, from which the session's
 /// id picks one, so a session wears the same color in every view and every
 /// run, and two sessions side by side read as two.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Accent(Vec<Color>);
 impl Accent {
     /// The colors a session may pick from, as the file wrote them.

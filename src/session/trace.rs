@@ -20,7 +20,7 @@ pub(crate) fn turn(cfg: &Config, cost: Option<Cost>, origin: Option<Origin>) -> 
         build: current(),
         cost,
         retry_max: lh_core::json::Int(cfg.file.retry_max),
-        idle_timeout_s: lh_core::json::Int(crate::config::IDLE_TIMEOUT_S),
+        idle_timeout_s: lh_core::json::Int(lh_config::settings::IDLE_TIMEOUT_S),
         command_timeout_s: cfg.file.command_timeout_s,
         command_output_bytes: cfg.profile.command_output_bytes,
         max_running_agents: cfg.profile.max_running_agents,

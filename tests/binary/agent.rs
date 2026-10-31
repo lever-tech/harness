@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 /// Further attempts per model call, which no config changes.
-const RETRIES: usize = ::lh::config::RETRY_MAX as usize;
+const RETRIES: usize = ::lh_config::settings::RETRY_MAX as usize;
 
 /// `lh run` of one prompt with JSON output.
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
@@ -184,7 +184,7 @@ fn each_wire_executes_and_continues_with_recorded_output() {
                 &body["messages"].as_array().unwrap()[..],
             ),
         };
-        let instructions = include_str!("../../src/prompts/instructions.md");
+        let instructions = include_str!("../../crates/lh-config/src/prompts/instructions.md");
         assert_eq!(system.as_str().unwrap(), instructions.trim_end());
         let text = |message: &Value| match &message["content"] {
             Value::Array(blocks) => blocks[0]["text"].clone(),
@@ -900,7 +900,13 @@ fn invalid_configuration_and_cli_do_not_create_sessions() {
         detail.contains(" · path ~/config · line 1, column "),
         "{detail}"
     );
-    assert!(done["at"].as_str().unwrap().starts_with("src/"), "{done}");
+    assert!(
+        done["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("crates/lh-config/src/"),
+        "{done}"
+    );
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(
         stderr.starts_with("lh: InvalidYaml: unknown field `unknown`"),
@@ -2703,16 +2709,19 @@ fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
     );
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
-    // Each retry was preceded by a drop, and the last attempt by none. The
-    // live follower may repeat a drop it already showed (ledger RT07, M16), so
-    // the drops are counted from the log's attempts, not the stream.
+    // Each retry was preceded by a drop, and the last attempt by none: a drop
+    // follows the attempt it undoes, before the next request. The live
+    // follower may replay earlier attempts' lines after the last one (ledger
+    // RT07, M16), each from its `requested`, so only what comes before such a
+    // replay is the last attempt's own; the log's attempts count the retries.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let types: Vec<String> = (stdout.lines())
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].to_string())
         .collect();
     let last = types.iter().rposition(|t| t == "\"attempt\"").unwrap();
     assert!(types[..last].contains(&"\"dropped\"".into()), "{stdout}");
-    assert!(!types[last..].contains(&"\"dropped\"".into()), "{stdout}");
+    let mut own = (types[last + 1..].iter()).take_while(|t| *t != "\"requested\"");
+    assert!(!own.any(|t| t == "\"dropped\""), "{stdout}");
     let log = records(&tmp.path().join("session/conversation.jsonl"));
     let retried: Vec<_> = (log.iter())
         .filter(|r| r["type"] == "attempt")

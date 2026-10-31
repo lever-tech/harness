@@ -10,7 +10,6 @@ mod state;
 mod terminal;
 mod worker;
 
-pub use lh_core::meta::Colors;
 pub use palette::Env as ColorEnv;
 pub use state::Meta as MetaFacts;
 pub use terminal::require_terminal;
@@ -18,7 +17,7 @@ pub use terminal::require_terminal;
 use crate::{
     cancel,
     clock::Clock,
-    config::{self, Config, Paths},
+    config::{Config, Paths},
     error::{Error, PathLabel, Result},
     executor::{self, Argv},
     file::{self, Directory},
@@ -321,8 +320,8 @@ impl<'a> Ui<'a> {
     /// The keys this view answers to and the other names its commands
     /// answer to: the config's own, read once it changes.
     fn bound(state: &mut State, cfg: &Config) {
-        state.keys = cfg.file.keys.clone();
-        state.core.aliases = cfg.file.commands.clone();
+        state.keys = cfg.ui.keys.clone();
+        state.core.aliases = cfg.ui.commands.clone();
     }
     /// What the banner and the status line show of this session: its name,
     /// the profile facts, and the launcher its commands run through.
@@ -340,7 +339,7 @@ impl<'a> Ui<'a> {
             compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
             http: self.cfg.file.allow_http,
             cost: self.cfg.profile.cost.is_some(),
-            notify: self.cfg.file.notify,
+            notify: self.cfg.ui.notify,
             id: session::id(self.sessions, &self.path),
             environment: launcher_line(&self.launcher_in_effect()),
             auto: self.cfg.auto,
@@ -348,7 +347,7 @@ impl<'a> Ui<'a> {
             colors: None,
         };
         let host = Host {
-            snippets: self.cfg.file.snippets.clone(),
+            snippets: self.cfg.ui.snippets.clone(),
             // Local files a prompt names resolve against lh's own directory,
             // which is the one a spawned command inherits.
             cwd: std::env::current_dir().unwrap_or_default(),
@@ -374,7 +373,7 @@ impl<'a> Ui<'a> {
     /// accent from its pool: the session's id is the seed, so the color is
     /// the same in every view and every rerun.
     fn colors(&self) -> Drawn {
-        self.env.colors(&self.cfg.file.colors, &self.state.meta.id)
+        self.env.colors(&self.cfg.ui.colors, &self.state.meta.id)
     }
     fn terminal(&mut self, prompt: Option<String>) -> Result<()> {
         let mut term = Terminal::enter(self.colors())?;
@@ -1008,7 +1007,7 @@ impl<'a> Ui<'a> {
                         let note = note.unwrap_or("keeps cache".into());
                         format!("{} · {note}", next.profile.model)
                     }
-                    (Ok((next, _)), None) => next.profile.model,
+                    (Ok((next, _)), None) => next.profile.model.clone(),
                 };
                 Item {
                     current: name == self.cfg.name,
@@ -1043,13 +1042,13 @@ impl<'a> Ui<'a> {
         frame.map_or(self.cfg.profile.wire, |frame| frame.wire)
     }
     fn set_effort(&mut self, value: &str) -> Result<()> {
-        let effort =
-            Effort::parse(value).ok_or_else(|| config::invalid_effort(self.cfg.efforts()))?;
+        let effort = Effort::parse(value)
+            .ok_or_else(|| lh_config::settings::invalid_effort(self.cfg.efforts()))?;
         // The wire that sends the effort must take it, whatever the config
         // now says.
         let wire = self.sending_wire();
         if !wire.efforts().contains(&effort) {
-            return Err(config::invalid_effort(wire.efforts()));
+            return Err(lh_config::settings::invalid_effort(wire.efforts()));
         }
         let mut next = self.cfg.clone();
         next.set_effort(effort)?;
@@ -1260,7 +1259,7 @@ impl<'a> Ui<'a> {
     /// turn here does not call them a config change.
     fn take_frame(&mut self, frame: &Frame) {
         let own = Config::load(self.config_path, Some(&self.cfg.name));
-        let own = own.map(|cfg| cfg.prompts.instructions);
+        let own = own.map(|cfg| cfg.prompts.instructions.clone());
         self.instructions = match own {
             Ok(own) if own == frame.instructions => None,
             _ => Some(frame.instructions.clone()),
@@ -1373,7 +1372,7 @@ impl<'a> Ui<'a> {
             whole: true,
             ..Reframe::default()
         };
-        self.state.keys = next.file.keys.clone();
+        self.state.keys = next.ui.keys.clone();
         // The switch is the user's, so it moves the session to the new
         // profile's place, replacing an `/environment` override.
         self.launcher = Some(next.profile.environment.clone());

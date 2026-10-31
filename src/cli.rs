@@ -11,10 +11,11 @@ use crate::{
     mcp::{Failure as McpFailure, Launch, Servers},
     output,
     record::Failure,
-    roff, session,
+    session,
     turn::{self, Event, Task},
     ui,
 };
+use lh_config::roff;
 use lh_core::{conversation::Role, error::Class, text};
 use lh_core::{
     policy::Action, policy::Rules, policy::Verdict, record::Attempt, record::Outcome,
@@ -396,7 +397,7 @@ fn man_page(out: &mut dyn Write) -> Result<()> {
             None => writeln!(out, ".SS {}", roff::text(line))?,
         }
     }
-    out.write_all(config::man().as_bytes())?;
+    out.write_all(lh_config::manual::man().as_bytes())?;
     out.flush()?;
     Ok(())
 }
@@ -1408,7 +1409,7 @@ fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         true => writeln!(out, "Wrote {}", path.display())?,
         false => writeln!(out, "{} is the default already.", path.display())?,
     }
-    let (profile, key) = config::starter();
+    let (profile, key) = lh_config::layer::starter();
     match key {
         Some(key) => writeln!(
             out,
@@ -1435,7 +1436,7 @@ fn show(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 /// `config help`: the manual for the file, from the binary itself, so a
 /// reader needs neither the repository nor the source.
 fn manual(_invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    out.write_all(config::manual().as_bytes())?;
+    out.write_all(lh_config::manual::manual().as_bytes())?;
     out.flush()?;
     Ok(0)
 }
@@ -1443,7 +1444,7 @@ fn manual(_invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 /// `config default`: the built-in file, comments included, without writing
 /// anything.
 fn default_config(_invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
-    out.write_all(config::DEFAULT.as_bytes())?;
+    out.write_all(lh_config::layer::DEFAULT.as_bytes())?;
     out.flush()?;
     Ok(0)
 }
@@ -1542,7 +1543,7 @@ mod tests {
             let name = roff::text(line.split_once("  ").unwrap().0);
             assert!(page.contains(&format!(".IP \"{name}\" 2\n")), "{line}");
         }
-        for field in config::Layer::FIELDS {
+        for field in lh_config::layer::Layer::FIELDS {
             let entry = format!(".IP \"\\fB{}\\fP\" 2\n", field.name);
             assert!(page.contains(&entry), "{}", field.name);
         }
@@ -1750,8 +1751,8 @@ mod tests {
     fn config_help_and_config_default_print_the_built_in_texts() {
         let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
         for (line, expected) in [
-            ("config help", config::manual()),
-            ("config default", config::DEFAULT.to_owned()),
+            ("config help", lh_config::manual::manual()),
+            ("config default", lh_config::layer::DEFAULT.to_owned()),
         ] {
             let words = args(line);
             let invocation = parse(&words).unwrap();

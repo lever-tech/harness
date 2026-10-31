@@ -998,8 +998,8 @@ mod tests {
     use super::*;
     // The prompts are the root package's, beside the config that names
     // them; the schema and the text it documents are checked together.
-    const SHELL: &str = include_str!("../../../src/prompts/shell.md");
-    const MCP: &str = include_str!("../../../src/prompts/mcp.md");
+    const SHELL: &str = include_str!("../../lh-config/src/prompts/shell.md");
+    const MCP: &str = include_str!("../../lh-config/src/prompts/mcp.md");
     #[test]
     fn the_arguments_are_the_command_and_an_optional_timeout() {
         let args = |arguments: &str| Call::shell("c".into(), arguments.into()).arguments(false);

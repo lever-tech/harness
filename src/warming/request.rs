@@ -133,7 +133,7 @@ pub fn prepare(
         endpoint: frame.endpoint.as_str().into(),
         wire: frame.wire,
         cache_ttl: frame.cache_ttl,
-        timeout_ms: crate::config::IDLE_TIMEOUT_S * 1000,
+        timeout_ms: lh_config::settings::IDLE_TIMEOUT_S * 1000,
         sha256,
     })
 }

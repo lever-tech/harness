@@ -68,11 +68,11 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
             /// it: what its type takes, and its doc comment.
             pub const FIELDS: &'static [Field] = &[#(#rows),*];
             /// This layer over `under`: a field set here wins whole.
-            fn over(self, under: Self) -> Self {
+            pub(crate) fn over(self, under: Self) -> Self {
                 Self { #(#merges),* }
             }
             /// Whether this layer sets `field`.
-            fn sets(&self, field: &str) -> bool {
+            pub(crate) fn sets(&self, field: &str) -> bool {
                 match field {
                     #(#set,)*
                     _ => false,

@@ -15,9 +15,6 @@ pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSI
 
 // ======== Primitives
 
-// The manual as a page, for `man`.
-pub mod roff;
-
 // Error names, never secrets.
 pub mod error;
 
@@ -29,9 +26,6 @@ pub mod clock;
 
 // Prompts the user sends while a turn runs, taken at its next pause.
 pub mod queue;
-
-// Strict YAML for the files a user writes: the configuration and a policy.
-pub mod yaml;
 
 // Bounded reads, private files, locked stores.
 pub mod file;
