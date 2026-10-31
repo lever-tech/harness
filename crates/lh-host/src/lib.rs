@@ -50,6 +50,9 @@ pub mod mcp;
 // HTTPS exchanges over pooled connections.
 pub mod http;
 
+// One cache refresh, metered and never retried.
+pub mod warm;
+
 // The configuration file and its profiles.
 pub mod config;
 

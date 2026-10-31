@@ -38,6 +38,7 @@ use lh_core::{
     record::Record, record::Settings, wire::Effort,
 };
 pub use model::dropped;
+pub(crate) use model::headers;
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},
@@ -368,10 +369,7 @@ pub fn run(
         Err(error) => {
             // Billing the turn could not take stays for the owner's idle
             // append, which tries once.
-            if let Some(lane) = &sink.warming
-                && let Err(error) = lane.join_active()
-            {
-                let content = format!("cache warming failed: {}", error.name());
+            if let Some(content) = sink.warming.as_ref().and_then(|lane| lane.join_active()) {
                 let _ = sink.report(Event::Warning { content });
             }
             if let Some(session) = log.as_mut() {
@@ -684,7 +682,7 @@ pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
 
 struct Turn<'a, 'b> {
     cfg: &'a Config,
-    client: Client,
+    client: Arc<Client>,
     session: &'a mut Session,
     path: PathBuf,
     /// The launcher the session's commands run through, frozen from the
@@ -716,12 +714,12 @@ impl<'a, 'b> Turn<'a, 'b> {
                 content: "Plaintext HTTP explicitly enabled".into(),
             })?;
         }
-        let client = Client::with_environment(
+        let client = Arc::new(Client::with_environment(
             cfg.file.ca_file.as_deref(),
             cfg.file.proxy_env,
             cfg.variables.as_slice(),
             clock.clone(),
-        )?;
+        )?);
         let key = cfg.profile.api_key_command.as_deref();
         let key = key
             .map(|command| api_key(cfg, command, flag, clock))
@@ -1045,12 +1043,10 @@ impl Turn<'_, '_> {
         let Some(lane) = self.sink.warming.clone() else {
             return;
         };
-        match lane.finish_active() {
-            Ok(records) => self.warm_records(records),
-            Err(error) => {
-                let content = format!("cache warming failed: {}", error.name());
-                let _ = self.sink.report(Event::Warning { content });
-            }
+        let (records, warning) = lane.finish_active();
+        self.warm_records(records);
+        if let Some(content) = warning {
+            let _ = self.sink.report(Event::Warning { content });
         }
     }
     /// Fault the log after `error`: it takes no more records until the
@@ -1395,9 +1391,12 @@ mod tests {
     ) -> (Result<Outcome>, bool, Vec<String>, u64) {
         let (_peer, cfg, clock) = followed(tmp, response(&chat(None)));
         let path = tmp.join("session");
-        lh_host::session::fault::plant(&path, kind);
         let servers = Servers::new(clock.clone());
         let lane = crate::warming::Lane::new(clock.clone(), Arc::new(|| {}));
+        match kind {
+            "panic" => lane.panicking(),
+            kind => lh_host::session::fault::plant(&path, kind),
+        }
         let bill = lane.clone();
         let warm = crate::record::Warm {
             at_ms: clock.wall_ms(),
@@ -1418,7 +1417,9 @@ mod tests {
                 Event::Record(Record::Message { message }) if message.role == Role::Assistant => {
                     bill.pend(vec![warm.clone()]);
                 }
-                Event::Warning { content } if content.starts_with(LOG_FAILED) => {
+                Event::Warning { content }
+                    if content.starts_with(LOG_FAILED) || content.starts_with("cache warming") =>
+                {
                     warnings.push(content);
                 }
                 _ => {}
@@ -1466,6 +1467,15 @@ mod tests {
         assert!(faulted, "the owner starts nothing after this turn");
         assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
         assert_eq!(seen, 0, "an unsynced Done is no completion boundary");
+    }
+
+    #[test]
+    fn a_panicking_refresh_warns_and_the_turn_still_completes() {
+        let tmp = tempdir();
+        let (result, faulted, warnings, _) = planted(tmp.path(), "panic");
+        assert_eq!(result.unwrap(), Outcome::Completed);
+        assert!(!faulted);
+        assert_eq!(warnings, ["cache warming failed: WarmingWorkerFailed"]);
     }
 
     #[test]

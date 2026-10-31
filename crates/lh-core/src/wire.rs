@@ -823,6 +823,49 @@ pub fn account<D: Decode>(decoder: &mut D, input: impl BufRead) -> Result<()> {
     Err(Error::new("IncompleteStream"))
 }
 
+/// Bytes one refresh body may take: replay material is kept up to an hour
+/// per session, so not inference's whole limit.
+pub const WARM_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The refresh that keeps `body`'s prompt cache warm: the same request with
+/// only its output cap at one token. A cap alias or budget thinking it
+/// cannot replay safely refuses the refresh, never the request. `body` is
+/// left as it was.
+pub fn warm_body(wire: Wire, body: &mut Value) -> Result<Vec<u8>> {
+    let cap = match wire {
+        Wire::ChatCompletions | Wire::AnthropicMessages => "max_tokens",
+        Wire::OpenaiResponses => "max_output_tokens",
+    };
+    let aliases = [
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "max_new_tokens",
+    ];
+    if aliases
+        .iter()
+        .any(|key| *key != cap && body.get(*key).is_some())
+    {
+        return Err(Error::new("UnsafeWarmCap"));
+    }
+    if wire == Wire::AnthropicMessages {
+        anthropic::check_warming(body)?;
+    }
+    let Some(fields) = body.as_object_mut() else {
+        return Err(Error::new("InvalidWarmRequest"));
+    };
+    if fields.get("stream").and_then(Value::as_bool) != Some(true) {
+        return Err(Error::new("InvalidWarmRequest"));
+    }
+    let old = fields.insert(cap.into(), 1.into());
+    let bytes = crate::json::encode(&*fields, WARM_LIMIT);
+    match old {
+        Some(old) => fields.insert(cap.into(), old),
+        None => fields.remove(cap),
+    };
+    bytes.map_err(|_| Error::new("WarmRequestLimit"))
+}
+
 /// Decodes `input`, read `width` bytes at a time.
 #[cfg(test)]
 pub(crate) fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()> {
@@ -834,6 +877,64 @@ pub(crate) fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Re
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_warm_body_changes_only_the_cap_and_leaves_the_request_as_it_was() {
+        for wire in Wire::ALL {
+            let cap = match wire {
+                Wire::OpenaiResponses => "max_output_tokens",
+                _ => "max_tokens",
+            };
+            for set in [Some(8192), None] {
+                let mut body = json!({"model":"m","stream":true,"input":[1,2],
+                    "metadata":{"user_id":"u"},"temperature":0.7});
+                if let Some(set) = set {
+                    body[cap] = set.into();
+                }
+                let before = body.clone();
+                let warm = warm_body(wire, &mut body).unwrap();
+                assert_eq!(body, before, "{wire:?}");
+                let mut expected = before.clone();
+                expected[cap] = 1.into();
+                assert_eq!(serde_json::from_slice::<Value>(&warm).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cap_aliases_budget_thinking_and_unstreamed_bodies_are_never_replayed() {
+        for wire in Wire::ALL {
+            let other = match wire {
+                Wire::OpenaiResponses => "max_tokens",
+                _ => "max_output_tokens",
+            };
+            for alias in ["max_completion_tokens", "max_new_tokens", other] {
+                let mut body = json!({"stream":true});
+                body[alias] = 8192.into();
+                let error = warm_body(wire, &mut body).unwrap_err();
+                assert_eq!(error.name(), "UnsafeWarmCap", "{wire:?} {alias}");
+            }
+            for body in [json!({"stream":false}), json!({}), json!([])] {
+                let error = warm_body(wire, &mut body.clone()).unwrap_err();
+                assert_eq!(error.name(), "InvalidWarmRequest");
+            }
+            let mut large = json!({"stream":true,"input":"x".repeat(WARM_LIMIT)});
+            let error = warm_body(wire, &mut large).unwrap_err();
+            assert_eq!(error.name(), "WarmRequestLimit");
+        }
+        for thinking in [
+            json!({"type":"enabled","budget_tokens":1024}),
+            json!({"type":"adaptive","budget_tokens":1024}),
+            json!({"type":"unknown"}),
+            json!(null),
+        ] {
+            let mut body = json!({"stream":true,"thinking":thinking});
+            let error = warm_body(Wire::AnthropicMessages, &mut body).unwrap_err();
+            assert_eq!(error.name(), "UnsafeWarmThinking");
+        }
+        let mut adaptive = json!({"stream":true,"thinking":{"type":"adaptive"}});
+        assert!(warm_body(Wire::AnthropicMessages, &mut adaptive).is_ok());
+    }
 
     /// A sealed reply of `wire` holding `output`, with `reasoning` as its text.
     fn replay(wire: Wire, output: Vec<Value>, reasoning: &str, prefix: Option<&str>) -> Replay {

@@ -1,68 +1,39 @@
-//! Replay of one real request, with only its output cap changed. Snapshots
-//! contain credentials and conversation bytes: they are transient, never Debug
-//! or serialized, and generated output is drained only for accounting.
-use lh_core::error::{Error, Fact, Result};
-use lh_core::{json, usage::Cost};
+//! Replay material for one real request: its refresh body, with only the
+//! output cap changed, and where and how it goes. Never a credential: the
+//! driver attaches the current key when it sends.
+use lh_core::error::{Error, Result};
 use lh_core::{
-    record::Frame,
-    wire::{self, CacheTtl, Decode, Wire, anthropic, chat, responses},
-};
-use lh_core::{
-    record::{Attempt, Failure, Warm},
+    record::{Frame, Warm},
+    usage::Cost,
     warming::Phase,
+    wire::{CacheTtl, Wire},
 };
-use lh_host::{
-    cancel::{self, Flag},
-    config::Config,
-    http::{Client, Request},
-};
-use serde_json::Value;
-use std::{
-    io::BufReader,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use lh_engine::warming::Snapshot;
+use lh_host::{cancel::Flag, config::Config, http::Client, warm};
+use std::sync::Arc;
 
-/// A one-token reply needs little output, but encrypted reasoning and terminal
-/// accounting still have room. Each SSE event has its wire's separate bound.
-const STREAM_LIMIT: usize = 16 * 1024 * 1024;
-/// Auxiliary snapshots must not retain inference's 512 MiB body per owner.
-const REQUEST_LIMIT: usize = 16 * 1024 * 1024;
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Private replay material and the metadata its session owner may schedule.
-/// Clones share the potentially large body and the secret headers.
-#[derive(Clone)]
+/// What a refresh of one real request sends, and what schedules it.
 pub struct Prepared {
-    pub ttl_s: Option<u32>,
-    pub cost: Option<Cost>,
-    pub explicit_writes: bool,
-    pub source: u64,
-    /// Filled by the host only from this real request's reported usage.
-    pub prompt_tokens: Option<u64>,
+    pub snapshot: Snapshot,
     body: Arc<[u8]>,
-    headers: Arc<[(String, String)]>,
     endpoint: Arc<str>,
+    backend: Option<String>,
     wire: Wire,
     cache_ttl: Option<CacheTtl>,
-    timeout_ms: u32,
+    /// The session's prompt-cache key, which backends route by.
+    session: Arc<str>,
     pub(super) sha256: String,
 }
 
-/// Snapshot the final real body, after all extra fields have been merged.
-/// Unsafe cap aliases or budget-based thinking disable replay, not inference.
+/// The replay of the real request `frame` made, as its refresh body `warm`.
+/// A profile changed since, or an unknown lifetime or price, refuses it.
 pub fn prepare(
     cfg: &Config,
     frame: &Frame,
-    body: &[u8],
-    mut headers: Vec<(String, String)>,
+    warm: &Arc<[u8]>,
+    session: &str,
     source: u64,
 ) -> Result<Prepared> {
-    if body.len() > REQUEST_LIMIT {
-        return Err(Error::new("WarmRequestLimit"));
-    }
-    // Cheap metadata gates precede JSON parsing and any body allocation. A
-    // known cheap price is still a snapshot: only the host decides economics.
     if cfg.profile.model != frame.model
         || cfg.profile.endpoint != frame.endpoint
         || cfg.profile.wire != frame.wire
@@ -73,73 +44,36 @@ pub fn prepare(
         .profile
         .prompt_cache_lifetime(frame)
         .ok_or_else(|| Error::new("WarmCacheLifetimeUnknown"))?;
-    let cost = cfg
-        .profile
-        .cost
-        .ok_or_else(|| Error::new("WarmPriceUnavailable"))?;
+    // A known cheap price is still a snapshot: only the lane decides economics.
     let explicit_writes = frame.wire == Wire::AnthropicMessages
         || frame
             .extra_body
             .as_ref()
             .and_then(|extra| extra.get("cache_control"))
             .is_some_and(|cache| cache["type"].as_str() == Some("ephemeral"));
-    if !priced(cost, explicit_writes) {
-        return Err(Error::new("WarmPriceUnavailable"));
-    }
-    let mut body = json::value(body)?;
-    if body.get("model").and_then(Value::as_str) != Some(frame.model.as_str())
-        || body.get("stream").and_then(Value::as_bool) != Some(true)
-    {
-        return Err(Error::new("InvalidWarmRequest"));
-    }
-    let cap = match frame.wire {
-        Wire::ChatCompletions | Wire::AnthropicMessages => "max_tokens",
-        Wire::OpenaiResponses => "max_output_tokens",
-    };
-    if [
-        "max_tokens",
-        "max_completion_tokens",
-        "max_output_tokens",
-        "max_new_tokens",
-    ]
-    .iter()
-    .any(|key| *key != cap && body.get(*key).is_some())
-    {
-        return Err(Error::new("UnsafeWarmCap"));
-    }
-    if frame.wire == Wire::AnthropicMessages {
-        anthropic::check_warming(&body)?;
-    }
-    let explicit_writes = frame.wire == Wire::AnthropicMessages
-        || body["cache_control"]["type"].as_str() == Some("ephemeral");
-    if !priced(cost, explicit_writes) {
-        return Err(Error::new("WarmPriceUnavailable"));
-    }
-    body[cap] = 1.into();
-    let body = json::encode(&body, REQUEST_LIMIT).map_err(|_| Error::new("WarmRequestLimit"))?;
-    let digest = lh_host::file::sha256(&body);
-    let sha256 = lh_core::digest::hex(&digest[..8]);
-    // A routing token belongs to Started..Done, not to background traffic.
-    // All auth and session/cache-affinity headers otherwise remain verbatim.
-    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-codex-turn-state"));
+    let cost = (cfg.profile.cost)
+        .filter(|cost| priced(*cost, explicit_writes))
+        .ok_or_else(|| Error::new("WarmPriceUnavailable"))?;
+    let digest = lh_host::file::sha256(warm);
     Ok(Prepared {
-        ttl_s: Some(ttl_s),
-        cost: Some(cost),
-        explicit_writes,
-        source,
-        prompt_tokens: None,
-        body: body.into(),
-        headers: headers.into(),
+        snapshot: Snapshot {
+            ttl_s,
+            cost,
+            explicit_writes,
+            source,
+        },
+        body: warm.clone(),
         endpoint: frame.endpoint.as_str().into(),
+        backend: lh_engine::model::backend_host(&frame.endpoint),
         wire: frame.wire,
         cache_ttl: frame.cache_ttl,
-        timeout_ms: lh_config::settings::IDLE_TIMEOUT_S * 1000,
-        sha256,
+        session: session.into(),
+        sha256: lh_core::digest::hex(&digest[..8]),
     })
 }
 
 /// Prompt size is not known yet. Keep any complete pricing tier, including
-/// zero rates; the host selects the actual tier once ordinary usage arrives.
+/// zero rates; the lane selects the actual tier once ordinary usage arrives.
 fn priced(cost: Cost, explicit_writes: bool) -> bool {
     let known = |rates: Cost| {
         rates.cache_read_usd_per_million.is_some()
@@ -148,103 +82,47 @@ fn priced(cost: Cost, explicit_writes: bool) -> bool {
     cost.valid() && (known(cost.rates(0)) || known(cost.rates(u64::MAX)))
 }
 
-/// Exactly one HTTP exchange: no retries, credential commands, generated
-/// messages, provider-state replay, or tool execution. The bool confirms a
-/// fully framed terminal accounting drain, not the validity of its answer.
-pub fn execute(prepared: &Prepared, phase: Phase, client: &Client, flag: &Flag) -> (Warm, bool) {
-    let clock = client.clock();
-    let started = clock.now();
-    let deadline = started + TOTAL_TIMEOUT;
-    let mut warm = Warm {
-        at_ms: clock.wall_ms(),
-        phase,
-        source: prepared.source,
-        exchange: Attempt {
-            attempt: 1,
-            body_sha256: prepared.sha256.clone(),
-            ..Attempt::default()
-        },
-    };
-    let exchange = &mut warm.exchange;
-    let result = match prepared.wire {
-        Wire::ChatCompletions => send::<chat::Decoder>(prepared, client, flag, deadline, exchange),
-        Wire::OpenaiResponses => {
-            send::<responses::Decoder>(prepared, client, flag, deadline, exchange)
-        }
-        Wire::AnthropicMessages => {
-            send::<anthropic::Decoder>(prepared, client, flag, deadline, exchange)
-        }
-    };
-    let result = cancel::check(flag).and(result);
-    let result = if clock.now() >= deadline {
-        Err(Error::new("RequestTimeout"))
-    } else {
-        result
-    };
-    let confirmed = result.is_ok() && exchange.usage.is_some();
-    let Failure { error, detail, at } = Failure::of(&result);
-    exchange.error = error;
-    exchange.detail = detail;
-    exchange.at = at;
-    exchange.ms = clock
-        .since(started)
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX);
-    exchange.cost_usd_estimate = exchange
-        .usage
-        .filter(|usage| !usage.reports_cost())
-        .zip(prepared.cost)
-        .and_then(|(usage, cost)| usage.estimate(&cost, prepared.cache_ttl));
-    (warm, confirmed)
-}
-
-fn send<D: Decode + Default>(
-    prepared: &Prepared,
-    client: &Client,
-    flag: &Flag,
-    deadline: Instant,
-    exchange: &mut Attempt,
-) -> Result<()> {
-    let request = Request {
-        body: &prepared.body,
-        headers: &prepared.headers,
-        timeout_ms: prepared.timeout_ms,
-        deadline: Some(deadline),
-        response_limit: STREAM_LIMIT,
-        ..Request::default()
-    };
-    let mut decoder = D::default();
-    let result = client
-        .post(&prepared.endpoint, request, flag)
-        .and_then(|mut response| {
-            exchange.http_status = response.status;
-            let result = match response.status {
-                200 if response.event_stream => {
-                    wire::account(&mut decoder, BufReader::new(&mut response))
-                }
-                200 => Err(Error::new("NotEventStream")),
-                status => Err(Error::new("HttpStatus").with(Fact::Status(status))),
-            };
-            exchange.bytes = response.bytes;
-            result
-        });
-    // A partial stream may have trustworthy input accounting. Record it even
-    // on failure, but never turn it into a confirmed refresh or a retry.
-    let usage = decoder.usage();
-    exchange.usage = usage.as_ref().ok().copied().flatten();
-    result.and(usage.map(|_| ()))
+impl Prepared {
+    /// Sends the refresh once, with `key` and the backend's headers but
+    /// never the real turn's routing token.
+    pub fn send(
+        &self,
+        key: Option<&str>,
+        phase: Phase,
+        client: &Client,
+        flag: &Flag,
+    ) -> Option<(Warm, bool)> {
+        let backend = self.backend.as_deref();
+        let headers = crate::turn::headers(self.wire, backend, key, &self.session, None);
+        let refresh = warm::Refresh {
+            endpoint: &self.endpoint,
+            wire: self.wire,
+            body: &self.body,
+            headers: &headers,
+            cost: Some(self.snapshot.cost),
+            cache_ttl: self.cache_ttl,
+            sha256: &self.sha256,
+            source: self.snapshot.source,
+        };
+        warm::send(&refresh, phase, client, flag)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lh_core::conversation::{Message, Role};
+    use lh_core::error::Result;
+    use lh_core::json;
     use lh_core::media::Urls;
+    use lh_core::wire::{self, Decode, anthropic, chat, responses};
     use lh_core::wire::{Effort, Target};
     use lh_host::clock::{Clock, TEST_START_MS};
+    use lh_host::http::Client;
     use lh_testkit::{Peer, TempDir, config, events, tempdir, write};
+    use serde_json::Value;
     use serde_json::json;
+    use std::io::BufReader;
 
     fn fixture(wire: Wire, endpoint: &str) -> (TempDir, Config, Frame, Value) {
         let dir = tempdir();
@@ -303,37 +181,25 @@ mod tests {
         (dir, cfg, frame, body)
     }
 
-    fn headers() -> Vec<(String, String)> {
-        vec![
-            ("authorization".into(), "Bearer synthetic-secret".into()),
-            ("session-id".into(), "synthetic-session-cache".into()),
-            (
-                "x-opencode-session".into(),
-                "synthetic-opencode-cache".into(),
-            ),
-            ("X-Codex-Turn-State".into(), "synthetic-turn-private".into()),
-        ]
+    fn prepared(cfg: &Config, frame: &Frame, body: &Value) -> Prepared {
+        let warm = wire::warm_body(frame.wire, &mut body.clone()).unwrap();
+        prepare(cfg, frame, &Arc::from(warm), "synthetic-session-cache", 77).unwrap()
     }
 
-    fn prepared(cfg: &Config, frame: &Frame, body: &Value) -> Prepared {
-        prepare(
-            cfg,
-            frame,
-            &json::encode(body, lh_core::wire::BODY_LIMIT).unwrap(),
-            headers(),
-            77,
+    fn send(snapshot: &Prepared, phase: Phase, cancelled: bool) -> Option<(Warm, bool)> {
+        let client = Client::new(None, false, Clock::test(None)).unwrap();
+        snapshot.send(
+            Some("synthetic-secret"),
+            phase,
+            &client,
+            &Flag::new(cancelled),
         )
-        .unwrap()
     }
 
     #[test]
-    fn the_final_payload_changes_only_its_cap_and_drops_only_turn_routing() {
+    fn the_final_payload_changes_only_its_cap_and_holds_no_credential() {
         for wire in Wire::ALL {
             let (_dir, mut cfg, frame, mut body) = fixture(wire, "http://127.0.0.1:1");
-            if wire == Wire::ChatCompletions {
-                body["cache_control"] = json!({"type":"ephemeral","ttl":"1h"});
-                body["prompt_cache_key"] = "synthetic-extra-cache-key".into();
-            }
             let snapshot = prepared(&cfg, &frame, &body);
             let cap = if wire == Wire::OpenaiResponses {
                 "max_output_tokens"
@@ -342,33 +208,32 @@ mod tests {
             };
             body[cap] = 1.into();
             assert_eq!(json::value(&snapshot.body).unwrap(), body);
-            assert_eq!(snapshot.headers.as_ref(), &headers()[..3]);
-            assert_eq!(snapshot.ttl_s, Some(300));
-            assert_eq!(snapshot.source, 77);
-            assert_eq!(snapshot.prompt_tokens, None);
-            assert_eq!(snapshot.cost, cfg.profile.cost);
-            let cloned = snapshot.clone();
-            assert!(Arc::ptr_eq(&cloned.body, &snapshot.body));
-            cfg.profile.model = "another-model".into();
-            let mismatched = prepare(
-                &cfg,
-                &frame,
-                &serde_json::to_vec(&body).unwrap(),
-                headers(),
-                77,
+            assert_eq!(snapshot.snapshot.ttl_s, 300);
+            assert_eq!(snapshot.snapshot.source, 77);
+            assert_eq!(Some(snapshot.snapshot.cost), cfg.profile.cost);
+            assert_eq!(
+                snapshot.snapshot.explicit_writes,
+                wire == Wire::AnthropicMessages
             );
+            // Replay material never holds a credential: the key comes with
+            // each send.
+            assert!(!String::from_utf8_lossy(&snapshot.body).contains("synthetic-secret"));
+            cfg.profile.model = "another-model".into();
+            let warm = Arc::from(&b"{}"[..]);
+            let mismatched = prepare(&cfg, &frame, &warm, "s", 77);
             assert_eq!(mismatched.err().unwrap().name(), "WarmFrameMismatch");
         }
     }
 
     #[test]
-    fn unknown_or_invalid_metadata_skips_before_parsing_and_known_cheap_prices_remain() {
+    fn unknown_or_invalid_metadata_skips_and_known_cheap_prices_remain() {
+        let junk: Arc<[u8]> = Arc::from(&b"not JSON"[..]);
         for wire in Wire::ALL {
             let (_dir, cfg, frame, body) = fixture(wire, "http://127.0.0.1:1");
             let mut unknown = cfg.clone();
             unknown.profile.prompt_cache = None;
             assert_eq!(
-                prepare(&unknown, &frame, b"not JSON", vec![], 1)
+                prepare(&unknown, &frame, &junk, "s", 1)
                     .err()
                     .unwrap()
                     .name(),
@@ -388,7 +253,7 @@ mod tests {
                 let mut unknown = cfg.clone();
                 unknown.profile.cost = cost;
                 assert_eq!(
-                    prepare(&unknown, &frame, b"not JSON", vec![], 1)
+                    prepare(&unknown, &frame, &junk, "s", 1)
                         .err()
                         .unwrap()
                         .name(),
@@ -403,76 +268,13 @@ mod tests {
                 cache_write_usd_per_million: Some(0.0),
                 above: None,
             });
-            assert_eq!(prepared(&cheap, &frame, &body).cost, cheap.profile.cost);
-            let large = vec![b' '; REQUEST_LIMIT + 1];
             assert_eq!(
-                prepare(&cfg, &frame, &large, vec![], 1)
-                    .err()
-                    .unwrap()
-                    .name(),
-                "WarmRequestLimit"
+                Some(prepared(&cheap, &frame, &body).snapshot.cost),
+                cheap.profile.cost
             );
         }
     }
 
-    #[test]
-    fn budget_thinking_and_conflicting_cap_aliases_are_never_replayed() {
-        for wire in Wire::ALL {
-            let (_dir, cfg, frame, body) = fixture(wire, "http://127.0.0.1:1");
-            for alias in ["max_completion_tokens", "max_new_tokens"] {
-                let mut aliased = body.clone();
-                aliased[alias] = 8192.into();
-                let result = prepare(
-                    &cfg,
-                    &frame,
-                    &serde_json::to_vec(&aliased).unwrap(),
-                    vec![],
-                    1,
-                );
-                assert_eq!(result.err().unwrap().name(), "UnsafeWarmCap");
-            }
-            let mut aliased = body.clone();
-            let other = if wire == Wire::OpenaiResponses {
-                "max_tokens"
-            } else {
-                "max_output_tokens"
-            };
-            aliased[other] = 8192.into();
-            assert!(
-                prepare(
-                    &cfg,
-                    &frame,
-                    &serde_json::to_vec(&aliased).unwrap(),
-                    vec![],
-                    1
-                )
-                .is_err()
-            );
-            if wire == Wire::AnthropicMessages {
-                for thinking in [
-                    json!({"type":"enabled","budget_tokens":1024}),
-                    json!({"type":"enabled","budget_tokens":8192}),
-                    json!({"type":"adaptive","budget_tokens":1024}),
-                    json!({"type":"unknown"}),
-                    json!(null),
-                ] {
-                    let mut unsafe_body = body.clone();
-                    unsafe_body["thinking"] = thinking;
-                    let result = prepare(
-                        &cfg,
-                        &frame,
-                        &serde_json::to_vec(&unsafe_body).unwrap(),
-                        vec![],
-                        1,
-                    );
-                    assert_eq!(result.err().unwrap().name(), "UnsafeWarmThinking");
-                }
-            }
-        }
-    }
-
-    /// Empty, capped text, or a tool call whose arguments end mid-JSON. The
-    /// latter is deliberately not a usable assistant result on any wire.
     fn stream(wire: Wire, kind: usize, command: &str) -> String {
         let output = u64::from(kind != 0);
         let usage = json!({"prompt_tokens":100,"completion_tokens":output,
@@ -608,9 +410,7 @@ mod tests {
                 let peer = Peer::start(vec![lh_testkit::response(&stream(wire, kind, &command))]);
                 let (_cfg_dir, cfg, frame, body) = fixture(wire, &peer.url);
                 let snapshot = prepared(&cfg, &frame, &body);
-                let client = Client::new(None, false, Clock::test(None)).unwrap();
-                let (warm, confirmed) =
-                    execute(&snapshot, Phase::Streaming, &client, &Flag::new(false));
+                let (warm, confirmed) = send(&snapshot, Phase::Streaming, false).unwrap();
                 assert!(confirmed);
                 assert!(warm.valid());
                 assert_eq!(warm.at_ms, TEST_START_MS);
@@ -624,16 +424,11 @@ mod tests {
                 let requests = peer.finish();
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0].body.as_slice(), snapshot.body.as_ref());
-                assert!(
-                    requests[0]
-                        .head
-                        .contains("authorization: Bearer synthetic-secret\r\n")
-                );
-                assert!(
-                    requests[0]
-                        .head
-                        .contains("session-id: synthetic-session-cache\r\n")
-                );
+                let key = match wire {
+                    Wire::AnthropicMessages => "x-api-key: synthetic-secret\r\n",
+                    _ => "authorization: Bearer synthetic-secret\r\n",
+                };
+                assert!(requests[0].head.contains(key), "the key comes at send time");
                 assert!(
                     !requests[0]
                         .head
@@ -662,8 +457,7 @@ mod tests {
             let marker = dir.path().join("auth-must-not-run");
             cfg.profile.api_key_command = Some(format!("touch {}", marker.display()));
             let snapshot = prepared(&cfg, &frame, &body);
-            let client = Client::new(None, false, Clock::test(None)).unwrap();
-            let (warm, confirmed) = execute(&snapshot, Phase::Idle, &client, &Flag::new(false));
+            let (warm, confirmed) = send(&snapshot, Phase::Idle, false).unwrap();
             assert!(!confirmed);
             assert!(warm.valid());
             assert_eq!(warm.exchange.http_status, status);
@@ -682,17 +476,14 @@ mod tests {
         )]);
         let (_dir, cfg, frame, body) = fixture(Wire::ChatCompletions, &peer.url);
         let snapshot = prepared(&cfg, &frame, &body);
-        let client = Client::new(None, false, Clock::test(None)).unwrap();
-        let (warm, confirmed) = execute(&snapshot, Phase::Idle, &client, &Flag::new(false));
+        let (warm, confirmed) = send(&snapshot, Phase::Idle, false).unwrap();
         assert!(!confirmed);
         assert_eq!(warm.exchange.usage, None);
         assert!(warm.valid());
         assert_eq!(peer.finish().len(), 1);
-        let (warm, confirmed) = execute(&snapshot, Phase::Idle, &client, &Flag::new(true));
-        assert!(!confirmed);
-        assert_eq!(warm.exchange.http_status, 0);
-        assert_eq!(warm.exchange.error.as_deref(), Some("Cancelled"));
-        assert!(warm.valid());
+        // Cancelled before it connected: nothing reached the provider, so
+        // there is nothing to bill.
+        assert!(send(&snapshot, Phase::Idle, true).is_none());
     }
 
     #[test]
@@ -706,8 +497,7 @@ mod tests {
             let peer = Peer::start(vec![response.into_bytes()]);
             let (_dir, cfg, frame, body) = fixture(wire, &peer.url);
             let snapshot = prepared(&cfg, &frame, &body);
-            let client = Client::new(None, false, Clock::test(None)).unwrap();
-            let (warm, confirmed) = execute(&snapshot, Phase::Idle, &client, &Flag::new(false));
+            let (warm, confirmed) = send(&snapshot, Phase::Idle, false).unwrap();
             assert!(!confirmed);
             assert!(warm.valid());
             assert_eq!(warm.exchange.usage.unwrap().prompt_tokens, 100);
@@ -728,8 +518,7 @@ mod tests {
                 let peer = Peer::start(vec![lh_testkit::response(&broken)]);
                 let (_dir, cfg, frame, body) = fixture(wire, &peer.url);
                 let snapshot = prepared(&cfg, &frame, &body);
-                let client = Client::new(None, false, Clock::test(None)).unwrap();
-                let (warm, confirmed) = execute(&snapshot, Phase::Idle, &client, &Flag::new(false));
+                let (warm, confirmed) = send(&snapshot, Phase::Idle, false).unwrap();
                 assert!(!confirmed);
                 assert!(warm.exchange.error.is_some());
                 assert!(warm.valid());

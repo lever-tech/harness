@@ -12,6 +12,7 @@ pub mod model;
 pub mod settings;
 #[cfg(feature = "testing")]
 pub mod synthetic;
+pub mod warming;
 
 use lh_core::digest::Digest;
 use settings::EngineSettings;
