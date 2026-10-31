@@ -162,6 +162,11 @@ pub(super) struct Connection {
     pub claim: bool,
 }
 impl Connection {
+    /// Break the connection as a lost reply does.
+    #[cfg(test)]
+    pub(crate) fn sever(&mut self) {
+        self.broken = true;
+    }
     pub fn call(&mut self, action: Action) -> Result<Reply> {
         let mut key = [0u8; KEY];
         file::fill(&mut key)?;

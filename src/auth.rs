@@ -10,6 +10,17 @@ use crate::{
 };
 use std::{path::Path, process::Command, time::Duration};
 
+/// The exit code of `lh auth token` that asks for a new login.
+pub const RELOGIN: u8 = 5;
+/// Whether `command` is `lh auth token`, with any options: only its exit
+/// code `RELOGIN` asks for a login, since another program's 5 means its own.
+pub fn login(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    let lh = words
+        .next()
+        .is_some_and(|program| program == "lh" || program.ends_with("/lh"));
+    lh && words.next() == Some("auth") && words.next() == Some("token")
+}
 /// A bearer token: printable ASCII without spaces, at most 8 KiB.
 pub fn token(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 8192 || !value.bytes().all(|b| b > 32 && b < 127) {

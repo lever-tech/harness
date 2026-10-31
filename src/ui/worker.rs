@@ -815,6 +815,49 @@ mod tests {
         );
     }
     #[test]
+    fn a_prompt_whose_answer_was_lost_may_have_been_sent() {
+        use super::super::{Ui, state::Action, terminal};
+        use lh_testkit::{self, config, tempdir};
+        let tmp = tempdir();
+        let path = tmp.path().join("config.json");
+        lh_testkit::write(
+            &path,
+            config(serde_json::json!({
+                "endpoint": "http://127.0.0.1:1", "model": "fixture",
+                "allow_http": true,
+            })),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let sessions = tmp.path().join("sessions");
+        crate::file::create_dir(&sessions).unwrap();
+        let clock = Clock::test(None);
+        let mut ui = Ui::new(cfg.clone(), &path, &sessions, clock.clone());
+        let worker = Worker::connect(
+            &cfg,
+            &sessions.join("shared"),
+            &sessions,
+            Some(0),
+            None,
+            clock,
+        )
+        .unwrap();
+        worker.client.lock().unwrap().sever();
+        ui.worker = Some(worker);
+        let send = Action::Send("only once".into());
+        assert!(!ui.act(send, &mut terminal::tests::undrawn()).unwrap());
+        // The text stays, but the view does not claim the runtime never
+        // took it.
+        assert_eq!(ui.state.prompt.text, "only once");
+        let shown: Vec<String> = ui.state.take().iter().map(|line| line.text()).collect();
+        assert!(
+            shown
+                .iter()
+                .any(|line| line.contains("may have been sent; check the transcript")),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|line| line.contains("the prompt is back")));
+    }
+    #[test]
     fn a_delayed_answer_rearms_the_next_question_after_the_authority_call() {
         use super::super::{Ui, state::Action, terminal};
         use lh_testkit::{self, config, tempdir};

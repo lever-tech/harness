@@ -3965,6 +3965,50 @@ fn a_compaction_cannot_hide_an_allowed_effect_before_an_unanswerable_approval() 
     rejected_summary_tools(true);
 }
 
+/// A compaction that failed on its own is not sent again after the next
+/// batch of the same turn, though the context is still past the threshold.
+#[test]
+fn a_failed_automatic_compaction_is_not_retried_in_the_same_turn() {
+    let wire = "chat_completions";
+    let replies = vec![
+        reported(
+            wire,
+            &stream(wire, Some(json!([call(0, "work", "true")]))),
+            100,
+        ),
+        // The summary asks for a tool: the compaction fails on its own.
+        reported(
+            wire,
+            &stream(wire, Some(json!([call(0, "summary", "true")]))),
+            100,
+        ),
+        reported(
+            wire,
+            &stream(wire, Some(json!([call(0, "more", "true")]))),
+            100,
+        ),
+        answer(wire, "done"),
+        // A surplus reply lets a second compaction finish, so it is counted
+        // rather than waited for.
+        answer(wire, "surplus"),
+    ];
+    let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
+    let output = run(tmp.path(), "work");
+    lh_testkit::succeeded(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches(r#""type":"compacted""#).count(),
+        1,
+        "{stdout}"
+    );
+    let requests = peer.stop();
+    let summaries = (requests.iter())
+        .filter(|request| sent(wire, request).last().unwrap().1 == COMPACT)
+        .count();
+    assert_eq!(summaries, 1);
+    assert_eq!(requests.len(), 4);
+}
+
 #[test]
 fn a_scripted_run_names_its_session_like_the_ui_does() {
     let wire = "chat_completions";

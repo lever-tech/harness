@@ -285,6 +285,14 @@ impl Client {
         connection.finished = admission.receipt.run;
         Ok(admission)
     }
+    /// Break the shared connection as a lost reply does.
+    #[cfg(test)]
+    pub fn sever(&self) {
+        self.connection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sever();
+    }
     #[cfg(test)]
     pub fn submit(&self, text: &str, seen: Option<u64>) -> Result<Receipt> {
         if !lh_core::text::valid(text, lh_core::conversation::PROMPT_LIMIT) {

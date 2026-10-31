@@ -992,6 +992,38 @@ fn a_prompt_given_at_start_is_sent_as_if_typed() {
     assert_eq!(peer.finish().len(), 1);
 }
 
+/// A prompt file that cannot be read fails before the frame change the
+/// flags ask for is recorded: a failed start changes nothing.
+#[test]
+fn an_unreadable_prompt_file_records_no_frame_change() {
+    let tmp = lh_testkit::tempdir();
+    let peer = Peer::start(vec![chat(None, "first")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &["--prompt", "hello"]);
+    tui.until("first");
+    tui.idle();
+    tui.quit();
+    let session = session_path(tmp.path());
+    let before = fs::read(session.join("conversation.jsonl")).unwrap();
+    let session_arg = session.to_str().unwrap();
+    let args = [
+        "--session",
+        session_arg,
+        "--model",
+        "other",
+        "--prompt-file",
+        "missing.md",
+    ];
+    let mut tui = Pty::start(tmp.path(), &args);
+    tui.until("FileNotFound");
+    assert_eq!(tui.wait_code(), 1);
+    assert_eq!(
+        fs::read(session.join("conversation.jsonl")).unwrap(),
+        before
+    );
+    assert_eq!(peer.finish().len(), 1);
+}
+
 #[test]
 fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     let tmp = lh_testkit::tempdir();

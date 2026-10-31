@@ -18,7 +18,10 @@ lh                       # open the terminal UI
 call and makes shell and mcp calls ask first; `--force` moves a differing
 file to `NAME.old`. Edit its profiles: each names an endpoint, a model, and an
 `api_key_command` that prints the key, such as `printenv ANTHROPIC_API_KEY` or
-`lh auth token` for a ChatGPT login.
+`lh auth token` for a ChatGPT login. A key command that fails names the
+profile and the field, never the command itself. A key the provider refuses
+with 401 is fetched once more; the same key again fails at once as
+`KeyRejected`.
 
 ## Develop
 
@@ -111,11 +114,16 @@ a claim of superior quality.
   on later requests, including retries, tool continuations, queued input and
   compaction. It is private in-memory state, never saved or inherited by
   children; a new turn (also after cancellation/restart) starts without it.
-  Credential renewal conservatively clears it, even if the key command returns
-  the same key. Empty, duplicate, non-forwardable or over-4,096-byte values are
+  Credential renewal conservatively clears it. Empty, duplicate, non-forwardable or over-4,096-byte values are
   ignored; normal HTTP syntax/head limits still apply. Neither routing header
   is sent to other hosts or plaintext ChatGPT URLs. Cache hits still depend on
   the provider; local dollar estimates are not ChatGPT subscription charges.
+  When only a new login helps, `lh auth token` exits 5 and a turn fails as
+  `LoginRequired` with `fix: run lh auth login`; another key command's exit 5
+  stays `ApiKeyCommandFailed`. `lh auth login` holds the login's lock only to
+  save it, so running sessions keep their tokens while you approve, and it
+  keeps polling through rate limits, server errors and dropped connections
+  until the code expires.
 
 Earlier documentation reports live tests of OpenCode Go on both wires and the
 ChatGPT login. The maintainer reports live-tested, daily use of native
@@ -159,7 +167,9 @@ cancellation. Approval answers target the displayed run and question directly;
 a stale answer is never retried against another question. If a question has
 already closed (answered elsewhere, cancelled, or its child stopped), the
 terminal reports it and stays open. Closing or switching a view does not cancel
-accepted work. Use Ctrl-C or the cancel binding to stop it explicitly; a turn another
+accepted work. A prompt whose submission lost its answer stays in the input
+with `may have been sent; check the transcript before sending again`.
+Use Ctrl-C or the cancel binding to stop it explicitly; a turn another
 lh process's runtime owns is named instead, since only that process can cancel it. Idle
 history edits still require a free session writer and are checked against the
 log you saw.
@@ -180,7 +190,9 @@ not. These are runtime-wide bounds, independent of a profile's agent limit.
 They also bound parallel `lh run` callers. Deferred settings persistence reads
 the bounded session log, at most once per authority maintenance pass; a view's
 poll may also apply its own session's pending settings. Finishing a turn is not
-a settings-save barrier. If a later save changes history after a view's last
+a settings-save barrier. A change that cannot be saved is dropped with one
+`settings not saved: NAME` warning; set it again. A queued follow-up that
+cannot start warns `follow-up not started: NAME` and its prompts come back. If a later save changes history after a view's last
 read, stale input is refused and returned rather than run against unseen
 settings. Local disks are supported; slow/network filesystems and
 uninterruptible kernel I/O are not qualified. Such stalls cannot guarantee a
@@ -617,6 +629,7 @@ hosts alone use the same registry in-process without a control socket.
 | 2 | Invalid invocation |
 | 3 | The rules deny |
 | 4 | Approval required |
+| 5 | `lh auth token`: log in again with `lh auth login` |
 | 130 | Caller interrupted; a hangup may leave shared work running |
 
 ### Control an existing live session
@@ -1035,7 +1048,8 @@ compact triggers compaction. lh asks for one summary response without
 executing tools. Only a usable summary replaces the earlier history; the log
 keeps the original records. Failed, empty or tool-calling summaries restore
 the original conversation when the log remains writable; a failed log write
-aborts the turn and reports its error. A compaction prompt written before the
+aborts the turn and reports its error. An automatic compaction that failed is
+not tried again in that turn; the next turn or `/compact` tries again. A compaction prompt written before the
 failure can remain active. A later user prompt continues from that history;
 no tool calls are rerun automatically. The status line shows the last
 response's tokens against that threshold. `/compact [TEXT]` summarizes and

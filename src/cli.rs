@@ -94,7 +94,7 @@ const SPECS: &[(&str, &str, &str, Handler)] = &[
     (
         "auth token",
         "[--auth-dir DIR] [--config FILE]",
-        "print the stored access token",
+        "print the stored access token; exit 5 when only a new login helps",
         token,
     ),
     (
@@ -1064,6 +1064,9 @@ fn remote_failure(
 }
 fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
     ui::require_terminal()?;
+    // Read before anything is recorded: a prompt that cannot be read
+    // changes nothing.
+    let prompt = prompt(invocation)?;
     let paths = Paths::discover()?;
     let path = config_path(invocation)?;
     let session = session(invocation)?;
@@ -1080,7 +1083,6 @@ fn tui(invocation: &Invocation<'_>, _: &mut dyn Write) -> Result<u8> {
         (Some(cfg), Some(session)) => applied(cfg, session, invocation)?,
         _ => start(&path, &paths, invocation)?,
     };
-    let prompt = prompt(invocation)?;
     let _signals = Signals::install()?;
     let name = invocation.get("name").map(str::to_owned);
     let clock = Clock::from_env();
@@ -1127,11 +1129,18 @@ fn auth_dir(invocation: &Invocation<'_>) -> Result<PathBuf> {
         None => Ok(Paths::discover()?.auth),
     }
 }
-/// `auth token`: a fresh ChatGPT access token, for `api_key_command`.
+/// `auth token`: a fresh ChatGPT access token, for `api_key_command`. Exit
+/// `auth::RELOGIN` when only a new login helps.
 fn token(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let _signals = Signals::install()?;
     let dir = auth_dir(invocation)?;
-    let token = auth::chatgpt::credential(&client(invocation)?, &dir, &cancel::CANCELLED)?;
+    let token = match auth::chatgpt::credential(&client(invocation)?, &dir, &cancel::CANCELLED) {
+        Err(error) if auth::chatgpt::relogin(&error) => {
+            failure(error, invocation.get("config"));
+            return Ok(auth::RELOGIN);
+        }
+        token => token?,
+    };
     writeln!(out, "{token}")?;
     out.flush()?;
     Ok(0)
