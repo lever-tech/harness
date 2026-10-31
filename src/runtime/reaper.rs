@@ -1,11 +1,8 @@
 //! One cleanup worker per registry. Admission reserves queue plus in-flight
 //! capacity before replacing a set; only this worker takes its server map.
 use super::owner::Session;
-use crate::{
-    clock::Clock,
-    error::{Error, Result},
-    mcp::Servers,
-};
+use lh_core::error::{Error, Result};
+use lh_host::{clock::Clock, mcp::Servers};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},

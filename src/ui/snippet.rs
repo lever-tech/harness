@@ -4,10 +4,8 @@
 //! path starts with `/`, `~/`, or `./`, and only ever gives its text: a
 //! file anyone could leave there never runs.
 use super::state::Host;
-use crate::{
-    error::{Error, Result},
-    file,
-};
+use lh_core::error::{Error, Result};
+use lh_host::file;
 use std::path::{Path, PathBuf};
 
 /// Matching children examined per directory entry, and names listed when

@@ -1,13 +1,5 @@
 //! The model call: the request, its attempts, and what a broken stream keeps.
 use super::{Event, Failure, Turn};
-use crate::{
-    auth, cancel,
-    config::Config,
-    error::{Error, Fact, PathLabel, Result},
-    file::{self, Directory, Open},
-    http::{Request, Response},
-    media::{self, FILE_LIMIT, Urls},
-};
 use lh_core::{
     base64,
     conversation::{Message, Role},
@@ -17,9 +9,20 @@ use lh_core::{
     usage::{Speed, Usage},
 };
 use lh_core::{
+    error::{Error, Fact, Result},
+    media::{FILE_LIMIT, Urls},
+};
+use lh_core::{
     history::History,
     record::{Attempt, Frame, Record},
     wire::{self, Decode, ModelResult, Reasoning, Wire, anthropic, chat, responses},
+};
+use lh_host::{
+    auth, cancel,
+    config::Config,
+    error::PathLabel,
+    file::{self, Directory, Open},
+    http::{Request, Response},
 };
 use std::{
     io::{BufReader, Read},
@@ -456,7 +459,7 @@ fn show(
 
 /// The conversation's files as data URLs, each read back and checked: still
 /// there, unchanged, and of a type in `taken`.
-fn urls(taken: &[media::Kind], messages: &[Message], dir: &Directory) -> Result<Urls> {
+fn urls(taken: &[lh_core::media::Kind], messages: &[Message], dir: &Directory) -> Result<Urls> {
     let mut urls = Urls::default();
     for media in messages.iter().flat_map(|m| &m.files) {
         let name = media.file();
@@ -471,7 +474,7 @@ fn urls(taken: &[media::Kind], messages: &[Message], dir: &Directory) -> Result<
         let file =
             file::missing(dir.file(&name, Open::Read))?.ok_or_else(|| fail("MissingMedia"))?;
         let bytes = file::read_all(file, FILE_LIMIT).map_err(|error| error.path(&path))?;
-        if media::sha256(&bytes) != media.sha256 {
+        if lh_core::digest::hex(&file::sha256(&bytes)) != media.sha256 {
             return Err(fail("MediaChanged"));
         }
         urls.insert(media.sha256.clone(), media.url(&bytes));
@@ -499,7 +502,7 @@ fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, session: &Path) ->
     if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
         body.extend(extra.clone());
     }
-    let bytes = json::encode(&request.body, crate::http::BODY_LIMIT)?;
+    let bytes = json::encode(&request.body, lh_host::http::BODY_LIMIT)?;
     Ok(Body {
         sha256: fingerprint(&bytes),
         bytes,
@@ -524,7 +527,7 @@ pub fn dropped(
     frame: &Frame,
     messages: &[Message],
     path: &Path,
-    taken: &[media::Kind],
+    taken: &[lh_core::media::Kind],
 ) -> Result<usize> {
     let dir = Directory::open(path)?;
     // The frame's instructions are the system message, as recording it makes.
@@ -548,7 +551,7 @@ fn fingerprint(body: &[u8]) -> String {
 /// A per-session ID for prompt caches: a hash of the session path, stable
 /// across turns and restarts, that does not reveal the path.
 fn session_id(session: &Path) -> String {
-    base64::encode(&crate::file::sha256(session.as_os_str().as_bytes()))
+    base64::encode(&lh_host::file::sha256(session.as_os_str().as_bytes()))
 }
 /// The name a backend reads a replayed reply's reasoning under. OpenCode's
 /// gateway runs thinking-mode models behind Chat Completions and checks each
@@ -652,15 +655,13 @@ fn backoff(attempt: u32) -> Duration {
 mod tests {
     use super::*;
     use crate::{
-        cancel::Flag,
-        clock::Clock,
-        executor::Variables,
-        http::tls_acceptor,
-        mcp::Servers,
         queue::Queue,
         turn::{Sink, Task},
     };
     use lh_core::record::Outcome;
+    use lh_host::{
+        cancel::Flag, clock::Clock, executor::Variables, http::tls_acceptor, mcp::Servers,
+    };
     use lh_testkit::{
         Captured, Peer, call, config, read_request, responses as stream, tempdir, write,
     };
@@ -706,7 +707,7 @@ mod tests {
             config(json!({
                 "endpoint": CODEX, "model": "fixture", "wire": "openai_responses",
                 "proxy_env": true, "tracing": true,
-                "ca_file": concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata/chatgpt.pem"),
+                "ca_file": concat!(env!("CARGO_MANIFEST_DIR"), "/crates/lh-host/src/http/testdata/chatgpt.pem"),
                 "environment": ["/bin/sh", "-c"], "policy": {"shell": "allow"}
             })),
         );
@@ -887,7 +888,7 @@ mod tests {
             );
             assert!(!String::from_utf8_lossy(&request.body).contains(PRIVATE));
         }
-        let history = crate::session::history(&path, &Flag::new(false)).unwrap();
+        let history = lh_host::session::history(&path, &Flag::new(false)).unwrap();
         let tool = history
             .messages
             .iter()

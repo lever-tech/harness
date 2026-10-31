@@ -2,23 +2,19 @@
 //! runs follow-ups directly. The owner keeps its session's journal and history
 //! for its life and lends them to the worker for accepted work; the log's lock
 //! is taken per use, so other writers can still find it free between turns.
-#[cfg(test)]
-use super::Update;
 use super::{
-    Admission, Failure, Finished, Launch, Receipt, Returned, Status,
+    Failure, Finished, Receipt, Returned,
     reaper::Reaper,
     registry::{Charge, Link, Parent, QuestionBudget, Registry},
 };
 use crate::{
-    clock::Clock,
-    config::Config,
     control::{self, Notice},
-    error::{Error, Result},
-    executor::{Argv, Variables},
-    mcp::Servers,
     queue::Queue,
-    session,
     turn::{self, ChildStart, Event, Sink, Task, Work},
+};
+use lh_core::{
+    argv::Argv,
+    error::{Error, Result},
 };
 use lh_core::{
     authority::Question,
@@ -26,6 +22,10 @@ use lh_core::{
     json,
 };
 use lh_core::{policy::Approval, record::Outcome, record::Record, record::Settings, wire::Effort};
+#[cfg(test)]
+use lh_host::client::Update;
+use lh_host::client::{Admission, Launch, Status};
+use lh_host::{clock::Clock, config::Config, executor::Variables, mcp::Servers, session};
 use std::{
     collections::{BTreeMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -37,7 +37,7 @@ use std::{
 };
 
 // The existing session filename; no new log format or admission records.
-const LOG: &str = "conversation.jsonl";
+use lh_host::session::LOG;
 const REPLAY_COUNT: usize = 256;
 const QUESTIONS: usize = 65;
 const QUESTION_BYTES: usize = 1024 * 1024;
@@ -266,7 +266,7 @@ impl Session {
             Weak::new(),
             true,
             Reaper::new(Clock::default()).unwrap(),
-            crate::file::random().unwrap(),
+            lh_host::file::random().unwrap(),
         )
     }
     pub fn registered(
@@ -349,7 +349,7 @@ impl Session {
             .collect()
     }
     pub fn child(self: &Arc<Self>, start: ChildStart, parent: Option<Parent>) -> Result<Work> {
-        valid_task(&start.task)?;
+        lh_host::client::valid_task(&start.task)?;
         start.cfg.validate()?;
         if !lh_core::text::valid_label(&start.label) {
             return Err(Error::new("InvalidSettings"));
@@ -570,7 +570,7 @@ impl Session {
     /// holds it. Opening it loads the log once; after that the history it
     /// holds is loaded again only when another writer changed the log.
     fn writer<'a>(slot: &'a mut Log, path: &Path) -> Result<Option<&'a mut session::Session>> {
-        let flag = crate::cancel::Flag::new(false);
+        let flag = lh_host::cancel::Flag::new(false);
         if let Log::Open(session) = slot {
             match session.acquire(&flag) {
                 Ok(true) => {}
@@ -851,7 +851,7 @@ impl Session {
         scripted: bool,
         name: Option<String>,
     ) -> Result<Admission> {
-        valid_task(&task)?;
+        lh_host::client::valid_task(&task)?;
         if name
             .as_deref()
             .is_some_and(|name| !lh_core::text::valid_label(name))
@@ -961,7 +961,7 @@ impl Session {
         run: u64,
         name: Option<String>,
         interactive: bool,
-        origin: Option<session::Origin>,
+        origin: Option<lh_core::trace::Origin>,
     ) -> Result<(Option<u64>, u64)> {
         if machine
             .variables
@@ -1091,7 +1091,7 @@ impl Session {
         mut name: Option<String>,
         mut run: Run,
         interactive: bool,
-        mut origin: Option<session::Origin>,
+        mut origin: Option<lh_core::trace::Origin>,
         mut writer: Option<session::Session>,
     ) {
         let (mut servers, queue, clock) = {
@@ -1321,7 +1321,7 @@ impl Session {
         let result = if stopped {
             Err(Error::new(Error::CANCELLED))
         } else if let Some(error) = &end.error {
-            Err(Error::new("ChildFailed").with(crate::error::Fact::Reason(error.clone())))
+            Err(Error::new("ChildFailed").with(lh_core::error::Fact::Reason(error.clone())))
         } else {
             Ok(end.outcome.unwrap_or(Outcome::Completed))
         };
@@ -1727,16 +1727,6 @@ impl State {
         }
     }
 }
-pub(super) fn valid_task(task: &Task) -> Result<()> {
-    match task {
-        Task::Prompt(text) | Task::Compact(Some(text))
-            if !lh_core::text::valid(text, PROMPT_LIMIT) =>
-        {
-            Err(Error::new("InvalidPrompt"))
-        }
-        _ => Ok(()),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1856,7 +1846,7 @@ mod tests {
                     environment: cfg.profile.environment.clone(),
                     created_ms: clock.wall_ms(),
                 },
-                turn::frame(&cfg, &[]),
+                lh_host::config::frame(&cfg, &[]),
             )
             .unwrap();
         drop(writer);
@@ -1980,7 +1970,7 @@ mod tests {
         appending.join().unwrap();
         let bytes = fs::metadata(owner.path.join(LOG)).unwrap().len();
         assert_eq!(lock(&owner.state).log_end, Some(bytes));
-        let history = session::history(&owner.path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = session::history(&owner.path, &lh_host::cancel::Flag::new(false)).unwrap();
         assert_eq!(history.warm_requests, 1, "appended once");
     }
     #[test]
@@ -2100,7 +2090,7 @@ mod tests {
     }
     fn tree_config(path: &std::path::Path, root: &str, child: &str, grand: &str) -> Config {
         let config = path.join("config.json");
-        crate::file::create_dir(&path.join("sessions")).unwrap();
+        lh_host::file::create_dir(&path.join("sessions")).unwrap();
         lh_testkit::write(
             &config,
             json!({
@@ -2196,7 +2186,7 @@ mod tests {
                 link: Link {
                     parent: None,
                     label: "child".into(),
-                    flag: Arc::new(crate::cancel::Flag::new(false)),
+                    flag: Arc::new(lh_host::cancel::Flag::new(false)),
                 },
                 on_end: Arc::new(move || {
                     notify.fetch_add(1, Ordering::Relaxed);
@@ -2289,7 +2279,7 @@ mod tests {
             let link = Link {
                 parent: None,
                 label: "child".into(),
-                flag: Arc::new(crate::cancel::Flag::new(false)),
+                flag: Arc::new(lh_host::cancel::Flag::new(false)),
             };
             lock(&session.machine).pin = Some(Pin {
                 work: work.clone(),
@@ -2547,7 +2537,7 @@ mod tests {
             );
             let mut run = queued_run(&session, &["waiting"]);
             let work = Work::new();
-            let parent = Arc::new(crate::cancel::Flag::new(false));
+            let parent = Arc::new(lh_host::cancel::Flag::new(false));
             lock(&session.machine).pin = Some(Pin {
                 work: work.clone(),
                 link: Link {
@@ -2606,7 +2596,7 @@ mod tests {
                     run: parent_run,
                 }),
                 label: "linked".into(),
-                flag: Arc::new(crate::cancel::Flag::new(false)),
+                flag: Arc::new(lh_host::cancel::Flag::new(false)),
             };
             lock(&owner.machine).pin = Some(Pin {
                 work: work.clone(),
@@ -2662,7 +2652,7 @@ mod tests {
             );
             let mut run = queued_run(&session, &["one", "two"]);
             let work = Work::new();
-            let parent = Arc::new(crate::cancel::Flag::new(false));
+            let parent = Arc::new(lh_host::cancel::Flag::new(false));
             lock(&session.machine).pin = Some(Pin {
                 work: work.clone(),
                 link: Link {
@@ -3059,13 +3049,13 @@ mod tests {
             let launch = Launch::capture(&cfg).unwrap();
             let registry =
                 Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
-            crate::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
+            lh_host::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
             let child = registry
                 .session(&tmp.path().join("sessions/parent/agents/c"))
                 .unwrap();
             child.attach("view", None).unwrap();
             assert_eq!(child.busy(), None);
-            let link = Arc::new(crate::cancel::Flag::new(false));
+            let link = Arc::new(lh_host::cancel::Flag::new(false));
             let send = || {
                 registry.spawn(None)(ChildStart {
                     cfg: cfg.clone(),
@@ -3326,11 +3316,11 @@ mod tests {
         let cfg = config_at(tmp.path(), &peer.url);
         let registry =
             Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
-        crate::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
+        lh_host::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
         let child = registry
             .session(&tmp.path().join("sessions/parent/agents/c"))
             .unwrap();
-        let link = Arc::new(crate::cancel::Flag::new(false));
+        let link = Arc::new(lh_host::cancel::Flag::new(false));
         let work = registry.spawn(None)(ChildStart {
             cfg: cfg.clone(),
             interactive: true,
@@ -3375,13 +3365,13 @@ mod tests {
         let cfg = config_at(tmp.path(), &peer.url);
         let registry =
             Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
-        crate::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
+        lh_host::file::create_dir(&tmp.path().join("sessions/parent/agents")).unwrap();
         let child = registry
             .session(&tmp.path().join("sessions/parent/agents/c"))
             .unwrap();
         let servers = Arc::downgrade(lock(&child.machine).servers.as_ref().unwrap());
         let work = Work::new();
-        let flag = Arc::new(crate::cancel::Flag::new(false));
+        let flag = Arc::new(lh_host::cancel::Flag::new(false));
         let link = Link {
             parent: None,
             label: "c".into(),
@@ -3475,12 +3465,12 @@ mod tests {
         let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
         let received = tmp.path().join("mcp-received");
         let command = lh_testkit::mcp_command(
-            "mcp::tests::server",
+            "turn::tools::tests::environment_server",
             &received,
             &tmp.path().join("clock"),
             "2025-06-18",
         );
-        let launch = crate::mcp::Launch {
+        let launch = lh_host::mcp::Launch {
             program: Path::new(&command[0]),
             args: &command[1..],
             environment: [
@@ -3495,7 +3485,7 @@ mod tests {
             directory: None,
             logs: None,
         };
-        let flag = crate::cancel::Flag::new(false);
+        let flag = lh_host::cancel::Flag::new(false);
         let until = (clock.now() + std::time::Duration::from_secs(60), &flag);
         assert!(
             !servers
@@ -3596,12 +3586,12 @@ mod tests {
             &mut None,
             None,
             &mut sink,
-            &crate::cancel::Flag::new(false),
+            &lh_host::cancel::Flag::new(false),
             &clock,
         )
         .unwrap();
         assert_eq!(outcome, Outcome::ApprovalRequired);
-        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+        assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
         assert!(
             lh_testkit::records(&path.join("agents/c/conversation.jsonl"))
                 .iter()
@@ -3746,7 +3736,7 @@ mod tests {
         assert_eq!(own.outcome, Some(Outcome::Completed));
         assert!(own.error.is_none());
         assert!(own.recorded);
-        let mut tail = session::Tail::scripted(&session.path, admission.log_end.unwrap());
+        let mut tail = session::follow::Tail::scripted(&session.path, admission.log_end.unwrap());
         let appended = tail.read_through(own.log_end.unwrap()).unwrap().unwrap();
         assert_eq!(tail.bytes(), own.log_end.unwrap());
         assert!(appended.records.iter().any(|(_, record)| {
@@ -3847,7 +3837,7 @@ mod tests {
         assert!(!own.recorded);
         assert!(own.done.is_some());
         assert_eq!(own.log_end, current);
-        let mut tail = session::Tail::scripted(&session.path, admission.log_end.unwrap());
+        let mut tail = session::follow::Tail::scripted(&session.path, admission.log_end.unwrap());
         assert!(
             tail.read_through(own.log_end.unwrap())
                 .unwrap()
@@ -3924,14 +3914,14 @@ mod tests {
         let tmp = tempdir();
         let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
         let path = tmp.path().join("session");
-        crate::file::create_dir(&path).unwrap();
+        lh_host::file::create_dir(&path).unwrap();
         let mut bytes = serde_json::to_vec(&json!({
             "type":"session", "version":0,
             "environment":["/bin/sh","-c"], "created_ms":0,
         }))
         .unwrap();
         bytes.push(b'\n');
-        crate::file::create_file(&path.join(LOG), &bytes).unwrap();
+        lh_host::file::create_file(&path.join(LOG), &bytes).unwrap();
         let session = Session::new(path, tmp.path().join("sessions"), Clock::test(None));
         session.attach("script", None).unwrap();
         let admission = session
@@ -3963,8 +3953,8 @@ mod tests {
         assert_eq!(failed.log_end, admission.log_end);
         let expected =
             crate::record::Failure::of::<Outcome>(&Err(Error::new("UnsupportedVersion")
-                .with(crate::error::Fact::Detail("found", "0".into()))
-                .with(crate::error::Fact::Detail(
+                .with(lh_core::error::Fact::Detail("found", "0".into()))
+                .with(lh_core::error::Fact::Detail(
                     "expected",
                     session::VERSION.to_string(),
                 ))));
@@ -4584,7 +4574,7 @@ mod tests {
             assert!(Instant::now() < end, "approval was not published");
             thread::yield_now();
         };
-        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = session::history(&session.path, &lh_host::cancel::Flag::new(false)).unwrap();
         let base = history.settings.unwrap();
         assert_eq!(base.name.as_deref(), Some("initial attachment"));
         let now = Settings {
@@ -4602,7 +4592,7 @@ mod tests {
         assert!(session.answer(accepted.run, question.id, Approval::Deny));
         let update = finished(&session, "reader");
         assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
-        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = session::history(&session.path, &lh_host::cancel::Flag::new(false)).unwrap();
         assert_eq!(history.settings, Some(now.clone()));
         assert!(!lock(&session.state).settings_pending);
         let end = fs::metadata(session.path.join(LOG)).unwrap().len();
@@ -4629,7 +4619,7 @@ mod tests {
             .unwrap();
         finished(&session, "reader");
         assert_eq!(
-            session::history(&session.path, &crate::cancel::Flag::new(false))
+            session::history(&session.path, &lh_host::cancel::Flag::new(false))
                 .unwrap()
                 .settings
                 .unwrap()
@@ -4668,7 +4658,7 @@ mod tests {
                             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                             created_ms: 0,
                         },
-                        crate::turn::frame(&cfg, &[]),
+                        lh_host::config::frame(&cfg, &[]),
                     )
                     .unwrap();
                 writer.append(Record::Settings(base.clone())).unwrap();
@@ -4706,7 +4696,7 @@ mod tests {
                 );
             }
             let history =
-                session::history(&selected.path, &crate::cancel::Flag::new(false)).unwrap();
+                session::history(&selected.path, &lh_host::cancel::Flag::new(false)).unwrap();
             assert_eq!(history.settings.as_ref(), Some(&now));
         }
         assert!(!registry.active());
@@ -4726,7 +4716,7 @@ mod tests {
         let weak = Arc::downgrade(&session);
         *lock(&session.before_finish) = Some(Box::new(move || {
             let session = weak.upgrade().unwrap();
-            let base = session::history(&session.path, &crate::cancel::Flag::new(false))
+            let base = session::history(&session.path, &lh_host::cancel::Flag::new(false))
                 .unwrap()
                 .settings
                 .unwrap();
@@ -4790,7 +4780,7 @@ mod tests {
         assert!(ended.returned.is_empty());
         assert!(!lock(&session.state).settings_pending);
         assert_eq!(
-            session::history(&session.path, &crate::cancel::Flag::new(false))
+            session::history(&session.path, &lh_host::cancel::Flag::new(false))
                 .unwrap()
                 .settings
                 .unwrap()
@@ -4824,7 +4814,7 @@ mod tests {
             )
             .unwrap();
         finished(&session, "view");
-        let base = session::history(&session.path, &crate::cancel::Flag::new(false))
+        let base = session::history(&session.path, &lh_host::cancel::Flag::new(false))
             .unwrap()
             .settings
             .unwrap();
@@ -4881,7 +4871,7 @@ mod tests {
             !session.retained(),
             "a failed deferred save holds the runtime"
         );
-        let saved = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let saved = session::history(&session.path, &lh_host::cancel::Flag::new(false)).unwrap();
         let name = saved.settings.unwrap().name;
         assert!(!matches!(
             name.as_deref(),
@@ -4956,7 +4946,7 @@ mod tests {
             effort: None,
             environment: None,
         };
-        let mut frame = crate::turn::frame(&cfg, &[]);
+        let mut frame = lh_host::config::frame(&cfg, &[]);
         frame.instructions = "newest independently edited instructions\n".into();
         frame.max_tokens = Some(1234);
         {
@@ -5011,7 +5001,7 @@ mod tests {
             true,
         );
         session.maintain();
-        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = session::history(&session.path, &lh_host::cancel::Flag::new(false)).unwrap();
         assert_eq!(
             history.settings,
             Some(Settings {
@@ -5067,7 +5057,7 @@ mod tests {
             .unwrap();
         finished(&session, "origin");
         assert_eq!(
-            session::history(&session.path, &crate::cancel::Flag::new(false))
+            session::history(&session.path, &lh_host::cancel::Flag::new(false))
                 .unwrap()
                 .settings
                 .unwrap()
@@ -5233,7 +5223,7 @@ mod tests {
         let link = Link {
             parent: None,
             label: "child".into(),
-            flag: Arc::new(crate::cancel::Flag::new(false)),
+            flag: Arc::new(lh_host::cancel::Flag::new(false)),
         };
         let (notify, notified) = std::sync::mpsc::channel();
         lock(&session.machine).pin = Some(Pin {
@@ -5271,7 +5261,7 @@ mod tests {
         let error = work.outcome().unwrap().unwrap_err();
         assert_eq!(error.name(), "ChildFailed");
         assert!(error.facts().iter().any(|fact| matches!(fact,
-            crate::error::Fact::Reason(reason) if reason == "RuntimeEngineFailed")));
+            lh_core::error::Fact::Reason(reason) if reason == "RuntimeEngineFailed")));
         assert_eq!(notified.try_recv(), Ok(()));
         assert_eq!(
             notified.try_recv(),
@@ -5332,7 +5322,7 @@ mod tests {
                 .unwrap();
             assert_eq!(queued.run, old);
             assert!(queued.queued);
-            let base = session::history(&session.path, &crate::cancel::Flag::new(false))
+            let base = session::history(&session.path, &lh_host::cancel::Flag::new(false))
                 .unwrap()
                 .settings
                 .unwrap();
@@ -5398,7 +5388,7 @@ mod tests {
         assert!(ended.returned.is_empty());
         assert!(!lock(&session.state).settings_pending);
         drop(session::Session::existing(&session.path).unwrap());
-        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = session::history(&session.path, &lh_host::cancel::Flag::new(false)).unwrap();
         assert_eq!(history.settings.unwrap().name.as_deref(), Some("after"));
         let requests = peer.finish();
         assert_eq!(requests.len(), 2);
@@ -5425,7 +5415,7 @@ mod tests {
             Clock::test(None),
         );
         session.attach("view", None).unwrap();
-        crate::session::fault::plant(&session.path, "done");
+        lh_host::session::fault::plant(&session.path, "done");
         let weak = Arc::downgrade(&session);
         let queued_launch = launch.clone();
         *lock(&session.before_finish) = Some(Box::new(move || {
@@ -5571,7 +5561,7 @@ mod tests {
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
-                    crate::turn::frame(&cfg, &[]),
+                    lh_host::config::frame(&cfg, &[]),
                 )
                 .unwrap();
             writer.append(Record::Started { at_ms: 0 }).unwrap();
@@ -5625,7 +5615,7 @@ mod tests {
         assert!(update.finished[0].done.is_none());
         assert!(update.log_end.unwrap() > before);
         assert!(update.questions.is_empty());
-        let mut tail = session::Tail::scripted(&session.path, 0);
+        let mut tail = session::follow::Tail::scripted(&session.path, 0);
         let own = tail.read_through(before).unwrap().unwrap();
         assert_eq!(tail.bytes(), before);
         assert!(
@@ -5687,7 +5677,7 @@ mod tests {
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
-                    crate::turn::frame(&cfg, &[]),
+                    lh_host::config::frame(&cfg, &[]),
                 )
                 .unwrap();
             writer.append(Record::Settings(base.clone())).unwrap();
@@ -5733,7 +5723,7 @@ mod tests {
             "deferred settings must not invalidate already accepted work"
         );
         assert!(update.returned.is_empty());
-        let history = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = session::history(&session.path, &lh_host::cancel::Flag::new(false)).unwrap();
         assert_eq!(history.settings, Some(now));
         assert_eq!(history.frame.unwrap().effort, Some(Effort::High));
         let requests = peer.finish();

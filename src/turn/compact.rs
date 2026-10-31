@@ -3,8 +3,8 @@
 //! the summary. Automatic mid-turn compaction sends the resume prompt; an
 //! explicit compaction stops unless the user submitted more work.
 use super::{Event, Failure, Turn};
-use crate::error::{Error, Result};
 use lh_core::conversation::{Message, Prompt, Role};
+use lh_core::error::{Error, Result};
 use lh_core::{record::Entry, record::Record};
 
 impl Turn<'_, '_> {
@@ -161,13 +161,8 @@ mod tests {
 
     #[test]
     fn a_failed_log_stops_compaction_without_a_request_or_history_change() {
-        use crate::{
-            cancel::Flag,
-            clock::Clock,
-            config::Config,
-            mcp::Servers,
-            turn::{Sink, Task},
-        };
+        use crate::turn::{Sink, Task};
+        use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
         use lh_testkit::{config, tempdir, write};
         use serde_json::json;
         let tmp = tempdir();
@@ -231,13 +226,8 @@ mod tests {
 
     #[test]
     fn a_rollback_reporting_failure_is_fatal_and_ends_compaction() {
-        use crate::{
-            cancel::Flag,
-            clock::Clock,
-            config::Config,
-            mcp::Servers,
-            turn::{Sink, Task},
-        };
+        use crate::turn::{Sink, Task};
+        use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
         use lh_testkit::{Peer, config, tempdir, write};
         use serde_json::json;
         let tmp = tempdir();
@@ -301,7 +291,7 @@ mod tests {
             before
         );
         drop(turn);
-        let persisted = crate::session::history(&session, &flag).unwrap();
+        let persisted = lh_host::session::history(&session, &flag).unwrap();
         assert_eq!(serde_json::to_value(&persisted.messages).unwrap(), before);
         assert!(
             events

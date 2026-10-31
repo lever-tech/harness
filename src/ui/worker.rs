@@ -7,17 +7,14 @@ use super::{
     state::State,
 };
 use crate::{
-    cancel::Flag,
-    clock::Clock,
-    config::Config,
-    error::{Error, Result},
-    file,
-    runtime::{self, Client},
-    session,
+    runtime,
     turn::{Event, Task},
 };
 use lh_core::authority::Question;
+use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
+use lh_host::client::Client;
+use lh_host::{cancel::Flag, clock::Clock, config::Config, file, session};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -39,7 +36,7 @@ pub(super) enum Message {
     Pending(Vec<runtime::Receipt>, u64),
     Observed(Option<u64>, u64),
     Finished(runtime::Failure),
-    Spending(session::Snapshot),
+    Spending(session::spending::Snapshot),
     Warming(lh_core::warming::Status),
     /// Whether the session's log is faulted, when that changes.
     LogFailed(bool),
@@ -89,7 +86,15 @@ impl Worker {
         name: Option<&str>,
         clock: Clock,
     ) -> Result<Self> {
-        let client = Client::open(cfg, path, sessions, seen, name, clock.clone())?;
+        let client = Client::open(
+            cfg,
+            path,
+            sessions,
+            seen,
+            name,
+            clock.clone(),
+            crate::runtime::START,
+        )?;
         let initial_run = client.current_run().unwrap_or(0);
         let incarnation = client.incarnation.clone();
         let client = Arc::new(Mutex::new(client));
@@ -115,7 +120,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("session-view".into())
             .spawn(move || {
-                let mut spending = session::Spending::new(&accounting);
+                let mut spending = session::spending::Spending::new(&accounting);
                 let mut accounted = None;
                 // The session's two files, read here instead of through the
                 // ring: its log for what is durable, its live file for what a
@@ -422,7 +427,7 @@ fn post(sender: &SyncSender<Message>, message: Message) -> Result<()> {
 /// run over still reads the text it streamed.
 struct Live {
     run: u64,
-    reader: session::Reader,
+    reader: session::live::Reader,
 }
 /// One thing the view shows: a record the log holds, or an event a turn wrote
 /// to its live file, each at the log length it stood at.
@@ -447,7 +452,7 @@ impl Seen {
 /// itself — comes from the authority's `Status`, whole, every time.
 struct Files {
     path: PathBuf,
-    tail: session::Tail,
+    tail: session::follow::Tail,
     live: Option<Live>,
     questions: BTreeMap<(u64, u64), Question>,
     pending: Option<(Vec<runtime::Receipt>, u64)>,
@@ -467,7 +472,7 @@ impl Files {
     fn new(path: &Path, start: u64) -> Self {
         Self {
             path: path.to_owned(),
-            tail: session::Tail::scripted(path, start),
+            tail: session::follow::Tail::scripted(path, start),
             live: None,
             questions: BTreeMap::new(),
             pending: None,
@@ -484,7 +489,7 @@ impl Files {
         &mut self,
         sender: &SyncSender<Message>,
         incarnation: &str,
-        status: runtime::Status,
+        status: lh_host::client::Status,
         through: u64,
     ) -> Result<()> {
         let run = status.busy;
@@ -513,7 +518,7 @@ impl Files {
                 // The session may not exist yet: an admitted turn creates it.
                 && let Some(dir) = file::missing(file::Directory::open(&self.path))?
                 && let Some(reader) =
-                    session::Reader::open(&dir, &lh_core::live::file_name(incarnation, run))?
+                    session::live::Reader::open(&dir, &lh_core::live::file_name(incarnation, run))?
             {
                 self.live = Some(Live { run, reader });
             }
@@ -537,14 +542,14 @@ impl Files {
     }
     /// A run the authority finished that this view has not reported: it can
     /// start and end between two polls, and its lines are still in its file.
-    fn unreported(&self, status: &runtime::Status) -> Option<u64> {
+    fn unreported(&self, status: &lh_host::client::Status) -> Option<u64> {
         let failure = status.failure.as_ref()?;
         (Some(failure.run) != self.ended).then_some(failure.run)
     }
     fn publish(
         &mut self,
         sender: &SyncSender<Message>,
-        status: runtime::Status,
+        status: lh_host::client::Status,
         through: u64,
     ) -> Result<()> {
         // Post it when it changes, not every tick: a view that is told the
@@ -607,7 +612,7 @@ impl Files {
 /// ended or was cut under this reader: nothing more will be read from it.
 fn stream(
     sender: &SyncSender<Message>,
-    tail: &mut session::Tail,
+    tail: &mut session::follow::Tail,
     path: &Path,
     live: &mut Live,
     incarnation: &str,
@@ -647,7 +652,7 @@ fn stream(
 /// Post the log's whole records since the last read.
 fn records(
     sender: &SyncSender<Message>,
-    tail: &mut session::Tail,
+    tail: &mut session::follow::Tail,
     path: &Path,
     end: Option<u64>,
     trouble: &mut Option<u64>,
@@ -694,7 +699,7 @@ fn records(
             let end = std::fs::metadata(path.join("conversation.jsonl"))
                 .ok()
                 .map(|meta| meta.len());
-            *tail = session::Tail::new(path, end.unwrap_or(0));
+            *tail = session::follow::Tail::new(path, end.unwrap_or(0));
             post(sender, Message::Resync)?;
         }
     }
@@ -729,8 +734,8 @@ mod tests {
             queued: true,
         }
     }
-    fn status(busy: Option<u64>, questions: Vec<Question>) -> runtime::Status {
-        runtime::Status {
+    fn status(busy: Option<u64>, questions: Vec<Question>) -> lh_host::client::Status {
+        lh_host::client::Status {
             incarnation: "incarnation".into(),
             warming: lh_core::warming::Status::default(),
             busy,
@@ -828,7 +833,7 @@ mod tests {
         );
         let cfg = Config::load(&path, None).unwrap();
         let sessions = tmp.path().join("sessions");
-        crate::file::create_dir(&sessions).unwrap();
+        lh_host::file::create_dir(&sessions).unwrap();
         let clock = Clock::test(None);
         let mut ui = Ui::new(cfg.clone(), &path, &sessions, clock.clone());
         let worker = Worker::connect(
@@ -871,7 +876,7 @@ mod tests {
         );
         let cfg = Config::load(&path, None).unwrap();
         let sessions = tmp.path().join("sessions");
-        crate::file::create_dir(&sessions).unwrap();
+        lh_host::file::create_dir(&sessions).unwrap();
         let clock = Clock::test(None);
         let mut ui = Ui::new(cfg.clone(), &path, &sessions, clock.clone());
         ui.worker = Some(
@@ -969,14 +974,23 @@ mod tests {
         );
         let cfg = Config::load(&path, None).unwrap();
         let sessions = tmp.path().join("sessions");
-        crate::file::create_dir(&sessions).unwrap();
+        lh_host::file::create_dir(&sessions).unwrap();
         let session = sessions.join("shared");
         let clock = Clock::test(None);
         let mut worker =
             Worker::connect(&cfg, &session, &sessions, Some(0), None, clock.clone()).unwrap();
         worker.submit(&cfg, "first visible work", Some(0)).unwrap();
         let first = worker.run().unwrap();
-        let other = Client::open(&cfg, &session, &sessions, None, None, clock).unwrap();
+        let other = Client::open(
+            &cfg,
+            &session,
+            &sessions,
+            None,
+            None,
+            clock,
+            crate::runtime::START,
+        )
+        .unwrap();
         let end = Instant::now() + HANG;
         let first_question = loop {
             while worker.next().is_ok() {} // receive without foreground application

@@ -7,8 +7,8 @@
 //! the stored file's `sha256`, or a new one's text is a path. Info is only
 //! for reading. Unchanged messages are kept exactly as they were, so the
 //! cached prefix stays.
-use crate::{executor::Argv, media::Media};
 use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
+use lh_core::{argv::Argv, media::Media};
 use lh_core::{record::Entry, wire};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
@@ -32,14 +32,14 @@ pub fn launcher(argv: &Argv) -> String {
 /// The launcher `text` names: one word per line, empty lines dropped. An
 /// empty program and a NUL are refused, as is one past the bound the session
 /// record that keeps it holds to.
-pub fn argv(text: &str) -> crate::error::Result<Argv> {
+pub fn argv(text: &str) -> lh_core::error::Result<Argv> {
     let words: Vec<String> = (text.lines())
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect();
     let argv = Argv::try_from(words)?;
-    if argv.bytes() > crate::executor::LAUNCHER_LIMIT {
-        return Err(crate::error::Error::new("InvalidArgv"));
+    if argv.bytes() > lh_core::argv::LAUNCHER_LIMIT {
+        return Err(lh_core::error::Error::new("InvalidArgv"));
     }
     Ok(argv)
 }
@@ -927,7 +927,7 @@ mod tests {
     fn files_show_after_their_message_and_can_be_removed_or_added() {
         let mut messages = conversation();
         let file = |sha: char, name: Option<&str>| Media {
-            kind: crate::media::Kind::Png,
+            kind: lh_core::media::Kind::Png,
             bytes: 2048,
             width: 3,
             height: 2,
@@ -1402,12 +1402,9 @@ mod tests {
             let fits = super::argv(bad).is_ok();
             assert_eq!(fits, bad == "/bin/sh\n", "{bad:?}");
         }
-        let long = format!("/bin/sh\n{}", "a".repeat(crate::executor::LAUNCHER_LIMIT));
+        let long = format!("/bin/sh\n{}", "a".repeat(lh_core::argv::LAUNCHER_LIMIT));
         assert_eq!(super::argv(&long).unwrap_err().name(), "InvalidArgv");
-        let at_limit = format!(
-            "/bin/sh\n{}",
-            "a".repeat(crate::executor::LAUNCHER_LIMIT - 8)
-        );
+        let at_limit = format!("/bin/sh\n{}", "a".repeat(lh_core::argv::LAUNCHER_LIMIT - 8));
         assert!(super::argv(&at_limit).is_ok());
     }
 }

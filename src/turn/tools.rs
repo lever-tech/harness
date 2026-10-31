@@ -1,24 +1,28 @@
 //! The tool calls of one reply: decode the batch, then decide, record, and run
 //! or skip each call in order.
 use super::{AgentCall, Event, McpCall, Request, Turn};
-use crate::{
-    cancel::{self, Flag},
-    error::{Error, Result},
-    executor::{self, Input, Run, ShellCall, Variables},
-    file::Open,
-    mcp::{self, Failure, Launch},
-    media::{self, Media, Store},
-    policy,
-};
+use crate::policy;
 use lh_core::conversation::{
     AgentAction, AgentArguments, CAPTURE_FAILED, Call, Message, OUTPUT_LIMIT, SERVER_FAILED, Skip,
     Status, Tool, ToolResult,
+};
+use lh_core::{
+    error::{Error, Result},
+    media::Media,
 };
 use lh_core::{
     policy::Action, policy::Approval, policy::Rules, policy::Verdict, record::McpRecord,
     record::PolicyRecord, record::Record,
 };
 use lh_core::{record::WHY_LIMIT, text};
+use lh_host::executor::scrub;
+use lh_host::{
+    cancel::{self, Flag},
+    executor::{self, Input, Run, ShellCall},
+    file::Open,
+    mcp::{self, Failure, Launch},
+    media::{self, Store},
+};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -634,67 +638,9 @@ fn skipped(id: String, reason: Skip, why: Option<String>) -> Message {
     Message::tool(id, result, text)
 }
 
-/// Variables a model-run command never sees: shell startup files the harness
-/// already accounts for by hand, credential-agent sockets and stores, and the
-/// variable a command would inherit to reach a provider or a secret.
-const STRIPPED: &[&str] = &[
-    "BASH_ENV",
-    "ENV",
-    "LH_CONFIG",
-    "LH_SESSION_DIR",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "GPG_AGENT_INFO",
-    "KRB5CCNAME",
-    "KRB5_CONFIG",
-    "NETRC",
-    "GNUPGHOME",
-];
-
-/// `vars` without the variables a tool never sees, except those named in
-/// `pass`, and without any whose value is `key` or a key fetched with this
-/// environment context, named or not. A command gets this with nothing passed:
-/// no `*_API_KEY`, proxy, credential agent, or shell startup file.
-/// Only these names go: a command can still read the user's files. An MCP
-/// server's environment is this, with its own `env` as `pass`.
-pub(crate) fn scrub(
-    vars: &Variables,
-    pass: &[String],
-    key: Option<&str>,
-) -> Vec<(OsString, OsString)> {
-    let strip = |name: &str| {
-        let upper = name.to_ascii_uppercase();
-        let stripped = upper.ends_with("_API_KEY")
-            || upper.ends_with("_PROXY")
-            || (STRIPPED.iter()).any(|stripped| upper == *stripped);
-        stripped && !pass.iter().any(|passed| passed == name)
-    };
-    (vars.iter())
-        .filter(|(name, value)| {
-            !name.to_str().is_some_and(strip)
-                && key.is_none_or(|key| value != key)
-                && !vars.fetched(value)
-        })
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The variables a command gets when the harness holds `name=value`.
-    fn with_var(name: &str, value: &str, key: Option<&str>) -> Vec<(OsString, OsString)> {
-        let vars = Variables::new(vec![
-            ("PATH".into(), "/bin".into()),
-            (name.into(), value.into()),
-        ]);
-        scrub(&vars, &[], key)
-    }
-
-    fn has(variables: &[(OsString, OsString)], name: &str) -> bool {
-        (variables.iter()).any(|(key, _)| key == name)
-    }
 
     /// The shipped MCP fixture, run only by this test's absolute launcher.
     #[test]
@@ -704,12 +650,8 @@ mod tests {
 
     #[test]
     fn shell_policy_and_reused_mcp_servers_use_each_submitting_environment() {
-        use crate::{
-            clock::Clock,
-            config::Config,
-            mcp::Servers,
-            turn::{Sink, Task},
-        };
+        use crate::turn::{Sink, Task};
+        use lh_host::{clock::Clock, config::Config, mcp::Servers};
         use lh_testkit::{config, mcp_command, tempdir, write};
         use std::path::Path;
 
@@ -747,7 +689,7 @@ mod tests {
                 })),
             );
             let mut cfg = Config::load(&path, None).unwrap();
-            cfg.variables = Arc::new(Variables::new(vec![
+            cfg.variables = Arc::new(executor::Variables::new(vec![
                 ("HOME".into(), tmp.path().into()),
                 ("XDG_CONFIG_HOME".into(), tmp.path().into()),
                 ("XDG_STATE_HOME".into(), tmp.path().into()),
@@ -861,12 +803,8 @@ mod tests {
 
     #[test]
     fn a_cancel_after_the_policy_record_fails_the_call_and_the_log_loads() {
-        use crate::{
-            clock::Clock,
-            config::Config,
-            mcp::Servers,
-            turn::{self, Sink, Task},
-        };
+        use crate::turn::{self, Sink, Task};
+        use lh_host::{clock::Clock, config::Config, mcp::Servers};
         use lh_testkit::{Peer, call, chat, config, records, response, tempdir, write};
         use serde_json::json;
         use std::sync::atomic::Ordering;
@@ -915,7 +853,7 @@ mod tests {
             let task = Task::Prompt("go".into());
             let outcome = turn::run(&cfg, &task, &session, &mut None, None, sink, &flag, &clock);
             assert_eq!(outcome.err().map(|error| error.name()), Some("Cancelled"));
-            crate::session::history(&session, &Flag::new(false)).unwrap();
+            lh_host::session::history(&session, &Flag::new(false)).unwrap();
             let log = records(&session.join("conversation.jsonl"));
             let result = log.iter().find_map(|r| r["message"]["result"].as_object());
             let result = result.unwrap();
@@ -924,6 +862,70 @@ mod tests {
                 (&json!("failed"), &json!("Cancelled"))
             );
         }
+    }
+
+    /// H5: a turn's model calls go over one kept connection.
+    #[test]
+    fn ten_model_steps_share_one_connection() {
+        use crate::turn::{self, Sink, Task};
+        use lh_host::{clock::Clock, config::Config, mcp::Servers};
+        use lh_testkit::{call, chat, config, read_request, tempdir, write};
+        use serde_json::json;
+        use std::{io::Write, net::TcpListener, thread};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}/model", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+            for step in 0..10 {
+                read_request(&mut socket);
+                let body = chat((step < 9).then(|| json!([call(0, &format!("c{step}"), "true")])));
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all((head + &body).as_bytes()).unwrap();
+            }
+            listener.set_nonblocking(true).unwrap();
+            listener.accept().err().map(|error| error.kind())
+        });
+        let tmp = tempdir();
+        let path = tmp.path().join("config.json");
+        let file = json!({"endpoint": endpoint, "model": "fixture", "allow_http": true,
+            "environment": ["/bin/sh", "-c"], "policy": {"shell": {"true": "allow"}}});
+        write(&path, config(file));
+        let cfg = Config::load(&path, None).unwrap();
+        let flag = Flag::new(false);
+        let mut emit = |_| Ok(());
+        let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
+        let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
+        let sink = &mut Sink {
+            faulted: false,
+            warming: None,
+            origin: None,
+            spawn: host.spawn(),
+            live: None,
+            incarnation: None,
+            run: 0,
+            emit: &mut emit,
+            approve: None,
+            queued: None,
+            servers: &servers,
+            sessions: Some(tmp.path()),
+            seen: None,
+            done_at: None,
+            end: None,
+        };
+        let session = tmp.path().join("session");
+        let task = Task::Prompt("go".into());
+        let outcome = turn::run(&cfg, &task, &session, &mut None, None, sink, &flag, &clock);
+        assert_eq!(outcome.err().map(|error| error.name()), None);
+        let again = server.join().unwrap();
+        assert_eq!(
+            again,
+            Some(std::io::ErrorKind::WouldBlock),
+            "a second connection"
+        );
     }
 
     #[test]
@@ -935,90 +937,5 @@ mod tests {
             start(&[b'x'; 200]),
             format!("; it starts \"{}\"", "x".repeat(128))
         );
-    }
-
-    #[test]
-    fn the_shell_keeps_the_users_ordinary_variables_but_no_credential() {
-        assert!(has(
-            &with_var("LH_TEST_ORDINARY", "kept", None),
-            "LH_TEST_ORDINARY"
-        ));
-        // Neither the config nor the session's directory is set.
-        for name in ["LH_SESSION_DIR", "LH_CONFIG"] {
-            let variables = with_var(name, "/tmp/hijack", None);
-            assert!(
-                !(variables.iter()).any(|(_, value)| value == "/tmp/hijack"),
-                "{name} is not passed on"
-            );
-        }
-        // Credential agents and stores, startup files a caller could point
-        // at a command of its own, keys, and proxies, in any case.
-        let others = ["OPENROUTER_API_KEY", "https_proxy", "HTTPS_PROXY"];
-        for name in STRIPPED
-            .iter()
-            .chain(&others)
-            .filter(|n| !n.starts_with("LH_"))
-        {
-            assert!(
-                !has(&with_var(name, "x", None), name),
-                "{name} must be stripped"
-            );
-        }
-    }
-
-    #[test]
-    fn a_server_gets_the_scrub_without_lh_variables_plus_the_names_it_passes() {
-        let vars = [
-            ("PATH", "/bin"),
-            ("OPENAI_API_KEY", "sk-synthetic"),
-            ("LINEAR_API_KEY", "lin-synthetic"),
-            ("SSH_AUTH_SOCK", "/tmp/agent"),
-            ("KEY_HOLDER", "turn-key"),
-            ("LH_SESSION_DIR", "/tmp/hijack"),
-        ];
-        let vars = Variables::new(vars.map(|(name, value)| (name.into(), value.into())).into());
-        let pass = [
-            "LINEAR_API_KEY",
-            "SSH_AUTH_SOCK",
-            "KEY_HOLDER",
-            "linear_api_key",
-        ];
-        let pass = pass.map(String::from);
-        let environment = scrub(&vars, &pass, Some("turn-key"));
-        let names: Vec<_> = (environment.iter())
-            .map(|(name, _)| name.to_str().unwrap())
-            .collect();
-        // A named variable passes, in its own case only; the turn's key never.
-        assert_eq!(names, ["PATH", "LINEAR_API_KEY", "SSH_AUTH_SOCK"]);
-        let vars = Variables::new(vec![("linear_api_key".into(), "x".into())]);
-        assert!(scrub(&vars, &["LINEAR_API_KEY".into()], None).is_empty());
-    }
-
-    #[test]
-    fn remembered_key_scrubbing_does_not_contaminate_an_equal_new_context() {
-        let values = vec![
-            ("PATH".into(), "/bin".into()),
-            ("ORDINARY_HOLDER".into(), "synthetic-scoped-key".into()),
-        ];
-        let old = Variables::new(values.clone());
-        old.remember("synthetic-scoped-key");
-        let unrelated = Variables::new(values);
-        assert!(old == unrelated);
-        for pass in [vec![], vec!["ORDINARY_HOLDER".into()]] {
-            assert!(!has(&scrub(&old, &pass, None), "ORDINARY_HOLDER"));
-            assert!(has(&scrub(&unrelated, &pass, None), "ORDINARY_HOLDER"));
-        }
-    }
-
-    #[test]
-    fn the_turns_own_key_value_is_stripped_whatever_holds_it() {
-        let stripped = with_var("LH_TEST_KEY_HOLDER", "secret-value", Some("secret-value"));
-        assert!(
-            !has(&stripped, "LH_TEST_KEY_HOLDER"),
-            "the value of the turn's key never reaches a command"
-        );
-        // Another value under that name is left alone.
-        let untouched = with_var("LH_TEST_KEY_HOLDER", "secret-value", Some("another-value"));
-        assert!(has(&untouched, "LH_TEST_KEY_HOLDER"));
     }
 }

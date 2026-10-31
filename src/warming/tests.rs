@@ -32,7 +32,7 @@ fn fixture() -> Config {
 fn prepared(cfg: &Config, source: u64) -> Prepared {
     request::prepare(
         cfg,
-        &crate::turn::frame(cfg, &[]),
+        &lh_host::config::frame(cfg, &[]),
         br#"{"model":"fixture","stream":true,"messages":[]}"#,
         Vec::new(),
         source,

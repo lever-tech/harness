@@ -941,7 +941,7 @@ conversation/usage/tool logs continue with tracing off. Trace records stay
 hidden in both UIs and appear in `lh run --json`. Tracing does not itself
 change the format; the current writer and auditor require session version 13.
 Older logs are not converted, and older binaries cannot read version 13. See the
-[runbook](examples/session_audit/README.md#tracing-records) for metadata,
+[runbook](crates/lh-host/examples/session_audit/README.md#tracing-records) for metadata,
 privacy, build-identity limits and format details.
 
 ## Offline session audits
@@ -971,7 +971,7 @@ Use new output directories outside session trees. Source paths must have no
 symlink components (on macOS use `/private/tmp`, not `/tmp`), and logs must
 retain their private permissions. Keep the manifest and matching auditor
 sources/binary to reproduce an audit. See the
-[runbook](examples/session_audit/README.md) and `mk audit -- --help` for
+[runbook](crates/lh-host/examples/session_audit/README.md) and `mk audit -- --help` for
 limits, accounting rules, and copying a dataset.
 
 ## Compaction quality check

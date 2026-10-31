@@ -4,19 +4,20 @@
 //! message returns at once; `wait` reads how they stand from their logs, so
 //! a child the user drives from another window reads the same.
 use super::{AgentCall, ChildStart, Task, Turn, Work};
-use crate::{
-    cancel::{self, Flag},
-    error::{Error, Fact, PathLabel, Result},
-    executor::Run,
-    file::Open,
-    queue::Queue,
-    session,
-};
+use crate::queue::Queue;
 use lh_core::conversation::{
     AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message, OUTPUT_LIMIT,
     PROMPT_LIMIT, Role, Status, Tool,
 };
+use lh_core::error::{Error, Fact, Result};
 use lh_core::{history::History, record::Outcome, record::Record};
+use lh_host::{
+    cancel::{self, Flag},
+    error::PathLabel,
+    executor::Run,
+    file::Open,
+    session,
+};
 use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom, Write},
@@ -360,7 +361,7 @@ impl Turn<'_, '_> {
             Ok(cfg) => cfg,
             Err(error) => return Ok((format!("{name} could not start: {error}\n"), true)),
         };
-        let origin = cfg.file.tracing.then(|| crate::session::Origin {
+        let origin = cfg.file.tracing.then(|| lh_core::trace::Origin {
             turn: self.session.history.turns,
             tool_call_id: call.into(),
             parent_bytes: self.session.bytes(),
@@ -368,7 +369,7 @@ impl Turn<'_, '_> {
         self.agents.reap();
         self.agents.failed.remove(name);
         // The parent's session holds its children's.
-        crate::file::create_dir(&self.path.join("agents"))?;
+        lh_host::file::create_dir(&self.path.join("agents"))?;
         let sender = self.agents.sender.clone();
         let label = name.to_owned();
         let on_end = Arc::new(move || {
@@ -509,7 +510,7 @@ impl Turn<'_, '_> {
             Err(error) => return Ok(format!("{head}: unreadable: {error}")),
         };
         let busy = here || session::busy(&path);
-        let reopen = lh_core::text::shell_word(&session::argument(self.sink.sessions, &path));
+        let reopen = lh_core::text::shell_word(&session::id::argument(self.sink.sessions, &path));
         let state = match (&history.ended, self.agents.failed.get(name)) {
             _ if here => "running".into(),
             _ if busy => "running in another window".into(),
@@ -584,15 +585,15 @@ impl Turn<'_, '_> {
 /// Reloading its profile must not replace the parent's submitting variables
 /// with the shared runtime's startup environment.
 fn configuration(
-    parent: &crate::config::Config,
+    parent: &lh_host::config::Config,
     path: &Path,
     profile: &str,
-    environment: &crate::executor::Argv,
-) -> Result<crate::config::Config> {
+    environment: &lh_core::argv::Argv,
+) -> Result<lh_host::config::Config> {
     let mut cfg = match super::resume(&parent.path, path, Some(profile), true)? {
         Some(cfg) => same_endpoint(path, cfg)?,
         None => {
-            let mut cfg = crate::config::Config::load(&parent.path, Some(profile))?;
+            let mut cfg = lh_host::config::Config::load(&parent.path, Some(profile))?;
             cfg.profile.environment.clone_from(environment);
             cfg
         }
@@ -607,7 +608,7 @@ fn configuration(
 /// `cfg`, if the child at `path` still has its newest frame's endpoint. A
 /// turn refuses another (`EndpointChanged`) until the change is applied, so a
 /// child is not started for one either.
-fn same_endpoint(path: &Path, cfg: crate::config::Config) -> Result<crate::config::Config> {
+fn same_endpoint(path: &Path, cfg: lh_host::config::Config) -> Result<lh_host::config::Config> {
     let history = session::history(path, &Flag::new(false))?;
     let frame = history.frame.as_ref();
     if frame.is_some_and(|frame| frame.endpoint != cfg.profile.endpoint) {
@@ -640,7 +641,7 @@ fn plural(count: u64, word: &str) -> String {
 /// The caller first loaded this same log through the strict session reader.
 fn typed_since(path: &Path, since: u64) -> Result<u64> {
     const LIMIT: usize = 64 * 1024 * 1024;
-    let mut file = std::fs::File::open(path.join("conversation.jsonl"))?;
+    let mut file = std::fs::File::open(path.join(lh_host::session::LOG))?;
     file.seek(SeekFrom::Start(since))?;
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
@@ -665,13 +666,9 @@ fn typed_since(path: &Path, since: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        clock::Clock,
-        config::Config,
-        executor::{Argv, Variables},
-        session::Session,
-    };
+    use lh_core::argv::Argv;
     use lh_core::{record::Header, record::Settings};
+    use lh_host::{clock::Clock, config::Config, executor::Variables, session::Session};
     use lh_testkit::{tempdir, write};
     use serde_json::json;
 
@@ -733,10 +730,8 @@ mod tests {
 
     #[test]
     fn parent_and_child_fetches_are_scrubbed_from_both_tools_after_child_reload() {
-        use crate::{
-            mcp::Servers,
-            turn::{Event, Sink},
-        };
+        use crate::turn::{Event, Sink};
+        use lh_host::mcp::Servers;
         use lh_testkit::{Peer, call, chat, mcp_command, response};
         use std::ffi::OsStr;
 
@@ -909,8 +904,8 @@ mod tests {
         );
         let mut cfg = Config::load(&path, None).unwrap();
         cfg.variables = Arc::new(Variables::new(Vec::new()));
-        let clock = crate::clock::Clock::test(None);
-        let servers = crate::mcp::Servers::new(clock.clone());
+        let clock = lh_host::clock::Clock::test(None);
+        let servers = lh_host::mcp::Servers::new(clock.clone());
         let queue = Queue::default();
         let flag = Flag::new(false);
         let mut emit = |_| Ok(());
@@ -1041,7 +1036,7 @@ mod tests {
         // A reloaded profile names its own launcher, and the session keeps
         // the one its header recorded.
         assert_eq!(resumed.profile.environment.program, Path::new("bash"));
-        let (header, _) = session::recorded(&child_path).unwrap();
+        let (header, _) = session::list::recorded(&child_path).unwrap();
         assert_eq!(header.environment, environment);
         assert!(Arc::ptr_eq(&resumed.variables, &parent.variables));
         assert!(!Arc::ptr_eq(&resumed.variables, &child.variables));

@@ -1,11 +1,9 @@
 //! Run-specific cancellation and approval waiting beneath the session worker.
 //! Callbacks publish without waiting for a view; no thread or transport lives here.
-use crate::{
-    cancel::{self, Flag},
-    error::{Error, Result},
-    turn::Request,
-};
+use crate::turn::Request;
+use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
+use lh_host::cancel::{self, Flag};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},

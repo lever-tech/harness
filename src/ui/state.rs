@@ -12,16 +12,13 @@ use super::{
     line::{Row, plural},
     snippet::{self, Found},
 };
-#[cfg(test)]
-use crate::error::Fact;
+use crate::turn::Event;
 #[cfg(test)]
 use crate::turn::Request;
-use crate::{
-    clock::Clock,
-    error::{Error, Result},
-    turn::Event,
-};
 use lh_core::command::{Command, parse};
+#[cfg(test)]
+use lh_core::error::Fact;
+use lh_core::error::{Error, Result};
 use lh_core::keys::Bound;
 #[cfg(test)]
 use lh_core::{
@@ -35,6 +32,7 @@ use lh_front::{
     pick::{Item, Kind, Pick},
     prompt::INPUT_LIMIT,
 };
+use lh_host::clock::Clock;
 use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
@@ -133,9 +131,9 @@ use lh_front::state::SPIN;
 /// What the program calls itself, taken from the crate's own constants: the
 /// name has the title and the version in it already, so none is written twice.
 const PROGRAM: Program = Program {
-    name: crate::NAME,
-    title: crate::TITLE,
-    version: crate::VERSION,
+    name: lh_host::NAME,
+    title: lh_host::TITLE,
+    version: lh_host::VERSION,
 };
 
 impl State {
@@ -399,7 +397,7 @@ impl State {
                 let names = snippet::names(&self.host);
                 let items = (names.into_iter())
                     .map(|(name, path)| Item {
-                        detail: crate::error::home(&path),
+                        detail: lh_host::error::home(&path),
                         label: name.clone(),
                         value: name,
                         current: false,
@@ -769,7 +767,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::ShellCall;
     use lh_core::record::Attempt;
     use lh_core::{
         command::{entries, usages},
@@ -778,6 +775,7 @@ mod tests {
         usage::{Speed, Usage},
     };
     use lh_front::prompt::INPUT_LIMIT;
+    use lh_host::executor::ShellCall;
     /// The rule an approval in these tests names.
     const WHY: &str = "no shell rule matches: ask";
 
@@ -840,7 +838,7 @@ mod tests {
     fn row_texts(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|row| row.line.text()).collect()
     }
-    fn environment(argv: &[&str]) -> crate::executor::Argv {
+    fn environment(argv: &[&str]) -> lh_core::argv::Argv {
         let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
         argv.try_into().unwrap()
     }
@@ -3163,7 +3161,7 @@ mod tests {
                 command: "cat".into(),
                 environment: environment(&["ssh", "-T", "box 1"]),
                 timeout: 1,
-                input: Some(crate::executor::Input {
+                input: Some(lh_host::executor::Input {
                     name: "list".into(),
                     bytes: 4,
                     file: std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap()),
@@ -3242,7 +3240,7 @@ mod tests {
             [
                 format!(
                     "{} \u{b7} parser \u{b7} k7m2x9qd \u{b7} environment bash -c",
-                    crate::NAME
+                    lh_host::NAME
                 ),
                 String::new(),
             ]
@@ -3256,7 +3254,7 @@ mod tests {
             [
                 format!(
                     "{} \u{b7} parser \u{b7} k7m2x9qd \u{b7} environment bash -c",
-                    crate::NAME
+                    lh_host::NAME
                 ),
                 String::new(),
             ]
@@ -4165,8 +4163,8 @@ mod tests {
             Message::tool(id.into(), result, "exit 0".into())
         };
         let mut viewed = result("a", None);
-        viewed.files = vec![crate::media::Media {
-            kind: crate::media::Kind::Png,
+        viewed.files = vec![lh_core::media::Media {
+            kind: lh_core::media::Kind::Png,
             bytes: 10,
             width: 1,
             height: 1,

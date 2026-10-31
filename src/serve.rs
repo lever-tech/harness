@@ -8,15 +8,12 @@ mod local;
 mod socket;
 
 use crate::{
-    cancel,
-    clock::Clock,
-    config::Config,
-    error::{Error, Result},
-    file,
-    runtime::{Client, Failure, Receipt, Returned},
-    session,
+    runtime::{Failure, Receipt, Returned},
     turn::{self, Task},
 };
+use lh_core::error::{Error, Result};
+use lh_host::client::Client;
+use lh_host::{cancel, clock::Clock, config::Config, file, session};
 
 use http::Stream;
 use lh_core::authority::Question;
@@ -219,14 +216,14 @@ impl Local {
 /// A checked and acquired private ingress backend. Construct it before
 /// applying explicit session changes, so invalid ingress has no log effects.
 pub struct Private {
-    backend: socket::Bound,
+    backend: lh_host::socket::PrivateSocket,
     access: Access,
 }
 impl Private {
     pub fn bind(path: &Path, origin: &str) -> Result<Self> {
         let access = Access::proxy(origin)?;
         Ok(Self {
-            backend: socket::Bound::bind(path)?,
+            backend: socket::bind(path)?,
             access,
         })
     }
@@ -289,12 +286,12 @@ impl Serve {
         let path = if id == self.initial && self.initial_path.exists() {
             self.initial_path.clone()
         } else {
-            session::find(&self.sessions, id).ok_or(Error::new(Error::UNKNOWN_SESSION))?
+            session::id::find(&self.sessions, id).ok_or(Error::new(Error::UNKNOWN_SESSION))?
         };
-        if session::id(&self.sessions, &path) != id {
+        if session::id::id(&self.sessions, &path) != id {
             return Err(Error::new(Error::UNKNOWN_SESSION));
         }
-        let (_, settings) = session::recorded(&path)?;
+        let (_, settings) = session::list::recorded(&path)?;
         if settings
             .as_ref()
             .is_some_and(|settings| settings.profile != self.cfg.name)
@@ -472,7 +469,7 @@ fn local_bind(bind: SocketAddr) -> Result<()> {
     Ok(())
 }
 fn web_id(id: &str) -> bool {
-    session::valid_id(id)
+    session::id::valid_id(id)
         && id.split('/').all(|part| {
             part.len() <= 64
                 && !part.starts_with('.')
@@ -520,14 +517,14 @@ struct View {
     settled: Option<Settings>,
     /// The launcher the session's commands run through: taken from the log
     /// and never changed here, since an editor belongs to a terminal.
-    launcher: Option<crate::executor::Argv>,
+    launcher: Option<lh_core::argv::Argv>,
     /// Log bytes this server is current with: a turn never answers what the
     /// user did not see. Another view's records advance it only as a client
     /// reads them; a write of this server's own, as it makes it.
     seen: Option<u64>,
     /// The log, as far as this server has read it: another view of the
     /// session's settings are taken from here.
-    tail: Option<session::Tail>,
+    tail: Option<session::follow::Tail>,
     /// The log could not be read. Noted once; listener ticks retry it.
     lost: bool,
     /// Attached lazily and released when idle without pinned HTTP requests
@@ -629,12 +626,12 @@ impl View {
                 drop(records);
             }
             Some(path) => {
-                server.tail = Some(session::Tail::new(path, 0));
+                server.tail = Some(session::follow::Tail::new(path, 0));
                 server.path = path.to_owned();
             }
             None => {
                 server.path = session::fresh(sessions)?;
-                server.tail = Some(session::Tail::new(&server.path, 0));
+                server.tail = Some(session::follow::Tail::new(&server.path, 0));
             }
         }
         Ok(server)
@@ -670,6 +667,7 @@ impl View {
             self.seen,
             self.name.as_deref(),
             self.clock.clone(),
+            crate::runtime::START,
         )?;
         self.client = Some(client);
         self.pending.clear();
@@ -681,7 +679,7 @@ impl View {
     }
     /// The id of the session it serves.
     fn id(&self) -> String {
-        session::id(&self.sessions, &self.path)
+        session::id::id(&self.sessions, &self.path)
     }
     /// Say what a command did, where a client that reads after it sees it.
     /// A note is not durable, so it is bounded, and every client holds its
@@ -1492,9 +1490,9 @@ fn route(
             // The shell is the same bytes for every id: a session's own facts
             // arrive, authenticated, with the first state packet.
             let page = page
-                .replace("@PROGRAM@", crate::NAME)
-                .replace("@TITLE@", crate::TITLE)
-                .replace("@VERSION@", crate::VERSION);
+                .replace("@PROGRAM@", lh_host::NAME)
+                .replace("@TITLE@", lh_host::TITLE)
+                .replace("@VERSION@", lh_host::VERSION);
             return http::app(&mut stream, &page);
         }
 
@@ -1694,7 +1692,7 @@ impl Drop for Pinned {
 /// cursor that resumes after it. `None` when the log no longer goes on from
 /// what this client read.
 fn records(
-    tail: &mut session::Tail,
+    tail: &mut session::follow::Tail,
     end: Option<u64>,
     cursor: &mut Cursor,
     seen: &mut Option<u64>,
@@ -1727,8 +1725,8 @@ fn records(
 /// so two devices each continue from where each of them stopped.
 struct Reading {
     cursor: Cursor,
-    tail: Option<session::Tail>,
-    live: Option<session::Reader>,
+    tail: Option<session::follow::Tail>,
+    live: Option<session::live::Reader>,
     /// The live file this reader has open, which the next run replaces.
     file: Option<String>,
     questions: BTreeMap<(u64, u64), Question>,
@@ -1823,7 +1821,7 @@ impl View {
                     .join(" ")
             })
             .unwrap_or_default();
-        let id = session::id(&self.sessions, &self.path);
+        let id = session::id::id(&self.sessions, &self.path);
         AuthorityEvent::Meta {
             facts: crate::ui::MetaFacts {
                 name: self.name.clone(),
@@ -2140,7 +2138,7 @@ impl View {
     /// tail, and the frames before that point are dropped with it.
     fn advance(&mut self, reading: &mut Reading, incarnation: &str) -> Result<Vec<Piece>> {
         if reading.tail.is_none() {
-            reading.tail = Some(session::Tail::new(&self.path, reading.cursor.log));
+            reading.tail = Some(session::follow::Tail::new(&self.path, reading.cursor.log));
         }
         let mut tail = reading.tail.take().expect("a tail");
         let mut out = Vec::new();
@@ -2166,7 +2164,7 @@ impl View {
             if reading.live.is_none()
                 && let Some(dir) = file::missing(file::Directory::open(&self.path))?
             {
-                reading.live = session::Reader::open(&dir, &name)?;
+                reading.live = session::live::Reader::open(&dir, &name)?;
             }
             if let Some(mut live) = reading.live.take() {
                 for (offset, line) in live.read()?.unwrap_or_default() {
@@ -2281,14 +2279,14 @@ impl View {
             Err(error) if error.name() == Error::FILE_NOT_FOUND => {
                 // A session that has not begun has nothing to show yet, but a
                 // client still learns once what it is attached to.
-                reading.tail = Some(session::Tail::new(&self.path, 0));
+                reading.tail = Some(session::follow::Tail::new(&self.path, 0));
                 return Ok(self.begins(reading, reset));
             }
             Err(error) => return Err(error),
         };
         let log = tail.bytes();
         reading.cursor.log = log;
-        reading.tail = Some(session::Tail::new(&self.path, log));
+        reading.tail = Some(session::follow::Tail::new(&self.path, log));
         self.seen = Some(self.seen.unwrap_or(0).max(log));
         self.skipped = history.skipped;
         reading.warming_usage = history.warming;
@@ -2472,7 +2470,7 @@ fn sessions(serve: &Arc<Mutex<View>>, stream: &mut Stream) -> Result<()> {
     let mut serve = serve.lock().unwrap_or_else(|e| e.into_inner());
     serve.connected()?;
     serve.applied();
-    let inventory = file::missing(session::inventory(&serve.sessions, SESSION_LIMIT))?;
+    let inventory = file::missing(session::list::inventory(&serve.sessions, SESSION_LIMIT))?;
     let current = serve.id();
     let mut list: Vec<Value> = match &inventory {
         Some(inventory) => (inventory.entries.iter())
@@ -2730,7 +2728,7 @@ mod tests {
                 environment: serve.cfg.profile.environment.clone(),
                 created_ms: 0,
             },
-            turn::frame(&serve.cfg, &[]),
+            lh_host::config::frame(&serve.cfg, &[]),
         )
         .unwrap();
         let warm = Warm {
@@ -3015,6 +3013,7 @@ mod tests {
                 None,
                 None,
                 self.clock.clone(),
+                crate::runtime::START,
             )
             .unwrap()
         }
@@ -3310,7 +3309,7 @@ mod tests {
                 environment: state.cfg.profile.environment.clone(),
                 created_ms: 0,
             },
-            turn::frame(&state.cfg, &[]),
+            lh_host::config::frame(&state.cfg, &[]),
         )
         .unwrap();
         log.append(Record::Settings(state.settings())).unwrap();
@@ -3323,6 +3322,7 @@ mod tests {
             Some(0),
             None,
             state.clock.clone(),
+            crate::runtime::START,
         )
         .unwrap();
         let receipt = origin
@@ -3342,6 +3342,7 @@ mod tests {
             None,
             None,
             state.clock.clone(),
+            crate::runtime::START,
         )
         .unwrap();
         drop(state);
@@ -3426,7 +3427,7 @@ mod tests {
                         .values()
                         .all(|(view, _)| view.lock().unwrap().client.is_none())
                 );
-                assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+                assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
                 assert_eq!(
                     std::fs::read_dir(tmp.path().join("sessions"))
                         .unwrap()
@@ -3504,7 +3505,7 @@ mod tests {
                 .values()
                 .all(|(view, _)| view.lock().unwrap().client.is_none())
         );
-        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+        assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -3625,7 +3626,7 @@ mod tests {
             assert_eq!(exchange_request(&server, &access, request).0, 403);
         }
         assert_eq!(server.views.lock().unwrap().used, used);
-        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+        assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -3651,7 +3652,7 @@ mod tests {
         assert_eq!(second_view.lock().unwrap().name.as_deref(), Some("second"));
         assert!(first_view.lock().unwrap().client.is_none());
         assert!(second_view.lock().unwrap().client.is_none());
-        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+        assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
         assert_eq!(
             std::fs::read_dir(tmp.path().join("sessions"))
                 .unwrap()
@@ -3706,7 +3707,7 @@ mod tests {
                 .count(),
             0
         );
-        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+        assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -3946,6 +3947,7 @@ mod tests {
                 None,
                 None,
                 state.clock.clone(),
+                crate::runtime::START,
             )
             .unwrap()
         };
@@ -4017,6 +4019,7 @@ mod tests {
                 None,
                 None,
                 state.clock.clone(),
+                crate::runtime::START,
             )
             .unwrap()
         };
@@ -4088,6 +4091,7 @@ mod tests {
                 None,
                 None,
                 state.clock.clone(),
+                crate::runtime::START,
             )
             .unwrap()
         };
@@ -4305,7 +4309,7 @@ mod tests {
         }
         assert_eq!(server.views.lock().unwrap().entries.len(), 1);
         assert!(server.view(&id).unwrap().lock().unwrap().client.is_none());
-        assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
+        assert!(!lh_host::client::socket_path(tmp.path()).unwrap().exists());
     }
 
     #[test]
@@ -4334,6 +4338,7 @@ mod tests {
                     None,
                     None,
                     state.clock.clone(),
+                    crate::runtime::START,
                 )
                 .unwrap(),
             )
@@ -4358,7 +4363,12 @@ mod tests {
             assert_eq!(status, 200, "{answer}");
         }
         assert_ne!(
-            session::recorded(&path).unwrap().1.unwrap().name.as_deref(),
+            session::list::recorded(&path)
+                .unwrap()
+                .1
+                .unwrap()
+                .name
+                .as_deref(),
             Some("survives the HTTP adapter")
         );
         drop(view);
@@ -4379,7 +4389,7 @@ mod tests {
         let deadline = Instant::now() + HANG;
         loop {
             let update = terminal.poll().unwrap();
-            let settings = session::recorded(&path).unwrap().1.unwrap();
+            let settings = session::list::recorded(&path).unwrap().1.unwrap();
             if update.busy.is_none()
                 && settings.name.as_deref() == Some("survives the HTTP adapter")
                 && settings.effort == Some(Effort::Low)
@@ -4416,7 +4426,7 @@ mod tests {
             .unwrap()["incarnation"]
             .clone();
         let deadline = Instant::now() + HANG;
-        while crate::runtime::socket_path(tmp.path()).unwrap().exists() {
+        while lh_host::client::socket_path(tmp.path()).unwrap().exists() {
             assert!(
                 Instant::now() < deadline,
                 "idle HTTP cache kept the runtime attached"
@@ -4478,7 +4488,7 @@ mod tests {
                 environment: cfg.profile.environment.clone(),
                 created_ms: 0,
             },
-            turn::frame(&cfg, &[]),
+            lh_host::config::frame(&cfg, &[]),
         )
         .unwrap();
         log.append(Record::Settings(Settings {
@@ -4545,7 +4555,7 @@ mod tests {
         let cfg = Config::load(&config_path, None).unwrap();
         let path = tmp.path().join("sessions/one");
         file::create_dir(path.parent().unwrap()).unwrap();
-        let launcher: crate::executor::Argv = vec!["/bin/sh".to_string(), "-c".to_string()]
+        let launcher: lh_core::argv::Argv = vec!["/bin/sh".to_string(), "-c".to_string()]
             .try_into()
             .unwrap();
         let (mut log, _) = session::Session::open(&path).unwrap();
@@ -4554,7 +4564,7 @@ mod tests {
                 environment: cfg.profile.environment.clone(),
                 created_ms: 0,
             },
-            turn::frame(&cfg, &[]),
+            lh_host::config::frame(&cfg, &[]),
         )
         .unwrap();
         log.append(Record::Settings(Settings {
@@ -4585,7 +4595,7 @@ mod tests {
             let colors = serde_json::to_value(&serve.cfg.ui.colors).unwrap();
             assert_eq!(facts["facts"]["colors"], colors);
         }
-        let saved = || session::recorded(&path).unwrap().1.unwrap();
+        let saved = || session::list::recorded(&path).unwrap().1.unwrap();
         assert_eq!(saved().environment, Some(launcher.clone()));
         // The config now names another model: the effort alone changes.
         remade(tmp.path(), &peer.url, json!({}), "edited");
@@ -4643,7 +4653,16 @@ mod tests {
         }
         drop(serve);
         assert!(session::busy(&path), "detaching cancelled accepted work");
-        let observer = Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
+        let observer = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            None,
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         let question = observer
             .poll()
             .unwrap()
@@ -4876,7 +4895,7 @@ mod tests {
         let server = entry(tmp.path(), &peer.url);
         let id = server.initial.clone();
         let path = tmp.path().join("http.sock");
-        let backend = socket::Bound::bind(&path).unwrap();
+        let backend = socket::bind(&path).unwrap();
         assert_eq!(
             std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
             0o600
@@ -4941,7 +4960,7 @@ mod tests {
         );
         assert_eq!(request("GET", "", "phone.example", "", "").0, 200);
         assert!(
-            !crate::runtime::socket_path(tmp.path()).unwrap().exists(),
+            !lh_host::client::socket_path(tmp.path()).unwrap().exists(),
             "rejected ingress or navigation attached to the runtime"
         );
         let (status, state) = request(
@@ -6106,6 +6125,7 @@ mod tests {
                 None,
                 None,
                 state.clock.clone(),
+                crate::runtime::START,
             )
             .unwrap()
         };
@@ -6203,7 +6223,7 @@ mod tests {
         // even a short-lived upgrade can repeatedly coincide with the idle
         // tick and itself prevent the detach this assertion is waiting for.
         let deadline = Instant::now() + HANG;
-        while crate::runtime::socket_path(tmp.path()).unwrap().exists() {
+        while lh_host::client::socket_path(tmp.path()).unwrap().exists() {
             assert!(
                 Instant::now() < deadline,
                 "idle browser kept the authority attached"
@@ -6498,9 +6518,9 @@ mod tests {
         let (_, list) = server.request("GET", "/sessions", None);
         let incarnation = list["incarnation"].as_str().unwrap().to_owned();
         let session = server.session();
-        crate::file::create_dir(&session).unwrap();
+        lh_host::file::create_dir(&session).unwrap();
         // The empty log a turn makes before it writes the header.
-        crate::file::create_file(&session.join("conversation.jsonl"), b"").unwrap();
+        lh_host::file::create_file(&session.join("conversation.jsonl"), b"").unwrap();
         for at in ["0".to_owned(), format!("{incarnation}:10:1:0")] {
             server.at.replace(at);
             let events = server.view(

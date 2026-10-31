@@ -9,22 +9,29 @@ mod compact;
 mod model;
 mod tools;
 
-use crate::{
+use crate::queue::Queue;
+use lh_core::{
+    argv::Argv,
+    error::{Error, Fact, Result},
+    live::{Chunk, Disposition, Kind, Level, Phase},
+    trace::Origin,
+};
+use lh_host::config::frame;
+use lh_host::{
     auth,
     cancel::{self, Flag},
     clock::Clock,
     config::Config,
-    error::{Error, Fact, PathLabel, Result},
-    executor::{Argv, ShellCall},
+    error::PathLabel,
+    executor::ShellCall,
     file,
     http::Client,
     mcp::Servers,
-    queue::Queue,
-    session::{Chunk, Disposition, Kind, Level, Live, Origin, Phase, Session},
+    session::{Session, live::Live},
 };
 
 use lh_core::{
-    conversation::{self, AgentAction, Message, Role, Status, ToolResult},
+    conversation::{AgentAction, Message, Role, Status, ToolResult},
     usage::Cost,
 };
 use lh_core::{
@@ -40,7 +47,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-pub(crate) use tools::scrub;
 
 use crate::record::Failure;
 
@@ -460,42 +466,12 @@ pub fn run(
     result
 }
 
-/// Where requests go, how, and what they carry besides `messages`, as `cfg`
-/// makes it. `mcp` and `agent` stay declared for a conversation that called
-/// them, as providers may refuse calls to a tool they were not offered.
-pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
-    let profile = &cfg.profile;
-    let timeout = cfg.file.command_timeout_s.0;
-    let mut tools = vec![conversation::shell_schema(
-        &cfg.prompts.shell,
-        timeout,
-        &profile.media,
-    )];
-    if !profile.mcp.is_empty() || conversation::used(messages, "mcp") {
-        let servers = profile.servers();
-        tools.push(conversation::mcp_schema(
-            &cfg.prompts.mcp,
-            &servers,
-            timeout,
-        ));
-    }
-    if !profile.agents.is_empty() || conversation::used(messages, "agent") {
-        tools.push(conversation::agent_schema(
-            &cfg.prompts.agent,
-            &profile.agents,
-            profile.max_running_agents.0,
-        ));
-    }
-    Frame {
-        endpoint: profile.endpoint.clone(),
-        wire: profile.wire,
-        model: profile.model.clone(),
-        effort: cfg.reasoning_effort(),
-        max_tokens: profile.max_tokens.map(|n| n.0),
-        instructions: cfg.prompts.instructions.clone(),
-        tools,
-        extra_body: profile.extra_body.clone(),
-        cache_ttl: profile.effective_cache_ttl(),
+/// This build's own version and revision, which its build script knows.
+fn build() -> lh_core::trace::Build {
+    lh_core::trace::Build {
+        version: env!("CARGO_PKG_VERSION").into(),
+        revision: option_env!("LH_BUILD_REVISION").map(str::to_owned),
+        dirty: option_env!("LH_BUILD_DIRTY").map(|value| value == "true"),
     }
 }
 
@@ -569,7 +545,7 @@ pub fn change(
     new: &Frame,
     cost: Option<Cost>,
     session: &Path,
-    taken: &[crate::media::Kind],
+    taken: &[lh_core::media::Kind],
 ) -> Option<String> {
     preview(project(history, new, cost, session, taken))
 }
@@ -584,7 +560,7 @@ fn project(
     new: &Frame,
     cost: Option<Cost>,
     session: &Path,
-    taken: &[crate::media::Kind],
+    taken: &[lh_core::media::Kind],
 ) -> Result<Option<String>> {
     let Some(old) = history.frame.as_ref() else {
         return Ok(None);
@@ -672,7 +648,7 @@ pub fn resume(
     profile: Option<&str>,
     strict: bool,
 ) -> Result<Option<Config>> {
-    let (_, settings) = match crate::session::recorded(session) {
+    let (_, settings) = match lh_host::session::list::recorded(session) {
         Err(error) if error.name() == Error::FILE_NOT_FOUND => return Ok(None),
         recorded => recorded?,
     };
@@ -927,7 +903,8 @@ impl Turn<'_, '_> {
         self.sink.live = live;
         if self.cfg.file.tracing {
             let cost = rates(self.cfg, &self.frame().model);
-            let trace = crate::session::turn(self.cfg, cost, self.sink.origin.clone());
+            let trace =
+                lh_host::session::trace::turn(self.cfg, build(), cost, self.sink.origin.clone());
             self.log(Record::Trace(trace))?;
         }
         // A process that stopped mid-batch left calls without results. Record
@@ -1141,7 +1118,7 @@ impl Turn<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::Variables;
+    use lh_host::executor::Variables;
     use lh_testkit::{Peer, chat, config, response, tempdir, write};
     use serde_json::json;
 
@@ -1169,9 +1146,9 @@ mod tests {
         (peer, Config::load(&path, None).unwrap(), Clock::test(None))
     }
     /// Every line the turn's live file holds.
-    fn live_lines(dir: &std::path::Path, name: &str) -> Vec<crate::session::Line> {
-        let directory = crate::file::Directory::open(dir).unwrap();
-        let mut reader = crate::session::Reader::open(&directory, name)
+    fn live_lines(dir: &std::path::Path, name: &str) -> Vec<lh_host::session::live::Line> {
+        let directory = lh_host::file::Directory::open(dir).unwrap();
+        let mut reader = lh_host::session::live::Reader::open(&directory, name)
             .unwrap()
             .expect("the turn wrote a live file");
         let mut all = Vec::new();
@@ -1188,7 +1165,7 @@ mod tests {
     fn a_live_line_reports_the_event_it_was_written_from() {
         let tmp = tempdir();
         let path = tmp.path().join("session");
-        let dir = crate::file::Directory::create(&path).unwrap();
+        let dir = lh_host::file::Directory::create(&path).unwrap();
         let live = Live::create(&dir, "aa", 1).unwrap();
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
@@ -1420,7 +1397,7 @@ mod tests {
     ) -> (Result<Outcome>, bool, Vec<String>, u64) {
         let (_peer, cfg, clock) = followed(tmp, response(&chat(None)));
         let path = tmp.join("session");
-        crate::session::fault::plant(&path, kind);
+        lh_host::session::fault::plant(&path, kind);
         let servers = Servers::new(clock.clone());
         let lane = crate::warming::Lane::new(clock.clone());
         let bill = lane.clone();
@@ -1502,7 +1479,7 @@ mod tests {
         assert_eq!(seen, 0);
         // Nothing follows the faulted refresh: not even the Done.
         let history =
-            crate::session::history(&tmp.path().join("session"), &Flag::new(false)).unwrap();
+            lh_host::session::history(&tmp.path().join("session"), &Flag::new(false)).unwrap();
         assert!(history.open);
     }
 
@@ -1526,7 +1503,7 @@ mod tests {
         let cfg = Config::load(&path, None).unwrap();
         let clock = Clock::test(None);
         let session = tmp.path().join("session");
-        crate::session::fault::plant(&session, "policy");
+        lh_host::session::fault::plant(&session, "policy");
         let servers = Servers::new(clock.clone());
         let mut warnings = Vec::new();
         let mut emit = |event: Event| {
@@ -1573,7 +1550,7 @@ mod tests {
             !counter.exists(),
             "the call ran before its decision was durable"
         );
-        let history = crate::session::history(&session, &Flag::new(false)).unwrap();
+        let history = lh_host::session::history(&session, &Flag::new(false)).unwrap();
         assert!(history.open);
     }
 
@@ -1835,7 +1812,7 @@ mod tests {
                 body_sha256: "0123456789abcdef".into(),
                 ..lh_core::record::Attempt::default()
             }),
-            Record::Trace(crate::session::turn(&cfg, None, None)),
+            Record::Trace(lh_host::session::trace::turn(&cfg, build(), None, None)),
             Record::Child {
                 name: "child".into(),
                 profile: "fixture".into(),

@@ -40,12 +40,13 @@ task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--a
 -- One step per test target, so an overrun names its target. The windows sum
 -- to 40 s. `tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary; the examples' tests run in `test-audit` and
--- `test-compaction-eval`. `lh-testkit` has no test target: the tests that
--- use it are its tests.
+-- `test-compaction-eval`, so `lh-host` runs only its `--lib`. `lh-testkit`
+-- has no test target: the tests that use it are its tests.
 task("test", seq(
-  tests(10, "-p", "lh", "--lib"),
+  tests(6, "-p", "lh", "--lib"),
   tests(16, "-p", "lh", "--test", "binary"),
   tests(4, "-p", "lh", "--test", "spawn"),
+  tests(4, "-p", "lh-host", "--lib"),
   tests(3, "-p", "lh-core"),
   tests(2, "-p", "lh-config"),
   tests(3, "-p", "lh-front"),
@@ -93,13 +94,13 @@ task("build", cargo("build", "--offline", "--locked", "--release"))
 -- WebAssembly module's tests and size.
 task("ci", nix("flake", "check"))
 
-task("audit", cargo("run", "--offline", "--locked", "--example", "session-audit", "--", args()))
-task("test-audit", cargo("test", "--offline", "--locked", "--example", "session-audit"))
+task("audit", cargo("run", "--offline", "--locked", "-p", "lh-host", "--example", "session-audit", "--", args()))
+task("test-audit", cargo("test", "--offline", "--locked", "-p", "lh-host", "--example", "session-audit"))
 -- Explicit live opt-in: fixed Luna/medium, synthetic data, at most 3 inference attempts.
 -- Nothing live runs in check/ci; the example refuses without --live.
 task("eval-compaction", cargo("run", "--offline", "--locked", "--example", "compaction-eval", "--", args()))
 task("test-compaction-eval", cargo("test", "--offline", "--locked", "--example", "compaction-eval"))
-task("measure-tracing", cargo("test", "--offline", "--locked", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
+task("measure-tracing", cargo("test", "--offline", "--locked", "-p", "lh-host", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
 -- `mk run` opens the TUI; `mk run -- auth login` (or `-- --config FILE`) passes
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))

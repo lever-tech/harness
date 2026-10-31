@@ -3,61 +3,15 @@
 //! each uses only modules listed before it.
 #![cfg(unix)]
 
-/// The program's name, without the glyphs the one-row banner draws before it.
-pub const TITLE: &str = "lever harness";
-/// The package's version, the same one the user agent carries.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The program and its version, as the line that opens a session, the window
-/// title, and `--version` show them: `🭊🭊 lever harness v0.0.0`. The glyphs
-/// are part of the name; the version is the package's, the same one the user
-/// agent carries.
-pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSION"));
-
 // ======== Primitives
-
-// Error names, never secrets.
-pub mod error;
-
-// The cancel flag and signals.
-pub mod cancel;
-
-// Real or test time.
-pub mod clock;
 
 // Prompts the user sends while a turn runs, taken at its next pause.
 pub mod queue;
 
-// Bounded reads, private files, locked stores.
-pub mod file;
-
-// Image types and sizes, read from their structure.
-pub mod media;
-
-// Stdout writes that stay cancelable.
-pub mod output;
-
 // ======== Data and transports
-
-// Supervised shell commands.
-pub mod executor;
-
-// MCP servers over stdio.
-pub mod mcp;
-
-// One HTTPS exchange.
-pub mod http;
 
 // Program rules, run.
 pub mod policy;
-
-// The configuration file and its profiles.
-pub mod config;
-
-// The conversation log on disk.
-pub mod session;
-
-// API key commands and ChatGPT login.
-pub mod auth;
 
 // Bounded auxiliary prompt-cache refreshes.
 pub mod warming;

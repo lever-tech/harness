@@ -2,17 +2,11 @@
 //! --live --config PATH --output NEW_DIR [--case media]. Default: unchanged legacy case.
 //! No tool dispatch; at most three inference attempts,
 //! requesting 8192 output tokens each (including reasoning); no dollar guarantee.
-use lh::{
-    cancel::Flag,
-    clock::Clock,
-    config::{self, Config},
+use lh::turn::{self, Event, Sink, Task};
+use lh_core::{
+    argv::Argv,
     error::{Error, Result},
-    executor::Argv,
-    file::{self, Directory, Open},
-    mcp::Servers,
-    media::{Kind, Media, Store},
-    session::{self, Session},
-    turn::{self, Event, Sink, Task},
+    media::{Kind, Media},
 };
 use lh_core::{
     conversation::{Call, Message, Role, Status, ToolResult},
@@ -28,6 +22,15 @@ use lh_core::{
     record::Record,
     record::Settings,
     wire::{Effort, Wire},
+};
+use lh_host::{
+    cancel::Flag,
+    clock::Clock,
+    config::{self, Config},
+    file::{self, Directory, Open},
+    mcp::Servers,
+    media::Store,
+    session::{self, Session},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -93,10 +96,7 @@ fn require(ok: bool, name: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::new(name)) }
 }
 fn hash(bytes: &[u8]) -> String {
-    file::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    lh_core::digest::hex(&file::sha256(bytes))
 }
 fn write(dir: &Directory, name: &str, bytes: &[u8]) -> Result<()> {
     let mut out = dir.file(name, Open::New)?;
@@ -188,7 +188,7 @@ fn prepare(cfg: &mut Config, case: Case) -> Result<()> {
         mcp: lh_config::prompts::MCP.into(),
         agent: lh_config::prompts::AGENT.into(),
     };
-    authorize(&turn::frame(cfg, &[]), &cfg.prompts.compact)
+    authorize(&lh_host::config::frame(cfg, &[]), &cfg.prompts.compact)
 }
 fn padding(start: usize) -> String {
     (start..start + 128).map(|n| format!(
@@ -347,7 +347,7 @@ fn initialize(cfg: &Config, paths: &[PathBuf; 2], records: &[Record], case: Case
                 environment: cfg.profile.environment.clone(),
                 created_ms: 1_700_000_000_000,
             },
-            turn::frame(cfg, &[]),
+            lh_host::config::frame(cfg, &[]),
         )?;
         let artifact: &[u8] = match case {
             Case::Legacy => b"CHECK-482-OK",
@@ -367,13 +367,13 @@ fn initialize(cfg: &Config, paths: &[PathBuf; 2], records: &[Record], case: Case
 
 fn log(path: &Path) -> Result<Vec<u8>> {
     file::read_all(
-        Directory::open(path)?.file("conversation.jsonl", Open::Read)?,
+        Directory::open(path)?.file(session::LOG, Open::Read)?,
         1024 * 1024,
     )
 }
 fn replay(cfg: &Config, path: &Path, flag: &Flag, case: Case) -> Result<lh_core::history::History> {
     let history = session::history(path, flag)?;
-    let frame = turn::frame(cfg, &history.messages);
+    let frame = lh_host::config::frame(cfg, &history.messages);
     authorize(&frame, &cfg.prompts.compact)?;
     require(
         history.frame.as_ref() == Some(&frame)
@@ -800,7 +800,7 @@ fn run(config: &Path, output: &Path, case: Case) -> Result<()> {
 }
 
 fn main() {
-    if lh::executor::protect_inherited_fds().is_err() {
+    if lh_host::executor::inherited::protect_inherited_fds().is_err() {
         eprintln!("EvalInheritedDescriptors");
         std::process::exit(1);
     }
@@ -1825,7 +1825,7 @@ printf 'synthetic-eval-key\n'
             }
         }
         assert_eq!(
-            lh::media::detect(PNG, &[Kind::Png], "fixture").unwrap(),
+            lh_host::media::detect(PNG, &[Kind::Png], "fixture").unwrap(),
             image()
         );
     }
@@ -1845,7 +1845,10 @@ printf 'synthetic-eval-key\n'
             prepare(&mut cfg, Case::Media).unwrap_err().name(),
             "EvalPngRequired"
         );
-        assert_eq!(turn::frame(&cfg, &[]), turn::frame(&before, &[]));
+        assert_eq!(
+            lh_host::config::frame(&cfg, &[]),
+            lh_host::config::frame(&before, &[])
+        );
         assert_eq!(cfg.effort, before.effort);
         assert_eq!(cfg.profile.media, before.profile.media);
         assert_eq!(cfg.profile.environment, before.profile.environment);
@@ -1879,7 +1882,10 @@ printf 'synthetic-eval-key\n'
             assert_eq!(history.tool_index, 1);
             assert!(!history.open && !history.torn && history.transcript.pending().is_empty());
             assert!(history.messages.iter().all(|m| m.provider_state.is_none()));
-            assert_eq!(history.frame.as_ref(), Some(&turn::frame(&cfg, &[])));
+            assert_eq!(
+                history.frame.as_ref(),
+                Some(&lh_host::config::frame(&cfg, &[]))
+            );
             let calls: Vec<_> = history
                 .messages
                 .iter()

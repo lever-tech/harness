@@ -2,7 +2,7 @@
 //! the legacy encodings, the kitty keyboard protocol's unambiguous form, and
 //! bracketed paste. Other keys decode as `Other`; unknown sequences are
 //! dropped.
-use crate::error::{Error, Result};
+use lh_core::error::{Error, Result};
 use std::time::Duration;
 
 /// A longer paste is dropped whole.

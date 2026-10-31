@@ -11,7 +11,7 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 | `serde_yaml` | Configuration and policy documents: YAML, with duplicate-key and depth checks |
 | `rustls` (ring), `rustls-native-certs` | TLS, system roots |
 | `ring` | SHA-256, random IDs |
-| `httparse` (std only) | Inbound HTTP/1 request-head grammar; raw targets and duplicate fields |
+| `httparse` (std only) | HTTP/1 head grammar: inbound request heads (raw targets and duplicate fields) and the client's response heads |
 | `libc` | Files, signals, process groups, the terminal |
 | `regex-lite` | Policy rules: linear-time regexes |
 | `unicode-width` (no default features) | Unicode 17 per-character terminal-column estimates |
@@ -20,7 +20,8 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 The workspace's edges point down: portable `lh-core` (`serde`,
 `serde_json`), portable `lh-config` on it (plus `serde_yaml`), portable
 `lh-front` on `lh-core` (plus `unicode-width`), a `lh-wasm`
-cdylib around `lh-front`, and the native root package above them all;
+cdylib around `lh-front`, native `lh-host` on `lh-core` and `lh-config`,
+and the native root package above them all;
 `lh-testkit` is a dev-dependency only. `lh-core` owns values, records, the
 authority protocol, wire values, usage, warming economics, base64, key, alias
 and colour values, the `/` commands' grammar, and the live-file name.
@@ -28,12 +29,17 @@ and colour values, the `/` commands' grammar, and the live-file name.
 the prompt, picks, Markdown, text layout, columns, and the semantic `Scene`.
 `lh-config` owns the settings layers, profiles, strict YAML, policy rule
 parsing, the generated manual and page, and the built-in prompts; the host
-reads the files and resolves includes. None has clock, path, socket, process,
+reads the files and resolves includes. `lh-host` owns the host's effects
+below the runtime: files with one `sha256`, the clock, cancellation, output,
+the executor, MCP, the HTTP client, ChatGPT login, the session store and its
+`conversation.jsonl` name, the config loader, media, the private Unix socket,
+and the runtime client; it keeps `ring`, `rustls`, `rustls-native-certs`,
+`httparse` and `libc`. None of the portable crates has clock, path, socket, process,
 or file access: each crate's `clippy.toml` refuses those calls and
 `mk wasm-core` builds them for `wasm32-unknown-unknown`. The native root names
-portable modules by their `lh_core`, `lh_config` and `lh_front` paths, with no
-re-export files of its own, and keeps `ring`, `rustls`, `httparse`, `libc`,
-and `regex-lite`, plus every host action a `Cmd` names.
+modules by their `lh_core`, `lh_config`, `lh_front` and `lh_host` paths, with
+no re-export files of its own, and keeps `httparse` and `libc` for the inbound
+server and terminal, plus every host action a `Cmd` names.
 
 The WebAssembly target is `wasm32-unknown-unknown`, built by the pinned rustc
 with `--profile wasm` (`opt-level = "z"`, `panic = "abort"`, LTO, stripped).
@@ -65,14 +71,16 @@ and key decoding is still `src/ui/input.rs`.
 
 Written here instead:
 
-- HTTP/1.1 client (`src/http/`): blocking, on `std::net`, with `CONNECT`
-  proxies.
+- HTTP/1.1 client (`crates/lh-host/src/http/`): blocking, on `std::net`,
+  with `CONNECT` proxies, a keep-alive pool per client keyed by origin and
+  proxy, one TLS config on the system roots per process, and a 15 s connect
+  bound with at most 16 lookup/connect threads.
 - Terminal (`src/ui/terminal.rs`, `src/ui/canvas.rs`, `src/ui/input.rs`): raw
   mode on `libc` `termios`, the frame's own cells and ANSI, and key decoding.
 - URL-safe base64 (`crates/lh-core/src/base64.rs`).
 - Test support (`crates/lh-testkit`, std and `serde_json` only): temporary
   directories, a loopback provider, seeded cases.
-- ChatGPT login (`src/auth/chatgpt.rs`), following OpenAI Codex
+- ChatGPT login (`crates/lh-host/src/auth/chatgpt.rs`), following OpenAI Codex
   [`f45115a`](https://github.com/openai/codex/tree/f45115a13746bca56274551136cb9bc6dbcbf203/codex-rs).
 
 Terminal layout sums per-character widths from `unicode-width`; it does not

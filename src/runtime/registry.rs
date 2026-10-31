@@ -1,15 +1,13 @@
 //! One bounded session map for socket views and in-process/headless hosts.
 //! Never call an engine, a waiter, or a join while holding the map lock.
-#[cfg(test)]
-use super::Update;
-use super::{Status, owner::Session, reaper::Reaper, transport};
-use crate::{
-    cancel::Flag,
-    clock::Clock,
-    error::{Error, Result},
-    turn::{ChildStart, Spawn},
-};
+use super::{owner::Session, reaper::Reaper};
+use crate::turn::{ChildStart, Spawn};
+use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
+use lh_host::client::Status;
+#[cfg(test)]
+use lh_host::client::Update;
+use lh_host::{cancel::Flag, clock::Clock};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -102,7 +100,7 @@ impl Registry {
             // One authority per registry, and a registry is one runtime: the
             // socket server greets clients with it and a run's live file is
             // named for it, so both name the same thing.
-            incarnation: crate::file::random()?,
+            incarnation: lh_host::file::random()?,
             #[cfg(test)]
             after_snapshot: Mutex::new(None),
         }))
@@ -111,7 +109,7 @@ impl Registry {
         &self.incarnation
     }
     pub fn session(self: &Arc<Self>, path: &Path) -> Result<Arc<Session>> {
-        let path = transport::canonical(path)?;
+        let path = lh_host::client::canonical(path)?;
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopping.load(Ordering::Acquire) {
             return Err(Error::new("RuntimeStopping"));
@@ -435,7 +433,7 @@ impl Drop for Registry {
     }
 }
 fn identity(path: &Path) -> Option<(u64, u64)> {
-    inode(&path.join("conversation.jsonl")).or_else(|| inode(path))
+    inode(&path.join(lh_host::session::LOG)).or_else(|| inode(path))
 }
 fn inode(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path)
@@ -569,12 +567,12 @@ mod tests {
             Registry::with_reaper(None, Clock::test(None), true, reaper.clone()).unwrap();
         let (entered, release) = reaper.pause();
         reaper
-            .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
+            .try_retire(&Arc::new(lh_host::mcp::Servers::new(Clock::test(None))))
             .unwrap();
         entered.recv_timeout(lh_testkit::HANG).unwrap();
         for _ in 1..32 {
             reaper
-                .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
+                .try_retire(&Arc::new(lh_host::mcp::Servers::new(Clock::test(None))))
                 .unwrap();
         }
         for index in 0..SESSIONS {
@@ -614,7 +612,7 @@ mod tests {
         drop(session);
         let (entered, release) = reaper.pause();
         reaper
-            .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
+            .try_retire(&Arc::new(lh_host::mcp::Servers::new(Clock::test(None))))
             .unwrap();
         entered.recv_timeout(lh_testkit::HANG).unwrap();
         let (done, returned) = std::sync::mpsc::sync_channel(1);

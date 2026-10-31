@@ -44,7 +44,7 @@ fn configure(dir: &Path, mut config: Value) {
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,
 /// or a plain command whose arguments do not chain, redirect, or expand.
 /// The built-in compaction prompt, for a config that sets no `compact`.
-const COMPACT: &str = include_str!("../../src/prompts/compact.md");
+const COMPACT: &str = include_str!("../../crates/lh-host/src/prompts/compact.md");
 fn allow() -> Value {
     // Commands may read a saved output: a rule sees it as `< "NAME"`.
     let commands = r#"sh -c '[^']*'|(pwd|printf|true|echo|sleep|cat|exit)( [^;&|<>$`()
@@ -1656,7 +1656,7 @@ fn a_version_nine_session_with_a_torn_tail_is_not_repaired_or_started() {
     let output = run(tmp.path(), "must not repair or start");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let current = format!("expected: {}", ::lh::session::VERSION);
+    let current = format!("expected: {}", ::lh_host::session::VERSION);
     for expected in ["UnsupportedVersion", "found: 9", &current] {
         assert!(stderr.contains(expected), "{stderr}");
     }
@@ -3703,7 +3703,10 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
     // Without a `compact` snippet the built-in prompt is sent; the failure left the
     // conversation as it was.
     let prompt = sent(wire, &requests[1]).pop().unwrap().1;
-    assert_eq!(prompt, include_str!("../../src/prompts/compact.md"));
+    assert_eq!(
+        prompt,
+        include_str!("../../crates/lh-host/src/prompts/compact.md")
+    );
     let after = String::from_utf8_lossy(&requests[2].body).into_owned();
     assert!(after.contains("tool-output"), "{after}");
     assert!(!after.contains("The context is nearly full"), "{after}");
@@ -3835,7 +3838,8 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
         !log.iter()
             .any(|r| r["type"] == "edit" || r["type"] == "done")
     );
-    let history = ::lh::session::history(&session, &::lh::cancel::Flag::new(false)).unwrap();
+    let history =
+        ::lh_host::session::history(&session, &::lh_host::cancel::Flag::new(false)).unwrap();
     assert!(
         history.open && !history.torn,
         "failed work is not persisted as Done"
@@ -3888,7 +3892,8 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
         ]
     );
     assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
-    let recovered = ::lh::session::history(&session, &::lh::cancel::Flag::new(false)).unwrap();
+    let recovered =
+        ::lh_host::session::history(&session, &::lh_host::cancel::Flag::new(false)).unwrap();
     assert!(!recovered.open && !recovered.torn);
 }
 
@@ -4125,7 +4130,7 @@ fn a_scripted_run_resumes_a_session_by_id() {
     // A session under the sessions root, named as the UI would. The first
     // turn opens it by its directory, the way `/new` does.
     let sessions = tmp.path().join("state/lh/sessions");
-    lh::file::create_dir(&sessions).unwrap();
+    lh_host::file::create_dir(&sessions).unwrap();
     let id = "a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY";
     let first = lh_testkit::output(lh(tmp.path()).args([
         "run",
@@ -4193,7 +4198,7 @@ fn a_session_id_is_found_as_typed_and_a_home_path_expands() {
     );
     // A new session's id is 8 characters. The first run creates it by path.
     let sessions = tmp.path().join("state/lh/sessions");
-    lh::file::create_dir(&sessions).unwrap();
+    lh_host::file::create_dir(&sessions).unwrap();
     let id = "k7m2x9qd";
     let first = lh_testkit::output(lh(tmp.path()).args([
         "run",
@@ -5647,10 +5652,10 @@ fn tracing_completion_time_excludes_preflight_from_the_recorded_wall_interval() 
             .find(|record| record["type"] == "started")
             .unwrap();
         let done = log.iter().find(|record| record["type"] == "done").unwrap();
-        assert_eq!(started["at_ms"], lh::clock::TEST_START_MS + 5000);
+        assert_eq!(started["at_ms"], lh_host::clock::TEST_START_MS + 5000);
         assert_eq!(done["ms"], 5700, "duration still includes preflight");
         if enabled {
-            assert_eq!(done["at_ms"], lh::clock::TEST_START_MS + 5700);
+            assert_eq!(done["at_ms"], lh_host::clock::TEST_START_MS + 5700);
             assert_ne!(
                 started["at_ms"].as_u64().unwrap() + done["ms"].as_u64().unwrap(),
                 done["at_ms"].as_u64().unwrap(),
