@@ -1,7 +1,6 @@
-//! The child the spawn tests run: this binary, with words that say what to
-//! do, so none of those tests needs a shell or another program on the
-//! machine. `cargo test` builds it beside `tests/spawn.rs` and runs it once
-//! with no words, which does nothing.
+//! The child the spawn tests run: their own binary, given [`WORKER`] and
+//! words that say what to do, so none of those tests needs a shell or another
+//! program on the machine.
 //!
 //! A call passes its steps as arguments, the command last, as it does for any
 //! environment, and each step does its part in order. Text steps read `\xNN`,
@@ -13,13 +12,14 @@
 //! - `cat`, `cat=N`: copy stdin, at most N bytes.
 //! - `input`: copy stdin, or write `null` when stdin is not a file.
 //! - `args`: write `[word]` for each word after it.
-//! - `exit=N`, `sleep=MS`, `clock=MS`: end there, wait, move the test clock.
+//! - `exit=N`, `clock=MS`: end there; move the test clock.
 //! - `close=FD,...`: close the descriptors named.
 //! - `stop`: write `bye` and end on TERM, move the clock a second, and stop.
 //! - `hang`, `spin`, `flood`: never end; busy; write forever.
-//! - `orphan=MS`: leave a sleeper behind and end at once.
+//! - `orphan=FILE`: leave a process that never ends behind, its PID in FILE,
+//!   and end at once.
 //! - `large=OUT:ERR`: write both, in MiB, at once.
-//! - `wrap`: run this binary again with the words after it, a process
+//! - `wrap`: run the worker again with the words after it, a process
 //!   between lh and the command.
 //! - `fd-bootstrap=inherit|limited|clean FILE SOCKET MANIFEST PROGRAM ...`:
 //!   supply inheritable files and a connected socket, then exec PROGRAM.
@@ -39,13 +39,12 @@ use std::{
     time::Duration,
 };
 
-fn main() {
-    let words: Vec<String> = std::env::args().skip(1).collect();
-    // `cargo test` runs this binary too, with the harness's own arguments.
-    if words.first().is_none_or(|word| word.starts_with('-')) {
-        return;
-    }
-    let mut rest = &words[..];
+/// The first word that makes the spawn tests' binary this program.
+pub const WORKER: &str = "--worker";
+
+/// Does what `words` say, in order.
+pub fn run(words: &[String]) {
+    let mut rest = words;
     while let Some((step, after)) = rest.split_first() {
         rest = after;
         let (name, value) = step.split_once('=').unwrap_or((step, ""));
@@ -96,7 +95,6 @@ fn main() {
                 rest = &[];
             }
             "exit" => process::exit(number(value) as i32),
-            "sleep" => thread::sleep(Duration::from_millis(number(value))),
             "clock" => clock(value),
             "close" => value.split(',').for_each(|fd| close(number(fd) as i32)),
             "stop" => stop(),
@@ -108,15 +106,17 @@ fn main() {
             },
             "flood" => while say(1, b"0123456789") {},
             // The supervisor kills this process's group when the call ends,
-            // and a test that leaves the sleeper behind is one that fails.
+            // and the test checks the process it left is gone.
             #[allow(clippy::zombie_processes)]
             "orphan" => {
-                let sleeper = format!("sleep={}", number(value));
-                Command::new(exe()).arg(sleeper).spawn().expect("a sleeper");
+                let left = Command::new(exe()).args([WORKER, "hang"]).spawn();
+                let left = left.expect("a process to leave behind");
+                fs::write(value, left.id().to_string()).expect("the PID file");
             }
             "large" => large(value),
             "wrap" => {
                 let status = Command::new(exe())
+                    .arg(WORKER)
                     .args(rest)
                     .status()
                     .expect("the wrapped command");
@@ -127,7 +127,7 @@ fn main() {
     }
 }
 
-/// This binary again, as `wrap` and `orphan` run it.
+/// This binary again, which `wrap` and `orphan` run as the worker.
 fn exe() -> PathBuf {
     std::env::current_exe().expect("this binary")
 }

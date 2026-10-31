@@ -1927,16 +1927,13 @@ mod tests {
     // What commands and turns do to the session, without a terminal: keys go
     // through `State` and `act` as they do on screen.
     use super::*;
-    use crate::test_support::{Captured, HANG, Peer, call, events, records, response, tempdir};
-    /// How long a test pump waits for the reader to post anything more: the
-    /// reader polls on its own thread, so a loaded machine must still see it
-    /// go quiet before the test reads the screen.
-    const QUIET: Duration = Duration::from_millis(60);
+    use crate::test_support::{
+        Captured, HANG, Peer, call, events, records, response, tempdir, until,
+    };
     use serde_json::{Value, json};
     use std::{
         fs,
         sync::{Arc, mpsc},
-        time::Instant,
     };
 
     /// A reply with `text`, and a call to `command` if given.
@@ -2039,12 +2036,12 @@ mod tests {
         fn key(&mut self, line: &str) {
             self.state.prompt.set(line.into());
             let action = self.state.key(Key::new(Code::Enter));
-            assert!(!self.act(action, &mut terminal::tests::quiet()).unwrap());
+            assert!(!self.act(action, &mut terminal::tests::undrawn()).unwrap());
         }
         /// Press one key and act on it.
         fn press(&mut self, code: Code) {
             let action = self.state.key(Key::new(code));
-            assert!(!self.act(action, &mut terminal::tests::quiet()).unwrap());
+            assert!(!self.act(action, &mut terminal::tests::undrawn()).unwrap());
         }
         /// Say yes to the question waiting, and what that showed.
         fn yes(&mut self) -> String {
@@ -2078,42 +2075,42 @@ mod tests {
         }
         /// Take what the reader posts about a turn after its end: a turn ends
         /// when its log says so, and what the authority reports about it,
-        /// its returned prompts and its warnings, is posted a poll later. The
-        /// reader polls every sixteen milliseconds, so three rounds of twelve
-        /// with nothing to apply mean its next poll found nothing to say.
+        /// its returned prompts and its warnings, is posted a poll later.
+        /// Done once a whole fresh poll brings nothing to apply.
         fn settled(&mut self) {
-            let mut quiet = 0;
-            for _ in 0..64 {
-                let drained = self.drain(&mut terminal::tests::quiet()).unwrap();
-                quiet = if drained { 0 } else { quiet + 1 };
-                if quiet >= 3 {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(12));
-            }
+            assert!(until(|| !self.polled()), "the reader never went quiet");
         }
-        /// Take what the reader posted until it goes quiet, as the running
-        /// UI takes it on each tick. True if it applied something about the
-        /// log, or a turn another view ran let go. The reader polls on its
-        /// own thread, so quiet means no message for `QUIET`.
+        /// Take what the reader posted until a whole fresh poll brings nothing
+        /// more, as the running UI takes it on each tick. True if it applied
+        /// something about the log, or a turn another view ran let go.
         fn follow(&mut self) -> bool {
             let mut changed = false;
-            let mut quiet = Duration::ZERO;
-            while quiet < QUIET {
+            let quiet = until(|| {
                 let taken = self.taken;
-                let drained = self.drain(&mut terminal::tests::quiet()).unwrap();
+                let applied = self.polled();
                 changed |= self.taken != taken;
                 changed |= self.released();
-                quiet = if drained {
-                    Duration::ZERO
-                } else {
-                    quiet + Duration::from_millis(5)
-                };
-                if quiet < QUIET {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
+                !applied
+            });
+            assert!(quiet, "the reader never went quiet");
             changed
+        }
+        /// Take what the reader posts until a poll that began after this call
+        /// has posted all it found: what was true when it was called is then
+        /// applied. True if anything was. Without a reader, what is waiting.
+        fn polled(&mut self) -> bool {
+            let Some(worker) = &self.worker else {
+                return self.drain(&mut terminal::tests::undrawn()).unwrap();
+            };
+            let fresh = worker.fresh();
+            let mut applied = false;
+            let came = until(|| {
+                let done = self.worker.as_ref().is_none_or(|w| w.rounds() >= fresh);
+                applied |= self.drain(&mut terminal::tests::undrawn()).unwrap();
+                done
+            });
+            assert!(came, "the reader stopped polling");
+            applied
         }
         /// The lines printed since last asked, and the status message.
         fn shown(&mut self) -> String {
@@ -2144,22 +2141,21 @@ mod tests {
         }
         /// Take the turn's events until `done` says so.
         fn pump<T>(&mut self, mut done: impl FnMut(&mut Self) -> Option<T>) -> T {
-            let deadline = Instant::now() + HANG;
-            loop {
-                self.drain(&mut terminal::tests::quiet()).unwrap();
-                if let Some(value) = done(self) {
-                    return value;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the turn never got there: working {} activity {:?} since {} following {}",
-                    self.working(),
-                    self.state.activity,
-                    self.state.since.is_some(),
-                    self.state.following
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            let mut value = None;
+            let came = until(|| {
+                self.drain(&mut terminal::tests::undrawn()).unwrap();
+                value = done(self);
+                value.is_some()
+            });
+            assert!(
+                came,
+                "the turn never got there: working {} activity {:?} since {} following {}",
+                self.working(),
+                self.state.activity,
+                self.state.since.is_some(),
+                self.state.following
+            );
+            value.unwrap()
         }
     }
 
@@ -2873,7 +2869,7 @@ mod tests {
         at(&mut ui, 2);
         ui.key("fourth");
         assert!(
-            !ui.act(Action::Cancel, &mut terminal::tests::quiet())
+            !ui.act(Action::Cancel, &mut terminal::tests::undrawn())
                 .unwrap()
         );
         ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
@@ -3387,7 +3383,7 @@ mod tests {
         ui.key("/compact");
         ui.pump(|_| arrivals.try_recv().ok());
         ui.key("undelivered\nfull text");
-        ui.act(Action::Cancel, &mut terminal::tests::quiet())
+        ui.act(Action::Cancel, &mut terminal::tests::undrawn())
             .unwrap();
         ui.pump(|ui| (!ui.working() && ui.state.activity.is_none()).then_some(()));
         ui.settled();

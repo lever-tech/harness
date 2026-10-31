@@ -517,8 +517,10 @@ mod tests {
         let safe = |n| format!("(git|ls|rg|cat|head|tail|wc|grep|x{n}){SAFE}");
         assert!(rules(RULES, &safe).is_ok());
     }
+    /// Any pattern compiles or is refused, and any text then matches or not:
+    /// none panics. Linear time is regex-lite's own guarantee, not this test's.
     #[test]
-    fn regexes_never_panic_and_match_in_linear_time() {
+    fn regexes_never_panic_on_any_pattern_or_text() {
         fuzz(300, |rng| {
             let parts = [
                 "a", ".", "*", "+", "?", "(", ")", "|", "[", "]", "\\", "{2}", "^", "$", "(?s)",

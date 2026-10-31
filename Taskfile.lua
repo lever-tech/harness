@@ -38,13 +38,13 @@ task("clean", cargo("clean"))
 -- The fast gate, `mk check`: offline, lockfile-pinned, every workspace crate.
 task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"))
 -- One step per test target, so an overrun names its target. The windows sum
--- to 40 s. `tests/worker.rs` is the spawn tests' child program and builds
--- with them; the examples' tests run in `test-audit` and
+-- to 40 s. `tests/worker.rs` is the spawn tests' child program, a module of
+-- their binary; the examples' tests run in `test-audit` and
 -- `test-compaction-eval`.
 task("test", seq(
   tests(10, "-p", "lh", "--lib"),
   tests(16, "-p", "lh", "--test", "binary"),
-  tests(8, "-p", "lh", "--test", "spawn", "--test", "worker"),
+  tests(8, "-p", "lh", "--test", "spawn"),
   tests(3, "-p", "lh-core"),
   tests(3, "-p", "lh-wasm")
 ))

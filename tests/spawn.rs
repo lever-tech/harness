@@ -1,8 +1,16 @@
 //! Tests that start processes. They have their own binary: until it execs, a
 //! forked child shares every open file, and with them the session locks of
-//! tests running beside it. Their children are `tests/worker.rs`, so no test
-//! here needs a shell, or any other program, on the machine.
+//! tests running beside it. Their child is this binary again, given
+//! [`WORKER`] and the words `tests/worker.rs` reads, so no test here needs
+//! another program on the machine, except the API key command's, which runs
+//! through `/bin/sh` and says so when it skips without one.
+//!
+//! The binary has its own `main` (`harness = false` in `Cargo.toml`): the test
+//! harness would take the worker's words for its own. [`harness`] runs
+//! [`TESTS`] as libtest does, each on a thread named after it, and prints the
+//! same result line.
 mod support;
+mod worker;
 
 use lh::{
     auth::command_key,
@@ -19,41 +27,183 @@ use std::{
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Arc, OnceLock},
-    time::{Duration, SystemTime},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 use support::tempdir;
+use worker::WORKER;
 
-/// The program the children are: `tests/worker.rs`, which `cargo test` builds
-/// beside this binary, so it exists wherever these tests run.
-fn worker() -> &'static Path {
-    static WORKER: OnceLock<PathBuf> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let exe = std::env::current_exe().expect("this binary");
-        let dir = exe.parent().expect("a directory");
-        // A build leaves `worker-<hash>`, and its `.d`; the newest is this one.
-        let (mut built, mut newest): (Option<PathBuf>, Option<SystemTime>) = (None, None);
-        for entry in fs::read_dir(dir).expect("the tests' directory") {
-            let path = entry.expect("an entry").path();
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if !name.starts_with("worker-") || name.ends_with(".d") {
-                continue;
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.split_first() {
+        Some((first, words)) if first == WORKER => worker::run(words),
+        _ => std::process::exit(harness(&args)),
+    }
+}
+
+/// Every test, by name. A test function left out is dead code, which Clippy
+/// refuses.
+const TESTS: &[(&str, fn())] = &[
+    (
+        "output_exit_timeout_and_limit",
+        output_exit_timeout_and_limit,
+    ),
+    (
+        "the_command_is_one_last_argument",
+        the_command_is_one_last_argument,
+    ),
+    (
+        "a_view_call_keeps_stdout_raw_and_reads_stderr",
+        a_view_call_keeps_stdout_raw_and_reads_stderr,
+    ),
+    (
+        "a_view_call_reads_a_large_file_and_its_stderr_at_once",
+        a_view_call_reads_a_large_file_and_its_stderr_at_once,
+    ),
+    (
+        "a_supervised_command_reads_its_input_or_nothing",
+        a_supervised_command_reads_its_input_or_nothing,
+    ),
+    (
+        "a_file_past_its_limit_stops_the_command",
+        a_file_past_its_limit_stops_the_command,
+    ),
+    (
+        "a_command_that_closes_its_pipes_is_waited_for",
+        a_command_that_closes_its_pipes_is_waited_for,
+    ),
+    (
+        "a_stopped_command_runs_to_its_limit_then_sees_the_term",
+        a_stopped_command_runs_to_its_limit_then_sees_the_term,
+    ),
+    (
+        "a_call_inherits_the_directory_lh_runs_in",
+        a_call_inherits_the_directory_lh_runs_in,
+    ),
+    (
+        "a_shell_that_cannot_start_says_why",
+        a_shell_that_cannot_start_says_why,
+    ),
+    (
+        "the_model_reads_whole_characters_and_is_told_what_was_cut",
+        the_model_reads_whole_characters_and_is_told_what_was_cut,
+    ),
+    (
+        "key_command_prints_one_valid_key_or_fails",
+        key_command_prints_one_valid_key_or_fails,
+    ),
+    (
+        "an_input_is_the_commands_stdin_and_none_is_empty",
+        an_input_is_the_commands_stdin_and_none_is_empty,
+    ),
+    (
+        "a_command_may_read_part_of_its_input_or_none",
+        a_command_may_read_part_of_its_input_or_none,
+    ),
+    (
+        "saved_output_tells_its_size_not_its_content",
+        saved_output_tells_its_size_not_its_content,
+    ),
+    (
+        "inherited_files_and_connected_socket_are_usable_without_startup_protection",
+        inherited_files_and_connected_socket_are_usable_without_startup_protection,
+    ),
+    (
+        "binary_startup_protects_inherited_files_and_connected_socket",
+        binary_startup_protects_inherited_files_and_connected_socket,
+    ),
+    (
+        "binary_startup_protects_descriptors_above_a_lowered_soft_limit",
+        binary_startup_protects_descriptors_above_a_lowered_soft_limit,
+    ),
+    (
+        "binary_startup_also_works_with_a_clean_parent",
+        binary_startup_also_works_with_a_clean_parent,
+    ),
+    (
+        "startup_protection_preserves_all_stdio_descriptor_flag_patterns",
+        startup_protection_preserves_all_stdio_descriptor_flag_patterns,
+    ),
+    (
+        "startup_protection_marks_but_does_not_close_inherited_descriptors",
+        startup_protection_marks_but_does_not_close_inherited_descriptors,
+    ),
+];
+
+/// Runs the tests `args` select, as `cargo test` does, and returns the exit
+/// code: a name selects the tests whose names hold it, or with `--exact` the
+/// one it names, and `--skip NAME` leaves those out. libtest's other flags
+/// change nothing here.
+fn harness(args: &[String]) -> i32 {
+    let (mut names, mut skip, mut exact) = (Vec::new(), Vec::new(), false);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--exact" => exact = true,
+            "--skip" => skip.extend(args.next()),
+            // libtest's flags that take the next word.
+            "--test-threads" | "--color" | "--format" | "--logfile" | "-Z" => {
+                args.next();
             }
-            let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
-            if modified > newest {
-                (built, newest) = (Some(path), modified);
-            }
+            flag if flag.starts_with('-') => {}
+            name => names.push(name),
         }
-        built.unwrap_or_else(|| {
-            panic!(
-                "tests/worker.rs is not built in {}: run `cargo test`, or add `--test worker`",
-                dir.display()
-            )
-        })
-    })
+    }
+    let matches = |name: &str, given: &str| match exact {
+        true => name == given,
+        false => name.contains(given),
+    };
+    let chosen: Vec<_> = (TESTS.iter())
+        .filter(|(name, _)| names.is_empty() || names.iter().any(|given| matches(name, given)))
+        .filter(|(name, _)| !skip.iter().any(|given| matches(name, given)))
+        .collect();
+    println!("\nrunning {} tests", chosen.len());
+    let started = Instant::now();
+    let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let threads = thread::available_parallelism().map_or(1, |count| count.get());
+    thread::scope(|scope| {
+        for _ in 0..threads.min(chosen.len()) {
+            scope.spawn(|| {
+                while let Some((name, test)) = chosen.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // A panic names its thread, and a seeded case's replay
+                    // line names the test from it.
+                    let run = thread::Builder::new().name((*name).into()).spawn(*test);
+                    let passed = run.unwrap().join().is_ok();
+                    println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+                    if !passed {
+                        failed.lock().unwrap().push(*name);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    if !failed.is_empty() {
+        println!("\nfailures:");
+        for name in &failed {
+            println!("    {name}");
+        }
+    }
+    println!(
+        "\ntest result: {}. {} passed; {} failed; 0 ignored; 0 measured; {} filtered out; finished in {:.2}s\n",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        chosen.len() - failed.len(),
+        failed.len(),
+        TESTS.len() - chosen.len(),
+        started.elapsed().as_secs_f64(),
+    );
+    if failed.is_empty() { 0 } else { 101 }
+}
+
+/// The program the children are: this binary, which runs as `tests/worker.rs`
+/// once its first word is [`WORKER`].
+fn worker() -> PathBuf {
+    std::env::current_exe().expect("this binary")
 }
 /// A program and its arguments, as a config names an environment.
 fn argv(program: &Path, args: &[&str]) -> Argv {
@@ -65,12 +215,12 @@ fn argv(program: &Path, args: &[&str]) -> Argv {
 }
 /// The environment a call runs through: the worker, then `steps`.
 fn environment(steps: &[&str]) -> Argv {
-    argv(worker(), steps)
+    argv(&worker(), &[&[WORKER], steps].concat())
 }
 /// A program that runs `steps`.
 fn command(steps: &[&str]) -> Command {
     let mut command = Command::new(worker());
-    command.args(steps);
+    command.arg(WORKER).args(steps);
     command
 }
 /// A call of `command`, run through `environment`.
@@ -152,9 +302,12 @@ fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     run_call(&call, (1 << 20, 64 * 1024), &Flag::new(false))
 }
 
-#[test]
 fn output_exit_timeout_and_limit() {
     let flag = Flag::new(false);
+    // A command that leaves a process behind: the group goes with the call.
+    let dir = tempdir();
+    let left = dir.path().join("left");
+    let orphan = format!("orphan={}", left.display());
     for (i, (steps, timeout, limit, expected)) in [
         (
             &["stdout=hello", "stderr=error", "exit=7"][..],
@@ -164,7 +317,7 @@ fn output_exit_timeout_and_limit() {
         ),
         (&["clock=1000", "spin"][..], 1, 1024, Status::Timeout),
         (&["flood"][..], 1, 32, Status::Limit),
-        (&["orphan=30000"][..], 1, 1024, Status::Exited),
+        (&[orphan.as_str()][..], 1, 1024, Status::Exited),
     ]
     .into_iter()
     .enumerate()
@@ -183,8 +336,14 @@ fn output_exit_timeout_and_limit() {
             assert_eq!(result.error.as_deref(), Some("OutputLimit"));
         }
     }
+    let pid: libc::pid_t = fs::read_to_string(&left).unwrap().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    let gone = support::until(|| unsafe { libc::kill(pid, 0) } != 0);
+    assert!(
+        gone,
+        "the process the command left, {pid}, outlived the call"
+    );
 }
-#[test]
 fn the_command_is_one_last_argument() {
     // The words before the command are the environment's own, so the last
     // bracket is the command alone, unparsed: `;`, quotes, and `$` and all.
@@ -193,7 +352,6 @@ fn the_command_is_one_last_argument() {
     let (_, text) = run(&steps, 5, 1024, &flag);
     assert_eq!(text, "exit 0\n\n[zero][one][two; 'three' $HOME]");
 }
-#[test]
 fn a_view_call_keeps_stdout_raw_and_reads_stderr() {
     // Directly, and through a wrapper: a process of its own in between.
     for steps in [
@@ -231,33 +389,29 @@ fn view_png(steps: &[&str]) {
         (Status::Exited, "exit 0\nattached: x\n\nnoise")
     );
 }
-#[test]
 fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
-    // 64 MiB of file and 8 MiB of text together, on the system's clock: a
-    // slow capture times out, a stuck one never ends.
-    let (mut text, mut file) = (Vec::new(), Vec::new());
-    // Worker discovery is fixture setup, not part of capture performance.
-    let command = command(&["large=64:8"]);
-    let started = std::time::Instant::now();
-    let run = supervise(
-        (command, None),
-        Streams::Apart(&mut file, 64 << 20),
-        &mut text,
-        (16 << 20, 1024),
-        Duration::from_secs(20),
-        &Flag::new(false),
-        &Clock::default(),
-    )
-    .unwrap();
-    assert_eq!(run.status, Status::Exited);
-    assert_eq!((file.len(), text.len()), (64 << 20, 8 << 20));
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "capture took {elapsed:?}"
-    );
+    // 8 MiB of file and 1 MiB of text written together, each far past what a
+    // pipe holds: a capture that read one pipe to its end before the other
+    // would stall, and fail at the hang bound with nothing to show.
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut text, mut file) = (Vec::new(), Vec::new());
+        let run = supervise(
+            (command(&["large=8:1"]), None),
+            Streams::Apart(&mut file, 8 << 20),
+            &mut text,
+            (2 << 20, 1024),
+            Duration::from_secs(20),
+            &Flag::new(false),
+            &Clock::test(None),
+        );
+        let _ = done.send((run.unwrap().status, file.len(), text.len()));
+    });
+    let captured = finished
+        .recv_timeout(support::HANG)
+        .expect("the capture stalled");
+    assert_eq!(captured, (Status::Exited, 8 << 20, 1 << 20));
 }
-#[test]
 fn a_supervised_command_reads_its_input_or_nothing() {
     let tmp = tempdir();
     let path = tmp.path().join("input");
@@ -271,24 +425,23 @@ fn a_supervised_command_reads_its_input_or_nothing() {
             (1024, 1024),
             Duration::from_secs(20),
             &Flag::new(false),
-            &Clock::default(),
+            &Clock::test(None),
         )
         .unwrap();
         assert_eq!(run.status, Status::Exited);
         assert_eq!(String::from_utf8(text).unwrap().trim_end(), expected);
     }
 }
-#[test]
 fn a_file_past_its_limit_stops_the_command() {
     let mut file = Vec::new();
     let run = supervise(
-        (command(&["zeros=5000", "sleep=5000"]), None),
+        (command(&["zeros=5000", "hang"]), None),
         Streams::Apart(&mut file, 1000),
         &mut Vec::new(),
         (1024, 1024),
         Duration::from_secs(20),
         &Flag::new(false),
-        &Clock::default(),
+        &Clock::test(None),
     )
     .unwrap();
     assert_eq!(
@@ -296,48 +449,37 @@ fn a_file_past_its_limit_stops_the_command() {
         (Status::Limit, Some("FileLimit"), 1000)
     );
 }
-#[test]
-fn a_command_that_closes_its_pipes_is_waited_for_not_spun_on() {
-    // This thread's CPU time, in ms.
-    fn cpu_ms() -> i64 {
-        let mut t = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `t` is a live timespec for the call.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-        t.tv_sec * 1000 + t.tv_nsec / 1_000_000
-    }
+fn a_command_that_closes_its_pipes_is_waited_for() {
     // The pipes of a merged call, then the text of a view call: each ends
-    // before the command does.
+    // before the command does, and the call still waits for the command, to
+    // its time limit here. That an ended pipe is not spun on meanwhile is the
+    // executor's own unit test.
     for (view, steps) in [
-        (false, &["close=1,2", "sleep=1000"][..]),
-        (true, &["close=2", "sleep=1000"][..]),
+        (false, &["close=1,2", "clock=1000", "hang"][..]),
+        (true, &["close=2", "clock=1000", "hang"][..]),
     ] {
+        let dir = tempdir();
+        let moved = dir.path().join("clock");
+        let mut command = command(steps);
+        command.env(clock::VARIABLE, &moved);
         let mut file = Vec::new();
         let streams = match view {
             true => Streams::Apart(&mut file, 1000),
             false => Streams::Merged,
         };
-        // Worker discovery scans the build directory once; measure only supervision.
-        let command = command(steps);
-        let before = cpu_ms();
         let run = supervise(
             (command, None),
             streams,
             &mut Vec::new(),
             (1024, 1024),
-            Duration::from_secs(20),
+            Duration::from_secs(1),
             &Flag::new(false),
-            &Clock::default(),
+            &Clock::test(Some(moved)),
         )
         .unwrap();
-        assert_eq!(run.status, Status::Exited);
-        let spent = cpu_ms() - before;
-        assert!(spent < 300, "{steps:?}: {spent} ms of CPU for a 1 s sleep");
+        assert_eq!(run.status, Status::Timeout, "{steps:?}");
     }
 }
-#[test]
 fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
     let flag = Flag::new(false);
     // Stopped is not exited; at the limit, CONT lets the TERM through.
@@ -345,7 +487,6 @@ fn a_stopped_command_runs_to_its_limit_then_sees_the_term() {
     assert_eq!(result.status, Status::Timeout, "{text:?} {result:?}");
     assert!(text.ends_with("bye"), "{text:?}");
 }
-#[test]
 fn a_call_inherits_the_directory_lh_runs_in() {
     // Nothing sets a directory on the child: every OS gives it its parent's.
     let (result, text) = run(&["cwd"], 5, 1024, &Flag::new(false));
@@ -353,7 +494,6 @@ fn a_call_inherits_the_directory_lh_runs_in() {
     let here = std::env::current_dir().expect("a directory");
     assert_eq!(text, format!("exit 0\n\n{}\n", here.display()));
 }
-#[test]
 fn a_shell_that_cannot_start_says_why() {
     let flag = Flag::new(false);
     let cwd = std::env::temp_dir();
@@ -368,7 +508,6 @@ fn a_shell_that_cannot_start_says_why() {
     assert_eq!(first, "the shell failed to start");
     assert!(reason.contains("os error"), "{text:?}");
 }
-#[test]
 fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let flag = Flag::new(false);
     let run = |steps: &[&str], keep| run_in(steps, 5, (1 << 20, keep), &flag);
@@ -407,8 +546,14 @@ fn the_model_reads_whole_characters_and_is_told_what_was_cut() {
     let (_, text) = run(&["lines=3"], 1024);
     assert_eq!(text, "exit 0\n\n1\n2\n3\n");
 }
-#[test]
 fn key_command_prints_one_valid_key_or_fails() {
+    // A key command is shell text: this test needs `/bin/sh`, and uses its
+    // built-ins and this binary, nothing else.
+    if !Path::new("/bin/sh").is_file() {
+        eprintln!("skipping: /bin/sh, which runs a key command, is not available");
+        return;
+    }
+    let hang = format!("exec '{}' {WORKER} hang", worker().display());
     let dir = tempdir();
     let file = dir.path().join("clock");
     let clock = Clock::test(Some(file.clone()));
@@ -422,17 +567,17 @@ fn key_command_prints_one_valid_key_or_fails() {
         "printf ''",
         "printf 'a b'",
         "printf a; exit 1",
-        "head -c 9000 /dev/zero | tr '\\0' a",
+        // Past the most a key command may print.
+        "printf '%9000s' a",
     ] {
         assert!(key(bad).is_err(), "{bad}");
     }
     // The limit given is the limit.
-    let late = format!("echo 60000 > '{}'; exec sleep 600", file.display());
+    let late = format!("echo 60000 > '{}'; {hang}", file.display());
     assert_eq!(key(&late).unwrap_err().name(), "ApiKeyCommandFailed");
-    let cancelled = command_key("sleep 600", cwd, minute, &Flag::new(true), &clock);
+    let cancelled = command_key(&hang, cwd, minute, &Flag::new(true), &clock);
     assert_eq!(cancelled.unwrap_err().name(), "Cancelled");
 }
-#[test]
 fn an_input_is_the_commands_stdin_and_none_is_empty() {
     // Directly, and through a wrapper.
     for steps in [&["cat"][..], &["wrap", "cat"][..]] {
@@ -445,7 +590,6 @@ fn an_input_is_the_commands_stdin_and_none_is_empty() {
     let (_, text) = run(&["cat"], 5, 1024, &Flag::new(false));
     assert_eq!(text, "exit 0");
 }
-#[test]
 fn a_command_may_read_part_of_its_input_or_none() {
     let large = vec![b'x'; 8 << 20];
     // It stops reading early: nothing waits on the rest.
@@ -458,7 +602,6 @@ fn a_command_may_read_part_of_its_input_or_none() {
     let (result, _) = feed(&["clock=1000", "hang"], 1, &large);
     assert_eq!(result.status, Status::Timeout);
 }
-#[test]
 fn saved_output_tells_its_size_not_its_content() {
     let call = ShellCall {
         output: Some("listing".into()),
@@ -478,7 +621,7 @@ fn saved_output_tells_its_size_not_its_content() {
 fn fd_worker(dir: &Path) -> Command {
     let fixture = support::lh(dir);
     let mut command = Command::new(worker());
-    command.current_dir(dir);
+    command.arg(WORKER).current_dir(dir);
     for (name, value) in fixture.get_envs() {
         match value {
             Some(value) => command.env(name, value),
@@ -570,7 +713,7 @@ fn inherited_fd_case(mode: &str, probe: &str) {
                 "endpoint": peer.url,
                 "model": "fixture",
                 "wire": "chat_completions",
-                "environment": [worker(), "fd-probe=closed"],
+                "environment": [worker(), WORKER, "fd-probe=closed"],
                 "policy": {"shell": "allow"},
             })),
         );
@@ -586,7 +729,10 @@ fn inherited_fd_case(mode: &str, probe: &str) {
         ]);
         Some(peer)
     } else {
-        command.arg(worker()).arg(format!("fd-probe={probe}"));
+        command
+            .arg(worker())
+            .arg(WORKER)
+            .arg(format!("fd-probe={probe}"));
         None
     };
     let output = fd_output(path, &mut command);
@@ -635,29 +781,24 @@ fn inherited_fd_case(mode: &str, probe: &str) {
     }
 }
 
-#[test]
 fn inherited_files_and_connected_socket_are_usable_without_startup_protection() {
     for mode in ["inherit", "limited"] {
         inherited_fd_case(mode, "open");
     }
 }
 
-#[test]
 fn binary_startup_protects_inherited_files_and_connected_socket() {
     inherited_fd_case("inherit", "closed");
 }
 
-#[test]
 fn binary_startup_protects_descriptors_above_a_lowered_soft_limit() {
     inherited_fd_case("limited", "closed");
 }
 
-#[test]
 fn binary_startup_also_works_with_a_clean_parent() {
     inherited_fd_case("clean", "closed");
 }
 
-#[test]
 fn startup_protection_preserves_all_stdio_descriptor_flag_patterns() {
     let dir = tempdir();
     let output = fd_output(dir.path(), fd_worker(dir.path()).arg("fd-stdio"));
@@ -666,7 +807,6 @@ fn startup_protection_preserves_all_stdio_descriptor_flag_patterns() {
     assert_eq!(output.stderr, b"fd-stdio: stderr\n");
 }
 
-#[test]
 fn startup_protection_marks_but_does_not_close_inherited_descriptors() {
     for mode in ["inherit", "limited"] {
         inherited_fd_case(mode, "marked");

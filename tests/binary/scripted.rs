@@ -314,7 +314,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
                     let _ = self.pipe.write_all(b"cleanup\n");
                     let _ = support::until(|| {
                         self.root.join("scripted-call-finished").is_file()
-                            || !self.root.join("state/lh/runtime.sock").exists()
+                            || support::runtime_socket(&self.root).is_none()
                     });
                 }
             }

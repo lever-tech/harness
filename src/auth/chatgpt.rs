@@ -406,10 +406,10 @@ mod tests {
         let flag = std::sync::Arc::new(Flag::new(false));
         let setter = flag.clone();
         let cancel = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
             setter.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        // The test clock stands still, so only the cancel ends the wait.
+        // The test clock stands still, so only the cancel ends the wait,
+        // whether it comes before the first look at the lock or after.
         let waited = Store::open(&path, false, &flag, &Clock::test(None));
         assert_eq!(waited.err().unwrap().name(), "Cancelled");
         cancel.join().unwrap();

@@ -13,6 +13,9 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 description = "Lever Harness: a small native agent — streaming inference, rule-checked shell commands, and private conversation logs"
+# The test targets are the two below: `tests/worker.rs` and `tests/support`
+# are modules of them, not targets of their own.
+autotests = false
 
 # No doc-tests and no test harness for `main.rs`: neither has a test, and
 # each would be one more pass inside the gate's windows.
@@ -34,11 +37,17 @@ test = true
 name = "compaction-eval"
 test = true
 
-# The child the spawn tests run: a program of its own, with `main`, so a
-# test's child needs no shell on the machine.
+# The tests that run the built binary, as one crate.
 [[test]]
-name = "worker"
-path = "tests/worker.rs"
+name = "binary"
+path = "tests/binary/main.rs"
+
+# The tests that start processes. Their child is this binary again, run as
+# `tests/worker.rs`, so it has its own `main` instead of libtest's, which
+# would take the worker's words for its own arguments.
+[[test]]
+name = "spawn"
+path = "tests/spawn.rs"
 harness = false
 
 [dependencies]

@@ -15,8 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A new private directory in the system's temporary directory, removed with
-/// everything in it on drop.
+/// A new private directory, removed with everything in it on drop. On macOS
+/// it is under `/tmp`, not the per-user temporary directory: a runtime socket
+/// under `/var/folders/…` passes the 104 bytes a socket path may take.
 pub struct TempDir(PathBuf);
 impl TempDir {
     pub fn path(&self) -> &Path {
@@ -32,8 +33,12 @@ pub fn tempdir() -> TempDir {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     loop {
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("lh-test-{}-{count}", process::id());
-        let path = std::env::temp_dir().join(name);
+        let name = format!("lh-t-{}-{count}", process::id());
+        let root = match cfg!(target_os = "macos") {
+            true => PathBuf::from("/tmp"),
+            false => std::env::temp_dir(),
+        };
+        let path = root.join(name);
         // A directory left by a killed run with the same process ID is skipped.
         match fs::DirBuilder::new().mode(0o700).create(&path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -53,10 +58,10 @@ pub struct Captured {
     pub body: Vec<u8>,
 }
 /// How long a test waits for a program that should already be done. Only a
-/// hung program reaches it, so it costs a failing run and nothing else: every
-/// wait that reaches it polls at 5–10ms, and a healthy one ends far sooner.
-/// A loaded CI host can pause a run long enough that ten seconds is too strict.
-pub const HANG: Duration = Duration::from_secs(30);
+/// hung program reaches it, so it costs a failing run and nothing else. It is
+/// well under the gate's smallest window that runs these tests, so a hung
+/// test fails and names itself before the window kills the run.
+pub const HANG: Duration = Duration::from_secs(8);
 
 /// A server that answers each request with the next reply. Dropped, it stops
 /// waiting for requests that will not come.
@@ -85,19 +90,18 @@ impl Peer {
         let thread = thread::spawn(move || {
             let mut captured = Vec::new();
             for n in 0..count {
-                let deadline = Instant::now() + HANG;
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if stopped.load(Ordering::Relaxed) {
-                                return captured;
-                            }
-                            assert!(Instant::now() < deadline, "peer timed out");
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("{e}"),
+                let mut taken = None;
+                let came = until(|| match listener.accept() {
+                    Ok((stream, _)) => {
+                        taken = Some(stream);
+                        true
                     }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => stopped.load(Ordering::Relaxed),
+                    Err(e) => panic!("{e}"),
+                });
+                let Some(mut stream) = taken else {
+                    assert!(came, "peer timed out");
+                    return captured;
                 };
                 stream.set_nonblocking(false).unwrap();
                 stream
@@ -136,11 +140,7 @@ impl Peer {
     /// the process, and the requests it took are not here to be read.
     fn taken(&mut self) -> Option<JoinHandle<Vec<Captured>>> {
         let reader = self.thread.take()?;
-        let deadline = Instant::now() + HANG;
-        while !reader.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        reader.is_finished().then_some(reader)
+        until(|| reader.is_finished()).then_some(reader)
     }
 }
 impl Drop for Peer {
@@ -156,32 +156,41 @@ impl Drop for Peer {
 /// The next connection to `listener`.
 pub fn accept(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + HANG;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).unwrap();
-                return stream;
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "no connection");
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => panic!("{e}"),
+    let mut taken = None;
+    let came = until(|| match listener.accept() {
+        Ok((stream, _)) => {
+            taken = Some(stream);
+            true
         }
-    }
+        Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+        Err(e) => panic!("{e}"),
+    });
+    assert!(came, "no connection");
+    let stream = taken.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
 }
-/// Runs `tick` until the client closes `stream`, as a client does that gives
-/// Whether `done` came true within the hang bound.
+/// Whether `done` came true within the hang bound. Every wait of a test is
+/// this one, on the thing itself: between looks it rests in the system
+/// clock's sleep, the one place real time passes, and never waits for time
+/// as such.
 pub fn until(mut done: impl FnMut() -> bool) -> bool {
+    let (clock, flag) = (lh::clock::Clock::default(), lh::cancel::Flag::new(false));
     let deadline = Instant::now() + HANG;
     while !done() {
         if Instant::now() >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(5));
+        let _ = clock.sleep(&flag, Duration::from_millis(5));
     }
     true
+}
+/// What `thread` returned, once it ended within the hang bound: a thread that
+/// reads a pipe a stray process still holds fails the test, it does not hold
+/// it.
+pub fn joined<T>(thread: JoinHandle<T>) -> T {
+    assert!(until(|| thread.is_finished()), "a thread never ended");
+    thread.join().unwrap()
 }
 /// The exit code of `child`, waiting up to the hang bound, then killing it.
 pub fn exited(child: &mut process::Child) -> Option<i32> {
@@ -189,6 +198,7 @@ pub fn exited(child: &mut process::Child) -> Option<i32> {
     let _ = child.kill();
     child.wait().unwrap().code()
 }
+/// Runs `tick` until the client closes `stream`, as a client does that gives
 /// up on a silent server once `tick` moved its clock far enough.
 pub fn until_closed(stream: &mut TcpStream, mut tick: impl FnMut()) {
     stream
@@ -593,8 +603,15 @@ fn seeds(runs: u64) -> Vec<u64> {
 fn case_name() -> String {
     thread::current().name().unwrap_or("").to_owned()
 }
+/// The whole command that runs the failing case again: its package, its test
+/// target, and the test's exact name.
 fn replay(seed: u64, name: &str) {
-    eprintln!("replay: LH_SEED={seed} cargo test {name}");
+    let target = match env!("CARGO_CRATE_NAME") {
+        "lh" => "--lib".to_owned(),
+        test => format!("--test {test}"),
+    };
+    let package = env!("CARGO_PKG_NAME");
+    eprintln!("replay: LH_SEED={seed} cargo test -p {package} {target} -- --exact {name}");
 }
 /// Runs `case` once per seed, in this thread: seeds `0..runs` by default, so
 /// every run tries the same cases. `LH_SEED=n` replays one seed; `LH_RUNS=n`
@@ -666,21 +683,17 @@ pub fn output(command: &mut Command) -> Output {
     };
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
-    let deadline = Instant::now() + HANG;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
+    let mut status = None;
+    if !until(|| {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    }) {
+        let _ = child.kill();
+    }
     let output = Output {
         status: status.unwrap_or_else(|| child.wait().unwrap()),
-        stdout: stdout.join().unwrap(),
-        stderr: stderr.join().unwrap(),
+        stdout: joined(stdout),
+        stderr: joined(stderr),
     };
     assert!(status.is_some(), "child timeout: {output:?}");
     output
@@ -901,7 +914,7 @@ pub fn mcp_server() {
     // A stubborn one outlives its stdin, its output open, until killed.
     if stubborn {
         loop {
-            thread::sleep(Duration::from_secs(3600));
+            thread::park();
         }
     }
     process::exit(0);

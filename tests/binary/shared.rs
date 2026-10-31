@@ -11,6 +11,8 @@ use std::{
     },
     path::PathBuf,
     sync::mpsc::{self, Receiver},
+    thread,
+    time::Instant,
 };
 
 pub(super) fn shell_available() -> bool {
@@ -61,39 +63,41 @@ impl Provider {
     /// Reading leaves each terminal's match position unchanged.
     pub(super) fn arrived(&self, expected: usize, views: &mut [&mut Pty]) {
         let started = Instant::now();
-        let deadline = started + support::HANG;
-        let (index, stream) = loop {
+        let mut reached = Err(mpsc::TryRecvError::Empty);
+        support::until(|| {
             for view in views.iter_mut() {
                 view.read();
             }
-            let problem = match self.reached.try_recv() {
-                Ok(request) => break request,
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(mpsc::TryRecvError::Empty) => "timed out",
-                Err(mpsc::TryRecvError::Disconnected) => "peer disconnected",
-            };
-            let output: Vec<_> = views
-                .iter()
-                .map(|view| {
-                    let tail = view
-                        .output
-                        .char_indices()
-                        .rev()
-                        .nth(2047)
-                        .map_or(0, |(index, _)| index);
-                    (view.child.id(), view.output.len(), &view.output[tail..])
-                })
-                .collect();
-            panic!(
-                "provider {} waiting for request {expected}: {problem} after {:?}; \
+            reached = self.reached.try_recv();
+            !matches!(reached, Err(mpsc::TryRecvError::Empty))
+        });
+        let (index, stream) = match reached {
+            Ok(request) => request,
+            Err(error) => {
+                let problem = match error {
+                    mpsc::TryRecvError::Empty => "timed out",
+                    mpsc::TryRecvError::Disconnected => "peer disconnected",
+                };
+                let output: Vec<_> = views
+                    .iter()
+                    .map(|view| {
+                        let tail = view
+                            .output
+                            .char_indices()
+                            .rev()
+                            .nth(2047)
+                            .map_or(0, |(index, _)| index);
+                        (view.child.id(), view.output.len(), &view.output[tail..])
+                    })
+                    .collect();
+                panic!(
+                    "provider {} waiting for request {expected}: {problem} after {:?}; \
                  last arrival {:?}; PTYs (pid, output bytes, last 2048 chars): {output:?}",
-                self.url(),
-                started.elapsed(),
-                self.current.get()
-            );
+                    self.url(),
+                    started.elapsed(),
+                    self.current.get()
+                );
+            }
         };
         assert_eq!(index, expected, "out-of-order request at {}", self.url());
         assert!(self.held.borrow_mut().insert(index, stream).is_none());

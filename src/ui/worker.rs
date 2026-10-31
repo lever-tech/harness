@@ -56,6 +56,26 @@ pub(super) struct Worker {
     thread: Option<JoinHandle<()>>,
     held: Option<Message>,
     clock: Clock,
+    /// Twice the polls the reader finished, plus one while a poll is under
+    /// way; each posts all it found before it counts as finished. A test
+    /// waits for a poll that began after it asked, not for time to pass.
+    #[cfg(test)]
+    rounds: Arc<AtomicU64>,
+    /// Set by a test that waits for a fresh poll; it ends the reader's pause.
+    #[cfg(test)]
+    asked: Arc<Flag>,
+}
+/// The reader's pause between polls, ended early once a test asks for a
+/// fresh one.
+#[cfg(test)]
+fn pause(clock: &Clock, stop: &Flag, asked: &Flag) -> Result<()> {
+    for _ in 0..16 {
+        if asked.swap(false, Ordering::SeqCst) {
+            break;
+        }
+        clock.sleep(stop, Duration::from_millis(1))?;
+    }
+    Ok(())
 }
 impl Worker {
     pub(super) fn connect(
@@ -81,6 +101,14 @@ impl Worker {
         let seen_path = path.to_owned();
         let start = seen.load(Ordering::Relaxed);
         let polling = Clock::default();
+        #[cfg(test)]
+        let rounds = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let finished = Arc::clone(&rounds);
+        #[cfg(test)]
+        let asked = Arc::new(Flag::new(false));
+        #[cfg(test)]
+        let wanted = Arc::clone(&asked);
         let thread = thread::Builder::new()
             .name("session-view".into())
             .spawn(move || {
@@ -94,6 +122,9 @@ impl Worker {
                 // header and goes on rather than asking for the whole log.
                 let mut files = Files::new(&seen_path, start);
                 while !stop.load(Ordering::Relaxed) {
+                    // A retried read goes on the poll already under way.
+                    #[cfg(test)]
+                    finished.fetch_or(1, Ordering::SeqCst);
                     let read = {
                         // Admission and observed busy state change together. A
                         // poll names the admissions it predates, so the
@@ -131,7 +162,13 @@ impl Worker {
                         }
                         accounted = Some(now);
                     }
-                    if polling.sleep(&stop, Duration::from_millis(16)).is_err() {
+                    #[cfg(test)]
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(test)]
+                    let paused = pause(&polling, &stop, &wanted);
+                    #[cfg(not(test))]
+                    let paused = polling.sleep(&stop, Duration::from_millis(16));
+                    if paused.is_err() {
                         break;
                     }
                 }
@@ -150,6 +187,10 @@ impl Worker {
             thread: Some(thread),
             held: None,
             clock,
+            #[cfg(test)]
+            rounds,
+            #[cfg(test)]
+            asked,
         })
     }
     pub(super) fn running(&self) -> bool {
@@ -184,6 +225,20 @@ impl Worker {
         if self.running.load(Ordering::Relaxed) == run {
             self.running.store(0, Ordering::Relaxed);
         }
+    }
+    /// The count [`rounds`](Self::rounds) reaches once a poll that begins
+    /// after this call has posted all it found. The reader starts it without
+    /// waiting out its pause.
+    #[cfg(test)]
+    pub(super) fn fresh(&self) -> u64 {
+        let now = self.rounds();
+        self.asked.store(true, Ordering::SeqCst);
+        now + 2 + (now & 1)
+    }
+    /// Twice the polls the reader finished, odd while one is under way.
+    #[cfg(test)]
+    pub(super) fn rounds(&self) -> u64 {
+        self.rounds.load(Ordering::SeqCst)
     }
     pub(super) fn seen(&self) -> u64 {
         self.seen.load(Ordering::Relaxed)
@@ -802,7 +857,7 @@ mod tests {
             let (entered, waiting) = mpsc::channel();
             let answered = scope.spawn(move || {
                 entered.send(()).unwrap();
-                assert!(!ui.act(action, &mut terminal::tests::quiet()).unwrap());
+                assert!(!ui.act(action, &mut terminal::tests::undrawn()).unwrap());
                 ui
             });
             waiting.recv().unwrap();
