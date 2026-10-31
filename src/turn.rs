@@ -384,6 +384,7 @@ pub fn run(
     // A turn that stops for an approval no one can give lets its children
     // finish, so their logs end as they would have, not cancelled.
     if let Ok(Outcome::ApprovalRequired) = result {
+        turn.lane.iter().for_each(|lane| lane.set_active(false));
         turn.agents.finish(flag);
     }
     // Children stop with the turn that started them: one cancel stops all.

@@ -192,6 +192,10 @@ impl Lane {
     fn cancel(&mut self) {
         self.cancel |= self.running.is_some();
     }
+    /// Whether the run it warms for is executing its own work.
+    pub fn active(&self) -> bool {
+        self.active
+    }
     pub fn set_active(&mut self, active: bool) {
         if self.active && !active {
             self.cancel();

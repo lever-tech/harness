@@ -5343,11 +5343,13 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
         mcp(3, "none", call("none")),
         mcp(4, "echo", call("echo")),
         mcp(5, "env", call("env")),
-        mcp(6, "fail", call("fail")),
     ]);
+    // A call that asks stops its whole batch: it comes in a reply of its own.
+    let asks = json!([mcp(0, "fail", call("fail"))]);
     let second = json!([mcp(0, "again", call("fail"))]);
     let peer = Peer::start(vec![
         response(&chat(Some(first))),
+        response(&chat(Some(asks))),
         response(&chat(Some(second))),
         response(&chat(None)),
     ]);
@@ -5406,7 +5408,7 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
         "second",
     ))));
     let requests = peer.finish();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     let result = |id| tool_result(&requests[1], id);
     let listed = "echo: Gives its arguments back.\nfail: Fails.\nstructured\n\
         env: Gives its environment.\n";
@@ -5421,7 +5423,8 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
     assert_eq!(result("hidden"), none("crash"));
     assert_eq!(result("none"), none("none"));
     assert!(result("echo").starts_with("exit 0\n"), "{}", result("echo"));
-    assert!(result("fail").starts_with("not run"), "{}", result("fail"));
+    let fail = tool_result(&requests[2], "fail");
+    assert!(fail.starts_with("not run"), "{fail}");
     // The server's environment: the commands' scrub without lh's own
     // variables, plus what `env` names, but never the turn's key.
     let env = result("env");
@@ -5438,9 +5441,9 @@ fn mcp_shows_only_the_profiles_tools_and_runs_what_the_server_allows() {
     }
     assert!(!env.contains("turn-synthetic") && !env.contains("sk-synthetic"));
     assert!(
-        tool_result(&requests[2], "again").starts_with("exit 1\n"),
+        tool_result(&requests[3], "again").starts_with("exit 1\n"),
         "{}",
-        tool_result(&requests[2], "again")
+        tool_result(&requests[3], "again")
     );
 }
 
@@ -5509,6 +5512,47 @@ fn mcp_tools_says_what_each_profile_does_with_each_tool() {
             stderr.contains("UnknownServer") && stderr.contains("servers: fake\n"),
             "{stderr}"
         );
+    }
+}
+
+#[test]
+fn policy_decides_the_whole_batch_before_any_effect() {
+    // An `ask` no one can answer, after a call policy allows, stops the
+    // batch before the allowed call runs. A denied MCP call never starts
+    // its server, and neither does the unanswered one.
+    for denied in [false, true] {
+        let tmp = lh_testkit::tempdir();
+        let log = tmp.path().join("mcp.log");
+        let clock = lh_testkit::clock(tmp.path());
+        let command = lh_testkit::mcp_command("agent::mcp_server", &log, &clock, "2025-06-18");
+        let tool = if denied { "fail" } else { "echo" };
+        let mcp = json!({"server":"fake","tool":tool,"arguments":{}});
+        let calls = json!([
+            call(0, "touch", "touch marker"),
+            tool_call(1, "mcp", "mcp", mcp)
+        ]);
+        let mut replies = vec![response(&chat(Some(calls)))];
+        if denied {
+            replies.push(response(&chat(None)));
+        }
+        let peer = Peer::start(replies);
+        configure(
+            tmp.path(),
+            json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
+                "mcp":["fake"],"mcp_servers":{"fake":{"command":command}},
+                "policy":{"shell":{"touch marker":"allow"},"mcp":{"fake fail":"deny"}}}),
+        );
+        let output = run(tmp.path(), "go");
+        let code = if denied { 0 } else { 4 };
+        assert_eq!(output.status.code(), Some(code), "denied {denied}");
+        assert_eq!(tmp.path().join("marker").exists(), denied);
+        assert!(!log.exists(), "the server started");
+        let requests = peer.finish();
+        if denied {
+            let result = tool_result(&requests[1], "mcp");
+            assert!(result.contains("not run: denied by policy"), "{result}");
+            assert!(result.contains("forbids this call"), "{result}");
+        }
     }
 }
 

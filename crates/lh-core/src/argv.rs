@@ -63,6 +63,14 @@ impl Argv {
             .chain(self.args.iter().cloned())
             .collect()
     }
+    /// The launcher as one row shows it: its words, shell-quoted, one after
+    /// the next.
+    pub fn line(&self) -> String {
+        (self.words().iter())
+            .map(|word| crate::text::shell_word(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
     /// Whether a command it runs, as one last argument, may start with `-`:
     /// only when the argv ends in `--`, which ends a program's options. A
     /// shell reads a dash after `-c` as an option of its own, and `--` as

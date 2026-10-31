@@ -1,16 +1,14 @@
 //! What the session authority says: the input it sends back, the run a turn
 //! that finished or failed leaves behind, and the live-line payload a view
-//! folds. Sockets, ownership, clocks, and process state are the host's, and so
-//! are the question a view answers, which holds an open stdin, and the status
-//! that carries it.
+//! folds. Sockets, ownership, clocks, and process state are the host's.
 use crate::{
     error::{Error, Result},
     record::{Outcome, Record},
 };
 use serde::{Deserialize, Serialize};
 
-/// A concrete presentation of an unchanged execution request. No opened stdin
-/// file or permission grant ever crosses the socket.
+/// A concrete presentation of an unchanged execution request. No permission
+/// grant ever crosses the socket.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Question {
     pub id: u64,

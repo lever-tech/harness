@@ -68,7 +68,11 @@ impl Launch<'_> {
         (
             self.program.into(),
             self.args.into(),
-            self.environment.clone(),
+            // Where it runs decides, not the terminal's own variables.
+            (self.environment.iter())
+                .filter(|(name, _)| !crate::executor::volatile(name))
+                .cloned()
+                .collect(),
             self.directory.map(Path::to_path_buf),
         )
     }
@@ -608,23 +612,32 @@ fn write(mut stdin: ChildStdin, lines: &Receiver<Vec<u8>>) {
         }
     }
 }
-/// Copies the server's stderr to the end of its log, up to `LOG_LIMIT`
-/// bytes in all; the rest is read and dropped, so the server never blocks.
+/// Copies the server's stderr to the end of its log, which stays under
+/// `LOG_LIMIT` bytes: a full log starts over, so it always ends with the
+/// newest stderr, the reason for the latest exit. Without a log, stderr is
+/// read and dropped, so the server never blocks.
 fn keep(mut stderr: impl Read, log: Option<File>) {
     let mut log = log.and_then(|mut log| {
         let size = log.seek(SeekFrom::End(0)).ok()?;
-        Some((log, LOG_LIMIT.saturating_sub(size)))
+        Some((log, size))
     });
     let mut bytes = [0u8; 8192];
     while let Ok(count @ 1..) = stderr.read(&mut bytes) {
-        if let Some((file, room)) = &mut log {
-            let kept = (count as u64).min(*room);
-            if file.write_all(&bytes[..kept as usize]).is_err() {
+        let Some((file, size)) = &mut log else {
+            continue;
+        };
+        if *size + count as u64 > LOG_LIMIT {
+            *size = 0;
+            if file.set_len(0).and_then(|()| file.rewind()).is_err() {
                 log = None;
                 continue;
             }
-            *room -= kept;
         }
+        if file.write_all(&bytes[..count]).is_err() {
+            log = None;
+            continue;
+        }
+        *size += count as u64;
     }
 }
 
@@ -708,6 +721,24 @@ pub fn describe(tool: &Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_restarts_for_its_directory_not_the_terminals_own_variables() {
+        let launch = |pwd: &str, directory: &'static str| {
+            let environment = [("PWD", pwd), ("TERM_SESSION_ID", pwd), ("PATH", "/bin")];
+            let environment = environment.map(|(name, value)| (name.into(), value.into()));
+            Launch {
+                program: Path::new("/bin/server"),
+                args: &[],
+                environment: environment.into(),
+                directory: Some(Path::new(directory)),
+                logs: None,
+            }
+            .settings()
+        };
+        assert_eq!(launch("/a", "/a"), launch("/a/.", "/a"));
+        assert_ne!(launch("/a", "/a"), launch("/a", "/b"));
+    }
     use lh_testkit::{TempDir, joined, mcp_command, mcp_server, tempdir, until};
     use std::{
         fs,
@@ -1101,25 +1132,23 @@ mod tests {
     }
 
     #[test]
-    fn a_log_keeps_the_first_mib_of_stderr_and_the_rest_is_read() {
+    fn a_log_keeps_the_newest_stderr_under_its_limit() {
         let dir = tempdir();
         let path = dir.path().join("mcp-fake.log");
         fs::write(&path, "before\n").unwrap();
         let open = || File::options().read(true).write(true).open(&path).ok();
-        let mut stderr = Cursor::new(vec![b'x'; LOG_LIMIT as usize]);
+        let mut stderr = Cursor::new(vec![b'x'; LOG_LIMIT as usize - 7]);
         keep(&mut stderr, open());
         assert_eq!(fs::metadata(&path).unwrap().len(), LOG_LIMIT);
-        assert_eq!(stderr.position(), LOG_LIMIT);
-        // A full log takes nothing more; without one, all is read too.
-        let mut stderr = Cursor::new(b"more".to_vec());
+        assert_eq!(stderr.position(), LOG_LIMIT - 7);
+        // A full log starts over: what came last is what it keeps.
+        let mut stderr = Cursor::new(b"crash reason\n".to_vec());
         keep(&mut stderr, open());
-        assert_eq!(fs::metadata(&path).unwrap().len(), LOG_LIMIT);
-        assert_eq!(stderr.position(), 4);
+        assert_eq!(fs::read(&path).unwrap(), b"crash reason\n");
+        // Without a log, all is read too.
         let mut stderr = Cursor::new(b"more".to_vec());
         keep(&mut stderr, None);
         assert_eq!(stderr.position(), 4);
-        let log = fs::read(&path).unwrap();
-        assert!(log.starts_with(b"before\nxx") && log.ends_with(b"xx"));
     }
 
     #[test]

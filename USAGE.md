@@ -826,8 +826,14 @@ append to, and the launcher the first turn's header saves is the edited one.
   whose `why` names the rule as `lh policy check` does. A call row that
   asked or was denied shows the same.
 - An action is `allow`, `ask`, `deny`, or a program that decides (exit 0
-  allows, 2 denies, anything else asks). `"shell": "allow"` allows every
-  call.
+  allows, 2 denies, anything else asks). The program reads the call as JSON:
+  `tool`, `text`, `profile`, and `environment`, the session's launcher as a
+  list of words; an MCP call adds `arguments`, a command that reads a saved
+  output adds `input`, and a message to a child adds its `name` and
+  `prompt`. `"shell": "allow"` allows every call.
+- Every call of a reply is decided, and asked about, before any runs: one
+  that asks headless stops them all. An MCP server starts only for a call
+  policy allowed. An approval shows the launcher a command runs through.
 - A profile's `policy` replaces the file's whole, and the file's replaces
   the default's, which allows every `agent` call.
 - `--auto` on `lh`, `lh run`, or `lh serve` allows every shell, mcp, and

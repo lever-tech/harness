@@ -216,6 +216,11 @@ impl Lane {
     pub fn retained(&self) -> bool {
         lock(&self.inner).job.is_some()
     }
+    /// Whether the lane may warm for the run now, for tests.
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> bool {
+        lock(&self.inner).lane.active()
+    }
     /// Billing as if refreshes had finished, for tests.
     #[cfg(test)]
     pub(crate) fn pend(&self, records: Vec<Warm>) {

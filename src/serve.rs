@@ -1847,12 +1847,7 @@ impl View {
         let environment = self
             .launcher
             .as_ref()
-            .map(|argv| {
-                (argv.words().iter())
-                    .map(|word| lh_core::text::shell_word(word))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+            .map(lh_core::argv::Argv::line)
             .unwrap_or_default();
         let id = session::id::id(&self.sessions, &self.path);
         AuthorityEvent::Meta {

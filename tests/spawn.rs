@@ -17,7 +17,7 @@ use lh_host::{
     auth::command_key,
     cancel::Flag,
     clock::{self, Clock},
-    executor::{Input, ShellCall, Streams, execute, supervise},
+    executor::{ShellCall, Streams, execute, supervise},
 };
 use lh_testkit::tempdir;
 use std::{
@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -60,6 +60,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_command_is_one_last_argument",
         the_command_is_one_last_argument,
+    ),
+    (
+        "a_process_that_left_the_group_keeps_the_call_exited",
+        a_process_that_left_the_group_keeps_the_call_exited,
     ),
     (
         "a_view_call_keeps_stdout_raw_and_reads_stderr",
@@ -252,7 +256,7 @@ fn run_in(
 ) -> (ToolResult, String) {
     let (command, steps) = steps.split_last().expect("a command");
     let call = shell_call(&environment(steps), command, timeout);
-    run_call(&call, bounds, flag)
+    run_call((&call, None), bounds, flag)
 }
 fn run_with(
     environment: &Argv,
@@ -262,9 +266,13 @@ fn run_with(
     flag: &Flag,
 ) -> (ToolResult, String) {
     let call = shell_call(environment, command, timeout);
-    run_call(&call, bounds, flag)
+    run_call((&call, None), bounds, flag)
 }
-fn run_call(call: &ShellCall, bounds: (usize, usize), flag: &Flag) -> (ToolResult, String) {
+fn run_call(
+    (call, stdin): (&ShellCall, Option<&File>),
+    bounds: (usize, usize),
+    flag: &Flag,
+) -> (ToolResult, String) {
     let mut output = Vec::new();
     // A test clock the command moves through `LH_CLOCK`.
     let dir = tempdir();
@@ -276,7 +284,7 @@ fn run_call(call: &ShellCall, bounds: (usize, usize), flag: &Flag) -> (ToolResul
     ];
     let clock = Clock::test(Some(file));
     let run = execute(
-        call,
+        (call, stdin),
         (&environment, None),
         &mut output,
         &mut Vec::new(),
@@ -295,14 +303,15 @@ fn feed(steps: &[&str], timeout: u32, input: &[u8]) -> (ToolResult, String) {
     let path = dir.path().join("tool-3.bin");
     std::fs::write(&path, input).unwrap();
     let call = ShellCall {
-        input: Some(Input {
-            name: "3".into(),
-            bytes: input.len() as u64,
-            file: Arc::new(File::open(&path).unwrap()),
-        }),
+        input: Some("3".into()),
         ..shell_call(&environment(steps), command, timeout)
     };
-    run_call(&call, (1 << 20, 64 * 1024), &Flag::new(false))
+    let stdin = File::open(&path).unwrap();
+    run_call(
+        (&call, Some(&stdin)),
+        (1 << 20, 64 * 1024),
+        &Flag::new(false),
+    )
 }
 
 fn output_exit_timeout_and_limit() {
@@ -347,6 +356,36 @@ fn output_exit_timeout_and_limit() {
         "the process the command left, {pid}, outlived the call"
     );
 }
+fn a_process_that_left_the_group_keeps_the_call_exited() {
+    // Like `ssh -f`: the command exits 0, and a process in a group of its
+    // own still holds the output. The wait for it is real time, a second.
+    let dir = tempdir();
+    let left = dir.path().join("left");
+    let escape = format!("escape={}", left.display());
+    let call = shell_call(&environment(&["stdout=up"]), &escape, 5);
+    let mut output = Vec::new();
+    let run = execute(
+        (&call, None),
+        (&[], None),
+        &mut output,
+        &mut Vec::new(),
+        (1024, 1024),
+        &Flag::new(false),
+        &Clock::default(),
+    );
+    let pid: libc::pid_t = fs::read_to_string(&left).unwrap().parse().unwrap();
+    // SAFETY: the PID file names the process this test left; it is ended.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let (result, text) = run.unwrap().report((None, 5), 7, None);
+    assert_eq!(
+        (result.status, result.exit_code, result.error.as_deref()),
+        (Status::Exited, Some(0), None)
+    );
+    assert_eq!(
+        text,
+        "exit 0\na process that left the group still holds the output; it was left running\n\nup"
+    );
+}
 fn the_command_is_one_last_argument() {
     // The words before the command are the environment's own, so the last
     // bracket is the command alone, unparsed: `;`, quotes, and `$` and all.
@@ -373,7 +412,7 @@ fn view_png(steps: &[&str]) {
     let (mut text, mut file) = (Vec::new(), Vec::new());
     let clock = Clock::test(None);
     let run = execute(
-        &call,
+        (&call, None),
         (&[], None),
         &mut text,
         &mut file,
@@ -610,7 +649,7 @@ fn saved_output_tells_its_size_not_its_content() {
         output: Some("listing".into()),
         ..shell_call(&environment(&[]), r"stdout=a\xff\nb\nc", 5)
     };
-    let (result, text) = run_call(&call, (1 << 20, 1024), &Flag::new(false));
+    let (result, text) = run_call((&call, None), (1 << 20, 1024), &Flag::new(false));
     assert_eq!(result.output_bytes, 6);
     assert_eq!(
         text,

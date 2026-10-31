@@ -1061,7 +1061,7 @@ impl Session {
         if machine
             .variables
             .as_ref()
-            .is_some_and(|variables| **variables != *cfg.variables)
+            .is_some_and(|variables| !variables.serves(&cfg.variables))
         {
             // Capacity is reserved before taking/swapping anything. The
             // worker alone takes the old map and batch-stops its processes.

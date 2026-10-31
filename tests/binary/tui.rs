@@ -754,30 +754,32 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     // that typing and pastes before then do not.
     lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"y");
-    // Queued calls already show `$ mkdir once` beside the first question.
-    // Only a new notification distinguishes the second identical approval
-    // from redraws of the first.
+    // Every call of the batch is asked about before any runs. Queued calls
+    // already show `$ mkdir once` beside the first question. Only a new
+    // notification distinguishes the second identical approval from redraws
+    // of the first.
     tui.until(approval);
     tui.until("? mkdir once");
+    assert!(
+        !tmp.path().join("once").exists(),
+        "a call ran before the batch was decided"
+    );
+    assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
+    tui.send(b"n");
+    tui.until("? touch never");
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
+    tui.send(b"n");
+    tui.until("$ mkdir once  not run: the user declined");
+    tui.until("approval completed");
+    tui.idle();
+    tui.quit();
     assert!(tmp.path().join("once").is_dir());
     assert!(path.join("tool-0.bin").is_file());
     assert!(
         !path.join("tool-1.bin").exists(),
         "same command reused an old approval"
     );
-    assert_eq!(
-        log(&path).iter().filter(|v| v["type"] == "policy").count(),
-        1
-    );
-    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
-    tui.send(b"n");
-    tui.until("$ mkdir once  not run: the user declined");
-    tui.until("? touch never");
-    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
-    tui.send(b"n");
-    tui.until("approval completed");
-    tui.idle();
-    tui.quit();
     assert!(!tmp.path().join("never").exists());
     assert_eq!(fs::read(&config).unwrap(), original_config);
     let records = log(&path);

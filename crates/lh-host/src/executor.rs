@@ -27,6 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -86,6 +87,25 @@ impl Variables {
         }
     }
 }
+/// Variables each terminal sets for itself: two views of one environment
+/// differ in them, so whether a process started for one serves the other
+/// leaves them out. The directory, not `PWD`, is where commands run.
+const VOLATILE: [&str; 5] = ["PWD", "OLDPWD", "TERM_SESSION_ID", "SHLVL", "_"];
+/// Whether `name` is one each terminal sets for itself.
+pub fn volatile(name: &OsStr) -> bool {
+    VOLATILE.iter().any(|volatile| name == *volatile)
+}
+impl Variables {
+    /// Whether processes started with these variables serve `other`: the
+    /// same directory, and the same variables but the volatile ones.
+    pub fn serves(&self, other: &Self) -> bool {
+        let steady = |values: &'_ [(OsString, OsString)]| {
+            let values = values.iter().filter(|(name, _)| !volatile(name));
+            values.cloned().collect::<Vec<_>>()
+        };
+        self.directory == other.directory && steady(&self.values) == steady(&other.values)
+    }
+}
 impl PartialEq for Variables {
     fn eq(&self, other: &Self) -> bool {
         self.values == other.values && self.directory == other.directory
@@ -107,12 +127,13 @@ pub struct ShellCall {
     pub timeout: u32,
     /// Stdout is a file for the model to look at, and stderr the text.
     pub view: bool,
-    /// The saved output that is stdin; without one, stdin is empty.
-    pub input: Option<Input>,
+    /// The name of the saved output that is stdin; without one, stdin is
+    /// empty. The host opens it when the call runs.
+    pub input: Option<String>,
     /// The name the output is saved under; the model then reads only its size.
     pub output: Option<String>,
 }
-/// A saved output, opened for a call to read as its stdin.
+/// A saved output, opened for a call to read.
 #[derive(Clone)]
 pub struct Input {
     /// As the call gave it: a name or a number.
@@ -123,10 +144,10 @@ pub struct Input {
 /// Runs `call` with only `variables`; stdout and stderr go to `sink`, and
 /// about `keep` bytes from their start and end stay in memory. With
 /// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`. Stdin is
-/// the input's file itself, so a command that reads none of it, or stops
-/// early, is never waited on.
+/// `stdin`, the input's file itself, so a command that reads none of it, or
+/// stops early, is never waited on.
 pub fn execute(
-    call: &ShellCall,
+    (call, stdin): (&ShellCall, Option<&File>),
     (variables, directory): (&[(OsString, OsString)], Option<&Path>),
     sink: &mut dyn Write,
     file: &mut Vec<u8>,
@@ -143,8 +164,7 @@ pub fn execute(
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
-    let input = (call.input.as_ref()).map(|input| input.file.try_clone());
-    let command = (command, input.transpose()?);
+    let command = (command, stdin.map(File::try_clone).transpose()?);
     let timeout = Duration::from_secs(call.timeout.into());
     let streams = match call.view {
         true => Streams::Apart(file, lh_core::media::FILE_LIMIT),
@@ -198,6 +218,7 @@ pub fn supervise(
     let mut capture = Capture {
         text: Stream::new(input, sink, Output::new(limit, keep), "OutputLimit"),
         file: None,
+        exit: None,
         clock,
     };
     match streams {
@@ -237,10 +258,12 @@ pub fn supervise(
         }
     };
     let mut child = OwnedChild(Some(child));
+    capture.exit = exit_signal(child.pid());
     let mut end = capture.watch(child.pid(), started + timeout, flag);
     let exit = child.stop(&mut capture, &mut end)?;
-    capture.drain(&mut end);
+    let escaped = capture.drain(&mut end);
     let mut run = capture.end(end, Some(exit));
+    run.escaped = escaped;
     run.elapsed_ms = clock
         .since(started)
         .as_millis()
@@ -298,6 +321,9 @@ pub struct Run {
     pub tail: Vec<u8>,
     /// Why the shell did not start, as the system says it.
     pub spawn_error: Option<String>,
+    /// A process that left the group still held the output when the call
+    /// ended.
+    pub escaped: bool,
 }
 impl Run {
     /// The output as kept, when none was left out.
@@ -329,6 +355,7 @@ impl Run {
             head: output.head,
             tail: output.tail.into(),
             spawn_error: None,
+            escaped: false,
         }
     }
     /// The result and the text the model reads: what happened, notes (`note`
@@ -386,7 +413,13 @@ impl Run {
             } else {
                 "\n"
             };
-            gap = format!("{newline}[{omitted} omitted; the whole output is input \"{number}\"]\n");
+            // Past the limit, only its first bytes were saved.
+            let saved = match (self.status, self.total % (1 << 20)) {
+                (Status::Limit, 0) => format!("the first {} MiB are", self.total >> 20),
+                (Status::Limit, _) => format!("the first {} bytes are", self.total),
+                _ => "the whole output is".into(),
+            };
+            gap = format!("{newline}[{omitted} omitted; {saved} input \"{number}\"]\n");
         }
         // Output that fits is decoded whole: the split between head and tail
         // may fall inside a character.
@@ -428,6 +461,9 @@ impl Run {
         }
         if let Some(saved) = saved {
             text = text + "\n" + &saved;
+        }
+        if self.escaped {
+            text += "\na process that left the group still holds the output; it was left running";
         }
         if let Some(note) = note {
             text = text + "\n" + note;
@@ -555,6 +591,8 @@ impl<'a> Stream<'a> {
 struct Capture<'a> {
     text: Stream<'a>,
     file: Option<Stream<'a>>,
+    /// Readable once the leader exits; taken when it was.
+    exit: Option<UnixStream>,
     clock: &'a Clock,
 }
 impl<'a> Capture<'a> {
@@ -565,7 +603,8 @@ impl<'a> Capture<'a> {
     fn eof(&self) -> bool {
         self.text.eof && self.file.as_ref().is_none_or(|s| s.eof)
     }
-    /// One tick; if nothing happened, waits up to 5 ms for a pipe to be ready.
+    /// One tick; if nothing happened, waits for a pipe or the leader's
+    /// exit, at most a `TICK`, so the flag and the deadline are looked at.
     fn poll(&mut self) -> Result<()> {
         let mut moved = false;
         for stream in self.streams() {
@@ -573,8 +612,19 @@ impl<'a> Capture<'a> {
         }
         if !moved {
             let mut fds = self.waiting();
+            let exit = self.exit.as_ref().map(AsRawFd::as_raw_fd);
+            fds.extend(exit.map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }));
+            let tick = TICK.as_millis() as libc::c_int;
             // SAFETY: `fds` is a live array of `fds.len()` entries for the call.
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 5) };
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, tick) };
+            // An exit is news once: it stays readable.
+            if exit.is_some() && fds.last().is_some_and(|fd| fd.revents != 0) {
+                self.exit = None;
+            }
         }
         Ok(())
     }
@@ -611,20 +661,20 @@ impl<'a> Capture<'a> {
             }
         }
     }
-    /// Reads what the group left in the pipe, for at most a second.
-    fn drain(&mut self, end: &mut End) {
+    /// Reads what the group left in the pipe, for at most a second. Returns
+    /// whether the pipe is still open: the group is gone, so a process that
+    /// left it, such as `ssh -f`, holds it, and is left running.
+    fn drain(&mut self, end: &mut End) -> bool {
         let deadline = self.clock.now() + Duration::from_secs(1);
         while !self.eof() && self.clock.now() < deadline {
             if let Err(error) = self.poll() {
                 if *end == EXITED {
                     *end = failed(&error);
                 }
-                return;
+                return false;
             }
         }
-        if !self.eof() && *end == EXITED {
-            *end = CLEANUP;
-        }
+        !self.eof()
     }
     fn end(mut self, mut end: End, exit: Option<ExitStatus>) -> Run {
         if self.streams().any(|s| s.sink.flush().is_err()) {
@@ -644,6 +694,7 @@ impl<'a> Capture<'a> {
             head: output.head,
             tail: output.tail.into(),
             spawn_error: None,
+            escaped: false,
         }
     }
 }
@@ -695,6 +746,35 @@ impl Drop for OwnedChild {
             let _ = child.wait();
         }
     }
+}
+/// The longest a quiet supervisor waits before it looks at the flag and the
+/// deadline again.
+const TICK: Duration = Duration::from_millis(50);
+/// A socket that turns readable when child `pid` exits, or is reaped: a
+/// thread waits for the exit, without reaping, and then closes its end.
+fn exit_signal(pid: libc::pid_t) -> Option<UnixStream> {
+    let (exit, signal) = UnixStream::pair().ok()?;
+    let waiter = move || {
+        // SAFETY: zero-initialized siginfo storage and an exact owned child ID;
+        // WNOWAIT leaves the reaping to the supervisor.
+        while unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        } != 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+        drop(signal);
+    };
+    thread::Builder::new()
+        .name("exit".into())
+        .spawn(waiter)
+        .ok()?;
+    Some(exit)
 }
 /// Whether child `pid` exited, without reaping it.
 pub fn exited(pid: libc::pid_t) -> Result<bool> {
@@ -864,6 +944,7 @@ mod tests {
                 Output::new(64, 64),
                 "FileLimit",
             )),
+            exit: None,
             clock: &clock,
         };
         let ended = capture.file.as_mut().unwrap();
@@ -1037,6 +1118,44 @@ mod tests {
     }
 
     #[test]
+    fn another_terminal_in_the_same_directory_is_served_by_the_same_processes() {
+        let terminal = |pwd: &str, session: &str, path: &str| {
+            let values = [("PWD", pwd), ("TERM_SESSION_ID", session), ("SHLVL", "2")]
+                .into_iter()
+                .chain([("_", "/usr/bin/lh"), ("OLDPWD", pwd), ("PATH", path)]);
+            let values = values
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            Variables::new(values).at("/work".into())
+        };
+        let first = terminal("/work", "w1", "/bin");
+        assert!(first.serves(&terminal("/work/./", "w2", "/bin")));
+        assert!(!first.serves(&terminal("/work", "w1", "/usr/bin")));
+        let elsewhere = Variables::new(first.as_slice().to_vec()).at("/other".into());
+        assert!(!first.serves(&elsewhere), "the directory decides, not PWD");
+    }
+
+    #[test]
+    fn past_the_limit_the_gap_says_only_the_first_bytes_are_saved() {
+        let ended = (Status::Exited, None, None);
+        let report = |bytes: &[u8], limit| {
+            let run = Run::of(ended, bytes, (limit, 1024));
+            assert_eq!(run.status, Status::Limit);
+            run.report((None, 1), 4, None).1
+        };
+        let text = report(&[b'x'; 3 << 20], 2 << 20);
+        assert!(
+            text.contains("omitted; the first 2 MiB are input \"4\"]"),
+            "{text}"
+        );
+        let text = report(&[b'x'; 5000], 4000);
+        assert!(
+            text.contains("omitted; the first 4000 bytes are input \"4\"]"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_shell_the_system_lacks_fails_the_call_and_names_the_setting() {
         let call = |program: &str| ShellCall {
             tool_call_id: "c".into(),
@@ -1052,7 +1171,7 @@ mod tests {
         let run = |call: &ShellCall| {
             let mut file = Vec::new();
             execute(
-                call,
+                (call, None),
                 (&[], None),
                 &mut std::io::sink(),
                 &mut file,
@@ -1105,6 +1224,7 @@ mod tests {
                 head: output.head,
                 tail: output.tail.into(),
                 spawn_error: None,
+                escaped: false,
             };
             let (result, text) = run.report((call.output.as_deref(), call.timeout), 0, None);
             assert_eq!(result.output_bytes, bytes.len());

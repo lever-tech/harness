@@ -35,19 +35,29 @@ use std::{
 
 /// A call checked against the tools offered.
 enum Checked {
-    /// A shell call and the saved output it reads, if any.
-    Shell(ShellCall, Option<String>),
+    Shell(ShellCall),
     Mcp(McpCall),
     /// An `agent` call's ID and arguments: what it does depends on the
     /// children, which earlier calls of the batch may start.
     Agent(String, AgentArguments),
 }
 
+/// A call that is to run, checked again just before it does.
+enum Ready<'c> {
+    /// A shell call and its input, opened.
+    Shell(&'c ShellCall, Option<Input>),
+    /// An MCP call, and how long checking its tool took.
+    Mcp(&'c McpCall, Duration),
+    Agent(AgentCall),
+}
+
 impl Turn<'_, '_> {
     /// Returns true when an `ask` call without an approver ended the turn.
-    /// A call that cannot run gets an `invalid` result that says why. After
-    /// the first call that stops the batch, the rest are recorded as not
-    /// executed.
+    /// A call that cannot run gets an `invalid` result that says why. Every
+    /// call is decided before any runs, so a stop anywhere in the batch
+    /// stops it before its first effect, and no server starts for a call
+    /// policy refuses. After a stop, a call keeps its decision only if it
+    /// was refused; the rest are recorded as not executed.
     pub(super) fn batch(&mut self, calls: &[Call], replaced: &[(String, String)]) -> Result<bool> {
         // Check the entire immutable batch before consulting policy or spawning anything.
         let checked: Vec<_> = (calls.iter())
@@ -59,15 +69,37 @@ impl Turn<'_, '_> {
                 }
             })
             .collect();
-        let mut halt = None;
-        for (call, checked) in calls.iter().zip(&checked) {
-            let stop = match checked {
-                Ok(checked) => self.call(checked, halt.is_none())?,
-                Err(why) => self.invalid(call.id.clone(), why)?,
-            };
-            halt = halt.or(stop);
+        let (mut started, mut halt) = (Vec::new(), None);
+        let mut decided = Vec::with_capacity(calls.len());
+        for (index, checked) in checked.into_iter().enumerate() {
+            decided.push(checked.map(|checked| {
+                let request = self.request(&checked, &mut started);
+                let decision = match halt {
+                    None => self.decide(&request),
+                    Some(_) => Decided::default(),
+                };
+                if halt.is_none() && decision.stops() {
+                    halt = Some(index);
+                }
+                (checked, request, decision)
+            }));
         }
-        match halt {
+        let mut stop = None;
+        for (index, (call, decided)) in calls.iter().zip(decided).enumerate() {
+            let answer = match decided {
+                Ok((checked, request, decision)) => {
+                    let keep = halt.is_none_or(|halt| halt == index) || decision.refused();
+                    let decision = match keep && stop.is_none() {
+                        true => decision,
+                        false => Decided::default(),
+                    };
+                    self.call(&checked, request, decision)?
+                }
+                Err(why) => self.invalid(call.id.clone(), &why)?,
+            };
+            stop = stop.or(answer);
+        }
+        match stop {
             None => Ok(false),
             Some(error) if error.name() == Error::APPROVAL_REQUIRED => Ok(true),
             Some(error) => Err(error),
@@ -98,11 +130,11 @@ impl Turn<'_, '_> {
                     command: args.command,
                     environment: environment.clone(),
                     timeout: timeout(args.timeout),
-                    input: None,
+                    input: args.input,
                     output: args.output,
                     view: args.view,
                 };
-                Ok(Checked::Shell(shell, args.input))
+                Ok(Checked::Shell(shell))
             }
             Tool::Mcp(args) => {
                 let servers = cfg.profile.servers();
@@ -143,39 +175,55 @@ impl Turn<'_, '_> {
         let text = result.headline();
         self.answer(Message::tool(id, result, text))
     }
-    /// Decide, record, and run or skip one call. Returns why the batch
-    /// stops.
-    fn call(&mut self, checked: &Checked, live: bool) -> Result<Option<Error>> {
-        // Checking an MCP tool takes from the call's time limit.
-        let mut checking = Duration::ZERO;
-        let request = match checked {
-            Checked::Shell(call, input) => {
-                let mut call = call.clone();
-                // Earlier calls of the batch may have saved the output it reads.
-                if let Some(name) = input.as_deref().filter(|_| live) {
-                    match self.input(name) {
-                        Ok(input) => call.input = Some(input),
-                        Err(why) => return self.invalid(call.tool_call_id, &why),
-                    }
-                }
-                Request::Shell(call)
-            }
-            Checked::Mcp(call) => {
-                let clock = self.clock.clone();
-                let started = clock.now();
-                // Asking about a tool the server does not have helps no one.
-                if let Some(why) = self.unknown(call).filter(|_| live) {
-                    return self.invalid(call.tool_call_id.clone(), &why);
-                }
-                checking = clock.since(started);
-                Request::Mcp(call.clone())
-            }
-            Checked::Agent(id, args) => match self.agent_call(id, args, live) {
-                Ok(call) => Request::Agent(call),
-                Err(why) => return self.invalid(id.clone(), &why),
-            },
+    /// What policy decides on for `checked`: a message to a child goes to
+    /// the profile it runs, or the one an earlier message of the batch,
+    /// listed in `started`, starts it with.
+    fn request(&self, checked: &Checked, started: &mut Vec<(String, String)>) -> Request {
+        let (id, args) = match checked {
+            Checked::Shell(call) => return Request::Shell(call.clone()),
+            Checked::Mcp(call) => return Request::Mcp(call.clone()),
+            Checked::Agent(id, args) => (id, args),
         };
-        let request = &request;
+        let action = match &args.action {
+            AgentAction::Send {
+                name,
+                profile,
+                prompt,
+                input,
+            } => {
+                let children = &self.session.history.children;
+                let profile = (profile.clone())
+                    .or_else(|| children.get(name).map(|child| child.profile.clone()))
+                    .or_else(|| {
+                        let earlier = started.iter().find(|(earlier, _)| earlier == name);
+                        earlier.map(|(_, profile)| profile.clone())
+                    });
+                if let Some(profile) = &profile {
+                    started.push((name.clone(), profile.clone()));
+                }
+                AgentAction::Send {
+                    name: name.clone(),
+                    profile,
+                    prompt: prompt.clone(),
+                    input: input.clone(),
+                }
+            }
+            action => action.clone(),
+        };
+        Request::Agent(AgentCall {
+            tool_call_id: id.clone(),
+            action,
+            output: args.output.clone(),
+        })
+    }
+    /// Record `decided` about `request`, then run the call or skip it.
+    /// Returns why the batch stops.
+    fn call(
+        &mut self,
+        checked: &Checked,
+        request: Request,
+        decided: Decided,
+    ) -> Result<Option<Error>> {
         let Decided {
             decision,
             rule,
@@ -183,12 +231,19 @@ impl Turn<'_, '_> {
             why,
             reason,
             mut stop,
-        } = match live {
-            true => self.decide(request),
-            false => Decided::default(),
-        };
+        } = decided;
         let skip = lh_core::policy::skip_reason(decision, approval)?;
-        let (command, mcp, agent) = match request {
+        let id = request.tool_call_id().to_owned();
+        // A call that runs is checked again now: earlier calls of the batch
+        // may have saved what it reads, or started the child it names.
+        let ready = match skip {
+            Some(skip) => Err(skip),
+            None => match self.ready(checked) {
+                Ok(ready) => Ok(ready),
+                Err(why) => return self.invalid(id, &why),
+            },
+        };
+        let (command, mcp, agent) = match &request {
             Request::Shell(call) => (Some(call.command.clone()), None, None),
             Request::Mcp(call) => {
                 let mcp = McpRecord {
@@ -201,7 +256,7 @@ impl Turn<'_, '_> {
             Request::Agent(call) => (None, None, call.profile().map(str::to_owned)),
         };
         let record = Record::Policy(PolicyRecord {
-            tool_call_id: request.tool_call_id().into(),
+            tool_call_id: id.clone(),
             command,
             mcp,
             agent,
@@ -213,28 +268,26 @@ impl Turn<'_, '_> {
         // Persist the exact per-call decision before any process can start.
         self.session.append(record.clone())?;
         let shown = self.emit(Event::Record(record));
-        let id = request.tool_call_id().to_owned();
-        let message = match skip {
-            Some(Skip::ApprovalRequired) => {
+        let message = match ready {
+            Err(Skip::ApprovalRequired) => {
                 stop = Some(shown.err().unwrap_or(Error::new(Error::APPROVAL_REQUIRED)));
                 skipped(id, Skip::ApprovalRequired, None)
             }
-            Some(skip) => {
+            Err(skip) => {
                 stop = stop.or(shown.err());
                 // A program's reason for a deny goes to the user and the model.
                 skipped(id, skip, reason)
             }
-            None => {
+            Ok(ready) => {
                 // Every decision before this effect is durable before it runs.
                 if let Err(error) = self.session.sync_decisions() {
                     self.fault(&error);
                     return Err(error);
                 }
-
-                let (message, error) = match request {
-                    Request::Shell(call) => self.execute(call),
-                    Request::Mcp(call) => self.serve(call, checking),
-                    Request::Agent(call) => self.agent(call),
+                let (message, error) = match ready {
+                    Ready::Shell(call, input) => self.execute(call, input.as_ref()),
+                    Ready::Mcp(call, checking) => self.serve(call, checking),
+                    Ready::Agent(call) => self.agent(&call),
                 };
                 stop = error.or(stop).or(shown.err());
                 message
@@ -242,6 +295,27 @@ impl Turn<'_, '_> {
         };
         let answer = self.answer(message)?;
         Ok(stop.or(answer))
+    }
+    /// What `checked` needs to run, now: its input opened, its child
+    /// checked, or its MCP tool listed, with how long the listing took from
+    /// the call's time limit. Else why it cannot run.
+    fn ready<'c>(&self, checked: &'c Checked) -> std::result::Result<Ready<'c>, String> {
+        match checked {
+            Checked::Shell(call) => {
+                let input = call.input.as_deref().map(|name| self.input(name));
+                Ok(Ready::Shell(call, input.transpose()?))
+            }
+            Checked::Mcp(call) => {
+                let clock = self.clock.clone();
+                let started = clock.now();
+                // Asking a server about a tool it does not have helps no one.
+                match self.unknown(call) {
+                    Some(why) => Err(why),
+                    None => Ok(Ready::Mcp(call, clock.since(started))),
+                }
+            }
+            Checked::Agent(id, args) => self.agent_call(id, args).map(Ready::Agent),
+        }
     }
     /// Record a call's result. Returns why the batch stops.
     fn answer(&mut self, message: Message) -> Result<Option<Error>> {
@@ -299,7 +373,7 @@ impl Turn<'_, '_> {
             // the safe class excludes, so the call asks.
             Request::Shell(call) => match &call.input {
                 Some(input) => {
-                    let text = format!("{} < {:?}", call.command, input.name);
+                    let text = format!("{} < {:?}", call.command, input);
                     ("shell", text, &policy.shell)
                 }
                 None => ("shell", call.command.clone(), &policy.shell),
@@ -327,7 +401,10 @@ impl Turn<'_, '_> {
         let (decision, reason) = match Rules::verdict(decided) {
             Verdict::Action(action) => (*action, None),
             Verdict::Program(program) => {
-                let mut input = json!({"tool": tool, "text": text, "profile": self.cfg.name});
+                let mut input = json!({
+                    "tool": tool, "text": text, "profile": self.cfg.name,
+                    "environment": self.environment.words(),
+                });
                 match request {
                     Request::Mcp(call) => {
                         let arguments = call.arguments.clone().unwrap_or_default();
@@ -335,7 +412,14 @@ impl Turn<'_, '_> {
                     }
                     Request::Shell(ShellCall {
                         input: Some(stdin), ..
-                    }) => input["input"] = json!(stdin.name),
+                    }) => input["input"] = json!(stdin),
+                    Request::Agent(AgentCall {
+                        action: AgentAction::Send { name, prompt, .. },
+                        ..
+                    }) => {
+                        input["name"] = json!(name);
+                        input["prompt"] = json!(prompt);
+                    }
                     _ => {}
                 }
                 let variables = self.variables();
@@ -363,9 +447,8 @@ impl Turn<'_, '_> {
         let Some(approve) = approve.filter(|_| decision == Action::Ask) else {
             return decided;
         };
-        let (approval, stop) = match approve(request, &why)
-            .and_then(|c| cancel::check(flag).map(|()| c))
-        {
+        let answer = awaiting(&self.lane, || approve(request, &why));
+        let (approval, stop) = match answer.and_then(|c| cancel::check(flag).map(|()| c)) {
             Ok(Approval::Cancelled) => (Approval::Cancelled, Some(Error::new(Error::CANCELLED))),
             Ok(choice) => (choice, None),
             Err(error) => (Approval::Cancelled, Some(error)),
@@ -507,7 +590,7 @@ impl Turn<'_, '_> {
     }
     /// Run one call. A harness error becomes a `failed` result, with the
     /// artifact if the file was made. Returns why the batch stops.
-    fn execute(&mut self, call: &ShellCall) -> (Message, Option<Error>) {
+    fn execute(&mut self, call: &ShellCall, input: Option<&Input>) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
         let variables = (&self.variables()[..], self.cfg.variables.directory());
@@ -519,6 +602,7 @@ impl Turn<'_, '_> {
             .and_then(|mut file| {
                 let keep = self.cfg.profile.command_output_bytes.0 as usize;
                 let bounds = (OUTPUT_LIMIT, keep);
+                let call = (call, input.map(|input| &*input.file));
                 executor::execute(call, variables, &mut file, &mut stdout, bounds, flag, clock)
             })
             .and_then(|run| match call.view {
@@ -584,13 +668,24 @@ impl Turn<'_, '_> {
     }
 }
 
-/// How a refused file starts, so the model sees what went wrong.
+/// Runs `f` with the warming lane inactive: no refresh is paid for while
+/// the run waits on the user or on its children.
+pub(super) fn awaiting<T>(lane: &Option<Arc<crate::warming::Lane>>, f: impl FnOnce() -> T) -> T {
+    lane.iter().for_each(|lane| lane.set_active(false));
+    let done = f();
+    lane.iter().for_each(|lane| lane.set_active(true));
+    done
+}
+/// How much of a refused file's stdout the model reads.
+const STDOUT_SLICE: usize = 4096;
+/// How a refused file starts, so the model sees what went wrong: a command
+/// may print its error to stdout.
 fn start(stdout: &[u8]) -> String {
     match stdout.len() {
         0 => String::new(),
         _ => format!(
             "; it starts \"{}\"",
-            stdout[..stdout.len().min(128)].escape_ascii()
+            stdout[..stdout.len().min(STDOUT_SLICE)].escape_ascii()
         ),
     }
 }
@@ -615,6 +710,16 @@ struct Decided {
     reason: Option<String>,
     stop: Option<Error>,
 }
+impl Decided {
+    /// Whether the batch stops here: an error, or an `ask` no one answered.
+    fn stops(&self) -> bool {
+        self.stop.is_some() || (self.decision == Some(Action::Ask) && self.approval.is_none())
+    }
+    /// Whether policy or the user refused the call.
+    fn refused(&self) -> bool {
+        self.decision == Some(Action::Deny) || self.approval == Some(Approval::Deny)
+    }
+}
 /// A call that did not run, for `reason`: what the model reads says why, and
 /// what to do. A deny may say why.
 fn skipped(id: String, reason: Skip, why: Option<String>) -> Message {
@@ -625,7 +730,7 @@ fn skipped(id: String, reason: Skip, why: Option<String>) -> Message {
     let mut text = result.headline();
     let next = match reason {
         Skip::Denied => {
-            "the user's policy forbids this command: do not work around it; \
+            "the user's policy forbids this call: do not work around it; \
                            tell the user if the task needs it"
         }
         Skip::Declined => "do not run it another way without asking the user",
@@ -749,7 +854,7 @@ mod tests {
             let decided = turn.decide(&Request::Shell(shell.clone()));
             assert_eq!(decided.decision, Some(Action::Allow), "view {view}");
             assert!(decided.stop.is_none());
-            let (message, stop) = turn.execute(&shell);
+            let (message, stop) = turn.execute(&shell, None);
             assert!(stop.is_none());
             let result = message.result.unwrap();
             assert_eq!(result.status, Status::Exited);
@@ -946,14 +1051,134 @@ mod tests {
         );
     }
 
+    /// `check` on a turn in `tmp` with config `file`, the warming `lane`,
+    /// and `approve` as its approver.
+    fn with_turn(
+        tmp: &std::path::Path,
+        file: Value,
+        lane: Option<Arc<crate::warming::Lane>>,
+        mut approve: impl FnMut(&Request, &str) -> Result<Approval>,
+        check: impl FnOnce(&mut Turn),
+    ) {
+        use crate::turn::{NativeHost, Sink, Task};
+        use lh_host::{clock::Clock, config::Config, mcp::Servers};
+        let path = tmp.join("config.json");
+        lh_testkit::write(&path, lh_testkit::config(file));
+        let cfg = Config::load(&path, None).unwrap();
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let host = crate::runtime::Host::new(Some(tmp), clock.clone()).unwrap();
+        let mut emit = |_| Ok(());
+        let mut sink = Sink {
+            faulted: false,
+            origin: None,
+            spawn: host.spawn(),
+            live: None,
+            incarnation: None,
+            wake: None,
+            run: 0,
+            emit: &mut emit,
+            approve: Some(&mut approve),
+            servers: &servers,
+            sessions: Some(tmp),
+            queued: None,
+            seen: None,
+            done_at: None,
+            end: None,
+        };
+        let (task, flag) = (Task::Prompt("go".into()), Flag::new(false));
+        let mut log = lane.map_or_else(NativeHost::default, NativeHost::new);
+        let session = tmp.join("session");
+        let mut turn =
+            Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
+        check(&mut turn);
+    }
+    fn shell(turn: &Turn, command: &str) -> Request {
+        Request::Shell(ShellCall {
+            tool_call_id: "shell".into(),
+            command: command.into(),
+            environment: turn.environment.clone(),
+            timeout: 60,
+            input: None,
+            output: None,
+            view: false,
+        })
+    }
+
+    /// W03: no refresh is paid for while an approval waits.
+    #[test]
+    fn a_pending_approval_keeps_warming_inactive() {
+        let tmp = lh_testkit::tempdir();
+        let lane = crate::warming::Lane::new(lh_host::clock::Clock::test(None), Arc::new(|| {}));
+        let seen = lane.clone();
+        let mut asked = Vec::new();
+        let approve = |_: &Request, _: &str| {
+            asked.push(seen.active());
+            Ok(Approval::AllowOnce)
+        };
+        let file = json!({"endpoint": "http://127.0.0.1:1/model", "model": "fixture",
+            "environment": ["/bin/sh", "-c"], "policy": {"shell": {}}});
+        with_turn(tmp.path(), file, Some(lane.clone()), approve, |turn| {
+            lane.set_active(true);
+            let decided = turn.decide(&shell(turn, "true"));
+            assert_eq!(
+                (decided.decision, decided.approval),
+                (Some(Action::Ask), Some(Approval::AllowOnce))
+            );
+            assert!(lane.active(), "the run warms again once it goes on");
+        });
+        assert_eq!(
+            asked,
+            [false],
+            "the lane was inactive while the user was asked"
+        );
+    }
+
+    /// TL03: a program rule sees where a command runs, and what a child is
+    /// told.
+    #[test]
+    fn program_rules_see_the_launcher_and_the_childs_name_and_prompt() {
+        // Denies a command through `ssh`, and a message to `kid` saying `hi`.
+        let judge = r#"read -r call; case "$call" in
+            *'"environment":["ssh",'*|*'"name":"kid"'*'"prompt":"hi"'*) exit 2;; esac"#;
+        let judge = json!(["/bin/sh", "-c", judge]);
+        for (launcher, expected) in [("/bin/sh", Action::Allow), ("ssh", Action::Deny)] {
+            let tmp = lh_testkit::tempdir();
+            let file = json!({"endpoint": "http://127.0.0.1:1/model", "model": "fixture",
+                "environment": [launcher, "-c"],
+                "policy": {"shell": {".*": judge}, "agent": {".*": judge}}});
+            let never = |_: &Request, _: &str| Err(Error::new("Unasked"));
+            with_turn(tmp.path(), file, None, never, |turn| {
+                let decided = turn.decide(&shell(turn, "true"));
+                assert_eq!(decided.decision, Some(expected), "{launcher}");
+                // The launcher is every call's: through `ssh`, both are denied.
+                for (prompt, expected) in [("hi", Action::Deny), ("hello", expected)] {
+                    let send = Request::Agent(AgentCall {
+                        tool_call_id: "agent".into(),
+                        action: AgentAction::Send {
+                            name: "kid".into(),
+                            profile: Some("fixture".into()),
+                            prompt: prompt.into(),
+                            input: None,
+                        },
+                        output: None,
+                    });
+                    assert_eq!(turn.decide(&send).decision, Some(expected), "{prompt}");
+                }
+            });
+        }
+    }
+
     #[test]
     fn a_refused_file_shows_how_it_starts() {
         assert_eq!(start(b""), "");
         assert_eq!(start(b"usage: x\n"), r#"; it starts "usage: x\n""#);
         assert_eq!(start(b"\x89PNG\r\n"), r#"; it starts "\x89PNG\r\n""#);
+        // A command that prints its error to stdout keeps it in view.
+        let error = format!("error: {}", "x".repeat(STDOUT_SLICE));
         assert_eq!(
-            start(&[b'x'; 200]),
-            format!("; it starts \"{}\"", "x".repeat(128))
+            start(error.as_bytes()),
+            format!("; it starts \"{}\"", &error[..STDOUT_SLICE])
         );
     }
 }
