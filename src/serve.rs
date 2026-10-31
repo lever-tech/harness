@@ -1823,9 +1823,6 @@ impl View {
         {
             head.push(effort.label().into());
         }
-        if self.cfg.auto {
-            head.push("auto".into());
-        }
         let environment = self
             .launcher
             .as_ref()

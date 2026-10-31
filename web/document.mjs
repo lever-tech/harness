@@ -100,6 +100,8 @@ export class Transcript {
     this.live = null;
     // The live block's own element, when the page holds one.
     this.host = null;
+    // The one note that says how many rows the window dropped.
+    this.earlier = null;
     // A reader who has not scrolled away is at the newest row, and the page
     // keeps them there: a document grows where the session does.
     this.follow = true;
@@ -114,6 +116,28 @@ export class Transcript {
     this.live = null;
     this.host?.remove?.();
     this.host = null;
+    this.setEarlier(null);
+  }
+
+  /**
+   * The one note above the window's first row that says how many rows left
+   * it, or none: `text` is the core's own, and it moves with the first row.
+   */
+  setEarlier(text) {
+    if (!text) {
+      this.earlier?.remove?.();
+      this.earlier = null;
+      return;
+    }
+    if (!this.earlier) {
+      this.earlier = this.document.createElement("p");
+      this.earlier.className = "lh-note";
+    }
+    if (this.earlier.textContent !== text) this.earlier.textContent = text;
+    const before = this.groups[0]?.element ?? this.host;
+    if (before && this.root.insertBefore) {
+      if (this.earlier.nextSibling !== before) this.root.insertBefore(this.earlier, before);
+    } else if (this.earlier.parentNode !== this.root) this.root.append?.(this.earlier);
   }
 
   /**

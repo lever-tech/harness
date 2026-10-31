@@ -50,9 +50,10 @@ class Node {
     this.append(...nodes);
   }
   insertBefore(node, before) {
+    // A node already here moves: it leaves first, as in the DOM.
+    node.remove?.();
     const at = this.childNodes.indexOf(before);
     if (at < 0) return this.append(node);
-    node.remove?.();
     node.parentNode = this;
     this.childNodes.splice(at, 0, node);
     return node;
@@ -140,6 +141,18 @@ test("a trim that cuts a paragraph rebuilds only the words still held", () => {
   transcript.update([row(2, "paragraph", "three")], 1);
   assert.equal(root.childNodes.length, 1);
   assert.equal(root.childNodes[0].textContent, "two three");
+});
+
+test("one note above the window's first row says how many rows left", () => {
+  const root = new Node("div");
+  const transcript = new Transcript(document, { root });
+  transcript.update([row(5, "paragraph", "five"), row(6, "paragraph", ""), row(7, "paragraph", "seven")], 5);
+  transcript.setEarlier("5 earlier rows left this view");
+  transcript.update([], 7);
+  transcript.setEarlier("7 earlier rows left this view");
+  assert.deepEqual(root.childNodes.map((node) => node.textContent), ["7 earlier rows left this view", "seven"]);
+  transcript.setEarlier(null);
+  assert.deepEqual(root.childNodes.map((node) => node.textContent), ["seven"]);
 });
 
 test("a fence becomes one pre with its language and its own rows", () => {

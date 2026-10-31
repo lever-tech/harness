@@ -174,7 +174,7 @@ impl View {
                 why,
                 child,
             } => {
-                self.incarnation = incarnation.clone();
+                self.adopt(&incarnation);
                 self.run = Some(run);
                 let mut question = Question::new(id, run, tool_call_id, why);
                 question.call = call;
@@ -197,7 +197,7 @@ impl View {
                 sequence,
                 text,
             } => {
-                self.incarnation = incarnation;
+                self.adopt(&incarnation);
                 self.restored(sequence, text);
             }
             AuthorityEvent::Control {
@@ -205,7 +205,7 @@ impl View {
                 run,
                 seen,
             } => {
-                self.incarnation = incarnation;
+                self.adopt(&incarnation);
                 self.run = run;
                 self.seen = seen;
             }
@@ -314,6 +314,7 @@ impl View {
             "gen": self.core.generation,
             "window_first": self.core.window_first,
             "live_gen": self.core.live_gen,
+            "earlier": self.core.earlier().map(|line| line.text()),
             "rows": rows,
             "live": live,
         })
@@ -425,12 +426,22 @@ impl View {
         self.warning_seq = seq;
         true
     }
+    /// The authority this view hears from now. A new one counts its returned
+    /// prompts and warnings from the start again, so what an older one
+    /// already said is forgotten rather than taken for this one's.
+    fn adopt(&mut self, incarnation: &str) {
+        if self.incarnation != incarnation {
+            self.incarnation = incarnation.to_owned();
+            self.returned.clear();
+            self.warning_seq = 0;
+        }
+    }
     /// A bounded snapshot, or a reset's: discard what was shown and start from
     /// what the authority says it holds.
     fn snapshot(&mut self, snapshot: &Snapshot, reset: bool) {
         self.rebuild();
         self.core.select(&mut self.local, self.now);
-        self.incarnation.clone_from(&snapshot.incarnation);
+        self.adopt(&snapshot.incarnation);
         self.run = snapshot.run;
         self.seen = snapshot.seen;
         self.busy = snapshot.busy;
@@ -510,12 +521,15 @@ impl View {
             self.busy = false;
         }
     }
-    /// The run this view shows ended: nothing times it and nothing pins the
-    /// transcript to it any more.
+    /// The run this view shows ended: nothing times it, nothing pins the
+    /// transcript to it, and no phase or running call stays on screen, even
+    /// when the run left no `Done` to say so.
     pub(crate) fn stopped(&mut self) {
         self.busy = false;
+        self.core.unfollowed();
         self.core.following = false;
         self.core.since = None;
+        self.core.unanswered();
     }
     /// A turn runs, in another view: this one knows it runs, not what its model
     /// is doing, and times it from when it heard.
@@ -1330,6 +1344,57 @@ mod tests {
         view.core.prompt.set(String::new());
         view.apply(status());
         assert_eq!(view.core.prompt.text, "", "said once, applied once");
+        // A new authority counts from the start again: its own fifth prompt
+        // and its first warning are news.
+        let warned = |seq| AuthorityEvent::Status {
+            warnings: vec![lh_core::authority::Notice {
+                seq,
+                level: Level::Warning,
+                text: format!("warning {seq}"),
+            }],
+            run: Some(2),
+            busy: true,
+            warming: lh_core::warming::Status::default(),
+            warming_usage: lh_core::usage::UsageTotal::default(),
+            warm_requests: 0,
+            failure: None,
+            queued: Vec::new(),
+            returned: Vec::new(),
+            log_failed: false,
+        };
+        view.apply(warned(3));
+        view.apply(AuthorityEvent::Control {
+            incarnation: "inc-8".into(),
+            run: Some(2),
+            seen: 0,
+        });
+        view.apply(status());
+        assert_eq!(view.core.prompt.text, "not sent", "the new authority's");
+        view.apply(warned(1));
+        assert_eq!(view.core.message, "warning 1");
+    }
+
+    #[test]
+    fn a_run_that_stops_without_done_leaves_no_phase() {
+        let mut view = view();
+        let status = |busy| AuthorityEvent::Status {
+            run: Some(2),
+            busy,
+            warming: lh_core::warming::Status::default(),
+            warming_usage: lh_core::usage::UsageTotal::default(),
+            warm_requests: 0,
+            failure: None,
+            warnings: Vec::new(),
+            queued: Vec::new(),
+            returned: Vec::new(),
+            log_failed: false,
+        };
+        view.apply(status(true));
+        view.core.model_activity = Some(crate::state::ModelActivity::Generating);
+        assert_eq!(view.core.phase_word(), Some("generating"));
+        view.apply(status(false));
+        assert_eq!(view.core.phase_word(), None, "no phase stays on screen");
+        assert!(view.core.calls.is_empty());
     }
 
     #[test]

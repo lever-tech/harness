@@ -328,9 +328,6 @@ impl<'a> Ui<'a> {
         {
             head.push(effort.label().into());
         }
-        if self.cfg.auto {
-            head.push("auto".into());
-        }
         let meta = Meta {
             name: self.name.clone(),
             // One status part: spaces, not the ` · ` between parts.
@@ -458,12 +455,9 @@ impl<'a> Ui<'a> {
             };
             dirty = true;
             let action = match input {
-                _ if self.state.asking() => self.state.answer(&input, self.clock.now()),
-                Input::Paste(text) => {
-                    self.state.paste(text.as_deref());
-                    Action::None
-                }
-                Input::Key(key) => self.state.key(key),
+                // A question that waits takes a key or a paste first; what
+                // it does not take goes where it would without one.
+                Input::Key(_) | Input::Paste(_) => self.state.press(&input, self.clock.now()),
                 // A drag holds the cells it crossed: the selection a press
                 // on a row with no target began.
                 Input::Mouse(mouse) if mouse.code == Code::Drag => {
@@ -490,14 +484,12 @@ impl<'a> Ui<'a> {
                     // to), and one that finds nothing there selects the cells
                     // the drag will cross.
                     None => {
-                        // `transcript_row` answers nothing for the rows the
-                        // pinned block holds, so a press there is a target's,
-                        // never a call's.
-                        let action = (mouse.code == Code::Click)
-                            .then(|| term.transcript_row(&self.state.local.rows, mouse.row))
-                            .flatten()
-                            .map(|text| self.state.row_click(&text))
-                            .unwrap_or(Action::None);
+                        // A row of the pinned block has no row id, so a press
+                        // there is a target's, never a call's.
+                        let action = match mouse.code {
+                            Code::Click => self.state.row_click(mouse.row),
+                            _ => Action::None,
+                        };
                         match action {
                             Action::None if mouse.code == Code::Click => {
                                 self.state.local.hold(&mouse);
@@ -572,6 +564,7 @@ impl<'a> Ui<'a> {
             }
             Action::Edit => self.edit(term),
             Action::View(name) => self.view(&name, term),
+            Action::Page(text) => self.page(&text, term),
             Action::Relay => {}
             Action::Snippet(start, word, room, runs) => {
                 // The word is the core's; the file it names is this host's.
@@ -1652,6 +1645,16 @@ impl<'a> Ui<'a> {
             self.state.fail(&error);
         }
     }
+    /// Show `text` in the reader's pager, through a private file: the whole
+    /// call a question waits on, when the strip could not hold it.
+    fn page(&mut self, text: &str, term: &mut Terminal) {
+        let pager = program(&["PAGER"], "less");
+        let shown =
+            Temp::new(text).and_then(|file| self.lend(term, &pager, &file.0, "PagerFailed"));
+        if let Err(error) = shown {
+            self.state.fail(&error);
+        }
+    }
     /// Reopens the text with the problem on top until it reads back. Text
     /// without blocks, or unchanged since the problem, is discarded.
     fn edit_conversation(&mut self, term: &mut Terminal) -> Result<()> {
@@ -2006,7 +2009,9 @@ mod tests {
         let cfg = Config::load(&config, None).unwrap();
         let mut ui = Ui::new(cfg, &config, &sessions, crate::clock::Clock::test(None));
         ui.cfg.auto = true;
-        assert_eq!(ui.meta().0.head, "fixture high auto");
+        let (meta, _) = ui.meta();
+        assert_eq!(meta.head, "fixture high", "auto is a token of its own");
+        assert!(meta.auto);
     }
     fn body(request: &Captured) -> String {
         String::from_utf8_lossy(&request.body).into_owned()
@@ -3935,8 +3940,9 @@ mod tests {
             held.iter().any(|row| row.starts_with("row 199 ")),
             "the newest row left"
         );
-        // Rows that leave say so, once, in a note under what is left.
-        let note = held.last().unwrap();
-        assert!(note.ends_with("left this view"), "{note}");
+        // Rows that leave say so, once, in a note above what is left.
+        assert!(!held.iter().any(|row| row.ends_with("left this view")));
+        let note = window.core.earlier().expect("a note says rows left").text();
+        assert!(note.ends_with("earlier rows left this view"), "{note}");
     }
 }

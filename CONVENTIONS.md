@@ -74,7 +74,9 @@
   page reads rows and a state packet, never a frame; a terminal reads the
   frame. `gen` moves on a rebuild and `live_gen` on any change to the
   streaming block: the page drops elements on the first and re-sends nothing
-  on the second unless it moved.
+  on the second unless it moved. Rows the budget drops are counted in one
+  note at the window's top, `earlier`, never a row of the window. A click
+  names a row by its id, through the frame that drew it, never by its text.
 - A page owns no word of its own. Every label, count, kind, phase, route,
   prompt, picker item and approval line comes from the core; a page-side
   command list, a page sentence about the session, or a cost gate is a second
@@ -96,7 +98,8 @@
 - A choice is picked from a list the typed text filters; text that matches
   one choice acts at once. An action with a cost asks y/n first.
 - Enter on the palette runs the command it names and leaves the draft as it
-  is; Tab fills it in. A draft the user wrote is never spent by a command.
+  was before the palette opened: the letters that filtered it leave with the
+  list. Tab fills it in. A draft the user wrote is never spent by a command.
 - A command is typed by its name or by an alias of it, and parses to one
   canonical name: an alias carries no behaviour of its own. An alias is a name
   of 1 to 32 letters, digits, `-` and `_`, starting with a letter or a digit,
@@ -134,7 +137,9 @@
   a hide the terminal reads on its own leaves the cursor gone for a render and
   a running turn repaints forty times a second.
   One strip sits above the input's top rule: the question an approval waits on,
-  drawn there in one row with its keys and never in the transcript, then the
+  drawn there with its keys and never in the transcript; a question cut to
+  the room ends with `… N more rows · v shows the whole call`, and `v` lends
+  the pager the whole call, then the
   running children, one row each as `<agent spinner> <name> · <activity> ·
   <time>`, the spinner secondary and a click on the row opening that child,
   then the badge `↓ latest message · <key>` while the reader is scrolled back:
@@ -193,7 +198,8 @@
 - One `policy` decides every call: whole-text regexes, last match wins, none
   matches asks. Server hints never decide. `--auto` allows every call and
   records an allow that names no rule; it is a process flag, never
-  configuration, and the status line names it.
+  configuration, and the status line names it in an accent token it drops
+  last.
 - Never write your own TLS, DNS, JSON, crypto, or regex engine. Pick
   dependencies by whole-system cost.
 - A data table names its source and rule.

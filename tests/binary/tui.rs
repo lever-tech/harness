@@ -281,6 +281,11 @@ impl Pty {
             entered.is_some() && left > entered,
             "the UI must take the alternate screen and give the previous screen back"
         );
+        let (pushed, popped) = (self.output.find("\x1b[>1u"), self.output.rfind("\x1b[<1u"));
+        assert!(
+            pushed > entered && popped.is_some() && popped < left,
+            "keyboard flags belong to the alternate screen"
+        );
     }
     /// Wait for exit and return the code. Terminal restoration is not implied:
     /// a failure before raw mode never changed it.
