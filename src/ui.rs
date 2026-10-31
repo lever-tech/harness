@@ -1200,7 +1200,7 @@ impl<'a> Ui<'a> {
         turn::change(
             &history,
             &frame,
-            turn::rates(&self.cfg, &frame.model),
+            lh_engine::settings::rates(&self.cfg.profile, &frame.model),
             &self.path,
             &self.cfg.profile.media,
         )
@@ -1861,11 +1861,13 @@ impl<'a> Ui<'a> {
                         };
                         self.state.note(&noted(note, cache));
                         // What the edit costs the replies after it.
-                        let dir = file::Directory::open(&self.path);
-                        let unsent = dir.and_then(|d| {
-                            let history = session::history(&self.path, &cancel::CANCELLED)?;
-                            turn::unsent(&self.cfg, &history, &d, &self.path)
-                        });
+                        let unsent =
+                            session::history(&self.path, &cancel::CANCELLED).and_then(|h| {
+                                let media = &self.cfg.profile.media;
+                                (h.frame.as_ref()).map_or(Ok(0), |f| {
+                                    turn::dropped(f, &h.messages, &self.path, media)
+                                })
+                            });
                         if let Ok(count) = unsent {
                             self.state.unsent(count);
                         }

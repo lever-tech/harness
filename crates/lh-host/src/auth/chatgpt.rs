@@ -250,6 +250,10 @@ fn login_at(
     flag: &Flag,
     issuer: &str,
 ) -> Result<()> {
+    // A directory that cannot take the login fails before the user is asked
+    // to approve one: unsafe permissions or no write access. The lock is
+    // not taken here (M6F3).
+    Store::prepare(path, true)?;
     let deadline = client.clock().now() + Duration::from_secs(900);
     let (code, verifier) = device(client, out, flag, deadline, issuer)?;
     let redirect = format!("{issuer}/deviceauth/callback");
@@ -610,6 +614,32 @@ mod tests {
         });
         let store = Store::open(&path, false, &Flag::new(false), &Clock::test(None)).unwrap();
         assert!(load(&store).unwrap().state == State::Refreshing);
+    }
+
+    /// A directory that cannot take the login fails before the device flow
+    /// starts: the issuer here would refuse the connection.
+    #[test]
+    fn login_checks_its_directory_before_asking_for_approval() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = lh_testkit::tempdir();
+        let client = Client::new(None, false, Clock::test(None)).unwrap();
+        let login = |path: &Path| {
+            let mut out = Vec::new();
+            let flag = Flag::new(false);
+            let error = login_at(&client, path, &mut out, &flag, "http://127.0.0.1:1").unwrap_err();
+            assert!(out.is_empty(), "no code was shown");
+            error.name().to_owned()
+        };
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(login(&open), "UnsafePermissions");
+        let sealed = tmp.path().join("sealed");
+        std::fs::create_dir(&sealed).unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(login(&sealed.join("auth")), "AccessDenied");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!sealed.join("auth").exists());
     }
 
     #[test]

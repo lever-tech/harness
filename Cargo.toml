@@ -2,6 +2,7 @@
 members = [
     "crates/lh-config",
     "crates/lh-core",
+    "crates/lh-engine",
     "crates/lh-fields",
     "crates/lh-host",
     "crates/lh-front",
@@ -76,6 +77,7 @@ serde_json = { workspace = true }
 termion = "4"
 lh-config = { path = "crates/lh-config" }
 lh-core = { path = "crates/lh-core" }
+lh-engine = { path = "crates/lh-engine" }
 lh-fields = { path = "crates/lh-fields" }
 lh-front = { path = "crates/lh-front" }
 lh-host = { path = "crates/lh-host" }

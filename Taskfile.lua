@@ -44,11 +44,12 @@ task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--a
 -- has no test target: the tests that use it are its tests.
 task("test", seq(
   tests(6, "-p", "lh", "--lib"),
-  tests(16, "-p", "lh", "--test", "binary"),
+  tests(14, "-p", "lh", "--test", "binary"),
   tests(4, "-p", "lh", "--test", "spawn"),
   tests(4, "-p", "lh-host", "--lib"),
   tests(3, "-p", "lh-core"),
   tests(2, "-p", "lh-config"),
+  tests(2, "-p", "lh-engine"),
   tests(3, "-p", "lh-front"),
   tests(2, "-p", "lh-wasm")
 ))
@@ -57,7 +58,7 @@ task("test", seq(
 task("test-client-js", step(20, "node", "--test", "web/render.test.mjs", "web/app.test.mjs", "web/page.test.mjs"))
 -- The portable crates build for the browser target. With Cargo's edges and
 -- their `clippy.toml` lists of host calls, this is their fence.
-task("wasm-core", warmed(30, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-config", "-p", "lh-front", "--target", "wasm32-unknown-unknown"))
+task("wasm-core", warmed(30, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-config", "-p", "lh-engine", "-p", "lh-front", "--target", "wasm32-unknown-unknown"))
 -- The page's guard, after its own fixtures: it parses no HTML, evaluates no
 -- string, keeps no command list of its own, and its sheet's colours keep
 -- their contrast.
@@ -98,8 +99,8 @@ task("audit", cargo("run", "--offline", "--locked", "-p", "lh-host", "--example"
 task("test-audit", cargo("test", "--offline", "--locked", "-p", "lh-host", "--example", "session-audit"))
 -- Explicit live opt-in: fixed Luna/medium, synthetic data, at most 3 inference attempts.
 -- Nothing live runs in check/ci; the example refuses without --live.
-task("eval-compaction", cargo("run", "--offline", "--locked", "--example", "compaction-eval", "--", args()))
-task("test-compaction-eval", cargo("test", "--offline", "--locked", "--example", "compaction-eval"))
+task("eval-compaction", cargo("run", "--offline", "--locked", "-p", "lh", "--example", "compaction-eval", "--", args()))
+task("test-compaction-eval", cargo("test", "--offline", "--locked", "-p", "lh", "--example", "compaction-eval"))
 task("measure-tracing", cargo("test", "--offline", "--locked", "-p", "lh-host", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
 -- The performance budgets that exist (key to frame, idle CPU), measured on
 -- the release build in a temporary HOME with a loopback provider. A missed

@@ -98,6 +98,7 @@ dependencies = [
  "httparse",
  "lh-config",
  "lh-core",
+ "lh-engine",
  "lh-fields",
  "lh-front",
  "lh-host",
@@ -127,6 +128,17 @@ dependencies = [
  "lh-testkit",
  "regex-lite",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lh-engine"
+version = "0.0.0"
+dependencies = [
+ "lh-config",
+ "lh-core",
+ "lh-engine",
+ "lh-testkit",
  "serde_json",
 ]
 
