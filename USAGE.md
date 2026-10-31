@@ -192,8 +192,8 @@ The authority admits at most 32 resident session owners and 64 control
 connections. Idle unattached owners are evicted; a busy or linked child is
 not. These are runtime-wide bounds, independent of a profile's agent limit.
 They also bound parallel `lh run` callers. Deferred settings persistence reads
-the bounded session log, at most once per authority maintenance pass; a view's
-poll may also apply its own session's pending settings. Finishing a turn is not
+the bounded session log, at most once per authority maintenance pass; asking
+for status never writes. Finishing a turn is not
 a settings-save barrier. A change that cannot be saved is dropped with one
 `settings not saved: NAME` warning; set it again. A queued follow-up that
 cannot start warns `follow-up not started: NAME` and its prompts come back. If a later save changes history after a view's last
@@ -649,7 +649,8 @@ nonzero exit status; stdout is not a failure or completion stream.
   target for controlling a later follow-up.
 - **cancel --target TOKEN** returns
   `{"version":1,"type":"cancel","run":7,"requested":true}` only when
-  cancellation was requested for that exact run (including its linked work).
+  cancellation was requested for that exact run (including its linked work),
+  now or by an earlier cancel it is still stopping from.
   It does not wait for cleanup, roll back effects or guarantee stopped billing.
 
 Pass targets unchanged, not edited or constructed: they bind the canonical

@@ -1,9 +1,10 @@
 //! The runtime's client half: the private same-user authority's protocol,
 //! the build identity that names it, discovery and autostart, and the
-//! length-prefixed JSON frames over its Unix socket. Connections are
-//! commands, not event push queues: slow views never participate in engine
-//! callbacks. Admission, replies and queued input are memory-only; a lost
-//! response is never resubmitted. The server lives with the engine.
+//! length-prefixed JSON frames over its Unix socket. Reads block with a
+//! deadline; nothing here sleeps to look again. A view holds two
+//! connections: commands, answered one by one, and a watch, answered when
+//! the session changes. Admission, replies and queued input are memory-only;
+//! a lost response is never resubmitted. The server lives with the engine.
 use crate::{
     clock::Clock,
     config::Config,
@@ -11,8 +12,6 @@ use crate::{
     file::{self, Directory, Open},
     socket,
 };
-#[cfg(any(test, feature = "testing"))]
-use lh_core::authority::Finished;
 use lh_core::{
     Task,
     authority::{Failure, Question, Receipt, Returned},
@@ -27,35 +26,30 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::MetadataExt,
-            net::UnixStream,
-        },
+    io::{self, Read, Write},
+    ops::Range,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+        net::UnixStream,
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Bytes of one frame.
 pub const FRAME: usize = 8 * 1024 * 1024;
-/// A command's own name for itself: 16 random bytes that a retry reuses, so
-/// the authority answers the command once even across a reconnect.
-pub const KEY: usize = 16;
 /// How long one frame, one connect, or an authority nobody attached waits.
 pub const WAIT: Duration = Duration::from_secs(3);
+/// The longest a watch waits for a change before it answers unchanged.
+pub const WATCH: Duration = Duration::from_secs(25);
 /// Autostarts one view tries before it reports the failure.
 pub const STARTS: usize = 3;
-/// The longest a frame wait sleeps between looks.
-pub const POLL: Duration = Duration::from_millis(20);
 /// How often a starting view looks for the authority it launched: often, as a
 /// failed look costs one refused connect. `STARTUP_LOOKS` of them bound the
 /// start at 5 s.
@@ -73,14 +67,19 @@ pub struct Status {
     pub incarnation: String,
     /// Ephemeral cache refresh state, including the latest policy decision.
     pub warming: lh_core::warming::Status,
+    /// The run holding the session: whether work still runs is this, never
+    /// the log's lock.
     pub busy: Option<u64>,
     pub seen: Option<u64>,
     pub queued: Vec<Receipt>,
     pub questions: Vec<Question>,
     pub returned: Vec<Returned>,
     /// The run that ended last and what it reported, when no `Done` of the
-    /// log says it. Kept until the next run starts.
+    /// log says it. Kept until the next run ends.
     pub failure: Option<Failure>,
+    /// How the last run this view admitted itself ended, kept until it
+    /// admits another: another view's later run never hides it.
+    pub ended: Option<Failure>,
     /// The warnings since the view last asked, with the sequence each was
     /// published at. A warning can echo what the provider said or what was
     /// asked, so no file holds one: they live in this process's memory,
@@ -90,41 +89,72 @@ pub struct Status {
     /// until a run reopens it.
     pub log_failed: bool,
 }
-
-/// A test-only snapshot of the authority, at one moment: the questions, the
-/// completed runs and the waiting input, with the log length they stood at.
-#[cfg(any(test, feature = "testing"))]
-#[derive(Serialize, Deserialize)]
-pub struct Update {
-    pub questions: Vec<Question>,
-    pub finished: Vec<Finished>,
-    pub returned: Vec<Returned>,
-    pub pending: Vec<Receipt>,
-    pub busy: Option<u64>,
-    pub log_end: Option<u64>,
-    pub resync: bool,
-    pub finished_cursor: u64,
-    pub returned_cursor: u64,
-}
-/// A scripted root's own admission, captured before its engine can emit.
-/// Read durable output after log_end, and stop at this receipt's Finished.
+/// An admission: its receipt, and the log length its run starts after.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Admission {
     pub receipt: Receipt,
     pub log_end: Option<u64>,
-    // A separate bounded completion replay stream; not a public run target.
-    pub finished_cursor: u64,
+}
+/// The one admission a view asks for. `expected` is the run the view saw:
+/// idle (`None`) starts work, the same busy run queues a prompt for its next
+/// pause, and anything else is `RuntimeChanged`. A non-prompt task never
+/// queues. A scripted root is idle-only (`SessionBusy`), takes the one-shot
+/// `name`, and never claims another view's returned input.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admit {
+    pub task: Task,
+    /// The log length the view read, so work never starts over an unread log.
+    pub seen: Option<u64>,
+    pub expected: Option<u64>,
+    pub scripted: bool,
+    pub name: Option<String>,
+}
+/// What a stop did: stopped the run, found it already stopping, or found it
+/// ended before the stop arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    Stopped,
+    AlreadyStopping,
+    Ended,
 }
 
-/// Clones share a command connection and polling cursor; they are safe for a
-/// background polling thread and foreground commands. Open another Client
-/// for an independently selected view and cursor.
+/// Clones share both connections and the delivery cursors; they are safe for
+/// a background watching thread and foreground commands. A watch never holds
+/// the command connection. Open another Client for an independent view.
 #[derive(Clone)]
 pub struct Client {
     pub session: PathBuf,
     pub incarnation: String,
-    connection: Arc<Mutex<Connection>>,
+    /// The authority's name for this view, which the watch connection joins.
+    view: String,
+    root: PathBuf,
+    clock: Clock,
+    start: Start,
+    commands: Arc<Mutex<Connection>>,
+    watch: Arc<Mutex<Option<Connection>>>,
+    cursors: Arc<Mutex<Cursors>>,
     launch: Arc<Launch>,
+}
+/// What this view has seen and applied of the authority's memory.
+struct Cursors {
+    /// The run the last reply said holds the session.
+    run: Option<u64>,
+    /// Applied delivery cursor, never advanced by a snapshot.
+    returned: u64,
+    offered: u64,
+    /// The last warning taken from this authority's memory.
+    warnings: u64,
+    /// This view may claim returned input whose origin is gone.
+    claim: bool,
+    /// The first run [`Client::poll`] may still report ended.
+    #[cfg(any(test, feature = "testing"))]
+    finished: u64,
+}
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 impl Client {
     /// Attach a view, starting the private authority if needed. At 64 control
@@ -134,7 +164,6 @@ impl Client {
         cfg: &Config,
         path: &Path,
         sessions: &Path,
-        seen: Option<u64>,
         name: Option<&str>,
         clock: Clock,
         start: Start,
@@ -148,17 +177,29 @@ impl Client {
         let reply = connection.call(Action::Open {
             path: session.as_os_str().as_bytes().into(),
             sessions: sessions.as_os_str().as_bytes().into(),
-            seen,
             name: name.map(str::to_owned),
         })?;
-        let Reply::Opened { busy } = reply else {
+        let Reply::Opened { busy, view } = reply else {
             return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
-        connection.run = busy;
         Ok(Self {
             session,
             incarnation,
-            connection: Arc::new(Mutex::new(connection)),
+            view,
+            root: root.to_owned(),
+            clock,
+            start,
+            commands: Arc::new(Mutex::new(connection)),
+            watch: Arc::new(Mutex::new(None)),
+            cursors: Arc::new(Mutex::new(Cursors {
+                run: busy,
+                returned: 0,
+                offered: 0,
+                warnings: 0,
+                claim: true,
+                #[cfg(any(test, feature = "testing"))]
+                finished: 0,
+            })),
             launch,
         })
     }
@@ -168,11 +209,6 @@ impl Client {
         self.launch = Arc::new(Launch::capture(cfg)?);
         Ok(())
     }
-    /// The shared command connection, for tests that inspect its cursors.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn connection(&self) -> &Arc<Mutex<Connection>> {
-        &self.connection
-    }
     /// The environment this view's next idle launch carries, for tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn launch(&self) -> &Arc<Launch> {
@@ -181,138 +217,216 @@ impl Client {
     pub fn busy(&self) -> bool {
         self.current_run().is_some()
     }
+    /// The run the last reply said holds the session.
     pub fn current_run(&self) -> Option<u64> {
-        self.connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .run
+        lock(&self.cursors).run
     }
-    pub fn start(&self, task: Task, seen: Option<u64>) -> Result<Receipt> {
-        self.admit(task, seen, false)
+    /// `RuntimeIncarnation` unless this is the authority a view observed.
+    pub fn target(&self, incarnation: &str) -> Result<()> {
+        match self.incarnation == incarnation {
+            true => Ok(()),
+            false => Err(Error::new("RuntimeIncarnation")),
+        }
     }
-    /// Admit one idle-only, noninteractive scripted root into the shared
-    /// authority. Open with no attachment name; pass the one-shot name here.
-    /// Busy refuses SessionBusy without changing names or queued work. Polls
-    /// start at the returned fence and never claim another origin's recovery.
-    pub fn start_scripted(
-        &self,
-        task: Task,
-        seen: Option<u64>,
-        name: Option<&str>,
-    ) -> Result<Admission> {
-        valid_task(&task)?;
-        if name.is_some_and(|name| !lh_core::text::valid_label(name)) {
+    /// Admit work: see [`Admit`]. Refusal never retries or queues into a
+    /// successor run.
+    pub fn admit(&self, admit: Admit) -> Result<Admission> {
+        valid_task(&admit.task)?;
+        if admit
+            .name
+            .as_deref()
+            .is_some_and(|name| !admit.scripted || !lh_core::text::valid_label(name))
+        {
             return Err(Error::new("InvalidSettings"));
         }
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        connection.claim = false;
-        let reply = connection.call(Action::StartScripted {
-            task,
-            seen,
-            name: name.map(str::to_owned),
+        let mut connection = lock(&self.commands);
+        let returned = {
+            let mut cursors = lock(&self.cursors);
+            // A script reads its own output; it never receives another's.
+            cursors.claim &= !admit.scripted;
+            cursors.returned
+        };
+        let reply = connection.call(Action::Admit {
+            admit,
+            returned,
             launch: (*self.launch).clone(),
         })?;
         let Reply::Admitted(admission) = reply else {
             return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
-        connection.run = Some(admission.receipt.run);
-        // Completions older than this admission are another view's to report.
-        connection.finished = admission.receipt.run;
+        let mut cursors = lock(&self.cursors);
+        cursors.run = Some(admission.receipt.run);
+        #[cfg(any(test, feature = "testing"))]
+        {
+            cursors.finished = admission.receipt.run;
+        }
+        drop(cursors);
         Ok(admission)
     }
-    /// Break the shared connection as a lost reply does.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn sever(&self) {
-        self.connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sever();
+    /// Ask for everything no file holds: the run, the prompts waiting, the
+    /// approvals. Whole every time, so a late view catches up with one call.
+    /// `claim` says a client is reading this view: only then is an input
+    /// whose origin is gone offered here, rather than left recoverable.
+    pub fn status(&self, claim: bool) -> Result<Status> {
+        let mut connection = lock(&self.commands);
+        let (returned, warnings, claim) = self.cursors(claim);
+        let reply = connection.call(Action::Status {
+            returned,
+            warnings,
+            claim,
+        })?;
+        drop(connection);
+        let Reply::Status(mut status) = reply else {
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
+        };
+        self.observe(&mut status);
+        Ok(status)
     }
-    #[cfg(any(test, feature = "testing"))]
-    pub fn submit(&self, text: &str, seen: Option<u64>) -> Result<Receipt> {
-        if !lh_core::text::valid(text, lh_core::conversation::PROMPT_LIMIT) {
-            return Err(Error::new("InvalidPrompt"));
+    /// The session's status once its version passes `since`, or after
+    /// [`WATCH`] with the same version. It waits on its own connection, so
+    /// commands go on meanwhile.
+    pub fn watch(&self, since: u64, claim: bool) -> Result<(u64, Status)> {
+        let mut slot = lock(&self.watch);
+        if slot.is_none() {
+            let mut connection = connect(&self.root, &self.clock, self.start)?;
+            if connection.incarnation != self.incarnation {
+                return Err(Error::new("RuntimeIncarnation"));
+            }
+            let Reply::Joined = connection.call(Action::Join {
+                view: self.view.clone(),
+            })?
+            else {
+                return Err(Error::new(Error::RUNTIME_PROTOCOL));
+            };
+            *slot = Some(connection);
         }
-        self.admit(Task::Prompt(text.into()), seen, true)
+        let connection = slot.as_mut().expect("joined watch");
+        let (returned, warnings, claim) = self.cursors(claim);
+        let reply = connection.exchange(
+            Action::Watch {
+                since,
+                returned,
+                warnings,
+                claim,
+            },
+            WATCH + WAIT,
+        );
+        if reply.is_err() {
+            *slot = None;
+        }
+        let Reply::Changed {
+            version,
+            mut status,
+        } = reply?
+        else {
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
+        };
+        drop(slot);
+        self.observe(&mut status);
+        Ok((version, status))
     }
-    /// Submit to exactly the authority/run observed by a front end. Polling
-    /// this Client does not replace that target: None requires idle, Some(run)
-    /// requires that same run still busy. Refusal never retries or queues into
-    /// a successor.
-    /// Pass the observed log cutoff in seen for idle history validation too.
-    pub fn submit_target(
+    fn cursors(&self, claim: bool) -> (u64, u64, bool) {
+        let cursors = lock(&self.cursors);
+        (cursors.returned, cursors.warnings, claim && cursors.claim)
+    }
+    /// Takes what is new to this view out of a status, and its run.
+    fn observe(&self, status: &mut Status) {
+        let mut cursors = lock(&self.cursors);
+        status
+            .returned
+            .retain(|input| input.sequence > cursors.offered);
+        if let Some(last) = status.returned.last() {
+            cursors.offered = cursors.offered.max(last.sequence);
+        }
+        status
+            .warnings
+            .retain(|(sequence, _)| *sequence > cursors.warnings);
+        if let Some((last, _)) = status.warnings.last() {
+            cursors.warnings = cursors.warnings.max(*last);
+        }
+        cursors.run = status.busy;
+    }
+    /// Confirm actual delivery of all offered returned inputs through this
+    /// sequence. Never call from an editor/background receive channel or an
+    /// adapter without a receiving browser. This is idempotent, not a retry
+    /// or resubmission; later admissions carry only this applied cursor.
+    pub fn acknowledge(&self, through: u64) -> Result<()> {
+        let mut connection = lock(&self.commands);
+        if through > lock(&self.cursors).offered {
+            return Err(Error::new("RuntimeCursor"));
+        }
+        match connection.call(Action::Acknowledge { through })? {
+            Reply::Accepted(_) => {
+                if through != 0 {
+                    lock(&self.cursors).returned = through;
+                }
+                Ok(())
+            }
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
+    }
+    /// Accept changed settings without waiting for a running turn's log lock.
+    /// Idle, the owner writes them now and answers the log range it wrote, so
+    /// a view marks exactly its own change seen; busy, they wait for the run.
+    pub fn settle(
         &self,
-        text: &str,
-        seen: Option<u64>,
-        incarnation: &str,
-        run: Option<u64>,
-    ) -> Result<Receipt> {
-        if !lh_core::text::valid(text, lh_core::conversation::PROMPT_LIMIT) {
-            return Err(Error::new("InvalidPrompt"));
-        }
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if connection.incarnation != incarnation {
-            return Err(Error::new("RuntimeIncarnation"));
-        }
-        let returned = connection.returned;
-        let reply = connection.call(Action::SubmitTarget {
-            text: text.into(),
-            seen,
-            expected: run,
-            returned,
-            launch: (*self.launch).clone(),
-        })?;
-        let Reply::Accepted(receipt) = reply else {
-            return Err(Error::new(Error::RUNTIME_PROTOCOL));
-        };
-        connection.run = Some(receipt.run);
-        connection.finished = receipt.run;
-        Ok(receipt)
-    }
-    fn admit(&self, task: Task, seen: Option<u64>, queue: bool) -> Result<Receipt> {
-        valid_task(&task)?;
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let expected = connection.run;
-        let returned = connection.returned;
-        let reply = connection.call(Action::Admit {
-            task,
-            seen,
-            queue,
+        base: Option<&Settings>,
+        now: &Settings,
+        effort: Option<Effort>,
+    ) -> Result<Option<Range<u64>>> {
+        let mut connection = lock(&self.commands);
+        let expected = lock(&self.cursors).run;
+        match connection.call(Action::Settle {
             expected,
-            returned,
-            launch: (*self.launch).clone(),
-        })?;
-        let Reply::Accepted(receipt) = reply else {
-            return Err(Error::new(Error::RUNTIME_PROTOCOL));
-        };
-        connection.run = Some(receipt.run);
-        connection.finished = receipt.run;
-        Ok(receipt)
+            base: base.cloned(),
+            now: now.clone(),
+            effort,
+        })? {
+            Reply::Settled(written) => Ok(written.map(|(start, end)| start..end)),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
     }
-    /// The authority at one moment, for tests: the `Status` in the shape the
-    /// old polling protocol carried. A completion reaches this view once, as a
-    /// `Done` reaches a reader of the log.
-    #[cfg(any(test, feature = "testing"))]
+    /// One exact question, never a newer run or a retried answer.
+    pub fn answer(&self, run: u64, id: u64, approval: Approval) -> Result<bool> {
+        match lock(&self.commands).call(Action::Answer { run, id, approval })? {
+            Reply::Accepted(accepted) => Ok(accepted),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
+    }
+    pub fn send_now(&self, run: u64) -> Result<bool> {
+        match lock(&self.commands).call(Action::SendNow { run })? {
+            Reply::Accepted(accepted) => Ok(accepted),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
+    }
+    pub fn stop(&self, run: u64) -> Result<Stop> {
+        match lock(&self.commands).call(Action::Stop { run })? {
+            Reply::Stop(stop) => Ok(stop),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
+    }
+}
+
+/// The status in the shape tests read it: each ended run reported once.
+#[cfg(any(test, feature = "testing"))]
+pub struct Update {
+    pub questions: Vec<Question>,
+    pub finished: Vec<Failure>,
+    pub returned: Vec<Returned>,
+    pub pending: Vec<Receipt>,
+    pub busy: Option<u64>,
+    pub log_end: Option<u64>,
+}
+#[cfg(any(test, feature = "testing"))]
+impl Client {
+    /// One status as a receiving view reads it; a run's end once.
     pub fn poll(&self) -> Result<Update> {
-        // A poll is a receive: an input whose origin is gone is offered here.
         let status = self.status(true)?;
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursors = lock(&self.cursors);
         let finished = status
             .failure
-            .filter(|failure| failure.run >= connection.finished)
-            .map(|failure| {
-                connection.finished = failure.run + 1;
-                Finished {
-                    run: failure.run,
-                    recorded: failure.recorded,
-                    done: None,
-                    diagnostic: failure.diagnostic,
-                    outcome: failure.outcome,
-                    error: failure.error,
-                    log_end: status.seen,
-                    sequence: 0,
-                }
-            })
+            .filter(|failure| failure.run >= cursors.finished)
+            .inspect(|failure| cursors.finished = failure.run + 1)
             .into_iter()
             .collect();
         Ok(Update {
@@ -322,100 +436,60 @@ impl Client {
             pending: status.queued,
             busy: status.busy,
             log_end: status.seen,
-            resync: false,
-            finished_cursor: connection.finished,
-            returned_cursor: connection.returned,
         })
     }
-    /// Ask for everything no file holds: the run, the prompts waiting, the
-    /// approvals. Whole every time, so a late view catches up with one call.
-    /// `claim` says a client is reading this view: only then is an input
-    /// whose origin is gone offered here, rather than left recoverable.
-    pub fn status(&self, claim: bool) -> Result<Status> {
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let action = Action::Status {
-            returned: connection.returned,
-            warnings: connection.warnings,
-            claim: claim && connection.claim,
-        };
-        let Reply::Status(mut status) = connection.call(action)? else {
-            return Err(Error::new(Error::RUNTIME_PROTOCOL));
-        };
-        status
-            .returned
-            .retain(|input| input.sequence > connection.offered);
-        if let Some(last) = status.returned.last() {
-            connection.offered = connection.offered.max(last.sequence);
-        }
-        if let Some((last, _)) = status.warnings.last() {
-            connection.warnings = connection.warnings.max(*last);
-        }
-        connection.run = status.busy;
-        Ok(status)
-    }
-    /// Confirm actual delivery of all offered returned inputs through this
-    /// sequence. Never call from an editor/background receive channel or an
-    /// adapter without a receiving browser. This is idempotent, not a retry
-    /// or resubmission; later admissions carry only this applied cursor.
-    pub fn acknowledge(&self, through: u64) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if through > connection.offered {
-            return Err(Error::new("RuntimeCursor"));
-        }
-        match connection.call(Action::Acknowledge { through })? {
-            Reply::Changed(_) => {
-                if through != 0 {
-                    connection.returned = through;
-                }
-                Ok(())
-            }
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
-    }
-    /// Accept changed settings without waiting for a running turn's log lock.
-    /// Only fields changed from base are merged. An effort, when supplied,
-    /// updates the newest frame after accepted work finishes, never an
-    /// active request or an already accepted follow-up's launch.
-    pub fn settle(
-        &self,
-        base: Option<&Settings>,
-        now: &Settings,
-        effort: Option<Effort>,
-    ) -> Result<()> {
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let expected = connection.run;
-        match connection.call(Action::Settle {
+    fn admit_as(&self, task: Task, seen: Option<u64>, expected: Option<u64>) -> Result<Receipt> {
+        self.admit(Admit {
+            task,
+            seen,
             expected,
-            base: base.cloned(),
-            now: now.clone(),
-            effort,
-        })? {
-            Reply::Changed(_) => Ok(()),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
+            scripted: false,
+            name: None,
+        })
+        .map(|admission| admission.receipt)
     }
-    pub fn answer(&self, run: u64, id: u64, approval: Approval) -> Result<bool> {
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        match connection.call(Action::Answer { run, id, approval })? {
-            Reply::Changed(changed) => Ok(changed),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
+    /// Work against the run this view last saw.
+    pub fn start(&self, task: Task, seen: Option<u64>) -> Result<Receipt> {
+        self.admit_as(task, seen, self.current_run())
     }
-    /// Interrupt exactly this run and restart with all waiting input, FIFO.
-    /// False leaves the run unchanged, including input already being delivered.
-    pub fn send_now(&self, run: u64) -> Result<bool> {
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        match connection.call(Action::SendNow { run })? {
-            Reply::Changed(changed) => Ok(changed),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
+    pub fn submit(&self, text: &str, seen: Option<u64>) -> Result<Receipt> {
+        self.start(Task::Prompt(text.into()), seen)
     }
-    pub fn stop(&self, run: u64) -> Result<bool> {
-        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        match connection.call(Action::Stop { run })? {
-            Reply::Changed(changed) => Ok(changed),
-            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-        }
+    pub fn submit_target(
+        &self,
+        text: &str,
+        seen: Option<u64>,
+        incarnation: &str,
+        run: Option<u64>,
+    ) -> Result<Receipt> {
+        self.target(incarnation)?;
+        self.admit_as(Task::Prompt(text.into()), seen, run)
+    }
+    pub fn start_scripted(
+        &self,
+        task: Task,
+        seen: Option<u64>,
+        name: Option<&str>,
+    ) -> Result<Admission> {
+        self.admit(Admit {
+            task,
+            seen,
+            expected: None,
+            scripted: true,
+            name: name.map(str::to_owned),
+        })
+    }
+    /// Break the command connection as a lost reply does.
+    pub fn sever(&self) {
+        lock(&self.commands).broken = true;
+    }
+    /// Whether this view may claim input whose origin is gone.
+    pub fn claims(&self) -> bool {
+        lock(&self.cursors).claim
+    }
+    /// The delivery cursor this view applied.
+    pub fn returned(&self) -> u64 {
+        lock(&self.cursors).returned
     }
 }
 
@@ -517,9 +591,6 @@ pub struct Command {
     /// The admission's name, handed back in its receipt so a view can match
     /// the input it sent to the input that came back.
     pub id: u64,
-    /// 16 random bytes this command is named by: a retry reuses them and the
-    /// authority answers once. Never a cursor and never on disk.
-    pub key: Vec<u8>,
     pub action: Action,
 }
 #[derive(Serialize, Deserialize)]
@@ -528,27 +599,15 @@ pub enum Action {
     Open {
         path: Vec<u8>,
         sessions: Vec<u8>,
-        seen: Option<u64>,
         name: Option<String>,
     },
-    StartScripted {
-        task: Task,
-        seen: Option<u64>,
-        name: Option<String>,
-        launch: Launch,
+    /// Make this connection a second one of the view `Open` named: its watch.
+    Join {
+        view: String,
     },
     Admit {
-        task: Task,
-        seen: Option<u64>,
-        queue: bool,
-        expected: Option<u64>,
-        returned: u64,
-        launch: Launch,
-    },
-    SubmitTarget {
-        text: String,
-        seen: Option<u64>,
-        expected: Option<u64>,
+        admit: Admit,
+        /// The delivery cursor this view applied, acknowledged first.
         returned: u64,
         launch: Launch,
     },
@@ -559,6 +618,13 @@ pub enum Action {
         warnings: u64,
         /// This view is a live recipient: an input whose origin is gone is
         /// its to recover. A view no client is reading does not claim one.
+        claim: bool,
+    },
+    /// `Status` once the session's version passes `since`.
+    Watch {
+        since: u64,
+        returned: u64,
+        warnings: u64,
         claim: bool,
     },
     Acknowledge {
@@ -591,11 +657,21 @@ pub enum Action {
     deny_unknown_fields
 )]
 pub enum Reply {
-    Opened { busy: Option<u64> },
-    Accepted(Receipt),
+    Opened {
+        busy: Option<u64>,
+        view: String,
+    },
+    Joined,
     Admitted(Admission),
     Status(Status),
-    Changed(bool),
+    Changed {
+        version: u64,
+        status: Status,
+    },
+    /// The log range an idle settle wrote, if it wrote.
+    Settled(Option<(u64, u64)>),
+    Stop(Stop),
+    Accepted(bool),
     Failed(String),
 }
 
@@ -660,7 +736,7 @@ pub enum GreetingReply {
     Refused(String),
 }
 fn greeting_reply(stream: &mut UnixStream) -> Result<GreetingReply> {
-    match read(stream, &Clock::default())? {
+    match read(stream, WAIT)? {
         GreetingReply::Refused(name) => Err(remote_error(name)),
         reply => Ok(reply),
     }
@@ -674,50 +750,30 @@ pub fn matches(greeting: &Greeting, executable: &Identity) -> Result<()> {
     Ok(())
 }
 
+/// One socket to the authority, after its greeting.
 pub struct Connection {
-    pub stream: UnixStream,
-    pub incarnation: String,
-    pub id: u64,
-    pub broken: bool,
-    pub run: Option<u64>,
-    // Applied delivery cursor, never advanced by a snapshot.
-    pub returned: u64,
-    pub offered: u64,
-    /// The last warning taken from this authority's memory.
-    pub warnings: u64,
-    /// The last completion this connection reported, advanced by the test
-    /// shim that stands in for a view reading `Done` from the log.
-    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
-    pub finished: u64,
-    pub claim: bool,
+    stream: UnixStream,
+    incarnation: String,
+    id: u64,
+    broken: bool,
 }
 impl Connection {
-    /// Break the connection as a lost reply does.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn sever(&mut self) {
-        self.broken = true;
-    }
     pub fn call(&mut self, action: Action) -> Result<Reply> {
-        let mut key = [0u8; KEY];
-        file::fill(&mut key)?;
-        self.call_keyed(key, action)
+        self.exchange(action, WAIT)
     }
-    /// Send `action` under `key`, the command's own name for itself. A caller
-    /// that lost the reply to a broken connection sends the same key again and
-    /// reads the receipt it was owed; a fresh key asks the session again.
-    pub fn call_keyed(&mut self, key: [u8; KEY], action: Action) -> Result<Reply> {
+    /// Send one command and read its reply within `wait`.
+    fn exchange(&mut self, action: Action, wait: Duration) -> Result<Reply> {
         if self.broken {
             return Err(Error::new(Error::RUNTIME_DISCONNECTED));
         }
         let id = self
             .id
             .checked_add(1)
-            .ok_or(Error::new("RuntimeReceiptLimit"))?;
+            .ok_or(Error::new(Error::RUNTIME_PROTOCOL))?;
         let bytes = json::encode(
             &Command {
                 incarnation: self.incarnation.clone(),
                 id,
-                key: key.to_vec(),
                 action,
             },
             FRAME,
@@ -727,7 +783,7 @@ impl Connection {
         // whether the command was admitted. Never reconnect/resubmit here.
         let mut exchange = || -> Result<Reply> {
             write(&mut self.stream, &bytes)?;
-            read(&mut self.stream, &Clock::default())
+            read(&mut self.stream, wait)
         };
         let reply = match exchange() {
             Ok(reply) => reply,
@@ -742,6 +798,7 @@ impl Connection {
         }
     }
 }
+
 /// The error an authority named, static when known.
 pub fn remote_error(name: String) -> Error {
     // Static engine names stay static; unknown future names are data, not
@@ -759,12 +816,9 @@ pub fn remote_error(name: String) -> Error {
         "RuntimeClientLimit" => Some("RuntimeClientLimit"),
         "RuntimeIdentity" => Some("RuntimeIdentity"),
         "RuntimeProtocol" => Some("RuntimeProtocol"),
-        "RuntimeQuestionLimit" => Some("RuntimeQuestionLimit"),
         "RuntimeCursor" => Some("RuntimeCursor"),
         "RuntimeEnvironmentLimit" => Some("RuntimeEnvironmentLimit"),
         "RuntimeIncarnation" => Some("RuntimeIncarnation"),
-        "RuntimeReceiptExpired" => Some("RuntimeReceiptExpired"),
-        "RuntimeReceiptConflict" => Some("RuntimeReceiptConflict"),
         "RuntimeInterrupted" => Some("RuntimeInterrupted"),
         "InvalidSettings" => Some("InvalidSettings"),
         _ => None,
@@ -880,16 +934,10 @@ pub fn connect(root: &Path, clock: &Clock, start: Start) -> Result<Connection> {
                 return Err(Error::new(Error::RUNTIME_PROTOCOL));
             }
             Ok(Connection {
-                warnings: 0,
-                finished: 0,
                 stream,
                 incarnation: greeting.incarnation,
                 id: 0,
                 broken: false,
-                run: None,
-                returned: 0,
-                offered: 0,
-                claim: true,
             })
         })();
         match connected {
@@ -1012,7 +1060,7 @@ pub fn write(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
             if left.is_zero() {
                 return Err(Error::new("Timeout"));
             }
-            stream.set_write_timeout(Some(left))?;
+            settable(stream.set_write_timeout(Some(left)))?;
             match stream.write(part) {
                 Ok(0) => return Err(Error::new(Error::RUNTIME_EOF)),
                 Ok(count) => part = &part[count..],
@@ -1023,64 +1071,68 @@ pub fn write(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-pub fn read<T: DeserializeOwned>(stream: &mut UnixStream, clock: &Clock) -> Result<T> {
-    let bytes = incoming(stream, clock)?.ok_or(Error::new(Error::RUNTIME_EOF))?;
+/// One frame, which must begin and end within `wait`.
+pub fn read<T: DeserializeOwned>(stream: &mut UnixStream, wait: Duration) -> Result<T> {
+    let bytes = incoming(stream, Some(wait))?.ok_or(Error::new(Error::RUNTIME_EOF))?;
     json::parse(&bytes)
 }
-pub fn incoming(stream: &mut UnixStream, clock: &Clock) -> Result<Option<Vec<u8>>> {
-    let end = clock.now() + WAIT;
+/// One frame, or `None` at a clean end, whole within `wait`; with `None` its
+/// first byte may wait as long as the peer stays, and the rest then has one
+/// absolute [`WAIT`] deadline, so a partial frame never holds a reader.
+pub fn incoming(stream: &mut UnixStream, wait: Option<Duration>) -> Result<Option<Vec<u8>>> {
+    let clock = Clock::default();
     let mut head = [0; 4];
-    match exact(stream, &mut head[..1], clock, end) {
+    let end = wait.map(|wait| clock.now() + wait);
+    match exact(stream, &mut head[..1], end) {
         Err(error) if error.name() == Error::RUNTIME_EOF => return Ok(None),
         result => result?,
     }
-    exact(stream, &mut head[1..], clock, end)?;
+    let end = Some(end.unwrap_or_else(|| clock.now() + WAIT));
+    exact(stream, &mut head[1..], end)?;
     let len = u32::from_be_bytes(head) as usize;
     if len == 0 || len > FRAME {
         return Err(Error::new("RuntimeFrameLimit"));
     }
     let mut bytes = vec![0; len];
-    exact(stream, &mut bytes, clock, end)?;
+    exact(stream, &mut bytes, end)?;
     Ok(Some(bytes))
 }
-pub fn exact(
-    stream: &mut UnixStream,
-    mut bytes: &mut [u8],
-    clock: &Clock,
-    end: std::time::Instant,
-) -> Result<()> {
-    let running = crate::cancel::Flag::new(false);
+/// macOS refuses a socket timeout once the connection is shut down; the
+/// read or write that follows then reports the end itself.
+fn settable(result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => Ok(result?),
+    }
+}
+/// Fills `bytes` with blocking reads, each bounded by what is left of `end`.
+fn exact(stream: &mut UnixStream, mut bytes: &mut [u8], end: Option<Instant>) -> Result<()> {
+    let clock = Clock::default();
     while !bytes.is_empty() {
-        let left = end.saturating_duration_since(clock.now());
-        if left.is_zero() {
-            return Err(Error::new("Timeout"));
-        }
-        // SAFETY: bytes is the remaining writable output slice and the
-        // descriptor is live. Per-call nonblocking I/O keeps test-clock and
-        // real-clock waits on the same absolute frame deadline.
-        let count = unsafe {
-            libc::recv(
-                stream.as_raw_fd(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if count == 0 {
-            return Err(Error::new(Error::RUNTIME_EOF));
-        }
-        if count > 0 {
-            bytes = &mut bytes[count as usize..];
-            continue;
-        }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => {
-                clock.readable(&running, stream.as_raw_fd(), left.min(POLL))?;
-                thread::yield_now();
+        let left = match end {
+            Some(end) => {
+                let left = end.saturating_duration_since(clock.now());
+                if left.is_zero() {
+                    return Err(Error::new("Timeout"));
+                }
+                Some(left)
             }
-            _ => return Err(error.into()),
+            None => None,
+        };
+        settable(stream.set_read_timeout(left))?;
+        match stream.read(bytes) {
+            Ok(0) => return Err(Error::new(Error::RUNTIME_EOF)),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(Error::new("Timeout"));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())

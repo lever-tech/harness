@@ -1,9 +1,9 @@
 //! One-shot local controls, not a second execution or recovery protocol.
 use super::{Invocation, config_path, missing, prompt, session};
-use crate::turn;
+use crate::turn::{self, Task};
 use lh_core::error::{Error, Fact, Result};
 use lh_core::{base64, error::Class, json};
-use lh_host::client::Client;
+use lh_host::client::{Admit, Client, Stop};
 use lh_host::{clock::Clock, config::Paths, output};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -96,7 +96,6 @@ fn open(path: &Path, invocation: &Invocation<'_>) -> Result<Client> {
         &path,
         &Paths::discover()?.sessions,
         None,
-        None,
         Clock::from_env(),
         crate::runtime::START,
     )
@@ -149,8 +148,14 @@ pub(super) fn send(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
     let client = target.open(invocation)?;
     // Some(run) is deliberate: this surface can never start an idle turn.
     // The authority atomically rejects a run that changed after open.
-    let receipt =
-        mutation(client.submit_target(&text, target.seen, &target.incarnation, Some(target.run)))?;
+    let receipt = mutation(client.admit(Admit {
+        task: Task::Prompt(text),
+        seen: target.seen,
+        expected: Some(target.run),
+        scripted: false,
+        name: None,
+    }))?
+    .receipt;
     output::json(
         out,
         &json!({"version": 1, "type": "accepted", "receipt": receipt}),
@@ -162,7 +167,9 @@ pub(super) fn send(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
 pub(super) fn cancel(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     let target = Target::decode(invocation.get("target").expect("required by grammar"))?;
     let client = target.open(invocation)?;
-    if !mutation(client.stop(target.run))? {
+    // A run already stopping had its cancellation requested; one that
+    // ended is no longer the target.
+    if mutation(client.stop(target.run))? == Stop::Ended {
         return Err(Error::new("RuntimeChanged"));
     }
     output::json(

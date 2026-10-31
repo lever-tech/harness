@@ -12,7 +12,7 @@ use crate::{
     turn::{self, Task},
 };
 use lh_core::error::{Error, Result};
-use lh_host::client::Client;
+use lh_host::client::{Admit, Client, Stop};
 use lh_host::{cancel, clock::Clock, config::Config, file, session};
 
 use http::Stream;
@@ -664,7 +664,6 @@ impl View {
             &self.cfg,
             &self.path,
             &self.sessions,
-            self.seen,
             self.name.as_deref(),
             self.clock.clone(),
             crate::runtime::START,
@@ -817,8 +816,16 @@ impl View {
             .as_mut()
             .ok_or(Error::new("RuntimeUnavailable"))?;
         client.configure(&self.cfg)?;
-        let receipt =
-            client.submit_target(&text, Some(target.seen), &target.incarnation, target.run)?;
+        client.target(&target.incarnation)?;
+        let receipt = client
+            .admit(Admit {
+                task: Task::Prompt(text.clone()),
+                seen: Some(target.seen),
+                expected: target.run,
+                scripted: false,
+                name: None,
+            })?
+            .receipt;
         self.run = Some(receipt.run);
         self.busy = true;
         if receipt.queued {
@@ -832,9 +839,7 @@ impl View {
             .client
             .as_ref()
             .ok_or(Error::new("RuntimeUnavailable"))?;
-        if client.incarnation != target.incarnation {
-            return Err(Error::new("RuntimeIncarnation"));
-        }
+        client.target(&target.incarnation)?;
         if client.current_run() != target.run {
             return Err(Error::new("RuntimeChanged"));
         }
@@ -853,7 +858,15 @@ impl View {
             .as_mut()
             .ok_or(Error::new("RuntimeUnavailable"))?;
         client.configure(&self.cfg)?;
-        let receipt = client.start(task, Some(target.seen))?;
+        let receipt = client
+            .admit(Admit {
+                task,
+                seen: Some(target.seen),
+                expected: target.run,
+                scripted: false,
+                name: None,
+            })?
+            .receipt;
         self.run = Some(receipt.run);
         self.busy = true;
         Ok(())
@@ -866,11 +879,6 @@ impl View {
         };
         let status = match client.status(self.streams > 0) {
             Ok(status) => status,
-            Err(error) if error.name() == Error::RUNTIME_QUESTION_LIMIT => {
-                // Keep exact pending targets until a complete read snapshot
-                // fits. This is not transport loss or an action retry.
-                return;
-            }
             Err(_) => {
                 self.note("RuntimeDisconnected; accepted work may still be running");
                 self.pending.clear();
@@ -1002,15 +1010,17 @@ impl View {
             .client
             .as_ref()
             .ok_or(Error::new("RuntimeUnavailable"))?;
-        client.settle(self.settled.as_ref(), &settings, cfg.effort)?;
+        let written = client.settle(self.settled.as_ref(), &settings, cfg.effort)?;
         self.settled = Some(settings);
         self.cfg = cfg;
         match read {
             None => self.note(&format!("{label}; applies after accepted work")),
             Some((start, change)) => {
-                // What it recorded is no news to this view.
-                let end = session::complete_end(&self.path)?.unwrap_or(start);
-                self.wrote(start..end);
+                // What the owner recorded, by its own account, is no news to
+                // this view, when it follows straight on from what it read.
+                if let Some(written) = written.filter(|written| written.start == start) {
+                    self.wrote(written);
+                }
                 match change {
                     Some(change) => self.note(&format!("{label}; {change}")),
                     None => self.note(&label),
@@ -2488,7 +2498,7 @@ fn sessions(serve: &Arc<Mutex<View>>, stream: &mut Stream) -> Result<()> {
                     "profile": entry.settings.as_ref().map(|settings| settings.profile.clone()),
                     "created_ms": entry.created_ms,
                     "current": entry.id == current,
-                    "busy": session::busy(&entry.path),
+                    "busy": entry.busy,
                 })
             })
             .collect(),
@@ -2619,7 +2629,7 @@ fn cancel(serve: &Arc<Mutex<View>>, target: Target, stream: &mut Stream) -> Resu
             .cloned()
     };
     let running = match client {
-        Some(client) => client.stop(target.run)?,
+        Some(client) => client.stop(target.run)? == Stop::Stopped,
         None => false,
     };
     http::json(stream, 200, &json!({"ok": running}))
@@ -3011,7 +3021,6 @@ mod tests {
                 &self.session(),
                 &self.dir.join("sessions"),
                 None,
-                None,
                 self.clock.clone(),
                 crate::runtime::START,
             )
@@ -3202,7 +3211,7 @@ mod tests {
             thread::yield_now();
         }
     }
-    fn wait_finished(client: &Client, run: u64) -> crate::runtime::Finished {
+    fn wait_finished(client: &Client, run: u64) -> lh_core::authority::Failure {
         let deadline = Instant::now() + HANG;
         loop {
             if let Some(done) = client
@@ -3319,7 +3328,6 @@ mod tests {
             &state.cfg,
             &state.path,
             &state.sessions,
-            Some(0),
             None,
             state.clock.clone(),
             crate::runtime::START,
@@ -3339,7 +3347,6 @@ mod tests {
             &state.cfg,
             &state.path,
             &state.sessions,
-            None,
             None,
             state.clock.clone(),
             crate::runtime::START,
@@ -3778,7 +3785,7 @@ mod tests {
             server.reserve(None).unwrap();
         }
         assert!(!server.views.lock().unwrap().entries.contains_key(&id));
-        assert!(session::busy(&path), "eviction cancelled accepted work");
+        assert!(session::locked(&path), "eviction cancelled accepted work");
         let reopened = server.view(&id).unwrap();
         {
             let mut view = reopened.lock().unwrap();
@@ -3945,7 +3952,6 @@ mod tests {
                 &state.path,
                 &state.sessions,
                 None,
-                None,
                 state.clock.clone(),
                 crate::runtime::START,
             )
@@ -3971,7 +3977,7 @@ mod tests {
         let update = terminal.poll().unwrap();
         assert_eq!(update.busy, Some(second.run));
         assert_eq!(update.questions.len(), 1);
-        assert!(terminal.stop(second.run).unwrap());
+        assert_eq!(terminal.stop(second.run).unwrap(), Stop::Stopped);
         loop {
             if terminal.poll().unwrap().busy.is_none() {
                 break;
@@ -4017,7 +4023,6 @@ mod tests {
                 &state.path,
                 &state.sessions,
                 None,
-                None,
                 state.clock.clone(),
                 crate::runtime::START,
             )
@@ -4046,7 +4051,7 @@ mod tests {
         assert_eq!(exchange(&server, &Access::local(), "POST", &format!("/s/{id}/prompt"),
             Some(json!({"text": "/compact", "target": {"incarnation": idle["incarnation"], "run": null, "seen": idle["seen"]}}))).0, 409);
         assert_eq!(terminal.poll().unwrap().busy, Some(active.run));
-        assert!(terminal.stop(active.run).unwrap());
+        assert_eq!(terminal.stop(active.run).unwrap(), Stop::Stopped);
         let deadline = Instant::now() + HANG;
         loop {
             if terminal.poll().unwrap().busy.is_none() {
@@ -4088,7 +4093,6 @@ mod tests {
                 &state.cfg,
                 &state.path,
                 &state.sessions,
-                None,
                 None,
                 state.clock.clone(),
                 crate::runtime::START,
@@ -4335,7 +4339,6 @@ mod tests {
                     &state.cfg,
                     &state.path,
                     &state.sessions,
-                    None,
                     None,
                     state.clock.clone(),
                     crate::runtime::START,
@@ -4652,12 +4655,11 @@ mod tests {
             thread::yield_now();
         }
         drop(serve);
-        assert!(session::busy(&path), "detaching cancelled accepted work");
+        assert!(session::locked(&path), "detaching cancelled accepted work");
         let observer = Client::open(
             &cfg,
             &path,
             &sessions,
-            None,
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -4981,7 +4983,7 @@ mod tests {
             "https://phone.example",
             &payload,
         );
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "{accepted}");
         assert!(accepted["receipt"]["run"].is_u64());
         let deadline = Instant::now() + HANG;
         loop {
@@ -5940,7 +5942,7 @@ mod tests {
         }
         // A command that cannot work yet says which.
         let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"/rewind 1"}"#));
-        assert_eq!(status, 400);
+        assert_eq!(status, 400, "{body}");
         assert_eq!(body["error"], "NothingToRewind");
         // A session that does not exist yet keeps its name for its first turn.
         let (_, list) = server.request("GET", "/sessions", None);
@@ -6122,7 +6124,6 @@ mod tests {
                 &state.cfg,
                 &state.path,
                 &state.sessions,
-                None,
                 None,
                 state.clock.clone(),
                 crate::runtime::START,

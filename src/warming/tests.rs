@@ -46,7 +46,7 @@ fn usage(tokens: u64) -> Usage {
 
 fn configured(cfg: &Config) -> (Arc<Lane>, Clock) {
     let clock = Clock::test(None);
-    let lane = Lane::new(clock.clone());
+    let lane = Lane::new(clock.clone(), Arc::new(|| {}));
     lane.configure(cfg).unwrap();
     // Evaluate the real scheduler, but never allow a due tick (even a buggy
     // one) to send traffic. Eligibility and diagnostics precede client lookup.

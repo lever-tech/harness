@@ -1,19 +1,21 @@
-//! Length-prefixed JSON over a private Unix socket. Connections are commands,
-//! not event push queues: slow views never participate in engine callbacks.
-use super::{owner::Session, registry::Registry};
+//! Length-prefixed JSON over a private Unix socket: one thread per
+//! connection, blocking reads with deadlines. A view's command connection is
+//! answered command by command; its watch connection waits on the session's
+//! version. Slow views never participate in engine callbacks.
+use super::{owner::Session, reaper::Reaper, registry::Registry};
 use lh_core::error::{Error, Result};
 use lh_core::json;
 use lh_host::{
     client::{
-        Action, Command, FRAME, Greeting, GreetingReply, Identity, KEY, POLL, Reply, WAIT,
-        canonical, incoming, matches, read, socket, write,
+        Action, Command, FRAME, Greeting, GreetingReply, Identity, Reply, WAIT, canonical,
+        incoming, matches, read, socket, write,
     },
-    clock::Clock,
+    clock::{Clock, Wake},
     file::{self, Directory},
     socket::PrivateSocket,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     ffi::OsString,
     io::{self, Write},
     os::{
@@ -22,7 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -33,8 +35,11 @@ use std::{
 const CLIENTS: usize = 64;
 #[cfg(test)]
 const SESSIONS: usize = 32;
-const RECEIPTS: usize = 128;
 const SHUTDOWN: Duration = Duration::from_secs(5);
+/// How long an idle authority outlives its last connection, so a view that
+/// lets go between requests and attaches again at once (serve's idle tick)
+/// finds the same authority rather than racing its exit.
+const LINGER: Duration = Duration::from_millis(250);
 
 /// One small nonblocking write, no worker, wait, peer read or identity data.
 /// New streams have an empty send buffer; any write failure simply closes.
@@ -53,8 +58,8 @@ struct Shared {
     transports: AtomicUsize,
     next_transport: AtomicU64,
     connections: Mutex<BTreeMap<u64, UnixStream>>,
-    /// Answered commands, whole: a retry on any connection reads its receipt.
-    receipts: Mutex<Receipts>,
+    /// Open views by the name a watch connection joins them with.
+    views: Mutex<BTreeMap<String, Weak<Session>>>,
     stopping: AtomicBool,
     attached: AtomicBool,
 }
@@ -80,14 +85,22 @@ impl Drop for Transport {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
         self.shared.transports.fetch_sub(1, Ordering::AcqRel);
+        // The last connection gone may let the authority exit.
+        self.shared.registry.wake.poke();
     }
 }
 struct View {
     session: Arc<Session>,
     client: String,
+    shared: Arc<Shared>,
 }
 impl Drop for View {
     fn drop(&mut self) {
+        self.shared
+            .views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.client);
         self.session.detach(&self.client);
     }
 }
@@ -141,31 +154,50 @@ impl Shared {
         let session = self.registry.session(&path)?;
         session.attach(client, name)?;
         self.attached.store(true, Ordering::Release);
+        self.views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(client.into(), Arc::downgrade(&session));
         Ok(View {
             session,
             client: client.into(),
+            shared: self.clone(),
         })
     }
 }
 #[cfg(test)]
 pub(super) fn serve(root: &Path, ready: Option<mpsc::SyncSender<()>>, clock: Clock) -> Result<()> {
-    serve_until(root, ready, clock, &lh_host::cancel::Flag::new(false))
+    serve_until(
+        root,
+        ready,
+        clock,
+        &lh_host::cancel::Flag::new(false),
+        Wake::new()?,
+    )
 }
+/// The `__runtime` process: a caught signal wakes the loop at once.
 pub(super) fn serve_signalled(
     root: &Path,
     clock: Clock,
     interrupted: &lh_host::cancel::Flag,
 ) -> Result<()> {
-    serve_until(root, None, clock, interrupted)
+    let wake = Wake::new()?;
+    lh_host::cancel::wake_on_signal(wake.fd());
+    serve_until(root, None, clock, interrupted, wake)
 }
+/// Serve until idle or `interrupted`; whoever sets `interrupted` pokes
+/// `wake`.
 fn serve_until(
     root: &Path,
     ready: Option<mpsc::SyncSender<()>>,
     clock: Clock,
     interrupted: &lh_host::cancel::Flag,
+    wake: Arc<Wake>,
 ) -> Result<()> {
     let root = canonical(root)?;
-    let registry = Registry::new(Some(root.join("sessions")), clock, true)?;
+    // Lifecycle cleanup must not consume the model/test clock.
+    let reaper = Reaper::new(Clock::default(), Some(wake.clone()))?;
+    let registry = Registry::with_reaper(Some(root.join("sessions")), clock, true, reaper, wake)?;
     serve_with_registry(&root, ready, interrupted, Clock::default(), registry)
 }
 fn serve_with_registry(
@@ -189,13 +221,14 @@ fn serve_with_registry(
     let listener = &guard.listener;
     listener.set_nonblocking(true)?;
     let incarnation = registry.incarnation().to_owned();
+    let wake = registry.wake.clone();
     let shared = Arc::new(Shared {
         root: root.clone(),
         registry,
         transports: AtomicUsize::new(0),
         next_transport: AtomicU64::new(0),
         connections: Mutex::new(BTreeMap::new()),
-        receipts: Mutex::new(Receipts::default()),
+        views: Mutex::new(BTreeMap::new()),
         stopping: AtomicBool::new(false),
         attached: AtomicBool::new(false),
     });
@@ -205,6 +238,7 @@ fn serve_with_registry(
     let startup = lifecycle;
     let began = startup.now();
     let mut stopping = None;
+    let mut idle_since = None;
     let mut cleanup = Vec::new();
     let mut cleanup_failed = false;
     loop {
@@ -217,10 +251,13 @@ fn serve_with_registry(
             // host/kernel code. Keep it off the bounded authority loop.
             // At most SESSIONS cleanup workers exist, and authority stays held.
             for session in sessions {
+                let done = wake.clone();
                 match thread::Builder::new()
                     .name("runtime-stop".into())
-                    .spawn(move || session.shutdown())
-                {
+                    .spawn(move || {
+                        session.shutdown();
+                        done.poke();
+                    }) {
                     Ok(join) => cleanup.push(join),
                     Err(_) => cleanup_failed = true,
                 }
@@ -282,56 +319,32 @@ fn serve_with_registry(
                 #[cfg(test)]
                 return Err(Error::new("RuntimeShutdownTimeout"));
             }
-            thread::park_timeout(POLL);
+            // A cleanup worker or the reaper pokes when it is done.
+            wake.wait(None, Some(end.saturating_duration_since(startup.now())));
             continue;
         }
         shared.registry.maintain();
         let active = shared.registry.active();
-        if shared.transports.load(Ordering::Acquire) == 0
-            && !active
-            && (shared.attached.load(Ordering::Acquire) || startup.since(began) >= WAIT)
-        {
+        let attached = shared.attached.load(Ordering::Acquire);
+        let idle = shared.transports.load(Ordering::Acquire) == 0 && !active;
+        let since = *idle_since.get_or_insert_with(|| startup.now());
+        if !idle {
+            idle_since = None;
+        }
+        let left = match attached {
+            true => LINGER.saturating_sub(startup.since(since)),
+            false => WAIT.saturating_sub(startup.since(began)),
+        };
+        if idle && left.is_zero() {
             return Ok(());
         }
-        // The next look comes with a connection, or after the poll interval.
-        lh_host::clock::readable(listener.as_raw_fd(), POLL);
-    }
-}
-struct Saved {
-    key: Vec<u8>,
-    digest: [u8; 32],
-    reply: Vec<u8>,
-}
-/// What this authority has already answered, keyed by the command's own key
-/// rather than by a sequence: a client whose connection broke before its
-/// reply arrived sends the same key again and reads the receipt it was owed,
-/// and a key reused for a different command is refused instead of silently
-/// answering the wrong question. The last `RECEIPTS` are kept; a key older
-/// than that window is simply executed, which every action tolerates.
-#[derive(Default)]
-struct Receipts {
-    saved: VecDeque<Saved>,
-}
-impl Receipts {
-    fn previous(&self, key: &[u8], digest: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        let Some(saved) = self.saved.iter().find(|saved| saved.key == key) else {
-            return Ok(None);
-        };
-        if &saved.digest == digest {
-            Ok(Some(saved.reply.clone()))
-        } else {
-            Err(Error::new("RuntimeReceiptConflict"))
+        // Sleep until a connection, a change, or the next due moment: an
+        // owner's timer, or the end of an idle authority's wait.
+        let mut due = shared.registry.due();
+        if idle || !attached {
+            due = Some(due.map_or(left, |due| due.min(left)));
         }
-    }
-    fn keep(&mut self, key: &[u8], digest: [u8; 32], reply: &[u8]) {
-        self.saved.push_back(Saved {
-            key: key.into(),
-            digest,
-            reply: reply.into(),
-        });
-        while self.saved.len() > RECEIPTS {
-            self.saved.pop_front();
-        }
+        wake.wait(Some(listener.as_raw_fd()), due);
     }
 }
 fn handle(
@@ -342,9 +355,8 @@ fn handle(
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     lh_host::socket::peer(&stream)?;
-    let clock = Clock::default();
     write(&mut stream, &json::encode(&GreetingReply::Continue, 128)?)?;
-    let greeting: Greeting = read(&mut stream, &clock)?;
+    let greeting: Greeting = read(&mut stream, WAIT)?;
     let reply = match matches(&greeting, identity) {
         Ok(()) => GreetingReply::Ready(Greeting {
             executable: identity.clone(),
@@ -359,12 +371,16 @@ fn handle(
         }
     };
     write(&mut stream, &json::encode(&reply, 4096)?)?;
-    let client = file::random()?;
+    let opener = file::random()?;
+    // The view this connection opened, or the one it joined as its watch.
     let mut view: Option<View> = None;
+    let mut joined: Option<(Arc<Session>, String)> = None;
     loop {
-        // An attached idle view may live indefinitely, including while its
-        // editor is open. A partial frame still has one absolute deadline.
-        let bytes = match read_command(&mut stream, &clock, view.is_some(), &shared.stopping)? {
+        // An opened view may stay idle indefinitely, including while its
+        // editor is open; a stop closes the socket under it. A partial frame
+        // still has one absolute deadline.
+        let idle = view.is_some() || joined.is_some();
+        let bytes = match incoming(&mut stream, (!idle).then_some(WAIT))? {
             Some(bytes) => bytes,
             None => return Ok(()),
         };
@@ -376,211 +392,128 @@ fn handle(
             )?;
             return Ok(());
         }
-        // A command names itself: a key this authority already answered reads
-        // the same receipt instead of asking the session again, and a key
-        // reused for different bytes is a caller bug, not a second answer.
-        let key = command.key;
-        if key.len() != KEY || key.iter().all(|byte| *byte == 0) {
-            write(
-                &mut stream,
-                &json::encode(&Reply::Failed("RuntimeProtocol".into()), 4096)?,
-            )?;
-            return Ok(());
-        }
-        // The action, not the whole frame: a retry from another connection
-        // carries another admission id and must still find its receipt.
-        let digest = file::sha256(&json::encode(&command.action, FRAME)?);
-        let cached = shared
-            .receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .previous(&key, &digest);
-        match cached {
-            Ok(Some(reply)) => {
-                write(&mut stream, &reply)?;
-                continue;
-            }
-            Err(error) => {
-                write(
-                    &mut stream,
-                    &json::encode(&Reply::Failed(error.name().into()), 4096)?,
-                )?;
-                return Ok(());
-            }
-            Ok(None) => {}
-        }
-        let mutation = !matches!(command.action, Action::Status { .. });
-        // A snapshot is per view and an attach is per connection: neither can
-        // be replayed to a later caller, so neither is a receipt.
-        let answered = !matches!(command.action, Action::Status { .. } | Action::Open { .. });
+        let mutation = !matches!(command.action, Action::Status { .. } | Action::Watch { .. });
+        let target = match (&view, &joined) {
+            (Some(view), _) => Some((view.session.clone(), view.client.clone())),
+            (None, Some((session, client))) => Some((session.clone(), client.clone())),
+            (None, None) => None,
+        };
         let result = if shared.stopping.load(Ordering::Acquire) && mutation {
             Err(Error::new("RuntimeStopping"))
         } else {
-            match command.action {
-                Action::Open {
-                    path,
-                    sessions,
-                    seen: _,
-                    name,
-                } => {
-                    if view.is_some()
-                        || name
-                            .as_ref()
-                            .is_some_and(|name| !lh_core::text::valid_label(name))
+            match (command.action, target) {
+                (Action::Open { .. } | Action::Join { .. }, Some(_)) => {
+                    Err(Error::new(Error::RUNTIME_PROTOCOL))
+                }
+                (
+                    Action::Open {
+                        path,
+                        sessions,
+                        name,
+                    },
+                    None,
+                ) => {
+                    if name
+                        .as_ref()
+                        .is_some_and(|name| !lh_core::text::valid_label(name))
                     {
                         Err(Error::new(Error::RUNTIME_PROTOCOL))
                     } else {
                         let path = PathBuf::from(OsString::from_vec(path));
                         let sessions = PathBuf::from(OsString::from_vec(sessions));
                         shared
-                            .attach(path, sessions, &client, name)
+                            .attach(path, sessions, &opener, name)
                             .map(|attached| {
                                 let busy = attached.session.busy();
                                 view = Some(attached);
-                                Reply::Opened { busy }
+                                Reply::Opened {
+                                    busy,
+                                    view: opener.clone(),
+                                }
                             })
                     }
                 }
-                action => match &view {
-                    None => Err(Error::new(Error::RUNTIME_PROTOCOL)),
-                    Some(view) => match action {
-                        Action::StartScripted {
-                            task,
-                            seen,
-                            name,
-                            launch,
-                        } => view
-                            .session
-                            .start_scripted(&client, command.id, task, seen, name, &launch)
-                            .map(Reply::Admitted),
-                        Action::Admit {
-                            task,
-                            seen,
-                            queue,
-                            expected,
-                            returned,
-                            launch,
-                        } => view
-                            .session
-                            .acknowledge(&client, returned)
-                            .and_then(|()| {
-                                view.session.admit(
-                                    &client, command.id, task, seen, queue, expected, &launch,
-                                )
-                            })
-                            .map(Reply::Accepted),
-                        Action::SubmitTarget {
-                            text,
-                            seen,
-                            expected,
-                            returned,
-                            launch,
-                        } => view
-                            .session
-                            .acknowledge(&client, returned)
-                            .and_then(|()| {
-                                view.session.submit_target(
-                                    &client, command.id, text, seen, expected, &launch,
-                                )
-                            })
-                            .map(Reply::Accepted),
-                        Action::Status {
-                            returned,
-                            warnings,
-                            claim,
-                        } => shared
-                            .registry
-                            .status(&view.session, &client, returned, warnings, claim)
-                            .map(Reply::Status),
-                        Action::Acknowledge { through } => view
-                            .session
-                            .acknowledge(&client, through)
-                            .map(|()| Reply::Changed(true)),
-                        Action::Settle {
-                            expected,
-                            base,
-                            now,
-                            effort,
-                        } => view
-                            .session
-                            .settle(expected, base.as_ref(), &now, effort)
-                            .map(|()| Reply::Changed(true)),
-                        Action::Answer { run, id, approval } => Ok(Reply::Changed(
-                            shared.registry.answer(&view.session, run, id, approval),
-                        )),
-                        Action::Stop { run } => {
-                            Ok(Reply::Changed(shared.registry.stop(&view.session, run)))
+                (Action::Join { view: name }, None) => {
+                    let session = (shared.views.lock().unwrap_or_else(|e| e.into_inner()))
+                        .get(&name)
+                        .and_then(Weak::upgrade);
+                    match session {
+                        Some(session) => {
+                            joined = Some((session, name));
+                            Ok(Reply::Joined)
                         }
-                        Action::SendNow { run } => {
-                            Ok(Reply::Changed(shared.registry.send_now(&view.session, run)))
-                        }
-                        Action::Open { .. } => unreachable!("handled above"),
-                    },
-                },
+                        None => Err(Error::new("RuntimeView")),
+                    }
+                }
+                (_, None) => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+                (action, Some((session, client))) => {
+                    command_reply(shared, &session, &client, command.id, action)
+                }
             }
         };
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => Reply::Failed(error.name().into()),
         };
-        let bytes = json::encode(&reply, FRAME)?;
-        if answered {
-            // Kept before the write: a reply the client never read is what a
-            // retry with this key must still find.
-            shared
-                .receipts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keep(&key, digest, &bytes);
-        }
-        write(&mut stream, &bytes)?;
+        write(&mut stream, &json::encode(&reply, FRAME)?)?;
     }
 }
-/// Only an authenticated, opened view gets an unbounded idle interval.
-/// Peek without consuming: the bounded frame reader starts its one deadline
-/// once the first length byte is available, never while an editor is open.
-fn read_command(
-    stream: &mut UnixStream,
-    clock: &Clock,
-    opened: bool,
-    stopping: &AtomicBool,
-) -> Result<Option<Vec<u8>>> {
-    if opened {
-        let mut first = [0u8; 1];
-        loop {
-            if stopping.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            // SAFETY: valid socket and one writable byte; PEEK consumes no
-            // input and DONTWAIT prevents a stalled view from blocking stop.
-            let count = unsafe {
-                libc::recv(
-                    stream.as_raw_fd(),
-                    first.as_mut_ptr().cast(),
-                    1,
-                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                )
-            };
-            if count > 0 {
-                break;
-            }
-            if count == 0 {
-                return Ok(None);
-            }
-            let error = io::Error::last_os_error();
-            if !matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
-                return Err(error.into());
-            }
-            if clock.readable(stopping, stream.as_raw_fd(), POLL).is_err() {
-                return Ok(None);
-            }
-            thread::yield_now();
+/// One command of an opened or joined view.
+fn command_reply(
+    shared: &Arc<Shared>,
+    session: &Arc<Session>,
+    client: &str,
+    id: u64,
+    action: Action,
+) -> Result<Reply> {
+    let registry = &shared.registry;
+    match action {
+        Action::Admit {
+            admit,
+            returned,
+            launch,
+        } => {
+            session.acknowledge(client, returned)?;
+            session
+                .admit(client, id, admit, &launch)
+                .map(Reply::Admitted)
         }
+        Action::Status {
+            returned,
+            warnings,
+            claim,
+        } => registry
+            .status(session, client, returned, warnings, claim)
+            .map(|(_, status)| Reply::Status(status)),
+        Action::Watch {
+            since,
+            returned,
+            warnings,
+            claim,
+        } => {
+            let stopping = || shared.stopping.load(Ordering::Acquire);
+            registry
+                .watch(session, client, since, returned, warnings, claim, &stopping)
+                .map(|(version, status)| Reply::Changed { version, status })
+        }
+        Action::Acknowledge { through } => session
+            .acknowledge(client, through)
+            .map(|()| Reply::Accepted(true)),
+        Action::Settle {
+            expected,
+            base,
+            now,
+            effort,
+        } => session
+            .settle(expected, base.as_ref(), &now, effort)
+            .map(Reply::Settled),
+        Action::Answer { run, id, approval } => {
+            Ok(Reply::Accepted(registry.answer(session, run, id, approval)))
+        }
+        Action::Stop { run } => Ok(Reply::Stop(registry.stop(session, run))),
+        Action::SendNow { run } => Ok(Reply::Accepted(registry.send_now(session, run))),
+        Action::Open { .. } | Action::Join { .. } => Err(Error::new(Error::RUNTIME_PROTOCOL)),
     }
-    incoming(stream, clock)
 }
 #[cfg(test)]
 mod tests {
@@ -709,8 +642,16 @@ mod tests {
         let root = tmp.path().to_owned();
         let (ready, receive) = mpsc::sync_channel(1);
         let (done, completed) = mpsc::sync_channel(1);
+        let wake = Wake::new().unwrap();
+        let poke = wake.clone();
         let join = thread::spawn(move || {
-            let _ = done.send(serve_until(&root, Some(ready), Clock::test(None), &flag));
+            let _ = done.send(serve_until(
+                &root,
+                Some(ready),
+                Clock::test(None),
+                &flag,
+                wake,
+            ));
         });
         receive.recv_timeout(HANG).unwrap();
         let sessions = tmp.path().join("sessions");
@@ -719,7 +660,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -739,6 +679,7 @@ mod tests {
         // A private flag avoids changing the unit suite's process-wide signal
         // handlers. Production passes the flag installed by cancel::Signals.
         interrupted.store(true, Ordering::Release);
+        poke.poke();
         let error = completed.recv_timeout(HANG).unwrap().unwrap_err();
         join.join().unwrap();
         assert_eq!(error.name(), "RuntimeInterrupted");
@@ -764,37 +705,6 @@ mod tests {
             peer.finish().len(),
             1,
             "shutdown must not start another model request"
-        );
-    }
-    #[test]
-    fn a_key_answers_once_a_reused_key_with_another_command_is_refused_and_the_window_is_bounded() {
-        let mut receipts = Receipts::default();
-        let digest = [7; 32];
-        assert_eq!(receipts.previous(b"first", &digest).unwrap(), None);
-        receipts.keep(b"first", digest, b"accepted");
-        assert_eq!(
-            receipts.previous(b"first", &digest).unwrap(),
-            Some(b"accepted".to_vec()),
-            "a retry reads the receipt it was owed instead of executing"
-        );
-        assert_eq!(
-            receipts.previous(b"first", &[8; 32]).unwrap_err().name(),
-            "RuntimeReceiptConflict",
-            "one key never answers two different commands"
-        );
-        assert_eq!(
-            receipts.previous(b"second", &digest).unwrap(),
-            None,
-            "an unseen key executes"
-        );
-        for n in 0..RECEIPTS as u64 {
-            receipts.keep(format!("key{n}").as_bytes(), digest, b"accepted");
-        }
-        assert_eq!(receipts.saved.len(), RECEIPTS);
-        assert_eq!(
-            receipts.previous(b"first", &digest).unwrap(),
-            None,
-            "a receipt older than the window executes again, which every action tolerates"
         );
     }
     #[test]
@@ -842,36 +752,28 @@ mod tests {
         );
     }
     #[test]
-    fn opened_idle_frame_wait_survives_elapsed_wait_then_accepts_the_next_command() {
+    fn an_idle_frame_wait_has_no_deadline_then_reads_the_next_command() {
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
-        let clock = Clock::test(None);
-        let start = clock.now();
-        let waiting = clock.clone();
+        let observed = reader.try_clone().unwrap();
+        observed
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
         let (sent, received) = mpsc::sync_channel(1);
         let join = thread::spawn(move || {
-            sent.send(read_command(
-                &mut reader,
-                &waiting,
-                true,
-                &AtomicBool::new(false),
-            ))
-            .unwrap();
+            sent.send(incoming(&mut reader, None)).unwrap();
         });
-        let guard = Clock::default();
-        let end = guard.now() + HANG;
-        while clock.since(start) <= WAIT + POLL {
-            assert!(
-                matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
-                "idle view ended before its next command"
-            );
-            assert!(guard.now() < end, "idle reader did not enter its wait");
+        let clock = Clock::default();
+        let end = clock.now() + HANG;
+        // The idle reader blocks with no timeout at all, not a long one.
+        while observed.read_timeout().unwrap().is_some() {
+            assert!(clock.now() < end, "idle reader did not enter its wait");
             thread::yield_now();
         }
         assert!(matches!(
-            received.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
+            received.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
         ));
-        let body = br#"{"incarnation":"synthetic","id":1,"action":{"action":"poll","cursor":null,"finished":0,"returned":0,"claim":false}}"#;
+        let body = br#"{"incarnation":"synthetic","id":1,"action":{"action":"stop","run":1}}"#;
         let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
         bytes.extend_from_slice(body);
         writer.write_all(&bytes).unwrap();
@@ -882,47 +784,30 @@ mod tests {
         join.join().unwrap();
     }
     #[test]
-    fn unopened_handshake_and_partial_opened_frames_share_one_bounded_deadline() {
-        for (opened, bytes) in [
-            (false, Vec::new()),
-            (true, vec![0]),
-            (true, vec![0, 0, 0, 2, b'x']),
-        ] {
+    fn a_handshake_or_partial_frame_has_one_absolute_deadline() {
+        let wait = Duration::from_millis(50);
+        for bytes in [Vec::new(), vec![0], vec![0, 0, 0, 2, b'x']] {
             let (mut writer, mut reader) = UnixStream::pair().unwrap();
             writer.write_all(&bytes).unwrap();
-            let clock = Clock::test(None);
+            let clock = Clock::default();
             let start = clock.now();
-            let error =
-                read_command(&mut reader, &clock, opened, &AtomicBool::new(false)).unwrap_err();
+            let error = incoming(&mut reader, Some(wait)).unwrap_err();
             assert_eq!(error.name(), "Timeout");
-            assert_eq!(clock.since(start), WAIT);
+            let waited = clock.since(start);
+            assert!(waited >= wait && waited < WAIT, "{waited:?}");
         }
     }
     #[test]
-    fn opened_idle_wait_ends_on_peer_eof_or_authority_stop() {
+    fn an_idle_wait_ends_on_peer_eof_or_authority_stop() {
         let (writer, mut reader) = UnixStream::pair().unwrap();
         drop(writer);
-        assert!(
-            read_command(
-                &mut reader,
-                &Clock::test(None),
-                true,
-                &AtomicBool::new(false)
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(incoming(&mut reader, None).unwrap().is_none());
+        // A stop shuts the socket under its idle reader.
         let (_writer, mut reader) = UnixStream::pair().unwrap();
-        assert!(
-            read_command(
-                &mut reader,
-                &Clock::test(None),
-                true,
-                &AtomicBool::new(true)
-            )
-            .unwrap()
-            .is_none()
-        );
+        let closing = reader.try_clone().unwrap();
+        let join = thread::spawn(move || incoming(&mut reader, None));
+        closing.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(join.join().unwrap().unwrap().is_none());
     }
     #[test]
     fn another_builds_running_runtime_shares_no_name_and_blocks_nothing() {
@@ -958,11 +843,10 @@ mod tests {
                 .call(Action::Open {
                     path: sessions.join("one").as_os_str().as_bytes().into(),
                     sessions: sessions.as_os_str().as_bytes().into(),
-                    seen: Some(0),
                     name: None
                 })
                 .unwrap(),
-            Reply::Opened { busy: None }
+            Reply::Opened { busy: None, .. }
         ));
         drop(connection);
         join.join().unwrap().unwrap();
@@ -992,7 +876,7 @@ mod tests {
         assert!(!startup_available(tmp.path(), &identity(), Some(&exited), STARTS).unwrap());
     }
     #[test]
-    fn startup_retries_only_discovery_failures_and_question_limit_keeps_its_static_name() {
+    fn startup_retries_only_discovery_failures_and_known_refusals_keep_static_names() {
         for name in ["FileNotFound", "RuntimeEof", "BrokenPipe"] {
             assert!(retry_startup(&Error::new(name)));
         }
@@ -1010,12 +894,7 @@ mod tests {
         ] {
             assert!(!retry_startup(&Error::new(name)));
         }
-        for name in [
-            "RuntimeQuestionLimit",
-            "RuntimeClientLimit",
-            "RuntimeIdentity",
-            "RuntimeProtocol",
-        ] {
+        for name in ["RuntimeClientLimit", "RuntimeIdentity", "RuntimeProtocol"] {
             let error = remote_error(name.into());
             assert_eq!(error.name(), name);
             assert!(error.facts().is_empty());
@@ -1027,7 +906,7 @@ mod tests {
             let (mut writer, mut reader) = UnixStream::pair().unwrap();
             peer(&reader).unwrap();
             writer.write_all(&length.to_be_bytes()).unwrap();
-            let error = incoming(&mut reader, &Clock::test(None)).unwrap_err();
+            let error = incoming(&mut reader, Some(WAIT)).unwrap_err();
             assert_eq!(error.name(), "RuntimeFrameLimit");
         }
         assert!(
@@ -1061,11 +940,23 @@ mod tests {
             let sessions = tmp.path().join("sessions");
             file::create_dir(&sessions).unwrap();
             let model = Clock::test(None);
-            let lifecycle = Clock::test(None);
-            let reaper = super::super::reaper::Reaper::new(Clock::test(None)).unwrap();
-            let registry =
-                Registry::with_reaper(Some(sessions.clone()), model.clone(), true, reaper.clone())
-                    .unwrap();
+            // Only the shutdown deadline is driven by hand; an idle exit
+            // lingers in real time.
+            let lifecycle = match timeout {
+                Some(true) => Clock::test(None),
+                _ => Clock::default(),
+            };
+            let wake = Wake::new().unwrap();
+            let reaper =
+                super::super::reaper::Reaper::new(Clock::test(None), Some(wake.clone())).unwrap();
+            let registry = Registry::with_reaper(
+                Some(sessions.clone()),
+                model.clone(),
+                true,
+                reaper.clone(),
+                wake.clone(),
+            )
+            .unwrap();
             let (entered, release) = reaper.pause();
             reaper
                 .try_retire(&Arc::new(lh_host::mcp::Servers::new(model.clone())))
@@ -1094,7 +985,6 @@ mod tests {
                 &cfg,
                 &sessions.join("idle"),
                 &sessions,
-                Some(0),
                 None,
                 Clock::test(None),
                 crate::runtime::START,
@@ -1111,14 +1001,6 @@ mod tests {
                 );
                 thread::yield_now();
             }
-            let observed = reaper.observations() + 2;
-            while reaper.observations() < observed {
-                assert!(
-                    guard_clock.now() < end,
-                    "authority stopped checking blocked cleanup"
-                );
-                thread::yield_now();
-            }
             assert!(
                 !join.is_finished(),
                 "normal exit must include cleanup completion"
@@ -1126,18 +1008,11 @@ mod tests {
             assert!(socket_path(tmp.path()).unwrap().exists());
             if let Some(deadline) = timeout {
                 interrupted.store(true, Ordering::Release);
+                wake.poke();
                 while !registry.stopping() {
                     assert!(
                         guard_clock.now() < end,
                         "authority missed interruption while cleanup blocked"
-                    );
-                    thread::yield_now();
-                }
-                let observed = reaper.observations() + 2;
-                while reaper.observations() < observed {
-                    assert!(
-                        guard_clock.now() < end,
-                        "shutdown must keep checking cleanup completion"
                     );
                     thread::yield_now();
                 }
@@ -1147,6 +1022,7 @@ mod tests {
                 );
                 if deadline {
                     lifecycle.advance(SHUTDOWN + Duration::from_millis(1));
+                    wake.poke();
                 } else {
                     release.send(()).unwrap();
                 }
@@ -1213,11 +1089,10 @@ mod tests {
                 .call(Action::Open {
                     path: sessions.join("one").as_os_str().as_bytes().into(),
                     sessions: sessions.as_os_str().as_bytes().into(),
-                    seen: Some(0),
                     name: None
                 })
                 .unwrap(),
-            Reply::Opened { busy: None }
+            Reply::Opened { busy: None, .. }
         ));
         drop(connection);
         let clock = Clock::default();
@@ -1238,7 +1113,6 @@ mod tests {
         let action = Action::Open {
             path: path.clone(),
             sessions: sessions.clone(),
-            seen: Some(0),
             name: None,
         };
         let bytes = json::encode(&action, 4096).unwrap();
@@ -1290,7 +1164,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1300,7 +1173,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1333,7 +1205,6 @@ mod tests {
                         } else {
                             sessions.as_os_str().as_bytes().into()
                         },
-                        seen: Some(0),
                         name: None,
                     })
                     .err()
@@ -1402,7 +1273,6 @@ mod tests {
                 &cfg,
                 &path,
                 &sessions,
-                Some(0),
                 None,
                 Clock::test(None),
                 crate::runtime::START,
@@ -1458,8 +1328,9 @@ mod tests {
                 !client.send_now(first.run).unwrap(),
                 "stale force-send cannot retarget"
             );
-            assert!(
-                !client.stop(first.run).unwrap(),
+            assert_eq!(
+                client.stop(first.run).unwrap(),
+                lh_host::client::Stop::Ended,
                 "stale stop cannot retarget"
             );
             release.send(()).unwrap();
@@ -1502,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retried_answer_reads_the_receipt_it_was_owed_and_a_used_key_is_refused() {
+    fn an_answer_settles_its_question_once_across_views() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(json!([call(
@@ -1532,7 +1403,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1542,7 +1412,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            None,
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1559,58 +1428,23 @@ mod tests {
             assert!(clock.now() < end, "question was not published");
             thread::yield_now();
         };
-        // One command, one key, one answer. The action alone is compared, so a
-        // retry from another connection still finds the receipt it was owed.
-        let answer = || Action::Answer {
-            run: receipt.run,
-            id: question.id,
-            approval: Approval::Deny,
-        };
-        let key = [5u8; KEY];
-        {
-            let mut connection = view.connection().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(
-                matches!(
-                    connection.call_keyed(key, answer()).unwrap(),
-                    Reply::Changed(true)
-                ),
-                "the first answer settles the question"
-            );
-            assert!(
-                matches!(
-                    connection.call_keyed(key, answer()).unwrap(),
-                    Reply::Changed(true)
-                ),
-                "the retry reads the reply it was owed and answers nothing twice"
-            );
-        }
-        {
-            let mut connection = other.connection().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(
-                matches!(
-                    connection.call_keyed(key, answer()).unwrap(),
-                    Reply::Changed(true)
-                ),
-                "receipts belong to the authority, not to one connection"
-            );
-            assert!(
-                matches!(
-                    connection.call_keyed([6u8; KEY], answer()).unwrap(),
-                    Reply::Changed(false)
-                ),
-                "a fresh key executes: the question is already answered"
-            );
-            match connection.call_keyed(key, Action::Stop { run: receipt.run }) {
-                Ok(_) => panic!("one key never answers two different commands"),
-                Err(error) => assert_eq!(error.name(), "RuntimeReceiptConflict"),
-            }
-        }
+        // The first answer settles the question; nothing answers it twice.
+        assert!(
+            view.answer(receipt.run, question.id, Approval::Deny)
+                .unwrap()
+        );
+        assert!(
+            !other
+                .answer(receipt.run, question.id, Approval::Deny)
+                .unwrap(),
+            "the question is already answered"
+        );
         drop(view);
         drop(other);
         let clock = Clock::default();
         let end = clock.now() + HANG;
         while socket_path(tmp.path()).unwrap().exists() {
-            assert!(clock.now() < end, "replayed authority did not exit");
+            assert!(clock.now() < end, "answered authority did not exit");
             thread::yield_now();
         }
         join.join().unwrap().unwrap();
@@ -1647,7 +1481,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1668,7 +1501,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            None,
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1698,7 +1530,10 @@ mod tests {
                 .answer(receipt.run + 1, question.id, Approval::AllowOnce)
                 .unwrap()
         );
-        assert!(!second.stop(receipt.run + 1).unwrap());
+        assert_eq!(
+            second.stop(receipt.run + 1).unwrap(),
+            lh_host::client::Stop::Ended
+        );
         assert!(
             second
                 .answer(receipt.run, question.id, Approval::Deny)
@@ -1781,7 +1616,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1791,7 +1625,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1825,7 +1658,6 @@ mod tests {
             };
             second.poll().unwrap(); // refreshes the Client cache, not the caller's target
             assert_eq!(second.current_run(), Some(accepted.run));
-            let before = second.connection().lock().unwrap().id;
             assert_eq!(
                 second
                     .submit_target(
@@ -1837,11 +1669,6 @@ mod tests {
                     .unwrap_err()
                     .name(),
                 "RuntimeIncarnation"
-            );
-            assert_eq!(
-                second.connection().lock().unwrap().id,
-                before,
-                "incarnation refusal must not send a command"
             );
             assert_eq!(
                 second
@@ -1947,7 +1774,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1957,7 +1783,6 @@ mod tests {
             &cfg,
             &path,
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -1997,7 +1822,7 @@ mod tests {
                 .name(),
             "SessionBusy"
         );
-        assert!(!script.connection().lock().unwrap().claim);
+        assert!(!script.claims());
         assert_eq!(
             watcher
                 .submit("stale idle input", before)
@@ -2012,19 +1837,18 @@ mod tests {
             "refusals must not enqueue input"
         );
         let initial = script.poll().unwrap();
-        assert!(!initial.resync);
         assert!(
             initial.finished.is_empty(),
             "old completions must be fenced out"
         );
         release.send(()).unwrap();
-        let own = loop {
+        let (own, own_end) = loop {
             let mut update = script.poll().unwrap();
             assert!(update.questions.is_empty());
             assert!(update.returned.is_empty());
             if !update.finished.is_empty() {
                 assert_eq!(update.finished.len(), 1);
-                break update.finished.remove(0);
+                break (update.finished.remove(0), update.log_end);
             }
             assert!(clock.now() < end, "scripted root did not finish");
             thread::yield_now();
@@ -2035,8 +1859,8 @@ mod tests {
         assert!(own.done.is_none(), "durable Done comes only from the log");
         let mut tail =
             lh_host::session::follow::Tail::scripted(&path, admission.log_end.unwrap_or(0));
-        let durable = tail.read_through(own.log_end.unwrap()).unwrap().unwrap();
-        assert_eq!(tail.bytes(), own.log_end.unwrap());
+        let durable = tail.read_through(own_end.unwrap()).unwrap().unwrap();
+        assert_eq!(tail.bytes(), own_end.unwrap());
         assert!(durable.records.iter().any(|(_, record)| {
             matches!(record, lh_core::record::Record::Message { message } if message.content.as_deref() == Some("scripted root"))
         }));
@@ -2051,13 +1875,16 @@ mod tests {
         let cancelled = script
             .start_scripted(
                 crate::turn::Task::Prompt("cancelled scripted root".into()),
-                own.log_end,
+                own_end,
                 None,
             )
             .unwrap();
         assert_eq!(arrival.recv_timeout(HANG).unwrap(), 2);
         assert_eq!(watcher.poll().unwrap().busy, Some(cancelled.receipt.run));
-        assert!(watcher.stop(cancelled.receipt.run).unwrap());
+        assert_eq!(
+            watcher.stop(cancelled.receipt.run).unwrap(),
+            lh_host::client::Stop::Stopped
+        );
         release.send(()).unwrap();
         loop {
             let update = script.poll().unwrap();
@@ -2103,7 +1930,6 @@ mod tests {
                 &cfg,
                 &path,
                 &sessions,
-                Some(0),
                 None,
                 Clock::test(None),
                 crate::runtime::START,
@@ -2138,11 +1964,7 @@ mod tests {
                 first.poll().unwrap().returned.is_empty(),
                 "offers are locally deduplicated"
             );
-            assert_eq!(
-                first.connection().lock().unwrap().returned,
-                0,
-                "receive is not application"
-            );
+            assert_eq!(first.returned(), 0, "receive is not application");
             assert_eq!(
                 first
                     .acknowledge(offered.returned[0].sequence + 1)
@@ -2155,7 +1977,6 @@ mod tests {
                 &cfg,
                 &path,
                 &sessions,
-                Some(0),
                 None,
                 Clock::test(None),
                 crate::runtime::START,
@@ -2170,7 +1991,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(!second.connection().lock().unwrap().claim);
+            assert!(!second.claims());
             loop {
                 let update = second.poll().unwrap();
                 assert!(
@@ -2195,7 +2016,6 @@ mod tests {
                 &path,
                 &sessions,
                 None,
-                None,
                 Clock::test(None),
                 crate::runtime::START,
             )
@@ -2219,7 +2039,7 @@ mod tests {
             // Represent actual UI apply/browser write, not a background poll.
             receiver.acknowledge(through).unwrap();
             receiver.acknowledge(through).unwrap(); // frees once
-            assert_eq!(receiver.connection().lock().unwrap().returned, through);
+            assert_eq!(receiver.returned(), through);
             let accepted = if targeted {
                 receiver.submit_target(
                     "after actual delivery",
@@ -2290,7 +2110,6 @@ mod tests {
                     &cfg,
                     &path,
                     &sessions,
-                    Some(0),
                     None,
                     Clock::test(None),
                     crate::runtime::START,
@@ -2304,19 +2123,18 @@ mod tests {
             lh_host::client::WAIT,
         )
         .unwrap();
-        let refusal: serde_json::Value = read(&mut stream, &Clock::default()).unwrap();
+        let refusal: serde_json::Value = read(&mut stream, WAIT).unwrap();
         assert_eq!(
             refusal,
             json!({"status":"refused", "value":"RuntimeClientLimit"})
         );
-        assert!(incoming(&mut stream, &Clock::default()).unwrap().is_none());
+        assert!(incoming(&mut stream, Some(WAIT)).unwrap().is_none());
         // The real client must preserve the static refusal, not retry discovery
         // until it turns into RuntimeStartup or attempt an autostart.
         let error = Client::open(
             &cfg,
             &sessions.join("excess"),
             &sessions,
-            Some(0),
             None,
             Clock::test(None),
             crate::runtime::START,
@@ -2350,7 +2168,7 @@ mod tests {
             transports: AtomicUsize::new(0),
             next_transport: AtomicU64::new(0),
             connections: Mutex::new(BTreeMap::new()),
-            receipts: Mutex::new(Receipts::default()),
+            views: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
             attached: AtomicBool::new(false),
         });
@@ -2386,5 +2204,69 @@ mod tests {
             .attach(sessions.join("s-0"), sessions, "another", None)
             .unwrap();
         assert!(Arc::ptr_eq(&another.session, &views[0].session));
+    }
+    #[test]
+    fn a_watch_waits_on_its_own_connection_while_commands_are_served() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let config_path = tmp.path().join("config.json");
+        lh_testkit::write(
+            &config_path,
+            lh_testkit::config(
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic"}),
+            ),
+        );
+        let mut cfg = Config::load(&config_path, None).unwrap();
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
+        let sessions = tmp.path().join("sessions");
+        file::create_dir(&sessions).unwrap();
+        let path = sessions.join("one");
+        let root = tmp.path().to_owned();
+        let (ready, receive) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
+        receive.recv_timeout(HANG).unwrap();
+        let client = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
+        let (version, status) = client.watch(0, true).unwrap();
+        assert!(status.busy.is_none());
+        let watcher = client.clone();
+        let watch = thread::spawn(move || watcher.watch(version, true));
+        let clock = Clock::default();
+        let started = clock.now();
+        for _ in 0..1000 {
+            assert!(client.status(true).unwrap().busy.is_none());
+        }
+        assert!(clock.since(started) < HANG, "status calls waited");
+        assert!(
+            !watch.is_finished(),
+            "an unchanged session answers no watch"
+        );
+        let receipt = client.submit("hello", Some(0)).unwrap();
+        let (mut since, mut status) = watch.join().unwrap().unwrap();
+        assert!(since > version, "the admission answers the watch");
+        let end = clock.now() + HANG;
+        let ended = loop {
+            if let Some(ended) = status.ended.filter(|_| status.busy.is_none()) {
+                break ended;
+            }
+            assert!(clock.now() < end, "the run did not end");
+            (since, status) = client.watch(since, true).unwrap();
+        };
+        assert_eq!(ended.run, receipt.run);
+        assert_eq!(ended.outcome, Some(Outcome::Completed));
+        drop(client);
+        while socket_path(tmp.path()).unwrap().exists() {
+            assert!(clock.now() < end, "watched authority did not exit");
+            thread::yield_now();
+        }
+        join.join().unwrap().unwrap();
+        assert_eq!(peer.finish().len(), 1);
     }
 }

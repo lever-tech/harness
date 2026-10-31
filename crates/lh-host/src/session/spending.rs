@@ -116,7 +116,7 @@ impl Spending {
                 snapshot.agents.push(Agent {
                     name: node.name.clone(),
                     path: node.path.clone(),
-                    busy: super::busy(&node.path),
+                    busy: super::locked(&node.path),
                 });
             }
             // Release the node borrow before discovery extends the roster.

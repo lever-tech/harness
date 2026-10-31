@@ -15,6 +15,7 @@ use lh_core::{
 use lh_host::{
     auth,
     cancel::{self, Signals},
+    client::Admit,
     clock::Clock,
     config::{self, Config, Paths},
     file,
@@ -618,22 +619,26 @@ fn turn_once(
         &cfg,
         &path,
         &sessions,
-        Some(seen),
         None,
         Clock::from_env(),
         crate::runtime::START,
     )?;
-    let admission =
-        match client.start_scripted(Task::Prompt(prompt), Some(seen), invocation.get("name")) {
-            Ok(admission) => {
-                *may_run = true;
-                admission
-            }
-            Err(error) => {
-                *may_run = error.class() == Class::Uncertain;
-                return Err(error);
-            }
-        };
+    let admission = match client.admit(Admit {
+        task: Task::Prompt(prompt),
+        seen: Some(seen),
+        expected: None,
+        scripted: true,
+        name: invocation.get("name").map(str::to_owned),
+    }) {
+        Ok(admission) => {
+            *may_run = true;
+            admission
+        }
+        Err(error) => {
+            *may_run = error.class() == Class::Uncertain;
+            return Err(error);
+        }
+    };
     let (failure, own_returned) = follow_scripted(&client, &path, &admission, &mut emit)?;
     if let Some(record) = failure_done(&failure) {
         emit(Event::Record(record))?;
@@ -712,8 +717,9 @@ fn follow_scripted(
                 own_returned = Some(returned.sequence);
             }
         }
+        // This connection's own run end: no later run of another view hides it.
         let finished = status
-            .failure
+            .ended
             .clone()
             .filter(|failure| failure.run == run && status.busy != Some(run));
         // What a turn reports comes from its live file, at the log length each
@@ -771,7 +777,7 @@ fn follow_scripted(
         let end = clock.now() + Duration::from_secs(5);
         while clock.now() < end {
             match client.status(false) {
-                Ok(status) if status.failure.as_ref().is_some_and(|end| end.run == run) => break,
+                Ok(status) if status.ended.as_ref().is_some_and(|end| end.run == run) => break,
                 Ok(_) => clock.sleep(&waiting, Duration::from_millis(16))?,
                 Err(_) => break,
             }
@@ -963,7 +969,6 @@ fn applied(cfg: Config, session: &Path, invocation: &Invocation<'_>) -> Result<C
             &cfg,
             session,
             &sessions,
-            None,
             None,
             Clock::from_env(),
             crate::runtime::START,

@@ -22,6 +22,7 @@ use lh_core::{
 };
 use lh_host::{
     cancel,
+    client::Stop,
     clock::Clock,
     config::{Config, Paths},
     error::PathLabel,
@@ -672,13 +673,16 @@ impl<'a> Ui<'a> {
         }
     }
     fn cancel(&mut self) {
-        match self.worker.as_ref().and_then(Worker::stop) {
-            Some(true) => {
+        match self.worker.as_ref().map(Worker::stop) {
+            Some(Ok(Some(Stop::Stopped))) => {
                 self.state.model_stopped();
                 self.state.activity = Some("cancelling");
             }
-            Some(false) => self.state.note("that turn ended before this stop"),
-            None => self.state.cancel_refused(),
+            Some(Ok(Some(Stop::AlreadyStopping))) => self.state.note("still stopping"),
+            Some(Ok(Some(Stop::Ended))) => self.state.note("that turn ended before this stop"),
+            // A broken connection says nothing about the turn: show it.
+            Some(Err(error)) => self.state.fail(&error),
+            Some(Ok(None)) | None => self.state.cancel_refused(),
         }
         // The explicit stop cancels execution; closing a view alone does not.
         self.state.answered();
@@ -1166,7 +1170,7 @@ impl<'a> Ui<'a> {
     /// A turn another view started, whose writer died: no `Done` comes, so
     /// the log's own lock says it ended. True if that changed anything.
     fn released(&mut self) -> bool {
-        if self.state.following && !session::busy(&self.path) {
+        if self.state.following && !session::locked(&self.path) {
             self.state.unfollowed();
             return true;
         }
@@ -1505,7 +1509,7 @@ impl<'a> Ui<'a> {
     /// a session with no log has nothing to hide, and one outside the sessions
     /// root is the user's own directory, which lh leaves alone.
     fn remove(&mut self, confirmed: bool) -> Result<()> {
-        if session::busy(&self.path) {
+        if session::locked(&self.path) {
             return Err(Error::new("Busy"));
         }
         if !self.path.exists() {

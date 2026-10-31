@@ -495,8 +495,10 @@ fn follow_with(path: &Path, limit: Option<usize>, flag: &Flag) -> Result<(Histor
 pub fn unstarted(path: &Path) -> bool {
     std::fs::metadata(path.join(LOG)).is_ok_and(|meta| meta.len() == 0)
 }
-/// Whether a turn holds the session at `path`, in this process or another.
-pub fn busy(path: &Path) -> bool {
+/// Whether some writer holds the log's lock right now, in this process or
+/// another. A view's own runtime says whether its work still runs (its
+/// status' `busy`); this is only for a writer outside it, and for listing.
+pub fn locked(path: &Path) -> bool {
     let Ok(log) = reader(path) else {
         return false;
     };

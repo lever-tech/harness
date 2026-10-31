@@ -1,10 +1,18 @@
 //! Cooperative cancellation while the process owns work. Prompts use OS defaults.
 use lh_core::error::{Error, Result};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 pub type Flag = AtomicBool;
 pub static CANCELLED: Flag = Flag::new(false);
 static RECEIVED: AtomicU8 = AtomicU8::new(0);
+/// The wake pipe a caught signal pokes, or -1.
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+/// A caught signal also pokes this wake pipe (`clock::Wake::fd`), so a loop
+/// sleeping until its next due moment sees it at once.
+pub fn wake_on_signal(fd: std::os::fd::RawFd) {
+    WAKE.store(fd, Ordering::Release);
+}
 
 pub fn check(flag: &Flag) -> Result<()> {
     if flag.load(Ordering::Relaxed) {
@@ -57,6 +65,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
         Ordering::Release,
     );
     CANCELLED.store(true, Ordering::Release);
+    crate::clock::poke(WAKE.load(Ordering::Acquire));
 }
 /// A one-shot caller can request cancellation on INT/TERM, but a HUP alone
 /// means its terminal disappeared. Remember both if signals interleave.

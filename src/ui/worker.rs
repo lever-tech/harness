@@ -13,7 +13,7 @@ use crate::{
 use lh_core::authority::Question;
 use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
-use lh_host::client::Client;
+use lh_host::client::{Admit, Client, Stop};
 use lh_host::{cancel::Flag, clock::Clock, config::Config, file, session};
 use std::{
     collections::BTreeMap,
@@ -90,7 +90,6 @@ impl Worker {
             cfg,
             path,
             sessions,
-            seen,
             name,
             clock.clone(),
             crate::runtime::START,
@@ -143,15 +142,6 @@ impl Worker {
                     };
                     let (status, through) = match read {
                         Ok(read) => read,
-                        Err(error) if error.name() == Error::RUNTIME_QUESTION_LIMIT => {
-                            // A mixed parent/child snapshot can race question
-                            // replacement. Retry only this read, retaining the
-                            // current questions and connection, never actions.
-                            if polling.sleep(&stop, Duration::from_millis(16)).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
                         Err(error) => {
                             let _ = sender.send(Message::Failed(error));
                             break;
@@ -259,7 +249,15 @@ impl Worker {
     pub(super) fn submit(&mut self, cfg: &Config, text: &str, seen: Option<u64>) -> Result<bool> {
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
         client.configure(cfg)?;
-        let receipt = client.submit_target(text, seen, &client.incarnation, self.observed)?;
+        let receipt = client
+            .admit(Admit {
+                task: Task::Prompt(text.into()),
+                seen,
+                expected: self.observed,
+                scripted: false,
+                name: None,
+            })?
+            .receipt;
         self.admitted.store(receipt.id, Ordering::Relaxed);
         if receipt.queued {
             self.queued
@@ -294,6 +292,7 @@ impl Worker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settle(base, now, effort)
+            .map(|_| ())
     }
     pub(super) fn start(&mut self, cfg: &Config, task: Task, seen: Option<u64>) -> Result<()> {
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,7 +300,15 @@ impl Worker {
         if client.current_run() != self.observed {
             return Err(Error::new("RuntimeChanged"));
         }
-        let receipt = client.start(task, seen)?;
+        let receipt = client
+            .admit(Admit {
+                task,
+                seen,
+                expected: self.observed,
+                scripted: false,
+                name: None,
+            })?
+            .receipt;
         self.admitted.store(receipt.id, Ordering::Relaxed);
         self.observed = Some(receipt.run);
         self.running.store(receipt.run, Ordering::Relaxed);
@@ -380,15 +387,18 @@ impl Worker {
     }
     /// Ask the authority to cancel the run this view saw. None when this view
     /// saw no run: another lh process then owns the turn it follows, and only
-    /// that process's runtime can cancel it.
-    pub(super) fn stop(&self) -> Option<bool> {
-        let run = self.run()?;
+    /// that process's runtime can cancel it. A transport error is the
+    /// caller's to show: it says nothing about whether the turn ended.
+    pub(super) fn stop(&self) -> Result<Option<Stop>> {
+        let Some(run) = self.run() else {
+            return Ok(None);
+        };
         let client = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        let accepted = client.stop(run).unwrap_or(false);
-        if accepted {
+        let stop = client.stop(run)?;
+        if stop == Stop::Stopped {
             self.cancelled.store(true, Ordering::Relaxed);
         }
-        Some(accepted)
+        Ok(Some(stop))
     }
     pub(super) fn stopped(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
@@ -744,6 +754,7 @@ mod tests {
             questions,
             returned: Vec::new(),
             failure: None,
+            ended: None,
             warnings: Vec::new(),
             log_failed: false,
         }
@@ -986,7 +997,6 @@ mod tests {
             &session,
             &sessions,
             None,
-            None,
             clock,
             crate::runtime::START,
         )
@@ -1052,7 +1062,11 @@ mod tests {
             Some(first),
             "transport progress is not display authority"
         );
-        worker.stop();
+        assert_eq!(
+            worker.stop().unwrap(),
+            Some(Stop::Ended),
+            "the stale run ended before this stop"
+        );
         assert!(
             !worker.stopped(),
             "a refused stale cancel is not cancellation of the new run"
@@ -1083,7 +1097,7 @@ mod tests {
             "a new observed run can show its own approvals"
         );
         assert_eq!(worker.run(), Some(successor.run));
-        worker.stop();
+        assert_eq!(worker.stop().unwrap(), Some(Stop::Stopped));
         loop {
             while worker.next().is_ok() {}
             if other.poll().unwrap().busy.is_none() {

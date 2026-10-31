@@ -123,11 +123,15 @@ pub struct ChildStart {
 }
 /// One admitted child session interval, through its next idle boundary,
 /// including input accepted while busy and any normal follow-up runs.
+/// What a stop tells.
+type Notify = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 pub struct Work {
     pub flag: Arc<Flag>,
     outcome: Arc<Mutex<Option<Result<Outcome>>>>,
     delivered: Arc<AtomicU64>,
+    /// Told on stop, so the owner acts on it without polling the flag.
+    notify: Arc<Mutex<Option<Notify>>>,
 }
 impl Work {
     pub(crate) fn new() -> Self {
@@ -135,7 +139,12 @@ impl Work {
             flag: Arc::new(Flag::new(false)),
             outcome: Arc::new(Mutex::new(None)),
             delivered: Arc::new(AtomicU64::new(0)),
+            notify: Arc::new(Mutex::new(None)),
         }
+    }
+    /// What a stop tells, besides setting the flag.
+    pub(crate) fn on_stop(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        *self.notify.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify);
     }
     pub fn outcome(&self) -> Option<Result<Outcome>> {
         self.outcome
@@ -148,6 +157,14 @@ impl Work {
     }
     pub fn stop(&self) {
         self.flag.store(true, Ordering::Release);
+        let notify = self
+            .notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(notify) = notify {
+            notify();
+        }
     }
     pub(crate) fn finish(&self, result: Result<Outcome>) {
         let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
@@ -1399,7 +1416,7 @@ mod tests {
         let path = tmp.join("session");
         lh_host::session::fault::plant(&path, kind);
         let servers = Servers::new(clock.clone());
-        let lane = crate::warming::Lane::new(clock.clone());
+        let lane = crate::warming::Lane::new(clock.clone(), Arc::new(|| {}));
         let bill = lane.clone();
         let warm = crate::record::Warm {
             at_ms: clock.wall_ms(),
