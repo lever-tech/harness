@@ -146,6 +146,8 @@ pub(crate) const DIAGNOSTIC_LIMIT: usize = 16 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Status {
     pub incarnation: String,
+    /// Ephemeral cache refresh state, including the latest policy decision.
+    pub warming: lh_core::warming::Status,
     pub busy: Option<u64>,
     pub seen: Option<u64>,
     pub queued: Vec<Receipt>,

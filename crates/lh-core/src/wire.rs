@@ -14,7 +14,7 @@ use crate::{
     live::Chunk,
     media::Media,
     policy::{Action, Approval},
-    record::{Attempt, McpRecord, Outcome, PolicyRecord, Record, Settings},
+    record::{Attempt, McpRecord, Outcome, PolicyRecord, Record, Settings, Warm},
     usage::{Speed, Usage},
 };
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,7 @@ impl Effort {
 /// | `Settings` | name, profile, effort |
 /// | `Started` | when the turn began |
 /// | `Attempt` | the counts, the speeds, the retry, the unsent replies |
+/// | `Warm` | time, phase, source boundary, redacted exchange metadata |
 /// | `Done` | outcome, error name, one-line detail, timings |
 /// | `Child` | the child's name |
 ///
@@ -209,6 +210,7 @@ pub enum Recorded {
         at_ms: u64,
     },
     Attempt(RecordedAttempt),
+    Warm(Warm),
     /// An `agent` call sends the child `name`, which is the child's identity.
     Child {
         name: String,
@@ -230,6 +232,13 @@ impl Recorded {
             Record::Settings(settings) => Self::Settings(settings.into()),
             Record::Started { at_ms } => Self::Started { at_ms: *at_ms },
             Record::Attempt(attempt) => Self::Attempt(attempt.into()),
+            Record::Warm(warm) => {
+                let mut warm = warm.clone();
+                warm.exchange.detail = None;
+                warm.exchange.at = None;
+                warm.exchange.body_sha256.clear();
+                Self::Warm(warm)
+            }
             // The profile a child keeps is in the child's own log.
             Record::Child { name, .. } => Self::Child { name: name.clone() },
             // The record above is a `Done`, which `Done::of_record` takes.
@@ -760,13 +769,19 @@ mod recorded_tests {
                 ms: 99,
                 at_ms: Some(1000),
             },
+            Record::Warm(Warm {
+                at_ms: 1001,
+                phase: crate::warming::Phase::Idle,
+                source: 99,
+                exchange: attempt(),
+            }),
         ]
     }
 
     #[test]
     fn every_record_has_a_wire_form_or_stays_in_the_authority() {
         let mapped: Vec<Option<Recorded>> = records().iter().map(Recorded::from_record).collect();
-        assert_eq!(mapped.len(), 10);
+        assert_eq!(mapped.len(), 11);
         assert!(matches!(mapped[0], Some(Recorded::Message { .. })));
         assert!(matches!(mapped[1], Some(Recorded::Policy(_))));
         assert!(matches!(mapped[2], Some(Recorded::Edit { rewound: 2 })));
@@ -780,9 +795,10 @@ mod recorded_tests {
         assert!(mapped[7].is_none(), "the trace names the build and origin");
         assert!(matches!(mapped[8], Some(Recorded::Child { .. })));
         assert!(matches!(mapped[9], Some(Recorded::Done(_))));
+        assert!(matches!(mapped[10], Some(Recorded::Warm(_))));
         assert_eq!(
             mapped.iter().filter(|recorded| recorded.is_some()).count(),
-            8
+            9
         );
     }
 
@@ -814,6 +830,28 @@ mod recorded_tests {
         assert!(events.contains("\"at\":1"));
         assert!(!events.contains(SECRET));
         assert!(!events.contains("provider_state"));
+    }
+
+    #[test]
+    fn warming_redacts_exchange_secrets_and_round_trips_its_accounting() {
+        let record = Record::Warm(Warm {
+            at_ms: 1001,
+            phase: crate::warming::Phase::Streaming,
+            source: 99,
+            exchange: attempt(),
+        });
+        let value = serde_json::to_value(Recorded::from_record(&record).unwrap()).unwrap();
+        let exchange = &value["exchange"];
+        assert!(exchange.get("detail").is_none());
+        assert!(exchange.get("at").is_none());
+        assert!(exchange.get("body_sha256").is_none());
+        let Recorded::Warm(warm) = serde_json::from_value(value).unwrap() else {
+            panic!("expected warm record");
+        };
+        assert_eq!(warm.at_ms, 1001);
+        assert_eq!(warm.source, 99);
+        assert_eq!(warm.exchange.usage, Some(usage()));
+        assert_eq!(warm.exchange.cost_usd_estimate, Some(0.5));
     }
 
     #[test]

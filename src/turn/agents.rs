@@ -810,6 +810,7 @@ mod tests {
                     Ok(())
                 };
                 let mut sink = Sink {
+                    warming: None,
                     origin: None,
                     spawn: host.spawn(),
                     live: None,
@@ -909,6 +910,7 @@ mod tests {
         let flag = Flag::new(false);
         let mut emit = |_| Ok(());
         let mut sink = super::super::Sink {
+            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             live: None,

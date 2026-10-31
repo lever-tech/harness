@@ -16,6 +16,7 @@ use crate::{
     wire::{CacheTtl, Effort, Native, Wire},
     yaml,
 };
+use lh_core::warming;
 use lh_fields::Fields;
 use serde::{
     Deserialize, Serialize,
@@ -184,6 +185,10 @@ pub struct Layer {
     /// to the file that names it. One level: an included file cannot include.
     /// A setting an included file makes can be overridden, never removed.
     pub include: Option<Vec<PathBuf>>,
+    /// Keep prompt caches warm when worthwhile: `streaming` during a turn,
+    /// `idle` also between turns, or `off`. Default `streaming`; requests cost
+    /// money. The file's own; see Cache warming below.
+    pub cache_warming: Option<warming::Mode>,
     /// Left out of what lh lists and picks on its own; naming it still works.
     pub hidden: Option<bool>,
     /// A URL: where requests go, required. Plain http is refused to any host
@@ -204,6 +209,9 @@ pub struct Layer {
     /// How long Claude keeps the cached prompt; default `1h`. Only on
     /// `anthropic_messages`, and refused on any other wire.
     pub cache_ttl: Option<CacheTtl>,
+    /// Known prompt-cache lifetimes in seconds, not request parameters. An
+    /// omitted tier is unknown; see Cache warming below.
+    pub prompt_cache: Option<PromptCache>,
     /// The effort sent to the provider; `default` leaves the parameter out.
     /// Claude takes no `none` or `minimal`.
     pub reasoning_effort: Option<Effort>,
@@ -327,6 +335,7 @@ takes! {
     BTreeMap<ServerName, McpServer> => "NAME to a server",
     Colors => "a [color block](#colors)",
     Cost => "a [cost block](#cost)",
+    PromptCache => "a map of `short` and `long`, each 1 to 86400 seconds",
     Policy => "a map of `shell`, `mcp`, `agent` to [rules](#policy)",
     ToolDescriptions => "a map of `shell`, `mcp`, `agent` to FILE",
     Argv => "[PROGRAM, ARG...]",
@@ -352,6 +361,11 @@ impl Accepts for Wire {
 impl Accepts for Effort {
     fn accepts() -> String {
         either(&spelled(&Effort::ALL))
+    }
+}
+impl Accepts for warming::Mode {
+    fn accepts() -> String {
+        either(&spelled(&warming::Mode::ALL))
     }
 }
 impl Accepts for CacheTtl {
@@ -469,10 +483,11 @@ fn reference_man() -> String {
 }
 
 /// Fields only the file itself may set, never a profile.
-const FILE_ONLY: [&str; 6] = [
+const FILE_ONLY: [&str; 7] = [
     "default",
     "profiles",
     "include",
+    "cache_warming",
     "mcp_servers",
     "keys",
     "commands",
@@ -505,6 +520,16 @@ pub struct ToolDescriptions {
     pub agent: Option<PathBuf>,
 }
 
+/// Known lifetimes of a provider's prompt cache, in seconds. Missing tiers
+/// stay unknown, even when a built-in provider default would otherwise apply.
+/// This metadata never becomes an outgoing request parameter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptCache {
+    pub short: Option<Int<1, 86400>>,
+    pub long: Option<Int<1, 86400>>,
+}
+
 /// Provider and model fields of the selected profile, merged.
 #[derive(Clone)]
 pub struct Profile {
@@ -514,6 +539,7 @@ pub struct Profile {
     pub api_key_command: Option<String>,
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     pub cache_ttl: Option<CacheTtl>,
+    pub prompt_cache: Option<PromptCache>,
     pub reasoning_effort: Option<Effort>,
     pub reasoning_efforts: Option<Vec<Effort>>,
     pub cost: Option<Cost>,
@@ -533,6 +559,7 @@ pub struct Profile {
 #[derive(Clone)]
 pub struct File {
     pub default: Option<String>,
+    pub cache_warming: warming::Mode,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
     pub compact: Option<Vec<PathBuf>>,
@@ -565,6 +592,7 @@ impl File {
     fn take(layer: &mut Layer) -> Result<Self> {
         Ok(Self {
             default: layer.default.take(),
+            cache_warming: need(layer.cache_warming, "cache_warming")?,
             rules: layer.rules.take(),
             compact: layer.compact.take(),
             resume: layer.resume.take(),
@@ -710,6 +738,7 @@ impl Profile {
             api_key_command: layer.api_key_command.take(),
             max_tokens,
             cache_ttl: layer.cache_ttl,
+            prompt_cache: layer.prompt_cache.take(),
             reasoning_effort: layer.reasoning_effort,
             reasoning_efforts: layer.reasoning_efforts.take(),
             cost: layer.cost,
@@ -742,6 +771,25 @@ impl Profile {
     pub fn effective_cache_ttl(&self) -> Option<CacheTtl> {
         (self.wire == Wire::AnthropicMessages).then(|| self.cache_ttl.unwrap_or_default())
     }
+    /// The lifetime of the recorded frame's prompt cache. Explicit metadata
+    /// applies only to the profile's model and never fills an omitted tier.
+    /// Built-in defaults use the recorded endpoint, wire, and TTL, so editing
+    /// this profile cannot reinterpret an earlier frame's cache parameters.
+    pub fn prompt_cache_lifetime(&self, frame: &lh_core::record::Frame) -> Option<u32> {
+        let long = frame.cache_ttl == Some(CacheTtl::OneHour);
+        if let Some(cache) = self.prompt_cache {
+            if frame.model != self.model {
+                return None;
+            }
+            return (if long { cache.long } else { cache.short }).map(|n| n.0);
+        }
+        let url = endpoint_url(&frame.endpoint).ok()?;
+        (frame.wire == Wire::AnthropicMessages
+            && url.scheme == "https"
+            && url.host == "api.anthropic.com"
+            && url.port == 443)
+            .then_some(if long { 3600 } else { 300 })
+    }
     /// Fields the wire needs or refuses: Claude needs `max_tokens` and takes
     /// no `none` or `minimal` effort; only Claude takes `cache_ttl`.
     fn validate_wire(&self) -> Result<()> {
@@ -771,6 +819,11 @@ impl Profile {
         }
         if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort)) {
             return invalid("reasoning_efforts");
+        }
+        if !self.prompt_cache.is_none_or(|cache| {
+            cache.short.is_none_or(Int::valid) && cache.long.is_none_or(Int::valid)
+        }) {
+            return invalid("prompt_cache");
         }
         if !self.cost.is_none_or(|cost| cost.valid()) {
             return invalid("cost");
@@ -1170,7 +1223,7 @@ impl Config {
                 }
             }
             if found.is_none()
-                && !FILE_ONLY.contains(&name)
+                && (!FILE_ONLY.contains(&name) || name == "cache_warming")
                 && let Some(value) = default.get(name).filter(|value| !value.is_null())
             {
                 found = Some((value, "default".to_owned()));
@@ -1683,6 +1736,9 @@ mod tests {
             if field == "default" {
                 file["profiles"]["a"][field] = json!("a");
             }
+            if field == "cache_warming" {
+                file["profiles"]["a"][field] = json!("streaming");
+            }
             if field == "include" {
                 file["profiles"]["a"][field] = json!([]);
             }
@@ -2127,6 +2183,310 @@ mod tests {
                 .effective_cache_ttl(),
             None
         );
+    }
+
+    #[test]
+    fn cache_warming_defaults_to_streaming_and_only_accepts_native_global_modes() {
+        assert_eq!(warming::Mode::default(), warming::Mode::Streaming);
+        assert_eq!(builtin().cache_warming, Some(warming::Mode::Streaming));
+        assert_eq!(
+            config(profile(json!({}))).unwrap().file.cache_warming,
+            warming::Mode::Streaming
+        );
+        for mode in warming::Mode::ALL {
+            let mut file = profile(json!({}));
+            file["cache_warming"] = json!(mode);
+            assert_eq!(config(file).unwrap().file.cache_warming, mode);
+            let error = config(profile(json!({"cache_warming": mode})))
+                .err()
+                .unwrap();
+            assert_eq!(error.name(), "InvalidConfig");
+            assert!(error.report(false).contains("cache_warming"), "{error}");
+        }
+        for mode in [
+            json!("Streaming"),
+            json!("on"),
+            json!(true),
+            json!(0),
+            json!({}),
+        ] {
+            let mut file = profile(json!({}));
+            file["cache_warming"] = mode;
+            assert_eq!(error(file), "InvalidYaml");
+        }
+        let mut file = profile(json!({}));
+        file["cacheWarming"] = json!("idle");
+        assert_eq!(error(file), "InvalidYaml");
+        let cfg = from_source(
+            Path::new("/tmp/config.yaml"),
+            Some("openrouter"),
+            DEFAULT.into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.file.cache_warming, warming::Mode::Streaming);
+        assert_eq!(cfg.profile.prompt_cache.unwrap().short, Some(Int(3600)));
+    }
+
+    #[test]
+    fn cache_warming_file_reads_and_show_report_the_global_default_and_overrides() {
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path().join("config.yaml");
+        for mode in [None, Some(warming::Mode::Off), Some(warming::Mode::Idle)] {
+            let mut file = profile(json!({}));
+            if let Some(mode) = mode {
+                file["cache_warming"] = json!(mode);
+            }
+            std::fs::write(&path, file.to_string()).unwrap();
+            let expected = mode.unwrap_or_default();
+            assert_eq!(Config::file(&path).unwrap().cache_warming, expected);
+            let source = if mode.is_some() { "file" } else { "default" };
+            let line = format!("  \"cache_warming\": {}, // {source}\n", json!(expected));
+            let shown = Config::show(&path, None).unwrap();
+            assert!(shown.contains(&line), "{line}{shown}");
+        }
+    }
+
+    #[test]
+    fn prompt_cache_metadata_rejects_unknown_fields_and_out_of_range_seconds() {
+        for tier in ["short", "long"] {
+            for seconds in [1, 86400] {
+                let mut cache = json!({});
+                cache[tier] = json!(seconds);
+                let cfg = config(profile(json!({"prompt_cache": cache}))).unwrap();
+                let cache = cfg.profile.prompt_cache.unwrap();
+                assert_eq!(
+                    if tier == "short" {
+                        cache.short
+                    } else {
+                        cache.long
+                    },
+                    Some(Int(seconds))
+                );
+            }
+            for bad in [
+                json!(0),
+                json!(86401),
+                json!(-1),
+                json!(1.5),
+                json!("300"),
+                json!(true),
+            ] {
+                let mut cache = json!({});
+                cache[tier] = bad;
+                assert_eq!(
+                    error(profile(json!({"prompt_cache": cache}))),
+                    "InvalidYaml"
+                );
+            }
+        }
+        for cache in [
+            json!({"ttl": 300}),
+            json!({"Short": 300}),
+            json!([]),
+            json!(300),
+        ] {
+            assert_eq!(
+                error(profile(json!({"prompt_cache": cache}))),
+                "InvalidYaml"
+            );
+        }
+        let mut cfg = config(profile(json!({"prompt_cache": {"short": 300}}))).unwrap();
+        cfg.profile.prompt_cache.as_mut().unwrap().short = Some(Int(0));
+        let error = cfg.validate().unwrap_err();
+        assert_eq!(error.name(), "InvalidConfig");
+        assert!(error.report(false).contains("prompt_cache"), "{error}");
+    }
+
+    #[test]
+    fn prompt_cache_is_both_scoped_and_replaced_as_a_whole() {
+        let mut file = profile(json!({}));
+        file["prompt_cache"] = json!({"short": 300, "long": 3600});
+        let cfg = config(file.clone()).unwrap();
+        assert_eq!(
+            cfg.profile.prompt_cache,
+            Some(PromptCache {
+                short: Some(Int(300)),
+                long: Some(Int(3600)),
+            })
+        );
+        file["profiles"]["a"]["prompt_cache"] = json!({"short": 900});
+        let cfg = config(file.clone()).unwrap();
+        assert_eq!(
+            cfg.profile.prompt_cache,
+            Some(PromptCache {
+                short: Some(Int(900)),
+                long: None,
+            })
+        );
+        file["profiles"]["a"]["prompt_cache"] = json!({});
+        assert_eq!(
+            config(file).unwrap().profile.prompt_cache,
+            Some(PromptCache::default())
+        );
+        assert_eq!(
+            config(profile(json!({}))).unwrap().profile.prompt_cache,
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_cache_metadata_selects_only_the_recorded_tier_on_every_wire() {
+        for wire in Wire::ALL {
+            for (cache, short, long) in [
+                (json!({"short": 900, "long": 7200}), Some(900), Some(7200)),
+                (json!({"short": 900}), Some(900), None),
+                (json!({"long": 7200}), None, Some(7200)),
+                (json!({}), None, None),
+            ] {
+                let cfg = config(profile(json!({
+                    "endpoint": "https://api.anthropic.com/v1/messages",
+                    "wire": wire,
+                    "max_tokens": 10,
+                    "prompt_cache": cache,
+                })))
+                .unwrap();
+                let mut frame = crate::turn::frame(&cfg, &[]);
+                for (ttl, expected) in [
+                    (None, short),
+                    (Some(CacheTtl::FiveMinutes), short),
+                    (Some(CacheTtl::OneHour), long),
+                ] {
+                    frame.cache_ttl = ttl;
+                    let before = frame.clone();
+                    assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), expected);
+                    assert_eq!(frame, before);
+                }
+                frame.model = "another-model".into();
+                assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), None);
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_cache_lifetimes_follow_the_frame_not_profile_edits() {
+        let mut cfg = config(profile(claude(json!({
+            "endpoint": "https://api.anthropic.com/v1/messages",
+        }))))
+        .unwrap();
+        let mut frame = crate::turn::frame(&cfg, &[]);
+        assert_eq!(frame.cache_ttl, Some(CacheTtl::OneHour));
+        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(3600));
+        cfg.profile.endpoint = "https://gateway.invalid/messages".into();
+        cfg.profile.wire = Wire::ChatCompletions;
+        cfg.profile.model = "a-new-model".into();
+        cfg.profile.cache_ttl = Some(CacheTtl::FiveMinutes);
+        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(3600));
+        frame.cache_ttl = Some(CacheTtl::FiveMinutes);
+        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(300));
+        frame.cache_ttl = None;
+        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(300));
+        cfg.profile.prompt_cache = Some(PromptCache {
+            short: Some(Int(42)),
+            long: None,
+        });
+        // An explicit block for a different model suppresses all fallback.
+        assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), None);
+    }
+
+    #[test]
+    fn built_in_cache_lifetimes_require_direct_https_anthropic_messages() {
+        let cfg = config(profile(claude(json!({})))).unwrap();
+        let mut frame = crate::turn::frame(&cfg, &[]);
+        for endpoint in [
+            "https://api.anthropic.com/v1/messages",
+            "https://api.anthropic.com:443/v1/messages",
+            "https://API.ANTHROPIC.COM/v1/messages",
+        ] {
+            frame.endpoint = endpoint.into();
+            assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(3600));
+        }
+        for endpoint in [
+            "http://api.anthropic.com/v1/messages",
+            "https://api.anthropic.com:8443/v1/messages",
+            "https://api.us.anthropic.com/v1/messages",
+            "https://api.anthropic.com.gateway.invalid/v1/messages",
+            "https://api.anthropic.com./v1/messages",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "https://api.anthropic.com@proxy.invalid/v1/messages",
+            "https://api.anthropic.com/v1/messages?route=other",
+            "https://api.anthropic.com/v1/messages#other",
+            "not-a-url",
+        ] {
+            frame.endpoint = endpoint.into();
+            assert_eq!(
+                cfg.profile.prompt_cache_lifetime(&frame),
+                None,
+                "{endpoint}"
+            );
+        }
+        frame.endpoint = "https://api.anthropic.com/v1/messages".into();
+        for wire in Wire::ALL {
+            frame.wire = wire;
+            let expected = (wire == Wire::AnthropicMessages).then_some(3600);
+            assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), expected);
+        }
+    }
+
+    #[test]
+    fn warming_config_and_metadata_never_change_generated_frames_or_history() {
+        use crate::conversation::{Message, Role};
+        let messages = vec![Message::text(Role::User, "unchanged history".into())];
+        let before = messages.clone();
+        for wire in Wire::ALL {
+            let mut cfg = config(profile(json!({
+                "wire": wire,
+                "max_tokens": 10,
+                "extra_body": {"provider_option": "unchanged"},
+            })))
+            .unwrap();
+            let frame = crate::turn::frame(&cfg, &messages);
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            cfg.file.cache_warming = warming::Mode::Idle;
+            cfg.profile.prompt_cache = Some(PromptCache {
+                short: Some(Int(900)),
+                long: Some(Int(7200)),
+            });
+            let expected = if wire == Wire::AnthropicMessages {
+                7200
+            } else {
+                900
+            };
+            assert_eq!(cfg.profile.prompt_cache_lifetime(&frame), Some(expected));
+            assert_eq!(crate::turn::frame(&cfg, &messages), frame);
+            assert_eq!(serde_json::to_vec(&frame).unwrap(), bytes);
+            assert_eq!(messages, before);
+            let fields = serde_json::to_value(&frame).unwrap();
+            assert!(fields.get("prompt_cache").is_none());
+            assert!(fields.get("cache_warming").is_none());
+            assert_eq!(
+                fields["extra_body"],
+                json!({"provider_option": "unchanged"})
+            );
+        }
+    }
+
+    #[test]
+    fn warming_fields_and_native_values_reach_the_generated_manual() {
+        assert_eq!(warming::Mode::accepts(), "`off` or `streaming` or `idle`");
+        assert_eq!(scope("cache_warming"), "file");
+        assert_eq!(scope("prompt_cache"), "both");
+        let manual = manual();
+        assert!(manual.contains("| `cache_warming` | `off` or `streaming` or `idle` | file |"));
+        assert!(manual.contains(
+            "| `prompt_cache` | a map of `short` and `long`, each 1 to 86400 seconds | both |"
+        ));
+        assert!(manual.contains("## Cache warming"));
+        let layer = Layer::default();
+        assert!(!layer.sets("cache_warming"));
+        assert!(!layer.sets("prompt_cache"));
+        let layer = Layer {
+            cache_warming: Some(warming::Mode::Idle),
+            prompt_cache: Some(PromptCache::default()),
+            ..layer
+        };
+        assert!(layer.sets("cache_warming"));
+        assert!(layer.sets("prompt_cache"));
     }
 
     #[test]
@@ -3108,6 +3468,7 @@ profiles:
                 .into_iter()
                 .map(|ttl| name(json!(ttl))),
         );
+        values.extend((warming::Mode::ALL.iter()).map(|mode| name(json!(mode))));
         values.extend((crate::media::KINDS.iter()).map(|kind| name(json!(kind))));
         values.extend((crate::keys::NAMES.iter()).map(|(action, _)| (*action).to_owned()));
         for value in values {

@@ -39,6 +39,7 @@ pub(super) enum Message {
     Observed(Option<u64>, u64),
     Finished(runtime::Failure),
     Spending(session::Snapshot),
+    Warming(lh_core::warming::Status),
     Failed(Error),
 }
 pub(super) struct Worker {
@@ -273,6 +274,7 @@ impl Worker {
                 }
             }
             Ok(Message::Resolved(run, id)) => state.resolved(run, id, self.clock.now()),
+            Ok(Message::Warming(warming)) => state.warming = warming,
             Ok(message) => {
                 self.held = Some(message);
                 return false;
@@ -394,6 +396,7 @@ struct Files {
     ended: Option<u64>,
     /// The busy state and admission this view was last told of.
     observed: Option<(Option<u64>, u64)>,
+    warming: Option<lh_core::warming::Status>,
     /// The log length a failed read was last reported at: a log that stays
     /// unreadable is announced once, not on every tick.
     trouble: Option<u64>,
@@ -410,6 +413,7 @@ impl Files {
             pending: None,
             ended: None,
             observed: None,
+            warming: None,
             trouble: None,
             joined: false,
         }
@@ -512,6 +516,10 @@ impl Files {
         if self.pending.as_ref() != Some(&current) {
             post(sender, Message::Pending(current.0.clone(), through))?;
             self.pending = Some(current);
+        }
+        if self.warming.as_ref() != Some(&status.warming) {
+            post(sender, Message::Warming(status.warming.clone()))?;
+            self.warming = Some(status.warming);
         }
         if !std::mem::replace(&mut self.joined, true) {
             self.ended = status.failure.as_ref().map(|failure| failure.run);
@@ -659,6 +667,7 @@ mod tests {
     fn status(busy: Option<u64>, questions: Vec<Question>) -> runtime::Status {
         runtime::Status {
             incarnation: "incarnation".into(),
+            warming: lh_core::warming::Status::default(),
             busy,
             seen: Some(10),
             queued: Vec::new(),
@@ -668,6 +677,27 @@ mod tests {
             warnings: Vec::new(),
         }
     }
+    #[test]
+    fn idle_warming_status_changes_are_delivered_once_without_log_activity() {
+        let mut files = Files::new(Path::new("."), 10);
+        let (sender, receiver) = mpsc::sync_channel(8);
+        files.publish(&sender, status(None, Vec::new()), 0).unwrap();
+        let _ = receiver.try_iter().collect::<Vec<_>>();
+        let mut update = status(None, Vec::new());
+        update.warming = lh_core::warming::Status {
+            state: lh_core::warming::State::Refreshing,
+            reason: None,
+            next_at_ms: None,
+            decision: None,
+        };
+        files.publish(&sender, update.clone(), 0).unwrap();
+        let messages: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], Message::Warming(warming) if warming == &update.warming));
+        files.publish(&sender, update, 0).unwrap();
+        assert_eq!(receiver.try_iter().count(), 0);
+    }
+
     #[test]
     fn a_new_runs_observation_precedes_its_approval() {
         let mut files = Files::new(Path::new("."), 10);

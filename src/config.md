@@ -82,6 +82,66 @@ The input and output rates are required and the two cache rates optional.
 `above` prices a request whose prompt is longer than its `tokens` at its own
 rates, whole: no rate is taken from the base then.
 
+## Cache warming
+
+`cache_warming` is global and file-only: `streaming` (the default) keeps
+caches warm during active turns, `idle` also warms between turns, and `off`
+disables warming. These are **charged provider requests**, not free cache
+maintenance. Warming requires a known cache lifetime and usable prices; it
+is not restricted to Anthropic or to a particular wire.
+
+For a provider with implicit caching and a documented 15-minute lifetime:
+
+```yaml
+cache_warming: streaming          # use off to disable, idle for between turns
+profiles:
+  hosted:
+    endpoint: https://provider.example/v1/chat/completions
+    model: example-model
+    api_key_command: printenv MODEL_API_KEY
+    prompt_cache: {short: 900}
+    cost:
+      input_usd_per_million: 3.0
+      output_usd_per_million: 15.0
+      cache_read_usd_per_million: 0.3
+```
+
+Replace the endpoint, model, lifetime, and prices with the provider's actual
+values. Enable caching separately if that provider requires request settings.
+`prompt_cache` is **metadata only**: it never adds request body parameters,
+enables a cache, changes `cache_ttl`, or rewrites a recorded frame or history.
+It may be set in the file or a profile; a profile replaces the whole block.
+
+The block accepts only `short` and `long`, each a whole number of seconds
+from 1 to 86400. `long` is selected only when the recorded frame has
+`cache_ttl: 1h`; every other frame, including one with no TTL, uses `short`.
+Thus an implicit cache lasting an hour uses `prompt_cache: {short: 3600}`.
+An omitted tier is unknown, even if the other tier is present; `{}` declares
+both unknown. Explicit metadata applies only when the recorded frame's model
+matches the profile's model.
+
+Without any `prompt_cache` block, only recorded `anthropic_messages` frames
+going directly to HTTPS `api.anthropic.com` on port 443 have built-in
+lifetimes: 3600 seconds for `cache_ttl: 1h` (normally the default), otherwise
+300 seconds. A gateway, regional host, other wire, or plain HTTP has no
+inferred lifetime. These defaults use the recorded frame, not a newly edited
+profile's endpoint or TTL. Configure metadata for other providers.
+
+The estimate uses the price tier for the full prompt size, including its
+cached-read rate. A refresh costs the cached read plus one output token; a
+miss costs the extra cold-input price over a cached hit. Explicit cache
+writes require a known write rate: a missing rate is never replaced with
+base input. Implicit caches use a positive write rate when supplied, otherwise
+input. Unknown prices or an all-zero price block do not trigger warming.
+
+Warming proceeds only when expected savings after the refresh reach $0.05:
+a continuation is estimated at probability 1 during streaming and 0.15 while
+idle. The active window is at most one hour and the idle window at most
+30 minutes. Refreshes are scheduled at 90% of the lifetime or ten seconds
+before expiry, whichever is earlier; lifetimes of ten seconds or less cannot
+be warmed safely. Prices are local estimates, never a promise of a cache hit
+or a bill.
+
 ## MCP servers
 
 ```yaml

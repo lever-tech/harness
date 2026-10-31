@@ -859,6 +859,12 @@ impl<'a> Ui<'a> {
                     self.state.children = snapshot.total;
                     self.state.agents = agents;
                 }
+                Message::Warming(warming) => {
+                    if self.state.warming == warming {
+                        continue;
+                    }
+                    self.state.warming = warming;
+                }
                 Message::Failed(error) => return Err(error),
             }
             changed = true;
@@ -894,6 +900,15 @@ impl<'a> Ui<'a> {
     fn command(&mut self, command: Command, confirmed: bool) -> Result<()> {
         match (command.name, command.arg) {
             ("help", _) => self.state.help(),
+            ("cache", _) => {
+                let text = lh_core::state::cache_diagnostic(
+                    &self.state.warming,
+                    &self.state.warming_usage,
+                    self.state.warm_requests,
+                    self.clock.wall_ms(),
+                );
+                self.state.note(&text);
+            }
             (name @ ("profile" | "effort" | "session" | "rewind"), arg) => {
                 self.choose(name, arg.as_deref().unwrap_or(""), true, confirmed)?;
             }

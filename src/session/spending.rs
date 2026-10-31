@@ -33,7 +33,8 @@ pub struct Agent {
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
-    /// Descendants only; add its spending to the root's own usage once.
+    /// Descendants, including their warming; add the root's own inference
+    /// and warming spending once.
     pub total: UsageTotal,
     pub agents: Vec<Agent>,
 }
@@ -278,6 +279,12 @@ impl Node {
                             }
                             attempt.count(&mut usage);
                         }
+                        Record::Warm(warm) => {
+                            if !warm.valid() {
+                                return Err(Error::new("InvalidRecord"));
+                            }
+                            warm.count(&mut usage);
+                        }
                         Record::Child { name, profile } => {
                             if !conversation::child_named(&name) || !text::valid_label(&profile) {
                                 return Err(Error::new("InvalidRecord"));
@@ -309,9 +316,11 @@ impl Node {
         names.extend(history.children.keys().take(NODE_LIMIT + 1).cloned());
         unchanged(&self.path, stamp, tail.bytes())?;
         let checkpoint = checkpoint(log, tail.bytes())?;
+        let mut usage = history.usage;
+        merge(&mut usage, &history.warming);
         self.cache = Some(Cache {
             stamp,
-            usage: history.usage,
+            usage,
             tail,
             checkpoint,
             open: history.open,
@@ -580,6 +589,51 @@ mod tests {
         }
         assert_eq!(spending.nodes.len(), 4);
         assert_eq!(node(&spending, "a/deep").scans, 1);
+    }
+
+    #[test]
+    fn descendant_warming_is_counted_once_on_initial_and_incremental_reads() {
+        let tmp = crate::test_support::tempdir();
+        let root = tmp.path().join("root");
+        let mut parent = start(&root);
+        let path = child(&mut parent, "worker");
+        let mut worker = live(&path, 10, Some(0.25), None);
+        done(&mut worker);
+        let warm = |source| {
+            let Record::Attempt(mut exchange) = attempt(20, None, Some(0.125)) else {
+                unreachable!();
+            };
+            exchange.error = Some("IncompleteResponse".into());
+            Record::Warm(crate::session::Warm {
+                at_ms: 2,
+                phase: lh_core::warming::Phase::Idle,
+                source,
+                exchange,
+            })
+        };
+        parent.append(warm(parent.bytes())).unwrap();
+        worker.append(warm(worker.bytes())).unwrap();
+        let mut spending = Spending::new(&root);
+        let first = spending.update(&Flag::new(false));
+        assert_eq!(first.total.prompt, 30);
+        assert_eq!(first.total.cost_usd, 0.375);
+        assert!(!first.total.complete && first.total.unpriced && first.total.estimated);
+        worker.append(warm(worker.bytes())).unwrap();
+        for _ in 0..2 {
+            let snapshot = spending.update(&Flag::new(false));
+            assert_eq!(snapshot.total.prompt, 50);
+            assert_eq!(snapshot.total.cost_usd, 0.5);
+            assert_eq!(
+                crate::session::spent(&root, &Flag::new(false)).cost_usd,
+                0.5
+            );
+        }
+        assert_eq!(node(&spending, "worker").scans, 1);
+        assert_eq!(node(&spending, "worker").tails, 1);
+        let history = crate::session::history(&path, &Flag::new(false)).unwrap();
+        assert_eq!(history.usage.prompt, 10);
+        assert_eq!(history.warming.prompt, 40);
+        assert_eq!(history.warm_requests, 2);
     }
 
     #[test]

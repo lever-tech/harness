@@ -11,7 +11,7 @@ use crate::{
     json,
     media::{self, FILE_LIMIT, Urls},
     text,
-    usage::Speed,
+    usage::{Speed, Usage},
     wire::{self, Decode, ModelResult, Native, Reasoning, Wire, anthropic, chat, responses},
 };
 use std::{
@@ -66,6 +66,22 @@ impl Turn<'_, '_> {
             // A response head may have supplied routing state even when its
             // body failed. Every attempt must see the first captured value.
             let headers = self.headers().inspect_err(|_| self.request_failed = true)?;
+            if let Some(lane) = &self.sink.warming {
+                if self.cfg.file.cache_warming == lh_core::warming::Mode::Off {
+                    lane.invalidate("disabled");
+                } else {
+                    match crate::warming::request::prepare(
+                        self.cfg,
+                        self.frame(),
+                        &body.bytes,
+                        headers.clone(),
+                        self.session.bytes(),
+                    ) {
+                        Ok(prepared) => lane.real_request(prepared),
+                        Err(error) => lane.invalidate(error.name()),
+                    }
+                }
+            }
             self.emit(Event::Requested)?;
             let started = self.client.clock().moment();
             let Exchange {
@@ -77,11 +93,15 @@ impl Turn<'_, '_> {
                 bytes,
                 output_ms,
                 answer_ms,
+                metering,
             } = match self.frame().wire {
                 Wire::ChatCompletions => self.attempt::<chat::Decoder>(&headers, &body),
                 Wire::OpenaiResponses => self.attempt::<responses::Decoder>(&headers, &body),
                 Wire::AnthropicMessages => self.attempt::<anthropic::Decoder>(&headers, &body),
             };
+            if let Some(lane) = &self.sink.warming {
+                lane.real_usage(metering);
+            }
             // A short-lived key may have expired since the turn began.
             let renew = status == 401 && !renewed && self.cfg.profile.api_key_command.is_some();
             // The provider's wait counts, unless it is longer than the
@@ -249,6 +269,7 @@ impl Turn<'_, '_> {
         let mut retry_after = None;
         let mut request_id = None;
         let mut timed = Timed::default();
+        let mut accounted = false;
         let clock = self.client.clock();
         let started = clock.now();
         let result = (self.client.post(&endpoint, request, flag))
@@ -274,6 +295,7 @@ impl Turn<'_, '_> {
                                 }
                                 show(d, &mut shown, now - started, &mut emit)
                             });
+                        accounted = result.is_ok() && decoder.terminal();
                         if let Some(line) = decoder.failure().and_then(provider_line) {
                             (emit)(Event::Warning {
                                 content: format!("provider: {line}"),
@@ -316,6 +338,7 @@ impl Turn<'_, '_> {
             Some(id) => result.map_err(|e| e.with(Fact::Detail("request id", id.clone()))),
             None => result,
         };
+        let metering = accounted.then(|| decoder.usage().ok().flatten()).flatten();
         let (text, thought) = decoder.shown();
         let ms = |span: Option<(Instant, Instant)>| {
             span.map(|(first, last)| [first, last].map(|at| (at - started).as_millis() as u64))
@@ -329,6 +352,7 @@ impl Turn<'_, '_> {
             bytes,
             output_ms: ms(timed.any),
             answer_ms: ms(timed.answer),
+            metering,
         }
     }
 }
@@ -358,6 +382,9 @@ struct Exchange {
     bytes: usize,
     output_ms: Option<[u64; 2]>,
     answer_ms: Option<[u64; 2]>,
+    /// Only metering from a fully framed terminal stream may arm warming.
+    /// It need not have produced a usable assistant answer.
+    metering: Option<Usage>,
 }
 /// When a stream's output first and last grew: all of it, and the answer
 /// alone.
@@ -703,6 +730,7 @@ mod tests {
             Ok(())
         };
         let mut sink = Sink {
+            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             emit: &mut emit,
@@ -768,6 +796,7 @@ mod tests {
             Ok(())
         };
         let mut sink = Sink {
+            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             emit: &mut emit,
@@ -1106,6 +1135,7 @@ mod tests {
                 Ok(())
             };
             let mut sink = Sink {
+                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,

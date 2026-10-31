@@ -30,6 +30,7 @@ pub mod trace;
 pub mod url;
 pub mod usage;
 pub mod view;
+pub mod warming;
 pub mod width;
 pub mod wire;
 

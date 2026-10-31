@@ -210,11 +210,17 @@ impl View {
             AuthorityEvent::Status {
                 run,
                 busy,
+                warming,
+                warming_usage,
+                warm_requests,
                 failure,
                 warnings,
                 queued: _,
                 returned,
             } => {
+                self.core.warming = warming;
+                self.core.warming_usage = warming_usage;
+                self.core.warm_requests = warm_requests;
                 self.run = run;
                 match busy {
                     true => self.running(),
@@ -476,6 +482,7 @@ impl View {
                 unsent_thinking: attempt.unsent_thinking,
                 cost_usd_estimate: attempt.cost_usd_estimate,
             }),
+            Recorded::Warm(warm) => Record::Warm(warm),
             // A child's profile is in the child's own log.
             Recorded::Child { name } => Record::Child {
                 name,
@@ -1075,11 +1082,83 @@ mod tests {
     }
 
     #[test]
+    fn idle_status_restores_authoritative_warming_totals_after_a_partial_replay() {
+        use crate::{
+            record::Warm,
+            usage::{Usage, UsageTotal},
+            warming,
+        };
+        let mut view = view();
+        view.apply(AuthorityEvent::Snapshot(snapshot()));
+        let warm = Warm {
+            at_ms: 20,
+            phase: warming::Phase::Idle,
+            source: 10,
+            exchange: Attempt {
+                attempt: 1,
+                http_status: 200,
+                usage: Some(
+                    Usage::parse(&serde_json::json!({
+                        "prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25,
+                    }))
+                    .unwrap(),
+                ),
+                ..Attempt::default()
+            },
+        };
+        view.apply(text(Recorded::Warm(warm.clone()), 20));
+        let inference = view.core.usage.clone();
+        let mut total = UsageTotal::default();
+        for _ in 0..7 {
+            warm.count(&mut total);
+        }
+        let warming = warming::Status {
+            state: warming::State::Scheduled,
+            reason: Some("idle window".into()),
+            next_at_ms: Some(1_000),
+            decision: None,
+        };
+        let status = || AuthorityEvent::Status {
+            run: None,
+            busy: false,
+            warming: warming.clone(),
+            warming_usage: total.clone(),
+            warm_requests: 7,
+            failure: None,
+            warnings: Vec::new(),
+            queued: Vec::new(),
+            returned: Vec::new(),
+        };
+        for _ in 0..2 {
+            view.apply(status());
+            assert_eq!(view.core.warming_usage, total);
+            assert_eq!(view.core.warm_requests, 7);
+            assert_eq!(view.core.usage, inference);
+            assert_eq!(view.core.warming, warming);
+            assert!(
+                view.core.body.is_empty(),
+                "warming is not a conversation row"
+            );
+            let state = view.state();
+            assert!(
+                state["status"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|token| { token["text"] == "cache warm scheduled" })
+            );
+        }
+    }
+
+    #[test]
     fn a_warning_shows_once_and_only_when_it_is_newer() {
         let mut view = view();
         let status = |seq: u64, text: &str| AuthorityEvent::Status {
             run: None,
             busy: false,
+            warming: crate::warming::Status::default(),
+            warming_usage: crate::usage::UsageTotal::default(),
+            warm_requests: 0,
             failure: None,
             warnings: vec![crate::authority::Notice {
                 seq,
@@ -1200,6 +1279,9 @@ mod tests {
         let status = || AuthorityEvent::Status {
             run: Some(2),
             busy: true,
+            warming: crate::warming::Status::default(),
+            warming_usage: crate::usage::UsageTotal::default(),
+            warm_requests: 0,
             failure: None,
             warnings: Vec::new(),
             queued: Vec::new(),

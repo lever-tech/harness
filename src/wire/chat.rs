@@ -40,6 +40,54 @@ impl Decode for Decoder {
         self.data(&event.data)?;
         Ok(self.done)
     }
+    fn accounting(&mut self, event: sse::Event) -> Result<bool> {
+        if !matches!(event.name.as_str(), "" | "message") {
+            return Err(Error::new("InvalidStream"));
+        }
+        if event.data.as_slice() == b"[DONE]" {
+            if self.finish.is_none() {
+                return Err(Error::new("IncompleteStream"));
+            }
+            self.done = true;
+            return Ok(true);
+        }
+        let chunk = json::value(&event.data)?;
+        if present(&chunk, "error").is_some() {
+            return Err(Error::new("ProviderError"));
+        }
+        self.count(&chunk)?;
+        let choices = match chunk.get("choices") {
+            None | Some(Value::Null) => return Ok(false),
+            Some(Value::Array(choices)) => choices,
+            Some(_) => return Err(Error::new("InvalidStream")),
+        };
+        match (choices.as_slice(), self.finish.as_deref()) {
+            ([], _) => {}
+            ([choice], Some(finish)) if accounting(choice, finish)? => {}
+            ([choice], None) if choice["index"].as_u64() == Some(0) => {
+                let delta = field(choice, "delta")?;
+                if !delta.is_object()
+                    || optional(delta, "role")?.is_some_and(|role| role != "assistant")
+                {
+                    return Err(Error::new("InvalidStream"));
+                }
+                if let Some(reason) = optional(choice, "finish_reason")? {
+                    if reason.is_empty() {
+                        return Err(Error::new("InvalidStream"));
+                    }
+                    self.finish = Some(reason.into());
+                }
+            }
+            _ => return Err(Error::new("InvalidStream")),
+        }
+        Ok(false)
+    }
+    fn terminal(&self) -> bool {
+        self.done
+    }
+    fn usage(&self) -> Result<Option<Usage>> {
+        Ok(self.usage)
+    }
     /// The reasoning trace is recorded with the assistant message and
     /// replayed on later requests.
     fn shown(&self) -> (&str, &str) {
@@ -101,7 +149,7 @@ impl Decoder {
             self.failure = error["message"].as_str().map(Into::into);
             return Err(Error::new("ProviderError"));
         }
-        self.usage(&chunk)?;
+        self.count(&chunk)?;
         // llama.cpp's server times the request in its last chunk.
         if let Some(timings) = present(&chunk, "timings") {
             self.speed = Speed::timings(timings);
@@ -126,7 +174,7 @@ impl Decoder {
             _ => Err(Error::new("InvalidStream")),
         }
     }
-    fn usage(&mut self, chunk: &Value) -> Result<()> {
+    fn count(&mut self, chunk: &Value) -> Result<()> {
         let Some(usage) = present(chunk, "usage") else {
             return Ok(());
         };

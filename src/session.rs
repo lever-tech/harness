@@ -18,7 +18,7 @@ pub use live::{
 
 pub use history::{
     Attempt, Child, Entry, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record,
-    Settings,
+    Settings, Warm,
 };
 pub use id::{argument, find, id, locate, new_id, under_root, valid_id};
 pub use list::{Inventory, Listing, checked, inventory, recorded, unchecked, working};
@@ -45,10 +45,13 @@ use std::{
 
 const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 12;
+pub const VERSION: u64 = 13;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024 * 1024;
 const RECORD_COUNT_LIMIT: usize = 16_384;
+/// Each refresh reserves one bounded billing record and one bounded turn end,
+/// including their newlines, before the provider may charge for the request.
+const WARM_RECORD_LIMIT: usize = 64 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
@@ -89,6 +92,8 @@ pub struct Session {
     pub history: History,
     bytes: usize,
     records: usize,
+    warm_reserved: bool,
+    done_reserved: bool,
 }
 impl Session {
     /// Opens the session at `path`, and whether it is new: start it next,
@@ -133,9 +138,12 @@ impl Session {
             history: History::default(),
             bytes: 0,
             records: 0,
+            warm_reserved: false,
+            done_reserved: false,
         })
     }
     pub fn load(&mut self, flag: &Flag) -> Result<()> {
+        self.log.seek(SeekFrom::Start(0))?;
         let scan = replay(&mut self.log, false, None, flag)?;
         (self.history, self.bytes, self.records) = (scan.history, scan.bytes, scan.records);
         // The exclusive lock covers both scanning and appending.
@@ -146,13 +154,26 @@ impl Session {
     pub fn bytes(&self) -> u64 {
         self.bytes as u64
     }
+    /// Reserve a refresh's billing and a subsequent completion before sending
+    /// a billable request. Repeated calls are idempotent; refusal preserves any
+    /// existing reservation, especially the completion owed after a refresh.
+    pub fn reserve_warming(&mut self) -> bool {
+        let bytes = HISTORY_LIMIT.saturating_sub(self.bytes);
+        let records = RECORD_COUNT_LIMIT.saturating_sub(self.records);
+        if self.failed || bytes < 2 * WARM_RECORD_LIMIT || records < 2 {
+            return false;
+        }
+        self.warm_reserved = true;
+        self.done_reserved = true;
+        true
+    }
     /// Writes the session record, then the first frame.
     pub fn start(&mut self, header: Header, frame: Frame) -> Result<()> {
         header.validate()?;
         let mut record = serde_json::to_value(&header)?;
         record["version"] = VERSION.into();
         record["type"] = "session".into();
-        let line = self.encode(&record)?;
+        let line = self.encode(&record, RECORD_LIMIT)?;
         // The picker reads the header alone, within a smaller bound.
         if line.len() > HEADER_LIMIT {
             return Err(Error::new("JsonLimit"));
@@ -171,24 +192,57 @@ impl Session {
     }
     /// Applies `record` to the history, then writes it.
     pub fn append(&mut self, record: Record) -> Result<()> {
-        let line = self.encode(&record)?;
-        let done = matches!(record, Record::Done { .. });
-        self.history.apply(record)?;
+        let warm = matches!(&record, Record::Warm(_));
+        let done = matches!(&record, Record::Done { .. });
+        let reserved = (self.warm_reserved, self.done_reserved);
+        let limit = if warm || (done && self.done_reserved) {
+            WARM_RECORD_LIMIT
+        } else {
+            RECORD_LIMIT
+        };
+        if warm {
+            self.warm_reserved = false;
+            // Even an unreserved refresh must leave room for a real Done.
+            self.done_reserved = true;
+        } else if done {
+            self.done_reserved = false;
+        }
+        let encoded = self.encode(&record, limit).and_then(|line| {
+            self.history.apply(record)?;
+            Ok(line)
+        });
+        let line = match encoded {
+            Ok(line) => line,
+            Err(error) => {
+                (self.warm_reserved, self.done_reserved) = reserved;
+                return Err(error);
+            }
+        };
         self.write(line)?;
-        // A finished turn reaches the disk before anyone acts on it.
-        if done {
+        // Idle refresh billing has no later Done to make it durable.
+        // Both reach the disk before anyone acts on their publication.
+        if warm || done {
             self.log.sync_data()?;
         }
         Ok(())
     }
-    fn encode(&self, value: &impl Serialize) -> Result<Vec<u8>> {
+    fn encode(&self, value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
         if self.failed {
             return Err(Error::new("LogFailed"));
         }
         // Include the newline in the same bound used by the reader.
-        let mut line = json::encode(value, RECORD_LIMIT - 1)?;
+        let mut line = json::encode(value, limit - 1)?;
         line.push(b'\n');
-        if self.records == RECORD_COUNT_LIMIT || line.len() > HISTORY_LIMIT - self.bytes {
+        let reserved = usize::from(self.warm_reserved) + usize::from(self.done_reserved);
+        let bytes = HISTORY_LIMIT
+            .checked_sub(self.bytes)
+            .and_then(|bytes| bytes.checked_sub(reserved * WARM_RECORD_LIMIT))
+            .ok_or_else(full)?;
+        let records = RECORD_COUNT_LIMIT
+            .checked_sub(self.records)
+            .and_then(|records| records.checked_sub(reserved))
+            .ok_or_else(full)?;
+        if records == 0 || line.len() > bytes {
             return Err(full());
         }
         Ok(line)
@@ -481,7 +535,10 @@ pub fn spent(path: &Path, flag: &Flag) -> crate::usage::UsageTotal {
     let mut total = crate::usage::UsageTotal::default();
     for (_, child) in children(path) {
         match history(&child, flag) {
-            Ok(history) => total.spent(&history.usage),
+            Ok(history) => {
+                total.spent(&history.usage);
+                total.spent(&history.warming);
+            }
             Err(_) => total.unpriced = true,
         }
         total.spent(&spent(&child, flag));
@@ -615,6 +672,25 @@ mod tests {
         session.start(header(), frame()).unwrap();
         session
     }
+    fn warm() -> Warm {
+        Warm {
+            at_ms: 0,
+            phase: lh_core::warming::Phase::Idle,
+            source: 0,
+            exchange: Attempt {
+                attempt: 1,
+                http_status: 200,
+                usage: Some(
+                    crate::usage::Usage::parse(&json!({
+                        "prompt_tokens": 20, "completion_tokens": 1, "cost": 0.125
+                    }))
+                    .unwrap(),
+                ),
+                body_sha256: "0123456789abcdef".into(),
+                ..Attempt::default()
+            },
+        }
+    }
     #[test]
     fn follow_all_keeps_every_message_and_follow_keeps_the_web_tail() {
         let tmp = tempdir();
@@ -645,6 +721,50 @@ mod tests {
         let (web, _) = follow(&path, &flag()).unwrap();
         assert_eq!(messages(&web), REPLAY_LIMIT);
         assert_eq!(web.skipped, 2 * (REPLAY_LIMIT + 1) - REPLAY_LIMIT);
+    }
+
+    #[test]
+    fn warm_only_appends_advance_log_boundaries_and_keep_full_lifetime_accounting() {
+        let tmp = tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        let source = session.bytes();
+        let mut tail = Tail::new(&path, source);
+        for at_ms in 0..2 {
+            session
+                .append(Record::Warm(Warm {
+                    at_ms,
+                    source,
+                    ..warm()
+                }))
+                .unwrap();
+        }
+        let end = session.bytes();
+        assert!(end > source);
+        let appended = tail.read().unwrap().unwrap();
+        assert_eq!(appended.records.len(), 2);
+        assert!(
+            appended
+                .records
+                .iter()
+                .all(|(_, record)| matches!(record, Record::Warm(_)))
+        );
+        assert_eq!(tail.bytes(), end);
+        drop(session);
+        for all in [false, true] {
+            let (history, tail) = if all {
+                follow_all(&path, &flag()).unwrap()
+            } else {
+                follow(&path, &flag()).unwrap()
+            };
+            assert_eq!(tail.bytes(), end);
+            assert_eq!(history.warm_requests, 2);
+            assert_eq!(history.warming.prompt, 40);
+            assert_eq!(history.usage, crate::usage::UsageTotal::default());
+            assert_eq!(history.tail.len(), 3);
+            assert_eq!(history.turns, 0);
+            assert!(!history.open);
+        }
     }
 
     #[test]
@@ -1327,7 +1447,7 @@ mod tests {
         drop(start(&path));
         let mut old = serde_json::to_value(header()).unwrap();
         old["type"] = "session".into();
-        for version in [1, 8, 9, 11] {
+        for version in [1, 8, 9, 11, 12] {
             old["version"] = version.into();
             fs::write(path.join(LOG), format!("{old}\n")).unwrap();
             let error = load_error(&path);
@@ -1507,6 +1627,289 @@ mod tests {
         session.log.set_len(HISTORY_LIMIT as u64 + 1).unwrap();
         drop(session);
         assert_eq!(read(&path).err().unwrap().name(), "HistoryLimit");
+    }
+
+    #[test]
+    fn ordinary_appends_cannot_spend_warm_and_done_bytes_or_slots() {
+        let tmp = tempdir();
+        for (bytes_limited, count_limited) in [(true, false), (false, true), (true, true)] {
+            let mut session = start(&tmp.path().join(format!("{bytes_limited}-{count_limited}")));
+            session.append(Record::Started { at_ms: 1 }).unwrap();
+            let ordinary_bytes = serde_json::to_vec(&settings("fixture")).unwrap().len() + 1;
+            // Synthetic counters reach both limits without creating a giant log.
+            if bytes_limited {
+                session.bytes = HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT - ordinary_bytes;
+            }
+            if count_limited {
+                session.records = RECORD_COUNT_LIMIT - 3;
+            }
+            assert!(session.reserve_warming());
+            session.append(settings("fixture")).unwrap();
+            assert!(session.reserve_warming(), "reserving twice is idempotent");
+            let before = (session.bytes, session.records);
+            let disk_bytes = session.log.metadata().unwrap().len();
+            assert_eq!(
+                session.append(settings("other")).unwrap_err().name(),
+                "HistoryLimit"
+            );
+            assert_eq!((session.bytes, session.records), before);
+            assert_eq!(session.log.metadata().unwrap().len(), disk_bytes);
+            assert_eq!((session.warm_reserved, session.done_reserved), (true, true));
+
+            session.append(Record::Warm(warm())).unwrap();
+            assert_eq!(
+                (session.warm_reserved, session.done_reserved),
+                (false, true)
+            );
+            assert!(!session.reserve_warming(), "the last Done stays reserved");
+            assert_eq!(
+                (session.warm_reserved, session.done_reserved),
+                (false, true)
+            );
+            if count_limited {
+                assert_eq!(
+                    session.append(settings("other")).unwrap_err().name(),
+                    "HistoryLimit"
+                );
+            }
+            session
+                .append(Record::done(&Ok(Outcome::Completed), 0))
+                .unwrap();
+            assert_eq!(
+                (session.warm_reserved, session.done_reserved),
+                (false, false)
+            );
+            assert_eq!(session.records, before.1 + 2);
+            assert!(session.bytes <= HISTORY_LIMIT);
+            assert!(session.records <= RECORD_COUNT_LIMIT);
+            assert_eq!(session.history.warm_requests, 1);
+            assert!(!session.history.open);
+        }
+    }
+
+    #[test]
+    fn refusing_a_warming_reservation_changes_nothing() {
+        let tmp = tempdir();
+        let mut session = start(&tmp.path().join("session"));
+        for (warm_reserved, done_reserved) in [(false, false), (false, true)] {
+            for (bytes, records, failed) in [
+                (HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT + 1, 0, false),
+                (0, RECORD_COUNT_LIMIT - 1, false),
+                (HISTORY_LIMIT, RECORD_COUNT_LIMIT, false),
+                (HISTORY_LIMIT + 1, RECORD_COUNT_LIMIT + 1, false),
+                (usize::MAX, usize::MAX, false),
+                (0, 0, true),
+            ] {
+                session.bytes = bytes;
+                session.records = records;
+                session.failed = failed;
+                session.warm_reserved = warm_reserved;
+                session.done_reserved = done_reserved;
+                assert!(!session.reserve_warming());
+                assert_eq!(
+                    (session.bytes, session.records, session.failed),
+                    (bytes, records, failed)
+                );
+                assert_eq!(
+                    (session.warm_reserved, session.done_reserved),
+                    (warm_reserved, done_reserved)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reservation_arithmetic_never_underflows() {
+        let tmp = tempdir();
+        let mut session = start(&tmp.path().join("session"));
+        session.append(Record::Started { at_ms: 1 }).unwrap();
+        assert!(session.reserve_warming());
+        for (bytes, records) in [
+            (HISTORY_LIMIT - WARM_RECORD_LIMIT, RECORD_COUNT_LIMIT - 1),
+            (HISTORY_LIMIT, 0),
+            (0, RECORD_COUNT_LIMIT),
+            (HISTORY_LIMIT + 1, 0),
+            (0, RECORD_COUNT_LIMIT + 1),
+            (usize::MAX, usize::MAX),
+        ] {
+            session.bytes = bytes;
+            session.records = records;
+            for record in [
+                settings("fixture"),
+                Record::Warm(warm()),
+                Record::done(&Ok(Outcome::Completed), 0),
+            ] {
+                assert_eq!(session.append(record).unwrap_err().name(), "HistoryLimit");
+                assert_eq!((session.bytes, session.records), (bytes, records));
+                assert_eq!((session.warm_reserved, session.done_reserved), (true, true));
+                assert!(!session.failed);
+                assert!(session.history.open);
+                assert_eq!(session.history.warm_requests, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn warming_reservations_refresh_after_warm_appends_and_reloads() {
+        let tmp = tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        session.append(Record::Started { at_ms: 1 }).unwrap();
+        assert_eq!(
+            (session.warm_reserved, session.done_reserved),
+            (false, false)
+        );
+        for _ in 0..2 {
+            assert!(session.reserve_warming());
+            session.append(settings("fixture")).unwrap();
+            session.load(&flag()).unwrap();
+            assert_eq!((session.warm_reserved, session.done_reserved), (true, true));
+            assert!(session.reserve_warming());
+            session.append(Record::Warm(warm())).unwrap();
+            assert_eq!(
+                (session.warm_reserved, session.done_reserved),
+                (false, true)
+            );
+        }
+        assert!(session.reserve_warming());
+        session
+            .append(Record::done(&Ok(Outcome::Completed), 0))
+            .unwrap();
+        assert_eq!(
+            (session.warm_reserved, session.done_reserved),
+            (true, false)
+        );
+        session.append(Record::Warm(warm())).unwrap();
+        assert_eq!(
+            (session.warm_reserved, session.done_reserved),
+            (false, true)
+        );
+        assert!(!session.history.open);
+        drop(session);
+        let mut session = Session::existing(&path).unwrap();
+        session.load(&flag()).unwrap();
+        assert_eq!(
+            (session.warm_reserved, session.done_reserved),
+            (false, false)
+        );
+        assert!(session.reserve_warming());
+        session.append(Record::Warm(warm())).unwrap();
+        assert_eq!(session.history.warm_requests, 4);
+        assert!(!session.history.open, "an idle refresh never opens a turn");
+    }
+
+    #[test]
+    fn maximum_failure_metadata_fits_the_warm_and_done_reservations() {
+        let tmp = tempdir();
+        let mut session = start(&tmp.path().join("session"));
+        session.append(Record::Started { at_ms: 1 }).unwrap();
+        session.bytes = HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT;
+        session.records = RECORD_COUNT_LIMIT - 2;
+        assert!(session.reserve_warming());
+        let mut warm = warm();
+        warm.exchange.error = Some("E".repeat(64));
+        warm.exchange.detail = Some("\u{1}".repeat(4096));
+        warm.exchange.at = Some("\u{1}".repeat(256));
+        assert!(warm.valid());
+        let done = Record::Done {
+            outcome: None,
+            error: warm.exchange.error.clone(),
+            detail: warm.exchange.detail.clone(),
+            at: warm.exchange.at.clone(),
+            ms: u64::MAX,
+            at_ms: Some(u64::MAX),
+        };
+        for record in [Record::Warm(warm), done] {
+            let before = session.bytes;
+            session.append(record).unwrap();
+            assert!(session.bytes - before <= WARM_RECORD_LIMIT);
+        }
+        assert_eq!(
+            (session.warm_reserved, session.done_reserved),
+            (false, false)
+        );
+        assert_eq!(session.records, RECORD_COUNT_LIMIT);
+        assert!(session.bytes <= HISTORY_LIMIT);
+        assert!(!session.history.open);
+    }
+
+    #[test]
+    fn failed_warm_and_done_appends_restore_their_reservations() {
+        let tmp = tempdir();
+        for warmed in [false, true] {
+            let mut session = start(&tmp.path().join(warmed.to_string()));
+            session.append(Record::Started { at_ms: 1 }).unwrap();
+            assert!(session.reserve_warming());
+            if warmed {
+                session.append(Record::Warm(warm())).unwrap();
+            }
+            let mut oversized_warm = warm();
+            oversized_warm.exchange.detail = Some("x".repeat(WARM_RECORD_LIMIT));
+            let mut invalid_warm = warm();
+            invalid_warm.exchange.attempt = 0;
+            let oversized_done = Record::Done {
+                outcome: None,
+                error: Some("Broken".into()),
+                detail: Some("x".repeat(WARM_RECORD_LIMIT)),
+                at: None,
+                ms: 0,
+                at_ms: None,
+            };
+            let invalid_done = Record::Done {
+                outcome: None,
+                error: None,
+                detail: None,
+                at: None,
+                ms: 0,
+                at_ms: None,
+            };
+            let before = (session.bytes, session.records);
+            let disk_bytes = session.log.metadata().unwrap().len();
+            let warming = session.history.warming.clone();
+            let warm_requests = session.history.warm_requests;
+            for (record, error) in [
+                (Record::Warm(oversized_warm), "JsonLimit"),
+                (Record::Warm(invalid_warm), "InvalidRecord"),
+                (oversized_done, "JsonLimit"),
+                (invalid_done, "InvalidRecord"),
+            ] {
+                assert_eq!(session.append(record).unwrap_err().name(), error);
+                assert_eq!(
+                    (session.warm_reserved, session.done_reserved),
+                    (!warmed, true)
+                );
+                assert_eq!((session.bytes, session.records), before);
+                assert_eq!(session.log.metadata().unwrap().len(), disk_bytes);
+                assert_eq!(session.history.warming, warming);
+                assert_eq!(session.history.warm_requests, warm_requests);
+                assert!(session.history.open);
+                assert!(!session.failed);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_sessions_keep_their_record_and_completion_capacity() {
+        let tmp = tempdir();
+        let mut session = start(&tmp.path().join("session"));
+        session.append(Record::Started { at_ms: 1 }).unwrap();
+        text(&mut session, Role::User, "question");
+        session
+            .append(Record::Message {
+                message: Message::text(Role::Assistant, "x".repeat(WARM_RECORD_LIMIT + 1)),
+            })
+            .unwrap();
+        let done = Record::done(&Ok(Outcome::Completed), 0);
+        session.bytes = HISTORY_LIMIT - serde_json::to_vec(&done).unwrap().len() - 1;
+        session.records = RECORD_COUNT_LIMIT - 1;
+        session.append(done).unwrap();
+        assert_eq!(session.bytes, HISTORY_LIMIT);
+        assert_eq!(session.records, RECORD_COUNT_LIMIT);
+        assert_eq!(
+            (session.warm_reserved, session.done_reserved),
+            (false, false)
+        );
+        assert!(!session.history.open);
     }
 
     #[test]

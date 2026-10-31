@@ -43,6 +43,49 @@ impl Decode for Decoder {
         self.data(&value, name)?;
         Ok(self.reply.is_some())
     }
+    fn accounting(&mut self, event: sse::Event) -> Result<bool> {
+        let value = json::value(&event.data)?;
+        let name = text(&value, "type")?;
+        if !matches!(event.name.as_str(), "" | "message") && event.name != name {
+            return Err(Error::new("InvalidStream"));
+        }
+        match name {
+            "error" => Err(Error::new("ProviderError")),
+            "response.created" if self.id.is_none() => {
+                self.id = Some(id(field(&value, "response")?, "id")?.into());
+                Ok(false)
+            }
+            _ if self.id.is_none() || name == "response.created" => {
+                Err(Error::new("InvalidStream"))
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                let response = field(&value, "response")?;
+                if self.id.as_deref() != Some(text(response, "id")?) {
+                    return Err(Error::new("ConflictingResponse"));
+                }
+                self.count(response)?;
+                if name == "response.failed" || present(response, "error").is_some() {
+                    return Err(Error::new("ProviderError"));
+                }
+                let status = if name == "response.completed" {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
+                if json::optional(response, "status")?.is_some_and(|value| value != status) {
+                    return Err(Error::new("InvalidStream"));
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    fn terminal(&self) -> bool {
+        self.reply.is_some()
+    }
+    fn usage(&self) -> Result<Option<Usage>> {
+        Ok(self.usage)
+    }
     /// The reasoning is a display-only summary: the item itself stays in the
     /// opaque replay.
     fn shown(&self) -> (&str, &str) {
@@ -89,7 +132,10 @@ impl Decoder {
                 self.failure = error["message"].as_str().map(Into::into);
                 Err(Error::new("ProviderError"))
             }
-            "response.incomplete" => Err(Error::new("IncompleteResponse")),
+            "response.incomplete" => {
+                self.count(field(value, "response")?)?;
+                Err(Error::new("IncompleteResponse"))
+            }
             // Streamed before the item that holds it.
             "response.refusal.delta" | "response.refusal.done" => {
                 Err(Error::new("ProviderRefusal"))
@@ -167,6 +213,7 @@ impl Decoder {
         if self.id.as_deref() != Some(text(response, "id")?) {
             return Err(Error::new("ConflictingResponse"));
         }
+        self.count(response)?;
         if json::optional(response, "status")?.is_some_and(|s| s != "completed")
             || present(response, "error").is_some()
             || present(response, "incomplete_details").is_some()
@@ -180,10 +227,13 @@ impl Decoder {
             return Err(Error::new("ConflictingResponse"));
         }
         self.content = content.into();
+        self.reply = Some((message, replaced));
+        Ok(())
+    }
+    fn count(&mut self, response: &Value) -> Result<()> {
         if let Some(value) = present(response, "usage") {
             self.usage = Some(Usage::parse(value)?);
         }
-        self.reply = Some((message, replaced));
         Ok(())
     }
     fn streaming(&mut self, value: &Value, id: &str) -> Result<&mut Slot> {

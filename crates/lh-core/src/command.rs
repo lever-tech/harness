@@ -39,6 +39,7 @@ commands
 /rewind [N]  drop the last N prompts and edit the first, or pick how many
 /remove  hide this session, and its child sessions, then start a new one; their files stay
 /compact [TEXT]  summarize without tools, drop older messages, and stop unless more work is queued; TEXT replaces the compaction prompt
+/cache  show cache warming status, economics, and refresh accounting
 /help  show the keys and the commands
 /q  quit";
 
@@ -263,6 +264,8 @@ mod tests {
         );
         assert_eq!(parse_default("compact "), command("compact", None));
         assert_eq!(parse_default("environment"), command("environment", None));
+        assert_eq!(parse_default("cache"), command("cache", None));
+        assert!(parse_default("cache on").is_err());
         assert_eq!(
             parse_default("environment bash").unwrap_err().name(),
             "InvalidArgument"

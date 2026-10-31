@@ -137,6 +137,7 @@ const COMMANDS: &[(&str, CommandAction)] = &[
     ("rewind", CommandAction::Apply(rewind)),
     ("remove", CommandAction::Apply(remove)),
     ("compact", CommandAction::Compact),
+    ("cache", CommandAction::Apply(cache)),
     ("help", CommandAction::Apply(help)),
     ("q", CommandAction::Apply(quit)),
 ];
@@ -552,6 +553,7 @@ struct View {
     queued: Vec<Receipt>,
     run: Option<u64>,
     busy: bool,
+    warming: lh_core::warming::Status,
     /// The run that ended last and what it reported, when the log holds no
     /// `Done` for it: a refusal or an unwind before the turn began.
     failure: Option<Failure>,
@@ -594,6 +596,7 @@ impl View {
             queued: Vec::new(),
             run: None,
             busy: false,
+            warming: lh_core::warming::Status::default(),
             failure: None,
             failed: None,
             clock,
@@ -885,6 +888,7 @@ impl View {
         for returned in status.returned {
             self.returned.insert(returned.sequence, returned);
         }
+        self.warming = status.warming;
         self.run = status.busy;
         self.busy = self.run.is_some();
         self.failure = status.failure;
@@ -1047,6 +1051,22 @@ impl View {
         Ok(())
     }
 }
+/// `/cache`: the same status, economics and accounting the terminal shows.
+fn cache(serve: &mut View, _: Option<String>) -> Result<bool> {
+    let history = match session::history(&serve.path, &cancel::CANCELLED) {
+        Ok(history) => history,
+        Err(error) if error.name() == "FileNotFound" => session::History::default(),
+        Err(error) => return Err(error),
+    };
+    serve.note(&lh_core::state::cache_diagnostic(
+        &serve.warming,
+        &history.warming,
+        history.warm_requests,
+        serve.clock.wall_ms(),
+    ));
+    Ok(false)
+}
+
 /// `/help`: the grammar, as the terminal UI shows it.
 fn help(serve: &mut View, _: Option<String>) -> Result<bool> {
     serve.note(command::HELP);
@@ -1731,6 +1751,13 @@ struct Reading {
     /// session that has not begun keeps no log to read, so a fresh view is
     /// sent once, and not again at every look.
     started: bool,
+    /// Refresh totals cover the whole log through this boundary, independent
+    /// of the bounded transcript or the client's reconnect cursor.
+    accounted: Option<u64>,
+    warming_usage: crate::usage::UsageTotal,
+    warm_requests: usize,
+    /// The last complete status sent, so idle policy changes are news too.
+    status: Option<AuthorityEvent>,
 }
 impl Reading {
     fn new(cursor: Cursor) -> Self {
@@ -1748,6 +1775,25 @@ impl Reading {
             ack: None,
             done: None,
             started: false,
+            accounted: None,
+            warming_usage: crate::usage::UsageTotal::default(),
+            warm_requests: 0,
+            status: None,
+        }
+    }
+    /// Add only records beyond the authoritative whole-log checkpoint. The
+    /// tail of a snapshot and a resumed interval can overlap that checkpoint.
+    fn account(&mut self, pieces: &[Piece]) {
+        for piece in pieces {
+            if let Body::Record { at, record } = &piece.body
+                && *at > self.accounted.unwrap_or(0)
+            {
+                if let Record::Warm(warm) = record {
+                    warm.count(&mut self.warming_usage);
+                    self.warm_requests = self.warm_requests.saturating_add(1);
+                }
+                self.accounted = Some(*at);
+            }
         }
     }
     /// The frames just built reached the client: the inputs they carried may
@@ -1805,11 +1851,31 @@ impl View {
     /// What one browser connection reads next, written in the authority's
     /// wire. A frame and a trace carry what no view may see.
     fn frames(&mut self, reading: &mut Reading) -> Result<Vec<Vec<u8>>> {
+        // A reconnect may begin after the warm records it already saw. Seed
+        // from the whole log, not from the interval after that cursor.
+        if reading.accounted.is_none() && reading.cursor.log > 0 {
+            match session::follow(&self.path, &cancel::CANCELLED) {
+                Ok((history, tail)) => {
+                    reading.warming_usage = history.warming;
+                    reading.warm_requests = history.warm_requests;
+                    reading.accounted = Some(tail.bytes());
+                }
+                Err(error) if error.name() == "FileNotFound" => {}
+                Err(error) => return Err(error),
+            }
+        }
         let pieces = self.reading(reading)?;
-        self.encode(&pieces)
+        reading.account(&pieces);
+        let status = self.status(reading);
+        let mut out = self.encode(&pieces)?;
+        if !out.is_empty() || reading.status.as_ref() != Some(&status) {
+            out.push(frame(None, &status)?);
+            reading.status = Some(status);
+        }
+        Ok(out)
     }
-    /// One batch, written: each piece as the authority says it, and what the
-    /// authority holds right now after it.
+    /// Encode the durable and live pieces. `frames` adds the complete status
+    /// after them, including changes that had no corresponding log record.
     fn encode(&self, pieces: &[Piece]) -> Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();
         for piece in pieces {
@@ -1912,18 +1978,16 @@ impl View {
                 }
             }
         }
-        // What the authority holds after the batch: a page shows what waits,
-        // what came back, and how the last run ended without reading again.
-        if !out.is_empty() {
-            out.push(frame(None, &self.status())?);
-        }
         Ok(out)
     }
     /// What the authority holds right now, as one status.
-    fn status(&self) -> AuthorityEvent {
+    fn status(&self, reading: &Reading) -> AuthorityEvent {
         AuthorityEvent::Status {
             run: self.run,
             busy: self.busy,
+            warming: self.warming.clone(),
+            warming_usage: reading.warming_usage.clone(),
+            warm_requests: reading.warm_requests,
             failure: self.failure.as_ref().map(Failed::of),
             warnings: (self.warnings.iter())
                 .map(|(seq, text)| crate::authority::Notice {
@@ -2195,6 +2259,9 @@ impl View {
         };
         reading.live = None;
         reading.file = None;
+        reading.warming_usage = crate::usage::UsageTotal::default();
+        reading.warm_requests = 0;
+        reading.accounted = Some(0);
         if reset {
             // What this connection was told is replaced with the session.
             reading.questions.clear();
@@ -2219,6 +2286,9 @@ impl View {
         reading.tail = Some(session::Tail::new(&self.path, log));
         self.seen = Some(self.seen.unwrap_or(0).max(log));
         self.skipped = history.skipped;
+        reading.warming_usage = history.warming;
+        reading.warm_requests = history.warm_requests;
+        reading.accounted = Some(log);
         let mut out = Vec::new();
         out.extend(self.begins(reading, reset));
         if self.skipped > 0 {
@@ -2582,6 +2652,156 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    /// A browser adapter without a runtime or network connection.
+    fn offline_view(dir: &Path) -> View {
+        let config_path = dir.join("config.json");
+        write(
+            &config_path,
+            config(json!({
+                "endpoint": "http://127.0.0.1:1", "allow_http": true, "model": "fixture",
+            })),
+        );
+        let cfg = Config::load(&config_path, None).unwrap();
+        let sessions = dir.join("sessions");
+        file::create_dir(&sessions).unwrap();
+        View::new(
+            cfg,
+            &config_path,
+            &sessions,
+            Some(&sessions.join("warm-view")),
+            None,
+            Clock::test(None),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn idle_warming_changes_emit_a_status_without_any_log_or_live_event() {
+        let tmp = tempdir();
+        let mut serve = offline_view(tmp.path());
+        let mut reading = Reading::new(Cursor::default());
+        assert_eq!(serve.frames(&mut reading).unwrap().len(), 1);
+        assert!(serve.frames(&mut reading).unwrap().is_empty());
+        serve.warming = lh_core::warming::Status {
+            state: lh_core::warming::State::Scheduled,
+            reason: Some("idle window".into()),
+            next_at_ms: Some(2_000),
+            decision: None,
+        };
+        let frames = serve.frames(&mut reading).unwrap();
+        assert_eq!(frames.len(), 1);
+        let line = std::str::from_utf8(&frames[0]).unwrap();
+        let event: AuthorityEvent =
+            serde_json::from_str(line.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert!(
+            matches!(event, AuthorityEvent::Status { busy: false, warming, .. }
+            if warming == serve.warming)
+        );
+        assert!(serve.frames(&mut reading).unwrap().is_empty());
+        let expected = lh_core::state::cache_diagnostic(
+            &serve.warming,
+            &crate::usage::UsageTotal::default(),
+            0,
+            serve.clock.wall_ms(),
+        );
+        cache(&mut serve, None).unwrap();
+        assert_eq!(serve.notes.last().unwrap().1, expected);
+    }
+
+    #[test]
+    fn browser_snapshot_and_reconnect_keep_warming_omitted_from_the_tail() {
+        use lh_core::{
+            record::{Attempt, REPLAY_LIMIT, Warm},
+            usage::Usage,
+            warming::Phase,
+        };
+        let tmp = tempdir();
+        let mut serve = offline_view(tmp.path());
+        let (mut log, _) = session::Session::open(&serve.path).unwrap();
+        log.start(
+            session::Header {
+                environment: serve.cfg.profile.environment.clone(),
+                created_ms: 0,
+            },
+            turn::frame(&serve.cfg, &[]),
+        )
+        .unwrap();
+        let warm = Warm {
+            at_ms: 10,
+            phase: Phase::Idle,
+            source: log.bytes(),
+            exchange: Attempt {
+                attempt: 1,
+                http_status: 200,
+                usage: Some(
+                    Usage::parse(&json!({
+                        "prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25,
+                    }))
+                    .unwrap(),
+                ),
+                body_sha256: "0123456789abcdef".into(),
+                ..Attempt::default()
+            },
+        };
+        for _ in 0..REPLAY_LIMIT + 3 {
+            log.append(Record::Warm(warm.clone())).unwrap();
+        }
+        let expected = log.history.warming.clone();
+        drop(log);
+        let mut reading = Reading::new(Cursor::default());
+        let pieces = serve.snapshot(&mut reading, "offline", false).unwrap();
+        let shown = pieces
+            .iter()
+            .filter(|piece| {
+                matches!(
+                    &piece.body,
+                    Body::Record {
+                        record: Record::Warm(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(shown < REPLAY_LIMIT + 3, "the transcript is bounded");
+        reading.account(&pieces);
+        assert_eq!(reading.warm_requests, REPLAY_LIMIT + 3);
+        assert_eq!(reading.warming_usage, expected);
+        let mut browser = lh_core::View::new(
+            lh_core::Env::default(),
+            lh_core::state::Program::default(),
+            lh_core::Size {
+                width: 80,
+                height: 24,
+            },
+        );
+        for piece in &pieces {
+            if let Body::Record { at, record } = &piece.body
+                && let Some(record) = Recorded::from_record(record)
+            {
+                browser.apply(AuthorityEvent::Recorded { at: *at, record });
+            }
+        }
+        browser.apply(serve.status(&reading));
+        browser.apply(serve.status(&reading));
+        assert_eq!(browser.core.warming_usage, expected);
+        assert_eq!(browser.core.warm_requests, REPLAY_LIMIT + 3);
+        assert_eq!(browser.core.usage, crate::usage::UsageTotal::default());
+        let (mut log, _) = session::Session::open(&serve.path).unwrap();
+        log.load(&cancel::CANCELLED).unwrap();
+        log.append(Record::Warm(warm)).unwrap();
+        let expected = log.history.warming.clone();
+        drop(log);
+        let pieces = serve.advance(&mut reading, "offline").unwrap();
+        reading.account(&pieces);
+        reading.account(&pieces);
+        assert_eq!(reading.warm_requests, REPLAY_LIMIT + 4);
+        assert_eq!(reading.warming_usage, expected);
+        let mut resumed = Reading::new(reading.cursor.clone());
+        serve.frames(&mut resumed).unwrap();
+        assert_eq!(resumed.warming_usage, expected);
+        assert_eq!(resumed.warm_requests, REPLAY_LIMIT + 4);
+    }
 
     /// A server on a loopback port, and the flag that stops it.
     struct Server {
@@ -5827,13 +6047,15 @@ mod tests {
             .position(|event| event["message"]["content"] == "from the terminal")
             .unwrap();
         assert!(failed > unseen, "{refused:?}");
-        assert_eq!(
-            refused
-                .iter()
-                .filter(|event| event["failure"]["error"] == "SessionChanged")
-                .count(),
-            1
-        );
+        // Complete status can repeat when warming diagnostics change. It
+        // must still describe only this refused run; the core deduplicates
+        // that run's failure rather than depending on packet counts.
+        let failed_runs = refused
+            .iter()
+            .filter(|event| event["failure"]["error"] == "SessionChanged")
+            .map(|event| event["failure"]["run"].as_u64())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(failed_runs, [Some(failed_run)].into_iter().collect());
         assert_eq!(
             std::fs::read(path.join("conversation.jsonl")).unwrap(),
             before
