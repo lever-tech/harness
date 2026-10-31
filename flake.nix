@@ -23,6 +23,8 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           inherit doCheck;
+          # Every workspace crate's tests, as `mk test` runs them.
+          cargoTestFlags = [ "--workspace" ];
           nativeBuildInputs = [ pkgs.installShellFiles ];
           # The page `man lh` reads is the one the binary prints, captured
           # while the build has it, so nothing in the tree is a second copy of
@@ -59,21 +61,12 @@
       devShells = forAll (system:
         let pkgs = pkgsFor system; in {
           default = pkgs.mkShell {
+            # Each worktree builds in its own `target/`, cargo's default, so
+            # one worktree's tests never run another's `lh`.
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.gitMinimal
               pkgs.cacert pkgs.nodejs
             ];
-            # One build directory for the repository, shared by all of its
-            # worktrees: a cold build is paid once, not once per worktree.
-            shellHook = ''
-              if [ -z "''${CARGO_TARGET_DIR:-}" ]; then
-                common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-                if [ -n "$common" ]; then
-                  CARGO_TARGET_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/lh/target/$(basename "$(dirname "$common")")"
-                  export CARGO_TARGET_DIR
-                fi
-              fi
-            '';
           };
         });
 
@@ -88,6 +81,7 @@
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
           tests = lh system true;
+          # `mk test-client-js`: the page's tests that need no WebAssembly.
           client = pkgs.runCommand "lh-client-check" {
             nativeBuildInputs = [ pkgs.nodejs ];
           } ''
@@ -107,13 +101,20 @@
             cargo fmt --all -- --check
             touch $out
           '';
-          clippy = lint system "clippy" [] "cargo clippy --offline --locked --all-targets -- -D warnings";
-          # The portable fold must build for the browser target and stay free
-          # of host calls. This is deliberately outside the fast `mk check`
-          # window; it is the permanent wasm fence.
-          wasm-core = lint system "wasm-core" [ pkgs.nodejs ] ''
-            cargo check --offline --locked -p lh-core --target wasm32-unknown-unknown
+          clippy = lint system "clippy" [] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
+          # The portable fold must build for the browser target: the
+          # permanent wasm fence, as `mk wasm-core` runs it.
+          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core --target wasm32-unknown-unknown";
+          # The source guards, each after its own fixtures, as `mk lint`.
+          lint = pkgs.runCommand "lh-lint-check" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+          } ''
+            cd ${./.}
+            node scripts/core-lint.mjs --self-test
             node scripts/core-lint.mjs crates/lh-core/src
+            node scripts/web-lint.mjs --self-test
+            node scripts/web-lint.mjs web
+            touch $out
           '';
           # The browser bundle and its Node tests, built hermetically.
           wasm-test = (pkgsFor system).rustPlatform.buildRustPackage {

@@ -14,6 +14,18 @@ edition = "2024"
 publish = false
 description = "Lever Harness: a small native agent — streaming inference, rule-checked shell commands, and private conversation logs"
 
+# No doc-tests and no test harness for `main.rs`: neither has a test, and
+# each would be one more pass inside the gate's windows.
+[lib]
+doctest = false
+
+[[bin]]
+name = "lh"
+path = "src/main.rs"
+test = false
+
+# The examples' tests run in `mk test-audit` and `mk test-compaction-eval`,
+# not in the fast gate.
 [[example]]
 name = "session-audit"
 test = true
@@ -43,6 +55,15 @@ termion = "4"
 unicode-width = { workspace = true }
 lh-core = { path = "crates/lh-core" }
 lh-fields = { path = "crates/lh-fields" }
+
+# Tests run TLS handshakes and digests on every connection: crypto stays
+# optimized in dev builds. A cold build pays for it once.
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.rustls]
+opt-level = 3
+[profile.dev.package.rustls-webpki]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

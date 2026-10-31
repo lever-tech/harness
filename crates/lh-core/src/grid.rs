@@ -248,7 +248,7 @@ mod tests {
             Line::raw(Style::Accent, "a long queued prompt".into()),
         );
         for width in 1..=2 {
-            let shown = texts(&rows(&[waiting.clone()], width));
+            let shown = texts(&rows(std::slice::from_ref(&waiting), width));
             assert_eq!(shown.len(), 1);
             assert!(columns(&shown[0]) <= width, "{width}: {shown:?}");
             assert!(!shown[0].ends_with('\u{2026}'), "{width}: {shown:?}");
@@ -344,7 +344,7 @@ mod tests {
             }
             assert!(shown[0].starts_with('\u{250c}'), "{width}: {shown:?}");
             assert!(shown[1].starts_with('\u{2502}'), "{width}: {shown:?}");
-            assert_eq!(shown.len() > 4, true, "{width}: {shown:?}");
+            assert!(shown.len() > 4, "{width}: {shown:?}");
         }
         // A cell's words stay whole while its column can hold them, and its
         // text is all there however narrow it gets.

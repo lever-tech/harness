@@ -3418,8 +3418,10 @@ mod tests {
 
     #[test]
     fn a_window_that_holds_too_much_drops_its_oldest_rows_and_says_so() {
-        let mut core = Core::default();
-        core.window = 40;
+        let mut core = Core {
+            window: 40,
+            ..Core::default()
+        };
         for n in 0..20 {
             core.row(Line::raw(Style::Plain, format!("row {n}")));
         }

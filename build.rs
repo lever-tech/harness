@@ -21,7 +21,15 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     wasm();
-    let sources = ["src", "Cargo.toml", "Cargo.lock", "build.rs", "flake.nix"];
+    let sources = [
+        "src",
+        "crates",
+        "web",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "flake.nix",
+    ];
     for path in sources {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -83,9 +91,9 @@ fn wasm() {
     let out = env::var_os("OUT_DIR").expect("cargo runs a build script with OUT_DIR");
     let asset = Path::new(&out).join("lh.wasm");
     let local = Path::new("web/lh.wasm").to_owned();
-    // The build that embeds the asset must notice a new one.
+    // The build that embeds the asset must notice a new one. `main` watches
+    // the directory `web`, so a missing `web/lh.wasm` is not a change.
     println!("cargo:rerun-if-env-changed=LH_WASM");
-    println!("cargo:rerun-if-changed=web/lh.wasm");
     let named = env::var_os("LH_WASM")
         .map(PathBuf::from)
         .unwrap_or_else(|| local.clone());
