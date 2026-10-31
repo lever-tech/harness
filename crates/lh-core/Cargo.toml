@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 description = "Portable front-end values and scene for lh"
 
+[lib]
+doctest = false
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

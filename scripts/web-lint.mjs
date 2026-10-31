@@ -67,7 +67,7 @@ export function shadowed(source) {
 }
 
 /**
- * A contrast check for the token table: relative luminance per WCAG 2.1, and
+ * A contrast check for the sheet's colours: relative luminance per WCAG 2.1, and
  * the ratio between two `#rrggbb` values.
  */
 export function luminance(hex) {
@@ -81,27 +81,7 @@ export function contrast(a, b) {
   return (light + 0.05) / (dark + 0.05);
 }
 
-/** The pairs the sheet promises: body text, dim text, and structural lines. */
-export const TOKENS = [
-  { name: "dark foreground", fg: "#e6e6e6", bg: "#14161a", least: 4.5 },
-  { name: "dark dim", fg: "#b6bcc8", bg: "#14161a", least: 4.5 },
-  { name: "dark line", fg: "#6b6f77", bg: "#14161a", least: 3 },
-  { name: "dark accent-text", fg: "#a8c8ff", bg: "#14161a", least: 4.5 },
-  { name: "dark warn", fg: "#e0b341", bg: "#14161a", least: 4.5 },
-  { name: "dark bad", fg: "#e06c75", bg: "#14161a", least: 4.5 },
-  { name: "dark ok", fg: "#7fb37f", bg: "#14161a", least: 4.5 },
-  { name: "dark focus", fg: "#7fb3ff", bg: "#14161a", least: 3 },
-  { name: "light foreground", fg: "#1b1d21", bg: "#fafafa", least: 4.5 },
-  { name: "light dim", fg: "#4a515d", bg: "#fafafa", least: 4.5 },
-  { name: "light line", fg: "#8a8f98", bg: "#fafafa", least: 3 },
-  { name: "light accent-text", fg: "#14509f", bg: "#fafafa", least: 4.5 },
-  { name: "light warn", fg: "#7a5200", bg: "#fafafa", least: 4.5 },
-  { name: "light bad", fg: "#a3242b", bg: "#fafafa", least: 4.5 },
-  { name: "light ok", fg: "#2f6b34", bg: "#fafafa", least: 4.5 },
-  { name: "light focus", fg: "#1f5fbf", bg: "#fafafa", least: 3 },
-];
-
-/** The token table, as the stylesheet declares it: the dark block, then the
+/** The colour blocks, as the stylesheet declares them: the dark block, then the
  * one the light scheme takes. */
 export function declared(sheet) {
   const halves = String(sheet).split("@media (prefers-color-scheme: light)");
@@ -149,10 +129,10 @@ if (process.argv.includes("--self-test")) {
     const got = shadowed(source).length;
     if (got !== expected) throw new Error(`web-lint self-test: ${source} gave ${got}`);
   }
-  for (const token of TOKENS) {
-    const ratio = contrast(token.fg, token.bg);
-    if (ratio < token.least) throw new Error(`web-lint self-test: ${token.name} is ${ratio.toFixed(2)}:1`);
-  }
+  if (Math.round(contrast("#000000", "#ffffff")) !== 21) throw new Error("web-lint self-test: black on white is not 21:1");
+  const sheet = ":root { --lh-fg: #e6e6e6; --lh-bg: #14161a; }\n@media (prefers-color-scheme: light) { :root { --lh-fg: #1b1d21; --lh-bg: #fafafa; } }";
+  if (declared(sheet).length !== 2) throw new Error("web-lint self-test: two colour blocks are not read as two");
+  if (declared(sheet.split("@media")[0]).length !== 1) throw new Error("web-lint self-test: one colour block is not read as one");
   console.log("web-lint: fixtures pass");
   process.exit(0);
 }
@@ -185,8 +165,13 @@ try {
   bad += 1;
 }
 // The sheet's own values, against the background they sit on: what the file
-// promises is what is measured.
-for (const [index, block] of declared(sheet).entries()) {
+// promises is what is measured. Both schemes must be there to be measured.
+const blocks = declared(sheet);
+if (blocks.length < 2) {
+  console.error(`${root}/lh.css: ${blocks.length} of 2 colour blocks (dark, then light) declare --lh-fg and --lh-bg`);
+  bad += 1;
+}
+for (const [index, block] of blocks.entries()) {
   const scheme = index === 0 ? "dark" : "light";
   const pairs = [
     ["fg", "fg", 4.5],
@@ -215,14 +200,6 @@ for (const [index, block] of declared(sheet).entries()) {
   const accent = contrast(block.accent, block.bg);
   if (accent < 3) {
     console.error(`lh.css: ${scheme} accent is ${accent.toFixed(2)}:1, under 3:1`);
-    bad += 1;
-  }
-}
-// The table in `plan/` and this file must agree; the sheet wins.
-for (const token of TOKENS) {
-  const ratio = contrast(token.fg, token.bg);
-  if (ratio < token.least) {
-    console.error(`the token table: ${token.name} is ${ratio.toFixed(2)}:1, under ${token.least}:1`);
     bad += 1;
   }
 }

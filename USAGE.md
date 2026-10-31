@@ -25,11 +25,13 @@ file to `NAME.old`. Edit its profiles: each names an endpoint, a model, and an
 ```text
 nix develop --no-update-lock-file   # add --offline after fetching
 mk fetch          # download dependencies once
-mk                # fmt-check, clippy, Rust and client tests
+mk                # the gate: fmt-check, clippy, test, test-client-js, wasm-core, lint
 mk ci             # nix flake check: the same, as hermetic builds
 mk build          # release build, at target/release/lh
-mk test-client    # page, renderer, and composer in Node with a fake DOM
-mk wasm-core      # build the portable core for wasm32-unknown-unknown
+mk test           # every workspace crate's tests, one timed step per target
+mk test-client-js # page, renderer, and composer in Node with a fake DOM
+mk wasm-core      # check the portable core for wasm32-unknown-unknown
+mk lint           # the core's and the page's source guards, after their fixtures
 mk wasm-test      # build and test the real WebAssembly module in Node
 mk wasm-size      # enforce 1 MiB raw / 350 KiB gzip and name the artifact
 mk test-bin       # the binary tests; LH_BIN=PATH tests another build
@@ -40,6 +42,10 @@ nix build         # the binary, at result/bin/lh
 
 Use the [deployment procedure](#deployment) to put the binary on your `PATH`.
 A failing seeded test prints the `LH_SEED=N` that replays it.
+
+`mk` needs the devshell: each gate step runs inside a wall window measured by
+`scripts/budget`, which uses GNU `date` and `timeout`. A step over its window
+fails naming itself. Each worktree builds in its own `target/`.
 
 ## Deployment
 

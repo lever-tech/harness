@@ -1632,7 +1632,8 @@ fn a_version_nine_session_with_a_torn_tail_is_not_repaired_or_started() {
     let output = run(tmp.path(), "must not repair or start");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for expected in ["UnsupportedVersion", "found: 9", "expected: 12"] {
+    let current = format!("expected: {}", ::lh::session::VERSION);
+    for expected in ["UnsupportedVersion", "found: 9", &current] {
         assert!(stderr.contains(expected), "{stderr}");
     }
     assert_eq!(fs::read(&path).unwrap(), legacy);
