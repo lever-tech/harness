@@ -10,7 +10,7 @@ mod socket;
 use crate::{
     cancel,
     clock::Clock,
-    config::{self, Config},
+    config::Config,
     error::{Error, Result},
     file,
     runtime::{Client, Failure, Receipt, Returned},
@@ -943,8 +943,8 @@ impl View {
         }
     }
     /// Record the settings the client changed, where they differ from the
-    /// ones this server last read or wrote. A session that does not exist yet
-    /// keeps them for its first turn.
+    /// ones this server last read or wrote. A session that does not exist yet,
+    /// or whose log holds nothing yet, keeps them for its first turn.
     fn settle(&mut self) -> Result<()> {
         let settings = self.settings();
         if !settings.differs(self.settled.as_ref()) {
@@ -961,7 +961,7 @@ impl View {
             self.settled = Some(settings);
             return Ok(());
         }
-        if !self.path.exists() {
+        if !self.path.exists() || session::unstarted(&self.path) {
             return Ok(());
         }
         let written = session::settle(
@@ -1133,7 +1133,8 @@ fn environment(_: &mut View, _: Option<String>) -> Result<bool> {
 fn effort(serve: &mut View, value: Option<String>) -> Result<bool> {
     let value = value.ok_or(Error::new("InvalidArgument"))?;
     let mut next = serve.cfg.clone();
-    let effort = Effort::parse(&value).ok_or_else(|| config::invalid_effort(next.efforts()))?;
+    let effort =
+        Effort::parse(&value).ok_or_else(|| lh_config::settings::invalid_effort(next.efforts()))?;
     next.set_effort(effort)?;
     serve.adopt(next)?;
     Ok(true)
@@ -1207,26 +1208,9 @@ fn public_page(request: &http::Request) -> bool {
             || selected(request.path())
                 .is_ok_and(|(_, action)| action.is_empty() || action == APP_PAGE))
 }
-/// The colours a page starts from: only RGB crosses, since a palette index
-/// belongs to the terminal that draws it. `NO_COLOR` takes them all away.
-/// The accent is the one the session's id picks, as in the terminal, so
-/// every view of one session wears the same.
-fn page_colors(cfg: &Config, session: &str) -> Option<crate::ui::Colors> {
-    if crate::ui::ColorEnv::from_env().plain() {
-        return None;
-    }
-    let colors = &cfg.file.colors;
-    let rgb = |color: lh_core::color::Color| match color {
-        lh_core::color::Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
-        _ => None,
-    };
-    let colors = crate::ui::Colors {
-        accent: rgb(colors.accent.pick(session)),
-        foreground: rgb(colors.foreground),
-        secondary: rgb(colors.secondary),
-        background: rgb(colors.background),
-    };
-    (colors != crate::ui::Colors::default()).then_some(colors)
+/// The colours a page starts from, unless `NO_COLOR` takes them all away.
+fn page_colors(cfg: &Config) -> Option<lh_core::color::Colors> {
+    (!crate::ui::ColorEnv::from_env().plain()).then(|| cfg.ui.colors.clone())
 }
 
 /// Whether a path is one of the bundle's files: the page's controller, the
@@ -1492,7 +1476,7 @@ fn route(
                 let page = BOOT.replace("@SESSION@", id);
                 return http::app(&mut stream, &page);
             }
-            ("GET", "/commands") => return commands(&server.cfg.file.commands, &mut stream),
+            ("GET", "/commands") => return commands(&server.cfg.ui.commands, &mut stream),
             (_, "/" | "/commands") => return Err(Error::new("MethodNotAllowed")),
             ("GET", asset) if is_asset(asset) => return asset_of(&mut stream, asset),
             (_, asset) if is_asset(asset) => return Err(Error::new("MethodNotAllowed")),
@@ -1519,7 +1503,7 @@ fn route(
         match (method, action) {
             ("POST", "prompt") => {
                 let asked: Asked = body(&request)?;
-                let command = asked.command(&server.cfg.file.commands)?;
+                let command = asked.command(&server.cfg.ui.commands)?;
                 let view = server.view(id)?;
                 prompt(server, &view, asked, command, &mut stream)
             }
@@ -1847,11 +1831,11 @@ impl View {
                 compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
                 http: self.cfg.file.allow_http,
                 cost: self.cfg.profile.cost.is_some(),
-                notify: self.cfg.file.notify,
+                notify: self.cfg.ui.notify,
                 id: id.clone(),
                 environment,
                 auto: self.cfg.auto,
-                colors: page_colors(&self.cfg, &id),
+                colors: page_colors(&self.cfg),
             },
             auto: self.cfg.auto,
         }
@@ -2995,9 +2979,13 @@ mod tests {
                     }
                     (None, None) if line.is_empty() && !data.is_empty() => {
                         let event: Value = serde_json::from_str(&data).unwrap();
-                        events.extend(wire(&event));
                         data.clear();
-                        act(&events);
+                        // Each event is the last one once, however many one
+                        // frame carries.
+                        for event in wire(&event) {
+                            events.push(event);
+                            act(&events);
+                        }
                     }
                     (None, None) => {}
                 }
@@ -4460,7 +4448,7 @@ mod tests {
             |events| count(events, "done") == 1,
         );
         assert_ne!(receipt.borrow()["incarnation"], old);
-        assert_eq!(events.last().unwrap()["outcome"], "completed");
+        assert_eq!(done_of(&events)["outcome"], "completed");
         let log = records(
             &tmp.path()
                 .join("sessions")
@@ -4586,21 +4574,16 @@ mod tests {
             Clock::test(None),
         )
         .unwrap();
-        // Attaching settles nothing over the saved launcher. The page's
-        // accent is the one the session's id picks, as the terminal's is.
-        let accent = |seed: &str| match serve.cfg.file.colors.accent.pick(seed) {
-            lh_core::color::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
-            other => panic!("{other:?}"),
-        };
-        let (by_id, by_profile) = (accent("one"), accent(&serve.cfg.name));
-        assert_ne!(by_id, by_profile, "the seeds pick apart");
+        // Attaching settles nothing over the saved launcher. The facts carry
+        // the config's colours; the page picks the accent by the session's id.
         serve.connected().unwrap();
         let mut reading = fresh();
         let opened = drain(&mut serve, &mut reading);
         let meta = |events: &[Value]| events.iter().find(|e| e["type"] == "meta").cloned();
         let facts = meta(&opened).expect("the facts follow the snapshot");
         if !crate::ui::ColorEnv::from_env().plain() {
-            assert_eq!(facts["facts"]["colors"]["accent"], json!(by_id));
+            let colors = serde_json::to_value(&serve.cfg.ui.colors).unwrap();
+            assert_eq!(facts["facts"]["colors"], colors);
         }
         let saved = || session::recorded(&path).unwrap().1.unwrap();
         assert_eq!(saved().environment, Some(launcher.clone()));
@@ -5241,7 +5224,7 @@ mod tests {
                     release.send(()).unwrap();
                 }
             },
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
         assert_eq!(count(&events, "requested"), 1, "{events:?}");
         assert_eq!(count(&events, "generating"), 1, "{events:?}");
@@ -5301,7 +5284,7 @@ mod tests {
                     }
                 }
             },
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
         let asked = (events.iter())
             .find(|event| event["type"] == "approval")
@@ -5360,7 +5343,7 @@ mod tests {
                     );
                 }
             },
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
         assert!(tmp.path().join("first").is_file());
         let first = first.into_inner();
@@ -5390,7 +5373,7 @@ mod tests {
                     assert_eq!(server.request("POST", "/answer", Some(&deny)).1["ok"], true);
                 }
             },
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
         assert!(second.get().is_some());
         assert!(!tmp.path().join("never").exists());
@@ -5472,9 +5455,9 @@ mod tests {
                 assert!(!tmp.path().join("approved").exists());
                 assert_eq!(server.request("POST", "/answer", Some(&answer_body(event, "allow"))).1["ok"], true);
             },
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
-        assert!(acted.get());
+        assert!(acted.get(), "{events:?}");
         assert!(tmp.path().join("approved").is_file());
         let log = server.log();
         let prompts: Vec<_> = log
@@ -5498,7 +5481,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(events.last().unwrap()["outcome"], "completed");
+        assert_eq!(done_of(&events)["outcome"], "completed");
         assert_eq!(peer.finish().len(), 2);
     }
 
@@ -5597,7 +5580,8 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| event["type"] == "done" && event["error"] == "Cancelled")
+                .any(|event| event["type"] == "done" && event["error"] == "Cancelled"),
+            "{events:?}"
         );
         assert_eq!(terminal.poll().unwrap().busy, None);
         let second = terminal
@@ -5694,7 +5678,7 @@ mod tests {
                     cancelled.set(true);
                 }
             },
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
         assert!(
             events.iter().any(|event| event["type"] == "approval"),
@@ -5743,7 +5727,7 @@ mod tests {
                 release.send(()).unwrap();
             },
             |_| {},
-            |events| events.iter().any(|event| event["type"] == "done"),
+            ended,
         );
         assert!(
             events
@@ -5834,11 +5818,15 @@ mod tests {
                     assert_eq!(status, 200, "{answer}");
                 },
                 |_| {},
-                |events| events.iter().any(|event| event["type"] == "done"),
+                ended,
             )
         };
         // The first turn is the one that makes the session.
-        assert_eq!(turn("hello").last().unwrap()["outcome"], "completed");
+        let done = |events: &[Value]| {
+            let done = events.iter().rfind(|event| event["type"] == "done");
+            done.map(|event| event["outcome"].clone())
+        };
+        assert_eq!(done(&turn("hello")), Some(json!("completed")));
         // Changing effort records the settings and a new request frame.
         let before = server.log().len();
         let (status, body) = server.request("POST", "/prompt", Some(r#"{"text":"/effort low"}"#));
@@ -5854,7 +5842,7 @@ mod tests {
             1
         );
         let events = turn("again");
-        assert_eq!(events.last().unwrap()["outcome"], "completed", "{events:?}");
+        assert_eq!(done(&events), Some(json!("completed")), "{events:?}");
     }
 
     #[test]
@@ -5970,13 +5958,18 @@ mod tests {
                 assert_eq!(status, 200, "{answer}");
             },
             |_| {},
-            |events| {
-                events.iter().any(|event| event["type"] == "done")
-                    && events
-                        .last()
-                        .is_some_and(|event| event["type"] == "control")
-            },
+            ended,
         )
+    }
+    /// The last turn end the stream saw.
+    fn done_of(events: &[Value]) -> &Value {
+        (events.iter().rfind(|event| event["type"] == "done")).expect("a done event")
+    }
+    /// Whether the stream saw a turn end and the authority run nothing after.
+    fn ended(events: &[Value]) -> bool {
+        events.iter().any(|event| event["type"] == "done")
+            && (events.last())
+                .is_some_and(|event| event["type"] == "control" && event["run"].is_null())
     }
     /// How many events of `kind` the stream sent.
     /// The authority's events in the vocabulary the older serve tests use.
@@ -6495,6 +6488,28 @@ mod tests {
                     && record["message"]["content"] == "finished"),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn a_log_a_turn_made_but_has_not_begun_is_a_session_not_begun() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        let server = server(tmp.path(), &peer.url, json!({}));
+        let (_, list) = server.request("GET", "/sessions", None);
+        let incarnation = list["incarnation"].as_str().unwrap().to_owned();
+        let session = server.session();
+        crate::file::create_dir(&session).unwrap();
+        // The empty log a turn makes before it writes the header.
+        crate::file::create_file(&session.join("conversation.jsonl"), b"").unwrap();
+        for at in ["0".to_owned(), format!("{incarnation}:10:1:0")] {
+            server.at.replace(at);
+            let events = server.view(
+                || {},
+                |_| {},
+                |events| events.last().is_some_and(|event| event["type"] == "status"),
+            );
+            assert_eq!(events.last().unwrap()["busy"], false, "{events:?}");
+        }
     }
 
     #[test]

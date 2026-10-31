@@ -9,6 +9,7 @@ use crate::{
 use lh_core::{Moment, Wall};
 use std::{
     fs,
+    os::fd::RawFd,
     path::PathBuf,
     sync::{
         Arc,
@@ -149,11 +150,41 @@ impl Clock {
             cancel::check(flag)?;
         }
     }
+    /// Waits as [`Clock::sleep`] does, but a system clock's wait ends as soon
+    /// as `fd` has input or hung up: a reader wakes on its data, not on its
+    /// next look.
+    pub fn readable(&self, flag: &Flag, fd: RawFd, duration: Duration) -> Result<()> {
+        cancel::check(flag)?;
+        if self.test.is_some() {
+            self.advance(duration);
+            return Ok(());
+        }
+        let end = Instant::now() + duration;
+        loop {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || readable(fd, remaining.min(Duration::from_millis(5))) {
+                return Ok(());
+            }
+            cancel::check(flag)?;
+        }
+    }
     /// Moves a test clock forward by `duration`.
     pub fn advance(&self, duration: Duration) {
         let test = self.test.as_ref().expect("a test clock");
         test.slept.fetch_add(millis(duration), Ordering::Relaxed);
     }
+}
+
+/// Whether `fd` has input, or hung up, within `wait` of real time.
+pub fn readable(fd: RawFd, wait: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+    // SAFETY: one initialized pollfd for a descriptor the caller holds open.
+    unsafe { libc::poll(&mut poll, 1, millis) > 0 }
 }
 
 impl Test {

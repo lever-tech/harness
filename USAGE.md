@@ -140,7 +140,7 @@ including background requests to the ChatGPT host with the login's token.
 Only direct native
 Anthropic requests have built-in lifetime defaults; other providers need
 `prompt_cache` metadata, which neither enables caching nor changes requests.
-See [Cache warming in the config manual](src/config.md#cache-warming) for
+See [Cache warming in the config manual](crates/lh-config/src/config.md#cache-warming) for
 settings, lifetime selection, and price requirements.
 
 A refresh is a real, separately billed replay of the saved request with a
@@ -711,7 +711,7 @@ local stdio bridge.
 YAML, where `#` starts a comment. Each field comes from the profile, else
 the file, else the built-in default. `lh config help` is the manual: every
 field, what it accepts, the layer that may set it, and the blocks a field
-takes. `lh config default` prints the [built-in file](src/config.yaml)
+takes. `lh config default` prints the [built-in file](crates/lh-config/src/config.yaml)
 without writing it, and `lh config show` prints what applies as a config file
 lh loads, each value marked with where it comes from, naming the file that set
 it. `--profile` picks a profile,

@@ -1,8 +1,9 @@
 //! Serde owns YAML syntax, for the files a user writes: the configuration and
 //! a policy. Bounded and strict — duplicate keys, depth, no tags — where logs,
 //! wire bodies and runtime frames stay JSON (`json`).
-use crate::error::{Error, Fact, Result};
+use lh_core::error::{Error, Fact, Result};
 use serde::de::DeserializeOwned;
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use serde_yaml::Value;
 
 /// Nesting lh reads: deeper than any setting, shallow enough to refuse.

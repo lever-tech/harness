@@ -36,7 +36,7 @@
 - Change the compaction prompt's rules only after a new seeded eval.
 - A grammar lives in its help text, not in tables; each front end says what
   it does with every command, and a test holds the two together.
-- The config manual is `src/config.md`, printed by `lh config help`. Its field
+- The config manual is `crates/lh-config/src/config.md`, printed by `lh config help`. Its field
   reference is generated from `Layer` itself: a field's doc comment is its row,
   its type says what it takes (`Accepts`), and the layer that may set it comes
   from `FILE_ONLY` and `PROFILE_ONLY`. A field without a doc comment does not
@@ -205,8 +205,9 @@
 - A data table names its source and rule.
 - `cargo fmt`, Clippy clean, direct control flow.
 - Crate edges point down; Cargo enforces them. `lh-core` holds values,
-  formats and rules; `lh-front` the portable front end, on `lh-core`; the
-  native root and `lh-wasm` sit above both. A crate names another's items by
+  formats and rules; `lh-config` the settings parsed from text, on
+  `lh-core`; `lh-front` the portable front end, on `lh-core`; the native root
+  and `lh-wasm` sit above them. A crate names another's items by
   their module paths; only a crate root re-exports, each line under
   `#[allow(clippy::useless_attribute, clippy::pub_use)]`.
 - The fences are compiled, never a line scan: Cargo's dependencies; the

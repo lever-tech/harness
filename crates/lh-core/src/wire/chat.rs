@@ -545,7 +545,7 @@ mod tests {
     }
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
-            include_str!("../../../../src/prompts/shell.md"),
+            include_str!("../../../lh-config/src/prompts/shell.md"),
             60,
             &[],
         )]
@@ -1204,7 +1204,7 @@ mod tests {
         let rules = changed(0, Message::text(Role::System, "new rules".into()));
         assert_eq!(sent(&rules, tool()), [false, false]);
         let tools = vec![conversation::shell_schema(
-            include_str!("../../../../src/prompts/shell.md"),
+            include_str!("../../../lh-config/src/prompts/shell.md"),
             61,
             &[],
         )];

@@ -96,6 +96,7 @@ name = "lh"
 version = "0.0.0"
 dependencies = [
  "httparse",
+ "lh-config",
  "lh-core",
  "lh-fields",
  "lh-front",
@@ -106,8 +107,18 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "serde_yaml",
  "termion",
+]
+
+[[package]]
+name = "lh-config"
+version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "lh-fields",
+ "serde",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/lh-config",
     "crates/lh-core",
     "crates/lh-fields",
     "crates/lh-front",
@@ -75,8 +76,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = "0.9.34"
 termion = "4"
+lh-config = { path = "crates/lh-config" }
 lh-core = { path = "crates/lh-core" }
 lh-fields = { path = "crates/lh-fields" }
 lh-front = { path = "crates/lh-front" }

@@ -673,7 +673,7 @@ impl Session {
                     .clone()
                     .ok_or(Error::new("InvalidSession"))?;
                 if !frame.wire.efforts().contains(&effort) {
-                    return Err(crate::config::invalid_effort(frame.wire.efforts()));
+                    return Err(lh_config::settings::invalid_effort(frame.wire.efforts()));
                 }
                 frame.effort = Some(effort);
                 Some(frame)

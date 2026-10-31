@@ -14,7 +14,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -163,24 +163,6 @@ pub fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     };
     read().map_err(|error| error.path(path))
 }
-/// `path` against `base`, with `.` and `..` folded away lexically.
-pub fn resolve(base: &Path, path: &Path) -> Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().is_empty() || path.as_os_str().as_bytes().contains(&0) {
-        return Err(Error::new("InvalidPath"));
-    }
-    let mut result = PathBuf::new();
-    for part in base.join(path).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            other => result.push(other.as_os_str()),
-        }
-    }
-    Ok(result)
-}
 /// `Ok` for an existing directory; else `InvalidDirectory`, naming the path
 /// and the system's reason.
 #[track_caller]
@@ -198,7 +180,7 @@ pub fn executable(path: &Path) -> bool {
 }
 /// `path` against the current directory.
 pub fn absolute(path: &Path) -> Result<PathBuf> {
-    resolve(&std::env::current_dir()?, path)
+    lh_config::document::resolve(&std::env::current_dir()?, path)
 }
 
 /// How `Directory::file` opens a name.

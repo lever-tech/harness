@@ -356,13 +356,11 @@ impl View {
             "auto": self.core.meta.auto,
             "http": self.core.meta.http,
         });
-        if let Some(colors) = &self.core.meta.colors
+        if let Some(colors) = (self.core.meta.colors.as_ref())
+            .and_then(|colors| page_colors(colors, &self.core.meta.id))
             && let Some(object) = session.as_object_mut()
         {
-            object.insert(
-                "colors".into(),
-                serde_json::to_value(colors).unwrap_or(serde_json::Value::Null),
-            );
+            object.insert("colors".into(), colors);
         }
         let elapsed = self
             .core
@@ -676,6 +674,22 @@ fn failure_result(failure: &wire::Failed) -> Result<Outcome> {
 
 /// One transcript row as the document contract carries it: its id and kind,
 /// its runs, and the links its text holds.
+/// The colours a page starts from: only RGB crosses, since a palette index
+/// belongs to the terminal that draws it. The accent is the one the session's
+/// id picks, as in the terminal, so every view of one session wears the same.
+fn page_colors(colors: &lh_core::color::Colors, id: &str) -> Option<serde_json::Value> {
+    let named = [
+        ("accent", colors.accent.pick(id)),
+        ("foreground", colors.foreground),
+        ("secondary", colors.secondary),
+        ("background", colors.background),
+    ];
+    let rgb: serde_json::Map<_, _> = (named.into_iter())
+        .filter_map(|(name, color)| Some((name.to_owned(), color.hex()?.into())))
+        .collect();
+    (!rgb.is_empty()).then_some(serde_json::Value::Object(rgb))
+}
+
 fn row_json(row: &Row) -> serde_json::Value {
     let mut object = serde_json::json!({
         "id": row.id,
@@ -835,6 +849,27 @@ pub fn style_name(style: crate::line::Style) -> &'static str {
 mod tests {
     use super::*;
     use lh_core::meta::Meta;
+
+    #[test]
+    fn a_page_gets_the_rgb_colours_and_the_accent_its_session_picks() {
+        let colors: lh_core::color::Colors = serde_json::from_value(serde_json::json!({
+            "foreground": "#eeeeee",
+            "secondary": 8,
+            "accent": ["#7fb3ff", "#ff7f7f", 3],
+        }))
+        .unwrap();
+        for id in ["one", "two", "three", "four"] {
+            let page = page_colors(&colors, id).unwrap();
+            assert_eq!(page["foreground"], "#eeeeee");
+            assert!(page.get("secondary").is_none() && page.get("background").is_none());
+            let accent = colors.accent.pick(id).hex();
+            assert_eq!(page["accent"].as_str().map(str::to_owned), accent, "{id}");
+        }
+        assert_eq!(page_colors(&lh_core::color::Colors::default(), "one"), None);
+        // The facts carry the config's colours as it spells them.
+        let back = serde_json::from_value(serde_json::to_value(&colors).unwrap()).unwrap();
+        assert_eq!(colors, back);
+    }
     use lh_core::wire::{Done, RecordedSettings};
 
     fn program() -> Program {

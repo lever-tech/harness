@@ -549,8 +549,18 @@ pub fn follow_all(path: &Path, flag: &Flag) -> Result<(History, Tail)> {
 }
 fn follow_with(path: &Path, limit: Option<usize>, flag: &Flag) -> Result<(History, Tail)> {
     let mut log = reader(path)?;
+    // The empty log a turn makes before its header is no session yet, to a
+    // reader as much as no log is.
+    if log.metadata()?.len() == 0 {
+        return Err(Error::new(Error::FILE_NOT_FOUND));
+    }
     let scan = replay(&mut log, true, limit, flag)?;
     Ok((scan.history, Tail::new(path, scan.bytes as u64)))
+}
+/// Whether the session at `path` has a log that holds nothing yet: the one
+/// a turn makes before it writes the header.
+pub fn unstarted(path: &Path) -> bool {
+    std::fs::metadata(path.join(LOG)).is_ok_and(|meta| meta.len() == 0)
 }
 /// Whether a turn holds the session at `path`, in this process or another.
 pub fn busy(path: &Path) -> bool {
@@ -2269,7 +2279,7 @@ mod tests {
         let (session, _) = Session::open(&path).unwrap();
         drop(session);
         // Readers see no session yet; the next writer starts one.
-        assert_eq!(read(&path).err().unwrap().name(), "InvalidSession");
+        assert_eq!(read(&path).err().unwrap().name(), Error::FILE_NOT_FOUND);
         assert!(Session::open(&path).unwrap().1);
         fs::write(path.join(LOG), b"{\"type\":\"session\"").unwrap();
         assert_eq!(load_error(&path).name(), "IncompleteRecord");
@@ -2640,7 +2650,7 @@ mod tests {
             // Cut to nothing, there is no session yet: the next writer
             // starts one.
             if cut == 0 {
-                assert_eq!(loaded.err().unwrap().name(), "InvalidSession");
+                assert_eq!(loaded.err().unwrap().name(), Error::FILE_NOT_FOUND);
                 assert!(Session::open(&path).unwrap().1);
                 return;
             }

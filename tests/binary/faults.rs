@@ -308,7 +308,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
     // the full `RETRY_MAX` times.
     fuzz_parallel!(28, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
-        let retry_max = ::lh::config::RETRY_MAX.into();
+        let retry_max = ::lh_config::settings::RETRY_MAX.into();
         let mut calls = 0;
         let mut faults: Vec<Fault> = (0..64)
             .map(|_| match Fault::random(rng) {

@@ -180,13 +180,13 @@ fn prepare(cfg: &mut Config, case: Case) -> Result<()> {
     cfg.profile.mcp.clear();
     cfg.profile.agents.clear();
     cfg.file.mcp_servers.clear();
-    cfg.prompts = config::Prompts {
+    cfg.prompts = lh_config::prompts::Prompts {
         instructions: SYSTEM.into(),
         compact: config::COMPACT.into(),
         resume: config::RESUME.into(),
-        shell: config::SHELL.into(),
-        mcp: config::MCP.into(),
-        agent: config::AGENT.into(),
+        shell: lh_config::prompts::SHELL.into(),
+        mcp: lh_config::prompts::MCP.into(),
+        agent: lh_config::prompts::AGENT.into(),
     };
     authorize(&turn::frame(cfg, &[]), &cfg.prompts.compact)
 }
@@ -2076,7 +2076,8 @@ printf 'synthetic-eval-key\n'
                 .count(),
             3
         );
-        let mut shell = lh_core::conversation::shell_schema(config::SHELL, 60, &[Kind::Png]);
+        let mut shell =
+            lh_core::conversation::shell_schema(lh_config::prompts::SHELL, 60, &[Kind::Png]);
         shell["type"] = "function".into();
         shell["strict"] = false.into();
         for (i, body) in run.requests.iter().enumerate() {

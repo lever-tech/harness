@@ -25,21 +25,9 @@ pub struct Meta {
     pub environment: String,
     /// The session runs with `--auto`, so every call is allowed.
     pub auto: bool,
-    /// The colours the config gives, when it gives any. A page reads them as
-    /// the tokens it starts from; a terminal keeps its own.
-    pub colors: Option<Colors>,
-}
-
-/// The session's own colours, as the config spells them. A terminal keeps what
-/// its palette makes of the names; a page needs values, so only RGB crosses.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
-pub struct Colors {
-    /// The session's accent, as `#rrggbb`.
-    pub accent: Option<String>,
-    pub foreground: Option<String>,
-    pub secondary: Option<String>,
-    pub background: Option<String>,
+    /// The colours the config gives, unless the host draws none. A page
+    /// starts from their RGB ones; a terminal keeps its own.
+    pub colors: Option<crate::color::Colors>,
 }
 
 #[cfg(test)]

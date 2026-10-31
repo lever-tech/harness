@@ -610,7 +610,7 @@ mod tests {
     use lh_testkit::fuzz;
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
-            include_str!("../../../../src/prompts/shell.md"),
+            include_str!("../../../lh-config/src/prompts/shell.md"),
             60,
             &[],
         )]
