@@ -2,7 +2,10 @@
 //! capacity before replacing a set; only this worker takes its server map.
 use super::owner::Session;
 use lh_core::error::{Error, Result};
-use lh_host::{clock::Clock, mcp::Servers};
+use lh_host::{
+    clock::{Clock, Wake},
+    mcp::Servers,
+};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
@@ -27,8 +30,8 @@ struct Pending {
 struct Shared {
     pending: Mutex<Pending>,
     changed: Condvar,
-    #[cfg(test)]
-    idle_reads: std::sync::atomic::AtomicUsize,
+    /// The registry's loop, told when cleanup finishes a step.
+    wake: Option<Arc<Wake>>,
 }
 pub(super) struct Reaper {
     shared: Arc<Shared>,
@@ -38,7 +41,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 impl Reaper {
-    pub fn new(clock: Clock) -> Result<Arc<Self>> {
+    pub fn new(clock: Clock, wake: Option<Arc<Wake>>) -> Result<Arc<Self>> {
         let shared = Arc::new(Shared {
             pending: Mutex::new(Pending {
                 sets: Vec::new(),
@@ -50,8 +53,7 @@ impl Reaper {
                 pause: None,
             }),
             changed: Condvar::new(),
-            #[cfg(test)]
-            idle_reads: std::sync::atomic::AtomicUsize::new(0),
+            wake,
         });
         let cleanup = shared.clone();
         let worker = thread::Builder::new()
@@ -75,10 +77,6 @@ impl Reaper {
         Ok(())
     }
     pub fn idle(&self) -> bool {
-        #[cfg(test)]
-        self.shared
-            .idle_reads
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let pending = lock(&self.shared.pending);
         pending.outstanding == 0 && pending.owners == 0
     }
@@ -99,12 +97,6 @@ impl Reaper {
         pending.owners = sessions.len();
         pending.sessions = sessions;
         self.shared.changed.notify_one();
-    }
-    #[cfg(test)]
-    pub fn observations(&self) -> usize {
-        self.shared
-            .idle_reads
-            .load(std::sync::atomic::Ordering::Acquire)
     }
     #[cfg(test)]
     pub fn pause(
@@ -161,6 +153,9 @@ fn run(shared: Arc<Shared>, clock: Clock) {
             drop(sets); // maps were emptied above, on this worker only
             lock(&shared.pending).outstanding -= count;
             shared.changed.notify_all();
+            if let Some(wake) = &shared.wake {
+                wake.poke();
+            }
             continue;
         }
         if closing.is_empty() && pending.closing {
@@ -176,6 +171,9 @@ fn run(shared: Arc<Shared>, clock: Clock) {
         });
         lock(&shared.pending).owners = closing.len();
         shared.changed.notify_all();
+        if let Some(wake) = &shared.wake {
+            wake.poke();
+        }
         if !closing.is_empty() {
             thread::park_timeout(Duration::from_millis(20));
         }
@@ -189,7 +187,7 @@ mod tests {
 
     #[test]
     fn capacity_counts_inflight_and_queued_sets_and_refuses_without_touching_owner() {
-        let reaper = Reaper::new(Clock::test(None)).unwrap();
+        let reaper = Reaper::new(Clock::test(None), None).unwrap();
         let (entered, release) = reaper.pause();
         let first = Arc::new(Servers::new(Clock::test(None)));
         reaper.try_retire(&first).unwrap();

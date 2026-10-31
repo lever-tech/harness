@@ -18,6 +18,8 @@ use std::thread::JoinHandle;
 pub struct Lane {
     clock: Clock,
     inner: Mutex<Inner>,
+    /// Told when a refresh finishes, so its owner looks without polling.
+    notify: Arc<dyn Fn() + Send + Sync>,
 }
 struct Snapshot {
     request: Arc<Prepared>,
@@ -38,6 +40,9 @@ struct Inner {
     snapshot: Option<Snapshot>,
     generation: u64,
     real_at_ms: u64,
+    /// The wall clock at `real_at_ms`, so the next refresh's wall time is
+    /// the same number at every tick.
+    real_wall_ms: u64,
     refreshed_at_ms: u64,
     next_at_ms: Option<u64>,
     expected_end: Option<u64>,
@@ -55,15 +60,17 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|error| error.into_inner())
 }
 impl Lane {
-    pub fn new(clock: Clock) -> Arc<Self> {
+    pub fn new(clock: Clock, notify: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             clock,
+            notify,
             inner: Mutex::new(Inner {
                 mode: Mode::Streaming,
                 client: None,
                 snapshot: None,
                 generation: 0,
                 real_at_ms: 0,
+                real_wall_ms: 0,
                 refreshed_at_ms: 0,
                 next_at_ms: None,
                 expected_end: None,
@@ -137,6 +144,7 @@ impl Lane {
             generation,
         });
         inner.real_at_ms = self.clock.moment().millis();
+        inner.real_wall_ms = self.clock.wall_ms();
         inner.refreshed_at_ms = inner.real_at_ms;
         inner.next_at_ms = None;
         inner.real_busy = true;
@@ -303,9 +311,7 @@ impl Lane {
                 .into()
             }),
             next_at_ms: eligible.then(|| {
-                self.clock
-                    .wall_ms()
-                    .saturating_add(next.saturating_sub(now))
+                (inner.real_wall_ms).saturating_add(next.saturating_sub(inner.real_at_ms))
             }),
             decision: Some(decision),
         };
@@ -332,11 +338,13 @@ impl Lane {
         let flag = Arc::new(Flag::new(false));
         let worker_flag = flag.clone();
         let (send, result) = mpsc::sync_channel(1);
+        let notify = self.notify.clone();
         let handle = std::thread::Builder::new()
             .name("cache-warm".into())
             .spawn(move || {
                 let result = request::execute(&prepared, phase, &client, &worker_flag);
                 let _ = send.send(result);
+                notify();
             });
         match handle {
             Ok(handle) => {
@@ -369,6 +377,38 @@ impl Lane {
             && inner.job.is_none()
             && inner.snapshot.is_some()
             && inner.next_at_ms.is_none_or(|at| now >= at)
+    }
+    /// How long until a tick can change something: a refresh falls due, a
+    /// refresh outlives its bound, or the snapshot's horizon or cache
+    /// lifetime ends. `None` while nothing is timed. Call it after a tick.
+    pub fn next_tick(&self) -> Option<std::time::Duration> {
+        let inner = lock(&self.inner);
+        let now = self.clock.moment().millis();
+        let mut due: Vec<u64> = Vec::new();
+        if let Some(job) = &inner.job {
+            due.push(job.started_ms.saturating_add(30_000));
+        }
+        if let Some(snapshot) = &inner.snapshot
+            && !inner.blocked
+        {
+            if let Some(ttl) = snapshot.request.ttl_s {
+                due.push(inner.refreshed_at_ms.saturating_add(u64::from(ttl) * 1000));
+                if let Some(delay) = warming::delay_ms(ttl) {
+                    due.push(
+                        (inner.next_at_ms).unwrap_or(inner.refreshed_at_ms.saturating_add(delay)),
+                    );
+                }
+            }
+            let horizon = match inner.active {
+                true => warming::ACTIVE_LIMIT_MS,
+                false => warming::IDLE_LIMIT_MS,
+            };
+            due.push(inner.real_at_ms.saturating_add(horizon));
+        }
+        // What is due already, the tick before this looked at; a moment it
+        // put off waits for the change that unblocks it, never a spin.
+        let at = due.into_iter().filter(|at| *at > now).min()?;
+        Some(std::time::Duration::from_millis(at - now))
     }
     /// A running refresh holds the owner; billing it finished never does:
     /// the owner appends it once, and drops it if the log refuses.

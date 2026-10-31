@@ -136,6 +136,8 @@ impl Host {
         let registry = registry::Registry::new(sessions, clock, false)?;
         let stop = Arc::new(lh_host::cancel::Flag::new(false));
         let (weak, stopping) = (Arc::downgrade(&registry), stop.clone());
+        let wake = registry.wake.clone();
+        // Maintenance runs when an owner changes or its timer falls due.
         let maintenance = std::thread::Builder::new()
             .name("runtime-local".into())
             .spawn(move || {
@@ -144,8 +146,9 @@ impl Host {
                     if stopping.load(std::sync::atomic::Ordering::Acquire) && !registry.busy() {
                         break;
                     }
+                    let due = registry.due();
                     drop(registry);
-                    std::thread::park_timeout(std::time::Duration::from_millis(20));
+                    wake.wait(None, due);
                 }
             })?;
         Ok(Self {
@@ -162,6 +165,7 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.registry.interrupt();
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.registry.wake.poke();
         if let Some(maintenance) = self.maintenance.take() {
             let _ = maintenance.join();
         }

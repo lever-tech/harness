@@ -4,10 +4,11 @@ use super::{owner::Session, reaper::Reaper};
 use crate::turn::{ChildStart, Spawn};
 use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
-use lh_host::client::Status;
-#[cfg(test)]
-use lh_host::client::Update;
-use lh_host::{cancel::Flag, clock::Clock};
+use lh_host::client::{Status, Stop, WATCH};
+use lh_host::{
+    cancel::Flag,
+    clock::{Clock, Wake},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -70,6 +71,9 @@ pub(super) struct Registry {
     settings_cursor: AtomicUsize,
     pub budget: Arc<QuestionBudget>,
     pub reaper: Arc<Reaper>,
+    /// Poked by every owner change and cleanup step: the loop that
+    /// maintains this registry sleeps on it until the next due moment.
+    pub wake: Arc<Wake>,
     incarnation: String,
     /// Runs between this pass's snapshot and its eviction, so a test can
     /// create an owner the way a concurrent caller gives birth to one.
@@ -78,17 +82,20 @@ pub(super) struct Registry {
 }
 impl Registry {
     pub fn new(sessions: Option<PathBuf>, clock: Clock, approvals: bool) -> Result<Arc<Self>> {
+        let wake = Wake::new()?;
         // Lifecycle cleanup must not consume the model/test clock.
-        let reaper = Reaper::new(Clock::default())?;
-        Self::with_reaper(sessions, clock, approvals, reaper)
+        let reaper = Reaper::new(Clock::default(), Some(wake.clone()))?;
+        Self::with_reaper(sessions, clock, approvals, reaper, wake)
     }
     pub fn with_reaper(
         sessions: Option<PathBuf>,
         clock: Clock,
         approvals: bool,
         reaper: Arc<Reaper>,
+        wake: Arc<Wake>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            wake,
             entries: Mutex::new(BTreeMap::new()),
             sessions,
             clock,
@@ -154,6 +161,7 @@ impl Registry {
             self.approvals,
             self.reaper.clone(),
             self.incarnation.clone(),
+            Some(self.wake.clone()),
         );
         entries.insert(path, session.clone());
         Ok(session)
@@ -212,6 +220,13 @@ impl Registry {
         // Each removed owner has handed off its set; its destructor is cheap.
         drop(removed);
     }
+    /// How long the loop may sleep before an owner's timer falls due.
+    pub fn due(&self) -> Option<std::time::Duration> {
+        self.snapshot()
+            .iter()
+            .filter_map(|session| session.next_tick())
+            .min()
+    }
     pub fn busy(&self) -> bool {
         self.snapshot()
             .iter()
@@ -260,7 +275,15 @@ impl Registry {
                 }
             }
             start.interactive &= registry.approvals;
-            registry.session(&start.path)?.child(start, parent.clone())
+            let child = registry.session(&start.path)?;
+            // The child's questions show in its parent's views.
+            let owner = parent.as_ref().and_then(|parent| {
+                (registry.snapshot().into_iter()).find(|session| session.path == parent.path)
+            });
+            child
+                .signal
+                .follow(owner.as_ref().map(|owner| &owner.signal));
+            child.child(start, parent.clone())
         })
     }
     fn descendants(&self, root: &Session, run: u64) -> Vec<(Arc<Session>, String)> {
@@ -303,27 +326,8 @@ impl Registry {
         }
         found
     }
-    /// The authority at one moment, for tests: its own status with every
-    /// running child's approvals merged in, as the shared authority does.
-    #[cfg(test)]
-    pub fn poll(
-        &self,
-        session: &Session,
-        client: &str,
-        finished: u64,
-        returned: u64,
-    ) -> Result<Update> {
-        let mut update = session.poll(client, finished, returned)?;
-        if let Some(run) = update.busy {
-            for (child, label) in self.descendants(session, run) {
-                for mut question in child.questions() {
-                    question.child = Some(label.clone());
-                    update.questions.push(question);
-                }
-            }
-        }
-        Ok(update)
-    }
+    /// A view's status, with every running descendant's approvals merged
+    /// in, and the version it stands at.
     pub fn status(
         &self,
         session: &Session,
@@ -331,17 +335,33 @@ impl Registry {
         returned: u64,
         warnings: u64,
         claim: bool,
-    ) -> Result<Status> {
-        let mut status = session.status(client, returned, warnings, claim)?;
-        if let Some(run) = status.busy {
+    ) -> Result<(u64, Status)> {
+        session.view(client, returned, warnings, claim, &|run| {
+            let mut questions = Vec::new();
             for (child, label) in self.descendants(session, run) {
                 for mut question in child.questions() {
                     question.child = Some(label.clone());
-                    status.questions.push(question);
+                    questions.push(question);
                 }
             }
-        }
-        Ok(status)
+            questions
+        })
+    }
+    /// The status once the session's version passes `since`, `stop` says
+    /// so, or [`WATCH`] passes unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn watch(
+        &self,
+        session: &Session,
+        client: &str,
+        since: u64,
+        returned: u64,
+        warnings: u64,
+        claim: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(u64, Status)> {
+        session.signal.wait(since, WATCH, stop);
+        self.status(session, client, returned, warnings, claim)
     }
     fn target(&self, session: &Arc<Session>, run: u64) -> Option<Arc<Session>> {
         let current = session.busy()?;
@@ -398,17 +418,18 @@ impl Registry {
         }
         true
     }
-    pub fn stop(&self, session: &Arc<Session>, run: u64) -> bool {
+    pub fn stop(&self, session: &Arc<Session>, run: u64) -> Stop {
         let Some(target) = self.target(session, run) else {
-            return false;
+            return Stop::Ended;
         };
         let linked: Vec<_> = self
             .descendants(&target, run)
             .into_iter()
             .filter_map(|(child, _)| child.active_work())
             .collect();
-        if !target.stop(run) {
-            return false;
+        let stop = target.stop(run);
+        if stop != Stop::Stopped {
+            return stop;
         }
         // Captured work handles cannot retarget independent idle starts.
         // Close their admission/approval gates now; maintenance stops the
@@ -416,7 +437,7 @@ impl Registry {
         for work in linked {
             work.stop();
         }
-        true
+        Stop::Stopped
     }
 }
 impl Drop for Registry {
@@ -562,9 +583,10 @@ mod tests {
     #[test]
     fn blocked_cleanup_keeps_full_idle_registry_resident_without_extra_owners() {
         let tmp = tempdir();
-        let reaper = Reaper::new(Clock::test(None)).unwrap();
+        let wake = Wake::new().unwrap();
+        let reaper = Reaper::new(Clock::test(None), Some(wake.clone())).unwrap();
         let registry =
-            Registry::with_reaper(None, Clock::test(None), true, reaper.clone()).unwrap();
+            Registry::with_reaper(None, Clock::test(None), true, reaper.clone(), wake).unwrap();
         let (entered, release) = reaper.pause();
         reaper
             .try_retire(&Arc::new(lh_host::mcp::Servers::new(Clock::test(None))))
@@ -604,9 +626,10 @@ mod tests {
     #[test]
     fn registry_drop_hands_unretired_owners_to_the_same_blocked_worker() {
         let tmp = tempdir();
-        let reaper = Reaper::new(Clock::test(None)).unwrap();
+        let wake = Wake::new().unwrap();
+        let reaper = Reaper::new(Clock::test(None), Some(wake.clone())).unwrap();
         let registry =
-            Registry::with_reaper(None, Clock::test(None), true, reaper.clone()).unwrap();
+            Registry::with_reaper(None, Clock::test(None), true, reaper.clone(), wake).unwrap();
         let session = registry.session(&tmp.path().join("idle")).unwrap();
         let weak = Arc::downgrade(&session);
         drop(session);

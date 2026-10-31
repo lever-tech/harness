@@ -7,7 +7,7 @@ use lh_core::error::Result;
 use lh_core::{Moment, Wall};
 use std::{
     fs,
-    os::fd::RawFd,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::PathBuf,
     sync::{
         Arc,
@@ -183,6 +183,69 @@ pub fn readable(fd: RawFd, wait: Duration) -> bool {
     let millis = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
     // SAFETY: one initialized pollfd for a descriptor the caller holds open.
     unsafe { libc::poll(&mut poll, 1, millis) > 0 }
+}
+
+/// A self-pipe: any thread pokes it, and one loop sleeps on it beside the
+/// descriptor it serves until the next due moment, so an idle loop never
+/// wakes without a cause. A signal handler may poke it too.
+pub struct Wake {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+impl Wake {
+    pub fn new() -> Result<Arc<Self>> {
+        let mut fds = [0; 2];
+        // SAFETY: pipe fills two descriptors on success, which are owned below.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: both descriptors were just created and are owned here only.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: fcntl on a live descriptor this value owns.
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        Ok(Arc::new(Self { read, write }))
+    }
+    /// Wakes the loop; a full pipe already will.
+    pub fn poke(&self) {
+        poke(self.write.as_raw_fd());
+    }
+    /// The end a signal handler writes to.
+    pub fn fd(&self) -> RawFd {
+        self.write.as_raw_fd()
+    }
+    /// Sleeps until poked, `other` has input, or `wait` passes (`None`:
+    /// until either). True when `other` has input.
+    pub fn wait(&self, other: Option<RawFd>, wait: Option<Duration>) -> bool {
+        let mut fds = [self.read.as_raw_fd(), other.unwrap_or(-1)].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let millis = wait.map_or(-1, |wait| {
+            wait.as_millis().clamp(0, i32::MAX as u128) as libc::c_int
+        });
+        // SAFETY: two initialized pollfds; a negative fd is ignored by poll.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+        if ready > 0 && fds[0].revents != 0 {
+            let mut bytes = [0u8; 64];
+            // SAFETY: nonblocking read into a local buffer of its length.
+            while unsafe { libc::read(self.read.as_raw_fd(), bytes.as_mut_ptr().cast(), 64) } > 0 {}
+        }
+        ready > 0 && fds[1].revents != 0
+    }
+}
+/// One byte to a wake pipe; async-signal-safe.
+pub fn poke(fd: RawFd) {
+    // SAFETY: write of one byte from a static buffer to a descriptor that
+    // is either live or negative, which write refuses.
+    unsafe {
+        libc::write(fd, b"w".as_ptr().cast(), 1);
+    }
 }
 
 impl Test {

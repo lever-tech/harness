@@ -22,18 +22,23 @@ use lh_core::{
     json,
 };
 use lh_core::{policy::Approval, record::Outcome, record::Record, record::Settings, wire::Effort};
-#[cfg(test)]
-use lh_host::client::Update;
-use lh_host::client::{Admission, Launch, Status};
-use lh_host::{clock::Clock, config::Config, executor::Variables, mcp::Servers, session};
+use lh_host::client::{Admission, Admit, Launch, Status, Stop};
+use lh_host::{
+    clock::{Clock, Wake},
+    config::Config,
+    executor::Variables,
+    mcp::Servers,
+    session,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError, Weak,
+        Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 // The existing session filename; no new log format or admission records.
@@ -41,7 +46,6 @@ use lh_host::session::LOG;
 const REPLAY_COUNT: usize = 256;
 const QUESTIONS: usize = 65;
 const QUESTION_BYTES: usize = 1024 * 1024;
-const FINISHED: usize = 64;
 const RETURNED: usize = 128;
 const RETURNED_BYTES: usize = 2 * PROMPT_LIMIT;
 // Never reuse a run id when an idle, unattached session is evicted. The
@@ -52,6 +56,63 @@ fn next_run() -> Result<u64> {
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map(|n| n + 1)
         .map_err(|_| Error::new("RuntimeRunLimit"))
+}
+
+/// A session's version: bumped on any change a view shows (a record, live
+/// output, a question, settings, warming, busy, returned input), waited on by
+/// watches, and passed up to a parent's views and to the authority's loop.
+pub(super) struct Signal {
+    version: Mutex<u64>,
+    changed: Condvar,
+    /// A linked child's changes show in its parent's views.
+    parent: Mutex<Option<Weak<Signal>>>,
+    wake: Option<Arc<Wake>>,
+}
+impl Signal {
+    pub fn new(wake: Option<Arc<Wake>>) -> Arc<Self> {
+        Arc::new(Self {
+            version: Mutex::new(1),
+            changed: Condvar::new(),
+            parent: Mutex::new(None),
+            wake,
+        })
+    }
+    pub fn bump(&self) {
+        *lock(&self.version) += 1;
+        self.changed.notify_all();
+        let parent = lock(&self.parent).as_ref().and_then(Weak::upgrade);
+        if let Some(parent) = parent {
+            parent.bump();
+        }
+        if let Some(wake) = &self.wake {
+            wake.poke();
+        }
+    }
+    pub fn version(&self) -> u64 {
+        *lock(&self.version)
+    }
+    /// Pass changes on to `parent` too, or to nobody.
+    pub fn follow(&self, parent: Option<&Arc<Signal>>) {
+        *lock(&self.parent) = parent.map(Arc::downgrade);
+    }
+    /// The version once it passes `since`, `stop` says so, or `wait` ends.
+    pub fn wait(&self, since: u64, wait: Duration, stop: &dyn Fn() -> bool) -> u64 {
+        let clock = Clock::default();
+        let end = clock.now() + wait;
+        let mut version = lock(&self.version);
+        while *version <= since && !stop() {
+            let left = end.saturating_duration_since(clock.now());
+            if left.is_zero() {
+                break;
+            }
+            version = self
+                .changed
+                .wait_timeout(version, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+        *version
+    }
 }
 
 pub(super) struct Session {
@@ -67,6 +128,12 @@ pub(super) struct Session {
     machine: Mutex<Machine>,
     state: Arc<Mutex<State>>,
     warming: Arc<crate::warming::Lane>,
+    pub signal: Arc<Signal>,
+    /// The status every view shares, built once per version.
+    cache: Mutex<Option<(u64, Status)>>,
+    /// How many times that status was built, for tests.
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
     /// The session's one writer and the history it loaded, kept for the
     /// owner's life. Its mutex is innermost: no other lock is taken while
     /// it is held.
@@ -191,6 +258,9 @@ struct View {
     name: Option<String>,
     returned_through: u64,
     returned_acknowledged: u64,
+    /// The last run this view admitted itself, and how it ended.
+    run: Option<u64>,
+    ended: Option<Failure>,
 }
 struct Recovery {
     prompt: Returned,
@@ -228,8 +298,8 @@ struct State {
     /// warning may echo the provider or the request, which no file holds.
     warnings: VecDeque<(u64, String)>,
     sequence: u64,
-    finished: VecDeque<Finished>,
-    finish_sequence: u64,
+    /// The run that ended last.
+    last: Option<Failure>,
     views: BTreeMap<String, View>,
     returned: VecDeque<Recovery>,
     return_sequence: u64,
@@ -265,10 +335,12 @@ impl Session {
             clock,
             Weak::new(),
             true,
-            Reaper::new(Clock::default()).unwrap(),
+            Reaper::new(Clock::default(), None).unwrap(),
             lh_host::file::random().unwrap(),
+            None,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn registered(
         path: PathBuf,
         sessions: Option<PathBuf>,
@@ -277,17 +349,24 @@ impl Session {
         approvals: bool,
         reaper: Arc<Reaper>,
         incarnation: String,
+        wake: Option<Arc<Wake>>,
     ) -> Arc<Self> {
         let log_end = std::fs::metadata(path.join(LOG)).ok().map(|m| m.len());
         let budget = registry.upgrade().map(|registry| registry.budget.clone());
+        let signal = Signal::new(wake);
+        let changed = signal.clone();
         Arc::new(Self {
+            signal,
+            cache: Mutex::new(None),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
             path,
             sessions,
             registry,
             reaper,
             approvals,
             incarnation,
-            warming: crate::warming::Lane::new(clock.clone()),
+            warming: crate::warming::Lane::new(clock.clone(), Arc::new(move || changed.bump())),
             machine: Mutex::new(Machine {
                 cfg: None,
                 queue: Arc::new(Queue::default()),
@@ -354,6 +433,7 @@ impl Session {
         if !lh_core::text::valid_label(&start.label) {
             return Err(Error::new("InvalidSettings"));
         }
+        let fence = self.fence()?;
         let mut machine = lock(&self.machine);
         let mut state = lock(&self.state);
         if state.shutting_down || start.link.load(Ordering::Acquire) {
@@ -365,6 +445,8 @@ impl Session {
         state.reserve(&start.task)?;
         let run = next_run()?;
         let work = Work::new();
+        let signal = self.signal.clone();
+        work.on_stop(Arc::new(move || signal.bump()));
         let link = Link {
             parent,
             label: start.label,
@@ -402,6 +484,7 @@ impl Session {
             None,
             start.interactive,
             start.origin,
+            fence,
         ) {
             machine.pin = previous;
             let mut state = lock(&self.state);
@@ -432,6 +515,8 @@ impl Session {
                 name,
                 returned_through: 0,
                 returned_acknowledged: 0,
+                run: None,
+                ended: None,
             },
         );
         Ok(())
@@ -450,9 +535,15 @@ impl Session {
         if stop {
             self.warming.stop();
         }
+        // An input this view held is now another view's to claim.
+        self.signal.bump();
     }
     pub fn busy(&self) -> Option<u64> {
         lock(&self.state).busy
+    }
+    /// How long until this owner's warming timer can change something.
+    pub fn next_tick(&self) -> Option<Duration> {
+        self.warming.next_tick()
     }
     pub fn interrupt(&self) {
         let handle = {
@@ -465,6 +556,7 @@ impl Session {
         if let Some(handle) = handle {
             handle.stop();
         }
+        self.signal.bump();
     }
     /// Runs on a shutdown worker, outside the authority deadline loop. Even
     /// idle views may still hold this Session, so release MCP resources here
@@ -472,11 +564,15 @@ impl Session {
     pub fn shutdown(&self) {
         self.interrupt();
         loop {
+            let version = self.signal.version();
             self.maintain();
             if self.retire() {
                 return;
             }
-            std::thread::park_timeout(std::time::Duration::from_millis(20));
+            // The run ending changes the version; reaper capacity does not,
+            // so look again after a while too.
+            self.signal
+                .wait(version, Duration::from_millis(100), &|| false);
         }
     }
     /// Reserve before releasing this owner's last set reference. Normal
@@ -559,8 +655,12 @@ impl Session {
         // Look only when an idle refresh is due, never on every status.
         let log_end = (!active && self.warming.due())
             .then(|| std::fs::metadata(self.path.join(LOG)).map_or(0, |m| m.len()));
+        let before = self.warming.status();
         self.warming
             .tick(active, attached, stopping, cancelled, log_end);
+        if self.warming.status() != before {
+            self.signal.bump();
+        }
         if settings {
             self.idle_warming();
             self.idle_settings();
@@ -649,6 +749,8 @@ impl Session {
                 }
             }
         }
+        drop(state);
+        self.signal.bump();
     }
     // Persist during idle maintenance, not admission: an admission must not
     // invalidate its caller's observed log boundary with a settings write.
@@ -658,21 +760,25 @@ impl Session {
             self.settings_failed(&error);
         }
     }
+    /// Accepts a settings change: idle, writes it now and answers the log
+    /// range written; busy, keeps it for when the run lets the log go.
     pub fn settle(
         &self,
         expected: Option<u64>,
         base: Option<&Settings>,
         now: &Settings,
         effort: Option<Effort>,
-    ) -> Result<()> {
+    ) -> Result<Option<(u64, u64)>> {
         let change = SettingsChange::new(base, now, effort)?;
+        // Read before the owner's locks: no disk under them.
+        let exists = self.path.join(LOG).exists();
         let mut machine = lock(&self.machine);
         let state = lock(&self.state);
         if state.shutting_down {
             return Err(Error::new("RuntimeStopping"));
         }
         let busy = state.busy;
-        let last_run = state.finished.back().map_or(0, |end| end.run);
+        let last_run = state.last.as_ref().map_or(0, |end| end.run);
         drop(state);
         if busy != expected && !(busy.is_none() && expected == Some(last_run)) {
             return Err(Error::new("RuntimeChanged"));
@@ -681,14 +787,13 @@ impl Session {
         machine.revision += 1;
         // A pre-first-turn name needs no empty session or lingering runtime.
         // Once a log/work exists, failed deferred writes must stay recoverable.
-        lock(&self.state).settings_pending =
-            !machine.pending.empty() && (busy.is_some() || self.path.join(LOG).exists());
+        lock(&self.state).settings_pending = !machine.pending.empty() && (busy.is_some() || exists);
         if busy.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         drop(machine);
         match self.apply_settings() {
-            Ok(_) => Ok(()),
+            Ok((_, written)) => Ok(written),
             Err(error) => {
                 self.settings_failed(&error);
                 Err(error)
@@ -702,14 +807,17 @@ impl Session {
         let mut state = lock(&self.state);
         state.settings_pending = false;
         let _ = state.warn(format!("settings not saved: {}", error.name()));
+        drop(state);
+        self.signal.bump();
     }
     /// Writes the pending settings through the owner's writer, unless the
     /// worker holds it; the change stays pending until a write takes it.
-    fn apply_settings(&self) -> Result<bool> {
+    /// Says whether it applied, and the log range it wrote.
+    fn apply_settings(&self) -> Result<(bool, Option<(u64, u64)>)> {
         let (pending, revision, fallback) = {
             let machine = lock(&self.machine);
             if machine.pending.empty() {
-                return Ok(true);
+                return Ok((true, None));
             }
             // The fallback never takes the profile's launcher: a settlement
             // of a name edit must not write a config value into a session
@@ -723,12 +831,13 @@ impl Session {
             (machine.pending.clone(), machine.revision, fallback)
         };
         if !self.path.join(LOG).exists() {
-            return Ok(false);
+            return Ok((false, None));
         }
         let mut written = Vec::new();
+        let mut start = 0;
         // Behind another append the change stays pending for maintenance.
         let Some(mut slot) = try_lock(&self.log) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let result = (|| {
             let Some(writer) = Self::writer(&mut slot, &self.path)? else {
@@ -737,6 +846,7 @@ impl Session {
             if writer.history.header().is_none() {
                 return Ok(false);
             }
+            start = writer.bytes();
             let mut settings = (writer.history.settings.clone())
                 .or(fallback)
                 .ok_or(Error::new("InvalidSettings"))?;
@@ -773,11 +883,15 @@ impl Session {
                 _ => "frame changed",
             });
         }
+        let range = written.last().map(|(_, end)| (start, *end));
         let mut state = lock(&self.state);
         for (record, end) in written {
             state.event(Event::Record(record), end)?;
         }
         drop(state);
+        if range.is_some() {
+            self.signal.bump();
+        }
         if result.as_ref().is_ok_and(|applied| *applied) {
             let mut machine = lock(&self.machine);
             if machine.revision == revision {
@@ -785,79 +899,40 @@ impl Session {
                 lock(&self.state).settings_pending = false;
             }
         }
-        result
+        result.map(|applied| (applied, range))
     }
     /// Applied delivery only, explicit or piggybacked; never offer or claim.
     pub fn acknowledge(&self, client: &str, returned: u64) -> Result<()> {
-        lock(&self.state).acknowledge(client, returned)
+        let changed = lock(&self.state).acknowledge(client, returned)?;
+        if changed {
+            self.signal.bump();
+        }
+        Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
+    /// The one admission: see [`Admit`].
     pub fn admit(
         self: &Arc<Self>,
         client: &str,
         id: u64,
-        task: Task,
-        seen: Option<u64>,
-        queue: bool,
-        expected: Option<u64>,
-        launch: &Launch,
-    ) -> Result<Receipt> {
-        self.admit_bound(client, id, task, seen, queue, expected, launch, false, None)
-            .map(|admission| admission.receipt)
-    }
-    pub fn start_scripted(
-        self: &Arc<Self>,
-        client: &str,
-        id: u64,
-        task: Task,
-        seen: Option<u64>,
-        name: Option<String>,
+        admit: Admit,
         launch: &Launch,
     ) -> Result<Admission> {
-        self.admit_bound(client, id, task, seen, false, None, launch, true, name)
-    }
-    pub fn submit_target(
-        self: &Arc<Self>,
-        client: &str,
-        id: u64,
-        text: String,
-        seen: Option<u64>,
-        expected: Option<u64>,
-        launch: &Launch,
-    ) -> Result<Receipt> {
-        self.admit_bound(
-            client,
-            id,
-            Task::Prompt(text),
+        let Admit {
+            task,
             seen,
-            true,
             expected,
-            launch,
-            false,
-            None,
-        )
-        .map(|admission| admission.receipt)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn admit_bound(
-        self: &Arc<Self>,
-        client: &str,
-        id: u64,
-        task: Task,
-        seen: Option<u64>,
-        queue: bool,
-        expected: Option<u64>,
-        launch: &Launch,
-        scripted: bool,
-        name: Option<String>,
-    ) -> Result<Admission> {
+            scripted,
+            name,
+        } = admit;
         lh_host::client::valid_task(&task)?;
         if name
             .as_deref()
-            .is_some_and(|name| !lh_core::text::valid_label(name))
+            .is_some_and(|name| !scripted || !lh_core::text::valid_label(name))
         {
             return Err(Error::new("InvalidSettings"));
         }
+        // Where a new run would start, read before the owner's locks.
+        let fence = self.fence()?;
         let mut machine = lock(&self.machine);
         let mut state = lock(&self.state);
         if state.shutting_down {
@@ -875,9 +950,6 @@ impl Session {
         // holder does not block independent work that fits the same limits.
         state.reserve(&task)?;
         if let Some(run) = state.busy {
-            if !queue {
-                return Err(Error::new("SessionBusy"));
-            }
             let Task::Prompt(text) = task else {
                 return Err(Error::new("SessionBusy"));
             };
@@ -898,11 +970,11 @@ impl Session {
                 text,
                 parent: false,
             });
-            return Ok(Admission {
-                receipt,
-                log_end: state.log_end,
-                finished_cursor: state.finish_sequence,
-            });
+            let log_end = state.log_end;
+            drop(state);
+            drop(machine);
+            self.signal.bump();
+            return Ok(Admission { receipt, log_end });
         }
         let attachment_name = state.views.get(client).and_then(|view| view.name.clone());
         state.link = None;
@@ -928,12 +1000,12 @@ impl Session {
         };
         let name = if scripted {
             name
-        } else if std::fs::metadata(self.path.join(LOG)).map_or(true, |m| m.len() == 0) {
+        } else if fence.0.is_none_or(|end| end == 0) {
             machine.pending.name.clone().unwrap_or(attachment_name)
         } else {
             None
         };
-        let (log_end, finished_cursor) = self.begin(
+        let log_end = self.begin(
             &mut machine,
             cfg,
             task,
@@ -943,12 +1015,25 @@ impl Session {
             name,
             !scripted,
             None,
+            fence,
         )?;
-        Ok(Admission {
-            receipt,
-            log_end,
-            finished_cursor,
-        })
+        if let Some(view) = lock(&self.state).views.get_mut(client) {
+            view.run = Some(run);
+            view.ended = None;
+        }
+        Ok(Admission { receipt, log_end })
+    }
+    /// Where a new run's records start, read before any owner lock: the
+    /// owner's journal end while its writer is idle and current, else the
+    /// log's last whole line on disk. True when it is the journal's.
+    fn fence(&self) -> Result<(Option<u64>, bool)> {
+        if let Some(slot) = try_lock(&self.log)
+            && let Log::Open(writer) = &*slot
+            && writer.unchanged()
+        {
+            return Ok((Some(writer.bytes()), true));
+        }
+        Ok((session::complete_end(&self.path)?, false))
     }
     #[allow(clippy::too_many_arguments)]
     fn begin(
@@ -962,7 +1047,8 @@ impl Session {
         name: Option<String>,
         interactive: bool,
         origin: Option<lh_core::trace::Origin>,
-    ) -> Result<(Option<u64>, u64)> {
+        fence: (Option<u64>, bool),
+    ) -> Result<Option<u64>> {
         if machine
             .variables
             .as_ref()
@@ -977,10 +1063,10 @@ impl Session {
         }
         // The worker takes the owner's writer before any idle write can
         // move the log past this fence; the turn takes its lock, so a log
-        // another writer holds refuses the run, not the admission. Torn-tail
-        // repair can shorten the physical log before the first append: fence
-        // at its complete boundary, never at raw length or a stale caller's
-        // seen, so a refused start does not replay old work.
+        // another writer holds refuses the run, not the admission. The fence
+        // is the journal's end when the writer it lends is current, else the
+        // complete boundary read before the owner's locks: never raw length
+        // or a stale caller's seen, so a refused start does not replay work.
         let writer = Self::lend(&mut lock(&self.log))?;
         let give_back = |writer: Option<session::Session>| {
             *lock(&self.log) = writer.map_or(Log::Closed, |mut writer| {
@@ -988,15 +1074,9 @@ impl Session {
                 Log::Open(writer)
             });
         };
-        let log_end = match &writer {
-            Some(writer) if writer.unchanged() => Some(writer.bytes()),
-            _ => match session::complete_end(&self.path) {
-                Ok(end) => end,
-                Err(error) => {
-                    give_back(writer);
-                    return Err(error);
-                }
-            },
+        let log_end = match (&writer, fence) {
+            (Some(writer), (_, true)) => Some(writer.bytes()),
+            (_, (end, _)) => end,
         };
         // Even an unobserved idle start gets a guard against intervening
         // writes and an exact completion boundary.
@@ -1007,22 +1087,20 @@ impl Session {
             .get_or_insert_with(|| Arc::new(Servers::new(clock)));
         machine.variables = Some(cfg.variables.clone());
         let target = self.target(run, seen);
-        let fence = {
+        {
             let mut state = lock(&self.state);
             if state.shutting_down {
                 drop(state);
                 give_back(writer);
                 return Err(Error::new("RuntimeStopping"));
             }
-            let fence = (log_end, state.finish_sequence);
             state.log_end = log_end;
             state.busy = Some(run);
             state.log_failed = false;
             state.restarted = None;
             state.initial = initial;
             state.handle = Some(target.handle.clone());
-            fence
-        };
+        }
         self.warming.invalidate("waiting for real request");
         self.warming.set_active(true);
         let session = self.clone();
@@ -1045,7 +1123,8 @@ impl Session {
             return Err(error.into());
         }
         machine.cfg = Some(cfg);
-        Ok(fence)
+        self.signal.bump();
+        Ok(log_end)
     }
     /// The owner's writer for the worker, leaving the slot lent; `None`
     /// when the worker opens the log itself.
@@ -1058,10 +1137,11 @@ impl Session {
     }
     fn target(&self, id: u64, seen: Option<u64>) -> Run {
         let state = self.state.clone();
+        let signal = self.signal.clone();
         let output: Arc<control::Output> = Arc::new(move |notice| {
             let mut state = lock(&state);
             // No transport or machine access from these bounded callbacks.
-            match notice {
+            let result = match notice {
                 Notice::Approval {
                     id: question,
                     request,
@@ -1074,7 +1154,10 @@ impl Session {
                     }
                     Ok(())
                 }
-            }
+            };
+            drop(state);
+            signal.bump();
+            result
         });
         Run {
             id,
@@ -1118,7 +1201,10 @@ impl Session {
                     done = Some(record);
                     Ok(())
                 } else {
-                    lock(&self.state).event(event, reported.load(Ordering::Acquire))
+                    let result = lock(&self.state).event(event, reported.load(Ordering::Acquire));
+                    // A record, live output or a warning: all show.
+                    self.signal.bump();
+                    result
                 }
             };
             let mut approve = |request: &turn::Request, why: &str| {
@@ -1197,6 +1283,7 @@ impl Session {
             // The log stays faulted for every view until a run reopens it.
             if faulted {
                 lock(&self.state).log_failed = true;
+                self.signal.bump();
             }
             // Approval publication and resolution finish before completion,
             // including engine/output unwinds. No session lock is held.
@@ -1316,8 +1403,6 @@ impl Session {
         });
         let guard = state.log_end.or(end.log_end);
         end.log_end = state.log_end;
-        state.finish_sequence += 1;
-        end.sequence = state.finish_sequence;
         let result = if stopped {
             Err(Error::new(Error::CANCELLED))
         } else if let Some(error) = &end.error {
@@ -1325,10 +1410,20 @@ impl Session {
         } else {
             Ok(end.outcome.unwrap_or(Outcome::Completed))
         };
-        state.finished.push_back(end);
-        while state.finished.len() > FINISHED {
-            state.finished.pop_front();
+        let failure = Failure {
+            run: end.run,
+            recorded: end.recorded,
+            done: end.done,
+            outcome: end.outcome,
+            error: end.error,
+            diagnostic: end.diagnostic,
+        };
+        for view in state.views.values_mut() {
+            if view.run == Some(failure.run) {
+                view.ended = Some(failure.clone());
+            }
         }
+        state.last = Some(failure);
         state.questions.clear();
         state.question_bytes = 0;
         let text = if let Some((id, tail)) = next {
@@ -1377,6 +1472,7 @@ impl Session {
         };
         let stop_warming = state.shutting_down || state.views.is_empty() || stopped;
         drop(state);
+        self.signal.bump();
         if text.is_none() {
             // turn::run has returned and released the writer before finish.
             // Keep the lane active across accepted follow-ups, and leave all
@@ -1427,66 +1523,31 @@ impl Session {
         handle.stop();
         true
     }
-    pub fn stop(&self, run: u64) -> bool {
+    pub fn stop(&self, run: u64) -> Stop {
         let _machine = lock(&self.machine);
         let (handle, override_send) = {
             let mut state = lock(&self.state);
             if state.busy != Some(run) {
-                return false;
+                return Stop::Ended;
             }
             let override_send = state.send_now.take() == Some(run);
             (state.handle.clone(), override_send)
         };
-        let Some(handle) = handle.filter(|handle| override_send || !handle.stopped()) else {
-            return false;
+        let Some(handle) = handle else {
+            return Stop::Ended;
         };
+        if !override_send && handle.stopped() {
+            return Stop::AlreadyStopping;
+        }
         // Ordinary stop overrides send-now even if that intent stopped the
         // same handle already. Never carry restart authorization past Ctrl-C.
         self.warming.stop();
         handle.stop();
-        true
+        Stop::Stopped
     }
-    /// The authority at one moment, for tests: the `Status` plus the runs it
-    /// has finished and their order. Production reads the files instead.
+    /// What no view can read from the session's files, whole, with no
+    /// children: an owner on its own, for tests.
     #[cfg(test)]
-    pub fn poll(&self, client: &str, finished: u64, returned: u64) -> Result<Update> {
-        self.poll_claim(client, finished, returned, true)
-    }
-    /// The same snapshot with the delivery claim a view that no client reads
-    /// does not take: a test-only door to the authority's recovery rules.
-    #[cfg(test)]
-    pub fn poll_claim(
-        &self,
-        client: &str,
-        finished: u64,
-        returned: u64,
-        claim: bool,
-    ) -> Result<Update> {
-        let status = self.status(client, returned, 0, claim)?;
-        let state = lock(&self.state);
-        Ok(Update {
-            questions: status.questions,
-            finished: state
-                .finished
-                .iter()
-                .filter(|end| end.sequence > finished)
-                .cloned()
-                .collect(),
-            returned: status.returned,
-            pending: status.queued,
-            busy: status.busy,
-            log_end: status.seen,
-            resync: false,
-            finished_cursor: state.finish_sequence,
-            returned_cursor: state
-                .views
-                .get(client)
-                .expect("attached view")
-                .returned_through,
-        })
-    }
-    /// What no view can read from the session's files, whole. Never a
-    /// cursor: a view that joined mid-turn asks once and has everything.
     pub fn status(
         &self,
         client: &str,
@@ -1494,45 +1555,83 @@ impl Session {
         warnings: u64,
         claim: bool,
     ) -> Result<Status> {
-        self.maintain();
-        let mut state = lock(&self.state);
-        if returned > state.return_sequence || warnings > state.sequence {
-            return Err(Error::new("RuntimeCursor"));
+        self.view(client, returned, warnings, claim, &|_| Vec::new())
+            .map(|(_, status)| status)
+    }
+    /// `client`'s status, with the version it was built at. The part every
+    /// view shares is built once per version, with `children`'s questions
+    /// for the run holding the session; only this view's input, own run end
+    /// and new warnings are its own.
+    pub fn view(
+        &self,
+        client: &str,
+        returned: u64,
+        warnings: u64,
+        claim: bool,
+        children: &dyn Fn(u64) -> Vec<Question>,
+    ) -> Result<(u64, Status)> {
+        let (inputs, ended) = {
+            let mut state = lock(&self.state);
+            if returned > state.return_sequence || warnings > state.sequence {
+                return Err(Error::new("RuntimeCursor"));
+            }
+            let inputs = state.recover(client, returned, claim)?;
+            let ended = state.views.get(client).and_then(|view| view.ended.clone());
+            (inputs, ended)
+        };
+        let (version, mut status) = self.shared(children);
+        status.returned = inputs;
+        status.ended = ended;
+        status.warnings.retain(|(sequence, _)| *sequence > warnings);
+        Ok((version, status))
+    }
+    /// The status every view shares at the current version.
+    fn shared(&self, children: &dyn Fn(u64) -> Vec<Question>) -> (u64, Status) {
+        let mut cache = lock(&self.cache);
+        // Read before building: a change during the build makes a newer one.
+        let version = self.signal.version();
+        if let Some((built, status)) = cache.as_ref()
+            && *built == version
+        {
+            return (version, status.clone());
         }
-        let inputs = state.recover(client, returned, claim)?;
-        Ok(Status {
-            incarnation: self.incarnation.clone(),
-            warming: self.warming.status(),
-            busy: state.busy,
-            seen: state.log_end,
-            queued: state
-                .initial
-                .iter()
-                .chain(state.queued.iter())
-                .map(|prompt| prompt.receipt.clone())
-                .collect(),
-            questions: state
-                .questions
-                .values()
-                .map(|pending| pending.question.clone())
-                .collect(),
-            returned: inputs,
-            failure: state.finished.back().map(|end| Failure {
-                run: end.run,
-                recorded: end.recorded,
-                done: end.done.clone(),
-                outcome: end.outcome,
-                error: end.error.clone(),
-                diagnostic: end.diagnostic.clone(),
-            }),
-            warnings: state
-                .warnings
-                .iter()
-                .filter(|(sequence, _)| *sequence > warnings)
-                .cloned()
-                .collect(),
-            log_failed: state.log_failed,
-        })
+        #[cfg(test)]
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        let mut status = {
+            let state = lock(&self.state);
+            Status {
+                incarnation: self.incarnation.clone(),
+                warming: self.warming.status(),
+                busy: state.busy,
+                seen: state.log_end,
+                queued: state
+                    .initial
+                    .iter()
+                    .chain(state.queued.iter())
+                    .map(|prompt| prompt.receipt.clone())
+                    .collect(),
+                questions: state
+                    .questions
+                    .values()
+                    .map(|pending| pending.question.clone())
+                    .collect(),
+                returned: Vec::new(),
+                failure: state.last.clone(),
+                ended: None,
+                warnings: state.warnings.iter().cloned().collect(),
+                log_failed: state.log_failed,
+            }
+        };
+        if let Some(run) = status.busy {
+            status.questions.extend(children(run));
+        }
+        *cache = Some((version, status.clone()));
+        (version, status)
+    }
+    /// How many times the shared status was built, for tests.
+    #[cfg(test)]
+    pub fn builds(&self) -> usize {
+        self.builds.load(Ordering::Relaxed)
     }
 }
 impl Drop for Session {
@@ -1567,12 +1666,13 @@ impl State {
         }
         Ok(())
     }
-    fn acknowledge(&mut self, client: &str, acknowledged: u64) -> Result<()> {
+    /// True when it retired input.
+    fn acknowledge(&mut self, client: &str, acknowledged: u64) -> Result<bool> {
         let view = self.views.get(client).ok_or(Error::new("RuntimeView"))?;
         // Keep the latest applied cursor idempotent after its receipts have
         // been released. A zero cursor never acknowledges delivery.
         if acknowledged == 0 || acknowledged == view.returned_acknowledged {
-            return Ok(());
+            return Ok(false);
         }
         if acknowledged > view.returned_through
             || !self.returned.iter().any(|recovery| {
@@ -1595,7 +1695,7 @@ impl State {
             .get_mut(client)
             .expect("validated view")
             .returned_acknowledged = acknowledged;
-        Ok(())
+        Ok(true)
     }
     fn recover(&mut self, client: &str, acknowledged: u64, claim: bool) -> Result<Vec<Returned>> {
         self.acknowledge(client, acknowledged)?;
@@ -1739,6 +1839,142 @@ mod tests {
     /// The log's length, as the writer reports it after an append.
     fn log_len(path: &Path) -> u64 {
         fs::metadata(path.join(LOG)).map_or(0, |meta| meta.len())
+    }
+
+    /// What a view reads, from `status` alone, in the shape these tests
+    /// check: the run ends after run `after` (the last run end, which
+    /// status keeps), and this view's delivery cursor. The authority's loop
+    /// maintains its owners; here the reader stands in for it first.
+    struct Update {
+        questions: Vec<Question>,
+        finished: Vec<Finished>,
+        returned: Vec<Returned>,
+        pending: Vec<Receipt>,
+        busy: Option<u64>,
+        log_end: Option<u64>,
+        finished_cursor: u64,
+        returned_cursor: u64,
+        /// The status it was read from, as the socket carries it.
+        status: Status,
+    }
+    fn update(session: &Session, client: &str, after: u64, status: Status) -> Update {
+        let whole = status.clone();
+        let finished: Vec<Finished> = (status.failure.into_iter())
+            .filter(|end| end.run > after)
+            .map(|end| Finished {
+                run: end.run,
+                recorded: end.recorded,
+                done: end.done,
+                diagnostic: end.diagnostic,
+                outcome: end.outcome,
+                error: end.error,
+                log_end: status.seen,
+                sequence: 0,
+            })
+            .collect();
+        let finished_cursor = finished.last().map_or(after, |end| end.run);
+        let returned_cursor = lock(&session.state)
+            .views
+            .get(client)
+            .map_or(0, |view| view.returned_through);
+        Update {
+            questions: status.questions,
+            finished,
+            returned: status.returned,
+            pending: status.queued,
+            busy: status.busy,
+            log_end: status.seen,
+            finished_cursor,
+            returned_cursor,
+            status: whole,
+        }
+    }
+    /// The one admission, in the argument order these tests grew up with.
+    /// `queue` is gone: the same busy run queues a prompt.
+    #[allow(clippy::too_many_arguments)]
+    fn admit(
+        session: &Arc<Session>,
+        client: &str,
+        id: u64,
+        task: Task,
+        seen: Option<u64>,
+        _queue: bool,
+        expected: Option<u64>,
+        launch: &Launch,
+    ) -> Result<Receipt> {
+        let admit = Admit {
+            task,
+            seen,
+            expected,
+            scripted: false,
+            name: None,
+        };
+        session
+            .admit(client, id, admit, launch)
+            .map(|admission| admission.receipt)
+    }
+    fn start_scripted(
+        session: &Arc<Session>,
+        client: &str,
+        id: u64,
+        task: Task,
+        seen: Option<u64>,
+        name: Option<String>,
+        launch: &Launch,
+    ) -> Result<Admission> {
+        let admit = Admit {
+            task,
+            seen,
+            expected: None,
+            scripted: true,
+            name,
+        };
+        session.admit(client, id, admit, launch)
+    }
+    fn submit_target(
+        session: &Arc<Session>,
+        client: &str,
+        id: u64,
+        text: String,
+        seen: Option<u64>,
+        expected: Option<u64>,
+        launch: &Launch,
+    ) -> Result<Receipt> {
+        admit(
+            session,
+            client,
+            id,
+            Task::Prompt(text),
+            seen,
+            true,
+            expected,
+            launch,
+        )
+    }
+    fn poll(session: &Session, client: &str, after: u64, returned: u64) -> Result<Update> {
+        poll_claim(session, client, after, returned, true)
+    }
+    fn poll_claim(
+        session: &Session,
+        client: &str,
+        after: u64,
+        returned: u64,
+        claim: bool,
+    ) -> Result<Update> {
+        session.maintain();
+        let status = session.status(client, returned, 0, claim)?;
+        Ok(update(session, client, after, status))
+    }
+    fn tree_poll(
+        registry: &Registry,
+        session: &Session,
+        client: &str,
+        after: u64,
+        returned: u64,
+    ) -> Result<Update> {
+        registry.maintain();
+        let (_, status) = registry.status(session, client, returned, 0, true)?;
+        Ok(update(session, client, after, status))
     }
 
     // Synthetic post-turn boundaries exercise the production finish step;
@@ -1947,6 +2183,126 @@ mod tests {
         assert_eq!(lock(&owner.state).log_end, Some(end));
     }
     #[test]
+    fn an_idle_watched_owner_builds_and_answers_nothing_over_timer_ticks() {
+        let tmp = tempdir();
+        let (owner, clock) = warming_owner(tmp.path());
+        owner.attach("view", None).unwrap();
+        owner.attach("other", None).unwrap();
+        // The first tick takes in the attached views.
+        owner.maintain();
+        let (version, _) = owner.view("view", 0, 0, false, &|_| Vec::new()).unwrap();
+        let builds = owner.builds();
+        let watched = owner.clone();
+        let watch = thread::spawn(move || watched.signal.wait(version, HANG, &|| false));
+        let started = Instant::now();
+        // An idle owner has no timer due, and its ticks change nothing: a
+        // thousand status calls share one build and answer no watch.
+        for _ in 0..1000 {
+            assert_eq!(owner.next_tick(), None);
+            owner.maintain();
+            clock.advance(Duration::from_secs(1));
+            let (now, status) = owner.view("view", 0, 0, false, &|_| Vec::new()).unwrap();
+            assert_eq!(now, version);
+            assert!(status.busy.is_none());
+        }
+        assert!(started.elapsed() < HANG, "status calls waited");
+        assert_eq!(owner.builds(), builds, "an unchanged status is built once");
+        assert!(!watch.is_finished(), "no change, no watch reply");
+        owner.detach("other");
+        assert!(
+            watch.join().unwrap() > version,
+            "a change answers the watch"
+        );
+        owner.view("view", 0, 0, false, &|_| Vec::new()).unwrap();
+        assert_eq!(owner.builds(), builds + 1);
+    }
+    #[test]
+    fn an_idle_settle_answers_the_log_range_it_wrote() {
+        let tmp = tempdir();
+        let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
+        let owner = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        let base = Settings {
+            name: None,
+            profile: cfg.name.clone(),
+            effort: None,
+            environment: None,
+        };
+        {
+            let (mut writer, _) = session::Session::open(&owner.path).unwrap();
+            writer
+                .start(
+                    lh_core::record::Header {
+                        environment: cfg.profile.environment.clone(),
+                        created_ms: 0,
+                    },
+                    lh_host::config::frame(&cfg, &[]),
+                )
+                .unwrap();
+            writer.append(Record::Settings(base.clone())).unwrap();
+        }
+        let before = log_len(&owner.path);
+        let renamed = Settings {
+            name: Some("renamed".into()),
+            ..base.clone()
+        };
+        let written = owner.settle(None, Some(&base), &renamed, None).unwrap();
+        assert_eq!(written, Some((before, log_len(&owner.path))));
+        assert!(before < log_len(&owner.path));
+    }
+    #[test]
+    fn each_view_reads_how_its_own_run_ended() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("first", None).unwrap();
+        session.attach("second", None).unwrap();
+        let mine = admit(
+            &session,
+            "first",
+            1,
+            Task::Prompt("first run".into()),
+            Some(0),
+            false,
+            None,
+            &launch,
+        )
+        .unwrap();
+        finished(&session, "first");
+        let seen = lock(&session.state).log_end;
+        let theirs = admit(
+            &session,
+            "second",
+            2,
+            Task::Prompt("second run".into()),
+            seen,
+            false,
+            None,
+            &launch,
+        )
+        .unwrap();
+        finished(&session, "second");
+        let first = session.status("first", 0, 0, false).unwrap();
+        assert_eq!(first.failure.unwrap().run, theirs.run);
+        assert_eq!(
+            first.ended.unwrap().run,
+            mine.run,
+            "another view's later run never hides this view's end"
+        );
+        let second = session.status("second", 0, 0, false).unwrap();
+        assert_eq!(second.ended.unwrap().run, theirs.run);
+        assert_eq!(peer.finish().len(), 2);
+    }
+    #[test]
     fn a_stalled_append_blocks_neither_status_nor_maintenance() {
         let tmp = tempdir();
         let (owner, clock) = warming_owner(tmp.path());
@@ -2012,17 +2368,17 @@ mod tests {
         let other_config = tmp.path().join("other-config");
         fs::create_dir(&other_config).unwrap();
         let launch = Launch::capture(&config_at(&other_config, &running.url)).unwrap();
-        other
-            .admit(
-                "view",
-                1,
-                Task::Prompt("go on".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &other,
+            "view",
+            1,
+            Task::Prompt("go on".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         unwinding.join().unwrap();
         let ended = finished(&other, "view");
         assert_eq!(ended.finished.len(), 1);
@@ -2030,7 +2386,7 @@ mod tests {
             ended.finished[0].recorded,
             "the other session ran to its Done"
         );
-        let failed = failing.poll("view", 0, 0).unwrap();
+        let failed = poll(&failing, "view", 0, 0).unwrap();
         assert_eq!(failed.finished.len(), 1);
         assert_eq!(
             failed.finished[0].error.as_deref(),
@@ -2052,12 +2408,12 @@ mod tests {
     fn finished(session: &Session, client: &str) -> Update {
         let end = Instant::now() + HANG;
         loop {
-            let update = session.poll(client, 0, 0).unwrap();
+            let update = poll(session, client, 0, 0).unwrap();
             if update.busy.is_none() {
                 // Idle publication precedes the worker releasing machine.
                 // Drive maintenance only after that critical section ends.
                 drop(lock(&session.machine));
-                return session.poll(client, 0, 0).unwrap();
+                return poll(session, client, 0, 0).unwrap();
             }
             assert!(Instant::now() < end, "turn did not finish");
             thread::yield_now();
@@ -2111,7 +2467,7 @@ mod tests {
         let end = Instant::now() + HANG;
         loop {
             registry.maintain();
-            let update = registry.poll(session, view, 0, 0).unwrap();
+            let update = tree_poll(registry, session, view, 0, 0).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 return question;
             }
@@ -2149,7 +2505,7 @@ mod tests {
         let end = Instant::now() + HANG;
         loop {
             registry.maintain();
-            let update = registry.poll(session, view, 0, 0).unwrap();
+            let update = tree_poll(registry, session, view, 0, 0).unwrap();
             if update.busy.is_none() {
                 return update;
             }
@@ -2206,7 +2562,7 @@ mod tests {
             );
             assert_eq!(ended.load(Ordering::Relaxed), 0);
             assert!(!session.send_now(old));
-            assert!(!session.stop(old));
+            assert!(session.stop(old) != Stop::Stopped);
             stale.stop();
             assert!(
                 !run.handle.stopped(),
@@ -2409,7 +2765,7 @@ mod tests {
                 );
             }
             assert_eq!(next, None);
-            let update = session.poll("view", 0, 0).unwrap();
+            let update = poll(&session, "view", 0, 0).unwrap();
             let texts: Vec<_> = update
                 .returned
                 .iter()
@@ -2669,12 +3025,13 @@ mod tests {
             match reason {
                 "stop" | "stop-completed" => {
                     assert!(
-                        session.stop(run.id),
+                        session.stop(run.id) == Stop::Stopped,
                         "Ctrl-C overrides an already stopped handle"
                     );
                     assert_eq!(lock(&session.state).send_now, None);
-                    assert!(
-                        !session.stop(run.id),
+                    assert_eq!(
+                        session.stop(run.id),
+                        Stop::AlreadyStopping,
                         "repeated ordinary stop remains a no-op"
                     );
                 }
@@ -2722,7 +3079,7 @@ mod tests {
                 "{reason}"
             );
             if reason == "failure" || reason == "panic" {
-                assert_eq!(state.finished[0].error.as_deref(), error);
+                assert_eq!(state.last.as_ref().unwrap().error.as_deref(), error);
             }
             drop(state);
             let queue = lock(&session.machine).queue.clone();
@@ -2754,7 +3111,7 @@ mod tests {
         let join = thread::spawn(move || {
             owner.maintain();
             assert!(!owner.retire());
-            sent.send(owner.poll("view", 0, 0).unwrap()).unwrap();
+            sent.send(poll(&owner, "view", 0, 0).unwrap()).unwrap();
         });
         // Keep the admission guard held until all three calls return.
         let update = received.recv_timeout(HANG).unwrap();
@@ -2790,17 +3147,17 @@ mod tests {
             Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
         let root = registry.session(&tmp.path().join("sessions/root")).unwrap();
         root.attach("root-view", None).unwrap();
-        let accepted = root
-            .admit(
-                "root-view",
-                1,
-                Task::Prompt("start tree".into()),
-                Some(0),
-                true,
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let accepted = admit(
+            &root,
+            "root-view",
+            1,
+            Task::Prompt("start tree".into()),
+            Some(0),
+            true,
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let asked = question(&registry, &root, "root-view");
         assert_eq!(asked.child.as_deref(), Some("c/g"));
         assert_ne!(asked.run, accepted.run);
@@ -2808,7 +3165,7 @@ mod tests {
         let grand = registry.session(&child.path.join("agents/g")).unwrap();
         child.attach("child-view", None).unwrap();
         grand.attach("grand-view", None).unwrap();
-        let direct = registry.poll(&grand, "grand-view", 0, 0).unwrap();
+        let direct = tree_poll(&registry, &grand, "grand-view", 0, 0).unwrap();
         assert_eq!(direct.busy, Some(asked.run));
         assert_eq!(direct.questions.len(), 1);
         assert_eq!(direct.questions[0].id, asked.id);
@@ -2821,44 +3178,28 @@ mod tests {
                 .iter()
                 .any(|record| record["type"] == "message" && record["message"]["role"] == "user")
         );
-        let through_child = registry.poll(&child, "child-view", 0, 0).unwrap();
+        let through_child = tree_poll(&registry, &child, "child-view", 0, 0).unwrap();
         assert_eq!(through_child.questions[0].child.as_deref(), Some("g"));
         let mut grand_cfg = Config::load(&cfg.path, Some("grand")).unwrap();
         grand_cfg.variables = cfg.variables.clone();
         let launch = Launch::capture(&grand_cfg).unwrap();
-        assert_eq!(
-            grand
-                .admit(
-                    "grand-view",
-                    2,
-                    Task::Prompt("not a second owner".into()),
-                    None,
-                    false,
-                    Some(asked.run),
-                    &launch
-                )
-                .unwrap_err()
-                .name(),
-            "SessionBusy"
-        );
-        let queued = grand
-            .admit(
-                "grand-view",
-                3,
-                Task::Prompt("typed\nfull multiline input".into()),
-                None,
-                true,
-                Some(asked.run),
-                &launch,
-            )
-            .unwrap();
+        let queued = admit(
+            &grand,
+            "grand-view",
+            3,
+            Task::Prompt("typed\nfull multiline input".into()),
+            None,
+            true,
+            Some(asked.run),
+            &launch,
+        )
+        .unwrap();
         assert!(queued.queued);
         assert_eq!(queued.run, asked.run);
         child.detach("child-view");
         grand.detach("grand-view");
         assert_eq!(
-            registry
-                .poll(&root, "root-view", 0, 0)
+            tree_poll(&registry, &root, "root-view", 0, 0)
                 .unwrap()
                 .questions
                 .len(),
@@ -2948,20 +3289,20 @@ mod tests {
         let grand = registry.session(&child.path.join("agents/g")).unwrap();
         child.attach("child-view", None).unwrap();
         grand.attach("grand-view", None).unwrap();
-        let admission = root
-            .start_scripted(
-                "script",
-                1,
-                Task::Prompt("start noninteractive tree".into()),
-                Some(0),
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let admission = start_scripted(
+            &root,
+            "script",
+            1,
+            Task::Prompt("start noninteractive tree".into()),
+            Some(0),
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let end = Instant::now() + HANG;
         loop {
             registry.maintain();
-            let update = registry.poll(&root, "watcher", 0, 0).unwrap();
+            let update = tree_poll(&registry, &root, "watcher", 0, 0).unwrap();
             assert!(
                 update.questions.is_empty(),
                 "a scripted descendant asked a view"
@@ -2992,23 +3333,23 @@ mod tests {
             let state = lock(&session.state);
             assert!(state.questions.is_empty());
             assert_eq!(
-                state.finished.back().unwrap().outcome,
+                state.last.as_ref().unwrap().outcome,
                 Some(Outcome::ApprovalRequired)
             );
         }
         let mut child_cfg = Config::load(&cfg.path, Some("child")).unwrap();
         child_cfg.variables = cfg.variables.clone();
-        let independent = child
-            .admit(
-                "child-view",
-                2,
-                Task::Prompt("independent interactive work".into()),
-                None,
-                true,
-                None,
-                &Launch::capture(&child_cfg).unwrap(),
-            )
-            .unwrap();
+        let independent = admit(
+            &child,
+            "child-view",
+            2,
+            Task::Prompt("independent interactive work".into()),
+            None,
+            true,
+            None,
+            &Launch::capture(&child_cfg).unwrap(),
+        )
+        .unwrap();
         let asked = question(&registry, &child, "child-view");
         assert_eq!(asked.run, independent.run);
         assert_eq!(asked.tool_call_id, "child-independent");
@@ -3019,7 +3360,7 @@ mod tests {
                 .any(|question| question.run == independent.run && question.id == asked.id),
             "independent child work must publish an answerable question"
         );
-        assert!(!registry.stop(&root, admission.receipt.run));
+        assert!(registry.stop(&root, admission.receipt.run) != Stop::Stopped);
         assert!(registry.answer(&child, asked.run, asked.id, Approval::Deny));
         let ended = tree_finished(&registry, &child, "child-view");
         assert_eq!(ended.finished.last().unwrap().run, independent.run);
@@ -3071,80 +3412,80 @@ mod tests {
             let work = if parent_first {
                 Some(send().unwrap())
             } else {
-                child
-                    .admit(
-                        "view",
-                        1,
-                        Task::Prompt("independent prompt".into()),
-                        Some(0),
-                        true,
-                        None,
-                        &launch,
-                    )
-                    .unwrap();
+                admit(
+                    &child,
+                    "view",
+                    1,
+                    Task::Prompt("independent prompt".into()),
+                    Some(0),
+                    true,
+                    None,
+                    &launch,
+                )
+                .unwrap();
                 None
             };
             let asked = question(&registry, &child, "view");
             assert_eq!(send().err().unwrap().name(), "SessionBusy");
             // A stale explicit run is not retargeted, even for normal submit.
             assert_eq!(
-                child
-                    .admit(
-                        "view",
-                        2,
-                        Task::Prompt("stale".into()),
-                        None,
-                        true,
-                        Some(asked.run - 1),
-                        &launch
-                    )
-                    .unwrap_err()
-                    .name(),
+                admit(
+                    &child,
+                    "view",
+                    2,
+                    Task::Prompt("stale".into()),
+                    None,
+                    true,
+                    Some(asked.run - 1),
+                    &launch
+                )
+                .unwrap_err()
+                .name(),
                 "RuntimeChanged"
             );
             // An idle-only start also must not become a queued prompt.
             assert_eq!(
-                child
-                    .admit(
-                        "view",
-                        3,
-                        Task::Prompt("start only".into()),
-                        None,
-                        false,
-                        None,
-                        &launch
-                    )
-                    .unwrap_err()
-                    .name(),
+                admit(
+                    &child,
+                    "view",
+                    3,
+                    Task::Prompt("start only".into()),
+                    None,
+                    false,
+                    None,
+                    &launch
+                )
+                .unwrap_err()
+                .name(),
                 "RuntimeChanged"
             );
             assert_eq!(
-                child
-                    .admit(
-                        "view",
-                        4,
-                        Task::Prompt("typed after idle snapshot".into()),
-                        Some(0),
-                        true,
-                        None,
-                        &launch,
-                    )
-                    .unwrap_err()
-                    .name(),
-                "RuntimeChanged"
-            );
-            assert!(child.poll("view", 0, 0).unwrap().pending.is_empty());
-            let receipt = child
-                .admit(
+                admit(
+                    &child,
                     "view",
-                    5,
-                    Task::Prompt("typed after observing current run".into()),
-                    None,
+                    4,
+                    Task::Prompt("typed after idle snapshot".into()),
+                    Some(0),
                     true,
-                    Some(asked.run),
+                    None,
                     &launch,
                 )
-                .unwrap();
+                .unwrap_err()
+                .name(),
+                "RuntimeChanged"
+            );
+            assert!(poll(&child, "view", 0, 0).unwrap().pending.is_empty());
+            let receipt = admit(
+                &child,
+                "view",
+                5,
+                Task::Prompt("typed after observing current run".into()),
+                None,
+                true,
+                Some(asked.run),
+                &launch,
+            )
+            .unwrap();
             assert!(receipt.queued);
             assert_eq!(receipt.run, asked.run);
             assert!(registry.answer(&child, asked.run, asked.id, Approval::Deny));
@@ -3204,23 +3545,23 @@ mod tests {
             finish_fixture(&session, end, true);
         }
         assert_eq!(
-            session
-                .admit(
-                    "view",
-                    1,
-                    Task::Prompt("never retarget".into()),
-                    Some(0),
-                    true,
-                    Some(7),
-                    &launch,
-                )
-                .unwrap_err()
-                .name(),
+            admit(
+                &session,
+                "view",
+                1,
+                Task::Prompt("never retarget".into()),
+                Some(0),
+                true,
+                Some(7),
+                &launch,
+            )
+            .unwrap_err()
+            .name(),
             "RuntimeChanged"
         );
         assert_eq!(session.busy(), None);
         assert!(!session.path.exists());
-        assert!(session.poll("view", 0, 0).unwrap().pending.is_empty());
+        assert!(poll(&session, "view", 0, 0).unwrap().pending.is_empty());
     }
     #[test]
     fn parent_cancel_advances_no_view_children_without_joining_a_waiting_parent() {
@@ -3236,51 +3577,51 @@ mod tests {
             Registry::new(Some(tmp.path().join("sessions")), Clock::test(None), true).unwrap();
         let root = registry.session(&tmp.path().join("sessions/root")).unwrap();
         root.attach("root-view", None).unwrap();
-        let accepted = root
-            .admit(
-                "root-view",
-                1,
-                Task::Prompt("start child".into()),
-                Some(0),
-                true,
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let accepted = admit(
+            &root,
+            "root-view",
+            1,
+            Task::Prompt("start child".into()),
+            Some(0),
+            true,
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let asked = question(&registry, &root, "root-view");
         let child = registry.session(&root.path.join("agents/c")).unwrap();
         child.attach("child-view", None).unwrap();
         let mut child_cfg = Config::load(&cfg.path, Some("child")).unwrap();
         child_cfg.variables = cfg.variables.clone();
-        child
-            .admit(
-                "child-view",
-                1,
-                Task::Prompt("queued but not executed".into()),
-                None,
-                true,
-                Some(asked.run),
-                &Launch::capture(&child_cfg).unwrap(),
-            )
-            .unwrap();
+        admit(
+            &child,
+            "child-view",
+            1,
+            Task::Prompt("queued but not executed".into()),
+            None,
+            true,
+            Some(asked.run),
+            &Launch::capture(&child_cfg).unwrap(),
+        )
+        .unwrap();
         child.detach("child-view");
-        assert!(registry.stop(&root, accepted.run));
+        assert_eq!(registry.stop(&root, accepted.run), Stop::Stopped);
         // Direct child actions also close immediately, before maintenance
         // has had a chance to stop its exact engine.
         assert!(!registry.answer(&child, asked.run, asked.id, Approval::AllowOnce));
         assert_eq!(
-            child
-                .admit(
-                    "child-view",
-                    2,
-                    Task::Prompt("too late".into()),
-                    None,
-                    true,
-                    Some(asked.run),
-                    &Launch::capture(&child_cfg).unwrap()
-                )
-                .unwrap_err()
-                .name(),
+            admit(
+                &child,
+                "child-view",
+                2,
+                Task::Prompt("too late".into()),
+                None,
+                true,
+                Some(asked.run),
+                &Launch::capture(&child_cfg).unwrap()
+            )
+            .unwrap_err()
+            .name(),
             "RuntimeStopping"
         );
         // Simulate a routed answer that already passed the registry check,
@@ -3295,7 +3636,7 @@ mod tests {
         assert_eq!(child.busy(), None);
         assert!(!registry.answer(&root, asked.run, asked.id, Approval::AllowOnce));
         child.attach("recover", None).unwrap();
-        let returned = child.poll("recover", 0, 0).unwrap();
+        let returned = poll(&child, "recover", 0, 0).unwrap();
         assert_eq!(returned.returned.len(), 1);
         assert_eq!(returned.returned[0].text, "queued but not executed");
         assert_eq!(root_peer.finish().len(), 1);
@@ -3335,24 +3676,24 @@ mod tests {
         child.attach("view", None).unwrap();
         tree_finished(&registry, &child, "view");
         assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
-        let independent = child
-            .admit(
-                "view",
-                2,
-                Task::Prompt("independent prompt".into()),
-                None,
-                true,
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let independent = admit(
+            &child,
+            "view",
+            2,
+            Task::Prompt("independent prompt".into()),
+            None,
+            true,
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let asked = question(&registry, &child, "view");
         link.store(true, Ordering::Release);
         work.stop();
         registry.maintain();
         assert_eq!(child.busy(), Some(independent.run));
         assert!(!lock(&child.state).handle.as_ref().unwrap().stopped());
-        assert!(!child.stop(independent.run - 1));
+        assert!(child.stop(independent.run - 1) != Stop::Stopped);
         assert!(!child.answer(independent.run - 1, asked.id, Approval::AllowOnce));
         assert!(child.answer(independent.run, asked.id, Approval::Deny));
         tree_finished(&registry, &child, "view");
@@ -3450,7 +3791,7 @@ mod tests {
         let mut cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
         let old_variables = cfg.variables.clone();
         let clock = Clock::test(None);
-        let reaper = Reaper::new(Clock::test(None)).unwrap();
+        let reaper = Reaper::new(Clock::test(None), None).unwrap();
         let session = Session::registered(
             tmp.path().join("session"),
             None,
@@ -3459,6 +3800,7 @@ mod tests {
             true,
             reaper.clone(),
             "synthetic-authority".into(),
+            None,
         );
         session.attach("view", None).unwrap();
         lock(&session.machine).variables = Some(old_variables.clone());
@@ -3508,18 +3850,18 @@ mod tests {
             "changed".into(),
         )]));
         assert_eq!(
-            session
-                .admit(
-                    "view",
-                    1,
-                    Task::Prompt("must refuse".into()),
-                    Some(0),
-                    true,
-                    None,
-                    &Launch::capture(&cfg).unwrap()
-                )
-                .unwrap_err()
-                .name(),
+            admit(
+                &session,
+                "view",
+                1,
+                Task::Prompt("must refuse".into()),
+                Some(0),
+                true,
+                None,
+                &Launch::capture(&cfg).unwrap()
+            )
+            .unwrap_err()
+            .name(),
             "RuntimeResourceLimit"
         );
         {
@@ -3612,17 +3954,17 @@ mod tests {
             Clock::test(None),
         );
         session.attach("view", None).unwrap();
-        session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("baseline".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("baseline".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let completed = finished(&session, "view");
         assert_eq!(completed.finished.len(), 1);
         assert!(completed.finished[0].recorded);
@@ -3641,20 +3983,20 @@ mod tests {
                 .then(|| session::Session::existing(&session.path).unwrap());
             let seen = Some(if writer.is_some() { cutoff } else { cutoff - 1 });
             let text = format!("refused-{index}\ncomplete input");
-            let receipt = session
-                .admit(
-                    "view",
-                    index as u64 + 2,
-                    Task::Prompt(text.clone()),
-                    seen,
-                    true,
-                    None,
-                    &launch,
-                )
-                .unwrap();
+            let receipt = admit(
+                &session,
+                "view",
+                index as u64 + 2,
+                Task::Prompt(text.clone()),
+                seen,
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
             let end = Instant::now() + HANG;
             let update = loop {
-                let update = session.poll("view", finished_cursor, 0).unwrap();
+                let update = poll(&session, "view", finished_cursor, 0).unwrap();
                 if update.busy.is_none() {
                     break update;
                 }
@@ -3697,17 +4039,17 @@ mod tests {
             Clock::test(None),
         );
         session.attach("script", None).unwrap();
-        session
-            .admit(
-                "script",
-                1,
-                Task::Prompt("prior run".into()),
-                Some(0),
-                false,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "script",
+            1,
+            Task::Prompt("prior run".into()),
+            Some(0),
+            false,
+            None,
+            &launch,
+        )
+        .unwrap();
         let prior = finished(&session, "script");
         assert_eq!(prior.finished[0].outcome, Some(Outcome::Completed));
         let intact = fs::read(session.path.join(LOG)).unwrap();
@@ -3715,16 +4057,16 @@ mod tests {
         let mut damaged = intact.clone();
         damaged.extend_from_slice(br#"{"type":"message","message":{"role":"assistant""#);
         fs::write(session.path.join(LOG), &damaged).unwrap();
-        let admission = session
-            .start_scripted(
-                "script",
-                2,
-                Task::Prompt("own scripted input".into()),
-                None,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let admission = start_scripted(
+            &session,
+            "script",
+            2,
+            Task::Prompt("own scripted input".into()),
+            None,
+            None,
+            &launch,
+        )
+        .unwrap();
         assert_eq!(admission.log_end, Some(before));
         assert!(before < damaged.len() as u64);
         let ended = finished(&session, "script");
@@ -3776,51 +4118,49 @@ mod tests {
         );
         session.attach("view", None).unwrap();
         session.attach("script", None).unwrap();
-        session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("observed prior run".into()),
-                Some(0),
-                false,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("observed prior run".into()),
+            Some(0),
+            false,
+            None,
+            &launch,
+        )
+        .unwrap();
         let observed = finished(&session, "view").log_end;
-        session
-            .admit(
-                "view",
-                2,
-                Task::Prompt("unseen prior run".into()),
-                observed,
-                false,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "view",
+            2,
+            Task::Prompt("unseen prior run".into()),
+            observed,
+            false,
+            None,
+            &launch,
+        )
+        .unwrap();
         let current = finished(&session, "view").log_end;
         assert!(current.unwrap() > observed.unwrap());
         let before = fs::read(session.path.join(LOG)).unwrap();
-        let admission = session
-            .start_scripted(
-                "script",
-                1,
-                Task::Prompt("stale scripted input".into()),
-                observed,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let admission = start_scripted(
+            &session,
+            "script",
+            1,
+            Task::Prompt("stale scripted input".into()),
+            observed,
+            None,
+            &launch,
+        )
+        .unwrap();
         assert_eq!(
             admission.log_end, current,
             "a stale seen is not an output fence"
         );
         let end = Instant::now() + HANG;
         let update = loop {
-            let update = session
-                .poll("script", admission.finished_cursor, 0)
-                .unwrap();
+            let update = poll(&session, "script", admission.receipt.run - 1, 0).unwrap();
             if update.busy.is_none() {
                 break update;
             }
@@ -3888,7 +4228,7 @@ mod tests {
             // Deterministically poll just after the publication lock drops,
             // while the worker still holds machine: the old race window.
             let reader = reader.upgrade().unwrap();
-            let update = reader.poll("script", 0, 0).unwrap();
+            let update = poll(&reader, "script", 0, 0).unwrap();
             assert_eq!(update.finished.len(), 1);
             assert_eq!(update.finished[0].run, run);
             assert_eq!(update.returned.len(), 1);
@@ -3924,19 +4264,21 @@ mod tests {
         lh_host::file::create_file(&path.join(LOG), &bytes).unwrap();
         let session = Session::new(path, tmp.path().join("sessions"), Clock::test(None));
         session.attach("script", None).unwrap();
-        let admission = session
-            .start_scripted(
-                "script",
-                1,
-                Task::Prompt("refused before inference".into()),
-                Some(bytes.len() as u64),
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let admission = start_scripted(
+            &session,
+            "script",
+            1,
+            Task::Prompt("refused before inference".into()),
+            Some(bytes.len() as u64),
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let update = finished(&session, "script");
         // Exercise the transport serialization as well as the owner capture.
-        let update: Update = json::parse(&json::encode(&update, REPLAY_BYTES).unwrap()).unwrap();
+        let status: Status =
+            json::parse(&json::encode(&update.status, REPLAY_BYTES).unwrap()).unwrap();
+        let update = self::update(&session, "script", 0, status);
         let failed = &update.finished[0];
         assert_eq!(failed.run, admission.receipt.run);
         assert!(!failed.recorded);
@@ -4003,7 +4345,7 @@ mod tests {
             drop(machine);
             finish_fixture(&session, end, true);
         }
-        let update = session.poll("reader", 0, 0).unwrap();
+        let update = poll(&session, "reader", 0, 0).unwrap();
         assert_eq!(update.busy, None);
         assert_eq!(
             update
@@ -4019,19 +4361,23 @@ mod tests {
         );
         assert!(session.retained());
         // Losing this response did not remove recovery state.
-        assert_eq!(session.poll("reader", 0, 0).unwrap().returned.len(), 2);
+        assert_eq!(poll(&session, "reader", 0, 0).unwrap().returned.len(), 2);
         // The delivery claim this view took does not expire: polling again
         // with the same returned cursor leaves the text with its holder.
         assert!(
-            session
-                .poll("reader", update.finished_cursor, update.returned_cursor)
-                .unwrap()
-                .returned
-                .is_empty()
+            poll(
+                &session,
+                "reader",
+                update.finished_cursor,
+                update.returned_cursor
+            )
+            .unwrap()
+            .returned
+            .is_empty()
         );
         assert!(!session.retained());
         assert!(!session.answer(1, 1, Approval::AllowOnce));
-        assert!(!session.stop(1));
+        assert!(session.stop(1) != Stop::Stopped);
     }
     #[test]
     fn pending_snapshot_survives_lost_input_and_done_replay_without_recovery_side_effects() {
@@ -4076,15 +4422,15 @@ mod tests {
             });
             state.queued = VecDeque::from([first, second]);
         }
-        let initial = session.poll("other", 0, 0).unwrap();
+        let initial = poll(&session, "other", 0, 0).unwrap();
         assert_eq!(initial.pending, expected);
-        let bytes = json::encode(&initial, REPLAY_BYTES).unwrap();
+        let bytes = json::encode(&initial.status, REPLAY_BYTES).unwrap();
         assert!(
             !String::from_utf8(bytes.clone())
                 .unwrap()
                 .contains("PRIVATE-")
         );
-        assert_eq!(json::parse::<Update>(&bytes).unwrap().pending, expected);
+        assert_eq!(json::parse::<Status>(&bytes).unwrap().queued, expected);
         {
             let mut state = lock(&session.state);
             state
@@ -4096,7 +4442,12 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(session.poll("other", 0, 0).unwrap().pending, expected[1..]);
+        // The fixture changes state behind the owner: it says so.
+        session.signal.bump();
+        assert_eq!(
+            poll(&session, "other", 0, 0).unwrap().pending,
+            expected[1..]
+        );
         {
             let machine = lock(&session.machine);
             let mut state = lock(&session.state);
@@ -4116,7 +4467,8 @@ mod tests {
 
             state.busy = Some(8);
         }
-        let after_consume = session.poll("other", 0, 0).unwrap();
+        session.signal.bump();
+        let after_consume = poll(&session, "other", 0, 0).unwrap();
         assert_eq!(after_consume.busy, Some(8));
         assert_eq!(
             after_consume.pending.as_slice(),
@@ -4127,7 +4479,7 @@ mod tests {
             "follow-up does not rewrite receipt identity"
         );
         assert!(
-            !String::from_utf8(json::encode(&after_consume, REPLAY_BYTES).unwrap())
+            !String::from_utf8(json::encode(&after_consume.status, REPLAY_BYTES).unwrap())
                 .unwrap()
                 .contains("PRIVATE-")
         );
@@ -4151,7 +4503,7 @@ mod tests {
             finish_fixture(&session, end, true);
         }
         session.maintain();
-        let after_finish = session.poll("other", 0, 0).unwrap();
+        let after_finish = poll(&session, "other", 0, 0).unwrap();
         assert!(after_finish.busy.is_none());
         assert!(after_finish.pending.is_empty());
         assert!(
@@ -4159,19 +4511,18 @@ mod tests {
             "snapshot does not claim an attached origin's input"
         );
         assert_eq!(lock(&session.state).returned.len(), 1);
-        let recovered = session.poll("client-2", 0, 0).unwrap();
+        let recovered = poll(&session, "client-2", 0, 0).unwrap();
         assert_eq!(recovered.returned.len(), 1);
         assert_eq!(recovered.returned[0].receipt, remaining);
         assert_eq!(recovered.returned[0].text, "PRIVATE-QUEUED-TEXT");
-        session.poll("other", 0, 0).unwrap();
+        poll(&session, "other", 0, 0).unwrap();
         assert_eq!(
             lock(&session.state).returned.len(),
             1,
             "another snapshot cannot acknowledge recovery"
         );
         assert!(
-            session
-                .poll("client-2", 0, recovered.returned_cursor)
+            poll(&session, "client-2", 0, recovered.returned_cursor)
                 .unwrap()
                 .returned
                 .is_empty()
@@ -4202,7 +4553,7 @@ mod tests {
                 parent: true,
             });
         }
-        assert_eq!(session.poll("view", 0, 0).unwrap().pending, [parent]);
+        assert_eq!(poll(&session, "view", 0, 0).unwrap().pending, [parent]);
         finish_fixture(
             &session,
             Completion {
@@ -4215,7 +4566,7 @@ mod tests {
             },
             true,
         );
-        let ended = session.poll("view", 0, 0).unwrap();
+        let ended = poll(&session, "view", 0, 0).unwrap();
         assert!(ended.pending.is_empty());
         assert!(ended.returned.is_empty());
         assert!(lock(&session.state).returned.is_empty());
@@ -4239,22 +4590,21 @@ mod tests {
                 prompt(2, "second\nfull text"),
             ]));
         }
-        let other = session.poll("other", 0, 0).unwrap();
+        let other = poll(&session, "other", 0, 0).unwrap();
         assert!(other.returned.is_empty());
         assert_eq!(
             other.returned_cursor, 0,
             "polling another view must not advance its acknowledgment"
         );
         assert_eq!(
-            session.poll("other", 0, 2).err().unwrap().name(),
+            poll(&session, "other", 0, 2).err().unwrap().name(),
             "RuntimeCursor"
         );
-        let first = session.poll("client-1", 0, 0).unwrap();
+        let first = poll(&session, "client-1", 0, 0).unwrap();
         assert_eq!(first.returned.len(), 1);
         assert_eq!(first.returned[0].text, "first\nfull text");
         assert!(
-            session
-                .poll("client-1", 0, first.returned_cursor)
+            poll(&session, "client-1", 0, first.returned_cursor)
                 .unwrap()
                 .returned
                 .is_empty()
@@ -4266,23 +4616,22 @@ mod tests {
                 .reserve(&Task::Prompt("new".into()))
                 .is_ok()
         );
-        let original = session.poll("client-2", 0, 0).unwrap();
+        let original = poll(&session, "client-2", 0, 0).unwrap();
         assert_eq!(original.returned[0].receipt, second);
         session.detach("client-2"); // its delivered response was never acknowledged
-        let claimed = session.poll("other", 0, 0).unwrap();
+        let claimed = poll(&session, "other", 0, 0).unwrap();
         assert_eq!(claimed.returned.len(), 1);
         assert_eq!(claimed.returned[0].receipt, second);
         assert_eq!(claimed.returned[0].text, "second\nfull text");
         assert!(
-            session
-                .poll("client-1", 0, first.returned_cursor)
+            poll(&session, "client-1", 0, first.returned_cursor)
                 .unwrap()
                 .returned
                 .is_empty()
         );
         session.detach("other"); // losing the recovering view also loses no text
         session.attach("recovery", None).unwrap();
-        let recovered = session.poll("recovery", 0, 0).unwrap();
+        let recovered = poll(&session, "recovery", 0, 0).unwrap();
         assert_eq!(recovered.returned[0].receipt, second);
         assert_eq!(
             recovered.returned[0].sequence,
@@ -4291,8 +4640,7 @@ mod tests {
         assert_eq!(recovered.returned[0].text, "second\nfull text");
         assert!(session.retained());
         assert!(
-            session
-                .poll("recovery", 0, recovered.returned_cursor)
+            poll(&session, "recovery", 0, recovered.returned_cursor)
                 .unwrap()
                 .returned
                 .is_empty()
@@ -4326,7 +4674,7 @@ mod tests {
             assert_eq!(lock(&session.state).returned_bytes, bytes);
             assert_eq!(lock(&session.state).returned.len(), 3);
         }
-        let offered = session.poll("client-1", 0, 0).unwrap();
+        let offered = poll(&session, "client-1", 0, 0).unwrap();
         assert_eq!(offered.returned_cursor, 3);
         // Cursor 2 is below this view's offered high water, but belongs to
         // another origin. Neither it nor a future cursor may erase text.
@@ -4343,7 +4691,7 @@ mod tests {
         assert_eq!(lock(&session.state).returned_bytes, remaining);
         assert_eq!(lock(&session.state).returned.len(), 2);
         session.acknowledge("client-1", 3).unwrap();
-        let second = session.poll("client-2", 0, 0).unwrap();
+        let second = poll(&session, "client-2", 0, 0).unwrap();
         assert_eq!(second.returned.len(), 1);
         assert_eq!(second.returned[0].text, "second\nwhole text");
         session
@@ -4365,14 +4713,14 @@ mod tests {
         let mut owned = prompt(2, "browser-owned\nwhole text");
         owned.receipt.client = "browser".into();
         lock(&session.state).give_back(VecDeque::from([prompt(1, "orphan\nwhole text"), owned]));
-        let idle = session.poll_claim("browser", 0, 0, false).unwrap();
+        let idle = poll_claim(&session, "browser", 0, 0, false).unwrap();
         assert_eq!(idle.returned.len(), 1);
         assert_eq!(idle.returned[0].text, "browser-owned\nwhole text");
         assert!(lock(&session.state).returned[0].recipient.is_none());
         session
             .acknowledge("browser", idle.returned_cursor)
             .unwrap();
-        let recovered = session.poll("other", 0, 0).unwrap();
+        let recovered = poll(&session, "other", 0, 0).unwrap();
         assert_eq!(recovered.returned.len(), 1);
         assert_eq!(recovered.returned[0].text, "orphan\nwhole text");
         assert_eq!(lock(&session.state).returned.len(), 1);
@@ -4392,10 +4740,10 @@ mod tests {
             prompt(1, "older orphan\nwhole text"),
             prompt(2, "already offered\nwhole text"),
         ]));
-        let first = session.poll("client-2", 0, 0).unwrap();
+        let first = poll(&session, "client-2", 0, 0).unwrap();
         assert_eq!(first.returned_cursor, 2);
         session.detach("client-1");
-        let later = session.poll("client-2", 0, 0).unwrap();
+        let later = poll(&session, "client-2", 0, 0).unwrap();
         let orphan = later
             .returned
             .iter()
@@ -4408,7 +4756,7 @@ mod tests {
             .unwrap();
         // Repeated polling/command piggybacks acknowledge only the earlier
         // actual application, even if a background receive preceded it.
-        let pending = session.poll("client-2", 0, first.returned_cursor).unwrap();
+        let pending = poll(&session, "client-2", 0, first.returned_cursor).unwrap();
         assert_eq!(pending.returned.len(), 1);
         assert_eq!(pending.returned[0].sequence, orphan.sequence);
         assert_eq!(pending.returned[0].text, orphan.text);
@@ -4472,7 +4820,7 @@ mod tests {
                 state.queued.push_back(queued);
             }
         }
-        let pending = session.poll("other", 0, 0).unwrap();
+        let pending = poll(&session, "other", 0, 0).unwrap();
         assert_eq!(
             pending.pending.len(),
             65,
@@ -4480,7 +4828,7 @@ mod tests {
         );
         assert!(pending.returned.is_empty());
         assert!(
-            json::encode(&pending, 64 * 1024).is_ok(),
+            json::encode(&pending.status, 64 * 1024).is_ok(),
             "maximum prompts do not duplicate their bodies in pending"
         );
         finish_fixture(
@@ -4495,24 +4843,24 @@ mod tests {
             },
             true,
         );
-        assert!(session.poll("other", 0, 0).unwrap().returned.is_empty());
+        assert!(poll(&session, "other", 0, 0).unwrap().returned.is_empty());
         assert_eq!(lock(&session.state).returned_bytes, RETURNED_BYTES);
         assert_eq!(
-            session
-                .admit(
-                    "other",
-                    1,
-                    Task::Prompt("new".into()),
-                    None,
-                    true,
-                    None,
-                    &launch
-                )
-                .unwrap_err()
-                .name(),
+            admit(
+                &session,
+                "other",
+                1,
+                Task::Prompt("new".into()),
+                None,
+                true,
+                None,
+                &launch
+            )
+            .unwrap_err()
+            .name(),
             "RuntimeReturnedPending"
         );
-        let returned = session.poll("client-1", 0, 0).unwrap();
+        let returned = poll(&session, "client-1", 0, 0).unwrap();
         assert_eq!(returned.returned.len(), 65);
         assert_eq!(
             returned
@@ -4523,9 +4871,7 @@ mod tests {
             RETURNED_BYTES
         );
         assert_eq!(returned.returned[0].text, "i".repeat(PROMPT_LIMIT));
-        session
-            .poll("client-1", 0, returned.returned_cursor)
-            .unwrap();
+        poll(&session, "client-1", 0, returned.returned_cursor).unwrap();
         assert_eq!(lock(&session.state).returned_bytes, 0);
         assert!(!session.retained());
     }
@@ -4554,20 +4900,20 @@ mod tests {
         session
             .attach("reader", Some("stale attachment".into()))
             .unwrap();
-        let accepted = session
-            .admit(
-                "origin",
-                1,
-                Task::Prompt("initial".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let accepted = admit(
+            &session,
+            "origin",
+            1,
+            Task::Prompt("initial".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let end = Instant::now() + HANG;
         let question = loop {
-            let update = session.poll("reader", 0, 0).unwrap();
+            let update = poll(&session, "reader", 0, 0).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 break question;
             }
@@ -4606,17 +4952,17 @@ mod tests {
                 .iter()
                 .any(|record| record["type"] == "settings")
         );
-        session
-            .admit(
-                "reader",
-                2,
-                Task::Prompt("next".into()),
-                update.log_end,
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "reader",
+            2,
+            Task::Prompt("next".into()),
+            update.log_end,
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         finished(&session, "reader");
         assert_eq!(
             session::history(&session.path, &lh_host::cancel::Flag::new(false))
@@ -4738,39 +5084,39 @@ mod tests {
         *lock(&session.after_finish_publish) = Some(Box::new(move || {
             let session = weak.upgrade().unwrap();
             // machine is still held, so this poll cannot persist settings.
-            let update = session.poll("view", 0, 0).unwrap();
+            let update = poll(&session, "view", 0, 0).unwrap();
             assert!(update.busy.is_none());
             assert!(lock(&session.state).settings_pending);
             published.send(update).unwrap();
         }));
-        let first = session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("first".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let first = admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("first".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let idle = observed.recv_timeout(HANG).unwrap();
         assert_eq!(idle.finished[0].run, first.run);
         assert_eq!(idle.finished[0].outcome, Some(Outcome::Completed));
-        let second = session
-            .admit(
-                "view",
-                2,
-                Task::Prompt("second".into()),
-                idle.log_end,
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let second = admit(
+            &session,
+            "view",
+            2,
+            Task::Prompt("second".into()),
+            idle.log_end,
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let ended = finished(&session, "view");
-        assert_eq!(ended.finished.len(), 2);
-        assert_eq!(ended.finished[1].run, second.run);
+        assert_eq!(ended.finished.len(), 1, "status keeps the last run end");
+        assert_eq!(ended.finished[0].run, second.run);
         assert!(
             ended
                 .finished
@@ -4802,17 +5148,17 @@ mod tests {
             Clock::test(None),
         );
         session.attach("view", Some("before".into())).unwrap();
-        session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("first".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("first".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         finished(&session, "view");
         let base = session::history(&session.path, &lh_host::cancel::Flag::new(false))
             .unwrap()
@@ -4846,17 +5192,17 @@ mod tests {
             // Held until the maintenance that would save it has run.
             *lock(&holder) = Some(session::Session::existing(&session.path).unwrap());
         }));
-        session
-            .admit(
-                "view",
-                2,
-                Task::Prompt("second".into()),
-                None,
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "view",
+            2,
+            Task::Prompt("second".into()),
+            None,
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let ended = finished(&session, "view");
         assert!(
             ended
@@ -4899,24 +5245,23 @@ mod tests {
         *lock(&session.before_finish) = Some(Box::new(move || {
             let session = weak.upgrade().unwrap();
             let run = session.busy();
-            let receipt = session
-                .submit_target("view", 2, "queued".into(), None, run, &queued)
-                .unwrap();
+            let receipt =
+                submit_target(&session, "view", 2, "queued".into(), None, run, &queued).unwrap();
             assert!(receipt.queued);
             // The follow-up gets no run id.
             session.run_limit.store(true, Ordering::Relaxed);
         }));
-        session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("first".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("first".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let ended = finished(&session, "view");
         assert_eq!(ended.finished.len(), 1, "no follow-up ran");
         assert_eq!(ended.returned.len(), 1);
@@ -5019,7 +5364,7 @@ mod tests {
         assert_eq!(edits[0]["type"], json!("settings"));
         assert_eq!(edits[1]["type"], json!("frame"));
         let end = fs::metadata(session.path.join(LOG)).unwrap().len();
-        assert_eq!(session.poll("reader", 0, 0).unwrap().log_end, Some(end));
+        assert_eq!(poll(&session, "reader", 0, 0).unwrap().log_end, Some(end));
         assert!(!session.retained());
     }
     #[test]
@@ -5044,17 +5389,17 @@ mod tests {
         session.settle(None, None, &now, None).unwrap();
         assert!(!session.path.exists());
         assert!(!session.retained());
-        session
-            .admit(
-                "origin",
-                1,
-                Task::Prompt("initial".into()),
-                Some(0),
-                true,
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        admit(
+            &session,
+            "origin",
+            1,
+            Task::Prompt("initial".into()),
+            Some(0),
+            true,
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         finished(&session, "origin");
         assert_eq!(
             session::history(&session.path, &lh_host::cancel::Flag::new(false))
@@ -5102,7 +5447,7 @@ mod tests {
             old_servers.upgrade().is_none(),
             "MCP ownership must end even while this view holds the Session"
         );
-        let update = session.poll("client-1", 0, 0).unwrap();
+        let update = poll(&session, "client-1", 0, 0).unwrap();
         assert_eq!(update.busy, None);
         assert_eq!(update.finished.len(), 1);
         assert_eq!(
@@ -5250,7 +5595,7 @@ mod tests {
             None,
             None,
         );
-        let failed = session.poll("view", 0, 0).unwrap();
+        let failed = poll(&session, "view", 0, 0).unwrap();
         assert_eq!(failed.finished.len(), 1);
         assert_eq!(
             failed.finished[0].error.as_deref(),
@@ -5310,16 +5655,16 @@ mod tests {
                 let state = lock(&session.state);
                 (state.busy.unwrap(), state.handle.as_ref().unwrap().clone())
             };
-            let queued = session
-                .submit_target(
-                    "view",
-                    2,
-                    "late complete input".into(),
-                    None,
-                    Some(old),
-                    &queued_launch,
-                )
-                .unwrap();
+            let queued = submit_target(
+                &session,
+                "view",
+                2,
+                "late complete input".into(),
+                None,
+                Some(old),
+                &queued_launch,
+            )
+            .unwrap();
             assert_eq!(queued.run, old);
             assert!(queued.queued);
             let base = session::history(&session.path, &lh_host::cancel::Flag::new(false))
@@ -5347,7 +5692,7 @@ mod tests {
                 threads.send(thread::current().id()).unwrap();
                 let current = lock(&session.state).busy.unwrap();
                 assert_ne!(current, old);
-                assert!(!session.stop(old));
+                assert!(session.stop(old) != Stop::Stopped);
                 assert!(!session.answer(old, 0, Approval::AllowOnce));
                 stale.stop();
                 assert!(!lock(&session.state).handle.as_ref().unwrap().stopped());
@@ -5357,17 +5702,17 @@ mod tests {
                 assert!(Arc::ptr_eq(machine.variables.as_ref().unwrap(), &variables));
             }));
         }));
-        let receipt = session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("first input".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let receipt = admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("first input".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let ended = finished(&session, "view");
         let first = observed.recv_timeout(HANG).unwrap();
         assert_eq!(
@@ -5375,9 +5720,8 @@ mod tests {
             first,
             "accepted follow-ups must not start another worker"
         );
-        assert_eq!(ended.finished.len(), 2);
-        assert_eq!(ended.finished[0].run, receipt.run);
-        assert!(ended.finished[1].run > receipt.run);
+        assert_eq!(ended.finished.len(), 1, "status keeps the last run end");
+        assert!(ended.finished[0].run > receipt.run);
         assert!(
             ended
                 .finished
@@ -5421,29 +5765,29 @@ mod tests {
         *lock(&session.before_finish) = Some(Box::new(move || {
             let session = weak.upgrade().unwrap();
             let run = lock(&session.state).busy.unwrap();
-            let queued = session
-                .submit_target(
-                    "view",
-                    2,
-                    "queued input".into(),
-                    None,
-                    Some(run),
-                    &queued_launch,
-                )
-                .unwrap();
-            assert!(queued.queued);
-        }));
-        let receipt = session
-            .admit(
+            let queued = submit_target(
+                &session,
                 "view",
-                1,
-                Task::Prompt("first input".into()),
-                Some(0),
-                true,
+                2,
+                "queued input".into(),
                 None,
-                &launch,
+                Some(run),
+                &queued_launch,
             )
             .unwrap();
+            assert!(queued.queued);
+        }));
+        let receipt = admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("first input".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let ended = finished(&session, "view");
         assert_eq!(ended.finished.len(), 1, "no follow-up builds on it");
         assert_eq!(ended.finished[0].run, receipt.run);
@@ -5508,12 +5852,13 @@ mod tests {
         session.maintain();
         let end = Instant::now() + HANG;
         loop {
-            let update = session.poll("reader", 0, 0).unwrap();
+            let update = poll(&session, "reader", 0, 0).unwrap();
             if update.busy.is_none() {
                 assert!(update.returned.is_empty());
-                assert_eq!(update.finished.len(), 2);
-                assert!(update.finished[1].run > initial_run);
-                assert_eq!(update.finished[1].outcome, Some(Outcome::Completed));
+                // Status keeps the last run end: the follow-up's.
+                assert_eq!(update.finished.len(), 1);
+                assert!(update.finished[0].run > initial_run);
+                assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
                 break;
             }
             assert!(Instant::now() < end, "follow-up turn did not finish");
@@ -5605,12 +5950,11 @@ mod tests {
         }
         session.maintain();
         arrival.recv_timeout(HANG).unwrap();
-        let update = session.poll("script", 0, 0).unwrap();
+        let update = poll(&session, "script", 0, 0).unwrap();
         let followup = update.busy.expect("accepted follow-up is still running");
         assert_ne!(followup, own_run);
         assert_eq!(update.finished.len(), 1);
         assert_eq!(update.finished[0].run, own_run);
-        assert_eq!(update.finished[0].log_end, Some(before));
         assert!(update.finished[0].recorded);
         assert!(update.finished[0].done.is_none());
         assert!(update.log_end.unwrap() > before);
@@ -5629,16 +5973,16 @@ mod tests {
         release.send(()).unwrap();
         let end = Instant::now() + HANG;
         loop {
-            let ended = session.poll("script", 0, 0).unwrap();
+            let ended = poll(&session, "script", 0, 0).unwrap();
             assert!(
                 ended.questions.is_empty(),
                 "queued view input must not enable approvals"
             );
             if ended.busy.is_none() {
-                assert_eq!(ended.finished.len(), 2);
-                assert_eq!(ended.finished[0].log_end, Some(before));
-                assert_eq!(ended.finished[1].run, followup);
-                assert_eq!(ended.finished[1].outcome, Some(Outcome::ApprovalRequired));
+                // Status keeps the last run end: the follow-up's.
+                assert_eq!(ended.finished.len(), 1);
+                assert_eq!(ended.finished[0].run, followup);
+                assert_eq!(ended.finished[0].outcome, Some(Outcome::ApprovalRequired));
                 break;
             }
             assert!(
@@ -5716,10 +6060,10 @@ mod tests {
         );
         session.maintain();
         let update = finished(&session, "reader");
-        assert_eq!(update.finished.len(), 2);
-        assert_eq!(update.finished[1].outcome, Some(Outcome::Completed));
+        assert_eq!(update.finished.len(), 1);
+        assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
         assert!(
-            update.finished[1].error.is_none(),
+            update.finished[0].error.is_none(),
             "deferred settings must not invalidate already accepted work"
         );
         assert!(update.returned.is_empty());
@@ -5753,20 +6097,20 @@ mod tests {
         );
         session.attach("origin", None).unwrap();
         let launch = Launch::capture(&cfg).unwrap();
-        let accepted = session
-            .admit(
-                "origin",
-                1,
-                Task::Prompt("ask before executing".into()),
-                Some(0),
-                true,
-                None,
-                &launch,
-            )
-            .unwrap();
+        let accepted = admit(
+            &session,
+            "origin",
+            1,
+            Task::Prompt("ask before executing".into()),
+            Some(0),
+            true,
+            None,
+            &launch,
+        )
+        .unwrap();
         let end = Instant::now() + HANG;
         let asked = loop {
-            let update = session.poll("origin", 0, 0).unwrap();
+            let update = poll(&session, "origin", 0, 0).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 break question;
             }
@@ -5786,7 +6130,7 @@ mod tests {
             status.queued.is_empty(),
             "nothing waits behind the approval"
         );
-        assert_eq!(status.seen, session.poll("late", 0, 0).unwrap().log_end);
+        assert_eq!(status.seen, poll(&session, "late", 0, 0).unwrap().log_end);
     }
 
     #[test]
@@ -5829,20 +6173,20 @@ mod tests {
             Clock::test(None),
         );
         session.attach("origin", None).unwrap();
-        let accepted = session
-            .admit(
-                "origin",
-                1,
-                Task::Prompt("ask before executing".into()),
-                Some(0),
-                true,
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let accepted = admit(
+            &session,
+            "origin",
+            1,
+            Task::Prompt("ask before executing".into()),
+            Some(0),
+            true,
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let end = Instant::now() + HANG;
         let asked = loop {
-            let update = session.poll("origin", 0, 0).unwrap();
+            let update = poll(&session, "origin", 0, 0).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 break question;
             }
@@ -5856,7 +6200,7 @@ mod tests {
         assert!(session.accepting(accepted.run));
         assert_eq!(session.questions()[0].id, asked.id);
         session.attach("returning", None).unwrap();
-        let update = session.poll("returning", 0, 0).unwrap();
+        let update = poll(&session, "returning", 0, 0).unwrap();
         assert_eq!(update.questions.len(), 1);
         assert_eq!(update.questions[0].id, asked.id);
         assert!(session.answer(asked.run, asked.id, Approval::Deny));
@@ -5885,17 +6229,17 @@ mod tests {
         let full = budget.reserve(QUESTION_BYTES).unwrap();
         lock(&session.state).budget = Some(budget.clone());
         session.attach("view", None).unwrap();
-        let accepted = session
-            .admit(
-                "view",
-                1,
-                Task::Prompt("must refuse the question".into()),
-                Some(0),
-                true,
-                None,
-                &Launch::capture(&cfg).unwrap(),
-            )
-            .unwrap();
+        let accepted = admit(
+            &session,
+            "view",
+            1,
+            Task::Prompt("must refuse the question".into()),
+            Some(0),
+            true,
+            None,
+            &Launch::capture(&cfg).unwrap(),
+        )
+        .unwrap();
         let update = finished(&session, "view");
         assert!(update.questions.is_empty());
         assert_eq!(lock(&session.state).question_bytes, 0);

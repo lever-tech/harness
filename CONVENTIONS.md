@@ -55,7 +55,8 @@
 - One event schema, one `:` grammar, one log format: a second front end
   renders what the first one already reports, and unknown events generically.
 - A view of a session reads its log: a turn in flight shows from the
-  `Started` record it left, and `busy` says whether it still runs.
+  `Started` record it left, and status says whether it still runs (the
+  runtime's `busy`; the log's lock only for a writer outside the runtime).
 - Token refresh, session append, and `init` writes stay separate.
 - One log per session, read with `jq`; totals are folds over it.
 - Extra tracing is local, opt-in, metadata-only, and outside provider frames.

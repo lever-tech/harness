@@ -217,7 +217,7 @@ fn list(entries: &mut Vec<Listing>, unavailable: &mut usize, id: String, path: P
     let ended = (log.as_ref().ok()).and_then(settled);
     match log.and_then(|log| Ok((header_of(&log)?, settings(&log)))) {
         Ok((header, settings)) => {
-            let busy = super::busy(&path);
+            let busy = super::locked(&path);
             // A session another view runs is not one that finished unseen;
             // only its log's newest turn says whether it ended at all.
             let done = !busy && ended == Some(true) && unchecked(&path);

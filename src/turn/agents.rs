@@ -125,7 +125,7 @@ impl Turn<'_, '_> {
     }
     /// The child `name` runs a turn, here or in another window.
     fn running(&self, name: &str) -> bool {
-        self.agents.live().any(|live| live == name) || session::busy(&self.child(name))
+        self.agents.live().any(|live| live == name) || session::locked(&self.child(name))
     }
     /// The turn would end, but children still run: a `wait` for them, as
     /// if the model had called it, recorded. `None` when all are idle.
@@ -263,7 +263,7 @@ impl Turn<'_, '_> {
                 "{name} is still on its last message: wait for it, or stop it"
             ));
         }
-        if session::busy(&self.child(name)) {
+        if session::locked(&self.child(name)) {
             return Err(format!(
                 "{name} is busy: the user is talking to it in another window; wait for it"
             ));
@@ -430,7 +430,7 @@ impl Turn<'_, '_> {
                             .running
                             .get(name)
                             .is_some_and(|running| running.work.running())
-                            && session::busy(&self.child(name))
+                            && session::locked(&self.child(name))
                     })
                     .collect();
             }
@@ -509,7 +509,7 @@ impl Turn<'_, '_> {
             }
             Err(error) => return Ok(format!("{head}: unreadable: {error}")),
         };
-        let busy = here || session::busy(&path);
+        let busy = here || session::locked(&path);
         let reopen = lh_core::text::shell_word(&session::id::argument(self.sink.sessions, &path));
         let state = match (&history.ended, self.agents.failed.get(name)) {
             _ if here => "running".into(),
@@ -571,7 +571,7 @@ impl Turn<'_, '_> {
             self.agents.reap();
             return (format!("{name} stopped\n"), false);
         }
-        match session::busy(&self.child(name)) {
+        match session::locked(&self.child(name)) {
             true => (
                 format!("{name} runs in another window; only the user can stop it there\n"),
                 true,
