@@ -7,6 +7,8 @@ pub static CANCELLED: Flag = Flag::new(false);
 static RECEIVED: AtomicU8 = AtomicU8::new(0);
 /// The wake pipe a caught signal pokes, or -1.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
+/// The wake pipe a terminal resize pokes, or -1.
+static RESIZE: AtomicI32 = AtomicI32::new(-1);
 
 /// A caught signal also pokes this wake pipe (`clock::Wake::fd`), so a loop
 /// sleeping until its next due moment sees it at once.
@@ -28,12 +30,17 @@ struct Swap {
     previous: libc::sigaction,
 }
 impl Swap {
-    fn install(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) -> Result<Self> {
+    fn install(
+        signal: libc::c_int,
+        handler: extern "C" fn(libc::c_int),
+        flags: libc::c_int,
+    ) -> Result<Self> {
         // SAFETY: sigaction is plain C storage; empty mask and a signal-safe handler.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             let mut previous = std::mem::zeroed();
             action.sa_sigaction = handler as *const () as usize;
+            action.sa_flags = flags;
             libc::sigemptyset(&mut action.sa_mask);
             if libc::sigaction(signal, &action, &mut previous) != 0 {
                 return Err(Error::new("SignalSetup"));
@@ -77,9 +84,9 @@ impl Signals {
         RECEIVED.store(0, Ordering::Relaxed);
         CANCELLED.store(false, Ordering::Relaxed);
         Ok(Self {
-            _interrupt: Swap::install(libc::SIGINT, on_signal)?,
-            _terminate: Swap::install(libc::SIGTERM, on_signal)?,
-            _hangup: Swap::install(libc::SIGHUP, on_signal)?,
+            _interrupt: Swap::install(libc::SIGINT, on_signal, 0)?,
+            _terminate: Swap::install(libc::SIGTERM, on_signal, 0)?,
+            _hangup: Swap::install(libc::SIGHUP, on_signal, 0)?,
         })
     }
 }
@@ -93,7 +100,30 @@ extern "C" fn ignore(_: libc::c_int) {}
 impl Lent {
     pub fn install() -> Result<Self> {
         Ok(Self {
-            _interrupt: Swap::install(libc::SIGINT, ignore)?,
+            _interrupt: Swap::install(libc::SIGINT, ignore, 0)?,
         })
+    }
+}
+
+/// While held, a terminal resize pokes a wake pipe (`clock::Wake::fd`), so a
+/// view that sleeps until something happens redraws at the new size. Other
+/// system calls the resize interrupts restart.
+pub struct Resize {
+    _resize: Swap,
+}
+extern "C" fn on_resize(_: libc::c_int) {
+    crate::clock::poke(RESIZE.load(Ordering::Acquire));
+}
+impl Resize {
+    pub fn install(fd: std::os::fd::RawFd) -> Result<Self> {
+        RESIZE.store(fd, Ordering::Release);
+        Ok(Self {
+            _resize: Swap::install(libc::SIGWINCH, on_resize, libc::SA_RESTART)?,
+        })
+    }
+}
+impl Drop for Resize {
+    fn drop(&mut self) {
+        RESIZE.store(-1, Ordering::Release);
     }
 }

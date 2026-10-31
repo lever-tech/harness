@@ -30,7 +30,7 @@ pub struct Agent {
     pub busy: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     /// Descendants, including their warming; add the root's own inference
     /// and warming spending once.

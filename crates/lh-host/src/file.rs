@@ -343,6 +343,10 @@ pub fn check(file: &File, directory: bool) -> Result<()> {
     // SAFETY: geteuid has no parameters or memory side effects.
     let uid = unsafe { libc::geteuid() };
     let expected = if directory { 0o700 } else { 0o600 };
+    // Unlinked after it was opened: the file is gone, not unsafe.
+    if !directory && meta.is_file() && meta.nlink() == 0 {
+        return Err(Error::new(Error::FILE_NOT_FOUND));
+    }
     if meta.uid() != uid
         || meta.mode() & 0o7777 != expected
         || (directory && !meta.is_dir())

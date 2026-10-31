@@ -7,7 +7,7 @@ use lh_core::error::{Error, Result};
 use lh_core::json;
 use lh_host::{
     client::{
-        Action, Command, FRAME, Greeting, GreetingReply, Identity, Reply, WAIT, canonical,
+        Action, Command, FRAME, Greeting, GreetingReply, Identity, Reply, WAIT, WATCH, canonical,
         incoming, matches, read, socket, write,
     },
     clock::{Clock, Wake},
@@ -102,6 +102,8 @@ impl Drop for View {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.client);
         self.session.detach(&self.client);
+        // Its watch, if one waits, ends rather than outliving the view.
+        self.session.signal.nudge();
     }
 }
 impl Shared {
@@ -392,7 +394,10 @@ fn handle(
             )?;
             return Ok(());
         }
-        let mutation = !matches!(command.action, Action::Status { .. } | Action::Watch { .. });
+        let mutation = !matches!(
+            command.action,
+            Action::Status { .. } | Action::Watch { .. } | Action::Wake
+        );
         let target = match (&view, &joined) {
             (Some(view), _) => Some((view.session.clone(), view.client.clone())),
             (None, Some((session, client))) => Some((session.clone(), client.clone())),
@@ -491,10 +496,22 @@ fn command_reply(
             warnings,
             claim,
         } => {
-            let stopping = || shared.stopping.load(Ordering::Acquire);
+            let viewing =
+                || (shared.views.lock().unwrap_or_else(|e| e.into_inner())).contains_key(client);
+            let stop = || shared.stopping.load(Ordering::Acquire) || !viewing();
+            session.signal.wait(since, WATCH, &stop);
+            if !viewing() {
+                return Err(Error::new("RuntimeView"));
+            }
             registry
-                .watch(session, client, since, returned, warnings, claim, &stopping)
+                .status(session, client, returned, warnings, claim)
                 .map(|(version, status)| Reply::Changed { version, status })
+        }
+        // A change the runtime did not make, such as a view's own write to
+        // the log: every watch of the session reads it.
+        Action::Wake => {
+            session.signal.bump();
+            Ok(Reply::Accepted(true))
         }
         Action::Acknowledge { through } => session
             .acknowledge(client, through)
@@ -2268,5 +2285,90 @@ mod tests {
         }
         join.join().unwrap().unwrap();
         assert_eq!(peer.finish().len(), 1);
+    }
+    #[test]
+    fn a_wake_answers_every_watch_of_the_session_and_a_closed_view_ends_its_watch() {
+        let tmp = tempdir();
+        let sessions = tmp.path().join("sessions");
+        file::create_dir(&sessions).unwrap();
+        let path = sessions.join("one");
+        let root = tmp.path().to_owned();
+        let (ready, receive) = mpsc::sync_channel(1);
+        let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
+        receive.recv_timeout(HANG).unwrap();
+        let start = || connect(tmp.path(), &Clock::test(None), crate::runtime::START).unwrap();
+        let mut commands = start();
+        let Reply::Opened { view, .. } = commands
+            .call(Action::Open {
+                path: path.as_os_str().as_bytes().into(),
+                sessions: sessions.as_os_str().as_bytes().into(),
+                name: None,
+            })
+            .unwrap()
+        else {
+            panic!("not opened");
+        };
+        let mut watch = start();
+        assert!(matches!(
+            watch.call(Action::Join { view }).unwrap(),
+            Reply::Joined
+        ));
+        let mut other = start();
+        assert!(matches!(
+            other
+                .call(Action::Open {
+                    path: path.as_os_str().as_bytes().into(),
+                    sessions: sessions.as_os_str().as_bytes().into(),
+                    name: None,
+                })
+                .unwrap(),
+            Reply::Opened { .. }
+        ));
+        let watching = |watch: &mut lh_host::client::Connection, since| {
+            watch.call(Action::Watch {
+                since,
+                returned: 0,
+                warnings: 0,
+                claim: true,
+            })
+        };
+        let Reply::Changed { version, .. } = watching(&mut watch, 0).unwrap() else {
+            panic!("no status");
+        };
+        // Another view's wake answers the waiting watch with a newer version.
+        let (watch, answered) = thread::scope(|scope| {
+            let waiting = scope.spawn(move || {
+                let reply = watching(&mut watch, version);
+                (watch, reply)
+            });
+            let wake = other.call(Action::Wake).unwrap();
+            assert!(matches!(wake, Reply::Accepted(true)));
+            waiting.join().unwrap()
+        });
+        let mut watch = watch;
+        let Reply::Changed { version: woken, .. } = answered.unwrap() else {
+            panic!("no status");
+        };
+        assert!(woken > version);
+        // A wake with no watch waiting answers the next one.
+        assert!(matches!(
+            commands.call(Action::Wake).unwrap(),
+            Reply::Accepted(true)
+        ));
+        let version = woken;
+        assert!(matches!(
+            watching(&mut watch, version).unwrap(),
+            Reply::Changed { version: v, .. } if v > version
+        ));
+        // A view whose command connection closes ends the watch it left.
+        let ended = thread::scope(|scope| {
+            let waiting = scope.spawn(|| watching(&mut watch, version));
+            drop(commands);
+            waiting.join().unwrap()
+        });
+        assert_eq!(ended.err().unwrap().name(), "RuntimeView");
+        drop(watch);
+        drop(other);
+        join.join().unwrap().unwrap();
     }
 }

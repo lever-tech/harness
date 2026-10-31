@@ -437,7 +437,7 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
     let mut b = Pty::start(tmp.path(), &["--session", session.to_str().unwrap()]);
     b.until_running();
     b.send(b"\x03");
-    a.until("cancelled · ");
+    a.until_while("cancelled · ", || b.read());
     b.until("cancelled · ");
     a.idle();
     b.idle();

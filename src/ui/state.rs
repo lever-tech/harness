@@ -610,6 +610,11 @@ impl State {
             true => wrap(&raw),
         }
     }
+    /// How long until the spinner's next step, while a turn shows its time.
+    pub fn step(&self) -> Option<Duration> {
+        let into = self.turn_time()?.as_millis() % SPIN.as_millis();
+        Some(SPIN - Duration::from_millis(into as u64))
+    }
     /// What the redraw loop watches of a running turn: its whole seconds and
     /// the spinner's step. The screen is redrawn when either changes.
     pub fn tick(&self) -> Option<(u64, u128)> {

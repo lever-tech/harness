@@ -166,7 +166,13 @@ impl Pty {
     /// a cell at a time, so a phrase it draws is not one run of bytes: an
     /// assertion about what is shown reads `shown` instead.
     pub(super) fn until(&mut self, text: &str) {
+        self.until_while(text, || {});
+    }
+    /// `until`, reading other terminals meanwhile with `pump`: a view whose
+    /// terminal nobody reads stops at its next frame, before it reads a key.
+    pub(super) fn until_while(&mut self, text: &str, mut pump: impl FnMut()) {
         let found = lh_testkit::until(|| {
+            pump();
             self.read();
             if let Some(end) = find(&self.output[self.mark..], text) {
                 self.mark += end;
@@ -976,6 +982,33 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
     tui.until("and the second half");
     tui.idle();
     tui.quit();
+}
+
+#[test]
+fn a_lost_runtime_keeps_the_draft_and_a_new_one_follows() {
+    let tmp = lh_testkit::tempdir();
+    let peer = Peer::start(vec![chat(None, "answered by the new runtime")]);
+    configure(tmp.path(), &format!("{}/model", peer.url));
+    let mut tui = Pty::start(tmp.path(), &[]);
+    tui.until(&ready());
+    let socket = lh_testkit::runtime_socket(tmp.path()).expect("the view's runtime");
+    let lost = lh_testkit::runtime_pid(&socket).expect("its process");
+    tui.send(b"the kept draft");
+    tui.until("the kept draft");
+    super::phone::stop_runtime(&socket, libc::SIGKILL);
+    tui.until("runtime reconnected");
+    let found =
+        lh_testkit::runtime_socket(tmp.path()).and_then(|socket| lh_testkit::runtime_pid(&socket));
+    assert!(
+        found.is_some_and(|pid| pid != lost),
+        "a new runtime serves the view"
+    );
+    assert!(tui.shown().contains("the kept draft"), "{}", tui.shown());
+    tui.send(b"\r");
+    tui.until("answered by the new runtime");
+    tui.idle();
+    tui.quit();
+    assert_eq!(peer.finish().len(), 1);
 }
 
 #[test]

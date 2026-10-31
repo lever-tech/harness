@@ -135,6 +135,9 @@ pub struct Client {
     start: Start,
     commands: Arc<Mutex<Connection>>,
     watch: Arc<Mutex<Option<Connection>>>,
+    /// The watch connection's socket, which another thread may shut down,
+    /// and whether the watch is closed for good.
+    hangup: Arc<Mutex<(Option<UnixStream>, bool)>>,
     cursors: Arc<Mutex<Cursors>>,
     launch: Arc<Launch>,
 }
@@ -191,6 +194,7 @@ impl Client {
             start,
             commands: Arc::new(Mutex::new(connection)),
             watch: Arc::new(Mutex::new(None)),
+            hangup: Arc::new(Mutex::new((None, false))),
             cursors: Arc::new(Mutex::new(Cursors {
                 run: busy,
                 returned: 0,
@@ -298,6 +302,12 @@ impl Client {
             else {
                 return Err(Error::new(Error::RUNTIME_PROTOCOL));
             };
+            let mut hangup = lock(&self.hangup);
+            if hangup.1 {
+                return Err(Error::new(Error::RUNTIME_DISCONNECTED));
+            }
+            hangup.0 = Some(connection.stream.try_clone()?);
+            drop(hangup);
             *slot = Some(connection);
         }
         let connection = slot.as_mut().expect("joined watch");
@@ -324,6 +334,37 @@ impl Client {
         drop(slot);
         self.observe(&mut status);
         Ok((version, status))
+    }
+    /// End this view's watch for good, without asking the runtime: one that
+    /// waits returns an error at once, and none starts again.
+    pub fn close_watch(&self) {
+        let mut hangup = lock(&self.hangup);
+        hangup.1 = true;
+        if let Some(stream) = hangup.0.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    /// This view with a watch connection of its own, for one more reader
+    /// that waits independently and may be closed alone.
+    pub fn watcher(&self) -> Self {
+        Self {
+            watch: Arc::new(Mutex::new(None)),
+            hangup: Arc::new(Mutex::new((None, false))),
+            ..self.clone()
+        }
+    }
+    /// Whether both handles are the same attached view.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.commands, &other.commands)
+    }
+    /// Tell every view of the session that it changed in a way the runtime
+    /// did not make, such as this view's own write to the log: each watch
+    /// waiting is answered now, and the next one at once.
+    pub fn wake(&self) -> Result<()> {
+        match lock(&self.commands).call(Action::Wake)? {
+            Reply::Accepted(_) => Ok(()),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
+        }
     }
     fn cursors(&self, claim: bool) -> (u64, u64, bool) {
         let cursors = lock(&self.cursors);
@@ -630,6 +671,9 @@ pub enum Action {
     Acknowledge {
         through: u64,
     },
+    /// Answer this view's watch now, or its next one if none waits: a view
+    /// that stops watching, or wants a fresh status, says so without a change.
+    Wake,
     Settle {
         expected: Option<u64>,
         base: Option<Settings>,
@@ -712,6 +756,10 @@ impl Identity {
     }
     pub fn lock_name(&self) -> String {
         format!("runtime-{}.lock", self.tag())
+    }
+    /// Where a runtime that panicked says where.
+    pub fn panic_name(&self) -> String {
+        format!("runtime-{}.panic", self.tag())
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -819,6 +867,7 @@ pub fn remote_error(name: String) -> Error {
         "RuntimeCursor" => Some("RuntimeCursor"),
         "RuntimeEnvironmentLimit" => Some("RuntimeEnvironmentLimit"),
         "RuntimeIncarnation" => Some("RuntimeIncarnation"),
+        "RuntimeView" => Some("RuntimeView"),
         "RuntimeInterrupted" => Some("RuntimeInterrupted"),
         "InvalidSettings" => Some("InvalidSettings"),
         _ => None,

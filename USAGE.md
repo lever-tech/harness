@@ -178,6 +178,15 @@ lh process's runtime owns is named instead, since only that process can cancel i
 history edits still require a free session writer and are checked against the
 log you saw.
 
+A view sleeps until something happens: a key, a resize, or a change the
+runtime pushes over the view's watch. An idle view and its runtime cost no CPU.
+If the runtime goes away, the terminal stays open with its draft and says
+`runtime lost · reconnecting`; it starts or joins a new runtime at once, and
+once a second until one answers, then says `runtime reconnected`. What the lost
+runtime held only in memory went with it (see the crash limits below). A
+runtime that panics leaves `InternalFailure in <thread> at file:line` in
+`runtime-<tag>.panic` (mode 0600) beside its socket in the state root.
+
 The runtime owns tool/MCP resources, not the terminal that first started it.
 A new idle turn uses the submitting view's host variables; queued messages keep
 the running turn's environment. The session launcher comes from its settings
@@ -525,9 +534,7 @@ merged into the page's prompt and announced with one transcript note; the page
 keeps no prompt text in `sessionStorage`, so a reload keeps only what the core
 holds. Restoring a prompt never submits it.
 Transport failure can leave admission uncertain; clients do not
-retry it automatically. Every command carries a 16-byte key the client
-generates, and the runtime keeps the last 128 receipts, so a command resent
-under the same key reads the reply it was owed instead of running twice.
+retry it automatically.
 Event-stream cursors are opaque and generation-qualified.
 A replay gap or server restart resets the view from a bounded log snapshot and
 current approvals. A call's output is at `/artifact/tool-N.bin`.
