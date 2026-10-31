@@ -733,7 +733,13 @@ impl State {
                 name: "session",
                 arg: Some(id),
             })),
-            Click::Answer(yes) => {
+            // A hint drawn for an approval that is gone answers nothing.
+            Click::Answer(_, Some(id))
+                if self.core.asking.front().map(|ask| ask.question.id) != Some(id) =>
+            {
+                None
+            }
+            Click::Answer(yes, _) => {
                 let key = Key::new(Code::Char(match yes {
                     true => 'y',
                     false => 'n',
@@ -1317,7 +1323,7 @@ mod tests {
             asked,
         );
         ui.clock.advance(Duration::from_millis(GUARD));
-        let no = at(&ui, Click::Answer(false));
+        let no = at(&ui, Click::Answer(false, Some(1)));
         assert_eq!(
             click(&mut ui, no),
             Some(Action::Answer {
@@ -1339,7 +1345,7 @@ mod tests {
             },
             asked,
         );
-        let yes = at(&ui, Click::Answer(true));
+        let yes = at(&ui, Click::Answer(true, Some(2)));
         assert_eq!(
             click(&mut ui, yes),
             Some(Action::Answer {

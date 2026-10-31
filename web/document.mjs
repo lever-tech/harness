@@ -479,9 +479,10 @@ export class Transcript {
   }
 
   /**
-   * A row's runs. The label a `Link` covers becomes an anchor; the URL a
-   * terminal needs after it is a `link` run no range covers, and a page drops
-   * it, so the text reads as the label alone. Every other run keeps its style.
+   * A row's runs. The label a `Link` covers becomes an anchor, and the URL
+   * after it, a `link` run no range covers, stays in sight as in the
+   * terminal: a label never hides where it goes, on a phone with no hover
+   * either. Every other run keeps its style.
    */
   #runs(el, row) {
     const runs = row.runs ?? [];
@@ -528,7 +529,6 @@ export class Transcript {
         el.append(anchor);
         continue;
       }
-      if (found.run.s === "link") continue;
       // The user's own band is the article's: a span inside it with the same
       // class would draw a second border.
       if (found.run.s === "plain" || found.run.s == null || found.run.s === "user") {

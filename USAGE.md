@@ -484,9 +484,9 @@ The core polls twice per frame. Poll kind 3 carries the transcript window:
 (`paragraph`, `heading`, `list`, `quote`, `rule`, `fence_open/body/close`,
 `table`, `call`, `output`, `note`, `queued`, `user`) with their runs, their
 link ranges (byte offsets into the row's text, covering a link's label) and
-their spacing. A row keeps the `(url)` a terminal needs after a label; the page
-drops that decoration and turns the label into an anchor, because the range is
-what says where the link goes. The first
+their spacing. A row keeps the `(url)` after a label; the page turns the label
+into an anchor and keeps the URL in sight after it, as the terminal does, so a
+label never hides where it goes. The first
 poll, and any poll after `gen` changes, carries the whole window; later polls
 carry only the rows that follow the last id the page holds, and `window_first`
 rides on every poll so a trim reaches the page. `live` is the streaming block:
@@ -501,13 +501,18 @@ per change, one `setRangeText` for a change the core makes, and composition
 that never reaches the core. Enter sends (and queues while a turn runs),
 Shift-Enter and Ctrl-J keep a newline, Ctrl-P and Ctrl-K open the palette over
 the draft, Esc closes the picker and returns to the newest row, and Ctrl-C
-cancels the turn (twice within a second clears the draft). The approval card is
-pinned above the composer with **allow**, **skip this call**, and **cancel
-turn**: the third is cancellation, never an answer. A page shows no picker of
+cancels the turn (twice within a second clears the draft); a click on the
+turn's phase in the status line cancels it too, as in the terminal. The
+approval card is pinned above the composer with **allow**, **skip this call**,
+and **cancel turn**: the third is cancellation, never an answer. A new question
+takes the focus on its heading, never on a button, and each answer names the
+question it was drawn for: the core refuses one whose question no longer waits,
+so a held Enter never answers the next call. A page shows no picker of
 its own for sessions, profiles or rewinds; those lists are the terminal's, and
 `/session ID` and `/new` stay server commands.
 
-Page colours come from the config's RGB values and the session's accent;
+Page colours come from the config's RGB values and the session's accent, the
+one the session's id picks in every view;
 palette-index and default colours fall back to the page's own tokens, because
 an index belongs to the terminal that draws it. `NO_COLOR` leaves the page its
 own tokens.

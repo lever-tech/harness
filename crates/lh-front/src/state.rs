@@ -217,8 +217,9 @@ pub fn span(row: &Line, needle: &str) -> Option<(usize, usize)> {
     Some((start, start + crate::width::columns(needle)))
 }
 
-/// The keys a waiting question offers, and what clicking each does.
-pub fn answers(row: &Line) -> Vec<Hit> {
+/// The keys a waiting question offers, and what clicking each does: each
+/// names the question `id` it was drawn for, when it is an approval.
+pub fn answers(row: &Line, id: Option<u64>) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (text, yes) in [
         ("y runs it once", true),
@@ -230,7 +231,7 @@ pub fn answers(row: &Line) -> Vec<Hit> {
             hits.push(Hit {
                 start,
                 end,
-                click: Click::Answer(yes),
+                click: Click::Answer(yes, id),
             });
         }
     }
@@ -432,8 +433,9 @@ pub enum Click {
     Session,
     /// A running child's row: that child's session.
     Child(String),
-    /// A hint of the question that waits: answered as that key would.
-    Answer(bool),
+    /// A hint of the question that waits: answered as that key would, and
+    /// only while the approval it was drawn for, when it names one, waits.
+    Answer(bool, Option<u64>),
     /// A count of the rows the prompt hides: the cursor to the prompt's
     /// start or its end.
     Jump(bool),
@@ -533,6 +535,7 @@ impl Frame {
                         value: match &hit.click {
                             Click::Pick(index) => index.to_string().into(),
                             Click::Child(id) => id.clone().into(),
+                            Click::Answer(_, Some(id)) => id.to_string().into(),
                             _ => "".into(),
                         },
                     })
@@ -577,8 +580,8 @@ fn core_hit(click: &Click) -> HitKind {
         Click::Latest => HitKind::Latest,
         Click::Session => HitKind::Session,
         Click::Child(_) => HitKind::Child,
-        Click::Answer(true) => HitKind::AnswerYes,
-        Click::Answer(false) => HitKind::AnswerNo,
+        Click::Answer(true, _) => HitKind::AnswerYes,
+        Click::Answer(false, _) => HitKind::AnswerNo,
         Click::Jump(true) => HitKind::JumpStart,
         Click::Jump(false) => HitKind::JumpEnd,
         Click::Cancel => HitKind::Cancel,
@@ -2607,6 +2610,18 @@ impl Core {
         }
         parts
     }
+    /// The turn's phase and clock as a page shows it: the token a click
+    /// cancels the turn from, as the terminal's phase in its top rule is.
+    /// Never given up on a narrow line.
+    pub fn phase_token(&self, elapsed: Duration) -> Option<Token> {
+        let word = self.phase_word()?;
+        Some(Token {
+            text: format!("{word} {}", duration(elapsed, false)),
+            style: Style::Secondary,
+            action: Some("cancel"),
+            rank: 0,
+        })
+    }
     /// The status line in `width` columns: the tokens joined in display
     /// order, the highest rank dropped until they fit.
     pub fn status(&self, width: usize, pick_open: bool) -> Line {
@@ -2860,9 +2875,15 @@ impl Core {
         let fixed = status + approval.len() + 3 + prompt.len() + picker.len();
         // The strip: the question, the working children, then the way back
         // from a scroll. Nothing else sits above the top rule.
+        // A cost question of this view's own stands over an approval: its
+        // hints answer it, and name no approval.
+        let asked = match local.confirm {
+            Some(_) => None,
+            None => self.asking.front().map(|ask| ask.question.id),
+        };
         let mut strip: Vec<(Line, Vec<Hit>)> = (approval.into_iter())
             .map(|line| {
-                let hits = answers(&line);
+                let hits = answers(&line, asked);
                 (line, hits)
             })
             .collect();

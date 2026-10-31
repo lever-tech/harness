@@ -185,7 +185,7 @@ function core(overrides = {}) {
         title: "lh",
         identity: { incarnation: "inc", run: model.run, seen: 0 },
         session: { program: "lh", title: "lh", version: "test", id: "demo" },
-        turn: { busy: model.busy, phase: "working", elapsed_ms: 0 },
+        turn: { busy: model.busy, elapsed_ms: 0 },
         status: [],
         message: "",
         connection: model.connection,
@@ -292,8 +292,36 @@ test("each approval button sends its own hit", async () => {
       guest.dispatched.length = 0;
       buttons[index].fire("click");
       await quiet();
-      assert.deepEqual(guest.dispatched[0], { type: "hit", kind: word });
+      assert.deepEqual(guest.dispatched[0], { type: "hit", kind: word, value: "9" }, "the question it was drawn for");
     }
+  } finally {
+    page_.stop();
+  }
+});
+
+test("a held Enter on Allow cannot answer the question drawn after it", async () => {
+  const guest = core({
+    run: 2,
+    approval: { id: 9, run: 2, further: 1, lines: [[{ s: "plain", t: "true" }]] },
+  });
+  const page_ = await mount({ core: guest });
+  try {
+    const allow = page_.root.all("button").find((node) => node.textContent === "allow");
+    assert.notEqual(allow.focused, true, "no answer has the focus");
+    allow.fire("click");
+    await quiet();
+    // The core answered 9 and draws 10; the key repeats on the old button.
+    guest.model.approval = { id: 10, run: 2, further: 0, lines: [[{ s: "plain", t: "rm -rf /" }]] };
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    allow.fire("click");
+    await quiet();
+    const answers = guest.dispatched.filter((message) => message.type === "hit" && message.kind === HITS.allow);
+    assert.deepEqual(answers.map((message) => message.value), ["9", "9"], "both name 9, which the core refuses the second time");
+    const next = page_.root.all("button").find((node) => node.textContent === "allow");
+    assert.notEqual(next, allow, "the new question has its own button");
+    assert.notEqual(next.focused, true, "and the focus never lands on it");
+    const heading = find(page_.root, (node) => node.className === "lh-approval-q");
+    assert.equal(heading.focused, true, "the new question's heading has it");
   } finally {
     page_.stop();
   }
@@ -351,7 +379,7 @@ test("the status cancel button cancels, and says nothing of its own", async () =
   const guest = core();
   guest.state = ((base) => () => {
     const state = base();
-    state.status = [{ text: "esc cancel", style: "secondary", action: "cancel", rank: 0 }];
+    state.status = [{ text: "generating 3s", style: "secondary", action: "cancel", rank: 0 }];
     return state;
   })(guest.state.bind(guest));
   const page_ = await mount({ core: guest });
@@ -361,11 +389,7 @@ test("the status cancel button cancels, and says nothing of its own", async () =
     guest.dispatched.length = 0;
     button.fire("click");
     await quiet();
-    assert.deepEqual(guest.dispatched[0], {
-      type: "input",
-      at_ms: guest.dispatched[0].at_ms,
-      input: { key: { code: { char: "c" }, control: true } },
-    });
+    assert.deepEqual(guest.dispatched[0], { type: "hit", kind: HITS.cancel }, "the core's own cancel");
     const announce = find(page_.root, (node) => node.className === "lh-announce");
     assert.equal(announce.textContent, "", "the core's own words are the only ones");
   } finally {
@@ -507,15 +531,15 @@ test("a question takes the focus, and gives it back when it closes", async () =>
   });
   const page_ = await mount({ core: guest });
   try {
-    const allow = page_.root.all("button").find((node) => node.textContent === "allow");
-    assert.equal(allow.focused, true, "the answer to give is the one in reach");
+    const heading = find(page_.root, (node) => node.className === "lh-approval-q");
+    assert.equal(heading.focused, true, "the question is read first");
+    assert.equal(heading.tabIndex, -1, "and a heading takes the focus only so");
     // The core answers: the question closes, and the draft has the focus.
     guest.model.approval = null;
     // The next tick paints: one poll of each, on the page's own clock.
     await new Promise((resolve) => setTimeout(resolve, 250));
     const field = page_.root.all("textarea")[0];
     assert.equal(field.focused, true, "the composer takes it back");
-    assert.equal(allow.focused, true, "and the button is not asked again");
   } finally {
     page_.stop();
   }
@@ -631,8 +655,8 @@ test("a touch device is not sent a focus jump when a question arrives", async ()
   });
   const page_ = await mount({ core: guest, coarse: true, fine: false });
   try {
-    const allow = page_.root.all("button").find((node) => node.textContent === "allow");
-    assert.notEqual(allow.focused, true, "the keyboard stays where the reader put it");
+    const heading = find(page_.root, (node) => node.className === "lh-approval-q");
+    assert.notEqual(heading.focused, true, "the keyboard stays where the reader put it");
   } finally {
     page_.stop();
   }
@@ -669,22 +693,6 @@ test("Esc does not answer a waiting call", async () => {
     page_.root.all("textarea")[0].fire("keydown", { key: "Escape" });
     await quiet();
     assert.deepEqual(guest.dispatched, [], "the buttons are the only answer");
-  } finally {
-    page_.stop();
-  }
-});
-
-test("the page drops the terminal's send-now hint", async () => {
-  const guest = core();
-  guest.state = ((base) => () => {
-    const state = base();
-    state.status = [{ text: "enter interrupts and sends queued", style: "secondary", action: "send_now", rank: 2 }];
-    return state;
-  })(guest.state.bind(guest));
-  const page_ = await mount({ core: guest });
-  try {
-    const status = find(page_.root, (node) => node.className === "lh-status");
-    assert.equal(status.textContent.includes("enter interrupts"), false);
   } finally {
     page_.stop();
   }

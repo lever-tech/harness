@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { clock, colors, count, target, usage } from "./app.mjs";
+import { colors, count, target, usage } from "./app.mjs";
+import { Guest } from "./lh.mjs";
 import { byteLength, bytesOf, Composer, diff, indexOfBytes } from "./composer.mjs";
 import { covering, family, groups, href, Transcript } from "./document.mjs";
 
@@ -203,7 +205,7 @@ test("a list keeps the core's marker in the accent", () => {
   assert.equal(lists[1].childNodes[0].style.properties.get("--lh-depth"), "1");
 });
 
-test("a link's label is the anchor, and the URL a terminal needs is dropped", () => {
+test("a link's label is the anchor, and its URL stays in sight", () => {
   const root = new Node("div");
   const transcript = new Transcript(document, { root });
   const runs = [
@@ -215,7 +217,7 @@ test("a link's label is the anchor, and the URL a terminal needs is dropped", ()
     row(1, "quote", "", { runs, links: [{ start: 4, end: 12, href: "javascript:alert(1)" }] }),
   ]);
   const first = root.childNodes[0];
-  assert.equal(first.textContent, "see the spec", "the decoration leaves nothing");
+  assert.equal(first.textContent, "see the spec (https://x.test/a)", "a label never hides where it goes");
   const anchor = first.childNodes.find((child) => child.tagName === "a");
   assert.equal(anchor.textContent, "the spec", "the label is the anchor");
   assert.equal(anchor.href, "https://x.test/a");
@@ -224,7 +226,7 @@ test("a link's label is the anchor, and the URL a terminal needs is dropped", ()
   // A label whose URL is not the web is text, and makes no link.
   assert.equal(root.childNodes[1].tagName, "blockquote");
   assert.equal(root.childNodes[1].all("a").length, 0);
-  assert.equal(root.childNodes[1].textContent, "see the spec");
+  assert.equal(root.childNodes[1].textContent, "see the spec (https://x.test/a)");
   assert.equal(href("javascript:alert(1)"), null);
   assert.equal(href("/relative"), null);
   assert.equal(covering([{ start: 0, end: 2 }], 1, 2).end, 2);
@@ -304,18 +306,32 @@ test("a send is one diff, and the core's draft is one edit", () => {
   assert.equal(composer.held, "core words");
 });
 
-test("a duration reads as the core's clock does", () => {
-  assert.equal(clock(0), "0s");
-  assert.equal(clock(12_300), "12s");
-  assert.equal(clock(75_000), "1m15s");
-  assert.equal(clock(3_725_000), "1h02m");
+test("a core whose frame length cannot be allocated is given back", () => {
+  const disposed = [];
+  const exports = {
+    memory: { buffer: new ArrayBuffer(64) },
+    lh_abi_version: () => 1,
+    lh_alloc: (length) => (length === 4 ? 0 : 8),
+    lh_dealloc: () => {},
+    lh_new: () => 7,
+    lh_dispose: (id) => disposed.push(id),
+  };
+  assert.throws(() => Guest.create(exports, {}), /lh_alloc refused the frame length/);
+  assert.deepEqual(disposed, [7], "the instance lh_new made is disposed");
 });
 
 test("only RGB colours reach the page's tokens", () => {
-  colors(document, { accent: "#7fb3ff", foreground: null, secondary: "red" });
+  colors(document, { accent: "#7fb3ff", foreground: "#eeeeee", secondary: "red", background: "#101010" });
   const style = document.documentElement.style;
   assert.equal(style.properties.get("--lh-accent"), "#7fb3ff");
-  assert.equal(style.properties.has("--lh-secondary"), false);
+  // The names the sheet reads.
+  assert.equal(style.properties.get("--lh-fg"), "#eeeeee");
+  assert.equal(style.properties.get("--lh-bg"), "#101010");
+  assert.equal(style.properties.has("--lh-dim"), false);
+  const sheet = readFileSync(new URL("./lh.css", import.meta.url), "utf8");
+  for (const name of ["--lh-fg", "--lh-dim", "--lh-bg", "--lh-accent"]) {
+    assert.ok(sheet.includes(`var(${name})`), `${name} is drawn`);
+  }
   colors(document, {});
   assert.equal(style.properties.has("--lh-accent"), false);
 });

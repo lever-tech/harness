@@ -194,14 +194,17 @@ export async function start(options = {}) {
   /** The page's chrome, from the core's state packet. */
   const chrome = (state) => {
     page.banner(state);
-    page.tokens(state, { cancel });
+    page.tokens(state, { cancel: () => tell({ type: "hit", kind: HITS.cancel }).then(paint) });
     page.picker(state, (index, take) => {
       tell({ type: "choose", index, take }).then(paint);
     });
+    // An answer names the question it was drawn for: the core refuses one
+    // whose question is no longer the one waiting.
+    const answer = (kind) => (id) => tell({ type: "hit", kind, value: String(id) }).then(paint);
     page.approval(state, {
-      allow: () => tell({ type: "hit", kind: HITS.allow }).then(paint),
-      deny: () => tell({ type: "hit", kind: HITS.deny }).then(paint),
-      cancel: () => tell({ type: "hit", kind: HITS.cancel }).then(paint),
+      allow: answer(HITS.allow),
+      deny: answer(HITS.deny),
+      cancel: answer(HITS.cancel),
     });
     const approval = state.approval?.id ?? null;
     if (approval !== approvalId) {
@@ -614,9 +617,10 @@ export function colors(document, session) {
   const background = hex(session?.background) ?? hex(computed()) ?? "#14161a";
   set("accent", accent);
   set("accent-text", readable(accent, background));
-  set("foreground", hex(session?.foreground));
-  set("secondary", hex(session?.secondary));
-  set("background", hex(session?.background));
+  // The names the sheet reads: a colour set under any other is never drawn.
+  set("fg", hex(session?.foreground));
+  set("dim", hex(session?.secondary));
+  set("bg", hex(session?.background));
 }
 
 /** The page's elements, once, and the chrome that reads the state packet. */
@@ -707,7 +711,7 @@ function shell(document, root, facts) {
     busy: () => page.working === true,
     working: false,
     hasApproval: false,
-    allow: null,
+    question: null,
     completes: () => page.hasPick === true,
     latest,
     onScroll(handler) {
@@ -747,17 +751,11 @@ function shell(document, root, facts) {
       page.working = state.turn?.busy === true;
       page.hasPick = Boolean(state.pick);
       const width = document.documentElement?.clientWidth ?? 1024;
-      const busy = state.turn?.busy === true;
-      const phase = busy ? `${state.turn.phase ?? "working"} ${clock(state.turn.elapsed_ms)}` : "";
       const live = state.connection === false ? "reconnecting" : "";
       // The core's own order, and its own words: the phase first, then what
       // the session is, and one word for a stream that is not there.
       const tokens = [];
-      if (phase) tokens.push({ text: phase, style: "secondary", action: null, rank: 0 });
       for (const token of state.status ?? []) {
-        // The terminal can interrupt a run and send the queue; a page has no
-        // such command, so it does not advertise one.
-        if (token.action === "send_now") continue;
         if (String(token.text ?? "").trim()) tokens.push(token);
       }
       const used = usage(state.usage);
@@ -888,6 +886,10 @@ function shell(document, root, facts) {
       });
       const title = el("p", "lh-approval-q", "a call waits for your answer");
       title.id = "lh-approval-q";
+      // The heading takes the focus, never a button: a held Enter must not
+      // answer the question drawn after the one it answered.
+      title.tabIndex = -1;
+      const presented = approvalState.id;
       const further = approvalState.further ? el("p", "lh-note", `and ${approvalState.further} more waiting`) : null;
       const buttons = el("div", "lh-approval-buttons");
       for (const [label, action, className] of [
@@ -899,18 +901,18 @@ function shell(document, root, facts) {
         button.type = "button";
         if (stale) button.setAttribute?.("aria-disabled", "true");
         button.addEventListener?.("click", () => {
-          if (!stale) action();
+          if (!stale) action(presented);
         });
         buttons.append(button);
       }
       approval.replaceChildren(title, ...lines, buttons);
       if (further) approval.append(further);
-      page.allow = buttons.childNodes?.[0] ?? null;
+      page.question = title;
       page.hasApproval = true;
     },
-    /** The answer a reader acts on: the first button of the question. */
+    /** The question's heading: a reader reads it before answering. */
     focusApproval() {
-      (page.allow ?? approval).focus?.();
+      (page.question ?? approval).focus?.();
     },
     /** The draft, once the question it stood beside is gone. */
     focusComposer() {
@@ -946,14 +948,6 @@ export function usage(totals) {
   if (turn > 0) parts.push(`${count(turn)} turn`);
   if (total > 0) parts.push(`${count(total)} total`);
   return parts.join(" \u00b7 ");
-}
-
-/** A duration as the core's own words would say it. */
-export function clock(ms) {
-  const seconds = Math.max(0, Math.floor(Number(ms ?? 0) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
-  return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}m`;
 }
 
 // The shell has no inline script to call `start`, so the page starts itself.
