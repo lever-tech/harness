@@ -1,5 +1,7 @@
 //! Serial admission and one worker for a session’s accepted work. The worker
-//! runs follow-ups directly, releasing the writer between turns and at idle.
+//! runs follow-ups directly. The owner keeps its session's journal and history
+//! for its life and lends them to the worker for accepted work; the log's lock
+//! is taken per use, so other writers can still find it free between turns.
 #[cfg(test)]
 use super::Update;
 use super::{
@@ -26,7 +28,6 @@ use lh_core::{
 use lh_core::{policy::Approval, record::Outcome, record::Record, record::Settings, wire::Effort};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{Read, Seek, SeekFrom},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -37,7 +38,6 @@ use std::{
 
 // The existing session filename; no new log format or admission records.
 const LOG: &str = "conversation.jsonl";
-const REPLAY_BYTES: usize = 2 * 1024 * 1024;
 const REPLAY_COUNT: usize = 256;
 const QUESTIONS: usize = 65;
 const QUESTION_BYTES: usize = 1024 * 1024;
@@ -67,10 +67,27 @@ pub(super) struct Session {
     machine: Mutex<Machine>,
     state: Arc<Mutex<State>>,
     warming: Arc<crate::warming::Lane>,
+    /// The session's one writer and the history it loaded, kept for the
+    /// owner's life. Its mutex is innermost: no other lock is taken while
+    /// it is held.
+    log: Mutex<Log>,
     #[cfg(test)]
     after_finish_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Refuses this session's next run id, as an exhausted counter would.
+    #[cfg(test)]
+    run_limit: std::sync::atomic::AtomicBool,
+}
+/// Where the owner's writer is. One per session, so its size is moot.
+#[allow(clippy::large_enum_variant)]
+enum Log {
+    /// Not opened yet, or let go after its log faulted: the next writer
+    /// opens and loads it.
+    Closed,
+    Open(session::Session),
+    /// The worker holds it for accepted work.
+    Lent,
 }
 struct Machine {
     cfg: Option<Config>,
@@ -78,7 +95,9 @@ struct Machine {
     servers: Option<Arc<Servers>>,
     variables: Option<Arc<Variables>>,
     pending: SettingsChange,
-    warming_error: Option<&'static str>,
+    /// Counts merges into `pending`, so a write of an older snapshot never
+    /// clears a newer change.
+    revision: u64,
     clock: Clock,
     pin: Option<Pin>,
 }
@@ -218,6 +237,8 @@ struct State {
     settings_pending: bool,
     /// A run faulted the session's log; the next run reopens it.
     log_failed: bool,
+    /// Why the last idle refresh billing was dropped, said once.
+    warming_error: Option<&'static str>,
     shutting_down: bool,
     handle: Option<control::Handle>,
     link: Option<Link>,
@@ -274,13 +295,16 @@ impl Session {
                 variables: None,
                 clock,
                 pending: SettingsChange::default(),
-                warming_error: None,
+                revision: 0,
                 pin: None,
             }),
+            log: Mutex::new(Log::Closed),
             #[cfg(test)]
             after_finish_publish: Mutex::new(None),
             #[cfg(test)]
             before_finish: Mutex::new(None),
+            #[cfg(test)]
+            run_limit: std::sync::atomic::AtomicBool::new(false),
             state: Arc::new(Mutex::new(State {
                 log_end,
                 budget,
@@ -505,6 +529,15 @@ impl Session {
                 handle.stop();
             }
         }
+        if machine.pin.as_ref().is_some_and(|pin| {
+            !pin.work.running()
+                && (pin.link.flag.load(Ordering::Acquire) || lock(&self.state).shutting_down)
+        }) {
+            machine.pin = None;
+            lock(&self.state).pinned = false;
+        }
+        // No authority lock is held across the disk below.
+        drop(machine);
         let (active, attached, stopping, cancelled) = {
             let state = lock(&self.state);
             (
@@ -522,74 +555,107 @@ impl Session {
                         .is_some_and(|link| link.flag.load(Ordering::Acquire)),
             )
         };
-        // The published cursor may lag another process's writes. Observe the
-        // physical log, without holding state, before any refresh can launch.
-        let log_end = std::fs::metadata(self.path.join(LOG)).ok().map(|m| m.len());
+        // Another process may have written the log since this owner did.
+        // Look only when an idle refresh is due, never on every status.
+        let log_end = (!active && self.warming.due())
+            .then(|| std::fs::metadata(self.path.join(LOG)).map_or(0, |m| m.len()));
         self.warming
             .tick(active, attached, stopping, cancelled, log_end);
         if settings {
-            self.idle_warming(&mut machine);
-            self.idle_settings(&mut machine);
-        }
-        if machine.pin.as_ref().is_some_and(|pin| {
-            !pin.work.running()
-                && (pin.link.flag.load(Ordering::Acquire) || lock(&self.state).shutting_down)
-        }) {
-            machine.pin = None;
-            lock(&self.state).pinned = false;
+            self.idle_warming();
+            self.idle_settings();
         }
     }
-    // Admission and this short persistence step share machine: a new turn
-    // cannot take the writer while these records are outside the lane. Never
-    // drain active work; its Turn owns persistence and joining its refresh.
-    fn idle_warming(&self, machine: &mut Machine) {
+    /// The owner's writer, locked for one idle append, unless the worker
+    /// holds it. Opening it loads the log once; after that the history it
+    /// holds is loaded again only when another writer changed the log.
+    fn writer<'a>(slot: &'a mut Log, path: &Path) -> Result<Option<&'a mut session::Session>> {
+        let flag = crate::cancel::Flag::new(false);
+        if let Log::Open(session) = slot {
+            match session.acquire(&flag) {
+                Ok(true) => {}
+                Ok(false) => *slot = Log::Closed,
+                Err(error) => {
+                    if error.name() != "SessionBusy" {
+                        *slot = Log::Closed;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Log::Closed = slot {
+            let mut session = session::Session::existing(path)?;
+            session.load(&flag)?;
+            *slot = Log::Open(session);
+        }
+        Ok(match slot {
+            Log::Open(session) => Some(session),
+            _ => None,
+        })
+    }
+    /// Lets go of the writer's lock after an idle append; one whose log
+    /// faulted is dropped, and the next writer opens the log again.
+    fn put_back(slot: &mut Log) {
+        match slot {
+            Log::Open(session) if session.journal.failed => *slot = Log::Closed,
+            Log::Open(session) => session.release(),
+            _ => {}
+        }
+    }
+    // Idle refresh billing goes through the owner's one writer. The worker
+    // appends what finishes while it holds the writer; billing the log
+    // cannot take is dropped, with one warning, and never holds the owner.
+    fn idle_warming(&self) {
         if lock(&self.state).busy.is_some() {
+            return;
+        }
+        let mut appended = Vec::new();
+        // Never wait behind another append: status runs this too.
+        let Some(mut slot) = try_lock(&self.log) else {
+            return;
+        };
+        if let Log::Lent = *slot {
             return;
         }
         let records = self.warming.take_records();
         if records.is_empty() {
-            machine.warming_error = None;
             return;
         }
-        let mut appended = 0;
         let result: Result<()> = (|| {
-            let mut writer = session::Session::existing(&self.path)?;
-            writer.load(&crate::cancel::Flag::new(false))?;
+            let Some(writer) = Self::writer(&mut slot, &self.path)? else {
+                return Ok(());
+            };
             self.warming.capacity(writer.reserve_warming());
-            for warm in &records {
-                let record = Record::Warm(warm.clone());
+            for warm in records {
+                let record = Record::Warm(warm);
                 writer.append(record.clone())?;
-                // Observation may fail after a durable append. Restore only
-                // the unwritten suffix, never this already billed record.
-                appended += 1;
                 self.warming.capacity(writer.reserve_warming());
                 self.warming.boundary(writer.bytes());
-                lock(&self.state).event(Event::Record(record), &self.path)?;
+                appended.push((record, writer.bytes()));
             }
             Ok(())
         })();
-        if appended < records.len() {
-            self.warming
-                .restore_records(records.into_iter().skip(appended).collect());
-        } else {
-            self.warming.records_persisted();
+        Self::put_back(&mut slot);
+        drop(slot);
+        let mut state = lock(&self.state);
+        for (record, end) in appended {
+            let _ = state.event(Event::Record(record), end);
         }
         match result {
-            Ok(()) => machine.warming_error = None,
+            Ok(()) => state.warming_error = None,
             Err(error) => {
-                if machine.warming_error.replace(error.name()) != Some(error.name()) {
-                    let _ = lock(&self.state)
-                        .warn(format!("cache warming not saved: {}", error.name()));
+                if state.warming_error.replace(error.name()) != Some(error.name()) {
+                    let _ = state.warn(format!("cache warming not saved: {}", error.name()));
                 }
             }
         }
     }
     // Persist during idle maintenance, not admission: an admission must not
     // invalidate its caller's observed log boundary with a settings write.
-    fn idle_settings(&self, machine: &mut Machine) {
+    fn idle_settings(&self) {
         let ready = lock(&self.state).busy.is_none();
-        if ready && let Err(error) = self.apply_settings(machine) {
-            self.settings_failed(machine, &error);
+        if ready && let Err(error) = self.apply_settings() {
+            self.settings_failed(&error);
         }
     }
     pub fn settle(
@@ -612,6 +678,7 @@ impl Session {
             return Err(Error::new("RuntimeChanged"));
         }
         machine.pending.merge(change);
+        machine.revision += 1;
         // A pre-first-turn name needs no empty session or lingering runtime.
         // Once a log/work exists, failed deferred writes must stay recoverable.
         lock(&self.state).settings_pending =
@@ -619,82 +686,106 @@ impl Session {
         if busy.is_some() {
             return Ok(());
         }
-        match self.apply_settings(&mut machine) {
+        drop(machine);
+        match self.apply_settings() {
             Ok(_) => Ok(()),
             Err(error) => {
-                self.settings_failed(&mut machine, &error);
+                self.settings_failed(&error);
                 Err(error)
             }
         }
     }
     /// A change that cannot be saved is dropped with one warning: a failed
     /// operation changes nothing, and nothing pending holds the runtime.
-    fn settings_failed(&self, machine: &mut Machine, error: &Error) {
-        machine.pending = SettingsChange::default();
+    fn settings_failed(&self, error: &Error) {
+        lock(&self.machine).pending = SettingsChange::default();
         let mut state = lock(&self.state);
         state.settings_pending = false;
         let _ = state.warn(format!("settings not saved: {}", error.name()));
     }
-    fn apply_settings(&self, machine: &mut Machine) -> Result<bool> {
-        if machine.pending.empty() {
-            return Ok(true);
-        }
-        let mut writer = match session::Session::existing(&self.path) {
-            Ok(writer) => writer,
-            Err(error) if error.name() == Error::FILE_NOT_FOUND => return Ok(false),
-            Err(error) => return Err(error),
+    /// Writes the pending settings through the owner's writer, unless the
+    /// worker holds it; the change stays pending until a write takes it.
+    fn apply_settings(&self) -> Result<bool> {
+        let (pending, revision, fallback) = {
+            let machine = lock(&self.machine);
+            if machine.pending.empty() {
+                return Ok(true);
+            }
+            // The fallback never takes the profile's launcher: a settlement
+            // of a name edit must not write a config value into a session
+            // whose header already holds its own.
+            let fallback = machine.cfg.as_ref().map(|cfg| Settings {
+                name: None,
+                profile: cfg.name.clone(),
+                effort: cfg.effort,
+                environment: None,
+            });
+            (machine.pending.clone(), machine.revision, fallback)
         };
-        writer.load(&crate::cancel::Flag::new(false))?;
-        if writer.history.header().is_none() {
+        if !self.path.join(LOG).exists() {
             return Ok(false);
         }
-        let mut settings = writer
-            .history
-            .settings
-            .clone()
-            .or_else(|| {
-                // The fallback never takes the profile's launcher: a
-                // settlement of a name edit must not write a config value
-                // into a session whose header already holds its own.
-                machine.cfg.as_ref().map(|cfg| Settings {
-                    name: None,
-                    profile: cfg.name.clone(),
-                    effort: cfg.effort,
-                    environment: None,
-                })
-            })
-            .ok_or(Error::new("InvalidSettings"))?;
-        machine.pending.apply(&mut settings);
-        let frame = match machine.pending.frame_effort {
-            Some(effort) => {
-                let mut frame = writer
-                    .history
-                    .frame
-                    .clone()
-                    .ok_or(Error::new("InvalidSession"))?;
-                if !frame.wire.efforts().contains(&effort) {
-                    return Err(lh_config::settings::invalid_effort(frame.wire.efforts()));
-                }
-                frame.effort = Some(effort);
-                Some(frame)
-            }
-            None => None,
+        let mut written = Vec::new();
+        // Behind another append the change stays pending for maintenance.
+        let Some(mut slot) = try_lock(&self.log) else {
+            return Ok(false);
         };
-        if writer.history.settings.as_ref() != Some(&settings) {
-            let record = Record::Settings(settings);
-            writer.append(record.clone())?;
-            self.warming.invalidate("settings changed");
-            lock(&self.state).event(Event::Record(record), &self.path)?;
+        let result = (|| {
+            let Some(writer) = Self::writer(&mut slot, &self.path)? else {
+                return Ok(false);
+            };
+            if writer.history.header().is_none() {
+                return Ok(false);
+            }
+            let mut settings = (writer.history.settings.clone())
+                .or(fallback)
+                .ok_or(Error::new("InvalidSettings"))?;
+            pending.apply(&mut settings);
+            let frame = match pending.frame_effort {
+                Some(effort) => {
+                    let mut frame =
+                        (writer.history.frame.clone()).ok_or(Error::new("InvalidSession"))?;
+                    if !frame.wire.efforts().contains(&effort) {
+                        return Err(lh_config::settings::invalid_effort(frame.wire.efforts()));
+                    }
+                    frame.effort = Some(effort);
+                    Some(frame)
+                }
+                None => None,
+            };
+            if writer.history.settings.as_ref() != Some(&settings) {
+                let record = Record::Settings(settings);
+                writer.append(record.clone())?;
+                written.push((record, writer.bytes()));
+            }
+            if let Some(frame) = frame
+                && writer.frame(frame.clone())?
+            {
+                written.push((Record::Frame(frame), writer.bytes()));
+            }
+            Ok(true)
+        })();
+        Self::put_back(&mut slot);
+        drop(slot);
+        for (record, _) in &written {
+            self.warming.invalidate(match record {
+                Record::Settings(_) => "settings changed",
+                _ => "frame changed",
+            });
         }
-        if let Some(frame) = frame
-            && writer.frame(frame.clone())?
-        {
-            self.warming.invalidate("frame changed");
-            lock(&self.state).event(Event::Record(Record::Frame(frame)), &self.path)?;
+        let mut state = lock(&self.state);
+        for (record, end) in written {
+            state.event(Event::Record(record), end)?;
         }
-        machine.pending = SettingsChange::default();
-        lock(&self.state).settings_pending = false;
-        Ok(true)
+        drop(state);
+        if result.as_ref().is_ok_and(|applied| *applied) {
+            let mut machine = lock(&self.machine);
+            if machine.revision == revision {
+                machine.pending = SettingsChange::default();
+                lock(&self.state).settings_pending = false;
+            }
+        }
+        result
     }
     /// Applied delivery only, explicit or piggybacked; never offer or claim.
     pub fn acknowledge(&self, client: &str, returned: u64) -> Result<()> {
@@ -872,13 +963,6 @@ impl Session {
         interactive: bool,
         origin: Option<session::Origin>,
     ) -> Result<(Option<u64>, u64)> {
-        // Torn-tail repair can shorten the physical log before the first
-        // append. Fence at its current complete boundary, never at raw length
-        // or a stale caller's seen: a refused start must not replay old work.
-        let log_end = session::complete_end(&self.path)?;
-        // Even an unobserved idle start gets a guard against intervening
-        // writes and an exact completion boundary after releasing the writer.
-        let seen = Some(seen.unwrap_or(log_end.unwrap_or(0)));
         if machine
             .variables
             .as_ref()
@@ -891,6 +975,32 @@ impl Session {
                 machine.servers = None;
             }
         }
+        // The worker takes the owner's writer before any idle write can
+        // move the log past this fence; the turn takes its lock, so a log
+        // another writer holds refuses the run, not the admission. Torn-tail
+        // repair can shorten the physical log before the first append: fence
+        // at its complete boundary, never at raw length or a stale caller's
+        // seen, so a refused start does not replay old work.
+        let writer = Self::lend(&mut lock(&self.log))?;
+        let give_back = |writer: Option<session::Session>| {
+            *lock(&self.log) = writer.map_or(Log::Closed, |mut writer| {
+                writer.release();
+                Log::Open(writer)
+            });
+        };
+        let log_end = match &writer {
+            Some(writer) if writer.unchanged() => Some(writer.bytes()),
+            _ => match session::complete_end(&self.path) {
+                Ok(end) => end,
+                Err(error) => {
+                    give_back(writer);
+                    return Err(error);
+                }
+            },
+        };
+        // Even an unobserved idle start gets a guard against intervening
+        // writes and an exact completion boundary.
+        let seen = Some(seen.unwrap_or(log_end.unwrap_or(0)));
         let clock = machine.clock.clone();
         machine
             .servers
@@ -900,6 +1010,8 @@ impl Session {
         let fence = {
             let mut state = lock(&self.state);
             if state.shutting_down {
+                drop(state);
+                give_back(writer);
                 return Err(Error::new("RuntimeStopping"));
             }
             let fence = (log_end, state.finish_sequence);
@@ -916,9 +1028,12 @@ impl Session {
         let session = self.clone();
         let interactive = interactive && self.approvals;
         let worker_cfg = cfg.clone();
+        // A worker that cannot start drops the writer it was lent.
         if let Err(error) = std::thread::Builder::new()
             .name("session".into())
-            .spawn(move || session.work(worker_cfg, task, name, target, interactive, origin))
+            .spawn(move || {
+                session.work(worker_cfg, task, name, target, interactive, origin, writer)
+            })
         {
             let mut state = lock(&self.state);
             state.busy = None;
@@ -926,10 +1041,20 @@ impl Session {
             state.handle = None;
             drop(state);
             self.warming.set_active(false);
+            give_back(None);
             return Err(error.into());
         }
         machine.cfg = Some(cfg);
         Ok(fence)
+    }
+    /// The owner's writer for the worker, leaving the slot lent; `None`
+    /// when the worker opens the log itself.
+    fn lend(slot: &mut Log) -> Result<Option<session::Session>> {
+        match std::mem::replace(slot, Log::Lent) {
+            Log::Lent => Err(Error::new("SessionBusy")),
+            Log::Closed => Ok(None),
+            Log::Open(writer) => Ok(Some(writer)),
+        }
     }
     fn target(&self, id: u64, seen: Option<u64>) -> Run {
         let state = self.state.clone();
@@ -958,6 +1083,7 @@ impl Session {
             output,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn work(
         self: Arc<Self>,
         mut cfg: Config,
@@ -966,6 +1092,7 @@ impl Session {
         mut run: Run,
         interactive: bool,
         mut origin: Option<session::Origin>,
+        mut writer: Option<session::Session>,
     ) {
         let (mut servers, queue, clock) = {
             let machine = lock(&self.machine);
@@ -977,8 +1104,9 @@ impl Session {
         };
         let incarnation = self.incarnation.clone();
         let mut configure_warming = true;
+        // Where the log ends after each record the turn reports.
+        let reported = AtomicU64::new(0);
         loop {
-            let mut seen = run.seen;
             let mut done = None;
             let mut emit = |event| {
                 // Turn already invalidates frame/history edits. Settings
@@ -990,7 +1118,7 @@ impl Session {
                     done = Some(record);
                     Ok(())
                 } else {
-                    lock(&self.state).event(event, &self.path)
+                    lock(&self.state).event(event, reported.load(Ordering::Acquire))
                 }
             };
             let mut approve = |request: &turn::Request, why: &str| {
@@ -1017,6 +1145,7 @@ impl Session {
                 cfg.profile.environment = launcher;
             }
             let mut faulted = false;
+            let mut done_at = None;
             let result = catch_unwind(AssertUnwindSafe(|| {
                 // Client setup may read a custom CA file. Do it once for the
                 // accepted worker, outside both owner locks, like inference.
@@ -1041,20 +1170,30 @@ impl Session {
                     warming: Some(self.warming.clone()),
                     servers: servers.as_deref().expect("active MCP set"),
                     sessions: self.sessions.as_deref(),
-                    seen: seen.as_mut(),
+                    seen: run.seen,
+                    done_at: None,
+                    end: Some(&reported),
                 };
                 let result = turn::run(
                     &cfg,
                     &task,
                     &self.path,
+                    &mut writer,
                     name.as_deref(),
                     &mut sink,
                     run.handle.flag(),
                     &clock,
                 );
                 faulted = sink.faulted;
+                done_at = sink.done_at;
                 result
             }));
+            // A worker that panicked may have stopped inside an append: what
+            // its writer holds is uncertain, so it is let go and the next
+            // run opens the log again.
+            if result.is_err() {
+                writer = None;
+            }
             // The log stays faulted for every view until a run reopens it.
             if faulted {
                 lock(&self.state).log_failed = true;
@@ -1064,11 +1203,11 @@ impl Session {
             run.handle.close();
             let failed = result.is_err();
             let result = result.unwrap_or_else(|_| Err(Error::new("RuntimeEngineFailed")));
-            let recorded = !failed
-                && !faulted
-                && done
-                    .as_ref()
-                    .is_some_and(|done| recorded_done(&self.path, run.seen, seen, done));
+            let recorded = !failed && !faulted && done.is_some() && done_at.is_some();
+            let seen = match (failed || faulted, &writer) {
+                (false, Some(writer)) => Some(writer.bytes()),
+                _ => run.seen,
+            };
             let diagnostic = if failed {
                 None
             } else {
@@ -1095,7 +1234,7 @@ impl Session {
                     before();
                 }
             }
-            let next = self.finish(&mut run, end, &mut servers);
+            let next = self.finish(&mut run, end, &mut servers, &mut writer);
             let Some(text) = next else {
                 return;
             };
@@ -1105,11 +1244,19 @@ impl Session {
     }
     /// Publish this run and recover input in one transaction. A follow-up
     /// keeps the worker's full configuration, environment and MCP set.
+    fn next_run(&self) -> Result<u64> {
+        #[cfg(test)]
+        if self.run_limit.load(Ordering::Relaxed) {
+            return Err(Error::new("RuntimeRunLimit"));
+        }
+        next_run()
+    }
     fn finish(
         &self,
         run: &mut Run,
         mut end: Finished,
         servers: &mut Option<Arc<Servers>>,
+        writer: &mut Option<session::Session>,
     ) -> Option<String> {
         let machine = lock(&self.machine);
         let mut notify = None;
@@ -1156,7 +1303,10 @@ impl Session {
         let next = (!state.shutting_down
             && (forced || (end.recorded && end.outcome == Some(Outcome::Completed) && !stopped))
             && !prompts.is_empty())
-        .then(|| next_run().and_then(|id| session::complete_end(&self.path).map(|tail| (id, tail))))
+        .then(|| {
+            self.next_run()
+                .map(|id| (id, writer.as_ref().map(session::Session::bytes)))
+        })
         .and_then(|next| {
             // Its prompts come back to the views; the warning says why.
             next.inspect_err(|error| {
@@ -1205,6 +1355,9 @@ impl Session {
             // Release the worker's set reference before advertising idle, so
             // shutdown can retire it without waiting for this thread to exit.
             drop(servers.take());
+            // The writer goes back before idle is published: the next
+            // admission or idle append finds it.
+            *lock(&self.log) = writer.take().map_or(Log::Closed, Log::Open);
             // A failed follow-up setup must never offer a parent's prompt
             // as recoverable view input, even after forced eligibility.
             prompts.retain(|prompt| !prompt.parent);
@@ -1502,7 +1655,8 @@ impl State {
         );
         Ok(())
     }
-    fn event(&mut self, event: Event, path: &std::path::Path) -> Result<()> {
+    /// Publishes `event`; a record's ends the log at `log_end`.
+    fn event(&mut self, event: Event, log_end: u64) -> Result<()> {
         if let Event::Warning { content } = &event {
             // No file may hold a warning: it can echo the provider's words.
             self.warn(content.clone())?;
@@ -1530,9 +1684,7 @@ impl State {
                     self.queued.pop_front();
                 }
             }
-            // Capture before returning: another write may precede poll. A
-            // parent delivery cutoff is published only when actually known.
-            let log_end = std::fs::metadata(path.join(LOG))?.len();
+            // A parent delivery cutoff is published only when actually known.
             self.log_end = Some(log_end);
             if parent && let Some(work) = &self.work {
                 work.delivered(log_end);
@@ -1575,32 +1727,6 @@ impl State {
         }
     }
 }
-/// The worker also captures transient Done records from preflight failures and
-/// failed appends. Verify only the bounded expected record at the engine's
-/// exact cutoff, never a later metadata length or a preceding run's Done.
-fn recorded_done(path: &Path, start: Option<u64>, end: Option<u64>, record: &Record) -> bool {
-    let Record::Done { .. } = record else {
-        return false;
-    };
-    let Some(end) = end.filter(|end| *end > start.unwrap_or(0)) else {
-        return false;
-    };
-    let Ok(mut expected) = json::encode(record, REPLAY_BYTES - 1) else {
-        return false;
-    };
-    expected.push(b'\n');
-    let Some(offset) = end.checked_sub(expected.len() as u64) else {
-        return false;
-    };
-    let Ok(mut file) = std::fs::File::open(path.join(LOG)) else {
-        return false;
-    };
-    let mut actual = vec![0; expected.len()];
-    file.seek(SeekFrom::Start(offset)).is_ok()
-        && file.read_exact(&mut actual).is_ok()
-        && actual == expected
-}
-
 pub(super) fn valid_task(task: &Task) -> Result<()> {
     match task {
         Task::Prompt(text) | Task::Compact(Some(text))
@@ -1619,6 +1745,11 @@ mod tests {
     use lh_testkit::{HANG, Peer, chat, response, tempdir};
     use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool, thread, time::Instant};
+    const REPLAY_BYTES: usize = 2 * 1024 * 1024;
+    /// The log's length, as the writer reports it after an append.
+    fn log_len(path: &Path) -> u64 {
+        fs::metadata(path.join(LOG)).map_or(0, |meta| meta.len())
+    }
 
     // Synthetic post-turn boundaries exercise the production finish step;
     // only a real follow-up needs a worker, since no preceding turn ran here.
@@ -1646,6 +1777,7 @@ mod tests {
                 sequence: 0,
             },
             &mut None,
+            &mut None,
         );
         if let Some(text) = next {
             let cfg = lock(&session.machine)
@@ -1654,7 +1786,7 @@ mod tests {
                 .expect("fixture configuration");
             let session = session.clone();
             thread::spawn(move || {
-                session.work(cfg, Task::Prompt(text), None, run, interactive, None)
+                session.work(cfg, Task::Prompt(text), None, run, interactive, None, None)
             });
         }
     }
@@ -1699,7 +1831,7 @@ mod tests {
             log_end: Some(0),
             sequence: 0,
         };
-        session.finish(run, end, &mut None)
+        session.finish(run, end, &mut None, &mut None)
     }
     fn config_at(path: &std::path::Path, endpoint: &str) -> Config {
         let config_path = path.join("config.json");
@@ -1744,64 +1876,68 @@ mod tests {
         }
     }
     fn take_warms(owner: &Session) -> Vec<crate::record::Warm> {
-        let records = owner.warming.take_records();
-        // Tests inspect/discard the borrow instead of persisting it. Release
-        // that retention too, so even a failed assertion has bounded cleanup.
-        owner.warming.records_persisted();
-        records
+        owner.warming.take_records()
+    }
+    fn warnings(owner: &Session) -> Vec<String> {
+        let state = lock(&owner.state);
+        state
+            .warnings
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect()
     }
     #[test]
-    fn idle_warming_preserves_records_while_busy_or_writer_is_contended() {
+    fn idle_warming_waits_for_work_and_drops_billing_a_held_log_refuses_once() {
         let tmp = tempdir();
         let (owner, clock) = warming_owner(tmp.path());
-        let writer = session::Session::existing(&owner.path).unwrap();
         let _idle = SyntheticIdleOnPanic(&owner);
         let before = fs::read(owner.path.join(LOG)).unwrap();
         let record = warm(&clock, 1);
-        owner.warming.restore_records(vec![record.clone()]);
+        owner.warming.pend(vec![record.clone()]);
         lock(&owner.state).busy = Some(1);
-        owner.warming.set_active(true);
         owner.maintain();
-        let pending = take_warms(&owner);
         lock(&owner.state).busy = None;
-        owner.warming.set_active(false);
-        assert_eq!(pending, vec![record.clone()]);
-        owner.warming.restore_records(pending);
-        owner.maintain();
-        let pending = take_warms(&owner);
-        assert_eq!(pending, vec![record.clone()]);
-        assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), before);
-        owner.warming.restore_records(pending);
-        assert!(owner.retained(), "unwritten billing must keep the owner");
-        drop(writer);
-        owner.maintain();
-        owner.maintain();
-        assert!(take_warms(&owner).is_empty());
+        assert_eq!(take_warms(&owner), vec![record.clone()], "work appends it");
+        // Another writer holds the log: the billing is dropped with one
+        // warning, and nothing pending keeps the owner.
+        let writer = session::Session::existing(&owner.path).unwrap();
+        for _ in 0..2 {
+            owner.warming.pend(vec![record.clone()]);
+            owner.maintain();
+            assert!(take_warms(&owner).is_empty());
+        }
+        assert_eq!(warnings(&owner), ["cache warming not saved: SessionBusy"]);
         assert!(!owner.retained());
+        assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), before);
+        drop(writer);
+        owner.warming.pend(vec![record.clone()]);
+        owner.maintain();
+        owner.maintain();
         let bytes = fs::read(owner.path.join(LOG)).unwrap();
         let records = session::range(&owner.path, before.len() as u64, bytes.len() as u64).unwrap();
-        assert_eq!(records.len(), 1, "a restored record is appended only once");
+        assert_eq!(records.len(), 1, "a record is appended once");
         assert!(matches!(&records[0].1, Record::Warm(saved) if saved == &record));
         assert_eq!(lock(&owner.state).log_end, Some(bytes.len() as u64));
     }
     #[test]
-    fn idle_warming_restores_all_records_when_loading_fails() {
+    fn a_damaged_log_drops_idle_billing_and_never_keeps_the_runtime() {
         let tmp = tempdir();
         let (owner, clock) = warming_owner(tmp.path());
         let mut damaged = fs::read(owner.path.join(LOG)).unwrap();
         damaged.extend_from_slice(b"not a record\n");
         fs::write(owner.path.join(LOG), &damaged).unwrap();
-        let record = warm(&clock, 1);
-        owner.warming.restore_records(vec![record.clone()]);
+        owner.warming.pend(vec![warm(&clock, 1)]);
         owner.maintain();
-        // Remove pending billing before assertions: this deliberately invalid
-        // log can never be flushed by the owner's shutdown fallback.
-        let pending = take_warms(&owner);
-        assert_eq!(pending, vec![record]);
+        assert!(take_warms(&owner).is_empty());
+        assert_eq!(warnings(&owner).len(), 1);
+        assert!(!owner.retained());
         assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), damaged);
+        let started = Instant::now();
+        owner.shutdown();
+        assert!(started.elapsed() < HANG, "shutdown returns");
     }
     #[test]
-    fn idle_warming_restores_only_the_unappended_suffix() {
+    fn idle_warming_keeps_what_the_log_took_and_drops_the_rest() {
         let tmp = tempdir();
         let (owner, clock) = warming_owner(tmp.path());
         let before = fs::metadata(owner.path.join(LOG)).unwrap().len();
@@ -1810,16 +1946,118 @@ mod tests {
         invalid.exchange.body_sha256.clear();
         owner
             .warming
-            .restore_records(vec![first.clone(), invalid.clone()]);
+            .pend(vec![first.clone(), invalid, warm(&clock, 3)]);
         owner.maintain();
-        // The deliberately invalid suffix must not reach Drop's idle flush.
-        let pending = take_warms(&owner);
-        assert_eq!(pending, vec![invalid]);
+        assert!(take_warms(&owner).is_empty());
+        assert_eq!(warnings(&owner), ["cache warming not saved: InvalidRecord"]);
         let end = fs::metadata(owner.path.join(LOG)).unwrap().len();
         let records = session::range(&owner.path, before, end).unwrap();
         assert_eq!(records.len(), 1);
         assert!(matches!(&records[0].1, Record::Warm(saved) if saved == &first));
         assert_eq!(lock(&owner.state).log_end, Some(end));
+    }
+    #[test]
+    fn a_stalled_append_blocks_neither_status_nor_maintenance() {
+        let tmp = tempdir();
+        let (owner, clock) = warming_owner(tmp.path());
+        owner.attach("view", None).unwrap();
+        let (began, release) = session::fault::stall(&owner.path, "warm");
+        let record = warm(&clock, 1);
+        owner.warming.pend(vec![record.clone()]);
+        let stalled = owner.clone();
+        let appending = thread::spawn(move || stalled.maintain());
+        began
+            .recv_timeout(HANG)
+            .expect("the append reached its sync");
+        let started = Instant::now();
+        for _ in 0..100 {
+            let status = owner.status("view", 0, 0, false).unwrap();
+            assert!(status.busy.is_none());
+            owner.maintain();
+        }
+        assert!(started.elapsed() < HANG, "status waited on the append");
+        drop(release);
+        appending.join().unwrap();
+        let bytes = fs::metadata(owner.path.join(LOG)).unwrap().len();
+        assert_eq!(lock(&owner.state).log_end, Some(bytes));
+        let history = session::history(&owner.path, &crate::cancel::Flag::new(false)).unwrap();
+        assert_eq!(history.warm_requests, 1, "appended once");
+    }
+    #[test]
+    fn a_worker_panic_in_one_session_leaves_the_other_running_and_reports_uncertainty() {
+        let tmp = tempdir();
+        let panicking = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
+            0,
+            "unwind",
+            "printf never-executed"
+        )]))))]);
+        let running = Peer::start(vec![response(&chat(None))]);
+        let session = |name: &str| {
+            Session::new(
+                tmp.path().join(name),
+                tmp.path().join("sessions"),
+                Clock::test(None),
+            )
+        };
+        let (failing, other) = (session("failing"), session("other"));
+        failing.attach("view", None).unwrap();
+        other.attach("view", None).unwrap();
+        lock(&failing.state).busy = Some(9);
+        let mut run = failing.target(9, Some(0));
+        run.output = Arc::new(|_| panic!("engine output unwind"));
+        run.handle = control::Handle::new(&run.output);
+        let cfg = config_at(tmp.path(), &panicking.url);
+        let worker = failing.clone();
+        let unwinding = thread::spawn(move || {
+            worker.work(
+                cfg,
+                Task::Prompt("unwind".into()),
+                None,
+                run,
+                true,
+                None,
+                None,
+            )
+        });
+        let other_config = tmp.path().join("other-config");
+        fs::create_dir(&other_config).unwrap();
+        let launch = Launch::capture(&config_at(&other_config, &running.url)).unwrap();
+        other
+            .admit(
+                "view",
+                1,
+                Task::Prompt("go on".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        unwinding.join().unwrap();
+        let ended = finished(&other, "view");
+        assert_eq!(ended.finished.len(), 1);
+        assert!(
+            ended.finished[0].recorded,
+            "the other session ran to its Done"
+        );
+        let failed = failing.poll("view", 0, 0).unwrap();
+        assert_eq!(failed.finished.len(), 1);
+        assert_eq!(
+            failed.finished[0].error.as_deref(),
+            Some("RuntimeEngineFailed")
+        );
+        assert!(
+            !failed.finished[0].recorded,
+            "what the panic left is uncertain"
+        );
+        assert!(failed.busy.is_none());
+        assert!(
+            matches!(*lock(&failing.log), Log::Closed),
+            "the next run reopens"
+        );
+        assert!(matches!(*lock(&other.log), Log::Open(_)));
+        assert_eq!(panicking.finish().len(), 1);
+        assert_eq!(running.finish().len(), 1);
     }
     fn finished(session: &Session, client: &str) -> Update {
         let end = Instant::now() + HANG;
@@ -2125,7 +2363,7 @@ mod tests {
                         Event::Record(Record::Message {
                             message: Message::text(Role::User, text.into()),
                         }),
-                        &session.path,
+                        log_len(&session.path),
                     )
                     .unwrap();
                 if index != 0 {
@@ -2171,10 +2409,7 @@ mod tests {
             initial.receipt.client = if parent { "parent" } else { "view" }.into();
             lock(&session.state).initial = Some(initial);
             assert!(session.send_now(run.id));
-            // Fail next-run tail preparation without touching the shared
-            // run counter or introducing a global test fault hook.
-            fs::write(&session.path, b"not a session directory").unwrap();
-            assert!(session::complete_end(&session.path).is_err());
+            session.run_limit.store(true, Ordering::Relaxed);
             let next = finish_run(&session, &mut run, true, None, Some("Cancelled"));
             if next.is_some() {
                 session.stop(run.id);
@@ -3350,12 +3585,15 @@ mod tests {
             sessions: None,
             queued: None,
             seen: None,
+            done_at: None,
+            end: None,
         };
         let path = tmp.path().join("parent");
         let outcome = crate::turn::run(
             &cfg,
             &Task::Prompt("delegate".into()),
             &path,
+            &mut None,
             None,
             &mut sink,
             &crate::cancel::Flag::new(false),
@@ -3745,32 +3983,6 @@ mod tests {
         assert_eq!(fs::read(session.path.join(LOG)).unwrap(), bytes);
     }
     #[test]
-    fn done_verification_uses_exact_run_cutoff_not_a_prior_done_or_later_write() {
-        let tmp = tempdir();
-        let done = Record::done(&Ok(Outcome::Completed), 0);
-        let mut bytes = json::encode(&done, REPLAY_BYTES).unwrap();
-        bytes.push(b'\n');
-        let first = bytes.len() as u64;
-        fs::write(tmp.path().join(LOG), &bytes).unwrap();
-        assert!(!recorded_done(tmp.path(), Some(first), Some(first), &done));
-        assert!(recorded_done(tmp.path(), Some(0), Some(first), &done));
-        bytes.extend_from_slice(b"a later edit must not change this run's cutoff\n");
-        fs::write(tmp.path().join(LOG), &bytes).unwrap();
-        assert!(recorded_done(tmp.path(), Some(0), Some(first), &done));
-        assert!(!recorded_done(
-            tmp.path(),
-            Some(0),
-            Some(bytes.len() as u64),
-            &done
-        ));
-        assert!(!recorded_done(
-            tmp.path(),
-            Some(0),
-            Some(first),
-            &Record::done(&Err(Error::new(Error::CANCELLED)), 0)
-        ));
-    }
-    #[test]
     fn failed_leftovers_return_full_text_per_receipt_and_require_ack_before_reuse() {
         let tmp = tempdir();
         let session = Session::new(
@@ -3890,7 +4102,7 @@ mod tests {
                     Event::Record(Record::Message {
                         message: Message::text(Role::User, "PRIVATE-PARENT-PROMPT".into()),
                     }),
-                    &session.path,
+                    log_len(&session.path),
                 )
                 .unwrap();
         }
@@ -3903,7 +4115,7 @@ mod tests {
                     Event::Record(Record::Message {
                         message: Message::text(Role::User, "PRIVATE-QUEUED-TEXT".into()),
                     }),
-                    &session.path,
+                    log_len(&session.path),
                 )
                 .unwrap();
             machine.queue.pop();
@@ -3934,7 +4146,7 @@ mod tests {
             state
                 .event(
                     Event::Record(Record::done(&Err(Error::new(Error::CANCELLED)), 0)),
-                    &session.path,
+                    log_len(&session.path),
                 )
                 .unwrap();
             let end = Completion {
@@ -4682,7 +4894,6 @@ mod tests {
     }
     #[test]
     fn a_follow_up_that_cannot_start_says_why_and_returns_its_prompt() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempdir();
         let peer = Peer::start(vec![response(&chat(None))]);
         let cfg = config_at(tmp.path(), &peer.url);
@@ -4702,9 +4913,8 @@ mod tests {
                 .submit_target("view", 2, "queued".into(), None, run, &queued)
                 .unwrap();
             assert!(receipt.queued);
-            // The follow-up's setup cannot read the log's end.
-            let mode = fs::Permissions::from_mode(0o750);
-            fs::set_permissions(&session.path, mode).unwrap();
+            // The follow-up gets no run id.
+            session.run_limit.store(true, Ordering::Relaxed);
         }));
         session
             .admit(
@@ -4718,7 +4928,6 @@ mod tests {
             )
             .unwrap();
         let ended = finished(&session, "view");
-        fs::set_permissions(&session.path, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(ended.finished.len(), 1, "no follow-up ran");
         assert_eq!(ended.returned.len(), 1);
         assert_eq!(ended.returned[0].text, "queued");
@@ -4931,7 +5140,7 @@ mod tests {
         state
             .event(
                 Event::Record(Record::Message { message: compact }),
-                tmp.path(),
+                log_len(tmp.path()),
             )
             .unwrap();
         assert!(
@@ -4944,63 +5153,12 @@ mod tests {
                     Event::Record(Record::Message {
                         message: Message::text(Role::User, "same".into()),
                     }),
-                    tmp.path(),
+                    log_len(tmp.path()),
                 )
                 .unwrap();
             assert_eq!(state.queued.len(), remaining);
         }
         assert_eq!(state.queued.front().unwrap().receipt.id, 3);
-    }
-    #[test]
-    fn missing_path_metadata_never_returns_already_durable_initial_or_queued_input() {
-        for parent in [false, true] {
-            let tmp = tempdir();
-            let work = Work::new();
-            let mut initial = prompt(1, "initial delivered");
-            initial.parent = parent;
-            let mut state = State {
-                initial: Some(initial),
-                queued: VecDeque::from([
-                    prompt(2, "queued delivered"),
-                    prompt(3, "still undelivered\nwhole text"),
-                ]),
-                work: Some(work.clone()),
-                log_end: Some(17),
-                ..State::default()
-            };
-            for (id, text) in [(1, "initial delivered"), (2, "queued delivered")] {
-                let record = Record::Message {
-                    message: Message::text(Role::User, text.into()),
-                };
-                let mut bytes = json::encode(&record, REPLAY_BYTES).unwrap();
-                bytes.push(b'\n');
-                crate::file::create_file(&tmp.path().join(LOG), &bytes).unwrap();
-                let moved = tmp.path().join(format!("delivered-{id}.jsonl"));
-                fs::rename(tmp.path().join(LOG), &moved).unwrap();
-                assert!(state.event(Event::Record(record), tmp.path()).is_err());
-                assert_eq!(
-                    fs::read(moved).unwrap(),
-                    bytes,
-                    "the input was appended before the callback"
-                );
-            }
-            assert!(state.initial.is_none());
-            assert_eq!(
-                work.parent_end(),
-                None,
-                "never substitute an old cutoff for missing metadata"
-            );
-            assert_eq!(state.log_end, Some(17));
-            let mut remaining = VecDeque::new();
-            remaining.extend(state.initial.take());
-            remaining.append(&mut state.queued);
-            state.give_back(remaining);
-            assert_eq!(state.returned.len(), 1);
-            assert_eq!(
-                state.returned[0].prompt.text,
-                "still undelivered\nwhole text"
-            );
-        }
     }
     #[test]
     fn parent_prompt_count_cutoff_is_exact_and_never_moves_to_queued_input() {
@@ -5020,7 +5178,7 @@ mod tests {
         state
             .event(
                 Event::Record(Record::Message { message: compact }),
-                tmp.path(),
+                log_len(tmp.path()),
             )
             .unwrap();
         assert_eq!(work.parent_end(), None);
@@ -5034,7 +5192,7 @@ mod tests {
                 Event::Record(Record::Message {
                     message: Message::text(Role::User, "same text".into()),
                 }),
-                tmp.path(),
+                log_len(tmp.path()),
             )
             .unwrap();
         let cutoff = fs::metadata(tmp.path().join(LOG)).unwrap().len();
@@ -5050,7 +5208,7 @@ mod tests {
                 Event::Record(Record::Message {
                     message: Message::text(Role::User, "same text".into()),
                 }),
-                tmp.path(),
+                log_len(tmp.path()),
             )
             .unwrap();
         assert!(state.queued.is_empty());
@@ -5099,6 +5257,7 @@ mod tests {
             None,
             run,
             true,
+            None,
             None,
         );
         let failed = session.poll("view", 0, 0).unwrap();
@@ -5439,7 +5598,9 @@ mod tests {
             late.receipt.client = "view".into();
             late.receipt.run = own_run;
             state.queued.push_back(late);
-            state.event(Event::Record(own_done), &session.path).unwrap();
+            state
+                .event(Event::Record(own_done), log_len(&session.path))
+                .unwrap();
             let end = Completion {
                 recorded: true,
                 done: None,

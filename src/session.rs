@@ -5,6 +5,7 @@
 //! was.
 mod follow;
 mod id;
+mod journal;
 mod list;
 mod live;
 mod spending;
@@ -16,6 +17,7 @@ pub use live::{
 };
 
 pub use id::{argument, find, id, locate, new_id, under_root, valid_id};
+pub use journal::{Journal, Sync, Written};
 pub use list::{Inventory, Listing, checked, inventory, recorded, unchecked, working};
 pub use spending::{Agent, Snapshot, Spending};
 pub(crate) use trace::turn;
@@ -32,11 +34,10 @@ use lh_core::{
     json,
     record::{Entry, Frame, Header, Record, Settings},
 };
-use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -54,17 +55,12 @@ const WARM_RECORD_LIMIT: usize = 64 * 1024;
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
 
-/// The locked log and the history it holds. Every record is applied to the
-/// history before it is written, so a written log always loads.
+/// The log, its writer and the history it holds. Every record is checked
+/// against the history, written, then committed to it, so a written log
+/// always loads.
 pub struct Session {
-    pub dir: Directory,
-    log: File,
-    pub failed: bool,
+    pub journal: Journal,
     pub history: History,
-    bytes: usize,
-    records: usize,
-    warm_reserved: bool,
-    done_reserved: bool,
 }
 impl Session {
     /// Opens the session at `path`, and whether it is new: start it next,
@@ -77,11 +73,11 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
-        let session = Self::lock(dir, created)?;
+        let mut session = Self::lock(dir, created)?;
         // A new session's log, its directory and the parent's entry for it
         // reach the disk before any record names it.
         if created {
-            session.dir.sync()?;
+            session.journal.dir.sync()?;
             file::sync_directory(match path.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => parent,
                 _ => Path::new("."),
@@ -89,7 +85,7 @@ impl Session {
         }
         // A crash between making the log and writing its first line leaves
         // it empty: under the lock, that is still a new session.
-        let empty = session.log.metadata()?.len() == 0;
+        let empty = session.journal.file().metadata()?.len() == 0;
         Ok((session, created || empty))
     }
     /// A session that exists; load it next.
@@ -100,55 +96,60 @@ impl Session {
     /// is only created along with the directory.
     fn lock(dir: Directory, created: bool) -> Result<Self> {
         let log = dir.file(LOG, if created { Open::New } else { Open::Write })?;
-        // `busy` holds the lock for an instant to look: retry briefly so a
-        // look from another process does not fail a turn.
-        let mut tries = 0;
-        while !file::lock(&log)? {
-            tries += 1;
-            if tries == 5 {
-                return Err(Error::new("SessionBusy"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
         Ok(Self {
-            dir,
-            log,
-            failed: false,
+            journal: Journal::new(dir, log)?,
             history: History::default(),
-            bytes: 0,
-            records: 0,
-            warm_reserved: false,
-            done_reserved: false,
         })
     }
     pub fn load(&mut self, flag: &Flag) -> Result<()> {
-        self.log.seek(SeekFrom::Start(0))?;
-        let scan = replay(&mut self.log, false, None, flag)?;
-        (self.history, self.bytes, self.records) = (scan.history, scan.bytes, scan.records);
+        let log = self.journal.file();
+        log.seek(SeekFrom::Start(0))?;
+        let scan = replay(log, false, None, flag)?;
+        self.history = scan.history;
         // The exclusive lock covers both scanning and appending.
-        self.log.seek(SeekFrom::Start(self.bytes as u64))?;
-        // Only a log this build reads is one whose directory it tidies. Under
-        // the lock, no turn is writing: the live files left here are ones no
-        // reader will see finish.
-        live::sweep(&self.dir);
+        let torn = self.history.torn;
+        self.journal.loaded(scan.bytes, scan.records, torn)?;
+        // Only a log this build reads is one whose directory it tidies.
+        self.sweep();
         Ok(())
+    }
+    /// Takes the log's lock again after `release`. The history stays unless
+    /// another writer changed the log meanwhile: then it is loaded again.
+    /// `false` when the session's path no longer names this log: the caller
+    /// lets this session go and opens the path again.
+    pub fn acquire(&mut self, flag: &Flag) -> Result<bool> {
+        if !self.journal.held() {
+            return Ok(false);
+        }
+        self.journal.lock()?;
+        if !self.journal.held() {
+            self.journal.unlock();
+            return Ok(false);
+        }
+        if !self.journal.unchanged()? {
+            self.load(flag)?;
+        }
+        Ok(true)
+    }
+    /// Whether the log is still the one this session last read or wrote.
+    pub fn unchanged(&self) -> bool {
+        self.journal.unchanged().unwrap_or(false)
+    }
+    /// Lets another writer take the log until `acquire`.
+    pub fn release(&mut self) {
+        self.journal.unlock();
+    }
+    /// Under the lock, no turn is writing: the live files left here are ones
+    /// no reader will see finish.
+    pub fn sweep(&self) {
+        live::sweep(&self.journal.dir);
     }
     /// The length of the log as loaded and written so far.
     pub fn bytes(&self) -> u64 {
-        self.bytes as u64
+        self.journal.end()
     }
-    /// Reserve a refresh's billing and a subsequent completion before sending
-    /// a billable request. Repeated calls are idempotent; refusal preserves any
-    /// existing reservation, especially the completion owed after a refresh.
     pub fn reserve_warming(&mut self) -> bool {
-        let bytes = HISTORY_LIMIT.saturating_sub(self.bytes);
-        let records = RECORD_COUNT_LIMIT.saturating_sub(self.records);
-        if self.failed || bytes < 2 * WARM_RECORD_LIMIT || records < 2 {
-            return false;
-        }
-        self.warm_reserved = true;
-        self.done_reserved = true;
-        true
+        self.journal.reserve_warming()
     }
     /// Writes the session record, then the first frame.
     pub fn start(&mut self, header: Header, frame: Frame) -> Result<()> {
@@ -156,13 +157,13 @@ impl Session {
         let mut record = serde_json::to_value(&header)?;
         record["version"] = VERSION.into();
         record["type"] = "session".into();
-        let line = self.encode(&record, RECORD_LIMIT)?;
+        let line = self.journal.encode(&record, RECORD_LIMIT)?;
         // The picker reads the header alone, within a smaller bound.
         if line.len() > HEADER_LIMIT {
             return Err(Error::new("JsonLimit"));
         }
+        self.journal.write(line)?;
         self.history = History::new(header);
-        self.write(line)?;
         self.append(Record::Frame(frame))
     }
     /// Writes `frame` when it differs from the newest, and whether it did.
@@ -173,122 +174,48 @@ impl Session {
         }
         Ok(differs)
     }
-    /// Applies `record` to the history, then writes it.
+    /// Checks `record` against the history, writes it, then commits it.
+    /// The journal refuses a record that does not fit before the check.
+    /// Idle refresh billing has no later Done to make it durable: it and a
+    /// Done reach the disk before anyone acts on their publication.
     pub fn append(&mut self, record: Record) -> Result<()> {
-        let warm = matches!(&record, Record::Warm(_));
-        let done = matches!(&record, Record::Done { .. });
-        let reserved = (self.warm_reserved, self.done_reserved);
-        let limit = if warm || (done && self.done_reserved) {
-            WARM_RECORD_LIMIT
-        } else {
-            RECORD_LIMIT
+        let sync = match &record {
+            Record::Warm(_) => Sync::Warm,
+            Record::Done { .. } => Sync::Done,
+            _ => Sync::Later,
         };
-        if warm {
-            self.warm_reserved = false;
-            // Even an unreserved refresh must leave room for a real Done.
-            self.done_reserved = true;
-        } else if done {
-            self.done_reserved = false;
-        }
-        let encoded = self.encode(&record, limit).and_then(|line| {
-            self.history.apply(record)?;
-            Ok(line)
-        });
-        let line = match encoded {
-            Ok(line) => line,
-            Err(error) => {
-                (self.warm_reserved, self.done_reserved) = reserved;
-                return Err(error);
-            }
-        };
-        self.write(line)?;
-        // Idle refresh billing has no later Done to make it durable.
-        // Both reach the disk before anyone acts on their publication.
-        match (warm, done) {
-            (true, _) => self.sync("warm"),
-            (_, true) => self.sync("done"),
-            _ => Ok(()),
-        }
+        let history = &self.history;
+        self.journal
+            .append(&record, sync, || history.check(&record))?;
+        self.history.torn = false;
+        self.history.commit(record);
+        Ok(())
     }
     /// Makes the decisions appended so far durable: a call's policy record
     /// reaches the disk before the call has any effect.
     pub fn sync_decisions(&mut self) -> Result<()> {
-        self.sync("policy")
-    }
-    /// A failed sync faults the log as a failed write does: what it holds
-    /// past the last sync may be lost, so the session takes no more.
-    fn sync(&mut self, _kind: &'static str) -> Result<()> {
-        #[cfg(test)]
-        if fault::take(self.dir.path(), _kind) {
-            self.failed = true;
-            return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
-        }
-        if let Err(error) = self.log.sync_data() {
-            self.failed = true;
-            return Err(error.into());
-        }
-        Ok(())
-    }
-    fn encode(&self, value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
-        if self.failed {
-            return Err(Error::new("LogFailed"));
-        }
-        // Include the newline in the same bound used by the reader.
-        let mut line = json::encode(value, limit - 1)?;
-        line.push(b'\n');
-        let reserved = usize::from(self.warm_reserved) + usize::from(self.done_reserved);
-        let bytes = HISTORY_LIMIT
-            .checked_sub(self.bytes)
-            .and_then(|bytes| bytes.checked_sub(reserved * WARM_RECORD_LIMIT))
-            .ok_or_else(full)?;
-        let records = RECORD_COUNT_LIMIT
-            .checked_sub(self.records)
-            .and_then(|records| records.checked_sub(reserved))
-            .ok_or_else(full)?;
-        if records == 0 || line.len() > bytes {
-            return Err(full());
-        }
-        Ok(line)
-    }
-    /// A write that fails takes back what it wrote, best effort, so the log
-    /// still loads; the session takes no more. The first write after a load
-    /// that found a cut last line saves the log as `damaged-N.jsonl`, then
-    /// drops that line.
-    fn write(&mut self, line: Vec<u8>) -> Result<()> {
-        self.failed = true;
-        if self.history.torn {
-            save(&self.dir, &mut self.log)?;
-            self.log.set_len(self.bytes as u64)?;
-            self.log.sync_all()?;
-            self.log.seek(SeekFrom::Start(self.bytes as u64))?;
-            self.history.torn = false;
-        }
-        if let Err(error) = self.log.write_all(&line).and_then(|()| self.log.flush()) {
-            let _ = self.log.set_len(self.bytes as u64);
-            return Err(error.into());
-        }
-        self.bytes += line.len();
-        self.records += 1;
-        self.failed = false;
-        Ok(())
+        self.journal.sync("policy")
     }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        file::unlock(&self.log);
-    }
-}
-
-/// Planted sync failures, for tests that drive a session through a turn or
-/// the runtime: the next sync of that kind in that session directory fails.
+/// Planted sync failures and stalls, for tests that drive a session through
+/// a turn or the runtime: the next sync of that kind in that session
+/// directory fails, or waits.
 #[cfg(test)]
 pub(crate) mod fault {
     use std::{
         path::{Path, PathBuf},
-        sync::Mutex,
+        sync::{
+            Mutex,
+            mpsc::{Receiver, Sender, channel},
+        },
     };
-    static PLANTED: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+    pub(crate) enum Planted {
+        Fail,
+        /// Says it began, then waits until released or the sender is gone.
+        Stall(Sender<()>, Receiver<()>),
+    }
+    static PLANTED: Mutex<Vec<(PathBuf, &'static str, Planted)>> = Mutex::new(Vec::new());
     /// A directory not made yet is named through its parent's real path.
     fn canonical(path: &Path) -> PathBuf {
         std::fs::canonicalize(path)
@@ -301,16 +228,27 @@ pub(crate) mod fault {
     /// The next `kind` sync (`done`, `warm` or `policy`) under `dir` fails.
     pub(crate) fn plant(dir: &Path, kind: &'static str) {
         let mut planted = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
-        planted.push((canonical(dir), kind));
+        planted.push((canonical(dir), kind, Planted::Fail));
     }
-    pub(super) fn take(dir: &Path, kind: &str) -> bool {
+    /// The next `kind` sync under `dir` stalls: the first receiver hears when
+    /// it began, and it goes on once the second sender sends or is dropped.
+    pub(crate) fn stall(dir: &Path, kind: &'static str) -> (Receiver<()>, Sender<()>) {
+        let (began, stalled) = channel();
+        let (release, wait) = channel();
+        let mut planted = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
+        planted.push((canonical(dir), kind, Planted::Stall(began, wait)));
+        (stalled, release)
+    }
+    pub(super) fn take(dir: &Path, kind: &str) -> Option<Planted> {
         let mut planted = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
         if planted.is_empty() {
-            return false;
+            return None;
         }
         let dir = canonical(dir);
-        let found = planted.iter().position(|(at, k)| *at == dir && *k == kind);
-        found.map(|at| planted.remove(at)).is_some()
+        let found = planted
+            .iter()
+            .position(|(at, k, _)| *at == dir && *k == kind);
+        found.map(|at| planted.remove(at).2)
     }
 }
 
@@ -704,6 +642,7 @@ mod tests {
     };
     use lh_testkit::{Rng, fuzz, tempdir};
     use serde_json::json;
+    use std::io::Write;
     use std::{fs, sync::atomic::AtomicBool};
 
     fn header() -> Header {
@@ -904,6 +843,7 @@ mod tests {
         let taken = serde_json::from_value(record.clone()).is_ok_and(|r| session.append(r).is_ok());
         if !taken {
             session
+                .journal
                 .log
                 .write_all(format!("{record}\n").as_bytes())
                 .unwrap();
@@ -958,7 +898,7 @@ mod tests {
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
         // Readers take no lock: they read the whole lines a writer wrote.
         turn(&mut session, "one");
-        session.log.write_all(b"{\"type\":\"mess").unwrap();
+        session.journal.log.write_all(b"{\"type\":\"mess").unwrap();
         assert_eq!(prompts(&read(&path).unwrap()), 1);
         assert_eq!(recorded(&path).unwrap().0, header());
         drop(session);
@@ -995,7 +935,7 @@ mod tests {
         let (_, mut follow) = super::follow(&path, &flag()).unwrap();
         assert_eq!(follow.bytes(), session.bytes());
         turn(&mut session, "one");
-        session.log.write_all(b"{\"type\":\"mess").unwrap();
+        session.journal.log.write_all(b"{\"type\":\"mess").unwrap();
         let records = follow.read().unwrap().unwrap();
         assert_eq!(records.records.len(), 2);
         assert!(follow.read().unwrap().unwrap().records.is_empty());
@@ -1019,7 +959,7 @@ mod tests {
         assert_eq!(follow.read().unwrap().unwrap().records.len(), 3);
         assert_eq!(follow.bytes(), session.bytes());
         // A log that no longer goes on from what was read is read whole.
-        session.log.set_len(start).unwrap();
+        session.journal.log.set_len(start).unwrap();
         assert!(follow.read().unwrap().is_none());
     }
 
@@ -1038,9 +978,13 @@ mod tests {
         // can never end, so it is an error.
         let mut session = start(&path);
         let (_, mut follow) = super::follow(&path, &flag()).unwrap();
-        session.log.write_all(b"{\"type\":\"mess").unwrap();
+        session.journal.log.write_all(b"{\"type\":\"mess").unwrap();
         assert!(follow.read().unwrap().unwrap().records.is_empty());
-        session.log.write_all(&vec![b'a'; RECORD_LIMIT]).unwrap();
+        session
+            .journal
+            .log
+            .write_all(&vec![b'a'; RECORD_LIMIT])
+            .unwrap();
         assert_eq!(follow.read().err().unwrap().name(), "RecordLimit");
     }
 
@@ -1051,7 +995,7 @@ mod tests {
         let session = start(&path);
         // A child forked before the session drops holds a copy of the
         // descriptor until it execs, and the lock is the descriptor's.
-        let copy = session.log.try_clone().unwrap();
+        let copy = session.journal.log.try_clone().unwrap();
         drop(session);
         assert!(Session::open(&path).is_ok());
         drop(copy);
@@ -1110,7 +1054,12 @@ mod tests {
             let record = Record::Message {
                 message: assistant.clone(),
             };
-            writeln!(session.log, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+            writeln!(
+                session.journal.log,
+                "{}",
+                serde_json::to_string(&record).unwrap()
+            )
+            .unwrap();
             drop(session);
             let original = fs::read(path.join(LOG)).unwrap();
             let checked = lh_core::wire::check(&assistant);
@@ -1133,7 +1082,7 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
-        session.log = session.dir.file(LOG, Open::Read).unwrap();
+        session.journal.log = session.journal.dir.file(LOG, Open::Read).unwrap();
         assert!(session.append(keep_system()).is_err());
         assert_eq!(
             session.append(keep_system()).unwrap_err().name(),
@@ -1191,14 +1140,14 @@ mod tests {
         let mut session = start(&tmp.path().join("artifact"));
         text(&mut session, Role::User, "one");
         called(&mut session, "call");
-        session.dir.file("tool-0.bin", Open::New).unwrap();
+        session.journal.dir.file("tool-0.bin", Open::New).unwrap();
         assert!(result(
             &mut session,
             "call",
             json!({"status":"interrupted","artifact":"tool-0.bin"})
         ));
-        session.log.write_all(b"{").unwrap();
-        session.dir.remove("tool-0.bin").unwrap();
+        session.journal.log.write_all(b"{").unwrap();
+        session.journal.dir.remove("tool-0.bin").unwrap();
         drop(session);
         let path = tmp.path().join("artifact");
         assert_eq!(read(&path).unwrap().tool_index, 1);
@@ -1228,7 +1177,7 @@ mod tests {
             let mut session = start(&path);
             text(&mut session, Role::User, "one");
             called(&mut session, "call");
-            session.dir.file("tool-0.bin", Open::New).unwrap();
+            session.journal.dir.file("tool-0.bin", Open::New).unwrap();
             assert_eq!(result(&mut session, "call", content.clone()), valid);
             drop(session);
             let (mut session, _) = Session::open(&path).unwrap();
@@ -1333,7 +1282,7 @@ mod tests {
         }
         message(&mut session, assistant);
         let made = |session: &mut Session, id, artifact: &str| {
-            session.dir.file(artifact, Open::New).unwrap();
+            session.journal.dir.file(artifact, Open::New).unwrap();
             let interrupted = json!({"status": "interrupted", "artifact": artifact});
             assert!(result(session, id, interrupted));
         };
@@ -1356,7 +1305,7 @@ mod tests {
         let path = tmp.path().join("session");
         let interrupted = |session: &mut Session, artifact: &str| {
             called(session, "call");
-            session.dir.file(artifact, Open::New).unwrap();
+            session.journal.dir.file(artifact, Open::New).unwrap();
             result(
                 session,
                 "call",
@@ -1395,7 +1344,7 @@ mod tests {
         turn(&mut session, "one");
         text(&mut session, Role::User, "two");
         called(&mut session, "call");
-        session.dir.file("tool-0.bin", Open::New).unwrap();
+        session.journal.dir.file("tool-0.bin", Open::New).unwrap();
         result(
             &mut session,
             "call",
@@ -1694,7 +1643,7 @@ mod tests {
         let error = session.start(invalid, frame()).unwrap_err();
         assert_eq!(error.name(), "InvalidArgv");
         assert_eq!(error.facts(), [Fact::Field("environment")]);
-        assert_eq!(session.log.metadata().unwrap().len(), 0);
+        assert_eq!(session.journal.log.metadata().unwrap().len(), 0);
         assert!(session.history.header().is_none());
     }
 
@@ -1715,10 +1664,10 @@ mod tests {
             if bytes <= HEADER_LIMIT {
                 result.unwrap();
                 assert_eq!(session.history.header(), Some(&saved));
-                assert_eq!(recorded(session.dir.path()).unwrap().0, saved);
+                assert_eq!(recorded(session.journal.dir.path()).unwrap().0, saved);
             } else {
                 assert_eq!(result.unwrap_err().name(), "JsonLimit");
-                assert_eq!(session.log.metadata().unwrap().len(), 0);
+                assert_eq!(session.journal.log.metadata().unwrap().len(), 0);
             }
         }
     }
@@ -1767,22 +1716,26 @@ mod tests {
             "Cancelled"
         );
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
-        session.bytes = HISTORY_LIMIT;
+        session.journal.bytes = HISTORY_LIMIT;
         let full = session.append(keep_system()).unwrap_err();
         assert_eq!(full.name(), "HistoryLimit");
         assert!(
             full.report(false).contains(":new"),
             "says what to do: {full}"
         );
-        assert!(!session.failed);
-        session.bytes = 0;
-        session.records = RECORD_COUNT_LIMIT;
+        assert!(!session.journal.failed);
+        session.journal.bytes = 0;
+        session.journal.records = RECORD_COUNT_LIMIT;
         assert_eq!(
             session.append(keep_system()).unwrap_err().name(),
             "HistoryLimit"
         );
         assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
-        session.log.set_len(HISTORY_LIMIT as u64 + 1).unwrap();
+        session
+            .journal
+            .log
+            .set_len(HISTORY_LIMIT as u64 + 1)
+            .unwrap();
         drop(session);
         assert_eq!(read(&path).err().unwrap().name(), "HistoryLimit");
     }
@@ -1796,32 +1749,35 @@ mod tests {
             let ordinary_bytes = serde_json::to_vec(&settings("fixture")).unwrap().len() + 1;
             // Synthetic counters reach both limits without creating a giant log.
             if bytes_limited {
-                session.bytes = HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT - ordinary_bytes;
+                session.journal.bytes = HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT - ordinary_bytes;
             }
             if count_limited {
-                session.records = RECORD_COUNT_LIMIT - 3;
+                session.journal.records = RECORD_COUNT_LIMIT - 3;
             }
             assert!(session.reserve_warming());
             session.append(settings("fixture")).unwrap();
             assert!(session.reserve_warming(), "reserving twice is idempotent");
-            let before = (session.bytes, session.records);
-            let disk_bytes = session.log.metadata().unwrap().len();
+            let before = (session.journal.bytes, session.journal.records);
+            let disk_bytes = session.journal.log.metadata().unwrap().len();
             assert_eq!(
                 session.append(settings("other")).unwrap_err().name(),
                 "HistoryLimit"
             );
-            assert_eq!((session.bytes, session.records), before);
-            assert_eq!(session.log.metadata().unwrap().len(), disk_bytes);
-            assert_eq!((session.warm_reserved, session.done_reserved), (true, true));
+            assert_eq!((session.journal.bytes, session.journal.records), before);
+            assert_eq!(session.journal.log.metadata().unwrap().len(), disk_bytes);
+            assert_eq!(
+                (session.journal.warm_reserved, session.journal.done_reserved),
+                (true, true)
+            );
 
             session.append(Record::Warm(warm())).unwrap();
             assert_eq!(
-                (session.warm_reserved, session.done_reserved),
+                (session.journal.warm_reserved, session.journal.done_reserved),
                 (false, true)
             );
             assert!(!session.reserve_warming(), "the last Done stays reserved");
             assert_eq!(
-                (session.warm_reserved, session.done_reserved),
+                (session.journal.warm_reserved, session.journal.done_reserved),
                 (false, true)
             );
             if count_limited {
@@ -1834,12 +1790,12 @@ mod tests {
                 .append(Record::done(&Ok(Outcome::Completed), 0))
                 .unwrap();
             assert_eq!(
-                (session.warm_reserved, session.done_reserved),
+                (session.journal.warm_reserved, session.journal.done_reserved),
                 (false, false)
             );
-            assert_eq!(session.records, before.1 + 2);
-            assert!(session.bytes <= HISTORY_LIMIT);
-            assert!(session.records <= RECORD_COUNT_LIMIT);
+            assert_eq!(session.journal.records, before.1 + 2);
+            assert!(session.journal.bytes <= HISTORY_LIMIT);
+            assert!(session.journal.records <= RECORD_COUNT_LIMIT);
             assert_eq!(session.history.warm_requests, 1);
             assert!(!session.history.open);
         }
@@ -1858,18 +1814,22 @@ mod tests {
                 (usize::MAX, usize::MAX, false),
                 (0, 0, true),
             ] {
-                session.bytes = bytes;
-                session.records = records;
-                session.failed = failed;
-                session.warm_reserved = warm_reserved;
-                session.done_reserved = done_reserved;
+                session.journal.bytes = bytes;
+                session.journal.records = records;
+                session.journal.failed = failed;
+                session.journal.warm_reserved = warm_reserved;
+                session.journal.done_reserved = done_reserved;
                 assert!(!session.reserve_warming());
                 assert_eq!(
-                    (session.bytes, session.records, session.failed),
+                    (
+                        session.journal.bytes,
+                        session.journal.records,
+                        session.journal.failed
+                    ),
                     (bytes, records, failed)
                 );
                 assert_eq!(
-                    (session.warm_reserved, session.done_reserved),
+                    (session.journal.warm_reserved, session.journal.done_reserved),
                     (warm_reserved, done_reserved)
                 );
             }
@@ -1890,17 +1850,23 @@ mod tests {
             (0, RECORD_COUNT_LIMIT + 1),
             (usize::MAX, usize::MAX),
         ] {
-            session.bytes = bytes;
-            session.records = records;
+            session.journal.bytes = bytes;
+            session.journal.records = records;
             for record in [
                 settings("fixture"),
                 Record::Warm(warm()),
                 Record::done(&Ok(Outcome::Completed), 0),
             ] {
                 assert_eq!(session.append(record).unwrap_err().name(), "HistoryLimit");
-                assert_eq!((session.bytes, session.records), (bytes, records));
-                assert_eq!((session.warm_reserved, session.done_reserved), (true, true));
-                assert!(!session.failed);
+                assert_eq!(
+                    (session.journal.bytes, session.journal.records),
+                    (bytes, records)
+                );
+                assert_eq!(
+                    (session.journal.warm_reserved, session.journal.done_reserved),
+                    (true, true)
+                );
+                assert!(!session.journal.failed);
                 assert!(session.history.open);
                 assert_eq!(session.history.warm_requests, 0);
             }
@@ -1914,18 +1880,21 @@ mod tests {
         let mut session = start(&path);
         session.append(Record::Started { at_ms: 1 }).unwrap();
         assert_eq!(
-            (session.warm_reserved, session.done_reserved),
+            (session.journal.warm_reserved, session.journal.done_reserved),
             (false, false)
         );
         for _ in 0..2 {
             assert!(session.reserve_warming());
             session.append(settings("fixture")).unwrap();
             session.load(&flag()).unwrap();
-            assert_eq!((session.warm_reserved, session.done_reserved), (true, true));
+            assert_eq!(
+                (session.journal.warm_reserved, session.journal.done_reserved),
+                (true, true)
+            );
             assert!(session.reserve_warming());
             session.append(Record::Warm(warm())).unwrap();
             assert_eq!(
-                (session.warm_reserved, session.done_reserved),
+                (session.journal.warm_reserved, session.journal.done_reserved),
                 (false, true)
             );
         }
@@ -1934,12 +1903,12 @@ mod tests {
             .append(Record::done(&Ok(Outcome::Completed), 0))
             .unwrap();
         assert_eq!(
-            (session.warm_reserved, session.done_reserved),
+            (session.journal.warm_reserved, session.journal.done_reserved),
             (true, false)
         );
         session.append(Record::Warm(warm())).unwrap();
         assert_eq!(
-            (session.warm_reserved, session.done_reserved),
+            (session.journal.warm_reserved, session.journal.done_reserved),
             (false, true)
         );
         assert!(!session.history.open);
@@ -1947,7 +1916,7 @@ mod tests {
         let mut session = Session::existing(&path).unwrap();
         session.load(&flag()).unwrap();
         assert_eq!(
-            (session.warm_reserved, session.done_reserved),
+            (session.journal.warm_reserved, session.journal.done_reserved),
             (false, false)
         );
         assert!(session.reserve_warming());
@@ -1961,8 +1930,8 @@ mod tests {
         let tmp = tempdir();
         let mut session = start(&tmp.path().join("session"));
         session.append(Record::Started { at_ms: 1 }).unwrap();
-        session.bytes = HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT;
-        session.records = RECORD_COUNT_LIMIT - 2;
+        session.journal.bytes = HISTORY_LIMIT - 2 * WARM_RECORD_LIMIT;
+        session.journal.records = RECORD_COUNT_LIMIT - 2;
         assert!(session.reserve_warming());
         let mut warm = warm();
         warm.exchange.error = Some("E".repeat(64));
@@ -1978,16 +1947,16 @@ mod tests {
             at_ms: Some(u64::MAX),
         };
         for record in [Record::Warm(warm), done] {
-            let before = session.bytes;
+            let before = session.journal.bytes;
             session.append(record).unwrap();
-            assert!(session.bytes - before <= WARM_RECORD_LIMIT);
+            assert!(session.journal.bytes - before <= WARM_RECORD_LIMIT);
         }
         assert_eq!(
-            (session.warm_reserved, session.done_reserved),
+            (session.journal.warm_reserved, session.journal.done_reserved),
             (false, false)
         );
-        assert_eq!(session.records, RECORD_COUNT_LIMIT);
-        assert!(session.bytes <= HISTORY_LIMIT);
+        assert_eq!(session.journal.records, RECORD_COUNT_LIMIT);
+        assert!(session.journal.bytes <= HISTORY_LIMIT);
         assert!(!session.history.open);
     }
 
@@ -2021,8 +1990,8 @@ mod tests {
                 ms: 0,
                 at_ms: None,
             };
-            let before = (session.bytes, session.records);
-            let disk_bytes = session.log.metadata().unwrap().len();
+            let before = (session.journal.bytes, session.journal.records);
+            let disk_bytes = session.journal.log.metadata().unwrap().len();
             let warming = session.history.warming.clone();
             let warm_requests = session.history.warm_requests;
             for (record, error) in [
@@ -2033,15 +2002,15 @@ mod tests {
             ] {
                 assert_eq!(session.append(record).unwrap_err().name(), error);
                 assert_eq!(
-                    (session.warm_reserved, session.done_reserved),
+                    (session.journal.warm_reserved, session.journal.done_reserved),
                     (!warmed, true)
                 );
-                assert_eq!((session.bytes, session.records), before);
-                assert_eq!(session.log.metadata().unwrap().len(), disk_bytes);
+                assert_eq!((session.journal.bytes, session.journal.records), before);
+                assert_eq!(session.journal.log.metadata().unwrap().len(), disk_bytes);
                 assert_eq!(session.history.warming, warming);
                 assert_eq!(session.history.warm_requests, warm_requests);
                 assert!(session.history.open);
-                assert!(!session.failed);
+                assert!(!session.journal.failed);
             }
         }
     }
@@ -2058,13 +2027,13 @@ mod tests {
             })
             .unwrap();
         let done = Record::done(&Ok(Outcome::Completed), 0);
-        session.bytes = HISTORY_LIMIT - serde_json::to_vec(&done).unwrap().len() - 1;
-        session.records = RECORD_COUNT_LIMIT - 1;
+        session.journal.bytes = HISTORY_LIMIT - serde_json::to_vec(&done).unwrap().len() - 1;
+        session.journal.records = RECORD_COUNT_LIMIT - 1;
         session.append(done).unwrap();
-        assert_eq!(session.bytes, HISTORY_LIMIT);
-        assert_eq!(session.records, RECORD_COUNT_LIMIT);
+        assert_eq!(session.journal.bytes, HISTORY_LIMIT);
+        assert_eq!(session.journal.records, RECORD_COUNT_LIMIT);
         assert_eq!(
-            (session.warm_reserved, session.done_reserved),
+            (session.journal.warm_reserved, session.journal.done_reserved),
             (false, false)
         );
         assert!(!session.history.open);
@@ -2570,7 +2539,7 @@ mod tests {
                 }) {
                     // The next output file, or one out of turn.
                     let name = artifact(history.tool_index + rng.chance(10) as usize);
-                    let _ = session.dir.file(&name, Open::New);
+                    let _ = session.journal.dir.file(&name, Open::New);
                     result["artifact"] = json!(name);
                     result["output_bytes"] = json!(rng.below(3));
                 }

@@ -1,0 +1,8 @@
+{
+  "replies": [{"hold": true}, {}],
+  "steps": [{"start": "first"}, {"arrived": 1}, {"send": "second, while the first runs"},
+    {"release": true}, {"exit": 0}],
+  "requests": 2,
+  "records": ["session", "frame", "settings", "started", "message:user", "attempt:200",
+    "message:assistant", "message:user", "attempt:200", "message:assistant", "done:completed"]
+}

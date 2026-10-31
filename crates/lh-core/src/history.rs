@@ -134,11 +134,17 @@ impl History {
     }
     /// Applies one record, or fails and changes nothing.
     pub fn apply(&mut self, record: Record) -> Result<()> {
+        self.check(&record)?;
+        self.commit(record);
+        Ok(())
+    }
+    /// Whether `apply` takes `record`. Changes nothing: a writer checks a
+    /// record, writes it, then commits it.
+    pub fn check(&self, record: &Record) -> Result<()> {
         if self.header.is_none() {
             return Err(Error::new("InvalidSession"));
         }
-        let kept = self.keep.then(|| record.clone());
-        let valid = match &record {
+        let valid = match record {
             Record::Frame(frame) => frame.valid(),
             // Every other record follows the first frame.
             _ if self.frame.is_none() => false,
@@ -167,12 +173,26 @@ impl History {
         if !valid {
             return Err(Error::new("InvalidRecord"));
         }
+        match record {
+            Record::Message { message } => self.check_message(message),
+            Record::Policy(policy) => self.check_policy(policy).map(drop),
+            Record::Edit { messages } => self.check_edit(messages).map(drop),
+            _ => Ok(()),
+        }
+    }
+    /// Applies a record `check` took; it cannot fail.
+    pub fn commit(&mut self, record: Record) {
+        let kept = self.keep.then(|| record.clone());
         let mut edited = false;
         match record {
-            Record::Message { message } => self.message(message)?,
-            Record::Policy(policy) => self.policy(policy)?,
+            Record::Message { message } => self.message(message),
+            Record::Policy(policy) => {
+                let skip = policy::skip_reason(policy.decision, policy.approval);
+                let skip = skip.ok().flatten();
+                self.expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
+            }
             Record::Edit { messages } => {
-                self.edit(messages)?;
+                self.edit(messages);
                 edited = true;
             }
             Record::Frame(frame) => {
@@ -218,7 +238,6 @@ impl History {
                 self.trim_tail();
             }
         }
-        Ok(())
     }
     /// An edit replaces the conversation; the records of what it dropped
     /// must not be shown again. Keep one message record per message it left,
@@ -257,25 +276,27 @@ impl History {
             self.tail_warms -= 1;
         }
     }
-    fn message(&mut self, message: Message) -> Result<()> {
-        check(&message)?;
-        let artifact = message.result.as_ref().map(|result| {
+    fn check_message(&self, message: &Message) -> Result<()> {
+        check(message)?;
+        if let Some(result) = &message.result {
             validate_result(result, self.expected)?;
-            match result.artifact.as_deref().map(artifact_index) {
-                None => Ok(false),
-                Some(index) if index == Some(self.tool_index) => Ok(true),
-                Some(_) => Err(Error::new("InvalidArtifact")),
+            let index = result.artifact.as_deref().map(artifact_index);
+            if index.is_some_and(|index| index != Some(self.tool_index)) {
+                return Err(Error::new("InvalidArtifact"));
             }
-        });
-        let artifact = artifact.transpose()?.unwrap_or(false);
+        }
         // A reply answers something.
         if message.role == Role::Assistant && self.messages.len() == 1 {
             return Err(Error::new("InvalidRecord"));
         }
+        self.transcript.check(message)
+    }
+    fn message(&mut self, message: Message) {
+        let artifact = (message.result.as_ref()).is_some_and(|result| result.artifact.is_some());
         let named = (message.tool_call_id.as_deref())
             .and_then(|id| self.pending(id))
             .and_then(Call::output);
-        self.transcript.push(&message)?;
+        self.transcript.commit(&message);
         if message.role == Role::Tool {
             self.expected = None;
         }
@@ -286,9 +307,8 @@ impl History {
         }
         self.tool_index += artifact as usize;
         self.messages.push(message);
-        Ok(())
     }
-    fn policy(&mut self, policy: PolicyRecord) -> Result<()> {
+    fn check_policy(&self, policy: &PolicyRecord) -> Result<()> {
         let invalid = || Error::new("InvalidRecord");
         let id = &policy.tool_call_id;
         if self.expected.is_some() || self.transcript.pending().front() != Some(id) {
@@ -343,9 +363,7 @@ impl History {
         {
             return Err(invalid());
         }
-        let skip = policy::skip_reason(policy.decision, policy.approval)?;
-        self.expected = Some(skip.map_or(Expected::Execution, Expected::Skipped));
-        Ok(())
+        policy::skip_reason(policy.decision, policy.approval).map(drop)
     }
     /// The call `id`, if it is pending.
     fn pending(&self, id: &str) -> Option<&Call> {
@@ -361,10 +379,10 @@ impl History {
     /// Replace the conversation. Kept messages stay in order; new ones are
     /// checked where they stand, and every call needs its result. Artifact
     /// numbers and spent usage stay.
-    fn edit(&mut self, entries: Vec<Entry>) -> Result<()> {
+    fn check_edit(&self, entries: &[Entry]) -> Result<Transcript> {
         let invalid = || Error::new("InvalidRecord");
         let (mut messages, mut last) = (Vec::with_capacity(entries.len()), None);
-        for entry in &entries {
+        for entry in entries {
             let message = match entry {
                 Entry::Keep(n) if last.is_none_or(|last| *n > last) => {
                     last = Some(*n);
@@ -392,6 +410,10 @@ impl History {
         if !transcript.pending().is_empty() {
             return Err(Error::new("UnansweredCall"));
         }
+        Ok(transcript)
+    }
+    fn edit(&mut self, entries: Vec<Entry>) {
+        let transcript = self.check_edit(&entries).unwrap_or_default();
         let mut old: Vec<_> = std::mem::take(&mut self.messages)
             .into_iter()
             .map(Some)
@@ -405,7 +427,6 @@ impl History {
         self.transcript = transcript;
         self.expected = None;
         self.usage.last = None;
-        Ok(())
     }
     /// A result already in the conversation.
     fn answered(&self, result: &ToolResult) -> bool {

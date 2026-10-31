@@ -53,7 +53,6 @@ struct Inner {
     job: Option<Job>,
     // A completed job must be persisted before another can be started.
     pending: Vec<Warm>,
-    persisting: bool,
     capacity: bool,
     status: Status,
 }
@@ -79,7 +78,6 @@ impl Lane {
                 blocked: false,
                 job: None,
                 pending: Vec::new(),
-                persisting: false,
                 capacity: false,
                 status: Status::default(),
             }),
@@ -208,8 +206,12 @@ impl Lane {
             return;
         }
         // The active writer holds the session lock and publishes each append.
-        // Idle validation must instead observe external writes.
-        if !active && inner.expected_end.is_some() && log_end != inner.expected_end {
+        // Idle, the owner looks at the log only when a refresh is due: one
+        // another writer changed is not this lane's to warm.
+        if !active
+            && inner.expected_end.is_some()
+            && log_end.is_some_and(|end| Some(end) != inner.expected_end)
+        {
             cancel_job(&inner);
             inner.snapshot = None;
             inner.next_at_ms = None;
@@ -237,7 +239,7 @@ impl Lane {
             inner.status.state = State::Refreshing;
             return;
         }
-        if !inner.pending.is_empty() || inner.persisting {
+        if !inner.pending.is_empty() {
             inner.status = Status::inactive("persisting refresh usage");
             return;
         }
@@ -363,29 +365,42 @@ impl Lane {
     pub fn status(&self) -> Status {
         lock(&self.inner).status.clone()
     }
-    pub fn retained(&self) -> bool {
+    /// Whether an idle refresh may launch at the next tick: only then does
+    /// the owner look at the log for another writer's changes.
+    pub fn due(&self) -> bool {
         let inner = lock(&self.inner);
-        inner.job.is_some() || !inner.pending.is_empty() || inner.persisting
+        let now = self.clock.moment().millis();
+        !inner.active
+            && inner.job.is_none()
+            && inner.snapshot.is_some()
+            && inner.next_at_ms.is_none_or(|at| now >= at)
     }
+    /// A running refresh holds the owner; billing it finished never does:
+    /// the owner appends it once, and drops it if the log refuses.
+    pub fn retained(&self) -> bool {
+        lock(&self.inner).job.is_some()
+    }
+    /// Billing as if refreshes had finished, for tests.
+    #[cfg(test)]
+    pub(crate) fn pend(&self, records: Vec<Warm>) {
+        lock(&self.inner).pending.extend(records);
+    }
+    /// The finished refreshes' billing, to append; the lane forgets it.
     pub fn take_records(&self) -> Vec<Warm> {
         let mut inner = lock(&self.inner);
         collect(&mut inner, self.clock.moment().millis());
-        let records = std::mem::take(&mut inner.pending);
-        inner.persisting |= !records.is_empty();
-        records
+        std::mem::take(&mut inner.pending)
     }
-    pub fn records_persisted(&self) {
-        lock(&self.inner).persisting = false;
+    /// The active writer calls this outside owner locks, before its Done:
+    /// the billing it then takes includes the joined refresh's.
+    pub fn finish_active(&self) -> Result<Vec<Warm>> {
+        self.join_active()?;
+        Ok(self.take_records())
     }
-    pub fn restore_records(&self, records: Vec<Warm>) {
-        let mut inner = lock(&self.inner);
-        inner.pending.splice(0..0, records);
-        inner.persisting = false;
-    }
-    /// The active writer calls this outside owner locks, before its Done.
+    /// Cancels and joins the running refresh, leaving its billing pending.
     /// Cancellation is separate from user work. Waiting here cannot lose a
     /// capped/cancelled request's observed billing at the writer handoff.
-    pub fn finish_active(&self) -> Result<Vec<Warm>> {
+    pub fn join_active(&self) -> Result<()> {
         let job = {
             let mut inner = lock(&self.inner);
             cancel_job(&inner);
@@ -410,7 +425,7 @@ impl Lane {
             }
             joined.map_err(|_| Error::new("WarmingWorkerFailed"))?;
         }
-        Ok(self.take_records())
+        Ok(())
     }
 }
 fn cancel_job(inner: &Inner) {

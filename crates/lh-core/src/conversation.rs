@@ -817,6 +817,11 @@ impl Transcript {
     }
     pub fn push(&mut self, message: &Message) -> Result<()> {
         self.check(message)?;
+        self.commit(message);
+        Ok(())
+    }
+    /// Takes a message `check` took.
+    pub fn commit(&mut self, message: &Message) {
         if message.role == Role::Tool {
             self.pending.pop_front();
         }
@@ -824,7 +829,6 @@ impl Transcript {
             self.ids.insert(call.id.clone());
             self.pending.push_back(call.id.clone());
         }
-        Ok(())
     }
     /// Whether `push` would take the message.
     pub fn check(&self, message: &Message) -> Result<()> {

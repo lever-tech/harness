@@ -194,10 +194,15 @@ pub struct Sink<'a> {
     pub queued: Option<&'a Queue>,
     /// The log length the user last saw, so a turn never answers what they
     /// did not see: a log of another length, or one gone, fails with
-    /// `SessionChanged` before anything is written. Set to the length the
-    /// turn leaves. Shared scripted roots track it too; direct offline or
+    /// `SessionChanged` before anything is written. Direct offline or
     /// library callers may omit it.
-    pub seen: Option<&'a mut u64>,
+    pub seen: Option<u64>,
+    /// Where the log ends after the turn's Done, when the log took it and
+    /// made it durable.
+    pub done_at: Option<u64>,
+    /// Where the log ends after each record the turn reports, for whoever
+    /// publishes those records.
+    pub end: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl Sink<'_> {
@@ -349,10 +354,16 @@ pub fn event(kind: &Kind, incarnation: &str, run: u64) -> Option<Event> {
 
 /// Run `task` in the session at `path`, named `name` if given. Every run
 /// ends with a `done` record, kept in the log once the turn began.
+/// Runs one turn on the session at `path`, through `log`: the owner's open
+/// session, loaded once and kept, or `None` to open it here. A session whose
+/// log faulted is dropped from `log`; another keeps its history but lets go
+/// of the lock.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &Config,
     task: &Task,
     path: &Path,
+    log: &mut Option<Session>,
     name: Option<&str>,
     sink: &mut Sink<'_>,
     flag: &Flag,
@@ -368,13 +379,19 @@ pub fn run(
         }
         done
     };
-    let mut turn = match Turn::open(cfg, task, path, sink, flag, clock) {
+    let mut turn = match Turn::open(cfg, task, path, log, sink, flag, clock) {
         Ok(turn) => turn,
         Err(error) => {
+            // Billing the turn could not take stays for the owner's idle
+            // append, which tries once.
             if let Some(lane) = &sink.warming
-                && let Ok(records) = lane.finish_active()
+                && let Err(error) = lane.join_active()
             {
-                lane.restore_records(records);
+                let content = format!("cache warming failed: {}", error.name());
+                let _ = sink.report(Event::Warning { content });
+            }
+            if let Some(session) = log.as_mut() {
+                session.release();
             }
             let result = Err(error);
             let _ = sink.report(Event::Record(done(&result)));
@@ -428,12 +445,18 @@ pub fn run(
     }
     // A faulted log's length is no completion boundary: the owner reads
     // this turn's end from its report instead.
-    if turn.session.failed {
+    if turn.session.journal.failed {
         turn.sink.faulted = true;
-    } else if let Some(seen) = turn.sink.seen.as_deref_mut() {
-        *seen = turn.session.bytes();
+    } else {
+        turn.sink.done_at = done_at;
     }
     let _ = turn.emit(Event::Record(done));
+    let faulted = turn.sink.faulted;
+    drop(turn);
+    match faulted {
+        true => *log = None,
+        false => log.as_mut().map_or((), Session::release),
+    }
     result
 }
 
@@ -712,7 +735,7 @@ pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
 struct Turn<'a, 'b> {
     cfg: &'a Config,
     client: Client,
-    session: Session,
+    session: &'a mut Session,
     path: PathBuf,
     /// The launcher the session's commands run through, frozen from the
     /// loaded session's settings record, else its header.
@@ -738,6 +761,7 @@ impl<'a, 'b> Turn<'a, 'b> {
         cfg: &'a Config,
         task: &Task,
         path: &Path,
+        log: &'a mut Option<Session>,
         sink: &'a mut Sink<'b>,
         flag: &'a Flag,
         clock: &Clock,
@@ -759,23 +783,46 @@ impl<'a, 'b> Turn<'a, 'b> {
             .map(|command| api_key(cfg, command, flag, clock))
             .transpose()?;
         cancel::check(flag)?;
-        let seen = sink.seen.as_deref().copied();
-        let (mut session, created) = match task {
-            // A view that read a log never starts one where it was.
-            Task::Prompt(_) if seen.unwrap_or(0) == 0 => Session::open(&path)?,
-            _ => match Session::existing(&path) {
-                Err(error) if error.name() == Error::FILE_NOT_FOUND => {
-                    return Err(Error::new(match task {
-                        Task::Prompt(_) => "SessionChanged",
-                        Task::Compact(_) => "NothingToCompact",
-                    }));
+        let seen = sink.seen;
+        // The owner's session keeps its history unless another writer
+        // changed the log since. One that cannot load again is let go.
+        if let Some(session) = log.as_mut() {
+            match session.acquire(flag) {
+                Ok(true) => {}
+                Ok(false) => *log = None,
+                Err(error) => {
+                    if error.name() != "SessionBusy" {
+                        *log = None;
+                    }
+                    return Err(error);
                 }
-                session => (session?, false),
-            },
-        };
-        if !created {
-            session.load(flag)?;
+            }
         }
+        let created = match log.is_some() {
+            true => false,
+            false => {
+                let (mut session, created) = match task {
+                    // A view that read a log never starts one where it was.
+                    Task::Prompt(_) if seen.unwrap_or(0) == 0 => Session::open(&path)?,
+                    _ => match Session::existing(&path) {
+                        Err(error) if error.name() == Error::FILE_NOT_FOUND => {
+                            return Err(Error::new(match task {
+                                Task::Prompt(_) => "SessionChanged",
+                                Task::Compact(_) => "NothingToCompact",
+                            }));
+                        }
+                        session => (session?, false),
+                    },
+                };
+                if !created {
+                    session.load(flag)?;
+                }
+                *log = Some(session);
+                created
+            }
+        };
+        let session = log.as_mut().ok_or(Error::new("SessionChanged"))?;
+        session.sweep();
         if seen.is_some_and(|seen| seen != session.bytes()) {
             return Err(Error::new("SessionChanged"));
         }
@@ -831,7 +878,11 @@ impl Turn<'_, '_> {
         // The frame changes only when the user applies it. An unchanged
         // frame needs no advisory projection; sending still validates media.
         if self.frame() != &frame(self.cfg, &self.session.history.messages)
-            && let Some(note) = note(self.cfg, &self.session.history, self.session.dir.path())
+            && let Some(note) = note(
+                self.cfg,
+                &self.session.history,
+                self.session.journal.dir.path(),
+            )
         {
             // Shared scripted turns also have a queue, but remain
             // noninteractive. Advice follows the actual approver mode.
@@ -854,7 +905,7 @@ impl Turn<'_, '_> {
             return Err(error.path(&self.cfg.path));
         }
         let start = self.session.bytes();
-        settle(&mut self.session, self.cfg, name)?;
+        settle(self.session, self.cfg, name)?;
         if self.session.bytes() > start {
             let settings = self.session.history.settings.clone().unwrap();
             self.emit(Event::Record(Record::Settings(settings)))?;
@@ -864,7 +915,9 @@ impl Turn<'_, '_> {
         // Opened under the session lock, after the sweep that cleared the
         // files no turn finished: this turn is followed from here.
         let mut live = match self.sink.incarnation {
-            Some(incarnation) => Live::create(&self.session.dir, incarnation, self.sink.run).ok(),
+            Some(incarnation) => {
+                Live::create(&self.session.journal.dir, incarnation, self.sink.run).ok()
+            }
             None => None,
         };
         if let Some(live) = &mut live {
@@ -990,7 +1043,7 @@ impl Turn<'_, '_> {
         }
         if let Err(error) = self.session.append(record.clone()) {
             // A write or sync that failed faults the log: say so with why.
-            if self.session.failed {
+            if self.session.journal.failed {
                 self.fault(&error);
             }
             return Err(error);
@@ -1010,9 +1063,6 @@ impl Turn<'_, '_> {
             // Published or not, the record is in the log a view reads.
             let _ = self.emit(Event::Record(record));
         }
-        if let Some(lane) = &self.sink.warming {
-            lane.records_persisted();
-        }
     }
     fn finish_warming(&mut self) {
         let Some(lane) = self.sink.warming.clone() else {
@@ -1029,7 +1079,7 @@ impl Turn<'_, '_> {
     /// Fault the log after `error`: it takes no more records until the
     /// session is reopened, and the user is told once.
     fn fault(&mut self, error: &Error) {
-        self.session.failed = true;
+        self.session.journal.failed = true;
         if !std::mem::replace(&mut self.sink.faulted, true) {
             let content = format!("{LOG_FAILED}: {}", error.name());
             let _ = self.sink.report(Event::Warning { content });
@@ -1061,6 +1111,9 @@ impl Turn<'_, '_> {
         let at = self.session.bytes();
         if let Some(lane) = &self.sink.warming {
             lane.boundary(at);
+        }
+        if let Some(end) = self.sink.end {
+            end.store(at, std::sync::atomic::Ordering::Release);
         }
         if let Some(live) = self.sink.live.as_mut() {
             live.mark(at);
@@ -1188,6 +1241,8 @@ mod tests {
                 sessions: None,
                 queued: None,
                 seen: None,
+                done_at: None,
+                end: None,
             };
             for event in &events {
                 sink.report(event.clone()).unwrap();
@@ -1239,6 +1294,7 @@ mod tests {
             &cfg,
             &Task::Prompt("ask".into()),
             &path,
+            &mut None,
             None,
             &mut Sink {
                 faulted: false,
@@ -1254,6 +1310,8 @@ mod tests {
                 sessions: None,
                 queued: None,
                 seen: None,
+                done_at: None,
+                end: None,
             },
             &flag,
             &clock,
@@ -1311,6 +1369,7 @@ mod tests {
             &cfg,
             &Task::Prompt("ask".into()),
             &path,
+            &mut None,
             None,
             &mut Sink {
                 faulted: false,
@@ -1326,6 +1385,8 @@ mod tests {
                 sessions: None,
                 queued: None,
                 seen: None,
+                done_at: None,
+                end: None,
             },
             &flag,
             &clock,
@@ -1380,7 +1441,7 @@ mod tests {
             match event {
                 // The reply is the last record before the turn finishes.
                 Event::Record(Record::Message { message }) if message.role == Role::Assistant => {
-                    bill.restore_records(vec![warm.clone()]);
+                    bill.pend(vec![warm.clone()]);
                 }
                 Event::Warning { content } if content.starts_with(LOG_FAILED) => {
                     warnings.push(content);
@@ -1389,7 +1450,6 @@ mod tests {
             }
             Ok(())
         };
-        let mut seen = 0;
         let mut sink = Sink {
             faulted: false,
             warming: Some(lane),
@@ -1403,18 +1463,21 @@ mod tests {
             servers: &servers,
             sessions: None,
             queued: None,
-            seen: Some(&mut seen),
+            seen: Some(0),
+            done_at: None,
+            end: None,
         };
         let result = run(
             &cfg,
             &Task::Prompt("ask".into()),
             &path,
+            &mut None,
             None,
             &mut sink,
             &flag,
             &clock,
         );
-        let faulted = sink.faulted;
+        let (faulted, seen) = (sink.faulted, sink.done_at.unwrap_or(0));
         drop(sink);
         (result, faulted, warnings, seen)
     }
@@ -1488,12 +1551,15 @@ mod tests {
             sessions: None,
             queued: None,
             seen: None,
+            done_at: None,
+            end: None,
         };
         let flag = Flag::new(false);
         let result = run(
             &cfg,
             &Task::Prompt("ask".into()),
             &session,
+            &mut None,
             None,
             &mut sink,
             &flag,
@@ -1539,6 +1605,7 @@ mod tests {
             &cfg,
             &Task::Prompt("initial".into()),
             &tmp.path().join("session"),
+            &mut None,
             None,
             &mut Sink {
                 faulted: false,
@@ -1554,6 +1621,8 @@ mod tests {
                 sessions: None,
                 queued: Some(&queue),
                 seen: None,
+                done_at: None,
+                end: None,
             },
             &flag,
             &clock,
@@ -1610,10 +1679,14 @@ mod tests {
                 sessions: None,
                 queued: Some(&queue),
                 seen: None,
+                done_at: None,
+                end: None,
             };
             let path = tmp.path().join("session");
             let seed = Task::Prompt("seed".into());
-            let mut turn = Turn::open(&cfg, &seed, &path, &mut sink, &flag, &clock).unwrap();
+            let mut log = None;
+            let mut turn =
+                Turn::open(&cfg, &seed, &path, &mut log, &mut sink, &flag, &clock).unwrap();
             turn.record(Message::text(Role::User, "older input".into()))
                 .unwrap();
             turn.session.history.usage.last = Some(
@@ -1860,11 +1933,14 @@ mod tests {
 
             queued: None,
             seen: None,
+            done_at: None,
+            end: None,
         };
         let outcome = run(
             &cfg,
             &Task::Prompt("go".into()),
             &tmp.path().join("session"),
+            &mut None,
             None,
             &mut sink,
             &Flag::new(false),

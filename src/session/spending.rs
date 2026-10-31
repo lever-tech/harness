@@ -474,7 +474,7 @@ mod tests {
                 profile: "fixture".into(),
             })
             .unwrap();
-        session.dir.path().join("agents").join(name)
+        session.journal.dir.path().join("agents").join(name)
     }
 
     fn done(session: &mut Session) {
@@ -894,7 +894,7 @@ mod tests {
         let mut container = start(&tmp.path().join("container"));
         let _worker = live(&tmp.path().join("worker"), 10, Some(0.25), None);
         symlink(tmp.path(), root.join("agents")).unwrap();
-        symlink(tmp.path(), container.dir.path().join("agents")).unwrap();
+        symlink(tmp.path(), container.journal.dir.path().join("agents")).unwrap();
         child(&mut parent, "root");
         child(&mut parent, "worker");
         child(&mut parent, "container");
@@ -920,8 +920,8 @@ mod tests {
         let saved = tmp.path().join("saved");
         file::create_dir(&saved).unwrap();
         fs::rename(tmp.path().join("worker"), saved.join("worker")).unwrap();
-        fs::remove_file(container.dir.path().join("agents")).unwrap();
-        symlink(&saved, container.dir.path().join("agents")).unwrap();
+        fs::remove_file(container.journal.dir.path().join("agents")).unwrap();
+        symlink(&saved, container.journal.dir.path().join("agents")).unwrap();
         let snapshot = spending.update(&Flag::new(false));
         assert_eq!(snapshot.total.prompt, 10);
         assert_eq!(snapshot.total.cost_usd, 0.25);

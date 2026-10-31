@@ -255,7 +255,7 @@ impl Turn<'_, '_> {
     /// The request body for the conversation so far, its files read back.
     fn body(&self) -> Result<Body> {
         let (cfg, messages) = (self.cfg, &self.session.history.messages);
-        let mut urls = urls(&cfg.profile.media, messages, &self.session.dir)?;
+        let mut urls = urls(&cfg.profile.media, messages, &self.session.journal.dir)?;
         body(self.frame(), messages, &mut urls, &self.path)
     }
     fn attempt<D: Decode + Default>(
@@ -773,9 +773,12 @@ mod tests {
             sessions: None,
             queued: None,
             seen: None,
+            done_at: None,
+            end: None,
         };
         let task = Task::Prompt("ask".into());
-        let mut turn = Turn::open(cfg, &task, path, &mut sink, &flag, &clock).unwrap();
+        let mut log = None;
+        let mut turn = Turn::open(cfg, &task, path, &mut log, &mut sink, &flag, &clock).unwrap();
         assert!(turn.codex_turn_state.is_none());
         turn.log(Record::Started {
             at_ms: clock.wall_ms(),
@@ -840,6 +843,8 @@ mod tests {
             sessions: None,
             queued: Some(&queue),
             seen: None,
+            done_at: None,
+            end: None,
         };
         for (n, prompt) in ["first", "next turn"].into_iter().enumerate() {
             sink.run = n as u64 + 1;
@@ -847,6 +852,7 @@ mod tests {
                 &cfg,
                 &Task::Prompt(prompt.into()),
                 &path,
+                &mut None,
                 None,
                 &mut sink,
                 &flag,
@@ -1174,11 +1180,14 @@ mod tests {
                 sessions: None,
                 queued: None,
                 seen: None,
+                done_at: None,
+                end: None,
             };
             let error = crate::turn::run(
                 &cfg,
                 &Task::Prompt("ask".into()),
                 &path,
+                &mut None,
                 None,
                 &mut sink,
                 &flag,

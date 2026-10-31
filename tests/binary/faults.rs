@@ -1,13 +1,13 @@
-//! A provider that fails at random. Each run must send the requests, log the
-//! attempts, and end with the exit code that a model of the retry rules
-//! predicts. Its requests must extend one another, it must leak no key and
-//! record no provider message, and its session must continue.
-use crate::lh;
-use lh_testkit::{Captured, Peer, Rng, body, call, events, fuzz_parallel, named, response, stream};
+//! A provider that fails at random, played as a scenario table. Each run must
+//! send the requests, log the attempts, and end with the exit code that a
+//! model of the retry rules predicts. Its requests must extend one another,
+//! it must leak no key and record no provider message, and its session must
+//! continue.
+use crate::scenario::{self, KEY};
+use lh_testkit::{Captured, Rng, body, call, events, fuzz_parallel, named, response, stream};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::Mutex, time::Duration};
+use std::{collections::BTreeSet, fs, path::Path, sync::Mutex};
 
-const KEY: &str = "synthetic-fault-key";
 /// The provider's own words: shown as a warning, never recorded.
 const SAID: &str = "fault said\nthis";
 /// Text in a reply that fails for good: never recorded.
@@ -332,44 +332,19 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 .iter()
                 .map(|f| format!("{f:?}").split('(').next().unwrap().to_owned()),
         );
-        let tmp = lh_testkit::tempdir();
-        let dir = tmp.path().to_path_buf();
-        let peer = Peer::serve(plan.len(), move |n, stream| {
-            let (fault, bytes) = &plan[n];
-            let _ = stream.write_all(bytes);
-            if let Stall = fault {
-                lh_testkit::until_closed(stream, || {
-                    lh_testkit::advance(&dir, Duration::from_secs(30))
-                });
-            }
-        });
-        // Each run of the key command prints a new key.
-        let counter = tmp.path().join("keys");
-        let command = format!(
-            "n=$(cat '{0}' 2>/dev/null || echo 0); echo $((n + 1)) > '{0}'; echo {KEY}-$n",
-            counter.display()
-        );
-        let mut config = lh_testkit::config(json!({"endpoint":peer.url,"model":"fixture",
-            "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},
-            "api_key_command":command}));
-        if wire == "anthropic_messages" {
-            config["profiles"]["fixture"]["max_tokens"] = 1024.into();
-        }
-        lh_testkit::write(&tmp.path().join("config"), config);
-        let run = |prompt: &str| {
-            let mut command = lh(tmp.path());
-            let args = [
-                "run",
-                "--config",
-                "config",
-                "--session",
-                "./session",
-                "--json",
-            ];
-            command.args(args).args(["--prompt", prompt]);
-            lh_testkit::output(&mut command)
-        };
-        let first = run("fault");
+        let replies: Vec<Value> = (plan.iter())
+            .map(|(fault, bytes)| {
+                let http = String::from_utf8(bytes.clone()).expect("a text reply");
+                json!({"http": http, "stall": matches!(fault, Stall)})
+            })
+            .collect();
+        let table = json!({"wire": wire, "replies": replies,
+            "config": {"policy":{"shell":{"printf( .*)?":"allow"}}},
+            "steps": [{"run": "fault"}, {"run": "again", "exit": 0}]});
+        let played = scenario::play(wire, &table);
+        let (first, again) = (&played.outputs[0], &played.outputs[1]);
+        let tmp = &played.dir;
+        let requests = &played.requests;
         let stdout = String::from_utf8_lossy(&first.stdout);
         let context = format!(
             "{wire} retry {retry_max} {:?}: {}{stdout}",
@@ -390,11 +365,8 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             "{context}"
         );
         assert_eq!(lines.last().unwrap()["type"], "done", "{context}");
-        let again = run("again");
-        lh_testkit::succeeded(&again);
-        let requests = peer.stop();
         assert_eq!(requests.len(), count + 1, "{context}");
-        extends(wire, &requests);
+        extends(wire, requests);
         // Claude takes no reply to continue from: after a broken stream the
         // same request goes again.
         for (n, fault) in faults[..count].iter().enumerate() {
@@ -456,10 +428,10 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         assert_eq!(key(&requests[count]), expected[count - 1].key + 1);
         // One body, one hash: a fingerprint of 16 hex digits that tells
         // repeats apart from changed requests.
-        for (a, x) in attempts.iter().zip(&requests) {
+        for (a, x) in attempts.iter().zip(requests) {
             let hash = a["body_sha256"].as_str().unwrap();
             assert!(hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()));
-            for (b, y) in attempts.iter().zip(&requests) {
+            for (b, y) in attempts.iter().zip(requests) {
                 assert_eq!(x.body == y.body, a["body_sha256"] == b["body_sha256"]);
             }
         }
@@ -477,16 +449,16 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         assert_eq!(warnings, said, "{context}");
         // The session log holds the same attempts, and never a key, the
         // provider's words, or text from a reply that failed for good.
-        let log = lh_testkit::records(&tmp.path().join("session/conversation.jsonl"));
+        let log = &played.log;
         let logged: Vec<_> = log
             .iter()
             .filter(|r| r["type"] == "attempt")
             .take(count)
             .collect();
         assert_eq!(logged, attempts, "{context}");
-        let outputs = [first.stdout, first.stderr, again.stdout, again.stderr];
+        let outputs = [&first.stdout, &first.stderr, &again.stdout, &again.stderr];
         let has =
-            |bytes: &Vec<u8>, text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+            |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
         assert!(!outputs.iter().any(|bytes| has(bytes, KEY)), "{context}");
         for file in files(&tmp.path().join("session")) {
             for secret in [KEY, "fault said", LOST] {

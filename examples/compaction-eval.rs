@@ -353,11 +353,11 @@ fn initialize(cfg: &Config, paths: &[PathBuf; 2], records: &[Record], case: Case
             Case::Legacy => b"CHECK-482-OK",
             Case::Media => {
                 require(hash(PNG) == PNG_SHA256, "EvalImageFixture")?;
-                image().store(&session.dir, PNG)?;
+                image().store(&session.journal.dir, PNG)?;
                 PNG
             }
         };
-        write(&session.dir, "tool-0.bin", artifact)?;
+        write(&session.journal.dir, "tool-0.bin", artifact)?;
         for record in records {
             session.append(record.clone())?;
         }
@@ -620,6 +620,8 @@ fn phase(
         run: 0,
         queued: None,
         seen: None,
+        done_at: None,
+        end: None,
     };
     let task = if summary {
         Task::Compact(None)
@@ -634,7 +636,7 @@ fn phase(
             || history.messages.iter().all(|m| m.files.is_empty()),
         "EvalRetainedImage",
     )?;
-    phase.error = turn::run(cfg, &task, path, None, &mut sink, flag, clock)
+    phase.error = turn::run(cfg, &task, path, &mut None, None, &mut sink, flag, clock)
         .err()
         .map(|e| e.name().to_owned());
     phase.score = (!phase.messages.is_empty()
