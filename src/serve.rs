@@ -615,6 +615,10 @@ impl View {
                 server.name = server
                     .name
                     .or_else(|| history.settings.as_ref()?.name.clone());
+                // The launcher the session saved, which a settlement from
+                // this view must carry, not clear.
+                server.launcher =
+                    (history.settings.as_ref()).and_then(|settings| settings.environment.clone());
                 server.settled = history.settings.clone();
                 server.seen = Some(tail.bytes());
                 server.tail = Some(tail);
@@ -971,65 +975,68 @@ impl View {
         self.wrote(written);
         Ok(())
     }
-    /// Send from `cfg` from now on. What the model sees is recorded when the
-    /// session exists, so the next request carries it.
+    /// Send from `cfg` from now on. Its effort goes through the authority,
+    /// which records it and changes only the effort of the session's frame,
+    /// now or after accepted work.
     fn adopt(&mut self, mut cfg: Config) -> Result<()> {
         cfg.auto = self.cfg.auto;
         self.follow();
-        if self.busy {
-            let settings = Settings {
-                name: self.name.clone(),
-                profile: cfg.name.clone(),
-                effort: cfg.effort,
-                environment: self.launcher.clone(),
-            };
-            let client = self
-                .client
-                .as_ref()
-                .ok_or(Error::new("RuntimeUnavailable"))?;
-            client.settle(self.settled.as_ref(), &settings, cfg.effort)?;
-            self.settled = Some(settings);
+        let label = format!("effort {}", cfg.effort.unwrap_or(Effort::Default).label());
+        if !self.busy && !self.path.exists() {
+            // The first turn records it.
             self.cfg = cfg;
-            let effort = self.cfg.effort.unwrap_or(Effort::Default);
-            self.note(&format!(
-                "effort {}; applies after accepted work",
-                effort.label()
-            ));
+            self.note(&label);
             return Ok(());
         }
-        let change = if self.path.exists() {
-            let mut session = session::Session::existing(&self.path)?;
-            session.load(&cancel::CANCELLED)?;
-            let start = session.bytes();
-            if self.seen != Some(start) {
-                return Err(Error::new("SessionChanged"));
-            }
-            let change = turn::note(&cfg, &session.history, &self.path);
-            let settings = Settings {
-                name: self.name.clone(),
-                profile: cfg.name.clone(),
-                effort: cfg.effort,
-                environment: self.launcher.clone(),
-            };
-            if session.history.settings.as_ref() != Some(&settings) {
-                session.append(Record::Settings(settings))?;
-            }
-            let frame = turn::frame(&cfg, &session.history.messages);
-            session.frame(frame)?;
-            self.wrote(start..session.bytes());
-            self.settled = session.history.settings.clone();
-            change
-        } else {
-            None
+        self.connected()?;
+        // Idle, the authority records it now, after the log this view read.
+        let read = match self.busy {
+            true => None,
+            false => Some(self.change(&cfg)?),
         };
-        let effort = cfg.effort.unwrap_or(Effort::Default);
-        let label = format!("effort {}", effort.label());
+        let settings = Settings {
+            name: self.name.clone(),
+            profile: cfg.name.clone(),
+            effort: cfg.effort,
+            environment: self.launcher.clone(),
+        };
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(Error::new("RuntimeUnavailable"))?;
+        client.settle(self.settled.as_ref(), &settings, cfg.effort)?;
+        self.settled = Some(settings);
         self.cfg = cfg;
-        match change {
-            Some(change) => self.note(&format!("{label}; {change}")),
-            None => self.note(&label),
+        match read {
+            None => self.note(&format!("{label}; applies after accepted work")),
+            Some((start, change)) => {
+                // What it recorded is no news to this view.
+                let end = session::complete_end(&self.path)?.unwrap_or(start);
+                self.wrote(start..end);
+                match change {
+                    Some(change) => self.note(&format!("{label}; {change}")),
+                    None => self.note(&label),
+                }
+            }
         }
         Ok(())
+    }
+    /// The log length this view read, and what `cfg`'s effort does to the
+    /// session's frame, in words; an error when the log holds more.
+    fn change(&self, cfg: &Config) -> Result<(u64, Option<String>)> {
+        let (history, tail) = session::follow(&self.path, &cancel::CANCELLED)?;
+        if self.seen != Some(tail.bytes()) {
+            return Err(Error::new("SessionChanged"));
+        }
+        let Some(mut frame) = history.frame.clone() else {
+            return Ok((tail.bytes(), None));
+        };
+        if let Some(effort) = cfg.effort {
+            frame.effort = Some(effort);
+        }
+        let cost = turn::rates(cfg, &frame.model);
+        let change = turn::change(&history, &frame, cost, &self.path, &cfg.profile.media);
+        Ok((tail.bytes(), change))
     }
     /// Drop the last `count` prompts, as `/rewind` does. The terminal UI then
     /// edits the first one in `$EDITOR`; the client sends it again instead.
@@ -4515,6 +4522,63 @@ mod tests {
         serve.applied();
         serve.adopt(next).unwrap();
         assert_eq!(serve.cfg.effort, Some(Effort::Low));
+    }
+
+    #[test]
+    fn a_browser_keeps_the_saved_launcher_and_effort_changes_only_the_effort() {
+        let tmp = tempdir();
+        let peer = Peer::start(Vec::new());
+        remade(tmp.path(), &peer.url, json!({}), "fixture");
+        let config_path = tmp.path().join("config.json");
+        let cfg = Config::load(&config_path, None).unwrap();
+        let path = tmp.path().join("sessions/one");
+        file::create_dir(path.parent().unwrap()).unwrap();
+        let launcher: crate::executor::Argv = vec!["/bin/sh".to_string(), "-c".to_string()]
+            .try_into()
+            .unwrap();
+        let (mut log, _) = session::Session::open(&path).unwrap();
+        log.start(
+            session::Header {
+                environment: cfg.profile.environment.clone(),
+                created_ms: 0,
+            },
+            turn::frame(&cfg, &[]),
+        )
+        .unwrap();
+        log.append(Record::Settings(Settings {
+            name: Some("kept".into()),
+            profile: cfg.name.clone(),
+            effort: cfg.effort,
+            environment: Some(launcher.clone()),
+        }))
+        .unwrap();
+        drop(log);
+        let mut serve = View::new(
+            cfg,
+            &config_path,
+            &tmp.path().join("sessions"),
+            Some(&path),
+            None,
+            Clock::test(None),
+        )
+        .unwrap();
+        // Attaching settles nothing over the saved launcher.
+        current(&mut serve);
+        let saved = || session::recorded(&path).unwrap().1.unwrap();
+        assert_eq!(saved().environment, Some(launcher.clone()));
+        // The config now names another model: the effort alone changes.
+        remade(tmp.path(), &peer.url, json!({}), "edited");
+        let mut next = Config::load(&config_path, None).unwrap();
+        next.set_effort(Effort::Low).unwrap();
+        serve.adopt(next).unwrap();
+        let log = records(&path.join("conversation.jsonl"));
+        let frame = log.iter().rev().find(|r| r["type"] == "frame").unwrap();
+        assert_eq!(frame["model"], "fixture");
+        assert_eq!(frame["effort"], "low");
+        assert_eq!(saved().environment, Some(launcher));
+        assert_eq!(saved().effort, Some(Effort::Low));
+        assert_eq!(saved().name.as_deref(), Some("kept"));
+        assert!(peer.finish().is_empty());
     }
 
     #[test]

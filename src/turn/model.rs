@@ -204,6 +204,16 @@ impl Turn<'_, '_> {
             .as_deref()
             .unwrap_or_default();
         let key = super::api_key(self.cfg, command, self.flag, self.client.clock())?;
+        // The key the provider just refused, again: sending it would only
+        // be refused again.
+        if self.key.as_ref() == Some(&key) {
+            let error = Error::new("KeyRejected")
+                .with(Fact::Status(401))
+                .with(Fact::Reason(
+                    "the key command printed the refused key again".into(),
+                ));
+            return Err(super::key_failure(self.cfg, error, auth::login(command)));
+        }
         // An opaque key cannot prove it still names the same auth owner.
         // Conservatively drop routing state on every successful renewal.
         self.codex_turn_state = None;
@@ -941,53 +951,47 @@ mod tests {
             eprintln!("skipping: /bin/sh is not available");
             return;
         }
-        for same_key in [false, true] {
-            let tmp = tempdir();
-            let peer = CodexPeer::start(vec![
-                reply(500, Some("synthetic-routing-old-owner"), ""),
-                reply(401, Some("synthetic-routing-ignored"), ""),
-                reply(200, Some("synthetic-routing-new-owner"), &stream(None)),
-                reply(200, Some("synthetic-routing-ignored"), &stream(None)),
-            ]);
-            let mut cfg = codex_config(tmp.path(), &peer);
-            let renewed_key = if same_key {
-                "synthetic-owner-old"
+        let tmp = tempdir();
+        let peer = CodexPeer::start(vec![
+            reply(500, Some("synthetic-routing-old-owner"), ""),
+            reply(401, Some("synthetic-routing-ignored"), ""),
+            reply(200, Some("synthetic-routing-new-owner"), &stream(None)),
+            reply(200, Some("synthetic-routing-ignored"), &stream(None)),
+        ]);
+        let mut cfg = codex_config(tmp.path(), &peer);
+        cfg.profile.api_key_command = Some(
+            "if [ -f renewed ]; then printf synthetic-owner-new; else : > renewed; printf synthetic-owner-old; fi"
+                .into(),
+        );
+        in_turn(&cfg, &tmp.path().join("session"), |turn| {
+            turn.respond().unwrap();
+            turn.respond().unwrap();
+        });
+        let requests = peer.finish();
+        assert_eq!(requests.len(), 4);
+        let states: Vec<_> = requests
+            .iter()
+            .map(|r| header(r, "x-codex-turn-state"))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                None,
+                Some("synthetic-routing-old-owner"),
+                None,
+                Some("synthetic-routing-new-owner")
+            ]
+        );
+        for (n, request) in requests.iter().enumerate() {
+            let owner = if n < 2 {
+                "Bearer synthetic-owner-old"
             } else {
-                "synthetic-owner-new"
+                "Bearer synthetic-owner-new"
             };
-            cfg.profile.api_key_command = Some(format!(
-                "if [ -f renewed ]; then printf '%s' {renewed_key}; else : > renewed; printf synthetic-owner-old; fi"
-            ));
-            in_turn(&cfg, &tmp.path().join("session"), |turn| {
-                turn.respond().unwrap();
-                turn.respond().unwrap();
-            });
-            let requests = peer.finish();
-            assert_eq!(requests.len(), 4);
-            let states: Vec<_> = requests
-                .iter()
-                .map(|r| header(r, "x-codex-turn-state"))
-                .collect();
-            assert_eq!(
-                states,
-                [
-                    None,
-                    Some("synthetic-routing-old-owner"),
-                    None,
-                    Some("synthetic-routing-new-owner")
-                ]
-            );
-            for (n, request) in requests.iter().enumerate() {
-                let owner = if n < 2 || same_key {
-                    "Bearer synthetic-owner-old"
-                } else {
-                    "Bearer synthetic-owner-new"
-                };
-                assert_eq!(header(request, "authorization"), Some(owner));
-                assert_eq!(request.body, requests[0].body);
-            }
-            private_files(tmp.path());
+            assert_eq!(header(request, "authorization"), Some(owner));
+            assert_eq!(request.body, requests[0].body);
         }
+        private_files(tmp.path());
     }
 
     #[test]

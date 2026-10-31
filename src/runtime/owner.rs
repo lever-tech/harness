@@ -79,7 +79,6 @@ struct Machine {
     servers: Option<Arc<Servers>>,
     variables: Option<Arc<Variables>>,
     pending: SettingsChange,
-    pending_error: Option<(&'static str, u64)>,
     warming_error: Option<&'static str>,
     clock: Clock,
     pin: Option<Pin>,
@@ -276,7 +275,6 @@ impl Session {
                 variables: None,
                 clock,
                 pending: SettingsChange::default(),
-                pending_error: None,
                 warming_error: None,
                 pin: None,
             }),
@@ -590,12 +588,7 @@ impl Session {
     // Persist during idle maintenance, not admission: an admission must not
     // invalidate its caller's observed log boundary with a settings write.
     fn idle_settings(&self, machine: &mut Machine) {
-        let state = lock(&self.state);
-        let ready = state.busy.is_none()
-            && machine
-                .pending_error
-                .is_none_or(|(_, sequence)| sequence != state.finish_sequence);
-        drop(state);
+        let ready = lock(&self.state).busy.is_none();
         if ready && let Err(error) = self.apply_settings(machine) {
             self.settings_failed(machine, &error);
         }
@@ -620,7 +613,6 @@ impl Session {
             return Err(Error::new("RuntimeChanged"));
         }
         machine.pending.merge(change);
-        machine.pending_error = None;
         // A pre-first-turn name needs no empty session or lingering runtime.
         // Once a log/work exists, failed deferred writes must stay recoverable.
         lock(&self.state).settings_pending =
@@ -636,14 +628,12 @@ impl Session {
             }
         }
     }
+    /// A change that cannot be saved is dropped with one warning: a failed
+    /// operation changes nothing, and nothing pending holds the runtime.
     fn settings_failed(&self, machine: &mut Machine, error: &Error) {
+        machine.pending = SettingsChange::default();
         let mut state = lock(&self.state);
-        let previous = machine
-            .pending_error
-            .replace((error.name(), state.finish_sequence));
-        if previous.is_some_and(|(name, _)| name == error.name()) {
-            return;
-        }
+        state.settings_pending = false;
         let _ = state.warn(format!("settings not saved: {}", error.name()));
     }
     fn apply_settings(&self, machine: &mut Machine) -> Result<bool> {
@@ -704,7 +694,6 @@ impl Session {
             lock(&self.state).event(Event::Record(Record::Frame(frame)), &self.path)?;
         }
         machine.pending = SettingsChange::default();
-        machine.pending_error = None;
         lock(&self.state).settings_pending = false;
         Ok(true)
     }
@@ -1169,7 +1158,13 @@ impl Session {
             && (forced || (end.recorded && end.outcome == Some(Outcome::Completed) && !stopped))
             && !prompts.is_empty())
         .then(|| next_run().and_then(|id| session::complete_end(&self.path).map(|tail| (id, tail))))
-        .and_then(Result::ok);
+        .and_then(|next| {
+            // Its prompts come back to the views; the warning says why.
+            next.inspect_err(|error| {
+                let _ = state.warn(format!("follow-up not started: {}", error.name()));
+            })
+            .ok()
+        });
         let guard = state.log_end.or(end.log_end);
         end.log_end = state.log_end;
         state.finish_sequence += 1;
@@ -4595,7 +4590,7 @@ mod tests {
         assert_eq!(peer.finish().len(), 2);
     }
     #[test]
-    fn a_new_completion_retries_previously_failed_deferred_settings() {
+    fn a_settings_change_that_fails_to_save_is_dropped_and_lets_the_runtime_exit() {
         let tmp = tempdir();
         let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
         let cfg = config_at(tmp.path(), &peer.url);
@@ -4622,21 +4617,34 @@ mod tests {
             .unwrap()
             .settings
             .unwrap();
-        let now = Settings {
-            name: Some("deferred rename".into()),
+        let rename = |name: &str| Settings {
+            name: Some(name.into()),
             environment: None,
             ..base.clone()
         };
+        // Saved now, while idle: the caller is told, and nothing waits.
         let writer = session::Session::existing(&session.path).unwrap();
-        assert_eq!(
-            session
-                .settle(None, Some(&base), &now, None)
-                .unwrap_err()
-                .name(),
-            "SessionBusy"
-        );
-        assert!(lock(&session.state).settings_pending);
+        let error = session
+            .settle(None, Some(&base), &rename("idle rename"), None)
+            .unwrap_err();
+        assert_eq!(error.name(), "SessionBusy");
+        assert!(!lock(&session.state).settings_pending);
+        assert!(!session.retained(), "a failed save holds the runtime");
         drop(writer);
+        // Deferred behind a run, then refused as the run ends: dropped too.
+        let weak = Arc::downgrade(&session);
+        let renamed = rename("deferred rename");
+        let held = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&held);
+        *lock(&session.before_finish) = Some(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            session
+                .settle(session.busy(), Some(&base), &renamed, None)
+                .unwrap();
+            assert!(lock(&session.state).settings_pending);
+            // Held until the maintenance that would save it has run.
+            *lock(&holder) = Some(session::Session::existing(&session.path).unwrap());
+        }));
         session
             .admit(
                 "view",
@@ -4649,31 +4657,80 @@ mod tests {
             )
             .unwrap();
         let ended = finished(&session, "view");
-        assert_eq!(ended.finished.len(), 2);
         assert!(
             ended
                 .finished
                 .iter()
                 .all(|end| end.outcome == Some(Outcome::Completed))
         );
+        session.maintain();
+        drop(lock(&held).take());
         assert!(!lock(&session.state).settings_pending);
-        assert_eq!(
-            session::history(&session.path, &crate::cancel::Flag::new(false))
-                .unwrap()
-                .settings,
-            Some(now)
+        assert!(
+            !session.retained(),
+            "a failed deferred save holds the runtime"
         );
-        assert_eq!(
-            session
-                .status("view", 0, 0, true)
-                .unwrap()
-                .warnings
-                .iter()
-                .filter(|(_, content)| content == "settings not saved: SessionBusy")
-                .count(),
-            1
-        );
+        let saved = session::history(&session.path, &crate::cancel::Flag::new(false)).unwrap();
+        let name = saved.settings.unwrap().name;
+        assert!(!matches!(
+            name.as_deref(),
+            Some("idle rename" | "deferred rename")
+        ));
+        let warnings = session.status("view", 0, 0, true).unwrap().warnings;
+        let refused = |content: &str| content == "settings not saved: SessionBusy";
+        assert_eq!(warnings.iter().filter(|(_, c)| refused(c)).count(), 2);
         assert_eq!(peer.finish().len(), 2);
+    }
+    #[test]
+    fn a_follow_up_that_cannot_start_says_why_and_returns_its_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        let weak = Arc::downgrade(&session);
+        let queued = launch.clone();
+        *lock(&session.before_finish) = Some(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            let run = session.busy();
+            let receipt = session
+                .submit_target("view", 2, "queued".into(), None, run, &queued)
+                .unwrap();
+            assert!(receipt.queued);
+            // The follow-up's setup cannot read the log's end.
+            let mode = fs::Permissions::from_mode(0o750);
+            fs::set_permissions(&session.path, mode).unwrap();
+        }));
+        session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("first".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let ended = finished(&session, "view");
+        fs::set_permissions(&session.path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(ended.finished.len(), 1, "no follow-up ran");
+        assert_eq!(ended.returned.len(), 1);
+        assert_eq!(ended.returned[0].text, "queued");
+        let warnings = session.status("view", 0, 0, true).unwrap().warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|(_, content)| content.starts_with("follow-up not started: ")),
+            "{warnings:?}"
+        );
+        assert_eq!(peer.finish().len(), 1);
     }
     #[test]
     fn pending_settings_merge_only_changed_fields_and_effort_preserves_the_frame() {

@@ -694,10 +694,32 @@ pub fn continued(mut cfg: Config, effort: Option<Effort>) -> Result<Config> {
 /// with the configured command time limit: never through the environment,
 /// so the key stays here, and never in the project, so a relative helper
 /// path cannot be one the project put there.
+/// A failure names the profile and the field, never the command, which may
+/// hold a key inline; `lh auth token` exiting 5 asks for a new login.
 pub(crate) fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
     let dir = cfg.path.parent().unwrap_or(Path::new("/"));
-    auth::command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock)
+    auth::command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock).map_err(
+        |error| {
+            let exit = Fact::Detail("exit", auth::RELOGIN.to_string());
+            match error.name() {
+                "Cancelled" => error,
+                "ApiKeyCommandFailed" if auth::login(command) && error.facts().contains(&exit) => {
+                    key_failure(cfg, Error::new("LoginRequired"), true)
+                }
+                _ => key_failure(cfg, error, false),
+            }
+        },
+    )
+}
+/// `error` of the profile's key command, located: the profile, then the
+/// field of the configuration file, and how to log in again when `relogin`.
+pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
+    let mut error = error.with(Fact::Detail("profile", cfg.name.clone()));
+    if relogin {
+        error = error.with(Fact::Detail("fix", "run `lh auth login`".into()));
+    }
+    error.field("api_key_command").path(&cfg.path)
 }
 
 struct Turn<'a, 'b> {
@@ -716,6 +738,10 @@ struct Turn<'a, 'b> {
     /// The last model call failed by its request: the network, the provider,
     /// or what the provider sent; not lh, its log, or a cancel.
     request_failed: bool,
+    /// An automatic compaction failed on its own in this turn: the next one
+    /// waits for the next turn or `/compact`, so one context is not
+    /// summarized again after every batch.
+    compaction_failed: bool,
     sink: &'a mut Sink<'b>,
     flag: &'a Flag,
 }
@@ -800,6 +826,7 @@ impl<'a, 'b> Turn<'a, 'b> {
             codex_turn_state: None,
             agents: agents::Agents::default(),
             request_failed: false,
+            compaction_failed: false,
             sink,
             flag,
         })

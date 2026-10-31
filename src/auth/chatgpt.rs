@@ -4,7 +4,7 @@ use super::token;
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
-    error::{Error, Result},
+    error::{Error, PathLabel, Result},
     file::Store,
     http::{Client, Request, Response, Unsent},
 };
@@ -189,13 +189,32 @@ fn connect<'a>(
     };
     client.connect(url, request, flag)
 }
+/// Whether `error` of `credential` is fixed only by a new login: none was
+/// saved, the issuer refused the refresh, a refresh may have spent the
+/// token, or the saved login is unusable.
+pub fn relogin(error: &Error) -> bool {
+    matches!(
+        error.name(),
+        "LoginRequired"
+            | "ReauthenticationRequired"
+            | "AuthRefreshUncertain"
+            | "AuthSaveUncertain"
+            | "AuthAccountChanged"
+            | "InvalidCredential"
+    )
+}
 /// A fresh access token, refreshed under the store's lock when it is close
 /// to expiry.
 pub fn credential(client: &Client, path: &Path, flag: &Flag) -> Result<String> {
     Ok(credential_at(client, path, flag, ISSUER)?.access_token)
 }
 fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Result<Record> {
-    let store = Store::open(path, false, flag, client.clock())?;
+    // No store is no login yet.
+    let store =
+        Store::open(path, false, flag, client.clock()).map_err(|error| match error.name() {
+            "FileNotFound" => Error::new("LoginRequired").path(path),
+            _ => error,
+        })?;
     let mut old = load(&store)?;
     if old.state != State::Ready {
         return Err(Error::new("AuthRefreshUncertain"));
@@ -238,7 +257,6 @@ fn login_at(
     flag: &Flag,
     issuer: &str,
 ) -> Result<()> {
-    let store = Store::open(path, true, flag, client.clock())?;
     let deadline = client.clock().now() + Duration::from_secs(900);
     let (code, verifier) = device(client, out, flag, deadline, issuer)?;
     let redirect = format!("{issuer}/deviceauth/callback");
@@ -257,6 +275,9 @@ fn login_at(
         flag,
     )?
     .body()?;
+    // The lock is held only to save: a token for a running session never
+    // waits on the user approving a login.
+    let store = Store::open(path, true, flag, client.clock())?;
     keep(&store, &bytes, None, client.clock())?;
     writeln!(out, "Login saved in {}", path.display())?;
     out.flush()?;
@@ -300,16 +321,29 @@ fn device(
     )?;
     loop {
         tick(flag, client.clock(), deadline)?;
-        let reply = deviceauth("token", &body)?;
-        // Not approved yet.
-        if matches!(reply.status, 403 | 404) {
-            let clock = client.clock();
-            let left = deadline.saturating_duration_since(clock.now());
-            clock.sleep(flag, Duration::from_secs(interval.max(1)).min(left))?;
-            continue;
+        match deviceauth("token", &body) {
+            Ok(reply) if !waits(reply.status) => {
+                return json::parse::<Proof>(&reply.body()?)?.verified();
+            }
+            Err(error) if !transient(&error) => return Err(error),
+            _ => {}
         }
-        return json::parse::<Proof>(&reply.body()?)?.verified();
+        let clock = client.clock();
+        let left = deadline.saturating_duration_since(clock.now());
+        clock.sleep(flag, Duration::from_secs(interval.max(1)).min(left))?;
     }
+}
+/// A poll answer that says try again: not approved yet (403, 404), too
+/// soon (429), or the issuer's own trouble (5xx).
+fn waits(status: u16) -> bool {
+    matches!(status, 403 | 404 | 429 | 500..=599)
+}
+/// A failure of the network on the way, which the next poll may not meet.
+fn transient(error: &Error) -> bool {
+    matches!(
+        error.name(),
+        "LookupFailed" | "ConnectFailed" | "TransportFailed" | "RequestTimeout"
+    )
 }
 /// The device code response; `usercode` is an older spelling.
 #[derive(Deserialize)]
@@ -587,6 +621,10 @@ mod tests {
     #[test]
     fn synthetic_device_login_polls_exchanges_and_saves_without_exporting_tokens() {
         use lh_testkit::{Peer, response};
+        use std::{
+            io::Write,
+            sync::{Arc, atomic::Ordering, mpsc},
+        };
         let verifier = "v".repeat(43);
         let claims = json!({"exp":9_999_999_999u64,"https://api.openai.com/auth":{"chatgpt_account_id":"fixture"}});
         let token = format!(
@@ -597,22 +635,57 @@ mod tests {
             json!({"device_auth_id":"synthetic-device","user_code":"ABCD-EFGH","interval":"0"});
         let proof = json!({"authorization_code":"synthetic-code","code_verifier":verifier,"code_challenge":challenge(&verifier)});
         let grant = json!({"access_token":token,"refresh_token":"synthetic-refresh"});
-        let peer = Peer::start(vec![
+        let status = |code: &str| {
+            format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .into_bytes()
+        };
+        // Not yet, too soon, the issuer's trouble, and a dropped connection
+        // all wait for the next poll.
+        let replies = [
             response(&start.to_string()),
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            status("404 Not Found"),
+            status("429 Too Many Requests"),
+            status("503 Service Unavailable"),
+            Vec::new(),
             response(&proof.to_string()),
             response(&grant.to_string()),
-        ]);
+        ];
         let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("auth");
+        // A saved login: a running session's token is served while the user
+        // has yet to approve the new one.
+        let store = Store::open(&path, true, &Flag::new(false), &Clock::test(None)).unwrap();
+        save(&store, &record()).unwrap();
+        drop(store);
+        let (told, served) = mpsc::channel();
+        let polled = path.clone();
+        let peer = Peer::serve(replies.len(), move |n, stream| {
+            if n == 1 {
+                // The test clock stands still: only the cancel ends a wait
+                // for a lock the login holds.
+                let flag = Arc::new(Flag::new(false));
+                let cancel = Arc::clone(&flag);
+                let timer = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                let client = Client::new(None, false, Clock::test(None)).unwrap();
+                let token = credential_at(&client, &polled, &flag, "http://127.0.0.1:1");
+                told.send(token.map(|r| r.access_token)).unwrap();
+                drop(timer);
+            }
+            let _ = stream.write_all(&replies[n]);
+        });
         let mut out = Vec::new();
         login_at(
             &Client::new(None, false, Clock::test(None)).unwrap(),
-            &tmp.path().join("auth"),
+            &path,
             &mut out,
             &Flag::new(false),
             &peer.url,
         )
         .unwrap();
+        assert_eq!(served.recv().unwrap().unwrap(), "synthetic-access");
         let text = String::from_utf8(out).unwrap();
         for secret in [
             token.as_str(),
@@ -623,15 +696,15 @@ mod tests {
             assert!(!text.contains(secret));
         }
         let requests = peer.finish();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 7);
         assert!(
             requests[0]
                 .head
                 .starts_with("POST /api/accounts/deviceauth/usercode ")
         );
-        assert!(requests[3].head.starts_with("POST /oauth/token "));
+        assert!(requests[6].head.starts_with("POST /oauth/token "));
         // The values are plain characters, which form encoding leaves as is.
-        let body = String::from_utf8(requests[3].body.clone()).unwrap();
+        let body = String::from_utf8(requests[6].body.clone()).unwrap();
         let form: std::collections::HashMap<_, _> = body
             .split('&')
             .filter_map(|pair| pair.split_once('='))

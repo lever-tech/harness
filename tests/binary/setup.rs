@@ -213,7 +213,65 @@ fn run_with_a_failing_key_command_fails_before_the_session_or_network() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("ApiKeyCommandFailed"), "{stderr}");
+    // The profile and the field, never the command, which may hold a key.
+    assert!(
+        stderr.contains("profile") && stderr.contains("fixture"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("field `api_key_command`"), "{stderr}");
     assert!(!tmp.path().join("session").exists());
+}
+
+/// A key refused with 401 is fetched again; the same key is not sent again.
+#[test]
+fn the_same_key_after_a_401_fails_at_once() {
+    let tmp = lh_testkit::tempdir();
+    let refused = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let peer = Peer::start(vec![refused.to_vec()]);
+    let profile =
+        json!({"endpoint":peer.url,"model":"test-model","api_key_command":"printf synthetic-key"});
+    configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+    let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("KeyRejected"), "{stderr}");
+    assert!(!stderr.contains("lh auth login"), "{stderr}");
+    assert!(!stderr.contains("synthetic-key"), "{stderr}");
+    assert_eq!(peer.finish().len(), 1);
+}
+
+/// `lh auth token` exits 5 when only a new login helps, and a turn says to
+/// log in; another key command's exit 5 is its own failure.
+#[test]
+fn only_the_login_key_command_asks_for_a_new_login() {
+    let tmp = lh_testkit::tempdir();
+    let missing = tmp.path().join("no-login");
+    let token = output(
+        lh(tmp.path())
+            .args(["auth", "token", "--auth-dir"])
+            .arg(&missing),
+    );
+    assert_eq!(token.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&token.stderr).contains("LoginRequired"));
+    let login = format!(
+        "{} auth token --auth-dir {}",
+        env!("CARGO_BIN_EXE_lh"),
+        missing.display()
+    );
+    for (command, error, hint) in [
+        (login.as_str(), "LoginRequired", true),
+        ("exit 5", "ApiKeyCommandFailed", false),
+    ] {
+        let profile = json!({"endpoint":"http://127.0.0.1:9/chat/completions","model":"test-model","api_key_command":command});
+        configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
+        let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+        assert_eq!(stderr.contains("lh auth login"), hint, "{stderr}");
+        assert!(stderr.contains("field `api_key_command`"), "{stderr}");
+        assert!(!tmp.path().join("session").exists());
+    }
 }
 
 #[test]

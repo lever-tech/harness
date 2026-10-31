@@ -13,9 +13,8 @@ impl Turn<'_, '_> {
     /// Compacts once the last response reached `compact_threshold`. `resume`
     /// sends the resume prompt so the turn goes on after the summary; without
     /// it the summary is the turn's last word. A failure of the compaction
-    /// itself is reported and the turn goes on; it is not retried until
-    /// another response reports usage. A cancel or a failed log write stops
-    /// the turn.
+    /// itself is reported and the turn goes on; it is not retried in this
+    /// turn. A cancel or a failed log write stops the turn.
     ///
     /// Called after a batch, and once at the start of a prompt turn: a reply
     /// that ends a turn leaves no batch behind it, so the check happens one
@@ -23,12 +22,14 @@ impl Turn<'_, '_> {
     pub(super) fn auto_compact(&mut self, resume: bool) -> Result<()> {
         // Nothing new since the last summary is nothing to compact: a no-op,
         // not the failure the explicit `/compact` reports.
-        if !self.full() || !fresh(&self.session.history.messages) {
+        if self.compaction_failed || !self.full() || !fresh(&self.session.history.messages) {
             return Ok(());
         }
         // A compaction that failed on its own was reported and changed
         // nothing: the turn goes on.
-        if self.summarize(self.cfg.prompts.compact.clone())?.is_ok() && resume {
+        let summarized = self.summarize(self.cfg.prompts.compact.clone())?.is_ok();
+        self.compaction_failed = !summarized;
+        if summarized && resume {
             let mut message = Message::text(Role::User, self.cfg.prompts.resume.clone());
             message.prompt = Some(Prompt::Resume);
             self.record(message)?;

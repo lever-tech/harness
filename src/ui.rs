@@ -535,10 +535,14 @@ impl<'a> Ui<'a> {
                     Err(error) => {
                         self.state.fail(&error);
                         self.state.prompt.set(text);
-                        self.state.note(if error.name() == "RuntimeChanged" {
-                            "the turn changed; the prompt is back, send again"
-                        } else {
-                            "the prompt is back"
+                        self.state.note(match error.name() {
+                            "RuntimeChanged" => "the turn changed; the prompt is back, send again",
+                            // The command went out and its answer did not
+                            // come back: the runtime may have taken it.
+                            "RuntimeAmbiguous" | "RuntimeDisconnected" | "RuntimeProtocol" => {
+                                "may have been sent; check the transcript before sending again"
+                            }
+                            _ => "the prompt is back",
                         });
                     }
                 }
