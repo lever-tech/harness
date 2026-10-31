@@ -484,24 +484,6 @@ pub fn redact(live: &Live) -> Live {
             removed: *removed,
             failure: failure.clone(),
         },
-        Live::Approval {
-            id,
-            tool_call_id,
-            call,
-            why,
-            child,
-        } => Live::Approval {
-            id: *id,
-            tool_call_id: tool_call_id.clone(),
-            call: call.clone(),
-            why: why.clone(),
-            child: child.clone(),
-        },
-        Live::Resolved { id } => Live::Resolved { id: *id },
-        Live::Returned { sequence, text } => Live::Returned {
-            sequence: *sequence,
-            text: text.clone(),
-        },
         Live::TurnEnd {
             disposition,
             done_at,
@@ -1388,18 +1370,6 @@ mod recorded_tests {
             Live::Compacted {
                 removed: 2,
                 failure: Failure::default(),
-            },
-            Live::Approval {
-                id: 1,
-                tool_call_id: "call-1".into(),
-                call: "ls".into(),
-                why: "asks".into(),
-                child: None,
-            },
-            Live::Resolved { id: 1 },
-            Live::Returned {
-                sequence: 3,
-                text: "unsent".into(),
             },
             Live::TurnEnd {
                 disposition: Disposition::Done,

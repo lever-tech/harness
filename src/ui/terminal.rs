@@ -195,16 +195,16 @@ impl Terminal {
         restore();
     }
     /// Hand the terminal to `program FILE` and take it back. While it runs,
-    /// `idle` is called until it returns false; each call waits a little.
+    /// `idle` is called until it returns false; each call waits a little,
+    /// and the caller repaints once the screen is back.
     /// Fails with the program's error, `failed`, or the terminal's, which is
     /// also kept.
     pub(super) fn lend(
         &mut self,
-        state: &mut State,
         program: &str,
         path: &Path,
         failed: &'static str,
-        mut idle: impl FnMut(&mut State) -> bool,
+        mut idle: impl FnMut() -> bool,
     ) -> Result<()> {
         let lent: Result<io::Result<std::process::ExitStatus>> =
             (|| -> Result<io::Result<std::process::ExitStatus>> {
@@ -220,7 +220,7 @@ impl Terminal {
                         .arg("sh")
                         .arg(path)
                         .spawn()?;
-                    while child.try_wait()?.is_none() && idle(state) {}
+                    while child.try_wait()?.is_none() && idle() {}
                     child.wait()
                 });
                 self.reenter()?;
@@ -231,7 +231,6 @@ impl Terminal {
                 self.keys.clear();
                 self.keys.resume();
                 self.title.clear();
-                state.local.repaint();
                 status
             })();
         match lent {

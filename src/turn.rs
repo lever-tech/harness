@@ -204,6 +204,9 @@ pub struct Sink<'a> {
     /// This process's authority and the run it is executing: together they
     /// name the live file, and both are absent where nothing follows a turn.
     pub incarnation: Option<&'a str>,
+    /// Told each time the live file takes a line, so the views of the run
+    /// read it: streamed text lands after its window, not with an event.
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub run: u64,
     /// Without an approver, `ask` ends the turn with `approval_required`.
     pub approve: Option<&'a mut Approve<'a>>,
@@ -242,14 +245,11 @@ impl Sink<'_> {
                 Event::Generating => live.append(Kind::State {
                     name: Phase::Generating,
                 }),
-                Event::Dropped => {
-                    // The text streamed so far is not kept: it leaves this
-                    // file as it leaves the log.
-                    live.discard_text();
-                    live.append(Kind::State {
-                        name: Phase::Dropping,
-                    });
-                }
+                // The text streamed so far is not kept: the line says so,
+                // and a reader drops what it showed.
+                Event::Dropped => live.append(Kind::State {
+                    name: Phase::Dropping,
+                }),
                 Event::Compacting => live.append(Kind::State {
                     name: Phase::Compacting,
                 }),
@@ -270,30 +270,15 @@ impl Sink<'_> {
                     content: content.clone(),
                     elapsed_ms: Some(*elapsed_ms),
                 }),
-                Event::Approval {
-                    id,
-                    tool_call_id,
-                    call,
-                    why,
-                    child,
-                    ..
-                } => live.append(Kind::Approval {
-                    id: *id,
-                    tool_call_id: tool_call_id.clone(),
-                    call: call.clone(),
-                    why: why.clone(),
-                    child: child.clone(),
-                }),
-                Event::Resolved { id } => live.append(Kind::Resolved { id: *id }),
-                Event::Returned { sequence, text, .. } => live.append(Kind::Returned {
-                    sequence: *sequence,
-                    text: text.clone(),
-                }),
                 // A warning may echo what the provider said or what was
                 // asked, which the log never keeps: neither does this file. A
-                // `/` command's note is the status line's, and the rest never
-                // leaves the daemon.
-                Event::Warning { .. }
+                // `/` command's note is the status line's. Approvals, their
+                // answers and returned input reach views from the runtime's
+                // status alone, and the rest never leaves the daemon.
+                Event::Approval { .. }
+                | Event::Resolved { .. }
+                | Event::Returned { .. }
+                | Event::Warning { .. }
                 | Event::Note { .. }
                 | Event::Control { .. }
                 | Event::Reset
@@ -317,7 +302,7 @@ fn disposition(result: &Result<Outcome>) -> Disposition {
 /// inverse of `Sink::report`. Records are not here — they come from the log,
 /// which holds them — and neither is the turn's end, which a reader treats as
 /// a boundary rather than an event.
-pub fn event(kind: &Kind, incarnation: &str, run: u64) -> Option<Event> {
+pub fn event(kind: &Kind) -> Option<Event> {
     Some(match kind {
         Kind::State { name } => match name {
             Phase::Requested => Event::Requested,
@@ -349,27 +334,6 @@ pub fn event(kind: &Kind, incarnation: &str, run: u64) -> Option<Event> {
         Kind::Compacted { removed, failure } => Event::Compacted {
             removed: *removed,
             failure: failure.clone(),
-        },
-        Kind::Approval {
-            id,
-            tool_call_id,
-            call,
-            why,
-            child,
-        } => Event::Approval {
-            incarnation: incarnation.into(),
-            run,
-            id: *id,
-            tool_call_id: tool_call_id.clone(),
-            call: call.clone(),
-            why: why.clone(),
-            child: child.clone(),
-        },
-        Kind::Resolved { id } => Event::Resolved { id: *id },
-        Kind::Returned { sequence, text } => Event::Returned {
-            incarnation: incarnation.into(),
-            sequence: *sequence,
-            text: text.clone(),
         },
         Kind::TurnEnd { .. } => return None,
     })
@@ -454,17 +418,23 @@ pub fn run(
     };
     // A reader joining the finished turn reads its reply from the log, so the
     // live file says where that reply ends and stops.
+    let disposition = disposition(&result);
     if let Some(live) = turn.sink.live.as_mut() {
         live.mark(turn.session.bytes());
-        let disposition = disposition(&result);
-        // A reply the turn did not keep is not this file's to keep either.
-        if !matches!(disposition, Disposition::Done) {
-            live.discard_text();
-        }
         live.append(Kind::TurnEnd {
             disposition,
             done_at,
         });
+    }
+    // A reply the turn did not keep is not this file's to keep either: a
+    // reader that has it open reads on to its end; a later one finds the run
+    // over and reads the log.
+    if !matches!(disposition, Disposition::Done)
+        && let Some(live) = turn.sink.live.take()
+    {
+        let name = live.name().to_owned();
+        drop(live);
+        let _ = turn.session.journal.dir.remove(&name);
     }
     // A faulted log's length is no completion boundary: the owner reads
     // this turn's end from its report instead.
@@ -908,9 +878,13 @@ impl Turn<'_, '_> {
         // Opened under the session lock, after the sweep that cleared the
         // files no turn finished: this turn is followed from here.
         let mut live = match self.sink.incarnation {
-            Some(incarnation) => {
-                Live::create(&self.session.journal.dir, incarnation, self.sink.run).ok()
-            }
+            Some(incarnation) => Live::create(
+                &self.session.journal.dir,
+                incarnation,
+                self.sink.run,
+                self.sink.wake.clone(),
+            )
+            .ok(),
             None => None,
         };
         if let Some(live) = &mut live {
@@ -1170,7 +1144,7 @@ mod tests {
             .expect("the turn wrote a live file");
         let mut all = Vec::new();
         loop {
-            let batch = reader.read().unwrap().expect("no rewind to the log");
+            let batch = reader.read().unwrap();
             if batch.is_empty() {
                 return all;
             }
@@ -1183,7 +1157,7 @@ mod tests {
         let tmp = tempdir();
         let path = tmp.path().join("session");
         let dir = lh_host::file::Directory::create(&path).unwrap();
-        let live = Live::create(&dir, "aa", 1).unwrap();
+        let live = Live::create(&dir, "aa", 1, None).unwrap();
         let clock = Clock::test(None);
         let servers = Servers::new(clock.clone());
         let mut emit = |_: Event| Ok(());
@@ -1204,21 +1178,6 @@ mod tests {
                 removed: 2,
                 failure: Failure::default(),
             },
-            Event::Approval {
-                incarnation: "aa".into(),
-                run: 1,
-                id: 3,
-                tool_call_id: "c0".into(),
-                call: "pwd".into(),
-                why: "ask".into(),
-                child: Some("worker".into()),
-            },
-            Event::Resolved { id: 3 },
-            Event::Returned {
-                incarnation: "aa".into(),
-                sequence: 1,
-                text: "back".into(),
-            },
         ];
         {
             let mut sink = Sink {
@@ -1229,6 +1188,7 @@ mod tests {
                 emit: &mut emit,
                 live: Some(live),
                 incarnation: None,
+                wake: None,
                 run: 0,
                 approve: None,
                 servers: &servers,
@@ -1241,15 +1201,35 @@ mod tests {
             for event in &events {
                 sink.report(event.clone()).unwrap();
             }
-            // A warning is the one event with no line: it may echo the
-            // provider's words, which no file may hold.
-            sink.report(Event::Warning {
-                content: "provider: kept in memory".into(),
-            })
-            .unwrap();
+            // A warning may echo the provider's words, which no file may
+            // hold; approvals, answers and returned input reach views from
+            // the runtime alone. None of them writes a line.
+            let silent = [
+                Event::Approval {
+                    incarnation: "aa".into(),
+                    run: 1,
+                    id: 3,
+                    tool_call_id: "c0".into(),
+                    call: "pwd".into(),
+                    why: "ask".into(),
+                    child: Some("worker".into()),
+                },
+                Event::Resolved { id: 3 },
+                Event::Returned {
+                    incarnation: "aa".into(),
+                    sequence: 1,
+                    text: "back".into(),
+                },
+                Event::Warning {
+                    content: "provider: kept in memory".into(),
+                },
+            ];
+            for event in silent {
+                sink.report(event).unwrap();
+            }
         }
         let lines = live_lines(&path, "live-aa-1.jsonl");
-        assert_eq!(lines.len(), events.len(), "a warning writes no line");
+        assert_eq!(lines.len(), events.len(), "a silent event writes no line");
         // The `--json` line a reader writes from the file is the line the
         // daemon published, byte for byte: the inverse drops nothing a reader
         // needs and invents nothing the log never held. `Kind::Compacted` is
@@ -1261,7 +1241,7 @@ mod tests {
         };
         let mut from_file = Vec::new();
         for (live, event) in lines.iter().zip(&events) {
-            let read = super::event(&live.kind, "aa", 1).expect("a turn event");
+            let read = super::event(&live.kind).expect("a turn event");
             assert_eq!(
                 line(&read),
                 line(event),
@@ -1298,6 +1278,7 @@ mod tests {
                 emit: &mut emit,
                 live: None,
                 incarnation: Some("aa"),
+                wake: None,
                 run: 1,
                 approve: None,
                 servers: &servers,
@@ -1346,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_keeps_nothing_still_closes_and_holds_no_text() {
+    fn a_turn_that_keeps_nothing_leaves_no_live_file_and_no_text() {
         let tmp = tempdir();
         // Text arrives, then the stream ends without a finish: the reply
         // fails for good, and the log keeps none of it.
@@ -1373,6 +1354,7 @@ mod tests {
                 emit: &mut emit,
                 live: None,
                 incarnation: Some("aa"),
+                wake: None,
                 run: 1,
                 approve: None,
                 servers: &servers,
@@ -1386,23 +1368,12 @@ mod tests {
             &clock,
         );
         assert!(result.is_err());
-        let lines = live_lines(&path, "live-aa-1.jsonl");
-        // The turn began, so its failure is in the log too, and the live
-        // file says where that record ends.
-        assert!(matches!(
-            lines.last().unwrap().kind,
-            Kind::TurnEnd {
-                disposition: Disposition::Failed,
-                done_at: Some(_)
-            }
-        ));
-        assert!(
-            !lines
-                .iter()
-                .any(|line| matches!(line.kind, Kind::Delta { .. })),
-            "text the turn did not keep is not in its live file either: {:?}",
-            (lines.iter().map(|line| &line.kind).collect::<Vec<_>>())
-        );
+        // The turn began, so its failure is in the log; a reader that had
+        // the file open read it to its end, and once the turn ends the file
+        // keeps nothing of a reply the turn did not keep.
+        let log = std::fs::read(path.join(lh_host::session::LOG)).unwrap();
+        assert!(String::from_utf8_lossy(&log).contains("\"type\":\"done\""));
+        assert!(!path.join("live-aa-1.jsonl").exists());
     }
 
     /// One reply with the next `kind` sync of its session failing, and a
@@ -1452,6 +1423,7 @@ mod tests {
             emit: &mut emit,
             live: None,
             incarnation: None,
+            wake: None,
             run: 1,
             approve: None,
             servers: &servers,
@@ -1539,6 +1511,7 @@ mod tests {
             emit: &mut emit,
             live: None,
             incarnation: None,
+            wake: None,
             run: 1,
             approve: None,
             servers: &servers,
@@ -1608,6 +1581,7 @@ mod tests {
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 live: None,
                 incarnation: None,
+                wake: None,
                 run: 0,
                 emit: &mut emit,
                 approve: None,
@@ -1666,6 +1640,7 @@ mod tests {
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 live: None,
                 incarnation: None,
+                wake: None,
                 run: 0,
                 emit: &mut emit,
                 approve: None,
@@ -1919,6 +1894,7 @@ mod tests {
             spawn: host.spawn(),
             live: None,
             incarnation: None,
+            wake: None,
             run: 0,
             emit: &mut emit,
             approve: None,

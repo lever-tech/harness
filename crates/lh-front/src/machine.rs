@@ -892,6 +892,7 @@ mod tests {
             seen: 1,
             busy: true,
             cursor: lh_core::event::Cursor { log: 0, live: 0 },
+            head: Default::default(),
         }));
         view.apply(AuthorityEvent::Approval {
             incarnation: "inc-1".into(),
@@ -945,6 +946,7 @@ mod tests {
                 seen: 12,
                 busy: false,
                 cursor: Default::default(),
+                head: Default::default(),
             }),
         });
         view

@@ -1,11 +1,8 @@
 //! A terminal view of the private shared-session authority. Dropping this
 //! adapter detaches the view; only an explicit stop cancels accepted work.
+use super::input::{Input, Keys};
 #[cfg(test)]
-use super::input::Code;
-use super::{
-    input::{Input, Keys},
-    state::State,
-};
+use super::{input::Code, state::State};
 use crate::{
     runtime,
     turn::{Event, Task},
@@ -13,15 +10,18 @@ use crate::{
 use lh_core::authority::Question;
 use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
+use lh_core::usage::UsageTotal;
+use lh_front::state::Child;
 use lh_host::client::{Admit, Client, Stop};
+use lh_host::session::follow::{Follower, Item};
 use lh_host::{
     cancel::Flag,
     clock::{Clock, Wake},
     config::Config,
-    file, session,
+    session,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -32,6 +32,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The bytes of session text one batch of messages carries, about: the
+/// reader sends a batch at this size or at the end of a round, whichever
+/// comes first, and the channel holds `BATCHES` of them.
+const BATCH_BYTES: usize = 256 * 1024;
+const BATCHES: usize = 8;
+
 pub(super) enum Message {
     Event(Seen),
     Approval(Question),
@@ -41,7 +47,9 @@ pub(super) enum Message {
     Pending(Vec<runtime::Receipt>, u64),
     Observed(Option<u64>, u64),
     Finished(runtime::Failure),
-    Spending(session::spending::Snapshot),
+    /// The children's spending, and one row per child, read off the UI
+    /// thread.
+    Spending(UsageTotal, Vec<Child>),
     Warming(lh_core::warming::Status),
     /// Whether the session's log is faulted, when that changes.
     LogFailed(bool),
@@ -51,7 +59,9 @@ pub(super) enum Message {
 }
 pub(super) struct Worker {
     pub(super) started: Instant,
-    pub(super) receiver: Option<Receiver<Message>>,
+    pub(super) receiver: Option<Receiver<Vec<Message>>>,
+    /// The messages of a batch not taken yet.
+    inbox: VecDeque<Message>,
     client: Arc<Mutex<Client>>,
     running: Arc<AtomicU64>,
     observed: Option<u64>,
@@ -61,7 +71,6 @@ pub(super) struct Worker {
     seen: Arc<AtomicU64>,
     stop_reader: Arc<Flag>,
     thread: Option<JoinHandle<()>>,
-    held: Option<Message>,
     clock: Clock,
     /// The last ticket a finished round of the reader began after: each
     /// round posts all it found before it counts. A test asks for a ticket
@@ -78,7 +87,7 @@ pub(super) struct Worker {
 }
 impl Worker {
     /// A view of the session at `path`. Its reader waits on the runtime's
-    /// watch and pokes `wake` once it has posted what changed.
+    /// watch, reads what changed and pokes `wake` once it has posted it.
     pub(super) fn connect(
         cfg: &Config,
         path: &Path,
@@ -105,10 +114,9 @@ impl Worker {
         let admission = Arc::clone(&admitted);
         let seen = Arc::new(AtomicU64::new(seen.unwrap_or(0)));
         let stop_reader = Arc::new(Flag::new(false));
-        let (channel, receiver) = mpsc::sync_channel(8);
+        let (channel, receiver) = mpsc::sync_channel(BATCHES);
         let stop = Arc::clone(&stop_reader);
-        let accounting = path.to_owned();
-        let seen_path = path.to_owned();
+        let (session_path, sessions) = (path.to_owned(), sessions.to_owned());
         let start = seen.load(Ordering::Relaxed);
         #[cfg(test)]
         let (rounds, asked, watched) = (
@@ -125,17 +133,10 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("session-view".into())
             .spawn(move || {
-                let outbox = Outbox { channel, wake };
-                let mut spending = session::spending::Spending::new(&accounting);
-                // What the view was last told: only a change is news.
-                let mut spent = None;
-                // The session's two files, read here instead of through the
-                // ring: its log for what is durable, its live file for what a
-                // turn reports while it runs.
+                let mut outbox = Outbox::new(channel, wake);
                 // The foreground has already replayed what it shows; this
-                // reader needs the interval after it, so at zero it reads the
-                // header and goes on rather than asking for the whole log.
-                let mut files = Files::new(&seen_path, start);
+                // reader follows on from there.
+                let mut files = Files::new(&session_path, &sessions, start);
                 let mut since = 0;
                 while !stop.load(Ordering::Relaxed) {
                     #[cfg(test)]
@@ -151,7 +152,8 @@ impl Worker {
                     let (version, status) = match watch {
                         Ok(watched) => watched,
                         Err(error) => {
-                            let _ = post(&outbox, Message::Lost(error));
+                            outbox.post(Message::Lost(error));
+                            let _ = outbox.send();
                             break;
                         }
                     };
@@ -170,17 +172,11 @@ impl Worker {
                     // The children's spending changes with the session: each
                     // of their changes reaches this view's watch too.
                     let read = files
-                        .read(&outbox, &incarnation, status, before)
-                        .and_then(|()| {
-                            let snapshot = spending.update(&stop);
-                            if spent.as_ref() == Some(&snapshot) {
-                                return Ok(());
-                            }
-                            spent = Some(snapshot.clone());
-                            post(&outbox, Message::Spending(snapshot))
-                        });
+                        .read(&mut outbox, &incarnation, status, before, &stop)
+                        .and_then(|()| outbox.send());
                     if let Err(error) = read {
-                        let _ = post(&outbox, Message::Failed(error));
+                        outbox.post(Message::Failed(error));
+                        let _ = outbox.send();
                         break;
                     }
                     #[cfg(test)]
@@ -192,6 +188,7 @@ impl Worker {
         Ok(Self {
             started: clock.now(),
             receiver: Some(receiver),
+            inbox: VecDeque::new(),
             client,
             running,
             observed: (initial_run != 0).then_some(initial_run),
@@ -201,7 +198,6 @@ impl Worker {
             seen,
             stop_reader,
             thread: Some(thread),
-            held: None,
             clock,
             #[cfg(test)]
             rounds,
@@ -346,44 +342,28 @@ impl Worker {
         self.started = self.clock.now();
         Ok(())
     }
+    /// The next message the reader posted, if one waits.
     pub(super) fn next(&mut self) -> std::result::Result<Message, TryRecvError> {
-        match self.held.take() {
-            Some(message) => Ok(message),
-            None => self.receiver.as_ref().unwrap().try_recv(),
+        if self.inbox.is_empty() {
+            let batch = self.receiver.as_ref().unwrap().try_recv()?;
+            self.inbox.extend(batch);
         }
+        self.inbox.pop_front().ok_or(TryRecvError::Empty)
     }
-    /// The editor can delay its own display but not the runtime or another
-    /// view. A question is held until the terminal returns.
-    pub(super) fn idle(&mut self, state: &mut State) -> bool {
-        if self.held.is_some() {
-            return false;
+    /// Wait up to `wait` for the reader to post something; true when a
+    /// message waits, false when the reader is gone.
+    pub(super) fn wait(&mut self, wait: Duration) -> bool {
+        if !self.inbox.is_empty() {
+            return true;
         }
-        match self
-            .receiver
-            .as_ref()
-            .unwrap()
-            .recv_timeout(Duration::from_millis(16))
-        {
-            Ok(Message::Event(frame)) => {
-                if frame.after(self.seen()) {
-                    let record = matches!(frame.event, Event::Record(_));
-                    state.update(frame.event);
-                    if record {
-                        self.rendered(frame.log_end);
-                    }
-                }
+        match self.receiver.as_ref().unwrap().recv_timeout(wait) {
+            Ok(batch) => {
+                self.inbox.extend(batch);
+                true
             }
-            Ok(Message::Resolved(run, id)) => state.resolved(run, id, self.clock.now()),
-            Ok(Message::Warming(warming)) => state.warming = warming,
-            Ok(Message::LogFailed(failed)) => state.log_failed = failed,
-            Ok(message) => {
-                self.held = Some(message);
-                return false;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => false,
         }
-        true
     }
     /// One exact question, never a newer run or an automatically retried answer.
     pub(super) fn answer(&self, run: u64, id: u64, choice: Approval) -> Result<()> {
@@ -440,7 +420,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop_reader.store(true, Ordering::Relaxed);
-        self.held.take();
+        self.inbox.clear();
         // End the watch the reader waits on, even when the runtime cannot
         // be asked.
         (self.client.lock().unwrap_or_else(|e| e.into_inner())).close_watch();
@@ -461,29 +441,54 @@ fn discard(mut next: impl FnMut() -> Result<Option<Input>>) -> Result<bool> {
     }
     Ok(next()?.is_some())
 }
-/// The reader's end of the channel, and the view's wake pipe.
+/// The reader's end of the channel, the batch it fills, and the view's wake
+/// pipe.
 struct Outbox {
-    channel: SyncSender<Message>,
+    channel: SyncSender<Vec<Message>>,
     wake: Arc<Wake>,
+    batch: Vec<Message>,
+    bytes: usize,
 }
-/// A send that finds the channel full wakes the view first, so a view that
-/// sleeps until it is woken drains it.
-fn post(outbox: &Outbox, message: Message) -> Result<()> {
-    let message = match outbox.channel.try_send(message) {
-        Ok(()) => return Ok(()),
-        Err(TrySendError::Full(message)) => message,
-        Err(TrySendError::Disconnected(_)) => return Err(Error::new("OutputFailed")),
-    };
-    outbox.wake.poke();
-    (outbox.channel.send(message)).map_err(|_| Error::new("OutputFailed"))
-}
-/// The live file of the run this view saw running. Its lines reach the view
-/// before the log's records they follow, and its last line closes it: a turn
-/// writes `turn_end` before it publishes its result, so a view that finds the
-/// run over still reads the text it streamed.
-struct Live {
-    run: u64,
-    reader: session::live::Reader,
+impl Outbox {
+    fn new(channel: SyncSender<Vec<Message>>, wake: Arc<Wake>) -> Self {
+        Self {
+            channel,
+            wake,
+            batch: Vec::new(),
+            bytes: 0,
+        }
+    }
+    /// Add `message` to the batch.
+    fn post(&mut self, message: Message) {
+        self.batch.push(message);
+    }
+    /// Add `message`, about `bytes` of session text, and send the batch
+    /// once it holds `BATCH_BYTES`.
+    fn carry(&mut self, message: Message, bytes: usize) -> Result<()> {
+        self.post(message);
+        self.bytes = self.bytes.saturating_add(bytes);
+        match self.bytes >= BATCH_BYTES {
+            true => self.send(),
+            false => Ok(()),
+        }
+    }
+    /// Send the batch, if it holds anything. A send that finds the channel
+    /// full wakes the view first, so a view that sleeps until it is woken
+    /// drains it.
+    fn send(&mut self) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        self.bytes = 0;
+        let batch = std::mem::take(&mut self.batch);
+        let batch = match self.channel.try_send(batch) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(batch)) => batch,
+            Err(TrySendError::Disconnected(_)) => return Err(Error::new("OutputFailed")),
+        };
+        self.wake.poke();
+        (self.channel.send(batch)).map_err(|_| Error::new("OutputFailed"))
+    }
 }
 /// One thing the view shows: a record the log holds, or an event a turn wrote
 /// to its live file, each at the log length it stood at.
@@ -502,17 +507,17 @@ impl Seen {
         })
     }
 }
-/// The session's two files, read by the background thread: the log for what
-/// is durable, the live file for what a turn reports while it runs. What
-/// neither holds — the approvals, the prompts waiting, the warnings, the run
-/// itself — comes from the authority's `Status`, whole, every time.
+/// What the background thread reads: the session through its follower, and
+/// what no file holds — the approvals, the prompts waiting, the warnings,
+/// the run itself — from the authority's `Status`, whole, every time; and
+/// the children's spending and activity, from their logs.
 struct Files {
     path: PathBuf,
-    tail: session::follow::Tail,
-    live: Option<Live>,
-    /// The last run whose live file this reader read to its end: it is not
-    /// opened again, so its lines are not sent twice.
-    drained: Option<u64>,
+    sessions: PathBuf,
+    follower: Follower,
+    spending: session::spending::Spending,
+    /// The children as the view was last told: only a change is news.
+    spent: Option<(UsageTotal, Vec<Child>)>,
     questions: BTreeMap<(u64, u64), Question>,
     pending: Option<(Vec<runtime::Receipt>, u64)>,
     /// The last run whose end this view reported.
@@ -528,12 +533,13 @@ struct Files {
     joined: bool,
 }
 impl Files {
-    fn new(path: &Path, start: u64) -> Self {
+    fn new(path: &Path, sessions: &Path, start: u64) -> Self {
         Self {
             path: path.to_owned(),
-            tail: session::follow::Tail::scripted(path, start),
-            live: None,
-            drained: None,
+            sessions: sessions.to_owned(),
+            follower: Follower::new(path, start),
+            spending: session::spending::Spending::new(path),
+            spent: None,
             questions: BTreeMap::new(),
             pending: None,
             ended: None,
@@ -544,80 +550,127 @@ impl Files {
             joined: false,
         }
     }
-    /// Emit both files, then what no file holds.
+    /// Post what the files hold that the view has not seen, then what no
+    /// file holds, then the children.
     fn read(
         &mut self,
-        sender: &Outbox,
+        outbox: &mut Outbox,
         incarnation: &str,
         status: lh_host::client::Status,
         through: u64,
+        stop: &Flag,
     ) -> Result<()> {
-        let run = status.busy;
-        if let Some(current) = self.live.as_mut() {
-            // A run that is no longer the one working ended without being
-            // read to its last line here: drain it, then leave it for the new
-            // run's file.
-            let closed = stream(
-                sender,
-                &mut self.tail,
-                &self.path,
-                current,
-                incarnation,
-                &mut self.trouble,
-            )?;
-            if closed {
-                self.drained = Some(current.run);
-            }
-            if closed || Some(current.run) != run {
-                self.live = None;
-            }
-        }
-        if self.live.is_none() {
-            // A turn can start and end between two polls: the authority names
-            // the file whose lines the log does not hold, so open it once to
-            // read them before the result is published.
-            let wanted = (run.or_else(|| self.unreported(&status)))
-                .filter(|wanted| Some(*wanted) != self.drained);
-            if let Some(run) = wanted
-                // The session may not exist yet: an admitted turn creates it.
-                && let Some(dir) = file::missing(file::Directory::open(&self.path))?
-                && let Some(reader) =
-                    session::live::Reader::open(&dir, &lh_core::live::file_name(incarnation, run))?
-            {
-                self.live = Some(Live { run, reader });
-            }
-        }
-        if let Some(current) = self.live.as_mut()
-            && stream(
-                sender,
-                &mut self.tail,
-                &self.path,
-                current,
-                incarnation,
-                &mut self.trouble,
-            )?
-        {
-            self.drained = Some(current.run);
-            self.live = None;
-        }
-        // While a turn's live file is followed, the log is read as far as the
-        // authority had it when it answered: a line written since stands
-        // before the records appended after it, and is read first next time.
-        // Otherwise the log's own length is what it holds: `status.seen`
-        // lags behind a log this view wrote while idle.
-        let end = self.live.as_ref().and(status.seen);
-        records(sender, &mut self.tail, &self.path, end, &mut self.trouble)?;
-        self.publish(sender, status, through)
+        self.follow(outbox, incarnation, &status)?;
+        self.publish(outbox, status, through)?;
+        self.children(outbox, stop);
+        Ok(())
     }
-    /// A run the authority finished that this view has not reported: it can
-    /// start and end between two polls, and its lines are still in its file.
-    fn unreported(&self, status: &lh_host::client::Status) -> Option<u64> {
-        let failure = status.failure.as_ref()?;
-        (Some(failure.run) != self.ended).then_some(failure.run)
+    /// Every chunk the answer covers, in the follower's order.
+    fn follow(
+        &mut self,
+        outbox: &mut Outbox,
+        incarnation: &str,
+        status: &lh_host::client::Status,
+    ) -> Result<()> {
+        loop {
+            let before = self.follower.bytes();
+            let followed = match self.follower.read(incarnation, status) {
+                Ok(Some(followed)) => followed,
+                // The log no longer goes on from what was read: the view
+                // rereads it whole, and so does this reader.
+                Ok(None) => {
+                    let end = self.log_len();
+                    self.follower = Follower::new(&self.path, end);
+                    outbox.post(Message::Resync);
+                    return Ok(());
+                }
+                // A line this reader cannot pass, or a file it cannot open:
+                // the view rereads the log whole. One report for this
+                // length, so a log that stays damaged is not announced every
+                // tick.
+                Err(_) => {
+                    let end = self.log_len();
+                    if self.trouble != Some(end) {
+                        self.trouble = Some(end);
+                        outbox.post(Message::Resync);
+                    }
+                    return Ok(());
+                }
+            };
+            self.trouble = None;
+            let mut last = before;
+            for item in followed.items {
+                let (seen, bytes) = match item {
+                    Item::Record { end, record } => {
+                        let bytes = end.saturating_sub(last) as usize;
+                        last = end;
+                        let seen = Seen {
+                            log_end: Some(end),
+                            event: Event::Record(record),
+                        };
+                        (seen, bytes)
+                    }
+                    Item::Live { line, .. } => {
+                        let Some(event) = crate::turn::event(&line.kind) else {
+                            continue;
+                        };
+                        let bytes = match &line.kind {
+                            lh_core::live::Kind::Delta { content, .. } => content.len(),
+                            _ => 0,
+                        };
+                        let seen = Seen {
+                            log_end: Some(line.at),
+                            event,
+                        };
+                        (seen, bytes)
+                    }
+                };
+                outbox.carry(Message::Event(seen), bytes)?;
+            }
+            if !followed.more {
+                return Ok(());
+            }
+        }
+    }
+    fn log_len(&self) -> u64 {
+        std::fs::metadata(self.path.join(session::LOG)).map_or(0, |meta| meta.len())
+    }
+    /// The children's spending, and what each running child is doing: read
+    /// here, not on the UI thread.
+    fn children(&mut self, outbox: &mut Outbox, stop: &Flag) {
+        let snapshot = self.spending.update(stop);
+        let mut agents: Vec<_> = (snapshot.agents.into_iter())
+            .map(|agent| {
+                let id = session::id::argument(Some(&self.sessions), &agent.path);
+                let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
+                // A running child says what it is doing, as the turn's own
+                // rule names it; an idle one says nothing and keeps no row.
+                let (activity, since) = match agent.busy {
+                    true => session::list::working(&agent.path).ok().flatten(),
+                    false => None,
+                }
+                .map_or((None, None), |(activity, since)| {
+                    (Some(activity), since.map(lh_core::Moment::from_millis))
+                });
+                Child {
+                    id,
+                    name,
+                    busy: agent.busy,
+                    activity,
+                    since,
+                }
+            })
+            .collect();
+        agents.sort_by(|a, b| b.busy.cmp(&a.busy).then_with(|| a.name.cmp(&b.name)));
+        let spent = (snapshot.total, agents);
+        if self.spent.as_ref() != Some(&spent) {
+            self.spent = Some(spent.clone());
+            outbox.post(Message::Spending(spent.0, spent.1));
+        }
     }
     fn publish(
         &mut self,
-        sender: &Outbox,
+        outbox: &mut Outbox,
         status: lh_host::client::Status,
         through: u64,
     ) -> Result<()> {
@@ -625,39 +678,36 @@ impl Files {
         // same busy state again has nothing to apply.
         let current = (status.busy, through);
         if self.observed != Some(current) {
-            post(sender, Message::Observed(current.0, current.1))?;
+            outbox.post(Message::Observed(current.0, current.1));
             self.observed = Some(current);
         }
         let (resolved, added) = Question::replace(&mut self.questions, status.questions);
         for question in resolved {
-            post(sender, Message::Resolved(question.run, question.id))?;
+            outbox.post(Message::Resolved(question.run, question.id));
         }
         for id in added {
-            post(sender, Message::Approval(self.questions[&id].clone()))?;
+            outbox.post(Message::Approval(self.questions[&id].clone()));
         }
         if !status.returned.is_empty() {
-            post(sender, Message::Returned(status.returned))?;
+            outbox.post(Message::Returned(status.returned));
         }
         for (_, content) in status.warnings {
-            post(
-                sender,
-                Message::Event(Seen {
-                    log_end: None,
-                    event: Event::Warning { content },
-                }),
-            )?;
+            outbox.post(Message::Event(Seen {
+                log_end: None,
+                event: Event::Warning { content },
+            }));
         }
         let current = (status.queued, through);
         if self.pending.as_ref() != Some(&current) {
-            post(sender, Message::Pending(current.0.clone(), through))?;
+            outbox.post(Message::Pending(current.0.clone(), through));
             self.pending = Some(current);
         }
         if self.warming.as_ref() != Some(&status.warming) {
-            post(sender, Message::Warming(status.warming.clone()))?;
+            outbox.post(Message::Warming(status.warming.clone()));
             self.warming = Some(status.warming);
         }
         if self.log_failed != Some(status.log_failed) {
-            post(sender, Message::LogFailed(status.log_failed))?;
+            outbox.post(Message::LogFailed(status.log_failed));
             self.log_failed = Some(status.log_failed);
         }
         if !std::mem::replace(&mut self.joined, true) {
@@ -670,109 +720,10 @@ impl Files {
         if Some(failure.run) == self.ended || status.busy == Some(failure.run) {
             return Ok(());
         }
-        post(sender, Message::Finished(failure.clone()))?;
+        outbox.post(Message::Finished(failure.clone()));
         self.ended = Some(failure.run);
         Ok(())
     }
-}
-
-/// Emit one live file whole: each line at the log length it was written at,
-/// so the records it followed come first. True once the file says the turn
-/// ended or was cut under this reader: nothing more will be read from it.
-fn stream(
-    sender: &Outbox,
-    tail: &mut session::follow::Tail,
-    path: &Path,
-    live: &mut Live,
-    incarnation: &str,
-    trouble: &mut Option<u64>,
-) -> Result<bool> {
-    loop {
-        let Some(lines) = live.reader.read()? else {
-            // The turn dropped the text it had streamed: the file shrank
-            // under this reader, so what it held is gone.
-            live.reader.resync()?;
-            return Ok(true);
-        };
-        if lines.is_empty() {
-            return Ok(false);
-        }
-        for (_, line) in lines {
-            if line.run != live.run {
-                continue;
-            }
-            records(sender, tail, path, Some(line.at), trouble)?;
-            if let Some(event) = crate::turn::event(&line.kind, incarnation, live.run) {
-                post(
-                    sender,
-                    Message::Event(Seen {
-                        log_end: Some(line.at),
-                        event,
-                    }),
-                )?;
-            }
-            if line.kind.ends() {
-                return Ok(true);
-            }
-        }
-    }
-}
-
-/// Post the log's whole records since the last read.
-fn records(
-    sender: &Outbox,
-    tail: &mut session::follow::Tail,
-    path: &Path,
-    end: Option<u64>,
-    trouble: &mut Option<u64>,
-) -> Result<()> {
-    let read = match end {
-        // A live line stands at a known length: read exactly up to it, so the
-        // records it followed are shown before it and the rest after.
-        Some(end) if end > tail.bytes() => tail.read_through(end),
-        Some(_) => return Ok(()),
-        None => tail.read(),
-    };
-    let read = match read {
-        Ok(read) => read,
-        // A line this reader cannot pass, or a file it cannot open: the view
-        // rereads the log whole, and so does this reader. One report for this
-        // length, so a log that stays damaged is not announced every tick.
-        Err(_) => {
-            let end = std::fs::metadata(path.join("conversation.jsonl"))
-                .ok()
-                .map(|meta| meta.len());
-            if *trouble != Some(end.unwrap_or(0)) {
-                *trouble = Some(end.unwrap_or(0));
-                post(sender, Message::Resync)?;
-            }
-            return Ok(());
-        }
-    };
-    *trouble = None;
-    match read {
-        Some(appended) => {
-            for (end, record) in appended.records {
-                post(
-                    sender,
-                    Message::Event(Seen {
-                        log_end: Some(end),
-                        event: Event::Record(record),
-                    }),
-                )?;
-            }
-        }
-        None => {
-            // The log no longer goes on from what was read: the view rereads
-            // it whole, and so does this reader.
-            let end = std::fs::metadata(path.join("conversation.jsonl"))
-                .ok()
-                .map(|meta| meta.len());
-            *tail = session::follow::Tail::new(path, end.unwrap_or(0));
-            post(sender, Message::Resync)?;
-        }
-    }
-    Ok(())
 }
 
 /// Keep full local queue text only while the authority still holds its exact
@@ -795,10 +746,15 @@ fn pending(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn outbox() -> (Outbox, Receiver<Message>) {
+    use crate::runtime::testing::start;
+    /// An outbox, and what it sent, a message at a time.
+    fn outbox() -> (Outbox, Receiver<Vec<Message>>) {
         let (channel, receiver) = mpsc::sync_channel(8);
-        let wake = Wake::new().unwrap();
-        (Outbox { channel, wake }, receiver)
+        (Outbox::new(channel, Wake::new().unwrap()), receiver)
+    }
+    fn sent(sender: &mut Outbox, receiver: &Receiver<Vec<Message>>) -> Vec<Message> {
+        sender.send().unwrap();
+        receiver.try_iter().flatten().collect()
     }
     fn receipt(client: &str, id: u64) -> runtime::Receipt {
         runtime::Receipt {
@@ -825,10 +781,12 @@ mod tests {
     }
     #[test]
     fn idle_warming_status_changes_are_delivered_once_without_log_activity() {
-        let mut files = Files::new(Path::new("."), 10);
-        let (sender, receiver) = outbox();
-        files.publish(&sender, status(None, Vec::new()), 0).unwrap();
-        let _ = receiver.try_iter().collect::<Vec<_>>();
+        let mut files = Files::new(Path::new("."), Path::new("."), 10);
+        let (mut sender, receiver) = outbox();
+        files
+            .publish(&mut sender, status(None, Vec::new()), 0)
+            .unwrap();
+        sent(&mut sender, &receiver);
         let mut update = status(None, Vec::new());
         update.warming = lh_core::warming::Status {
             state: lh_core::warming::State::Refreshing,
@@ -836,17 +794,17 @@ mod tests {
             next_at_ms: None,
             decision: None,
         };
-        files.publish(&sender, update.clone(), 0).unwrap();
-        let messages: Vec<_> = receiver.try_iter().collect();
+        files.publish(&mut sender, update.clone(), 0).unwrap();
+        let messages = sent(&mut sender, &receiver);
         assert_eq!(messages.len(), 1);
         assert!(matches!(&messages[0], Message::Warming(warming) if warming == &update.warming));
-        files.publish(&sender, update, 0).unwrap();
-        assert_eq!(receiver.try_iter().count(), 0);
+        files.publish(&mut sender, update, 0).unwrap();
+        assert!(sent(&mut sender, &receiver).is_empty());
     }
 
     #[test]
     fn a_new_runs_observation_precedes_its_approval() {
-        let mut files = Files::new(Path::new("."), 10);
+        let mut files = Files::new(Path::new("."), Path::new("."), 10);
         let asked = Question {
             id: 1,
             run: 2,
@@ -856,11 +814,12 @@ mod tests {
             child: None,
             why: "ask".into(),
         };
-        let (sender, receiver) = outbox();
+        let (mut sender, receiver) = outbox();
         files
-            .publish(&sender, status(Some(2), vec![asked.clone()]), 0)
+            .publish(&mut sender, status(Some(2), vec![asked.clone()]), 0)
             .unwrap();
-        let mut messages = receiver.try_iter();
+        let messages = sent(&mut sender, &receiver);
+        let mut messages = messages.into_iter();
         assert!(matches!(
             messages.next(),
             Some(Message::Observed(Some(2), 0))
@@ -884,11 +843,11 @@ mod tests {
             super::super::state::Action::Answer { run: 2, id: 1, .. }
         ));
         files
-            .publish(&sender, status(Some(2), vec![asked]), 0)
+            .publish(&mut sender, status(Some(2), vec![asked]), 0)
             .unwrap();
         assert!(
-            !receiver
-                .try_iter()
+            !sent(&mut sender, &receiver)
+                .iter()
                 .any(|message| matches!(message, Message::Approval(_))),
             "a later snapshot must not resurrect the dismissed question"
         );
@@ -1078,7 +1037,7 @@ mod tests {
         let end = Instant::now() + HANG;
         let first_question = loop {
             while worker.next().is_ok() {} // receive without foreground application
-            let update = other.poll().unwrap();
+            let update = other.status(true).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 break question;
             }
@@ -1093,15 +1052,13 @@ mod tests {
         );
         loop {
             while worker.next().is_ok() {}
-            if other.poll().unwrap().busy.is_none() {
+            if other.status(true).unwrap().busy.is_none() {
                 break;
             }
             assert!(Instant::now() < end);
             thread::yield_now();
         }
-        let successor = other
-            .start(Task::Prompt("undisplayed successor".into()), None)
-            .unwrap();
+        let successor = start(&other, Task::Prompt("undisplayed successor".into()), None).unwrap();
         let mut named = None;
         loop {
             // Read, never apply: this test is about what transport progress
@@ -1113,7 +1070,7 @@ mod tests {
             }
             if named == Some(successor.run)
                 && other
-                    .poll()
+                    .status(true)
                     .unwrap()
                     .questions
                     .iter()
@@ -1145,7 +1102,7 @@ mod tests {
             !worker.stopped(),
             "a refused stale cancel is not cancellation of the new run"
         );
-        let still_running = other.poll().unwrap();
+        let still_running = other.status(true).unwrap();
         assert_eq!(still_running.busy, Some(successor.run));
         assert!(
             still_running
@@ -1161,7 +1118,7 @@ mod tests {
             "RuntimeChanged"
         );
         assert!(
-            other.poll().unwrap().pending.is_empty(),
+            other.status(true).unwrap().queued.is_empty(),
             "delayed input was not queued into the successor"
         );
         worker.cancelled.store(true, Ordering::Relaxed); // a preceding run's accepted cancel
@@ -1174,7 +1131,7 @@ mod tests {
         assert_eq!(worker.stop().unwrap(), Some(Stop::Stopped));
         loop {
             while worker.next().is_ok() {}
-            if other.poll().unwrap().busy.is_none() {
+            if other.status(true).unwrap().busy.is_none() {
                 break;
             }
             assert!(Instant::now() < end);
@@ -1242,14 +1199,16 @@ mod tests {
     }
     #[test]
     fn a_warning_reaches_the_view_once_and_a_note_is_the_live_files_work() {
-        let mut files = Files::new(Path::new("."), 10);
-        let (sender, receiver) = outbox();
+        let mut files = Files::new(Path::new("."), Path::new("."), 10);
+        let (mut sender, receiver) = outbox();
         let mut warned = status(None, Vec::new());
         warned.warnings = vec![(1, "old HTTP warning".into())];
-        files.publish(&sender, warned, 0).unwrap();
-        files.publish(&sender, status(None, Vec::new()), 0).unwrap();
-        let events: Vec<_> = receiver
-            .try_iter()
+        files.publish(&mut sender, warned, 0).unwrap();
+        files
+            .publish(&mut sender, status(None, Vec::new()), 0)
+            .unwrap();
+        let events: Vec<_> = sent(&mut sender, &receiver)
+            .into_iter()
             .filter_map(|message| match message {
                 Message::Event(line) => Some(line.event),
                 _ => None,

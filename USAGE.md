@@ -896,7 +896,13 @@ A session is a private directory, by default under
 `$XDG_STATE_HOME/lh/sessions/`, with an append-only log, `conversation.jsonl`,
 the calls' output files, and `live-INCARNATION-RUN.jsonl` for a turn that
 reports while it runs: its streamed text and its phase, which the log does not
-hold yet. The log is the record, and every view reads the same two files.
+hold yet. The live file only grows: text arrives in lines about 30 ms apart,
+a reply longer than 8 MiB in one model request stops streaming there with a
+note while the log still records it whole, and text a turn drops for a retry
+stays in the file, followed by a line saying so. A turn that fails or is
+stopped removes its live file as it ends. Questions, answers and returned prompts are
+never in it: a view hears them from the runtime. The log is the record, and
+every view reads the same two files, in one order.
 Each line is a JSON record, so `jq` reads it:
 
 ```sh

@@ -1517,7 +1517,7 @@ mod tests {
     }
     /// A live file whose turn never closed it.
     fn dead(path: &Path) -> String {
-        let live = Live::create(&Directory::open(path).unwrap(), "c3", 9).unwrap();
+        let live = Live::create(&Directory::open(path).unwrap(), "c3", 9, None).unwrap();
         live.name().to_owned()
     }
 

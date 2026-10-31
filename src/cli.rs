@@ -671,8 +671,8 @@ fn turn_once(
     }
     Ok(completed)
 }
-/// Durable records use their exact published interval, not lossy replay.
-/// Only transient events from this admission's run are replayed. A closed
+/// Durable records use their exact published interval, and the run's live
+/// lines come between them in log order: one follower reads both. A closed
 /// output detaches; an explicit INT/TERM requests this exact run's cancel.
 fn follow_scripted(
     client: &lh_host::client::Client,
@@ -680,18 +680,17 @@ fn follow_scripted(
     admission: &lh_host::client::Admission,
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<(crate::runtime::Failure, Option<u64>)> {
-    let mut tail = session::follow::Tail::scripted(path, admission.log_end.unwrap_or(0));
-    let mut bootstrap = admission.log_end.unwrap_or(0) == 0;
+    let log_end = admission.log_end.unwrap_or(0);
     let run = admission.receipt.run;
+    let mut follower = session::follow::Follower::new(path, log_end).only(run);
+    // Session::start stores its initial frame without emitting it: the
+    // public stream skips it, and shows later frame changes.
+    let mut bootstrap = log_end == 0;
     let clock = Clock::default();
     let mut stopping = None;
     let mut own_returned = None;
-    // Lines the answer's log length did not cover yet, in file order.
-    let mut held = std::collections::VecDeque::new();
-    // The run's live file is named for the authority that writes it, which is
-    // the one this connection greeted.
-    let live_name = lh_core::live::file_name(&client.incarnation, run);
-    let mut live = None;
+    // Once the run is over, how long its last lines may take to be covered.
+    let mut closing = None;
     let _nudge = Nudge::start(client)?;
     // The session's version this caller has read through.
     let mut since = 0;
@@ -713,12 +712,38 @@ fn follow_scripted(
         // the session changes.
         let status;
         (since, status) = client.watch(since, false)?;
-        for (_, content) in status.warnings {
-            emit(Event::Warning { content })?;
+        for (_, content) in &status.warnings {
+            emit(Event::Warning {
+                content: content.clone(),
+            })?;
         }
         for returned in &status.returned {
             if returned.receipt == admission.receipt {
                 own_returned = Some(returned.sequence);
+            }
+        }
+        // All this answer covers, in log order.
+        loop {
+            let followed = follower
+                .read(&client.incarnation, &status)?
+                .ok_or(Error::new("SessionChanged"))?;
+            for item in followed.items {
+                match item {
+                    session::follow::Item::Record { record, .. } => {
+                        if std::mem::take(&mut bootstrap) && matches!(record, Record::Frame(_)) {
+                            continue;
+                        }
+                        emit(Event::Record(record))?;
+                    }
+                    session::follow::Item::Live { line, .. } => {
+                        if let Some(event) = crate::turn::event(&line.kind) {
+                            emit(event)?;
+                        }
+                    }
+                }
+            }
+            if !followed.more {
+                break;
             }
         }
         // This connection's own run end: no later run of another view hides it.
@@ -726,50 +751,22 @@ fn follow_scripted(
             .ended
             .clone()
             .filter(|failure| failure.run == run && status.busy != Some(run));
-        // What a turn reports comes from its live file, at the log length each
-        // line stood at, so the durable records it followed come first. Only
-        // what this answer covers is read: a line beyond it waits for the log
-        // length that makes every warning before it visible.
-        let end = status.seen.unwrap_or_else(|| tail.bytes());
-        let closed = scripted_live(
-            &mut live,
-            path,
-            &live_name,
-            &mut tail,
-            &mut bootstrap,
-            Some(end),
-            &mut held,
-            &client.incarnation,
-            run,
-            emit,
-        )?;
         if let Some(finished) = finished {
-            // The turn writes `turn_end` before it is published: read to the
-            // end, taking a length that covers the line still waiting.
-            flush_scripted(
-                client,
-                path,
-                &live_name,
-                &mut live,
-                &mut tail,
-                &mut bootstrap,
-                &mut held,
-                &client.incarnation,
-                run,
-                &clock,
-                &mut since,
-                emit,
-            )?;
-            return Ok((finished, own_returned));
+            // The turn writes `turn_end` before it is published; the log
+            // length that covers it may be one answer behind.
+            if follower.ended() == Some(run) {
+                return Ok((finished, own_returned));
+            }
+            let end = *closing.get_or_insert(clock.now() + Duration::from_secs(5));
+            if clock.now() >= end {
+                return Err(Error::new("RuntimeResultLost"));
+            }
+            continue;
         }
-        let _ = closed;
         if status.busy != Some(run) {
             // The authority no longer runs this turn and does not name its
             // end: this process never saw it finish.
             return Err(Error::new("RuntimeResultLost"));
-        }
-        if let Some(end) = status.seen {
-            scripted_records(&mut tail, end, &mut bootstrap, emit)?;
         }
     })();
     if result.is_err() && cancel::requested() {
@@ -804,116 +801,6 @@ fn failure_done(failure: &crate::runtime::Failure) -> Option<Record> {
             at_ms: None,
         })
     })
-}
-/// Emit the live file's lines in log order: the durable records up to each
-/// line's `at`, then the line itself. A line past `cutoff` waits, unread this
-/// round, for the log length that covers it: a warning raised before that
-/// length reaches the stream before it, so the two sources stay in order.
-/// Returns true when the file says the turn ended.
-#[allow(clippy::too_many_arguments)]
-fn scripted_live(
-    live: &mut Option<session::live::Reader>,
-    path: &Path,
-    name: &str,
-    tail: &mut session::follow::Tail,
-    bootstrap: &mut bool,
-    cutoff: Option<u64>,
-    held: &mut std::collections::VecDeque<session::live::Line>,
-    incarnation: &str,
-    run: u64,
-    emit: &mut dyn FnMut(Event) -> Result<()>,
-) -> Result<bool> {
-    if live.is_none() {
-        // No session directory yet: a turn that never began has nothing to
-        // follow, and that is not a failure.
-        let Some(dir) = file::missing(file::Directory::open(path))? else {
-            return Ok(false);
-        };
-        *live = session::live::Reader::open(&dir, name)?;
-    }
-    let Some(reader) = live.as_mut() else {
-        return Ok(false);
-    };
-    let Some(lines) = reader.read()? else {
-        // The turn dropped the text it had streamed: the file shrank under
-        // this reader, so what it held is gone.
-        reader.resync()?;
-        return Ok(true);
-    };
-    held.extend(lines.into_iter().map(|(_, line)| line));
-    let mut closed = false;
-    while let Some(line) = held.front() {
-        if cutoff.is_some_and(|cutoff| line.at > cutoff) {
-            break;
-        }
-        let line = held.pop_front().expect("a line waits");
-        if line.run != run {
-            continue;
-        }
-        if line.at > tail.bytes() {
-            scripted_records(tail, line.at, bootstrap, emit)?;
-        }
-        if let Some(event) = crate::turn::event(&line.kind, incarnation, run) {
-            emit(event)?;
-        }
-        if line.kind.ends() {
-            closed = true;
-            break;
-        }
-    }
-    Ok(closed)
-}
-/// Emit the turn's last lines. The log length that covers a line may be one
-/// poll behind the file, and each poll carries the warnings raised at it, so
-/// the reader keeps asking until nothing waits.
-#[allow(clippy::too_many_arguments)]
-fn flush_scripted(
-    client: &lh_host::client::Client,
-    path: &Path,
-    name: &str,
-    live: &mut Option<session::live::Reader>,
-    tail: &mut session::follow::Tail,
-    bootstrap: &mut bool,
-    held: &mut std::collections::VecDeque<session::live::Line>,
-    incarnation: &str,
-    run: u64,
-    clock: &Clock,
-    since: &mut u64,
-    emit: &mut dyn FnMut(Event) -> Result<()>,
-) -> Result<()> {
-    let end = clock.now() + Duration::from_secs(5);
-    // What stands now first; then each change, until nothing waits.
-    let mut status = client.status(false)?;
-    loop {
-        for (_, content) in std::mem::take(&mut status.warnings) {
-            emit(Event::Warning { content })?;
-        }
-        let cutoff = status.seen.unwrap_or_else(|| tail.bytes());
-        scripted_live(
-            live,
-            path,
-            name,
-            tail,
-            bootstrap,
-            Some(cutoff),
-            held,
-            incarnation,
-            run,
-            emit,
-        )?;
-        if held.is_empty() {
-            // The durable records the waiting lines put in order, and the
-            // turn's own `Done`, which no live line need have followed.
-            if let Some(end) = status.seen {
-                scripted_records(tail, end, bootstrap, emit)?;
-            }
-            return Ok(());
-        }
-        if clock.now() >= end {
-            return Err(Error::new("RuntimeResultLost"));
-        }
-        (*since, status) = client.watch(*since, false)?;
-    }
 }
 /// While a one-shot caller follows its run, a caught signal answers its
 /// watch at once, and again each second while the stop takes effect, so the
@@ -957,35 +844,6 @@ impl Drop for Nudge {
             let _ = thread.join();
         }
     }
-}
-fn scripted_records(
-    tail: &mut session::follow::Tail,
-    end: u64,
-    bootstrap: &mut bool,
-    emit: &mut dyn FnMut(Event) -> Result<()>,
-) -> Result<()> {
-    while tail.bytes() < end {
-        let before = tail.bytes();
-        let records = tail
-            .read_through(end)?
-            .ok_or(Error::new("SessionChanged"))?;
-        for (_, record) in records.records {
-            if *bootstrap {
-                *bootstrap = false;
-                // Session::start stores its initial frame without emitting
-                // it. Keep the public JSON stream byte-compatible with that
-                // contract; later recorded frame changes remain visible.
-                if matches!(record, Record::Frame(_)) {
-                    continue;
-                }
-            }
-            emit(Event::Record(record))?;
-        }
-        if tail.bytes() == before {
-            return Err(Error::new("SessionChanged"));
-        }
-    }
-    Ok(())
 }
 /// The configuration for a turn in `session`, with the invocation's profile,
 /// model, and effort. A new session takes the strict selection: scripts need

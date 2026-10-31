@@ -535,6 +535,7 @@ fn command_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::testing::{aimed, prompt, scripted};
     use lh_core::error::Fact;
     use lh_core::{policy::Approval, record::Outcome};
     use lh_host::client::Client;
@@ -682,17 +683,17 @@ mod tests {
             crate::runtime::START,
         )
         .unwrap();
-        client.submit("initial", Some(0)).unwrap();
+        prompt(&client, "initial", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
         loop {
-            if !client.poll().unwrap().questions.is_empty() {
+            if !client.status(true).unwrap().questions.is_empty() {
                 break;
             }
             assert!(clock.now() < end, "approval was not published");
             thread::yield_now();
         }
-        client.submit("queued\nnever executed", None).unwrap();
+        prompt(&client, "queued\nnever executed", None).unwrap();
         // A private flag avoids changing the unit suite's process-wide signal
         // handlers. Production passes the flag installed by cancel::Signals.
         interrupted.store(true, Ordering::Release);
@@ -1007,7 +1008,7 @@ mod tests {
                 crate::runtime::START,
             )
             .unwrap();
-            assert!(client.poll().unwrap().busy.is_none());
+            assert!(client.status(true).unwrap().busy.is_none());
             drop(client);
             let guard_clock = Clock::default();
             let end = guard_clock.now() + HANG;
@@ -1198,8 +1199,8 @@ mod tests {
         assert_eq!(first.session, path);
         assert_eq!(second.session, path);
         assert_eq!(first.incarnation, second.incarnation);
-        assert!(first.poll().unwrap().busy.is_none());
-        assert!(second.poll().unwrap().busy.is_none());
+        assert!(first.status(true).unwrap().busy.is_none());
+        assert!(second.status(true).unwrap().busy.is_none());
         assert!(
             !path.exists(),
             "idle attachment must not create the session"
@@ -1296,7 +1297,7 @@ mod tests {
             )
             .unwrap();
             assert!(!client.send_now(0).unwrap());
-            let first = client.submit("initial", Some(0)).unwrap();
+            let first = prompt(&client, "initial", Some(0)).unwrap();
             assert_eq!(arrival.recv_timeout(HANG).unwrap(), 0);
             assert!(
                 !client.send_now(first.run).unwrap(),
@@ -1306,7 +1307,7 @@ mod tests {
                 let clock = Clock::default();
                 let end = clock.now() + HANG;
                 loop {
-                    if !client.poll().unwrap().questions.is_empty() {
+                    if !client.status(true).unwrap().questions.is_empty() {
                         break;
                     }
                     assert!(clock.now() < end, "approval was not published");
@@ -1315,8 +1316,8 @@ mod tests {
             }
             cfg.profile.model = "next-idle-only".into();
             client.configure(&cfg).unwrap();
-            let one = client.submit("queued one\nfull text", None).unwrap();
-            let two = client.submit("queued two", None).unwrap();
+            let one = prompt(&client, "queued one\nfull text", None).unwrap();
+            let two = prompt(&client, "queued two", None).unwrap();
             assert!(one.queued && two.queued);
             assert!(!client.send_now(first.run + 1).unwrap());
             // Accepted follow-up work must not reload the mutable config or use
@@ -1324,7 +1325,7 @@ mod tests {
             fs::write(config_path, b"invalid configuration").unwrap();
             assert!(client.send_now(first.run).unwrap());
             assert_eq!(arrival.recv_timeout(HANG).unwrap(), 1);
-            let restarted = client.poll().unwrap();
+            let restarted = client.status(true).unwrap();
             let next = restarted
                 .busy
                 .expect("follow-up is waiting for its response");
@@ -1335,12 +1336,13 @@ mod tests {
                 "stop must resolve pending approvals"
             );
             assert!(
-                restarted.pending.is_empty(),
+                restarted.queued.is_empty(),
                 "all queued input enters the next request"
             );
-            assert_eq!(restarted.finished.len(), 1);
-            assert_eq!(restarted.finished[0].error.as_deref(), Some("Cancelled"));
-            assert!(restarted.finished[0].recorded);
+            let cancelled = restarted.failure.as_ref().expect("the stopped run ended");
+            assert_eq!(cancelled.run, first.run);
+            assert_eq!(cancelled.error.as_deref(), Some("Cancelled"));
+            assert!(cancelled.recorded);
             assert!(
                 !client.send_now(first.run).unwrap(),
                 "stale force-send cannot retarget"
@@ -1354,14 +1356,14 @@ mod tests {
             let clock = Clock::default();
             let end = clock.now() + HANG;
             loop {
-                let update = client.poll().unwrap();
+                let update = client.status(true).unwrap();
                 if update.busy.is_none() {
-                    // The preceding poll already advanced past the cancelled
-                    // run; only the fresh completion is delivered here.
-                    assert_eq!(update.finished.len(), 1);
-                    assert_eq!(update.finished[0].run, next);
-                    assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
-                    assert!(update.finished[0].recorded);
+                    // The status names the last run that ended: the
+                    // follow-up, not the cancelled one before it.
+                    let finished = update.failure.as_ref().expect("the follow-up ended");
+                    assert_eq!(finished.run, next);
+                    assert_eq!(finished.outcome, Some(Outcome::Completed));
+                    assert!(finished.recorded);
                     assert!(update.returned.is_empty());
                     break;
                 }
@@ -1434,11 +1436,11 @@ mod tests {
             crate::runtime::START,
         )
         .unwrap();
-        let receipt = view.submit("initial", Some(0)).unwrap();
+        let receipt = prompt(&view, "initial", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
         let question = loop {
-            let update = view.poll().unwrap();
+            let update = view.status(true).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 break question;
             }
@@ -1503,11 +1505,11 @@ mod tests {
             crate::runtime::START,
         )
         .unwrap();
-        let receipt = first.submit("initial", Some(0)).unwrap();
+        let receipt = prompt(&first, "initial", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
         let question = loop {
-            let update = first.poll().unwrap();
+            let update = first.status(true).unwrap();
             if let Some(question) = update.questions.into_iter().next() {
                 break question;
             }
@@ -1532,13 +1534,13 @@ mod tests {
         )]));
         second.configure(&cfg).unwrap();
         assert_ne!(second.launch().variables, old_launch.variables);
-        let queued = second.submit("queued\nfull multiline input", None).unwrap();
+        let queued = prompt(&second, "queued\nfull multiline input", None).unwrap();
         assert!(queued.queued);
         assert_eq!(queued.run, receipt.run);
         assert_ne!(queued.client, receipt.client);
         drop(first);
         assert_eq!(
-            second.poll().unwrap().questions.len(),
+            second.status(true).unwrap().questions.len(),
             1,
             "disconnect must retain runtime's reply sender"
         );
@@ -1562,8 +1564,8 @@ mod tests {
                 .unwrap()
         );
         loop {
-            let update = second.poll().unwrap();
-            if let Some(finished) = update.finished.first() {
+            let update = second.status(true).unwrap();
+            if let Some(finished) = (update.failure.as_ref()).filter(|end| end.run == receipt.run) {
                 assert_eq!(finished.outcome, Some(Outcome::Completed));
                 assert!(finished.error.is_none());
                 assert!(update.returned.is_empty());
@@ -1654,11 +1656,16 @@ mod tests {
         let end = clock.now() + HANG;
         let (mut seen, mut old_run) = (Some(0), None);
         for index in 0..2 {
-            let accepted = first
-                .submit_target(&format!("initial-{index}"), seen, &incarnation, None)
-                .unwrap();
+            let accepted = aimed(
+                &first,
+                &format!("initial-{index}"),
+                seen,
+                &incarnation,
+                None,
+            )
+            .unwrap();
             let asked = loop {
-                let update = first.poll().unwrap();
+                let update = first.status(true).unwrap();
                 if let Some(asked) = update.questions.into_iter().next() {
                     assert_eq!(asked.run, accepted.run);
                     assert_eq!(asked.tool_call_id, format!("asked-{index}"));
@@ -1668,28 +1675,27 @@ mod tests {
                     update.busy,
                     Some(accepted.run),
                     "target run ended before asking: {:?}",
-                    update.finished
+                    update.failure
                 );
                 assert!(clock.now() < end, "target run did not ask");
                 thread::yield_now();
             };
-            second.poll().unwrap(); // refreshes the Client cache, not the caller's target
+            second.status(true).unwrap(); // refreshes the Client cache, not the caller's target
             assert_eq!(second.current_run(), Some(accepted.run));
             assert_eq!(
-                second
-                    .submit_target(
-                        "wrong incarnation",
-                        None,
-                        "superseded-incarnation",
-                        Some(accepted.run)
-                    )
-                    .unwrap_err()
-                    .name(),
+                aimed(
+                    &second,
+                    "wrong incarnation",
+                    None,
+                    "superseded-incarnation",
+                    Some(accepted.run)
+                )
+                .unwrap_err()
+                .name(),
                 "RuntimeIncarnation"
             );
             assert_eq!(
-                second
-                    .submit_target("delayed idle", seen, &incarnation, observed_idle)
+                aimed(&second, "delayed idle", seen, &incarnation, observed_idle)
                     .unwrap_err()
                     .name(),
                 "RuntimeChanged"
@@ -1697,42 +1703,46 @@ mod tests {
             if let Some(old) = old_run {
                 assert_ne!(old, accepted.run);
                 assert_eq!(
-                    second
-                        .submit_target("delayed old run", None, &incarnation, Some(old))
+                    aimed(&second, "delayed old run", None, &incarnation, Some(old))
                         .unwrap_err()
                         .name(),
                     "RuntimeChanged"
                 );
             }
-            let queued = second
-                .submit_target(
-                    &format!("queued-{index}"),
-                    None,
-                    &incarnation,
-                    Some(accepted.run),
-                )
-                .unwrap();
+            let queued = aimed(
+                &second,
+                &format!("queued-{index}"),
+                None,
+                &incarnation,
+                Some(accepted.run),
+            )
+            .unwrap();
             assert!(queued.queued);
             assert_eq!(queued.run, accepted.run);
-            assert_eq!(second.poll().unwrap().pending, [queued]);
+            assert_eq!(second.status(true).unwrap().queued, [queued]);
             assert!(first.answer(asked.run, asked.id, Approval::Deny).unwrap());
             let finished = loop {
-                let update = second.poll().unwrap();
+                let update = second.status(true).unwrap();
                 if update.busy.is_none() {
                     break update;
                 }
                 assert!(clock.now() < end, "target run did not finish");
                 thread::yield_now();
             };
-            assert!(finished.pending.is_empty());
+            assert!(finished.queued.is_empty());
             assert_eq!(
-                second
-                    .submit_target("finished target", None, &incarnation, Some(accepted.run))
-                    .unwrap_err()
-                    .name(),
+                aimed(
+                    &second,
+                    "finished target",
+                    None,
+                    &incarnation,
+                    Some(accepted.run)
+                )
+                .unwrap_err()
+                .name(),
                 "RuntimeChanged"
             );
-            seen = finished.log_end;
+            seen = finished.seen;
             old_run = Some(accepted.run);
         }
         drop(first);
@@ -1805,67 +1815,67 @@ mod tests {
             crate::runtime::START,
         )
         .unwrap();
-        let previous = watcher.submit("previous run", Some(0)).unwrap();
+        let previous = prompt(&watcher, "previous run", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
         let before = loop {
-            let update = watcher.poll().unwrap();
+            let update = watcher.status(true).unwrap();
             if update.busy.is_none() {
-                assert_eq!(update.finished[0].run, previous.run);
-                break update.log_end;
+                assert_eq!(update.ended.unwrap().run, previous.run);
+                break update.seen;
             }
             assert!(clock.now() < end, "previous run did not finish");
             thread::yield_now();
         };
-        let admission = script
-            .start_scripted(
-                crate::turn::Task::Prompt("scripted root".into()),
-                before,
-                Some("admitted name"),
-            )
-            .unwrap();
+        let admission = scripted(
+            &script,
+            crate::turn::Task::Prompt("scripted root".into()),
+            before,
+            Some("admitted name"),
+        )
+        .unwrap();
         assert_eq!(admission.log_end, before);
         assert!(!admission.receipt.queued);
         assert_ne!(admission.receipt.run, previous.run);
         assert_eq!(arrival.recv_timeout(HANG).unwrap(), 1);
         assert_eq!(
-            script
-                .start_scripted(
-                    crate::turn::Task::Prompt("must not queue".into()),
-                    None,
-                    Some("refused name"),
-                )
-                .unwrap_err()
-                .name(),
+            scripted(
+                &script,
+                crate::turn::Task::Prompt("must not queue".into()),
+                None,
+                Some("refused name"),
+            )
+            .unwrap_err()
+            .name(),
             "SessionBusy"
         );
-        assert!(!script.claims());
         assert_eq!(
-            watcher
-                .submit("stale idle input", before)
+            prompt(&watcher, "stale idle input", before)
                 .unwrap_err()
                 .name(),
             "RuntimeChanged"
         );
-        let observed = watcher.poll().unwrap();
+        let observed = watcher.status(true).unwrap();
         assert_eq!(observed.busy, Some(admission.receipt.run));
         assert!(
-            observed.pending.is_empty(),
+            observed.queued.is_empty(),
             "refusals must not enqueue input"
         );
-        let initial = script.poll().unwrap();
+        let initial = script.status(true).unwrap();
         assert!(
-            initial.finished.is_empty(),
+            initial.ended.is_none()
+                && initial
+                    .failure
+                    .is_none_or(|end| end.run != previous.run + 1),
             "old completions must be fenced out"
         );
         release.send(()).unwrap();
         let (own, own_end) = loop {
-            let mut update = script.poll().unwrap();
+            let update = script.status(true).unwrap();
             assert!(update.questions.is_empty());
             assert!(update.returned.is_empty());
-            if !update.finished.is_empty() {
-                assert_eq!(update.finished.len(), 1);
-                break (update.finished.remove(0), update.log_end);
+            if let Some(ended) = update.ended {
+                break (ended, update.seen);
             }
             assert!(clock.now() < end, "scripted root did not finish");
             thread::yield_now();
@@ -1889,23 +1899,26 @@ mod tests {
             history.settings.unwrap().name.as_deref(),
             Some("admitted name")
         );
-        let cancelled = script
-            .start_scripted(
-                crate::turn::Task::Prompt("cancelled scripted root".into()),
-                own_end,
-                None,
-            )
-            .unwrap();
+        let cancelled = scripted(
+            &script,
+            crate::turn::Task::Prompt("cancelled scripted root".into()),
+            own_end,
+            None,
+        )
+        .unwrap();
         assert_eq!(arrival.recv_timeout(HANG).unwrap(), 2);
-        assert_eq!(watcher.poll().unwrap().busy, Some(cancelled.receipt.run));
+        assert_eq!(
+            watcher.status(true).unwrap().busy,
+            Some(cancelled.receipt.run)
+        );
         assert_eq!(
             watcher.stop(cancelled.receipt.run).unwrap(),
             lh_host::client::Stop::Stopped
         );
         release.send(()).unwrap();
         loop {
-            let update = script.poll().unwrap();
-            if let Some(finished) = update.finished.first() {
+            let update = script.status(true).unwrap();
+            if let Some(finished) = (update.ended.as_ref()).filter(|end| end.run != own.run) {
                 assert_eq!(finished.run, cancelled.receipt.run);
                 assert_eq!(finished.error.as_deref(), Some("Cancelled"));
                 break;
@@ -1955,20 +1968,21 @@ mod tests {
             // A held writer refuses before header, prompt, or Done writes.
             let (writer, _) = lh_host::session::Session::open(&path).unwrap();
             let text = "receive only\nwhole recovered text\n";
-            let receipt = first.submit(text, Some(0)).unwrap();
+            let receipt = prompt(&first, text, Some(0)).unwrap();
             let clock = Clock::default();
             let end = clock.now() + HANG;
             let offered = loop {
-                let update = first.poll().unwrap();
+                let update = first.status(true).unwrap();
                 if update.busy.is_none() {
                     break update;
                 }
                 assert!(clock.now() < end, "refused turn did not finish");
                 thread::yield_now();
             };
-            assert_eq!(offered.finished.len(), 1);
-            assert!(!offered.finished[0].recorded);
-            assert_eq!(offered.finished[0].error.as_deref(), Some("SessionBusy"));
+            let refused = offered.ended.as_ref().expect("the refused run ended");
+            assert_eq!(refused.run, receipt.run);
+            assert!(!refused.recorded);
+            assert_eq!(refused.error.as_deref(), Some("SessionBusy"));
             assert_eq!(offered.returned.len(), 1);
             assert_eq!(offered.returned[0].receipt, receipt);
             assert_eq!(offered.returned[0].text, text);
@@ -1978,10 +1992,9 @@ mod tests {
                     .is_empty()
             );
             assert!(
-                first.poll().unwrap().returned.is_empty(),
+                first.status(true).unwrap().returned.is_empty(),
                 "offers are locally deduplicated"
             );
-            assert_eq!(first.returned(), 0, "receive is not application");
             assert_eq!(
                 first
                     .acknowledge(offered.returned[0].sequence + 1)
@@ -2001,26 +2014,23 @@ mod tests {
             .unwrap();
             // The unacknowledged holder must not block independent work that
             // fits alongside its still-reserved full recovery text.
-            second
-                .start_scripted(
-                    crate::turn::Task::Prompt("independent".into()),
-                    Some(0),
-                    None,
-                )
-                .unwrap();
-            assert!(!second.claims());
+            scripted(
+                &second,
+                crate::turn::Task::Prompt("independent".into()),
+                Some(0),
+                None,
+            )
+            .unwrap();
             loop {
-                let update = second.poll().unwrap();
+                let update = second.status(true).unwrap();
                 assert!(
                     update.returned.is_empty(),
                     "attached origin retains recovery rights"
                 );
                 if update.busy.is_none() {
-                    assert!(update.finished.last().unwrap().recorded);
-                    assert_eq!(
-                        update.finished.last().unwrap().outcome,
-                        Some(Outcome::Completed)
-                    );
+                    let ended = update.ended.expect("its own run ended");
+                    assert!(ended.recorded);
+                    assert_eq!(ended.outcome, Some(Outcome::Completed));
                     break;
                 }
                 assert!(clock.now() < end, "independent work did not finish");
@@ -2039,10 +2049,10 @@ mod tests {
             .unwrap();
             let recovered = loop {
                 assert!(
-                    second.poll().unwrap().returned.is_empty(),
+                    second.status(true).unwrap().returned.is_empty(),
                     "scripted polling must leave orphaned input to ordinary views"
                 );
-                let update = receiver.poll().unwrap();
+                let update = receiver.status(true).unwrap();
                 if !update.returned.is_empty() {
                     break update;
                 }
@@ -2056,28 +2066,26 @@ mod tests {
             // Represent actual UI apply/browser write, not a background poll.
             receiver.acknowledge(through).unwrap();
             receiver.acknowledge(through).unwrap(); // frees once
-            assert_eq!(receiver.returned(), through);
             let accepted = if targeted {
-                receiver.submit_target(
+                aimed(
+                    &receiver,
                     "after actual delivery",
-                    recovered.log_end,
+                    recovered.seen,
                     &receiver.incarnation,
                     None,
                 )
             } else {
-                receiver.submit("after actual delivery", recovered.log_end)
+                prompt(&receiver, "after actual delivery", recovered.seen)
             }
             .unwrap(); // no intervening acknowledgment poll
             assert!(!accepted.queued);
             loop {
-                let update = receiver.poll().unwrap();
+                let update = receiver.status(true).unwrap();
                 assert!(update.returned.is_empty());
                 if update.busy.is_none() {
-                    assert!(update.finished.last().unwrap().recorded);
-                    assert_eq!(
-                        update.finished.last().unwrap().outcome,
-                        Some(Outcome::Completed)
-                    );
+                    let ended = update.ended.expect("its own run ended");
+                    assert!(ended.recorded);
+                    assert_eq!(ended.outcome, Some(Outcome::Completed));
                     break;
                 }
                 assert!(clock.now() < end, "post-delivery submit did not finish");
@@ -2161,8 +2169,16 @@ mod tests {
         assert_eq!(error.name(), "RuntimeClientLimit");
         assert!(error.facts().is_empty());
         assert!(!retry_startup(&error));
-        assert!(clients.first().unwrap().poll().unwrap().busy.is_none());
-        assert!(clients.last().unwrap().poll().unwrap().busy.is_none());
+        assert!(
+            clients
+                .first()
+                .unwrap()
+                .status(true)
+                .unwrap()
+                .busy
+                .is_none()
+        );
+        assert!(clients.last().unwrap().status(true).unwrap().busy.is_none());
         assert!(!sessions.join("excess").exists());
         drop(stream);
         drop(clients);
@@ -2265,7 +2281,7 @@ mod tests {
             !watch.is_finished(),
             "an unchanged session answers no watch"
         );
-        let receipt = client.submit("hello", Some(0)).unwrap();
+        let receipt = prompt(&client, "hello", Some(0)).unwrap();
         let (mut since, mut status) = watch.join().unwrap().unwrap();
         assert!(since > version, "the admission answers the watch");
         let end = clock.now() + HANG;
@@ -2355,12 +2371,12 @@ mod tests {
             commands.call(Action::Wake).unwrap(),
             Reply::Accepted(true)
         ));
-        let version = woken;
-        assert!(matches!(
-            watching(&mut watch, version).unwrap(),
-            Reply::Changed { version: v, .. } if v > version
-        ));
-        // A view whose command connection closes ends the watch it left.
+        let Reply::Changed { version, .. } = watching(&mut watch, woken).unwrap() else {
+            panic!("no status");
+        };
+        assert!(version > woken);
+        // A view whose command connection closes ends the watch it left; the
+        // watch names the newest version, so it waits rather than answers.
         let ended = thread::scope(|scope| {
             let waiting = scope.spawn(|| watching(&mut watch, version));
             drop(commands);
