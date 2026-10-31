@@ -543,7 +543,6 @@ mod tests {
         vec![conversation::shell_schema(
             include_str!("../prompts/shell.md"),
             60,
-            true,
             &[],
         )]
     }
@@ -1200,7 +1199,6 @@ mod tests {
         let tools = vec![conversation::shell_schema(
             include_str!("../prompts/shell.md"),
             61,
-            true,
             &[],
         )];
         assert_eq!(sent(&messages, tools), [false, false]);

@@ -12,9 +12,6 @@ pub struct Meta {
     /// are shown against this, not against the model's window.
     pub compact_at: Option<u64>,
     pub http: bool,
-    /// Whether each call's line shows the model's description instead of
-    /// the command.
-    pub described: bool,
     /// The profile gives rates, so a price is shown: the status line and a
     /// turn's end carry no cost when it gives none.
     pub cost: bool,
@@ -57,7 +54,7 @@ mod tests {
         assert_eq!(meta.head, "");
         assert_eq!(meta.environment, "");
         assert_eq!(meta.compact_at, None);
-        assert!(!meta.http && !meta.described && !meta.notify);
+        assert!(!meta.http && !meta.notify);
         let named = Meta {
             name: Some("parser".into()),
             id: "abcd1234".into(),

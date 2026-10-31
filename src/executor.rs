@@ -104,8 +104,6 @@ pub use lh_core::argv::{Argv, LAUNCHER_LIMIT};
 pub struct ShellCall {
     pub tool_call_id: String,
     pub command: String,
-    /// Shown to the user instead of the command.
-    pub description: String,
     /// What the command runs through: it is the last argument, never
     /// parsed here.
     pub environment: Argv,
@@ -992,7 +990,6 @@ mod tests {
         let call = |program: &str| ShellCall {
             tool_call_id: "c".into(),
             command: "true".into(),
-            description: String::new(),
             environment: vec![program.into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,
@@ -1032,7 +1029,6 @@ mod tests {
         let call = ShellCall {
             tool_call_id: "c".into(),
             command: "true".into(),
-            description: String::new(),
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             view: false,

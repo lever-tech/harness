@@ -43,7 +43,8 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     let first = init(false);
     lh_testkit::succeeded(&first);
     let stdout = String::from_utf8_lossy(&first.stdout);
-    assert!(stdout.contains("api_key_command"), "{stdout}");
+    let next = "profile claude is the default; it reads its key with: printenv ANTHROPIC_API_KEY";
+    assert!(stdout.contains(next), "{stdout}");
     let written = fs::read(&config).unwrap();
     let mode = fs::metadata(&config).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
@@ -79,18 +80,13 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
     lh_testkit::succeeded(&show);
     let shown = String::from_utf8_lossy(&show.stdout);
-    assert!(
-        shown.starts_with("// profile \"openrouter\" of "),
-        "{shown}"
-    );
-    assert!(
-        shown.contains(r#"  "model": "anthropic/claude-opus-5.5", // profile"#),
-        "{shown}"
-    );
-    assert!(
-        shown.contains(r#"  "policy": {"agent": "allow"}, // file"#),
-        "{shown}"
-    );
+    assert!(shown.starts_with("# profile \"openrouter\" of "), "{shown}");
+    for row in [
+        r#"    model: "anthropic/claude-opus-5.5"  # profile"#,
+        r#"    policy: {"agent": "allow"}  # file"#,
+    ] {
+        assert!(shown.contains(&format!("\n{row}\n")), "{shown}");
+    }
 
     // Again, nothing changes; a changed file stays unless forced.
     let again = init(false);

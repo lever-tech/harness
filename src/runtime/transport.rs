@@ -1381,7 +1381,7 @@ mod tests {
         lh_testkit::write(
             &config_path,
             lh_testkit::config(json!({
-                "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic", "command_descriptions": false,
+                "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -1759,7 +1759,6 @@ mod tests {
                 &config_path,
                 lh_testkit::config(json!({
                     "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
-                    "command_descriptions": false,
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
@@ -1950,7 +1949,6 @@ mod tests {
             &config_path,
             lh_testkit::config(json!({
                 "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
-                "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2043,7 +2041,6 @@ mod tests {
                 &config_path,
                 lh_testkit::config(json!({
                     "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
-                    "command_descriptions":false,
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2165,7 +2162,7 @@ mod tests {
         lh_testkit::write(
             &config_path,
             lh_testkit::config(
-                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","command_descriptions":false}),
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic"}),
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2262,7 +2259,7 @@ mod tests {
         lh_testkit::write(
             &config_path,
             lh_testkit::config(
-                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","command_descriptions":false}),
+                json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic"}),
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2380,7 +2377,6 @@ mod tests {
             &config_path,
             lh_testkit::config(json!({
                 "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
-                "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2530,7 +2526,6 @@ mod tests {
             &config_path,
             lh_testkit::config(json!({
                 "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
-                "command_descriptions":false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2670,7 +2665,6 @@ mod tests {
                 &config_path,
                 lh_testkit::config(json!({
                     "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
-                    "command_descriptions": false,
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
@@ -2833,7 +2827,6 @@ mod tests {
             &config_path,
             lh_testkit::config(json!({
                 "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
-                "command_descriptions": false,
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();

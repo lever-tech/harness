@@ -292,7 +292,7 @@ const DETAILS: &str = "lh config help covers every config field. The policy, \
 /// page both list it.
 const FLAGS: &[(&str, &str)] = &[
     ("lh --help", "print this text"),
-    ("lh --version", "print the program's name"),
+    ("lh --version", "print the program's name and version"),
     ("lh --man", "print this manual as a man page"),
 ];
 /// The column the help text wraps at, and what sets its rows apart: a
@@ -384,6 +384,16 @@ fn man_page(out: &mut dyn Write) -> Result<()> {
     for note in NOTES {
         writeln!(out, ".IP \\[bu] 2")?;
         writeln!(out, "{}", roff::inline(note))?;
+    }
+    // The keys and the `/` commands, from the help the views show.
+    writeln!(out, ".SH KEYS AND COMMANDS")?;
+    for line in lh_core::command::HELP.lines() {
+        match line.split_once("  ") {
+            Some((name, what)) => {
+                writeln!(out, ".IP \"{}\" 2\n{}", roff::text(name), roff::text(what))?;
+            }
+            None => writeln!(out, ".SS {}", roff::text(line))?,
+        }
     }
     out.write_all(config::man().as_bytes())?;
     out.flush()?;
@@ -1399,7 +1409,18 @@ fn init(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         true => writeln!(out, "Wrote {}", path.display())?,
         false => writeln!(out, "{} is the default already.", path.display())?,
     }
-    writeln!(out, "Next: check the profiles and their api_key_command.")?;
+    let (profile, key) = config::starter();
+    match key {
+        Some(key) => writeln!(
+            out,
+            "Next: profile {profile} is the default; it reads its key with: {key}"
+        )?,
+        None => writeln!(out, "Next: profile {profile} is the default.")?,
+    }
+    writeln!(
+        out,
+        "For ChatGPT, run lh auth login and set the chatgpt profile's model."
+    )?;
     out.flush()?;
     Ok(0)
 }
@@ -1514,6 +1535,13 @@ mod tests {
         }
         for note in NOTES {
             assert!(page.contains(&roff::inline(note)), "{note}");
+        }
+        for line in lh_core::command::HELP
+            .lines()
+            .filter(|line| line.contains("  "))
+        {
+            let name = roff::text(line.split_once("  ").unwrap().0);
+            assert!(page.contains(&format!(".IP \"{name}\" 2\n")), "{line}");
         }
         for field in config::Layer::FIELDS {
             let entry = format!(".IP \"\\fB{}\\fP\" 2\n", field.name);

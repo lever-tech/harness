@@ -355,7 +355,6 @@ impl View {
             "compact_at": self.core.meta.compact_at,
             "auto": self.core.meta.auto,
             "http": self.core.meta.http,
-            "described": self.core.meta.described,
         });
         if let Some(colors) = &self.core.meta.colors
             && let Some(object) = session.as_object_mut()

@@ -255,7 +255,6 @@ mod tests {
                 prompt: format!("prompt for {id}"),
                 input: Some("saved".into()),
             },
-            description: format!("describe {id}"),
             output: Some(format!("output-{id}")),
         })
     }
@@ -345,7 +344,6 @@ mod tests {
                 } => {
                     assert_eq!(child.as_deref(), Some("child/nested"));
                     assert_eq!(why, "fixture rule");
-                    assert_eq!(call.description, format!("describe {}", call.tool_call_id));
                     assert_eq!(call.output, Some(format!("output-{}", call.tool_call_id)));
                     assert_eq!(
                         call.action,

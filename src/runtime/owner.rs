@@ -674,7 +674,7 @@ impl Session {
                     .clone()
                     .ok_or(Error::new("InvalidSession"))?;
                 if !frame.wire.efforts().contains(&effort) {
-                    return Err(Error::new("InvalidEffort"));
+                    return Err(crate::config::invalid_effort(frame.wire.efforts()));
                 }
                 frame.effort = Some(effort);
                 Some(frame)
@@ -1707,7 +1707,7 @@ mod tests {
         lh_testkit::write(
             &config_path,
             lh_testkit::config(json!({
-                "endpoint": endpoint, "model": "synthetic", "command_descriptions": false,
+                "endpoint": endpoint, "model": "synthetic",
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
@@ -1867,7 +1867,7 @@ mod tests {
         lh_testkit::write(
             &config,
             json!({
-                "default":"root", "proxy_env":false, "command_descriptions":false,
+                "default":"root", "proxy_env":false,
                 "policy":{"agent":"allow"},
                 "profiles":{
                     "root":{"endpoint":root,"model":"root","agents":["child"]},
@@ -5773,7 +5773,6 @@ mod tests {
             run: 1,
             tool_call_id: format!("call-{id}"),
             call: "raw call".into(),
-            description: "description".into(),
             details: "details".into(),
             child: None,
             why: "why".into(),

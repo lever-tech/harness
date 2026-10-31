@@ -1,7 +1,7 @@
 # Usage
 
 Current CLI and operational reference. Run `lh --help` for invocation syntax,
-`lh --man` for that and the config manual as a man page (`man lh` once
+`lh --man` for that, the keys and `/` commands, and the config manual as a man page (`man lh` once
 installed), `/help` in either UI for its command grammar, `lh config help` for
 every config field and what it accepts, and `lh config show` for the effective
 configuration.
@@ -134,7 +134,10 @@ Claude through OpenRouter has offline fixture coverage only.
 
 Cache warming defaults to `streaming`, during active turns. Between-turn
 warming is opt-in with global `cache_warming: idle`; `off` disables it.
-Warming requires a known cache lifetime and usable prices. Only direct native
+Warming requires a known cache lifetime and usable prices. It is live-qualified
+only on `anthropic_messages`; Responses and Chat warming is unqualified,
+including background requests to the ChatGPT host with the login's token.
+Only direct native
 Anthropic requests have built-in lifetime defaults; other providers need
 `prompt_cache` metadata, which neither enables caching nor changes requests.
 See [Cache warming in the config manual](src/config.md#cache-warming) for
@@ -150,9 +153,10 @@ spending. Failed refreshes are not retried.
 The active warming horizon is at most 60 minutes and the idle horizon at most
 30 minutes; idle warming stops when no views remain attached. A refresh is
 scheduled only when estimated savings after its cost are at least $0.05.
-These estimates establish neither a cache hit nor realized savings. With
-Anthropic's existing one-hour TTL default, the 30-minute idle window can close
-before the first refresh is due.
+These estimates establish neither a cache hit nor realized savings. `idle`
+does not fire with a one-hour lifetime, as on the built-in `claude` and
+`openrouter` profiles: the first refresh falls at 54 minutes, after the
+30-minute idle window closed.
 
 ## Terminal UI
 
@@ -243,9 +247,9 @@ foreground's words and only as wide as they are. `pgup` and `pgdn` read
 further back and nearer the newest row, as `shift-up`, `shift-down` and the
 wheel do; the offset counts back from the newest row, so a turn that keeps
 writing moves nothing the reader is looking at. The view keeps 16 MiB of rows
-and reads the log back 2 MiB at a time as the reader asks for more, so a
-session of any length scrolls to its first prompt. `ctrl+down` returns to the
-newest row.
+and reads the log back 2 MiB at a time as the reader asks for more; a very
+long session may not scroll all the way back to its first prompt.
+`ctrl+down` returns to the newest row.
 
 The prompt's rows are capped at half the screen or three, whichever is more,
 and a longer prompt counts what is out of sight on the middle of the rules
@@ -319,23 +323,9 @@ If restarting fails while the runtime is available, undelivered input is
 returned; runtime crashes have the memory-only limits above. Empty Enter
 without queued messages does nothing.
 
-| Default key | Action |
-| --- | --- |
-| Enter | Send; while a turn runs, queue for its next pause, or end a wait for children at once. With empty input, interrupt and send all queued messages now |
-| Shift-Enter, Alt-Enter, Ctrl-J | New line (Shift-Enter needs the kitty keyboard protocol) |
-| Esc | Close a list. Esc twice, soon after: cancel a running turn; again, clear the prompt |
-| Ctrl-G | Edit the whole conversation in `$VISUAL` or `$EDITOR`; a chat with no messages opens with its system message |
-| Up, Down | Move between lines, then through sent prompts |
-| PgUp, PgDn, Shift-Up, Shift-Down, wheel | Read the transcript further back or nearer the newest row |
-| Ctrl-Down | Return to the newest row |
-| Alt-Up, Alt-Down | Scroll the prompt's own rows, when it holds more than fit |
-| Ctrl-Left, Ctrl-Right | Step back or on through the sessions that run or wait |
-| `/` | Open the command list at once; each letter filters it |
-| Ctrl-P | Close a list, or open every command over what is typed: Enter runs one and leaves the draft, Tab fills it in |
-| Tab | Complete a `/` command or `$name` snippet; several open a list |
-| Ctrl-W, Ctrl-U, Ctrl-A, Ctrl-E | Delete a word or to the line's start; jump to the line's start or end |
-| Ctrl-C | Cancel the turn; else clear the prompt, which Up brings back; else exit |
-| Ctrl-D | Exit, on an empty prompt |
+`/help` in either UI lists the default keys and the `/` commands, and
+`lh --man` prints the same list; the `keys` section of the config rebinds
+keys.
 
 A click acts on what its row says: the turn's phase cancels it, a `↑ N more`
 or `↓ N more` count puts the cursor at the start or the end of the prompt,
@@ -368,19 +358,6 @@ disarm it. Editing keys, including Shift-Enter, may be rebound; confirmations
 and approvals keep their fixed keys, including single-Esc approval
 cancellation.
 
-| Command | Action |
-| --- | --- |
-| `/new [TEXT]` | Start a new session, named TEXT |
-| `/name [TEXT]` | Name this session, or clear the name |
-| `/profile [TEXT]` | Switch profile and apply the config, or pick one |
-| `/effort [VALUE]` | Set reasoning effort, or pick one |
-| `/environment` | Edit the launcher in effect for this session, one word per line; `/profile` replaces it |
-| `/session [TEXT]` | Open a session by id, name, or profile, or pick one; the list puts the sessions that run, or finished unseen, first, marked `⢄` and `✓` |
-| `/rewind [N]` | Drop the last N prompts and their replies, or pick N |
-| `/remove` | Hide this session, and its child sessions, then start a new one; their files stay |
-| `/compact [TEXT]` | Summarize and drop the work so far |
-| `/help`, `/q` | Help, quit |
-
 In a list, typing filters it, Up and Down move, Enter picks, Tab fills the
 choice into the prompt, and Esc closes it. Text that matches one choice acts
 at once. In the palette Enter runs the command it names and leaves the draft
@@ -390,8 +367,7 @@ waits for **y**.
 In the editor each message is a `::: kind` block; change, delete, or add
 blocks.
 
-An approval shows the exact command, the model's one-sentence description
-when `"command_descriptions": true`, and the rule that asked, wrapped to the
+An approval shows the exact command and the rule that asked, wrapped to the
 terminal with its own lines kept. An approval, and the end of a turn, ring the
 bell and post a desktop notification naming the session; approvals queued
 behind the one shown do not ring again (`"notify": false` turns both off).
@@ -405,7 +381,7 @@ runtime-wide, including descendants; further approval requests fail with
 ## Web client
 
 ```text
-lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--bind ADDR] [--port N] [--socket PATH --origin URL]
+lh serve [--config FILE] [--session ID|DIR] [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--bind ADDR] [--port N] [--socket PATH] [--origin URL]
 ```
 
 `lh serve` is an explicitly persistent browser entry to the same private local
@@ -736,15 +712,17 @@ YAML, where `#` starts a comment. Each field comes from the profile, else
 the file, else the built-in default. `lh config help` is the manual: every
 field, what it accepts, the layer that may set it, and the blocks a field
 takes. `lh config default` prints the [built-in file](src/config.yaml)
-without writing it, and `lh config show` prints what applies and where each
-value comes from, naming the file that set it. `--profile` picks a profile,
+without writing it, and `lh config show` prints what applies as a config file
+lh loads, each value marked with where it comes from, naming the file that set
+it. `--profile` picks a profile,
 else `default`, else the only one not hidden.
 
 A setting shared by several profiles is written once: `&name` marks a block,
 `*name` reuses it whole, and `<<: *name` adds fields to a copy of it. Files
 share settings too: `include: [shared.yaml]` applies each listed file beneath
 the one that names it, later files over earlier ones, every path relative to
-the file it is written in. Only the file named on the command line includes,
+the file it is written in; a field a later file sets replaces the earlier
+one's whole, maps included. Only the file named on the command line includes,
 one level: an included file that includes is refused, so no file can reach
 itself. A setting an included file makes can be overridden, never removed.
 

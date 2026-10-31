@@ -245,7 +245,7 @@ mod tests {
         let path = tmp.path().join("config");
         write(
             &path,
-            config(json!({"endpoint":peer.url,"model":"fixture","allow_http":true,"retry_max":0})),
+            config(json!({"endpoint":peer.url,"model":"fixture","allow_http":true})),
         );
         let cfg = Config::load(&path, None).unwrap();
         let flag = Flag::new(false);
