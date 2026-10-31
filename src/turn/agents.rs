@@ -304,7 +304,7 @@ impl Turn<'_, '_> {
         let id = call.tool_call_id.clone();
         let number = self.session.history.tool_index;
         let artifact = lh_core::conversation::artifact(number);
-        let clock = self.client.clock().clone();
+        let clock = self.clock.clone();
         let started = clock.moment();
         let file = cancel::check(self.flag)
             .and_then(|()| self.session.journal.dir.file(&artifact, Open::New));
@@ -410,7 +410,7 @@ impl Turn<'_, '_> {
     /// has children running says which, and the model calls `wait` again when
     /// it wants theirs. Never fails for a child; a cancel stops the wait.
     fn wait(&mut self, names: &[String], timeout: Option<u32>) -> Result<(String, bool)> {
-        let clock = self.client.clock().clone();
+        let clock = self.clock.clone();
         let deadline = timeout.map(|s| clock.now() + Duration::from_secs(s.into()));
         let (mut looks, mut external) = (0, Vec::new());
         // Which children ran when the wait began: the ones whose finishing
@@ -807,7 +807,6 @@ mod tests {
                 };
                 let mut sink = Sink {
                     faulted: false,
-                    warming: None,
                     origin: None,
                     spawn: host.spawn(),
                     live: None,
@@ -828,7 +827,7 @@ mod tests {
                     cfg,
                     &Task::Prompt("go".into()),
                     session,
-                    &mut None,
+                    &mut crate::turn::NativeHost::default(),
                     None,
                     &mut sink,
                     &flag,
@@ -912,7 +911,6 @@ mod tests {
         let mut emit = |_| Ok(());
         let mut sink = super::super::Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             live: None,
@@ -929,7 +927,7 @@ mod tests {
             end: None,
         };
         let seed = Task::Prompt("seed".into());
-        let mut log = None;
+        let mut log = crate::turn::NativeHost::default();
         let mut turn = Turn::open(
             &cfg,
             &seed,

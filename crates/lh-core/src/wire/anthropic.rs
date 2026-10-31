@@ -144,8 +144,10 @@ impl Decode for Decoder {
             return Err(Error::new("IncompleteStream"));
         }
         let message = assemble(&self.blocks)?;
+        // A finish that contradicts the calls is the provider's own
+        // word: the same request gets it again, so it is final (TRN07).
         if (self.stop.as_deref() == Some("tool_use")) == message.tool_calls.is_empty() {
-            return Err(Error::new("InvalidToolCall"));
+            return Err(Error::new("InconsistentFinish"));
         }
         Ok(ModelResult {
             message,
@@ -764,7 +766,7 @@ mod tests {
             (reply("pause_turn"), "IncompleteResponse"),
             (reply("stop_sequence"), "InvalidStream"),
             // Calls must come with `tool_use`, and only with it.
-            (reply("tool_use"), "InvalidToolCall"),
+            (reply("tool_use"), "InconsistentFinish"),
             (reply("end_turn")[..4].to_vec(), "IncompleteStream"),
             (
                 [vec![start(json!([]))], text(), text()].concat(),

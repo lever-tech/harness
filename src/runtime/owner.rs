@@ -10,7 +10,7 @@ use super::{
 use crate::{
     control::{self, Notice},
     queue::Queue,
-    turn::{self, ChildStart, Event, Sink, Task, Work},
+    turn::{self, ChildStart, Event, NativeHost, Sink, Task, Work},
 };
 use lh_core::{
     argv::Argv,
@@ -139,10 +139,11 @@ pub(super) struct Session {
     /// How many times that status was built, for tests.
     #[cfg(test)]
     builds: std::sync::atomic::AtomicUsize,
-    /// The session's one writer and the history it loaded, kept for the
-    /// owner's life. Its mutex is innermost: no other lock is taken while
-    /// it is held.
-    log: Mutex<Log>,
+    /// The native host's session-lived part: the session's one writer and
+    /// the history it loaded, its engine and connection, kept for the
+    /// owner's life; `None` while the worker holds it. Its mutex is
+    /// innermost: no other lock is taken while it is held.
+    log: Mutex<Option<NativeHost>>,
     #[cfg(test)]
     after_finish_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -150,16 +151,6 @@ pub(super) struct Session {
     /// Refuses this session's next run id, as an exhausted counter would.
     #[cfg(test)]
     run_limit: std::sync::atomic::AtomicBool,
-}
-/// Where the owner's writer is. One per session, so its size is moot.
-#[allow(clippy::large_enum_variant)]
-enum Log {
-    /// Not opened yet, or let go after its log faulted: the next writer
-    /// opens and loads it.
-    Closed,
-    Open(session::Session),
-    /// The worker holds it for accepted work.
-    Lent,
 }
 struct Machine {
     cfg: Option<Config>,
@@ -360,6 +351,7 @@ impl Session {
         let budget = registry.upgrade().map(|registry| registry.budget.clone());
         let signal = Signal::new(wake);
         let changed = signal.clone();
+        let warming = crate::warming::Lane::new(clock.clone(), Arc::new(move || changed.bump()));
         Arc::new(Self {
             signal,
             cache: Mutex::new(None),
@@ -371,7 +363,8 @@ impl Session {
             reaper,
             approvals,
             incarnation,
-            warming: crate::warming::Lane::new(clock.clone(), Arc::new(move || changed.bump())),
+            log: Mutex::new(Some(NativeHost::new(warming.clone()))),
+            warming,
             machine: Mutex::new(Machine {
                 cfg: None,
                 queue: Arc::new(Queue::default()),
@@ -382,7 +375,6 @@ impl Session {
                 revision: 0,
                 pin: None,
             }),
-            log: Mutex::new(Log::Closed),
             #[cfg(test)]
             after_finish_publish: Mutex::new(None),
             #[cfg(test)]
@@ -663,6 +655,12 @@ impl Session {
         let before = self.warming.status();
         self.warming
             .tick(active, attached, stopping, cancelled, log_end);
+        // A refresh worker that failed while idle is said here, once: no
+        // turn is running to say it (M18F4).
+        if let Some(content) = self.warming.unsaid() {
+            let _ = lock(&self.state).warn(content);
+            self.signal.bump();
+        }
         if self.warming.status() != before {
             self.signal.bump();
         }
@@ -674,37 +672,43 @@ impl Session {
     /// The owner's writer, locked for one idle append, unless the worker
     /// holds it. Opening it loads the log once; after that the history it
     /// holds is loaded again only when another writer changed the log.
-    fn writer<'a>(slot: &'a mut Log, path: &Path) -> Result<Option<&'a mut session::Session>> {
+    fn writer<'a>(
+        slot: &'a mut Option<NativeHost>,
+        path: &Path,
+    ) -> Result<Option<&'a mut session::Session>> {
+        let Some(host) = slot else {
+            return Ok(None);
+        };
         let flag = lh_host::cancel::Flag::new(false);
-        if let Log::Open(session) = slot {
+        if let Some(session) = &mut host.session {
             match session.acquire(&flag) {
                 Ok(true) => {}
-                Ok(false) => *slot = Log::Closed,
+                Ok(false) => host.session = None,
                 Err(error) => {
                     if error.name() != "SessionBusy" {
-                        *slot = Log::Closed;
+                        host.session = None;
                     }
                     return Err(error);
                 }
             }
         }
-        if let Log::Closed = slot {
+        if host.session.is_none() {
             let mut session = session::Session::existing(path)?;
             session.load(&flag)?;
-            *slot = Log::Open(session);
+            host.session = Some(session);
         }
-        Ok(match slot {
-            Log::Open(session) => Some(session),
-            _ => None,
-        })
+        Ok(host.session.as_mut())
     }
     /// Lets go of the writer's lock after an idle append; one whose log
     /// faulted is dropped, and the next writer opens the log again.
-    fn put_back(slot: &mut Log) {
-        match slot {
-            Log::Open(session) if session.journal.failed => *slot = Log::Closed,
-            Log::Open(session) => session.release(),
-            _ => {}
+    fn put_back(slot: &mut Option<NativeHost>) {
+        let Some(host) = slot else {
+            return;
+        };
+        match &mut host.session {
+            Some(session) if session.journal.failed => host.session = None,
+            Some(session) => session.release(),
+            None => {}
         }
     }
     // Idle refresh billing goes through the owner's one writer. The worker
@@ -719,7 +723,7 @@ impl Session {
         let Some(mut slot) = try_lock(&self.log) else {
             return;
         };
-        if let Log::Lent = *slot {
+        if slot.is_none() {
             return;
         }
         let records = self.warming.take_records();
@@ -1033,7 +1037,7 @@ impl Session {
     /// log's last whole line on disk. True when it is the journal's.
     fn fence(&self) -> Result<(Option<u64>, bool)> {
         if let Some(slot) = try_lock(&self.log)
-            && let Log::Open(writer) = &*slot
+            && let Some(writer) = slot.as_ref().and_then(|host| host.session.as_ref())
             && writer.unchanged()
         {
             return Ok((Some(writer.bytes()), true));
@@ -1072,14 +1076,14 @@ impl Session {
         // is the journal's end when the writer it lends is current, else the
         // complete boundary read before the owner's locks: never raw length
         // or a stale caller's seen, so a refused start does not replay work.
-        let writer = Self::lend(&mut lock(&self.log))?;
-        let give_back = |writer: Option<session::Session>| {
-            *lock(&self.log) = writer.map_or(Log::Closed, |mut writer| {
-                writer.release();
-                Log::Open(writer)
-            });
+        let host = lock(&self.log).take().ok_or(Error::new("SessionBusy"))?;
+        let give_back = |mut host: NativeHost| {
+            if let Some(session) = host.session.as_mut() {
+                session.release();
+            }
+            *lock(&self.log) = Some(host);
         };
-        let log_end = match (&writer, fence) {
+        let log_end = match (&host.session, fence) {
             (Some(writer), (_, true)) => Some(writer.bytes()),
             (_, (end, _)) => end,
         };
@@ -1096,7 +1100,7 @@ impl Session {
             let mut state = lock(&self.state);
             if state.shutting_down {
                 drop(state);
-                give_back(writer);
+                give_back(host);
                 return Err(Error::new("RuntimeStopping"));
             }
             state.log_end = log_end;
@@ -1111,12 +1115,10 @@ impl Session {
         let session = self.clone();
         let interactive = interactive && self.approvals;
         let worker_cfg = cfg.clone();
-        // A worker that cannot start drops the writer it was lent.
+        // A worker that cannot start drops the host it was lent.
         if let Err(error) = std::thread::Builder::new()
             .name("session".into())
-            .spawn(move || {
-                session.work(worker_cfg, task, name, target, interactive, origin, writer)
-            })
+            .spawn(move || session.work(worker_cfg, task, name, target, interactive, origin, host))
         {
             let mut state = lock(&self.state);
             state.busy = None;
@@ -1124,21 +1126,12 @@ impl Session {
             state.handle = None;
             drop(state);
             self.warming.set_active(false);
-            give_back(None);
+            give_back(NativeHost::new(self.warming.clone()));
             return Err(error.into());
         }
         machine.cfg = Some(cfg);
         self.signal.bump();
         Ok(log_end)
-    }
-    /// The owner's writer for the worker, leaving the slot lent; `None`
-    /// when the worker opens the log itself.
-    fn lend(slot: &mut Log) -> Result<Option<session::Session>> {
-        match std::mem::replace(slot, Log::Lent) {
-            Log::Lent => Err(Error::new("SessionBusy")),
-            Log::Closed => Ok(None),
-            Log::Open(writer) => Ok(Some(writer)),
-        }
     }
     fn target(&self, id: u64, seen: Option<u64>) -> Run {
         let state = self.state.clone();
@@ -1180,7 +1173,7 @@ impl Session {
         mut run: Run,
         interactive: bool,
         mut origin: Option<lh_core::trace::Origin>,
-        mut writer: Option<session::Session>,
+        mut host: NativeHost,
     ) {
         let (mut servers, queue, clock) = {
             let machine = lock(&self.machine);
@@ -1264,9 +1257,6 @@ impl Session {
                     emit: &mut emit,
                     approve: interactive.then_some(&mut approve as &mut turn::Approve),
                     queued: Some(&queue),
-                    // No lane when warming is off.
-                    warming: (cfg.file.cache_warming != lh_core::warming::Mode::Off)
-                        .then(|| self.warming.clone()),
                     servers: servers.as_deref().expect("active MCP set"),
                     sessions: self.sessions.as_deref(),
                     seen: run.seen,
@@ -1277,7 +1267,7 @@ impl Session {
                     &cfg,
                     &task,
                     &self.path,
-                    &mut writer,
+                    &mut host,
                     name.as_deref(),
                     &mut sink,
                     run.handle.flag(),
@@ -1291,7 +1281,7 @@ impl Session {
             // its writer holds is uncertain, so it is let go and the next
             // run opens the log again.
             if result.is_err() {
-                writer = None;
+                host.session = None;
             }
             // The log stays faulted for every view until a run reopens it.
             if faulted {
@@ -1304,7 +1294,7 @@ impl Session {
             let failed = result.is_err();
             let result = result.unwrap_or_else(|_| Err(Error::new("RuntimeEngineFailed")));
             let recorded = !failed && !faulted && done.is_some() && done_at.is_some();
-            let seen = match (failed || faulted, &writer) {
+            let seen = match (failed || faulted, &host.session) {
                 (false, Some(writer)) => Some(writer.bytes()),
                 _ => run.seen,
             };
@@ -1334,7 +1324,7 @@ impl Session {
                     before();
                 }
             }
-            let next = self.finish(&mut run, end, &mut servers, &mut writer);
+            let next = self.finish(&mut run, end, &mut servers, &mut host);
             let Some(text) = next else {
                 return;
             };
@@ -1356,7 +1346,7 @@ impl Session {
         run: &mut Run,
         mut end: Finished,
         servers: &mut Option<Arc<Servers>>,
-        writer: &mut Option<session::Session>,
+        host: &mut NativeHost,
     ) -> Option<String> {
         let machine = lock(&self.machine);
         let mut notify = None;
@@ -1405,7 +1395,7 @@ impl Session {
             && !prompts.is_empty())
         .then(|| {
             self.next_run()
-                .map(|id| (id, writer.as_ref().map(session::Session::bytes)))
+                .map(|id| (id, host.session.as_ref().map(session::Session::bytes)))
         })
         .and_then(|next| {
             // Its prompts come back to the views; the warning says why.
@@ -1465,7 +1455,7 @@ impl Session {
             drop(servers.take());
             // The writer goes back before idle is published: the next
             // admission or idle append finds it.
-            *lock(&self.log) = writer.take().map_or(Log::Closed, Log::Open);
+            *lock(&self.log) = Some(std::mem::take(host));
             // A failed follow-up setup must never offer a parent's prompt
             // as recoverable view input, even after forced eligibility.
             prompts.retain(|prompt| !prompt.parent);
@@ -2017,7 +2007,7 @@ mod tests {
                 sequence: 0,
             },
             &mut None,
-            &mut None,
+            &mut NativeHost::default(),
         );
         if let Some(text) = next {
             let cfg = lock(&session.machine)
@@ -2026,7 +2016,15 @@ mod tests {
                 .expect("fixture configuration");
             let session = session.clone();
             thread::spawn(move || {
-                session.work(cfg, Task::Prompt(text), None, run, interactive, None, None)
+                session.work(
+                    cfg,
+                    Task::Prompt(text),
+                    None,
+                    run,
+                    interactive,
+                    None,
+                    NativeHost::default(),
+                )
             });
         }
     }
@@ -2071,7 +2069,7 @@ mod tests {
             log_end: Some(0),
             sequence: 0,
         };
-        session.finish(run, end, &mut None, &mut None)
+        session.finish(run, end, &mut None, &mut NativeHost::default())
     }
     fn config_at(path: &std::path::Path, endpoint: &str) -> Config {
         let config_path = path.join("config.json");
@@ -2125,6 +2123,21 @@ mod tests {
             .iter()
             .map(|(_, text)| text.clone())
             .collect()
+    }
+    #[test]
+    fn an_idle_tick_says_a_failed_refresh_worker_once() {
+        let tmp = tempdir();
+        let (owner, _clock) = warming_owner(tmp.path());
+        owner.warming.panicking();
+        while owner.warming.retained() {
+            owner.maintain();
+            std::thread::yield_now();
+        }
+        owner.maintain();
+        assert_eq!(
+            warnings(&owner),
+            ["cache warming failed: WarmingWorkerFailed"]
+        );
     }
     #[test]
     fn idle_warming_waits_for_work_and_drops_billing_a_held_log_refuses_once() {
@@ -2376,7 +2389,7 @@ mod tests {
                 run,
                 true,
                 None,
-                None,
+                NativeHost::default(),
             )
         });
         let other_config = tmp.path().join("other-config");
@@ -2412,10 +2425,16 @@ mod tests {
         );
         assert!(failed.busy.is_none());
         assert!(
-            matches!(*lock(&failing.log), Log::Closed),
+            lock(&failing.log)
+                .as_ref()
+                .is_some_and(|host| host.session.is_none()),
             "the next run reopens"
         );
-        assert!(matches!(*lock(&other.log), Log::Open(_)));
+        assert!(
+            lock(&other.log)
+                .as_ref()
+                .is_some_and(|host| host.session.is_some())
+        );
         assert_eq!(panicking.finish().len(), 1);
         assert_eq!(running.finish().len(), 1);
     }
@@ -3919,7 +3938,6 @@ mod tests {
         let mut emit = |_| Ok(());
         let mut sink = crate::turn::Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,
@@ -3940,7 +3958,7 @@ mod tests {
             &cfg,
             &Task::Prompt("delegate".into()),
             &path,
-            &mut None,
+            &mut NativeHost::default(),
             None,
             &mut sink,
             &lh_host::cancel::Flag::new(false),
@@ -5608,7 +5626,7 @@ mod tests {
             run,
             true,
             None,
-            None,
+            NativeHost::default(),
         );
         let failed = poll(&session, "view", 0, 0).unwrap();
         assert_eq!(failed.finished.len(), 1);

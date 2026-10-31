@@ -120,8 +120,10 @@ impl Decode for Decoder {
             }
             message.tool_calls.push(call);
         }
+        // A finish that contradicts the calls is the provider's own
+        // word: the same request gets it again, so it is final (TRN07).
         if (self.finish.as_deref() == Some("tool_calls")) == message.tool_calls.is_empty() {
-            return Err(Error::new("InvalidToolCall"));
+            return Err(Error::new("InconsistentFinish"));
         }
         conversation::validate_calls(&message.tool_calls)?;
         if self.content.trim().is_empty() && message.tool_calls.is_empty() {
@@ -149,7 +151,9 @@ impl Decoder {
         }
         let chunk = json::value(bytes)?;
         if let Some(error) = present(&chunk, "error") {
-            self.failure = error["message"].as_str().map(Into::into);
+            // OpenAI nests the words; some servers send them alone (TRN05).
+            let said = error.as_str().or_else(|| error["message"].as_str());
+            self.failure = said.map(Into::into);
             return Err(Error::new("ProviderError"));
         }
         self.count(&chunk)?;
@@ -1338,6 +1342,16 @@ mod tests {
                 feed(&mut decoder, stream.as_bytes(), 64).unwrap();
                 assert_eq!(decoder.result().unwrap_err().name(), "EmptyResponse");
             }
+        }
+    }
+    #[test]
+    fn a_streamed_error_keeps_its_words_nested_or_alone() {
+        for error in [json!({"message": "overloaded"}), json!("overloaded")] {
+            let body = format!("data: {}\n\n", json!({"error": error}));
+            let mut decoder = Decoder::default();
+            let result = crate::wire::decode(&mut decoder, body.as_bytes(), &mut |_| Ok(()));
+            assert_eq!(result.unwrap_err().name(), "ProviderError");
+            assert_eq!(decoder.failure(), Some("overloaded"));
         }
     }
 }

@@ -4,9 +4,11 @@
 pub mod request;
 
 use crate::record::Warm;
+use crate::turn::Connection;
+use lh_core::record::Record;
 use lh_core::warming::{Mode, Status};
 use lh_engine::warming::{self as policy, Launch};
-use lh_host::{cancel::Flag, clock::Clock, http::Client};
+use lh_host::{cancel::Flag, clock::Clock};
 use request::Prepared;
 use std::sync::{
     Arc, Mutex, MutexGuard,
@@ -30,10 +32,9 @@ struct Inner {
     lane: policy::Lane,
     /// The replay material of the lane's snapshot: never a credential.
     request: Option<Arc<Prepared>>,
-    /// The key the last real request carried, attached at send time.
-    key: Option<String>,
-    /// The client the last real request went through.
-    client: Option<Arc<Client>>,
+    /// The host connection the last real request went through: a refresh
+    /// reads its key and client when it sends (M18F3).
+    connection: Option<Arc<Connection>>,
     job: Option<Job>,
     // A completed job must be persisted before another can be started.
     pending: Vec<Warm>,
@@ -54,8 +55,7 @@ impl Inner {
         // the lane again, and it brings its own.
         if !self.lane.armed() {
             self.request = None;
-            self.key = None;
-            self.client = None;
+            self.connection = None;
         }
     }
     /// Collects an ended job's billing.
@@ -89,8 +89,7 @@ impl Lane {
             inner: Mutex::new(Inner {
                 lane: policy::Lane::new(Mode::Streaming),
                 request: None,
-                key: None,
-                client: None,
+                connection: None,
                 job: None,
                 pending: Vec::new(),
                 unsaid: false,
@@ -116,14 +115,13 @@ impl Lane {
     pub fn stop(&self) {
         self.invalidate("stopped");
     }
-    /// The real request just sent, the key it carried and its client.
-    pub fn real_request(&self, request: Prepared, key: Option<String>, client: Arc<Client>) {
+    /// The real request just sent and the connection it went through.
+    pub fn real_request(&self, request: Prepared, connection: Arc<Connection>) {
         let (now, wall) = (self.clock.moment(), self.clock.wall());
         let mut inner = lock(&self.inner);
         inner.lane.real_request(request.snapshot, now, wall);
         inner.request = Some(Arc::new(request));
-        inner.key = key;
-        inner.client = Some(client);
+        inner.connection = Some(connection);
         inner.settle();
     }
     pub fn real_usage(&self, tokens: Option<u64>) {
@@ -165,11 +163,11 @@ impl Lane {
         }
     }
     fn launch(&self, inner: &mut Inner, launch: Launch) {
-        let (Some(request), Some(client)) = (inner.request.clone(), inner.client.clone()) else {
+        let (Some(request), Some(connection)) = (inner.request.clone(), inner.connection.clone())
+        else {
             inner.lane.unavailable();
             return;
         };
-        let key = inner.key.clone();
         let flag = Arc::new(Flag::new(false));
         let worker_flag = flag.clone();
         let (send, result) = mpsc::sync_channel(1);
@@ -177,7 +175,13 @@ impl Lane {
         let handle = std::thread::Builder::new()
             .name("cache-warm".into())
             .spawn(move || {
-                let result = request.send(key.as_deref(), launch.phase, &client, &worker_flag);
+                let key = connection.key();
+                let result = request.send(
+                    key.as_deref(),
+                    launch.phase,
+                    &connection.client,
+                    &worker_flag,
+                );
                 let _ = send.send(result);
                 notify();
             });
@@ -233,6 +237,22 @@ impl Lane {
         });
     }
     /// The finished refreshes' billing, to append; the lane forgets it.
+    /// The refresh billing to append before `record`, which then ends the
+    /// warm prefix if it is new user input or changes the frame or history.
+    pub fn billing(&self, record: &Record) -> Vec<Warm> {
+        let records = self.take_records();
+        let reason = match record {
+            Record::Message { message } if message.role == lh_core::conversation::Role::User => {
+                Some("new user input")
+            }
+            Record::Edit { .. } | Record::Frame(_) => Some("conversation frame or history changed"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            self.invalidate(reason);
+        }
+        records
+    }
     pub fn take_records(&self) -> Vec<Warm> {
         let mut inner = lock(&self.inner);
         if let Some(job) = inner.job.take_if(|job| job.handle.is_finished()) {
@@ -257,20 +277,20 @@ impl Lane {
             inner.settle();
             inner.job.take()
         };
-        let mut inner = match job {
-            Some(job) => {
-                let joined = job.handle.join();
-                let mut inner = lock(&self.inner);
-                inner.collect(&job.result);
-                if joined.is_err() {
-                    inner.worker_failed();
-                }
-                inner.settle();
-                inner
+        if let Some(job) = job {
+            let joined = job.handle.join();
+            let mut inner = lock(&self.inner);
+            inner.collect(&job.result);
+            if joined.is_err() {
+                inner.worker_failed();
             }
-            None => lock(&self.inner),
-        };
-        std::mem::take(&mut inner.unsaid)
+            inner.settle();
+        }
+        self.unsaid()
+    }
+    /// A worker failure the lane collected and has not said yet, once.
+    pub fn unsaid(&self) -> Option<String> {
+        std::mem::take(&mut lock(&self.inner).unsaid)
             .then(|| "cache warming failed: WarmingWorkerFailed".into())
     }
 }

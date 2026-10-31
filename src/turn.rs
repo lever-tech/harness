@@ -5,8 +5,11 @@
 //! far; every attempt and decision is reported as an `Event`. A turn ends
 //! only once the children it started are idle.
 mod agents;
+mod host;
 mod model;
 mod tools;
+
+pub use host::{Connection, NativeHost};
 
 use crate::queue::Queue;
 use lh_core::{
@@ -24,7 +27,6 @@ use lh_host::{
     error::PathLabel,
     executor::ShellCall,
     file,
-    http::Client,
     mcp::Servers,
     session::{Session, live::Live},
 };
@@ -190,8 +192,6 @@ pub struct Sink<'a> {
     /// Set when this turn faulted the session's log: a write or sync failed,
     /// so no follow-up may start before the session is reopened.
     pub faulted: bool,
-    /// Auxiliary cache refreshes owned by the canonical session authority.
-    pub warming: Option<Arc<crate::warming::Lane>>,
     /// Parent dispatch, present only when this child's own tracing is on.
     pub origin: Option<Origin>,
     pub spawn: Arc<Spawn>,
@@ -339,16 +339,16 @@ pub fn event(kind: &Kind) -> Option<Event> {
 
 /// Run `task` in the session at `path`, named `name` if given. Every run
 /// ends with a `done` record, kept in the log once the turn began.
-/// Runs one turn on the session at `path`, through `log`: the owner's open
-/// session, loaded once and kept, or `None` to open it here. A session whose
-/// log faulted is dropped from `log`; another keeps its history but lets go
+/// Runs one turn on the session at `path` through `host`, the native host's
+/// session-lived part: its writer, loaded once and kept, or opened here. A
+/// writer whose log faulted is dropped; another keeps its history but lets go
 /// of the lock.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &Config,
     task: &Task,
     path: &Path,
-    log: &mut Option<Session>,
+    host: &mut NativeHost,
     name: Option<&str>,
     sink: &mut Sink<'_>,
     flag: &Flag,
@@ -364,15 +364,15 @@ pub fn run(
         }
         done
     };
-    let mut turn = match Turn::open(cfg, task, path, log, sink, flag, clock) {
+    let mut turn = match Turn::open(cfg, task, path, host, sink, flag, clock) {
         Ok(turn) => turn,
         Err(error) => {
             // Billing the turn could not take stays for the owner's idle
             // append, which tries once.
-            if let Some(content) = sink.warming.as_ref().and_then(|lane| lane.join_active()) {
+            if let Some(content) = host.lane(cfg).and_then(|lane| lane.join_active()) {
                 let _ = sink.report(Event::Warning { content });
             }
-            if let Some(session) = log.as_mut() {
+            if let Some(session) = host.session.as_mut() {
                 session.release();
             }
             let result = Err(error);
@@ -442,8 +442,8 @@ pub fn run(
     let faulted = turn.sink.faulted;
     drop(turn);
     match faulted {
-        true => *log = None,
-        false => log.as_mut().map_or((), Session::release),
+        true => host.session = None,
+        false => host.session.as_mut().map_or((), Session::release),
     }
     result
 }
@@ -625,12 +625,9 @@ pub fn resume(
         recorded => recorded?,
     };
     let last = settings.as_ref().map(|settings| settings.profile.as_str());
-    let cfg = if strict {
-        Config::load(config, profile.or(last))?
-    } else {
-        let profiles = Config::names(config)?;
-        let profile = profile.or(last.filter(|name| profiles.iter().any(|p| p == name)));
-        Config::load(config, profile)?
+    let cfg = match strict {
+        true => Config::load(config, profile.or(last))?,
+        false => Config::load_last(config, profile, last)?,
     };
     let effort = settings.and_then(|settings| settings.effort);
     continued(cfg, effort).map(Some)
@@ -682,18 +679,26 @@ pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
 
 struct Turn<'a, 'b> {
     cfg: &'a Config,
-    client: Arc<Client>,
+    /// The host's connection: its client, and the key it fetched once.
+    connection: Arc<Connection>,
+    clock: Clock,
     session: &'a mut Session,
     path: PathBuf,
     /// The launcher the session's commands run through, frozen from the
     /// loaded session's settings record, else its header.
     environment: Argv,
+    /// The key requests carry, fetched once the cheap refusals passed.
     key: Option<String>,
-    /// The policy of its model calls and compaction, and the run's own
-    /// state: its routing token and what failed in it.
-    engine: Arc<lh_engine::Engine>,
+    /// The session's engine, the policy of its model calls and compaction,
+    /// and the run's own state: its routing token and what failed in it.
+    engine: &'a lh_engine::Engine,
     run: lh_engine::Run,
     agents: agents::Agents,
+    /// The owner's warming lane while the profile warms.
+    lane: Option<Arc<crate::warming::Lane>>,
+    /// The data URLs of the conversation's files, by SHA-256: each is read
+    /// and encoded once per run.
+    media: std::collections::HashMap<String, String>,
     sink: &'a mut Sink<'b>,
     flag: &'a Flag,
 }
@@ -703,7 +708,7 @@ impl<'a, 'b> Turn<'a, 'b> {
         cfg: &'a Config,
         task: &Task,
         path: &Path,
-        log: &'a mut Option<Session>,
+        host: &'a mut NativeHost,
         sink: &'a mut Sink<'b>,
         flag: &'a Flag,
         clock: &Clock,
@@ -714,18 +719,21 @@ impl<'a, 'b> Turn<'a, 'b> {
                 content: "Plaintext HTTP explicitly enabled".into(),
             })?;
         }
-        let client = Arc::new(Client::with_environment(
-            cfg.file.ca_file.as_deref(),
-            cfg.file.proxy_env,
-            cfg.variables.as_slice(),
-            clock.clone(),
-        )?);
-        let key = cfg.profile.api_key_command.as_deref();
-        let key = key
-            .map(|command| api_key(cfg, command, flag, clock))
-            .transpose()?;
+        let host::Lent {
+            session: log,
+            engine,
+            connection,
+            lane,
+        } = host.lend(cfg, &path, clock)?;
         cancel::check(flag)?;
         let seen = sink.seen;
+        // A session this turn would start has no refusal to wait for: its
+        // key comes first, so a failing command leaves no session behind.
+        let starts = matches!(task, Task::Prompt(_)) && seen.unwrap_or(0) == 0;
+        let mut key = None;
+        if starts && log.is_none() && !path.exists() {
+            key = connection.credential(cfg, false, flag, clock)?;
+        }
         // The owner's session keeps its history unless another writer
         // changed the log since. One that cannot load again is let go.
         if let Some(session) = log.as_mut() {
@@ -745,7 +753,7 @@ impl<'a, 'b> Turn<'a, 'b> {
             false => {
                 let (mut session, created) = match task {
                     // A view that read a log never starts one where it was.
-                    Task::Prompt(_) if seen.unwrap_or(0) == 0 => Session::open(&path)?,
+                    Task::Prompt(_) if starts => Session::open(&path)?,
                     _ => match Session::existing(&path) {
                         Err(error) if error.name() == Error::FILE_NOT_FOUND => {
                             return Err(Error::new(match task {
@@ -791,15 +799,18 @@ impl<'a, 'b> Turn<'a, 'b> {
             .as_ref()
             .and_then(|settings| settings.environment.clone());
         let environment = recorded.unwrap_or_else(|| header.environment.clone());
-        let engine = Arc::new(lh_engine::Engine::open(
-            lh_engine::settings::EngineSettings::of(cfg),
-            file::sha256,
-            std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()),
-        ));
+        // The key comes after every refusal that needs none (TRN08), from
+        // the host while it has one for this profile; a changed endpoint
+        // needs none, as `start` refuses it.
+        let sent = session.history.frame.as_ref().map(|frame| &frame.endpoint);
+        if key.is_none() && sent == Some(&cfg.profile.endpoint) {
+            key = connection.credential(cfg, false, flag, clock)?;
+        }
         cancel::check(flag)?;
         Ok(Turn {
             cfg,
-            client,
+            connection,
+            clock: clock.clone(),
             session,
             path,
             environment,
@@ -807,6 +818,8 @@ impl<'a, 'b> Turn<'a, 'b> {
             engine,
             run: lh_engine::Run::default(),
             agents: agents::Agents::default(),
+            lane,
+            media: Default::default(),
             sink,
             flag,
         })
@@ -856,7 +869,7 @@ impl Turn<'_, '_> {
             let settings = self.session.history.settings.clone().unwrap();
             self.emit(Event::Record(Record::Settings(settings)))?;
         }
-        let at_ms = self.client.clock().wall_ms();
+        let at_ms = self.clock.wall_ms();
         self.log(Record::Started { at_ms })?;
         // Opened under the session lock, after the sweep that cleared the
         // files no turn finished: this turn is followed from here.
@@ -986,8 +999,8 @@ impl Turn<'_, '_> {
         &mut self,
         f: impl FnOnce(&lh_engine::Engine, &mut Self, &mut lh_engine::Run) -> T,
     ) -> T {
-        let (engine, mut run) = (Arc::clone(&self.engine), std::mem::take(&mut self.run));
-        let result = f(&engine, self, &mut run);
+        let (engine, mut run) = (self.engine, std::mem::take(&mut self.run));
+        let result = f(engine, self, &mut run);
         self.run = run;
         result
     }
@@ -1012,11 +1025,8 @@ impl Turn<'_, '_> {
     /// Append the record to the session: refresh billing first, and a user
     /// message ends the warm prefix. A failed write faults the log.
     fn write(&mut self, record: Record) -> Result<()> {
-        if let Some(lane) = self.sink.warming.clone() {
-            self.warm_records(lane.take_records());
-            if matches!(&record, Record::Message {message} if message.role == Role::User) {
-                lane.invalidate("new user input");
-            }
+        if let Some(lane) = self.lane.clone() {
+            self.warm_records(lane.billing(&record));
         }
         self.session.append(record).inspect_err(|error| {
             // A write or sync that failed faults the log: say so with why.
@@ -1040,7 +1050,7 @@ impl Turn<'_, '_> {
         }
     }
     fn finish_warming(&mut self) {
-        let Some(lane) = self.sink.warming.clone() else {
+        let Some(lane) = self.lane.clone() else {
             return;
         };
         let (records, warning) = lane.finish_active();
@@ -1059,30 +1069,16 @@ impl Turn<'_, '_> {
         }
     }
     fn emit(&mut self, event: Event) -> Result<()> {
-        if matches!(
-            &event,
-            Event::Record(Record::Edit { .. } | Record::Frame(_))
-        ) && let Some(lane) = &self.sink.warming
-        {
-            lane.invalidate("conversation frame or history changed");
-        }
         self.mark();
         self.sink.report(event)
     }
     /// Sets the log length every live line from here carries. Called after
     /// the records a turn appends, and before an attempt streams.
     fn mark(&mut self) {
-        if let Some(lane) = &self.sink.warming {
-            let enabled = self.cfg.file.cache_warming != lh_core::warming::Mode::Off
-                && self
-                    .cfg
-                    .profile
-                    .prompt_cache_lifetime(self.frame())
-                    .is_some();
-            lane.capacity(enabled && self.session.reserve_warming());
-        }
         let at = self.session.bytes();
-        if let Some(lane) = &self.sink.warming {
+        if let Some(lane) = &self.lane {
+            let lifetime = self.cfg.profile.prompt_cache_lifetime(self.frame());
+            lane.capacity(lifetime.is_some() && self.session.reserve_warming());
             lane.boundary(at);
         }
         if let Some(end) = self.sink.end {
@@ -1188,7 +1184,6 @@ mod tests {
         {
             let mut sink = Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -1262,6 +1257,58 @@ mod tests {
         );
     }
 
+    /// TRN07: a finish reason that contradicts the calls is the provider's
+    /// final word, not a fault a repeat may fix: one attempt.
+    #[test]
+    fn a_finish_that_contradicts_the_calls_makes_one_attempt() {
+        let tmp = tempdir();
+        let delta = json!({"tool_calls": [lh_testkit::call(0, "c1", "pwd")]});
+        let body = lh_testkit::events(&[
+            json!({"choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}]}),
+        ]) + "data: [DONE]\n\n";
+        let peer = Peer::start(vec![response(&body), response(&body)]);
+        let path = tmp.path().join("config.json");
+        let endpoint = format!("{}/model", peer.url);
+        write(
+            &path,
+            config(json!({"endpoint": endpoint, "model": "fixture", "allow_http": true})),
+        );
+        let mut cfg = Config::load(&path, None).unwrap();
+        cfg.file.retry_max = 3;
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let mut emit = |_: Event| Ok(());
+        let error = run(
+            &cfg,
+            &Task::Prompt("ask".into()),
+            &tmp.path().join("session"),
+            &mut NativeHost::default(),
+            None,
+            &mut Sink {
+                faulted: false,
+                origin: None,
+                spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+                emit: &mut emit,
+                live: None,
+                incarnation: None,
+                wake: None,
+                run: 1,
+                approve: None,
+                servers: &servers,
+                sessions: None,
+                queued: None,
+                seen: None,
+                done_at: None,
+                end: None,
+            },
+            &Flag::new(false),
+            &clock,
+        )
+        .unwrap_err();
+        assert_eq!(error.name(), "InconsistentFinish");
+        assert_eq!(peer.stop().len(), 1);
+    }
+
     #[test]
     fn a_running_turn_writes_the_lines_a_reader_joins_on() {
         let tmp = tempdir();
@@ -1274,11 +1321,10 @@ mod tests {
             &cfg,
             &Task::Prompt("ask".into()),
             &path,
-            &mut None,
+            &mut crate::turn::NativeHost::default(),
             None,
             &mut Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -1350,11 +1396,10 @@ mod tests {
             &cfg,
             &Task::Prompt("ask".into()),
             &path,
-            &mut None,
+            &mut crate::turn::NativeHost::default(),
             None,
             &mut Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -1428,7 +1473,6 @@ mod tests {
         };
         let mut sink = Sink {
             faulted: false,
-            warming: Some(lane),
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             emit: &mut emit,
@@ -1448,7 +1492,7 @@ mod tests {
             &cfg,
             &Task::Prompt("ask".into()),
             &path,
-            &mut None,
+            &mut NativeHost::new(lane),
             None,
             &mut sink,
             &flag,
@@ -1525,7 +1569,6 @@ mod tests {
         };
         let mut sink = Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             emit: &mut emit,
@@ -1546,7 +1589,7 @@ mod tests {
             &cfg,
             &Task::Prompt("ask".into()),
             &session,
-            &mut None,
+            &mut crate::turn::NativeHost::default(),
             None,
             &mut sink,
             &flag,
@@ -1592,11 +1635,10 @@ mod tests {
             &cfg,
             &Task::Prompt("initial".into()),
             &tmp.path().join("session"),
-            &mut None,
+            &mut crate::turn::NativeHost::default(),
             None,
             &mut Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 live: None,
@@ -1655,7 +1697,6 @@ mod tests {
             };
             let mut sink = Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 live: None,
@@ -1673,7 +1714,7 @@ mod tests {
             };
             let path = tmp.path().join("session");
             let seed = Task::Prompt("seed".into());
-            let mut log = None;
+            let mut log = crate::turn::NativeHost::default();
             let mut turn =
                 Turn::open(&cfg, &seed, &path, &mut log, &mut sink, &flag, &clock).unwrap();
             turn.record(Message::text(Role::User, "older input".into()))
@@ -1909,7 +1950,6 @@ mod tests {
         let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
         let mut sink = Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,
@@ -1930,7 +1970,7 @@ mod tests {
             &cfg,
             &Task::Prompt("go".into()),
             &tmp.path().join("session"),
-            &mut None,
+            &mut crate::turn::NativeHost::default(),
             None,
             &mut sink,
             &Flag::new(false),
@@ -1977,7 +2017,6 @@ mod tests {
         };
         let mut sink = Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,
@@ -1995,7 +2034,7 @@ mod tests {
         };
         let session = tmp.path().join("session");
         let task = Task::Prompt("work".into());
-        let mut log = None;
+        let mut log = crate::turn::NativeHost::default();
         let mut turn =
             Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
         turn.record(Message::text(Role::User, "work".into()))
@@ -2053,7 +2092,6 @@ mod tests {
         };
         let mut sink = Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,
@@ -2071,7 +2109,7 @@ mod tests {
         };
         let session = tmp.path().join("session");
         let task = Task::Prompt("work".into());
-        let mut log = None;
+        let mut log = crate::turn::NativeHost::default();
         let mut turn =
             Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
         turn.log(Record::Started { at_ms: 1 }).unwrap();

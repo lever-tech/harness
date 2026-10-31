@@ -60,6 +60,16 @@ impl Config {
         Self::parse(&path, profile, &documents, None)
     }
 
+    /// As `load`, with `profile`, else `last` while the file still has it,
+    /// from one read and parse of the file (UX14).
+    pub fn load_last(path: &Path, profile: Option<&str>, last: Option<&str>) -> Result<Self> {
+        let path = absolute(path)?;
+        let documents = documents(&path)?;
+        let names = settings::Config::names(&documents);
+        let last = last.filter(|last| names.iter().any(|name| name == last));
+        Self::parse(&path, profile.or(last), &documents, None)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             source: self.source().to_owned(),
