@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::BufReader,
+    io::{BufReader, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
@@ -55,6 +55,11 @@ const DONE: &[u8] = b"\n{\"type\":\"done\"";
 /// from the end, a chunk at a time, as far as a log goes. Only the record's
 /// kind matters to callers, so what comes back is the newest one parsed.
 fn newest(log: &File, marks: &[&[u8]]) -> Option<Record> {
+    newest_at(log, marks).map(|(record, _)| record)
+}
+/// The record and its complete-line end boundary. Accounting appends after a
+/// Done must not turn that old completion into new unseen work.
+fn newest_at(log: &File, marks: &[&[u8]]) -> Option<(Record, u64)> {
     const CHUNK: usize = 64 * 1024;
     let end = log.metadata().ok()?.len() as usize;
     let (mut tail, mut start) = (Vec::new(), end);
@@ -77,7 +82,8 @@ fn newest(log: &File, marks: &[&[u8]]) -> Option<Record> {
             let Some(end) = line.iter().position(|&b| b == b'\n') else {
                 continue;
             };
-            return json::parse(&line[..=end]).ok();
+            let record = json::parse(&line[..=end]).ok()?;
+            return Some((record, (start + at + end + 2) as u64));
         }
         if let Some(cut) = tail.iter().position(|&b| b == b'\n') {
             tail.truncate(cut + 1);
@@ -111,28 +117,35 @@ pub fn working(path: &Path) -> Result<Option<(&'static str, Option<u64>)>> {
     Ok(Some((activity, history.started_ms)))
 }
 
-/// The file a view leaves when it has shown a session: the log's own write
-/// time is compared with it, so a turn that ended after it is news.
+/// The last real Done boundary a view showed, as a decimal log offset.
+/// Warming and other metadata may advance the log without completing a turn.
 pub const SEEN: &str = ".seen";
 
-/// `path`'s newest turn ended after a view last showed it, and none runs: a
-/// session that is done and not checked yet.
+/// `path`'s newest turn ended and that exact completion has not been shown.
+/// A cut last line, an active turn, or a warm-only append is not a completion.
 pub fn unchecked(path: &Path) -> bool {
-    let modified = |name: &str| std::fs::metadata(path.join(name)).and_then(|file| file.modified());
-    let Ok(log) = modified(LOG) else {
+    let Some((Record::Done { .. }, end)) = reader(path)
+        .ok()
+        .and_then(|log| newest_at(&log, &[STARTED, DONE]))
+    else {
         return false;
     };
-    let seen = modified(SEEN);
-    match seen {
-        Ok(seen) => log > seen,
-        Err(_) => true,
-    }
+    let seen = File::open(path.join(SEEN)).ok().and_then(|file| {
+        let mut text = String::new();
+        file.take(32).read_to_string(&mut text).ok()?;
+        text.parse::<u64>().ok()
+    });
+    seen != Some(end)
 }
 
-/// Note that a view showed `path` as it stands: what it does after this is
-/// news. A session whose directory cannot be written stays unchecked.
+/// Record only the completion observed now, not a later append's mtime.
+/// A missing or unwritable marker leaves the completion unchecked.
 pub fn checked(path: &Path) {
-    let _ = std::fs::write(path.join(SEEN), "");
+    let end = reader(path)
+        .ok()
+        .and_then(|log| newest_at(&log, &[DONE]))
+        .map_or(0, |(_, end)| end);
+    let _ = std::fs::write(path.join(SEEN), end.to_string());
 }
 
 /// One picker row.
@@ -226,6 +239,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_new_complete_done_marks_a_session_unseen() {
+        use std::io::Write;
+        let tmp = crate::test_support::tempdir();
+        let path = tmp.path();
+        let log = path.join(LOG);
+        crate::file::create_file(&log, b"{}\n").unwrap();
+        let append = |record: Record| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+        };
+        assert!(!unchecked(path));
+        append(Record::Started { at_ms: 1 });
+        assert!(!unchecked(path));
+        append(Record::done(&Ok(super::super::Outcome::Completed), 1));
+        assert!(unchecked(path));
+        checked(path);
+        assert!(!unchecked(path));
+        let first = std::fs::read_to_string(path.join(SEEN)).unwrap();
+        append(Record::Warm(super::super::Warm {
+            at_ms: 2,
+            phase: lh_core::warming::Phase::Idle,
+            source: first.parse().unwrap(),
+            exchange: super::super::Attempt {
+                attempt: 1,
+                body_sha256: "0123456789abcdef".into(),
+                ..super::super::Attempt::default()
+            },
+        }));
+        assert!(!unchecked(path), "warm billing is not newly finished work");
+        checked(path);
+        assert_eq!(std::fs::read_to_string(path.join(SEEN)).unwrap(), first);
+        append(Record::Started { at_ms: 3 });
+        assert!(!unchecked(path));
+        let done =
+            serde_json::to_vec(&Record::done(&Ok(super::super::Outcome::Completed), 2)).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(&done).unwrap();
+        assert!(!unchecked(path), "a torn Done has not completed a turn");
+        file.write_all(b"\n").unwrap();
+        assert!(unchecked(path));
+        checked(path);
+        assert!(!unchecked(path));
+        assert_ne!(std::fs::read_to_string(path.join(SEEN)).unwrap(), first);
+    }
+
+    #[test]
     fn settings_are_found_wherever_a_read_cuts_them() {
         let tmp = crate::test_support::tempdir();
         let path = tmp.path().join("log");
@@ -246,8 +305,13 @@ mod tests {
         for after in afters {
             let body = format!("{{\"type\":\"session\"}}\n{line}{after}");
             std::fs::write(&path, body).unwrap();
-            let found = settings(&File::open(&path).unwrap());
+            let log = File::open(&path).unwrap();
+            let found = settings(&log);
             assert_eq!(found.map(|s| s.profile), Some("found".into()));
+            assert_eq!(
+                newest_at(&log, &[SETTINGS]).unwrap().1,
+                ("{\"type\":\"session\"}\n".len() + line.len()) as u64
+            );
         }
         // A settings line still being written is not one.
         std::fs::write(&path, format!("{{}}\n{}", line.trim_end())).unwrap();

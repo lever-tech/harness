@@ -11,13 +11,15 @@ use crate::{
     trace::Trace,
     url::Url,
     usage::{Rate, Speed, Usage, UsageTotal},
+    warming::Phase,
     wire::{CacheTtl, Effort, Wire},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Messages a web replay keeps in a session's tail. The terminal UI reads a
-/// log with `follow_all`, whose tail is the whole log within its byte limit.
+/// Messages a web replay keeps in a session's tail. The terminal UI's
+/// `follow_all` keeps every message. Both retain at most this many warm
+/// exchanges; their lifetime billing is folded independently of the tail.
 pub const REPLAY_LIMIT: usize = 64;
 /// A failure's facts in one line, cut to this many bytes.
 const DETAIL_LIMIT: usize = 4096;
@@ -52,6 +54,8 @@ pub enum Record {
         at_ms: u64,
     },
     Attempt(Attempt),
+    /// A billed cache refresh, never part of the conversation or a turn boundary.
+    Warm(Warm),
     /// Opt-in local metadata; never part of the model-visible conversation.
     Trace(Trace),
     /// An `agent` call sends the child `name`, in `agents/NAME`, a message:
@@ -219,6 +223,8 @@ pub struct Attempt {
     pub usage: Option<Usage>,
     /// The server's own timing, from llama.cpp.
     pub timings: Option<Speed>,
+    /// Absent only in the redacted wire form; canonical metadata requires it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_sha256: String,
     /// Replies whose thinking the body left out: their provider state did
     /// not go, or history before them changed.
@@ -235,18 +241,21 @@ fn is_zero(count: &usize) -> bool {
 impl Attempt {
     /// Validate canonical attempt metadata, as session readers and writers do.
     pub fn valid(&self) -> bool {
+        self.metadata_valid()
+            && (self.error.is_none() || (self.usage.is_none() && self.timings.is_none()))
+    }
+    /// Checks shared exchange facts without assuming an answer was usable.
+    fn metadata_valid(&self) -> bool {
         let span = |span: Option<[u64; 2]>| span.is_none_or(|[first, last]| first <= last);
         let server = |rate: Option<Rate>| rate.is_none_or(|rate| !rate.measured);
         let timings = self
             .timings
             .is_none_or(|t| server(t.encode) && server(t.decode));
-        let ok = self.error.is_none();
         valid_failure(&self.error, &self.detail, &self.at)
             && self.attempt > 0
             && span(self.output_ms)
             && span(self.answer_ms)
             && timings
-            && (ok || (self.usage.is_none() && self.timings.is_none()))
             && (self.cost_usd_estimate).is_none_or(|cost| cost.is_finite() && cost >= 0.0)
             && self.body_sha256.len() == 16
             && self.body_sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -290,6 +299,35 @@ impl Attempt {
             total.timed(self.speed());
         } else if self.output_ms.is_some() {
             total.add(None, None);
+        }
+    }
+}
+/// One cache refresh against the request snapshot at the log boundary
+/// `source`. Only exchange metadata is kept: no generated message or provider
+/// state may enter the conversation. `at_ms` is the request's wall-clock time.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Warm {
+    pub at_ms: u64,
+    pub phase: Phase,
+    pub source: u64,
+    pub exchange: Attempt,
+}
+impl Warm {
+    /// An unusable answer can still have trustworthy provider metering.
+    pub fn valid(&self) -> bool {
+        self.exchange.metadata_valid()
+    }
+    /// Count the exchange even when its discarded answer was empty, capped,
+    /// or failed. Missing metering remains unknown, never a free refresh.
+    pub fn count(&self, total: &mut UsageTotal) {
+        total.add(self.exchange.usage, self.exchange.cost_usd_estimate);
+        total.timed(self.exchange.speed());
+        // Input accounting can precede unknown generated output on a broken
+        // stream. Keep that observed spend, but never call the bill complete.
+        if self.exchange.error.is_some() {
+            total.complete = false;
+            total.unpriced = true;
         }
     }
 }
@@ -338,4 +376,114 @@ pub fn valid_failure(error: &Option<String>, detail: &Option<String>, at: &Optio
 pub struct Child {
     pub profile: String,
     pub sent: u64,
+}
+
+#[cfg(test)]
+mod warming_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn warm() -> Warm {
+        Warm {
+            at_ms: 12,
+            phase: Phase::Idle,
+            source: 10,
+            exchange: Attempt {
+                attempt: 1,
+                http_status: 200,
+                error: Some("IncompleteResponse".into()),
+                usage: Some(
+                    Usage::parse(&json!({
+                        "prompt_tokens": 100, "completion_tokens": 1, "cost": 0.25
+                    }))
+                    .unwrap(),
+                ),
+                cost_usd_estimate: Some(0.5),
+                body_sha256: "0123456789abcdef".into(),
+                ..Attempt::default()
+            },
+        }
+    }
+
+    #[test]
+    fn failed_warming_keeps_metering_without_relaxing_inference_attempts() {
+        let mut warm = warm();
+        assert!(warm.valid());
+        assert!(!warm.exchange.valid());
+        let mut total = UsageTotal::default();
+        warm.count(&mut total);
+        assert_eq!((total.prompt, total.completion), (100, 1));
+        assert_eq!(total.cost_usd, 0.25);
+        assert!(!total.complete && total.priced && total.unpriced && !total.estimated);
+        warm.exchange.usage.as_mut().unwrap().cost_usd = None;
+        let mut estimated = UsageTotal::default();
+        warm.count(&mut estimated);
+        assert_eq!(estimated.cost_usd, 0.5);
+        assert!(estimated.estimated);
+        warm.exchange.usage = None;
+        let mut unknown = UsageTotal::default();
+        warm.count(&mut unknown);
+        assert!(!unknown.complete && unknown.unpriced);
+    }
+
+    #[test]
+    fn warming_shares_metadata_checks_and_has_a_strict_round_trip() {
+        let warm = warm();
+        let value = serde_json::to_value(Record::Warm(warm.clone())).unwrap();
+        assert_eq!(value["type"], "warm");
+        assert_eq!(value["phase"], "idle");
+        let Record::Warm(decoded) = serde_json::from_value(value.clone()).unwrap() else {
+            panic!("expected warm record");
+        };
+        assert_eq!(decoded, warm);
+        let mut invalid = value;
+        invalid["extra"] = json!(true);
+        assert!(serde_json::from_value::<Record>(invalid).is_err());
+        for mutation in 0..5 {
+            let mut invalid = warm.clone();
+            match mutation {
+                0 => invalid.exchange.attempt = 0,
+                1 => invalid.exchange.body_sha256.clear(),
+                2 => invalid.exchange.output_ms = Some([2, 1]),
+                3 => invalid.exchange.cost_usd_estimate = Some(f64::NAN),
+                4 => invalid.exchange.error = Some("not an error name".into()),
+                _ => unreachable!(),
+            }
+            assert!(!invalid.valid());
+        }
+    }
+}
+
+#[cfg(test)]
+mod warming_partial_tests {
+    use super::*;
+    #[test]
+    fn partial_refresh_keeps_observed_billing_without_claiming_a_final_bill() {
+        let warm = Warm {
+            at_ms: 1,
+            phase: Phase::Streaming,
+            source: 128,
+            exchange: Attempt {
+                attempt: 1,
+                http_status: 200,
+                error: Some("IncompleteStream".into()),
+                usage: Some(
+                    Usage::parse(&serde_json::json!({
+                        "prompt_tokens": 1000, "completion_tokens": 0
+                    }))
+                    .unwrap(),
+                ),
+                cost_usd_estimate: Some(0.01),
+                body_sha256: "0123456789abcdef".into(),
+                ..Attempt::default()
+            },
+        };
+        assert!(warm.valid());
+        let mut total = UsageTotal::default();
+        warm.count(&mut total);
+        assert_eq!(total.prompt, 1000);
+        assert_eq!(total.cost_usd, 0.01);
+        assert!(total.priced && total.estimated && total.unpriced);
+        assert!(!total.complete);
+    }
 }

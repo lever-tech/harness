@@ -89,6 +89,9 @@ pub mod session;
 // API key commands and ChatGPT login.
 pub mod auth;
 
+// Bounded auxiliary prompt-cache refreshes.
+pub mod warming;
+
 // ======== Programs
 
 // One turn: model calls and tool calls.

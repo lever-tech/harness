@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-const PROTOCOL: u32 = 4;
+const PROTOCOL: u32 = 5;
 const FRAME: usize = 8 * 1024 * 1024;
 const CLIENTS: usize = 64;
 #[cfg(test)]

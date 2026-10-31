@@ -316,6 +316,14 @@ pub trait Decode {
     const LIMIT: usize;
     /// Takes one event. True at the stream's end marker.
     fn event(&mut self, event: Event) -> Result<bool>;
+    /// Discard output and drain accounting to the protocol's terminal marker.
+    /// Unlike `event`, this never assembles or repairs an assistant message.
+    fn accounting(&mut self, event: Event) -> Result<bool>;
+    /// Whether ordinary decoding saw its protocol's terminal marker. A
+    /// caller must separately require successful trailing transport framing.
+    fn terminal(&self) -> bool;
+    /// Metering observed so far, independently of a usable assistant message.
+    fn usage(&self) -> Result<Option<Usage>>;
     /// The text and reasoning streamed so far.
     fn shown(&self) -> (&str, &str);
     /// Bytes streamed so far: of the answer (text and tool arguments), and of
@@ -342,6 +350,18 @@ pub fn decode<D: Decode>(
         }
     }
     Ok(())
+}
+
+/// Drains discarded output through terminal accounting, including the trailing
+/// transport framing. EOF without a protocol terminator is never a refresh.
+pub fn account<D: Decode>(decoder: &mut D, input: impl BufRead) -> Result<()> {
+    let mut events = Events::new(input, D::LIMIT);
+    while let Some(event) = events.event()? {
+        if decoder.accounting(event)? {
+            return events.finish();
+        }
+    }
+    Err(Error::new("IncompleteStream"))
 }
 
 /// Decodes `input`, read `width` bytes at a time.

@@ -64,6 +64,7 @@ pub(super) struct Session {
     incarnation: String,
     machine: Mutex<Machine>,
     state: Arc<Mutex<State>>,
+    warming: Arc<crate::warming::Lane>,
     #[cfg(test)]
     after_finish_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -76,6 +77,7 @@ struct Machine {
     variables: Option<Arc<Variables>>,
     pending: SettingsChange,
     pending_error: Option<(&'static str, u64)>,
+    warming_error: Option<&'static str>,
     clock: Clock,
     pin: Option<Pin>,
 }
@@ -261,6 +263,7 @@ impl Session {
             reaper,
             approvals,
             incarnation,
+            warming: crate::warming::Lane::new(clock.clone()),
             machine: Mutex::new(Machine {
                 cfg: None,
                 queue: Arc::new(Queue::default()),
@@ -269,6 +272,7 @@ impl Session {
                 clock,
                 pending: SettingsChange::default(),
                 pending_error: None,
+                warming_error: None,
                 pin: None,
             }),
             #[cfg(test)]
@@ -407,12 +411,18 @@ impl Session {
         Ok(())
     }
     pub fn detach(&self, client: &str) {
+        let _machine = lock(&self.machine);
         let mut state = lock(&self.state);
         state.views.remove(client);
         for recovery in &mut state.returned {
             if recovery.recipient.as_deref() == Some(client) {
                 recovery.recipient = None;
             }
+        }
+        let stop = state.views.is_empty() && state.busy.is_none();
+        drop(state);
+        if stop {
+            self.warming.stop();
         }
     }
     pub fn busy(&self) -> Option<u64> {
@@ -424,6 +434,7 @@ impl Session {
             state.shutting_down = true;
             state.handle.clone()
         };
+        self.warming.stop();
         // stop synchronously publishes Resolved, so no callback lock is held.
         if let Some(handle) = handle {
             handle.stop();
@@ -444,7 +455,8 @@ impl Session {
     }
     /// Reserve before releasing this owner's last set reference. Normal
     /// eviction also checks idle/unattached under the registry map lock.
-    /// Full cleanup capacity leaves this owner and its resources unchanged.
+    /// Full cleanup capacity leaves MCP resources with this owner; warming
+    /// is stopped before retirement and pending billing must be saved first.
     pub fn retire(&self) -> bool {
         let Some(mut machine) = try_lock(&self.machine) else {
             return false;
@@ -452,6 +464,10 @@ impl Session {
         // The worker publishes idle only after releasing the writer and all
         // approval callbacks. It never joins a parent waiting on a child.
         if lock(&self.state).busy.is_some() {
+            return false;
+        }
+        self.warming.stop();
+        if self.warming.retained() {
             return false;
         }
         if let Some(servers) = &machine.servers {
@@ -464,10 +480,16 @@ impl Session {
     }
     pub fn retained(&self) -> bool {
         let state = lock(&self.state);
-        state.busy.is_some() || !state.returned.is_empty() || state.settings_pending || state.pinned
+        let retained = state.busy.is_some()
+            || !state.returned.is_empty()
+            || state.settings_pending
+            || state.pinned;
+        drop(state);
+        retained || self.warming.retained()
     }
     /// Maintenance never owns inference or completion: it only propagates
-    /// linked cancellation, retries idle settings, and releases finished pins.
+    /// linked cancellation, ticks warming, persists idle metadata/settings,
+    /// and releases finished pins. Warming timers alone retain no owner.
     pub fn maintain(&self) {
         self.maintain_settings(true);
     }
@@ -481,7 +503,30 @@ impl Session {
                 handle.stop();
             }
         }
+        let (active, attached, stopping, cancelled) = {
+            let state = lock(&self.state);
+            (
+                state.busy.is_some(),
+                !state.views.is_empty(),
+                state.shutting_down,
+                state.handle.as_ref().is_some_and(control::Handle::stopped)
+                    || state
+                        .work
+                        .as_ref()
+                        .is_some_and(|work| work.flag.load(Ordering::Acquire))
+                    || state
+                        .link
+                        .as_ref()
+                        .is_some_and(|link| link.flag.load(Ordering::Acquire)),
+            )
+        };
+        // The published cursor may lag another process's writes. Observe the
+        // physical log, without holding state, before any refresh can launch.
+        let log_end = std::fs::metadata(self.path.join(LOG)).ok().map(|m| m.len());
+        self.warming
+            .tick(active, attached, stopping, cancelled, log_end);
         if settings {
+            self.idle_warming(&mut machine);
             self.idle_settings(&mut machine);
         }
         if machine.pin.as_ref().is_some_and(|pin| {
@@ -490,6 +535,51 @@ impl Session {
         }) {
             machine.pin = None;
             lock(&self.state).pinned = false;
+        }
+    }
+    // Admission and this short persistence step share machine: a new turn
+    // cannot take the writer while these records are outside the lane. Never
+    // drain active work; its Turn owns persistence and joining its refresh.
+    fn idle_warming(&self, machine: &mut Machine) {
+        if lock(&self.state).busy.is_some() {
+            return;
+        }
+        let records = self.warming.take_records();
+        if records.is_empty() {
+            machine.warming_error = None;
+            return;
+        }
+        let mut appended = 0;
+        let result: Result<()> = (|| {
+            let mut writer = session::Session::existing(&self.path)?;
+            writer.load(&crate::cancel::Flag::new(false))?;
+            self.warming.capacity(writer.reserve_warming());
+            for warm in &records {
+                let record = Record::Warm(warm.clone());
+                writer.append(record.clone())?;
+                // Observation may fail after a durable append. Restore only
+                // the unwritten suffix, never this already billed record.
+                appended += 1;
+                self.warming.capacity(writer.reserve_warming());
+                self.warming.boundary(writer.bytes());
+                lock(&self.state).event(Event::Record(record), &self.path)?;
+            }
+            Ok(())
+        })();
+        if appended < records.len() {
+            self.warming
+                .restore_records(records.into_iter().skip(appended).collect());
+        } else {
+            self.warming.records_persisted();
+        }
+        match result {
+            Ok(()) => machine.warming_error = None,
+            Err(error) => {
+                if machine.warming_error.replace(error.name()) != Some(error.name()) {
+                    let _ = lock(&self.state)
+                        .warn(format!("cache warming not saved: {}", error.name()));
+                }
+            }
         }
     }
     // Persist during idle maintenance, not admission: an admission must not
@@ -599,11 +689,13 @@ impl Session {
         if writer.history.settings.as_ref() != Some(&settings) {
             let record = Record::Settings(settings);
             writer.append(record.clone())?;
+            self.warming.invalidate("settings changed");
             lock(&self.state).event(Event::Record(record), &self.path)?;
         }
         if let Some(frame) = frame
             && writer.frame(frame.clone())?
         {
+            self.warming.invalidate("frame changed");
             lock(&self.state).event(Event::Record(Record::Frame(frame)), &self.path)?;
         }
         machine.pending = SettingsChange::default();
@@ -825,6 +917,8 @@ impl Session {
             state.handle = Some(target.handle.clone());
             fence
         };
+        self.warming.invalidate("waiting for real request");
+        self.warming.set_active(true);
         let session = self.clone();
         let interactive = interactive && self.approvals;
         let worker_cfg = cfg.clone();
@@ -836,6 +930,8 @@ impl Session {
             state.busy = None;
             state.initial = None;
             state.handle = None;
+            drop(state);
+            self.warming.set_active(false);
             return Err(error.into());
         }
         machine.cfg = Some(cfg);
@@ -886,10 +982,16 @@ impl Session {
             )
         };
         let incarnation = self.incarnation.clone();
+        let mut configure_warming = true;
         loop {
             let mut seen = run.seen;
             let mut done = None;
             let mut emit = |event| {
+                // Turn already invalidates frame/history edits. Settings
+                // emitted by its settlement also end the prior snapshot.
+                if matches!(&event, Event::Record(Record::Settings(_))) {
+                    self.warming.invalidate("settings changed");
+                }
                 if let Event::Record(record @ Record::Done { .. }) = event {
                     done = Some(record);
                     Ok(())
@@ -921,6 +1023,16 @@ impl Session {
                 cfg.profile.environment = launcher;
             }
             let result = catch_unwind(AssertUnwindSafe(|| {
+                // Client setup may read a custom CA file. Do it once for the
+                // accepted worker, outside both owner locks, like inference.
+                if configure_warming {
+                    configure_warming = false;
+                    if let Err(error) = self.warming.configure(&cfg) {
+                        let result = Err(error);
+                        let _ = emit(Event::Record(Record::done(&result, 0)));
+                        return result;
+                    }
+                }
                 turn::run(
                     &cfg,
                     &task,
@@ -935,6 +1047,7 @@ impl Session {
                         emit: &mut emit,
                         approve: interactive.then_some(&mut approve as &mut turn::Approve),
                         queued: Some(&queue),
+                        warming: Some(self.warming.clone()),
                         servers: servers.as_deref().expect("active MCP set"),
                         sessions: self.sessions.as_deref(),
                         seen: seen.as_mut(),
@@ -1097,7 +1210,17 @@ impl Session {
             }
             None
         };
+        let stop_warming = state.shutting_down || state.views.is_empty() || stopped;
         drop(state);
+        if text.is_none() {
+            // turn::run has returned and released the writer before finish.
+            // Keep the lane active across accepted follow-ups, and leave all
+            // pending billing available to idle maintenance or the next Turn.
+            self.warming.set_active(false);
+            if stop_warming {
+                self.warming.stop();
+            }
+        }
         #[cfg(test)]
         if let Some(after) = lock(&self.after_finish_publish).take() {
             after();
@@ -1135,6 +1258,7 @@ impl Session {
         let handle = state.handle.clone().expect("running handle");
         // stop synchronously publishes Resolved, which takes state again.
         drop(state);
+        self.warming.stop();
         handle.stop();
         true
     }
@@ -1153,6 +1277,7 @@ impl Session {
         };
         // Ordinary stop overrides send-now even if that intent stopped the
         // same handle already. Never carry restart authorization past Ctrl-C.
+        self.warming.stop();
         handle.stop();
         true
     }
@@ -1212,6 +1337,7 @@ impl Session {
         let inputs = state.recover(client, returned, claim)?;
         Ok(Status {
             incarnation: self.incarnation.clone(),
+            warming: self.warming.status(),
             busy: state.busy,
             seen: state.log_end,
             queued: state
@@ -1245,6 +1371,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.warming.stop();
         let machine = self
             .machine
             .get_mut()
@@ -1574,6 +1701,114 @@ mod tests {
         let mut cfg = Config::load(&config_path, None).unwrap();
         cfg.variables = Arc::new(Variables::new(Vec::new()));
         cfg
+    }
+    fn warming_owner(path: &Path) -> (Arc<Session>, Clock) {
+        let cfg = config_at(path, "http://127.0.0.1:1/chat/completions");
+        let clock = Clock::test(None);
+        let owner = Session::new(path.join("session"), path.join("sessions"), clock.clone());
+        let (mut writer, _) = session::Session::open(&owner.path).unwrap();
+        writer
+            .start(
+                session::Header {
+                    environment: cfg.profile.environment.clone(),
+                    created_ms: clock.wall_ms(),
+                },
+                turn::frame(&cfg, &[]),
+            )
+            .unwrap();
+        drop(writer);
+        (owner, clock)
+    }
+    fn warm(clock: &Clock, source: u64) -> crate::record::Warm {
+        crate::record::Warm {
+            at_ms: clock.wall_ms(),
+            phase: lh_core::warming::Phase::Idle,
+            source,
+            exchange: crate::record::Attempt {
+                attempt: 1,
+                http_status: 200,
+                body_sha256: "0123456789abcdef".into(),
+                ..Default::default()
+            },
+        }
+    }
+    fn take_warms(owner: &Session) -> Vec<crate::record::Warm> {
+        let records = owner.warming.take_records();
+        // Tests inspect/discard the borrow instead of persisting it. Release
+        // that retention too, so even a failed assertion has bounded cleanup.
+        owner.warming.records_persisted();
+        records
+    }
+    #[test]
+    fn idle_warming_preserves_records_while_busy_or_writer_is_contended() {
+        let tmp = tempdir();
+        let (owner, clock) = warming_owner(tmp.path());
+        let writer = session::Session::existing(&owner.path).unwrap();
+        let _idle = SyntheticIdleOnPanic(&owner);
+        let before = fs::read(owner.path.join(LOG)).unwrap();
+        let record = warm(&clock, 1);
+        owner.warming.restore_records(vec![record.clone()]);
+        lock(&owner.state).busy = Some(1);
+        owner.warming.set_active(true);
+        owner.maintain();
+        let pending = take_warms(&owner);
+        lock(&owner.state).busy = None;
+        owner.warming.set_active(false);
+        assert_eq!(pending, vec![record.clone()]);
+        owner.warming.restore_records(pending);
+        owner.maintain();
+        let pending = take_warms(&owner);
+        assert_eq!(pending, vec![record.clone()]);
+        assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), before);
+        owner.warming.restore_records(pending);
+        assert!(owner.retained(), "unwritten billing must keep the owner");
+        drop(writer);
+        owner.maintain();
+        owner.maintain();
+        assert!(take_warms(&owner).is_empty());
+        assert!(!owner.retained());
+        let bytes = fs::read(owner.path.join(LOG)).unwrap();
+        let records = session::range(&owner.path, before.len() as u64, bytes.len() as u64).unwrap();
+        assert_eq!(records.len(), 1, "a restored record is appended only once");
+        assert!(matches!(&records[0].1, Record::Warm(saved) if saved == &record));
+        assert_eq!(lock(&owner.state).log_end, Some(bytes.len() as u64));
+    }
+    #[test]
+    fn idle_warming_restores_all_records_when_loading_fails() {
+        let tmp = tempdir();
+        let (owner, clock) = warming_owner(tmp.path());
+        let mut damaged = fs::read(owner.path.join(LOG)).unwrap();
+        damaged.extend_from_slice(b"not a record\n");
+        fs::write(owner.path.join(LOG), &damaged).unwrap();
+        let record = warm(&clock, 1);
+        owner.warming.restore_records(vec![record.clone()]);
+        owner.maintain();
+        // Remove pending billing before assertions: this deliberately invalid
+        // log can never be flushed by the owner's shutdown fallback.
+        let pending = take_warms(&owner);
+        assert_eq!(pending, vec![record]);
+        assert_eq!(fs::read(owner.path.join(LOG)).unwrap(), damaged);
+    }
+    #[test]
+    fn idle_warming_restores_only_the_unappended_suffix() {
+        let tmp = tempdir();
+        let (owner, clock) = warming_owner(tmp.path());
+        let before = fs::metadata(owner.path.join(LOG)).unwrap().len();
+        let first = warm(&clock, 1);
+        let mut invalid = warm(&clock, 2);
+        invalid.exchange.body_sha256.clear();
+        owner
+            .warming
+            .restore_records(vec![first.clone(), invalid.clone()]);
+        owner.maintain();
+        // The deliberately invalid suffix must not reach Drop's idle flush.
+        let pending = take_warms(&owner);
+        assert_eq!(pending, vec![invalid]);
+        let end = fs::metadata(owner.path.join(LOG)).unwrap().len();
+        let records = session::range(&owner.path, before, end).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(matches!(&records[0].1, Record::Warm(saved) if saved == &first));
+        assert_eq!(lock(&owner.state).log_end, Some(end));
     }
     fn finished(session: &Session, client: &str) -> Update {
         let end = Instant::now() + HANG;
@@ -3090,6 +3325,7 @@ mod tests {
         let servers = Servers::new(clock.clone());
         let mut emit = |_| Ok(());
         let mut sink = crate::turn::Sink {
+            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,

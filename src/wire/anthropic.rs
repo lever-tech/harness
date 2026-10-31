@@ -21,6 +21,8 @@ pub struct Decoder {
     blocks: Vec<Value>,
     /// The block streaming, by index.
     open: Option<usize>,
+    /// Next block index while output is discarded for accounting.
+    accounting_blocks: usize,
     /// The JSON a `tool_use` block's input streamed so far.
     input: String,
     content: String,
@@ -48,6 +50,81 @@ impl Decode for Decoder {
         self.data(&value, name)?;
         Ok(self.done)
     }
+    fn accounting(&mut self, event: sse::Event) -> Result<bool> {
+        let value = json::value(&event.data)?;
+        let name = text(&value, "type")?;
+        if !matches!(event.name.as_str(), "" | "message") && event.name != name {
+            return Err(Error::new("InvalidStream"));
+        }
+        let known = matches!(
+            name,
+            "content_block_start"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "message_delta"
+                | "message_stop"
+        );
+        match name {
+            "error" => return Err(Error::new("ProviderError")),
+            "message_start" if !self.started => {
+                self.started = true;
+                self.count(field(&value, "message")?.get("usage"))?;
+            }
+            "message_start" => return Err(Error::new("InvalidStream")),
+            _ if !known => {}
+            _ if !self.started || self.stop.is_some() && name != "message_stop" => {
+                return Err(Error::new("InvalidStream"));
+            }
+            "content_block_start" => {
+                let index = index(&value)?;
+                if self.open.is_some() || index != self.accounting_blocks {
+                    return Err(Error::new("InvalidStream"));
+                }
+                if !field(&value, "content_block")?.is_object() {
+                    return Err(Error::new("InvalidStream"));
+                }
+                self.open = Some(index);
+                self.accounting_blocks += 1;
+            }
+            "content_block_delta" | "content_block_stop" => {
+                if self.open != Some(index(&value)?) {
+                    return Err(Error::new("InvalidStream"));
+                }
+                if name == "content_block_stop" {
+                    self.open = None;
+                } else if !field(&value, "delta")?.is_object() {
+                    return Err(Error::new("InvalidStream"));
+                }
+            }
+            "message_delta" => {
+                if self.open.is_some() {
+                    return Err(Error::new("InvalidStream"));
+                }
+                self.count(value.get("usage"))?;
+                let reason = text(field(&value, "delta")?, "stop_reason")?;
+                if reason.is_empty() {
+                    return Err(Error::new("InvalidStream"));
+                }
+                self.stop = Some(reason.into());
+            }
+            _ => {
+                if self.stop.is_none() || self.open.is_some() {
+                    return Err(Error::new("InvalidStream"));
+                }
+                self.done = true;
+            }
+        }
+        Ok(self.done)
+    }
+    fn terminal(&self) -> bool {
+        self.done
+    }
+    fn usage(&self) -> Result<Option<Usage>> {
+        if self.usage.is_empty() {
+            return Ok(None);
+        }
+        Usage::anthropic(&Value::Object(self.usage.clone())).map(Some)
+    }
     /// The reasoning is the thinking text, empty where the model hides it.
     fn shown(&self) -> (&str, &str) {
         (&self.content, &self.reasoning)
@@ -67,10 +144,9 @@ impl Decode for Decoder {
         if (self.stop.as_deref() == Some("tool_use")) == message.tool_calls.is_empty() {
             return Err(Error::new("InvalidToolCall"));
         }
-        let usage = (!self.usage.is_empty()).then(|| Value::Object(self.usage.clone()));
         Ok(ModelResult {
             message,
-            usage: usage.as_ref().map(Usage::anthropic).transpose()?,
+            usage: self.usage()?,
             speed: Default::default(),
             replaced: self.replaced.clone(),
         })
@@ -300,6 +376,23 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
         message,
         Replay::new(Wire::AnthropicMessages, blocks.to_vec()),
     )
+}
+
+/// A background replay may change only the output cap. Budget-based thinking
+/// couples that cap to its budget and cache identity, so never adjust or turn
+/// it off to make a one-token request fit. Unknown thinking shapes also skip.
+pub fn check_warming(body: &Value) -> Result<()> {
+    let Some(thinking) = body.get("thinking") else {
+        return Ok(());
+    };
+    if matches!(
+        thinking.get("type").and_then(Value::as_str),
+        Some("adaptive" | "disabled")
+    ) && thinking.get("budget_tokens").is_none()
+    {
+        return Ok(());
+    }
+    Err(Error::new("UnsafeWarmThinking"))
 }
 
 /// The request body without `extra_body`, which the caller merges, the hash

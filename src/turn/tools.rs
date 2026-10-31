@@ -756,6 +756,7 @@ mod tests {
             let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
             let mut emit = |_| Ok(());
             let mut sink = Sink {
+                warming: None,
                 origin: None,
                 spawn: host.spawn(),
                 live: None,
@@ -873,6 +874,7 @@ mod tests {
             let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
             let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
             let sink = &mut Sink {
+                warming: None,
                 origin: None,
                 spawn: host.spawn(),
                 live: None,

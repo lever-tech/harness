@@ -518,6 +518,8 @@ fn media_diagnostics(messages: &[Message]) -> MediaDiagnostics {
 struct Phase {
     name: &'static str,
     attempts: Vec<Attempt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warming: Vec<lh::session::Warm>,
     compacting: usize,
     removed: usize,
     error: Option<String>,
@@ -550,6 +552,11 @@ impl Phase {
                 require(!failed, "EvalProviderFailure")?;
                 require(self.output_within_8192 != Some(false), "EvalOutputLimit")?;
                 require(self.attempts.len() == 1, "EvalAttemptBound")?;
+            }
+            Event::Record(Record::Warm(mut warm)) => {
+                warm.exchange.detail = None;
+                warm.exchange.at = None;
+                self.warming.push(warm);
             }
             Event::Record(Record::Message { message }) if message.role == Role::Assistant => {
                 let proposed = !message.tool_calls.is_empty();
@@ -591,6 +598,7 @@ fn phase(
     let mut sink = Sink {
         origin: None,
         spawn: host.spawn(),
+        warming: None,
         emit: &mut emit,
         approve: None,
         servers: &servers,
@@ -699,7 +707,7 @@ fn run(config: &Path, output: &Path, case: Case) -> Result<()> {
             require(total < 3, "EvalAttemptBound")?;
             let path = &branches[usize::from(i != 0)];
             let phase = phase(&cfg, path, name, i == 1, &flag, &clock, case)?;
-            total += phase.attempts.len();
+            total += phase.attempts.len() + phase.warming.len();
             let usable = phase.usable(i == 1);
             let scored = phase.score.as_ref().is_some_and(|s| s.pass);
             if i == 1 {
@@ -1371,6 +1379,41 @@ printf 'synthetic-eval-key\n'
             assert!(!score(&answer(&summary().replace(correct, wrong)), true).pass);
         }
     }
+    #[test]
+    fn warming_is_reported_without_becoming_an_answer_attempt_or_message() {
+        let mut phase = Phase::default();
+        phase
+            .emit(
+                Event::Record(Record::Warm(lh::session::Warm {
+                    at_ms: 1,
+                    phase: lh_core::warming::Phase::Streaming,
+                    source: 10,
+                    exchange: Attempt {
+                        attempt: 1,
+                        error: Some("EmptyResponse".into()),
+                        detail: Some("synthetic-private-detail".into()),
+                        at: Some("synthetic-private-place".into()),
+                        usage: Some(lh::usage::Usage::parse(&usage(1, true)).unwrap()),
+                        body_sha256: "0123456789abcdef".into(),
+                        ..Attempt::default()
+                    },
+                })),
+                false,
+                Case::Legacy,
+            )
+            .unwrap();
+        assert!(phase.attempts.is_empty());
+        assert!(phase.messages.is_empty());
+        assert_eq!(phase.output_within_8192, None);
+        assert_eq!(phase.warming.len(), 1);
+        assert_eq!(
+            phase.warming[0].exchange.usage.unwrap().cost_usd,
+            Some(0.001)
+        );
+        assert!(phase.warming[0].exchange.detail.is_none());
+        assert!(phase.warming[0].exchange.at.is_none());
+    }
+
     #[test]
     fn successful_usage_observes_the_output_limit_and_unknown_is_not_zero() {
         for count in [8191, 8192, 8193] {

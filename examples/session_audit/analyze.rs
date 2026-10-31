@@ -5,7 +5,7 @@ use crate::{
 };
 use lh::{
     conversation::{Message, Prompt, Role, Status},
-    session::{Attempt, Record},
+    session::{Attempt, Record, Warm},
     usage::Cost,
 };
 use serde::Serialize;
@@ -38,6 +38,8 @@ fn money(a: &mut f64, b: f64) -> Result<()> {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Metrics {
     pub attempts: u64,
+    /// The subset of exchanges that refreshed a cache, not inference answers.
+    pub warm_requests: u64,
     pub failed_attempts: u64,
     pub partial_failed_attempts: u64,
     pub unaccounted_failed_attempts: u64,
@@ -78,6 +80,7 @@ impl Metrics {
         macro_rules! counts { ($($field:ident),* $(,)?) => { $(add(&mut self.$field, other.$field)?;)* }; }
         counts!(
             attempts,
+            warm_requests,
             failed_attempts,
             partial_failed_attempts,
             unaccounted_failed_attempts,
@@ -119,6 +122,28 @@ impl Metrics {
         Ok(())
     }
     fn attempt(a: &Attempt) -> Result<Self> {
+        if !a.valid() {
+            return Err(Error::new("InvalidAttempt"));
+        }
+        Self::exchange(a)
+    }
+    fn warm(warm: &Warm) -> Result<Self> {
+        if !warm.valid() {
+            return Err(Error::new("InvalidWarm"));
+        }
+        let mut exchange = warm.exchange.clone();
+        // Match the session fold: a reported zero against real tokens is not
+        // a price. A recorded estimate takes its place, never a guessed zero.
+        if let Some(usage) = &mut exchange.usage
+            && !usage.reports_cost()
+        {
+            usage.cost_usd = None;
+        }
+        let mut metrics = Self::exchange(&exchange)?;
+        metrics.warm_requests = 1;
+        Ok(metrics)
+    }
+    fn exchange(a: &Attempt) -> Result<Self> {
         let mut m = Self {
             attempts: 1,
             response_bytes: a.bytes as u64,
@@ -128,9 +153,6 @@ impl Metrics {
         if let Some(ms) = a.retry_ms {
             m.scheduled_retries = 1;
             m.retry_wait_seconds = ms as f64 / 1000.0;
-        }
-        if !a.valid() {
-            return Err(Error::new("InvalidAttempt"));
         }
         let reported = a.usage.and_then(|u| u.cost_usd);
         // Validate even an unused estimate; never accept negative/NaN facts.
@@ -250,6 +272,17 @@ pub struct AttemptRow {
     pub request_body_group: usize,
     pub metrics: Metrics,
 }
+/// Refreshes have their own evidence, never an inferred answer request or
+/// a fabricated turn. Their metering is included once in aggregate metrics.
+#[derive(Debug, Serialize)]
+pub struct WarmRow {
+    pub evidence: Evidence,
+    pub at_ms: u64,
+    pub phase: lh_core::warming::Phase,
+    pub source: u64,
+    pub request_body_group: usize,
+    pub metrics: Metrics,
+}
 #[derive(Debug, Serialize)]
 pub struct ToolRow {
     pub id: usize,
@@ -347,6 +380,7 @@ pub struct LogReport {
     pub turns: Vec<Turn>,
     pub requests: Vec<Request>,
     pub attempts: Vec<AttemptRow>,
+    pub warming: Vec<WarmRow>,
     pub tools: Vec<ToolRow>,
 }
 impl LogReport {
@@ -355,6 +389,7 @@ impl LogReport {
             + self.turns.len()
             + self.requests.len()
             + self.attempts.len()
+            + self.warming.len()
             + self.tools.len()
             + self.missing_recorded_children.len()
     }
@@ -637,6 +672,20 @@ impl Scan {
                 });
                 self.fold(&m, true)?;
             }
+            Record::Warm(warm) => {
+                let metrics = Metrics::warm(&warm)?;
+                let request_body_group = intern(&mut self.bodies, warm.exchange.body_sha256);
+                self.log.warming.push(WarmRow {
+                    evidence: evidence(self.log.id, line, None),
+                    at_ms: warm.at_ms,
+                    phase: warm.phase,
+                    source: warm.source,
+                    request_body_group,
+                    metrics: metrics.clone(),
+                });
+                // Do not disturb the current inference request's grouping.
+                self.fold(&metrics, false)?;
+            }
             Record::Message { message } => self.message(message, line)?,
             Record::Edit { .. } => {
                 self.calls.clear();
@@ -701,6 +750,7 @@ pub fn scan(bytes: &[u8], frozen: &Frozen) -> Result<LogReport> {
             turns: Vec::new(),
             requests: Vec::new(),
             attempts: Vec::new(),
+            warming: Vec::new(),
             tools: Vec::new(),
         },
         turn: None,
@@ -984,7 +1034,7 @@ impl Report {
                 "Unterminated means missing Done in the prefix, not running or crashed.",
                 "Known cost/token subtotals exclude unknown attempts and unavailable children; failures without output are not assumed free.",
                 "Root totals overlap when selected trees overlap; only totals_unique_logs is additive.",
-                "Request groups use attempt resets; purpose uses compact prompt through Edit and is inferred.",
+                "Inference request groups use attempt resets; purpose uses compact prompt through Edit and is inferred. Cache refreshes have separate explicit rows and are included once in total exchange metrics.",
                 "Historical child attribution needs explicit per-log cutoffs; no temporal ownership is invented.",
                 "Tool/attempt seconds are summed work, not elapsed time. Elapsed spans require explicit completion wall timestamps; historical Done.ms includes preflight and cannot be added to Started.at_ms.",
                 "Repeated commands and large outputs are candidates, not verdicts; edits/external changes can justify them.",
@@ -1012,8 +1062,9 @@ impl Report {
         );
         let _ = writeln!(
             out,
-            "{} attempts: {} reported, {} estimated, {} unknown cost",
+            "{} attempts ({} cache refreshes): {} reported, {} estimated, {} unknown cost",
             m.attempts,
+            m.warm_requests,
             m.reported_cost_attempts,
             m.estimated_cost_attempts,
             m.unknown_cost_attempts
@@ -1131,5 +1182,50 @@ impl Report {
             let _ = writeln!(out, "- {limitation}");
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod warming_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn warm_metrics_keep_error_billing_separate_from_inference_attempt_validation() {
+        let warm = Warm {
+            at_ms: 1,
+            phase: lh_core::warming::Phase::Idle,
+            source: 10,
+            exchange: Attempt {
+                attempt: 1,
+                error: Some("EmptyResponse".into()),
+                usage: Some(
+                    lh::usage::Usage::parse(&json!({
+                        "prompt_tokens": 10, "completion_tokens": 1, "cost": 0.25
+                    }))
+                    .unwrap(),
+                ),
+                body_sha256: "0123456789abcdef".into(),
+                ..Attempt::default()
+            },
+        };
+        assert!(Metrics::attempt(&warm.exchange).is_err());
+        let metrics = Metrics::warm(&warm).unwrap();
+        assert_eq!(metrics.warm_requests, 1);
+        assert_eq!(metrics.failed_attempts, 1);
+        assert_eq!(metrics.known_usd_subtotal, 0.25);
+        assert_eq!(metrics.prompt_tokens_known_subtotal, 10);
+        let mut total = Metrics::default();
+        total.merge(&metrics).unwrap();
+        assert_eq!(total.attempts, 1);
+        assert_eq!(total.warm_requests, 1);
+        assert_eq!(total.known_usd_subtotal, 0.25);
+        let mut estimated = warm;
+        estimated.exchange.usage.as_mut().unwrap().cost_usd = Some(0.0);
+        estimated.exchange.cost_usd_estimate = Some(0.125);
+        let metrics = Metrics::warm(&estimated).unwrap();
+        assert_eq!(metrics.reported_cost_attempts, 0);
+        assert_eq!(metrics.estimated_cost_attempts, 1);
+        assert_eq!(metrics.known_usd_subtotal, 0.125);
     }
 }

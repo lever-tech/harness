@@ -181,6 +181,7 @@ fn connect<'a>(
     flag: &'a Flag,
 ) -> Result<Unsent<'a>> {
     let request = Request {
+        deadline: None,
         body,
         content_type,
         headers: &[("originator".into(), ORIGINATOR.into())],

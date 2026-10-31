@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// writer, and the fold over them share one shape.
 pub use lh_core::record::{
     Attempt, Child, Entry, Frame, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record, Settings,
+    Warm,
 };
 
 /// The conversation a log holds: its records applied in order.
@@ -38,6 +39,9 @@ pub struct History {
     /// Edits keep them, as they keep output numbers.
     pub outputs: HashMap<String, usize>,
     pub usage: UsageTotal,
+    /// Cache-refresh billing, kept apart from inference context and speeds.
+    pub warming: UsageTotal,
+    pub warm_requests: usize,
     /// The newest frame: what requests carry besides the messages.
     pub frame: Option<Frame>,
     /// The newest settings, if any were recorded.
@@ -60,9 +64,12 @@ pub struct History {
     pub tail: VecDeque<Record>,
     pub skipped: usize,
     shown: usize,
+    /// Even an idle session retains at most REPLAY_LIMIT warm exchanges in its
+    /// display tail. Lifetime accounting above always folds every record.
+    tail_warms: usize,
     pub(super) keep: bool,
     /// Messages the tail keeps; `None` is `REPLAY_LIMIT`, `Some(usize::MAX)`
-    /// keeps every record the log holds.
+    /// keeps every message. Warm exchange metadata is capped separately.
     tail_limit: Option<usize>,
     /// What the last policy record allows the next tool result to be.
     expected: Option<Expected>,
@@ -136,6 +143,7 @@ impl History {
             _ if self.frame.is_none() => false,
             Record::Settings(settings) => settings.valid(),
             Record::Attempt(attempt) => self.open && attempt.valid(),
+            Record::Warm(warm) => warm.valid(),
             Record::Trace(trace) => self.open && !self.traced && trace.valid(),
             Record::Done {
                 outcome,
@@ -182,6 +190,10 @@ impl History {
             }
             Record::Trace(_) => self.traced = true,
             Record::Attempt(attempt) => attempt.count(&mut self.usage),
+            Record::Warm(warm) => {
+                warm.count(&mut self.warming);
+                self.warm_requests += 1;
+            }
             Record::Done { outcome, error, .. } => {
                 self.open = false;
                 self.ended = Some(outcome.ok_or_else(|| error.unwrap_or_default()));
@@ -200,6 +212,7 @@ impl History {
             } else {
                 let message = |record: &Record| matches!(record, Record::Message { .. });
                 self.shown += message(&record) as usize;
+                self.tail_warms += matches!(record, Record::Warm(_)) as usize;
                 self.tail.push_back(record);
                 self.trim_tail();
             }
@@ -211,6 +224,7 @@ impl History {
     /// oldest first, within the tail limit.
     fn rebuild_tail(&mut self) {
         self.tail.clear();
+        self.tail_warms = 0;
         self.shown = self.messages.len();
         self.skipped = 0;
         self.tail.extend(
@@ -224,9 +238,22 @@ impl History {
     fn trim_tail(&mut self) {
         let message = |record: &Record| matches!(record, Record::Message { .. });
         while self.shown > self.tail_limit.unwrap_or(REPLAY_LIMIT) {
-            if self.tail.pop_front().as_ref().is_some_and(message) {
-                (self.shown, self.skipped) = (self.shown - 1, self.skipped + 1);
+            match self.tail.pop_front() {
+                Some(record) if message(&record) => {
+                    (self.shown, self.skipped) = (self.shown - 1, self.skipped + 1);
+                }
+                Some(Record::Warm(_)) => self.tail_warms -= 1,
+                Some(_) | None => {}
             }
+        }
+        while self.tail_warms > REPLAY_LIMIT {
+            let first = self
+                .tail
+                .iter()
+                .position(|record| matches!(record, Record::Warm(_)))
+                .expect("counted warm record");
+            self.tail.remove(first);
+            self.tail_warms -= 1;
         }
     }
     fn message(&mut self, message: Message) -> Result<()> {
@@ -480,6 +507,143 @@ mod tests {
         usage::{Rate, Speed, Usage},
         wire::Wire,
     };
+    fn warming_history() -> History {
+        let mut history = History::new(Header {
+            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+            created_ms: 0,
+        });
+        history.keep = true;
+        history
+            .apply(Record::Frame(Frame {
+                endpoint: "http://127.0.0.1:1/model".into(),
+                wire: Wire::ChatCompletions,
+                model: "fixture".into(),
+                effort: None,
+                max_tokens: None,
+                instructions: "instructions".into(),
+                tools: Vec::new(),
+                extra_body: None,
+                cache_ttl: None,
+            }))
+            .unwrap();
+        history
+    }
+
+    fn warm(phase: lh_core::warming::Phase) -> Warm {
+        Warm {
+            at_ms: 5,
+            phase,
+            source: 1,
+            exchange: Attempt {
+                attempt: 1,
+                http_status: 200,
+                error: Some("EmptyResponse".into()),
+                usage: Some(
+                    Usage::parse(&serde_json::json!({
+                        "prompt_tokens": 10, "completion_tokens": 1, "cost": 0.125
+                    }))
+                    .unwrap(),
+                ),
+                body_sha256: "0123456789abcdef".into(),
+                ..Attempt::default()
+            },
+        }
+    }
+
+    #[test]
+    fn warming_is_metadata_inside_and_outside_a_turn_and_survives_edits() {
+        use lh_core::warming::Phase;
+        let mut history = warming_history();
+        let messages = history.messages.clone();
+        let frame = history.frame.clone();
+        history.apply(Record::Warm(warm(Phase::Idle))).unwrap();
+        assert!(!history.open);
+        assert_eq!(history.turns, 0);
+        history.apply(Record::Started { at_ms: 8 }).unwrap();
+        let mut inference = warm(Phase::Streaming).exchange;
+        inference.error = None;
+        history.apply(Record::Attempt(inference)).unwrap();
+        let usage = history.usage.clone();
+        history.apply(Record::Warm(warm(Phase::Streaming))).unwrap();
+        assert!(history.open);
+        assert_eq!(history.started_ms, Some(8));
+        assert_eq!(history.usage, usage);
+        history
+            .apply(Record::done(&Ok(Outcome::Completed), 1))
+            .unwrap();
+        history.apply(Record::Warm(warm(Phase::Idle))).unwrap();
+        assert_eq!(history.messages, messages);
+        assert_eq!(history.frame, frame);
+        assert_eq!(history.tool_index, 0);
+        assert!(history.transcript.pending().is_empty());
+        assert_eq!(history.turns, 1);
+        assert!(!history.open);
+        assert_eq!(history.ended, Some(Ok(Outcome::Completed)));
+        assert_eq!(history.warm_requests, 3);
+        assert_eq!(history.warming.cost_usd, 0.375);
+        history
+            .apply(Record::Message {
+                message: Message::text(Role::User, "prompt".into()),
+            })
+            .unwrap();
+        history
+            .apply(Record::Edit {
+                messages: vec![Entry::Keep(0), Entry::Keep(1)],
+            })
+            .unwrap();
+        assert_eq!(history.warm_requests, 3);
+        assert_eq!(history.warming.cost_usd, 0.375);
+        assert!(
+            history
+                .tail
+                .iter()
+                .all(|record| !matches!(record, Record::Warm(_)))
+        );
+    }
+
+    #[test]
+    fn warming_requires_a_frame_and_valid_metadata_without_mutating_on_failure() {
+        let mut history = warming_history();
+        let frame = history.frame.take().unwrap();
+        let record = warm(lh_core::warming::Phase::Idle);
+        assert!(history.apply(Record::Warm(record.clone())).is_err());
+        history.frame = Some(frame);
+        let mut invalid = record;
+        invalid.exchange.attempt = 0;
+        assert!(history.apply(Record::Warm(invalid)).is_err());
+        assert_eq!(history.warm_requests, 0);
+        assert_eq!(history.warming, UsageTotal::default());
+    }
+
+    #[test]
+    fn idle_warm_tail_is_bounded_without_trimming_messages_or_lifetime_usage() {
+        let mut history = warming_history();
+        history.tail_limit = Some(usize::MAX);
+        history
+            .apply(Record::Message {
+                message: Message::text(Role::User, "keep me".into()),
+            })
+            .unwrap();
+        for at_ms in 0..(REPLAY_LIMIT as u64 + 3) {
+            let mut warm = warm(lh_core::warming::Phase::Idle);
+            warm.at_ms = at_ms;
+            history.apply(Record::Warm(warm)).unwrap();
+        }
+        assert_eq!(history.warm_requests, REPLAY_LIMIT + 3);
+        assert_eq!(history.warming.prompt, (REPLAY_LIMIT as u64 + 3) * 10);
+        assert_eq!(history.tail_warms, REPLAY_LIMIT);
+        assert_eq!(history.tail.len(), REPLAY_LIMIT + 2);
+        assert_eq!(history.skipped, 0);
+        assert!(matches!(
+            history.tail.get(2),
+            Some(Record::Warm(Warm { at_ms: 3, .. }))
+        ));
+        history.tail_limit = Some(0);
+        history.trim_tail();
+        assert_eq!(history.tail_warms, REPLAY_LIMIT);
+        assert_eq!(history.skipped, 1);
+    }
+
     #[test]
     fn an_edit_drops_removed_messages_from_the_display_tail() {
         let header = Header {

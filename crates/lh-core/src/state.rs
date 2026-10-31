@@ -25,6 +25,7 @@ use crate::{
     scene::{Block, Cursor, Fill, HitKind, Scene, Size, Span},
     time::Moment,
     usage::{Rate, UsageTotal},
+    warming,
     width::columns,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -70,6 +71,23 @@ pub fn rate(rate: Rate) -> Option<String> {
         ..10.0 => format!("{about}{speed:.1}/s"),
         _ => format!("{about}{}/s", tokens(speed.round() as u64)),
     })
+}
+
+/// The `/cache` diagnostic shared by both hosts. Refresh accounting never
+/// substitutes for the last inference request's context or throughput.
+pub fn cache_diagnostic(
+    status: &warming::Status,
+    usage: &UsageTotal,
+    requests: usize,
+    now_ms: u64,
+) -> String {
+    format!(
+        "{}\nwarming requests: {requests} · {} input · {} output · cost {}",
+        status.text(now_ms),
+        tokens(usage.prompt),
+        tokens(usage.completion),
+        usage.cost().unwrap_or_else(|| "unknown".into()),
+    )
 }
 
 /// The bytes a native window keeps before its oldest rows leave. A page sets
@@ -240,6 +258,11 @@ pub struct Core {
     /// The names a config gives the `/` commands.
     pub aliases: crate::command::Aliases,
     pub usage: UsageTotal,
+    /// Cache refreshes are billed separately from inference context and speed.
+    pub warming_usage: UsageTotal,
+    pub warm_requests: usize,
+    /// The authority's current refresh policy decision.
+    pub warming: warming::Status,
     /// What the session's children spent, and theirs, as last read.
     pub children: UsageTotal,
     /// Live/idle descendants of the selected session, not historical parents.
@@ -673,6 +696,8 @@ pub struct Replay<'a> {
     pub tail: &'a [Record],
     pub skipped: usize,
     pub usage: &'a UsageTotal,
+    pub warming: &'a UsageTotal,
+    pub warm_requests: usize,
     pub open: bool,
 }
 
@@ -2043,6 +2068,10 @@ impl Core {
                     self.message = attempt.error.unwrap_or("retry".into());
                 }
             }
+            Record::Warm(warm) => {
+                warm.count(&mut self.warming_usage);
+                self.warm_requests = self.warm_requests.saturating_add(1);
+            }
             Record::Message { message } => {
                 let prompt = message.role == Role::User && message.prompt.is_some();
                 if live && message.typed() {
@@ -2175,6 +2204,10 @@ impl Core {
             self.unanswered();
         }
         self.usage = history.usage.clone();
+        // The bounded tail can omit refresh records. Replace its partial
+        // fold with the authoritative whole-log totals, never add them.
+        self.warming_usage = history.warming.clone();
+        self.warm_requests = history.warm_requests;
         match followed {
             Some(since) => self.running(since),
             None => self.unfollowed(),
@@ -2203,6 +2236,9 @@ impl Core {
         local.scroll = 0;
         self.pending.clear();
         self.agents.clear();
+        self.warming = warming::Status::default();
+        self.warming_usage = UsageTotal::default();
+        self.warm_requests = 0;
         local.selection = None;
         self.update(Event::Reset, now);
         self.activity = None;
@@ -2431,8 +2467,15 @@ impl Core {
         }));
         // No cost before this session or a child reports one, and none at
         // all when the profile gives no rates: zero is noise.
-        if self.meta.cost && (filled.is_some() || self.children.priced || self.children.unpriced) {
+        if self.meta.cost
+            && (filled.is_some()
+                || self.warming_usage.priced
+                || self.warming_usage.unpriced
+                || self.children.priced
+                || self.children.unpriced)
+        {
             let mut total = self.usage.clone();
+            total.spent(&self.warming_usage);
             total.spent(&self.children);
             parts.extend(total.cost().map(|cost| Token {
                 text: cost,
@@ -2441,6 +2484,17 @@ impl Core {
                 rank: 3,
             }));
         }
+        let warming = match self.warming.state {
+            warming::State::Inactive => None,
+            warming::State::Scheduled => Some("cache warm scheduled"),
+            warming::State::Refreshing => Some("cache warming"),
+        };
+        parts.extend(warming.map(|text| Token {
+            text: text.into(),
+            style: Style::Secondary,
+            action: None,
+            rank: 2,
+        }));
         if self.meta.http {
             parts.push(Token {
                 text: "HTTP allowed".into(),
@@ -3208,6 +3262,131 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn warm() -> crate::record::Warm {
+        crate::record::Warm {
+            at_ms: 20,
+            phase: warming::Phase::Idle,
+            source: 10,
+            exchange: crate::record::Attempt {
+                attempt: 1,
+                http_status: 200,
+                usage: Some(
+                    crate::usage::Usage::parse(&serde_json::json!({
+                        "prompt_tokens": 100_000,
+                        "completion_tokens": 1,
+                        "prompt_tokens_details": {"cached_tokens": 100_000},
+                        "cost": 0.25,
+                    }))
+                    .unwrap(),
+                ),
+                cost_usd_estimate: Some(0.5),
+                body_sha256: "0123456789abcdef".into(),
+                ..crate::record::Attempt::default()
+            },
+        }
+    }
+
+    #[test]
+    fn warming_is_billed_once_without_changing_inference_or_live_output() {
+        let mut core = Core::default();
+        core.meta.cost = true;
+        core.usage.add(
+            Some(
+                crate::usage::Usage::parse(&serde_json::json!({
+                    "prompt_tokens": 100, "completion_tokens": 3, "cost": 0.5,
+                }))
+                .unwrap(),
+            ),
+            None,
+        );
+        core.usage.decode = Rate {
+            tokens: 3,
+            ms: 1_000,
+            measured: false,
+        };
+        core.turn = core.usage.clone();
+        core.children.cost_usd = 0.5;
+        core.children.priced = true;
+        core.activity = Some("working");
+        core.model_activity = Some(ModelActivity::Generating);
+        core.unsent = 4;
+        core.stream(Style::Plain, "still generating");
+        let inference = core.usage.clone();
+        let turn = core.turn.clone();
+        let rows = core.body.len();
+        core.update(Event::Record(Record::Warm(warm())), Moment::from_millis(20));
+        assert_eq!(core.usage, inference);
+        assert_eq!(core.turn, turn);
+        assert_eq!(core.model_activity, Some(ModelActivity::Generating));
+        assert_eq!(core.activity, Some("working"));
+        assert_eq!(core.unsent, 4);
+        assert_eq!(core.streamed_text, "still generating");
+        assert_eq!(core.body.len(), rows);
+        assert_eq!(core.warm_requests, 1);
+        assert_eq!(core.warming_usage.cost_usd, 0.25, "actual beats estimate");
+        let status = core.status(200, false).text();
+        assert!(status.contains("103 ctx"), "{status}");
+        assert!(status.contains("$1.25"), "{status}");
+        let mut failed = warm();
+        failed.exchange.error = Some("IncompleteResponse".into());
+        failed.exchange.usage = None;
+        failed.exchange.cost_usd_estimate = None;
+        core.record_event(Record::Warm(failed), Moment::from_millis(30));
+        assert!(core.warming_usage.unpriced);
+        assert!(core.status(200, false).text().contains("≥ $1.25"));
+        assert_eq!(core.usage, inference);
+    }
+
+    #[test]
+    fn replay_restores_whole_history_warming_instead_of_adding_the_tail() {
+        let mut total = UsageTotal::default();
+        warm().count(&mut total);
+        warm().count(&mut total);
+        let tail = [Record::Warm(warm())];
+        let inference = UsageTotal::default();
+        let replay = Replay {
+            messages: &[],
+            tail: &tail,
+            skipped: 2,
+            usage: &inference,
+            warming: &total,
+            warm_requests: 2,
+            open: false,
+        };
+        let mut core = Core::default();
+        let mut local = Local::default();
+        for _ in 0..2 {
+            core.replay(
+                &mut local,
+                &replay,
+                Moment::default(),
+                None,
+                &Program::default(),
+            );
+            assert_eq!(core.warming_usage, total);
+            assert_eq!(core.warm_requests, 2);
+            assert_eq!(core.usage, inference);
+        }
+        core.select(&mut local, Moment::default());
+        assert_eq!(core.warm_requests, 0);
+        assert_eq!(core.warming_usage, UsageTotal::default());
+        assert_eq!(core.warming, warming::Status::default());
+    }
+
+    #[test]
+    fn cache_diagnostic_keeps_unknown_prices_explicit_and_uses_the_given_clock() {
+        let status = warming::Status {
+            state: warming::State::Scheduled,
+            reason: None,
+            next_at_ms: Some(2_001),
+            decision: None,
+        };
+        let text = cache_diagnostic(&status, &UsageTotal::default(), 0, 1_000);
+        assert!(text.contains("due in 2s"), "{text}");
+        assert!(text.contains("warming requests: 0"), "{text}");
+        assert!(text.contains("cost unknown"), "{text}");
+    }
 
     #[test]
     fn a_core_numbers_its_rows_and_keeps_its_spacing() {

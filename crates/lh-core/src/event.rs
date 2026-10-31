@@ -182,11 +182,17 @@ pub enum AuthorityEvent {
         seen: u64,
     },
     /// What the authority holds right now: the run, whether it is busy, what
-    /// the last run failed with, the warnings, and the input that waits.
+    /// the last run failed with, the warnings, the input that waits, and
+    /// cache warming state with whole-history refresh accounting.
     Status {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run: Option<u64>,
         busy: bool,
+        warming: crate::warming::Status,
+        /// Whole-log refresh totals, replacing a bounded replay's partial fold.
+        #[serde(with = "usage_total::Total")]
+        warming_usage: crate::usage::UsageTotal,
+        warm_requests: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<wire::Failed>,
         warnings: Vec<authority::Notice>,
@@ -211,6 +217,32 @@ pub enum AuthorityEvent {
     /// stream, and re-encodes it unchanged.
     #[serde(untagged)]
     Unknown(serde_json::Value),
+}
+
+// UsageTotal is an in-memory fold, not a log record. Its authority projection
+// is explicit here so a bounded replay can restore all refresh accounting.
+mod usage_total {
+    use crate::usage::{Rate, Usage, UsageTotal};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(remote = "UsageTotal")]
+    pub struct Total {
+        pub prompt: u64,
+        pub completion: u64,
+        pub cached: u64,
+        pub cache_write: u64,
+        pub cache_write_1h: u64,
+        pub reasoning: u64,
+        pub last: Option<Usage>,
+        pub complete: bool,
+        pub cost_usd: f64,
+        pub priced: bool,
+        pub estimated: bool,
+        pub unpriced: bool,
+        pub encode: Rate,
+        pub decode: Rate,
+    }
 }
 
 /// What the wire promises, as tests: one tag per event, the identity a
@@ -278,6 +310,16 @@ mod authority_events {
         AuthorityEvent::Status {
             run: Some(3),
             busy: false,
+            warming: crate::warming::Status::default(),
+            warming_usage: crate::usage::UsageTotal {
+                prompt: 200,
+                completion: 2,
+                cost_usd: 0.25,
+                priced: true,
+                unpriced: true,
+                ..crate::usage::UsageTotal::default()
+            },
+            warm_requests: 2,
             failure: Some(Failed::of(&failure)),
             warnings: vec![notice()],
             queued: vec![receipt(true)],
@@ -478,6 +520,10 @@ mod authority_events {
             event
         );
         let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["warming"]["state"], json!("inactive"));
+        assert_eq!(value["warming_usage"]["prompt"], json!(200));
+        assert_eq!(value["warming_usage"]["cost_usd"], json!(0.25));
+        assert_eq!(value["warm_requests"], json!(2));
         assert_eq!(value["failure"]["error"], json!("RemoteTurnFailed"));
         assert_eq!(value["failure"]["done"]["detail"], json!("boom"));
         assert_eq!(value["warnings"][0]["level"], json!("warning"));

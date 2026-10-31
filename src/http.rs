@@ -22,7 +22,7 @@ use std::{
     io::{self, BufReader, Read, Write},
     path::Path,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use stream::Stream;
 
@@ -43,6 +43,9 @@ pub struct Request<'a> {
     pub body: &'a [u8],
     pub headers: &'a [(String, String)],
     pub timeout_ms: u32,
+    /// Absolute monotonic end from this client's clock. None preserves the
+    /// ordinary idle-only timeout, even while a response keeps making progress.
+    pub deadline: Option<Instant>,
     pub response_limit: usize,
     pub content_type: &'a str,
 }
@@ -52,6 +55,7 @@ impl Default for Request<'_> {
             body: &[],
             headers: &[],
             timeout_ms: 120_000,
+            deadline: None,
             response_limit: 16 * 1024 * 1024,
             content_type: "application/json",
         }
@@ -171,6 +175,9 @@ impl Client {
         flag: &'a Flag,
     ) -> Result<Unsent<'a>> {
         cancel::check(flag)?;
+        if options.deadline.is_some_and(|end| self.clock.now() >= end) {
+            return Err(Error::new("RequestTimeout"));
+        }
         if options.body.len() > BODY_LIMIT || options.timeout_ms == 0 {
             return Err(Error::new("RequestLimit"));
         }
@@ -187,8 +194,15 @@ impl Client {
             true => Some(self.tls()?),
             false => None,
         };
-        let mut stream = Stream::connect(peer.name(), peer.port, flag, idle, &self.clock)
-            .map_err(|error| error.with(host(peer)))?;
+        let mut stream = Stream::connect(
+            peer.name(),
+            peer.port,
+            flag,
+            idle,
+            &self.clock,
+            options.deadline,
+        )
+        .map_err(|error| error.with(host(peer)))?;
         if let Some(tls) = tls {
             if proxy.is_some() {
                 stream = tunnel(stream, &url).map_err(|error| error.with(host(peer)))?;
@@ -206,6 +220,7 @@ impl Client {
         let mut bytes = format!("POST {target} HTTP/1.1\r\n").into_bytes();
         bytes.extend_from_slice(&head);
         bytes.extend_from_slice(options.body);
+        stream.check()?;
         Ok(Unsent {
             stream,
             bytes,
@@ -220,6 +235,7 @@ impl<'a> Unsent<'a> {
         self.stream.flush()?;
         let mut reader = BufReader::new(self.stream);
         let head = Head::read(&mut reader)?;
+        reader.get_ref().check()?;
         Ok(Response {
             status: head.status,
             retry_after: head.retry_after(),
@@ -274,6 +290,7 @@ fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let head = Head::read(&mut reader)?;
+    reader.get_ref().check()?;
     // The proxy speaks first only to refuse; TLS must start clean.
     if !(200..300).contains(&head.status) || !reader.buffer().is_empty() {
         return Err(Error::new("ProxyRefused").with(Fact::Status(head.status)));
@@ -293,6 +310,7 @@ impl Response<'_> {
 }
 impl Read for Response<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.body.reader.get_ref().check()?;
         let room = self.limit - self.bytes;
         let wanted = buf.len().min(room.saturating_add(1));
         let count = self.body.read(&mut buf[..wanted])?;
@@ -300,6 +318,7 @@ impl Read for Response<'_> {
             return Err(Error::new("ResponseLimit").into());
         }
         self.bytes += count;
+        self.body.reader.get_ref().check()?;
         Ok(count)
     }
 }
@@ -319,6 +338,24 @@ mod tests {
     fn collect(url: &str, request: Request<'_>, flag: &Flag) -> Result<Vec<u8>> {
         let client = Client::new(None, false, Clock::test(None)).unwrap();
         client.post(url, request, flag)?.body()
+    }
+
+    #[test]
+    fn an_absolute_deadline_also_bounds_already_buffered_response_bytes() {
+        assert!(Request::default().deadline.is_none());
+        let peer = Peer::start(vec![response("buffered body")]);
+        let clock = Clock::test(None);
+        let client = Client::new(None, false, clock.clone()).unwrap();
+        let flag = Flag::new(false);
+        let request = Request {
+            deadline: Some(clock.now() + Duration::from_secs(30)),
+            ..Request::default()
+        };
+        let mut response = client.post(&peer.url, request, &flag).unwrap();
+        clock.advance(Duration::from_secs(30));
+        let error = response.read(&mut [0]).unwrap_err();
+        assert_eq!(Error::from(error).name(), "RequestTimeout");
+        peer.finish();
     }
 
     #[test]

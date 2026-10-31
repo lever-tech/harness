@@ -595,6 +595,8 @@ impl State {
             tail: &tail,
             skipped: history.skipped,
             usage: &history.usage,
+            warming: &history.warming,
+            warm_requests: history.warm_requests,
             open: history.open,
         };
         self.core

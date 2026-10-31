@@ -1347,7 +1347,7 @@ fn a_new_session_records_its_resolved_environment() {
     ))));
     let log = records(&tmp.path().join("session/conversation.jsonl"));
     environment[0] = json!(tmp.path().join("bin/launcher"));
-    assert_eq!(log[0]["version"], 12);
+    assert_eq!(log[0]["version"], 13);
     assert_eq!(log[0]["environment"], environment);
     assert!(log[0].get("cwd").is_none(), "a session names no directory");
     assert!(log[0]["created_ms"].is_u64());
@@ -2888,7 +2888,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     // What answered: the header, what requests carry, then the settings.
     assert_eq!(
         (log[0]["type"].as_str(), log[0]["version"].as_u64()),
-        (Some("session"), Some(12))
+        (Some("session"), Some(13))
     );
     assert_eq!(
         (log[1]["type"].as_str(), log[1]["model"].as_str()),

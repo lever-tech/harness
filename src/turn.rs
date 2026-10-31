@@ -170,6 +170,8 @@ impl Work {
     }
 }
 pub struct Sink<'a> {
+    /// Auxiliary cache refreshes owned by the canonical session authority.
+    pub warming: Option<Arc<crate::warming::Lane>>,
     /// Parent dispatch, present only when this child's own tracing is on.
     pub origin: Option<Origin>,
     pub spawn: Arc<Spawn>,
@@ -370,6 +372,11 @@ pub fn run(
     let mut turn = match Turn::open(cfg, task, path, sink, flag, clock) {
         Ok(turn) => turn,
         Err(error) => {
+            if let Some(lane) = &sink.warming
+                && let Ok(records) = lane.finish_active()
+            {
+                lane.restore_records(records);
+            }
             let result = Err(error);
             let _ = sink.report(Event::Record(done(&result)));
             return result;
@@ -389,6 +396,8 @@ pub fn run(
         Ok(Outcome::Completed) if turn.agents.stuck => Ok(Outcome::ApprovalRequired),
         result => result,
     };
+    let metering = turn.finish_warming();
+    let result = result.and_then(|outcome| metering.map(|()| outcome));
     let done = done(&result);
     // A turn that began ends in the log; else it is only reported.
     let done_at = if turn.session.history.open {
@@ -938,17 +947,70 @@ impl Turn<'_, '_> {
     }
     /// Append the record to the session, then report it.
     fn log(&mut self, record: Record) -> Result<()> {
+        if let Some(lane) = self.sink.warming.clone() {
+            self.warm_records(lane.take_records())?;
+            if matches!(&record, Record::Message {message} if message.role == Role::User) {
+                lane.invalidate("new user input");
+            }
+        }
         self.session.append(record.clone())?;
         self.emit(Event::Record(record))
     }
+    fn warm_records(&mut self, records: Vec<crate::record::Warm>) -> Result<()> {
+        let mut records = records.into_iter();
+        while let Some(warm) = records.next() {
+            let record = Record::Warm(warm.clone());
+            if let Err(error) = self.session.append(record.clone()) {
+                if let Some(lane) = &self.sink.warming {
+                    lane.restore_records(std::iter::once(warm).chain(records).collect());
+                }
+                return Err(error);
+            }
+            if let Err(error) = self.emit(Event::Record(record)) {
+                if let Some(lane) = &self.sink.warming {
+                    lane.restore_records(records.collect());
+                }
+                return Err(error);
+            }
+        }
+        if let Some(lane) = &self.sink.warming {
+            lane.records_persisted();
+        }
+        Ok(())
+    }
+    fn finish_warming(&mut self) -> Result<()> {
+        let Some(lane) = self.sink.warming.clone() else {
+            return Ok(());
+        };
+        self.warm_records(lane.finish_active()?)
+    }
     fn emit(&mut self, event: Event) -> Result<()> {
+        if matches!(
+            &event,
+            Event::Record(Record::Edit { .. } | Record::Frame(_))
+        ) && let Some(lane) = &self.sink.warming
+        {
+            lane.invalidate("conversation frame or history changed");
+        }
         self.mark();
         self.sink.report(event)
     }
     /// Sets the log length every live line from here carries. Called after
     /// the records a turn appends, and before an attempt streams.
     fn mark(&mut self) {
+        if let Some(lane) = &self.sink.warming {
+            let enabled = self.cfg.file.cache_warming != lh_core::warming::Mode::Off
+                && self
+                    .cfg
+                    .profile
+                    .prompt_cache_lifetime(self.frame())
+                    .is_some();
+            lane.capacity(enabled && self.session.reserve_warming());
+        }
         let at = self.session.bytes();
+        if let Some(lane) = &self.sink.warming {
+            lane.boundary(at);
+        }
         if let Some(live) = self.sink.live.as_mut() {
             live.mark(at);
         }
@@ -1064,6 +1126,7 @@ mod tests {
         ];
         {
             let mut sink = Sink {
+                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -1128,6 +1191,7 @@ mod tests {
             &path,
             None,
             &mut Sink {
+                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -1198,6 +1262,7 @@ mod tests {
             &path,
             None,
             &mut Sink {
+                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -1263,6 +1328,7 @@ mod tests {
             &tmp.path().join("session"),
             None,
             &mut Sink {
+                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 live: None,
@@ -1317,6 +1383,7 @@ mod tests {
                 _ => Ok(()),
             };
             let mut sink = Sink {
+                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 live: None,
@@ -1563,6 +1630,7 @@ mod tests {
         let mut emit = |_| Ok(());
         let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
         let mut sink = Sink {
+            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,

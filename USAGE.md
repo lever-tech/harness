@@ -116,6 +116,30 @@ ChatGPT login. The maintainer reports live-tested, daily use of native
 Anthropic. These are attributed reports, not retained live-test transcripts.
 Claude through OpenRouter has offline fixture coverage only.
 
+## Cache warming
+
+Cache warming defaults to `streaming`, during active turns. Between-turn
+warming is opt-in with global `cache_warming: idle`; `off` disables it.
+Warming requires a known cache lifetime and usable prices. Only direct native
+Anthropic requests have built-in lifetime defaults; other providers need
+`prompt_cache` metadata, which neither enables caching nor changes requests.
+See [Cache warming in the config manual](src/config.md#cache-warming) for
+settings, lifetime selection, and price requirements.
+
+A refresh is a real, separately billed replay of the saved request with a
+one-output-token limit and no tools. Its generated output never enters the
+conversation or subsequent context. Refresh usage is accounted separately
+from inference context and speed, and included once in spending totals.
+`/cache` in either UI shows status, scheduling, economics, and recorded refresh
+spending. Failed refreshes are not retried.
+
+The active warming horizon is at most 60 minutes and the idle horizon at most
+30 minutes; idle warming stops when no views remain attached. A refresh is
+scheduled only when estimated savings after its cost are at least $0.05.
+These estimates establish neither a cache hit nor realized savings. With
+Anthropic's existing one-hour TTL default, the 30-minute idle window can close
+before the first refresh is due.
+
 ## Terminal UI
 
 ```text
@@ -848,8 +872,8 @@ on the next turn; turning it off never deletes earlier data.
 No provider requests, prompts or caches change. Nothing is uploaded. Ordinary
 conversation/usage/tool logs continue with tracing off. Trace records stay
 hidden in both UIs and appear in `lh run --json`. Tracing does not itself
-change the format; the current writer and auditor require session version 12.
-Older logs are not converted, and older binaries cannot read version 12. See the
+change the format; the current writer and auditor require session version 13.
+Older logs are not converted, and older binaries cannot read version 13. See the
 [runbook](examples/session_audit/README.md#tracing-records) for metadata,
 privacy, build-identity limits and format details.
 

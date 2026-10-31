@@ -11,8 +11,13 @@
 # include: [shared.yaml]
 # With several profiles, "default" names the one used without --profile.
 default: claude
-# A profile is a provider and model. It may also set any field below but
-# "default" and "mcp_servers"; a field it sets replaces the file's, and
+# Charged provider requests keep prompt caches warm when estimated net savings
+# reach $0.05. Requires a known lifetime and cache prices; works across providers.
+# streaming: during active turns (up to 1h); idle: also between turns (up to 30m).
+# off: never send warming requests. This setting is global, never per-profile.
+cache_warming: streaming
+# A profile is a provider and model. It may set fields the manual marks both
+# or profile, never file-only ones; a field replaces the file's whole value.
 # `rules` and `environment` are a profile's own.
 # hidden: true keeps a child-only profile out of the /profile list.
 profiles:
@@ -23,6 +28,11 @@ profiles:
     model: claude-opus-5-5
     api_key_command: printenv ANTHROPIC_API_KEY
     max_tokens: 32000
+    # Direct HTTPS api.anthropic.com has known 5m/1h lifetimes. Other hosts
+    # need prompt_cache metadata, in seconds, e.g. {short: 300, long: 3600}.
+    # Metadata sends no parameters and does not enable provider caching.
+    # Missing tiers stay unknown. Only a recorded cache_ttl: 1h uses long;
+    # all other requests use short. Each lifetime is 1 to 86400 seconds.
     # The launcher this profile's commands run through: the program, then its
     # arguments, with the command last. Unset, ["bash", "-c"]. A program
     # without a slash is found on PATH at each spawn; set a path to pin it. A
@@ -53,6 +63,9 @@ profiles:
       cache_control:
         type: ephemeral
         ttl: 1h
+    # This chat wire has no cache_ttl, so its known 1h lifetime goes in short.
+    # The metadata describes the cache_control above; it sends nothing itself.
+    prompt_cache: {short: 3600}
     cost: *claude_cost
   # A local OpenAI-compatible server, such as llama.cpp; plain HTTP to a
   # loopback host needs no setting, any other host `allow_http: true`.
