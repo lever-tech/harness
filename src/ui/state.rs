@@ -785,7 +785,6 @@ mod tests {
             Meta {
                 head: "fast".into(),
                 environment: "bash -c".into(),
-                described: true,
                 cost: true,
                 ..Meta::default()
             },
@@ -893,7 +892,6 @@ mod tests {
         let meta = Meta {
             head: "fast".into(),
             environment: "bash -c".into(),
-            described: true,
             id: "abcd1234".into(),
             ..Meta::default()
         };
@@ -1220,7 +1218,6 @@ mod tests {
             &Request::Shell(ShellCall {
                 tool_call_id: "one".into(),
                 command: "true".into(),
-                description: String::new(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -1315,7 +1312,6 @@ mod tests {
                 run: 2,
                 tool_call_id: "call".into(),
                 call: "true".into(),
-                description: String::new(),
                 details: "details".into(),
                 child: None,
                 why: "ask".into(),
@@ -1338,7 +1334,6 @@ mod tests {
                 run: 3,
                 tool_call_id: "call".into(),
                 call: "true".into(),
-                description: String::new(),
                 details: "details".into(),
                 child: None,
                 why: "ask".into(),
@@ -1361,7 +1356,6 @@ mod tests {
         let mut ui = state();
         let call = Call {
             id: "c1".into(),
-            description: String::new(),
             command: "pwd".into(),
             input: None,
             output: Some("c1.out".into()),
@@ -1393,7 +1387,6 @@ mod tests {
         let mut ui = state();
         let call = Call {
             id: "c1".into(),
-            description: String::new(),
             command: format!("echo {}", "x".repeat(115)),
             input: None,
             output: Some("c1.out".into()),
@@ -2029,7 +2022,7 @@ mod tests {
         let mut message = Message::text(Role::Assistant, "hello world and more\nnext".into());
         message.tool_calls.push(ToolCall::shell(
             "one".into(),
-            r#"{"command":"seq 4","description":"print 1..4"}"#.into(),
+            r#"{"command":"print 1..4"}"#.into(),
         ));
         say(&mut ui, message);
         assert_eq!(
@@ -2059,7 +2052,7 @@ mod tests {
         assert_eq!(
             texts(&lines),
             ["", "$ print 1..4"],
-            "`$` leads, then the description; no output is printed"
+            "`$` leads, then the command; no output is printed"
         );
         assert!(
             lines[1]
@@ -2072,10 +2065,7 @@ mod tests {
         let mut call = Message::text(Role::Assistant, String::new());
         call.tool_calls.push(ToolCall::shell(
             "two".into(),
-            format!(
-                r#"{{"command":"false","description":"{}"}}"#,
-                "x".repeat(80)
-            ),
+            format!(r#"{{"command":"{}"}}"#, "x".repeat(80)),
         ));
         say(&mut ui, call);
         let failed = ToolResult {
@@ -2133,7 +2123,7 @@ mod tests {
         let mut reply = Message::text(Role::Assistant, String::new());
         reply.tool_calls.push(ToolCall::shell(
             "one".into(),
-            r#"{"command":"ls","description":"list"}"#.into(),
+            r#"{"command":"list"}"#.into(),
         ));
         say(&mut ui, reply);
         let rows = texts(&ui.tail());
@@ -2162,7 +2152,7 @@ mod tests {
         let mut reply = Message::text(Role::Assistant, String::new());
         reply.tool_calls.push(ToolCall::shell(
             "one".into(),
-            r#"{"command":"ls","description":"list"}"#.into(),
+            r#"{"command":"list"}"#.into(),
         ));
         reply.tool_calls.push(ToolCall {
             id: "two".into(),
@@ -2320,7 +2310,7 @@ mod tests {
         let mut reply = Message::text(Role::Assistant, String::new());
         reply.tool_calls.push(ToolCall::shell(
             "one".into(),
-            r#"{"command":"ls","description":"list"}"#.into(),
+            r#"{"command":"list"}"#.into(),
         ));
         say(&mut ui, reply);
         assert!(ui.phase().unwrap().contains("tooling"));
@@ -2385,10 +2375,9 @@ mod tests {
         ui.local.width = 60;
         let mut reply = Message::text(Role::Assistant, "looking".into());
         for id in ["one", "two"] {
-            reply.tool_calls.push(ToolCall::shell(
-                id.into(),
-                r#"{"command":"true","description":"run"}"#.into(),
-            ));
+            reply
+                .tool_calls
+                .push(ToolCall::shell(id.into(), r#"{"command":"run"}"#.into()));
         }
         let result = || ToolResult {
             exit_code: Some(0),
@@ -2438,10 +2427,9 @@ mod tests {
         ui.local.width = 60;
         let mut reply = Message::text(Role::Assistant, String::new());
         for id in ["one", "two"] {
-            reply.tool_calls.push(ToolCall::shell(
-                id.into(),
-                r#"{"command":"true","description":"run"}"#.into(),
-            ));
+            reply
+                .tool_calls
+                .push(ToolCall::shell(id.into(), r#"{"command":"run"}"#.into()));
         }
         let result = || ToolResult {
             exit_code: Some(0),
@@ -2494,7 +2482,7 @@ mod tests {
         for id in ["one", "two"] {
             reply.tool_calls.push(ToolCall::shell(
                 id.into(),
-                format!(r#"{{"command":"true","description":"{label}"}}"#),
+                format!(r#"{{"command":"{label}"}}"#),
             ));
         }
         let result = || ToolResult::new(lh_core::conversation::Status::Exited);
@@ -2523,10 +2511,9 @@ mod tests {
         ui.local.width = 60;
         let mut reply = Message::text(Role::Assistant, String::new());
         for id in ["one", "two"] {
-            reply.tool_calls.push(ToolCall::shell(
-                id.into(),
-                r#"{"command":"true","description":"run"}"#.into(),
-            ));
+            reply
+                .tool_calls
+                .push(ToolCall::shell(id.into(), r#"{"command":"run"}"#.into()));
         }
         say(&mut ui, Message::text(Role::User, "go".into()));
         say(&mut ui, reply);
@@ -2577,10 +2564,9 @@ mod tests {
         assert!(ui.take().is_empty(), "a burst of thinking says nothing");
         // Thinking between calls is part of their block, and folds with it.
         let mut reply = Message::text(Role::Assistant, String::new());
-        reply.tool_calls.push(ToolCall::shell(
-            "one".into(),
-            r#"{"command":"true","description":"run"}"#.into(),
-        ));
+        reply
+            .tool_calls
+            .push(ToolCall::shell("one".into(), r#"{"command":"run"}"#.into()));
         say(&mut ui, reply);
         let result = ToolResult {
             exit_code: Some(0),
@@ -2605,8 +2591,7 @@ mod tests {
         for (id, tool) in [("one", "shell"), ("two", "mcp"), ("three", "agent")] {
             ui.calls.push(Call {
                 id: id.into(),
-                description: "run".into(),
-                command: "true".into(),
+                command: "run".into(),
                 input: None,
                 output: None,
                 view: false,
@@ -2659,7 +2644,6 @@ mod tests {
     #[test]
     fn call_lines_keep_tabs_wide_text_and_controls_safe_without_width_dependent_spacing() {
         let mut ui = state();
-        ui.meta.described = false;
         let mut message = Message::text(Role::Assistant, String::new());
         message.tool_calls.push(ToolCall::shell(
             "one".into(),
@@ -2683,21 +2667,20 @@ mod tests {
     }
 
     #[test]
-    fn literal_commands_are_shown_when_descriptions_are_off() {
+    fn a_command_shows_its_first_line() {
         let mut ui = state();
-        ui.meta.described = false;
         ui.local.width = 40;
         let mut message = Message::text(Role::Assistant, String::new());
         message.tool_calls.push(ToolCall::shell(
             "one".into(),
-            r#"{"command":"for w in top\ndo echo w\ndone","description":"hidden"}"#.into(),
+            r#"{"command":"for w in top\ndo echo w\ndone"}"#.into(),
         ));
         say(&mut ui, message);
         let live = ui.tail();
         assert_eq!(
             texts(&live)[0],
             "⢄ for w in top …  0s",
-            "a literal command shows its first line, never the description"
+            "a command shows its first line"
         );
         let result = ToolResult {
             exit_code: Some(0),
@@ -2714,12 +2697,11 @@ mod tests {
     #[test]
     fn a_call_wider_than_the_terminal_wraps_instead_of_being_cut() {
         let mut ui = state();
-        ui.meta.described = false;
         ui.local.width = 20;
         let mut message = Message::text(Role::Assistant, String::new());
         message.tool_calls.push(ToolCall::shell(
             "one".into(),
-            r#"{"command":"git commit -m 'fix the long thing'","description":"hidden"}"#.into(),
+            r#"{"command":"git commit -m 'fix the long thing'"}"#.into(),
         ));
         say(&mut ui, message);
         let live = ui.tail();
@@ -2739,10 +2721,8 @@ mod tests {
                 let call = Call {
                     id: "one".into(),
                     tool,
-                    description:
-                        "Check phase-event transport compatibility and tool-output detection."
-                            .into(),
-                    command: "true".into(),
+                    command: "Check phase-event transport compatibility and tool-output detection."
+                        .into(),
                     input: None,
                     output: None,
                     view: false,
@@ -2762,7 +2742,7 @@ mod tests {
                 };
                 assert_eq!(
                     texts(&ui.take()),
-                    [format!("$ {label}{}  0.1s", call.description)]
+                    [format!("$ {label}{}  0.1s", call.command)]
                 );
                 ui.calls.push(call);
                 ui.unanswered();
@@ -2780,7 +2760,6 @@ mod tests {
         Request::Shell(ShellCall {
             tool_call_id: "one".into(),
             command: command.into(),
-            description: String::new(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout: 1,
             input: None,
@@ -2841,7 +2820,6 @@ mod tests {
         let call = Request::Shell(ShellCall {
             tool_call_id: "one".into(),
             command: "true".into(),
-            description: String::new(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout: 1,
             input: None,
@@ -2908,7 +2886,6 @@ mod tests {
         Request::Shell(ShellCall {
             tool_call_id: "one".into(),
             command: "curl -H 'token: synthetic-secret'".into(),
-            description: String::new(),
             environment: environment(&["/bin/sh", "-c"]),
             timeout: 1,
             input: None,
@@ -3035,7 +3012,6 @@ mod tests {
                 // Plain text with a wide letter: kept as it is, never as
                 // escape bytes; a newline starts a row that hangs under `? `.
                 command: "echo \u{4e16}\u{754c}\nsecond line that is long".into(),
-                description: String::new(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -3078,47 +3054,6 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_shows_the_calls_description_above_its_details() {
-        let shown = |described: bool, description: &str| {
-            let mut ui = state();
-            ui.meta.described = described;
-            ui.ask(
-                &Request::Shell(ShellCall {
-                    tool_call_id: "one".into(),
-                    command: "curl -H 'token: synthetic'".into(),
-                    description: description.into(),
-                    environment: environment(&["/bin/sh", "-c"]),
-                    timeout: 1,
-                    input: None,
-                    output: None,
-                    view: false,
-                }),
-                None,
-                WHY,
-                Instant::now(),
-            );
-            texts(&ui.question_rows(40, None))
-        };
-        // The command stays the first row, because an approval is about what
-        // runs; the description says what it is for, escaped like any text.
-        let rows = shown(true, "fetch the build log\x1b[2J");
-        let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
-        assert_eq!(
-            rows[command..(command + 3)],
-            [
-                "? curl -H 'token: synthetic'",
-                "  fetch the build log\\u{1b}[2J",
-                "  timeout 1s",
-            ]
-        );
-        // No description, or one the user does not read: no row either way.
-        for rows in [shown(true, ""), shown(false, "fetch the build log")] {
-            let command = rows.iter().position(|row| row.starts_with("? ")).unwrap();
-            assert_eq!(rows[command + 1].as_str(), "  timeout 1s");
-        }
-    }
-
-    #[test]
     fn approvals_queue_in_order_and_name_the_child_that_asks() {
         let start = Instant::now();
         let mut ui = state();
@@ -3126,7 +3061,6 @@ mod tests {
             Request::Shell(ShellCall {
                 tool_call_id: "one".into(),
                 command: command.into(),
-                description: String::new(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -3181,7 +3115,6 @@ mod tests {
             &Request::Shell(ShellCall {
                 tool_call_id: "one".into(),
                 command: "echo \x1b[2J\u{200b}\n\t".into(),
-                description: String::new(),
                 environment: environment(&["/bin/sh", "-c"]),
                 timeout: 1,
                 input: None,
@@ -3227,7 +3160,6 @@ mod tests {
             &Request::Shell(ShellCall {
                 tool_call_id: "two".into(),
                 command: "cat".into(),
-                description: String::new(),
                 environment: environment(&["ssh", "-T", "box 1"]),
                 timeout: 1,
                 input: Some(crate::executor::Input {

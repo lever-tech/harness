@@ -54,7 +54,6 @@ mod tests {
                     run,
                     tool_call_id: "call".into(),
                     call: "true".into(),
-                    description: String::new(),
                     details: "details".into(),
                     child: child.map(str::to_owned),
                     why: "ask".into(),

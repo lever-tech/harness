@@ -21,7 +21,7 @@ use lh_core::{
 };
 use lh_fields::Fields;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -30,6 +30,15 @@ use std::{
 
 /// Bytes of a configuration file.
 const LIMIT: usize = 1024 * 1024;
+/// Further attempts per model call; retries and continuations after a broken
+/// stream share them, and the waits double from 0.5s to 8s.
+pub const RETRY_MAX: u32 = 4;
+/// The longest silence allowed while waiting for a response or its next
+/// chunk, in seconds.
+pub const IDLE_TIMEOUT_S: u32 = 120;
+/// Settings lh no longer reads. A file that still sets one is refused at its
+/// line, and never rewritten; a session's recorded file drops them.
+const REMOVED: [&str; 3] = ["command_descriptions", "retry_max", "idle_timeout_s"];
 /// The configuration built in: every field a file leaves out comes from it,
 /// and `lh init` writes it.
 pub const DEFAULT: &str = include_str!("config.yaml");
@@ -59,7 +68,7 @@ pub struct Layer {
     pub default: Option<String>,
     /// Each profile is a provider and a model, and may set any field the
     /// reference marks both or profile, never one it marks file. The file's
-    /// own.
+    /// own; a profile holds no profiles.
     pub profiles: Option<BTreeMap<String, Layer>>,
     /// Files applied beneath this one, later over earlier, each path relative
     /// to the file that names it. One level: an included file cannot include.
@@ -96,18 +105,12 @@ pub struct Layer {
     /// Claude takes no `none` or `minimal`.
     pub reasoning_effort: Option<Effort>,
     /// The efforts this model accepts, in picker order: at most eight, no
-    /// repeats, and it must hold `reasoning_effort`. None offers no effort
-    /// setting.
+    /// repeats, and it must hold `reasoning_effort`. Unset offers every effort
+    /// the wire takes; `[]` offers none.
     pub reasoning_efforts: Option<Vec<Effort>>,
     /// Fields merged into each request body, at most 4096 bytes of JSON. A key
     /// that names a field the wire owns is refused.
     pub extra_body: Option<Map<String, Value>>,
-    /// Further attempts per model call; default 4. Retries and continuations
-    /// after a broken stream share this budget.
-    pub retry_max: Option<Int<0, 16>>,
-    /// The longest silence allowed while waiting for a response or its next
-    /// chunk, in seconds; default 120.
-    pub idle_timeout_s: Option<Int<1, 600>>,
     /// USD per million tokens, for the price a turn shows. Without the rates
     /// there is no price, and it is never a bill; see Cost below.
     pub cost: Option<Cost>,
@@ -165,9 +168,6 @@ pub struct Layer {
     pub proxy_env: Option<bool>,
     /// The default time limit for a shell call, in seconds; default 60.
     pub command_timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
-    /// Each call shows the model's one-sentence description of it; off shows
-    /// the command itself and drops the field from the tool schema.
-    pub command_descriptions: Option<bool>,
     /// Ring the bell and post a desktop notification: for an approval that
     /// waits, and for a turn that ends.
     pub notify: Option<bool>,
@@ -375,6 +375,15 @@ const FILE_ONLY: [&str; 7] = [
 /// Fields only a profile may set, never the file: `hidden` where a document is
 /// read, the other two in the merge.
 const PROFILE_ONLY: [&str; 3] = ["hidden", "rules", "environment"];
+/// Refuse a file-level field only a profile may set: a file-level `rules`
+/// would be a default no model wrote, and a file-level launcher a program no
+/// profile named.
+fn profile_only(file: &Layer) -> Result<()> {
+    match PROFILE_ONLY.into_iter().find(|field| file.sets(field)) {
+        Some(field) => Err(Error::new("InvalidConfig").field(field)),
+        None => Ok(()),
+    }
+}
 /// A key's actions: one name, or a list of them.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -451,12 +460,12 @@ pub struct File {
     pub ca_file: Option<PathBuf>,
     pub allow_http: bool,
     pub proxy_env: bool,
-    pub idle_timeout_s: Int<1, 600>,
     pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
-    pub command_descriptions: bool,
     pub notify: bool,
     pub tracing: bool,
-    pub retry_max: Int<0, 16>,
+    /// Further attempts per model call: [`RETRY_MAX`], which no file sets. An
+    /// offline evaluation sets 0 to bound what a failing provider costs.
+    pub retry_max: u32,
     pub colors: Colors,
     pub keys: Bindings,
     /// The other names the `/` commands answer to.
@@ -483,12 +492,10 @@ impl File {
             ca_file: layer.ca_file.take(),
             allow_http: layer.allow_http.unwrap_or_default(),
             proxy_env: layer.proxy_env.unwrap_or_default(),
-            idle_timeout_s: need(layer.idle_timeout_s, "idle_timeout_s")?,
             command_timeout_s: need(layer.command_timeout_s, "command_timeout_s")?,
-            command_descriptions: need(layer.command_descriptions, "command_descriptions")?,
             notify: need(layer.notify, "notify")?,
             tracing: need(layer.tracing, "tracing")?,
-            retry_max: need(layer.retry_max, "retry_max")?,
+            retry_max: RETRY_MAX,
             colors: layer.colors.take().unwrap_or_default(),
             keys: Bindings::parse(
                 &(layer.keys.take().unwrap_or_default().into_iter())
@@ -606,7 +613,8 @@ impl Profile {
         let max_tokens = layer.max_tokens;
         let context_tokens = layer.context_tokens;
         // What the window leaves beside the reply, with a fifth to spare
-        // for the turn that crosses it.
+        // for the turn that crosses it; `validate` refuses a reply that
+        // fills the window.
         let room = context_tokens.map(|window| {
             let room = window.0.saturating_sub(max_tokens.map_or(0, |n| n.0));
             Int((room / 5 * 4).max(1))
@@ -697,6 +705,20 @@ impl Profile {
         if !text::valid(&self.model, 256) {
             return invalid("model");
         }
+        // The default config's ChatGPT profile ships without a model: one
+        // the provider would refuse is refused here, before any request.
+        if self.model == "MODEL" {
+            let fix = "set model to the provider's model id".into();
+            return Err(Error::new("InvalidConfig")
+                .field("model")
+                .with(Fact::Detail("fix", fix)));
+        }
+        // A reply as long as the window leaves no room for the prompt.
+        if let (Some(max), Some(window)) = (self.max_tokens, self.context_tokens)
+            && max.0 >= window.0
+        {
+            return invalid("max_tokens");
+        }
         if !efforts.is_none_or(|efforts| valid_efforts(efforts, self.reasoning_effort)) {
             return invalid("reasoning_efforts");
         }
@@ -723,6 +745,18 @@ impl Profile {
         }
         Ok(())
     }
+}
+/// An effort refused, naming the ones `offered`.
+pub fn invalid_effort(offered: &[Effort]) -> Error {
+    let labels = offered
+        .iter()
+        .map(|effort| effort.label())
+        .collect::<Vec<_>>();
+    let labels = match labels.is_empty() {
+        true => "none".to_owned(),
+        false => labels.join(", "),
+    };
+    Error::new("InvalidEffort").with(Fact::Detail("efforts", labels))
 }
 /// An allowlist without repeats that offers the profile default. An empty
 /// allowlist means the model takes no effort setting.
@@ -848,7 +882,8 @@ pub struct Config {
     /// A shared runtime supplies the submitting view's environment context.
     pub variables: Arc<Variables>,
     pub profile: Profile,
-    /// The effort chosen over the profile's, if any.
+    /// The effort chosen over the profile's, if any: `/effort`, `--effort`,
+    /// or a session's settings. [`Config::reasoning_effort`] is the one sent.
     pub effort: Option<Effort>,
     pub file: File,
     pub prompts: Prompts,
@@ -890,10 +925,10 @@ impl Config {
         snapshot.validate()?;
         let mut documents = Vec::new();
         for include in snapshot.includes {
-            let document = Document::new(include.path, include.source)?;
+            let document = Document::new(include.path, include.source, true)?;
             documents.push(document);
         }
-        documents.push(Document::new(path.to_owned(), snapshot.source)?);
+        documents.push(Document::new(path.to_owned(), snapshot.source, true)?);
         let restored = Restored {
             prompts: snapshot.prompts,
             variables,
@@ -930,9 +965,7 @@ impl Config {
             layer.keys = Some(keys_over_builtin(layer.keys.take()));
             // The same refusal as `merge`, so a command that reads only the
             // file does not accept what `lh run` refuses.
-            if layer.environment.is_some() {
-                return Err(Error::new("InvalidConfig").field("environment"));
-            }
+            profile_only(&layer)?;
             File::take(&mut layer.over(builtin()))
         };
         file().map_err(|error| error.path(&path))
@@ -964,16 +997,13 @@ impl Config {
         let name = select(&profiles, file.default.as_deref(), profile)?;
         let names = shown(&profiles, &name);
         acyclic(&profiles, &file)?;
-        let selected = profiles.remove(&name).ok_or(Error::new("UnknownProfile"))?;
+        let selected = profiles
+            .remove(&name)
+            .ok_or_else(|| unknown_profile(&profiles))?;
         if let Some(field) = FILE_ONLY.into_iter().find(|field| selected.sets(field)) {
             return Err(Error::new("InvalidConfig").field(field));
         }
-        // Rules and a launcher belong to a profile: a file-level list would be
-        // a default no model wrote, and a file-level launcher a program no
-        // profile named.
-        if let Some(field) = PROFILE_ONLY.into_iter().find(|field| file.sets(field)) {
-            return Err(Error::new("InvalidConfig").field(field));
-        }
+        profile_only(&file)?;
         let mut merged = selected.over(file).over(builtin());
         let file = File::take(&mut merged)?;
         let profile = Profile::take(&mut merged)?;
@@ -1041,20 +1071,26 @@ impl Config {
             .unwrap_or(self.profile.wire.efforts())
     }
 
-    /// Apply an effort override, refusing values this profile does not offer.
+    /// Apply an effort override, refusing values this profile does not offer
+    /// and naming the ones it does.
     pub fn set_effort(&mut self, effort: Effort) -> Result<()> {
         if !self.efforts().contains(&effort) {
-            return Err(Error::new("InvalidEffort"));
+            return Err(invalid_effort(self.efforts()));
         }
-        self.profile.reasoning_effort = Some(effort);
         self.effort = Some(effort);
         Ok(())
     }
 
-    /// The settings that apply with `profile`, else as `run` picks them,
-    /// one per line with where each comes from: the profile, the file, or
-    /// the default built in. Fields none of them sets are left out; lists
-    /// keep their order.
+    /// The effort requests carry: the override, else the profile's.
+    pub fn reasoning_effort(&self) -> Option<Effort> {
+        self.effort.or(self.profile.reasoning_effort)
+    }
+
+    /// The settings that apply with `profile`, else as `run` picks them, as
+    /// a config file lh loads: the file's own fields, then the profile with
+    /// every other field. Each line says where its value comes from: the
+    /// profile, the file, an include, the default built in, or what lh
+    /// derives. Paths are resolved; fields none of them sets are left out.
     pub fn show(path: &Path, profile: Option<&str>) -> Result<String> {
         let cfg = Self::load(path, profile)?;
         let documents = documents(&cfg.path)?;
@@ -1066,59 +1102,99 @@ impl Config {
             })
             .collect::<Result<Vec<_>>>()?;
         let default = yaml::value(DEFAULT.as_bytes())?;
-        let named = cfg.name.as_str();
         let selected = (parsed.iter().rev()).find_map(|(_, value)| {
             (value.get("profiles")?)
-                .get(named)
+                .get(cfg.name.as_str())
                 .filter(|profile| profile.is_mapping())
         });
-        let mut out = format!(
-            "// profile {:?} of {}\n{{\n",
-            cfg.name,
-            crate::error::home(&cfg.path)
-        );
-        for field in Layer::FIELDS
-            .iter()
-            .filter(|field| !matches!(field.name, "profiles" | "include"))
-        {
-            let name = field.name;
-            let mut found = None;
-            if let Some(profile) = selected
-                && let Some(value) = profile.get(name).filter(|value| !value.is_null())
-            {
-                found = Some((value, "profile".to_owned()));
+        fn set(value: Option<&yaml::Value>) -> Option<&yaml::Value> {
+            value.filter(|value| !value.is_null())
+        }
+        // The layer that sets `name`, and its value as written.
+        let found = |name: &str| {
+            if let Some(value) = set(selected.and_then(|profile| profile.get(name))) {
+                return Some((yaml::flow(value), "profile".to_owned()));
             }
-            if found.is_none() {
-                // The file's own setting, else the last include that sets it.
-                let own = parsed.len() - 1;
-                for (index, (document, value)) in parsed.iter().enumerate().rev() {
-                    if let Some(set) = value.get(name).filter(|value| !value.is_null()) {
-                        let source = match index == own {
-                            true => "file".to_owned(),
-                            false => crate::error::home(&document.path),
-                        };
-                        found = Some((set, source));
-                        break;
-                    }
+            let own = parsed.len() - 1;
+            for (index, (document, value)) in parsed.iter().enumerate().rev() {
+                if let Some(value) = set(value.get(name)) {
+                    let source = match index == own {
+                        true => "file".to_owned(),
+                        false => crate::error::home(&document.path),
+                    };
+                    return Some((yaml::flow(value), source));
                 }
             }
-            if found.is_none()
-                && (!FILE_ONLY.contains(&name) || name == "cache_warming")
-                && let Some(value) = default.get(name).filter(|value| !value.is_null())
-            {
-                found = Some((value, "default".to_owned()));
-            }
-            if let Some((value, source)) = found {
-                // Rules print in the order lh read them, which a map sorts.
-                let value = match name {
-                    "policy" => cfg.file.policy.json(),
-                    _ => yaml::flow(value),
-                };
-                out += &format!("  {name:?}: {value}, // {source}\n");
+            set(default.get(name)).map(|value| (yaml::flow(value), "default".to_owned()))
+        };
+        let (file, profile) = (&cfg.file, &cfg.profile);
+        let json = |value: Value| value.to_string();
+        let lossy = |path: &PathBuf| json!(path.to_string_lossy());
+        let paths = |paths: &Vec<PathBuf>| json(paths.iter().map(lossy).collect());
+        let mut top = format!("default: {}  # selected\n", json(json!(cfg.name)));
+        let mut rows = String::new();
+        for field in Layer::FIELDS {
+            let name = field.name;
+            let shown = found(name);
+            // What lh resolved or derived, where the file's words would not
+            // say it: paths against their file, rules in the order read, the
+            // launcher a profile names or the one built in, every key's
+            // actions, and the threshold the window gives.
+            let value = match name {
+                "default" | "profiles" | "include" => continue,
+                "policy" => Some(file.policy.json()),
+                "environment" => {
+                    let argv = &profile.environment;
+                    let mut words = vec![argv.program.to_string_lossy().into_owned()];
+                    words.extend(argv.args.iter().cloned());
+                    Some(json(json!(words)))
+                }
+                "keys" => {
+                    let keys = keys_over_builtin(fold(&documents).keys);
+                    let keys: BTreeMap<String, Vec<String>> = (keys.into_iter())
+                        .map(|(key, chain)| (key, chain.names()))
+                        .collect();
+                    Some(json(json!(keys)))
+                }
+                "compact_threshold" => profile.compact_threshold.map(|n| n.0.to_string()),
+                "rules" => file.rules.as_ref().map(paths),
+                "compact" => file.compact.as_ref().map(paths),
+                "resume" => file.resume.as_ref().map(paths),
+                "snippets" => shown.as_ref().map(|_| paths(&file.snippets)),
+                "ca_file" => file.ca_file.as_ref().map(|path| json(lossy(path))),
+                "tool_descriptions" => shown.as_ref().map(|_| {
+                    let tools = &file.tool_descriptions;
+                    let tools = [
+                        ("shell", &tools.shell),
+                        ("mcp", &tools.mcp),
+                        ("agent", &tools.agent),
+                    ];
+                    let tools: Map<String, Value> = (tools.into_iter())
+                        .filter_map(|(tool, path)| Some((tool.to_owned(), lossy(path.as_ref()?))))
+                        .collect();
+                    json(Value::Object(tools))
+                }),
+                _ => shown.as_ref().map(|(value, _)| value.clone()),
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            let source = match (name, &shown) {
+                (_, Some((_, source))) => source.as_str(),
+                ("environment", None) => "default",
+                _ => "derived",
+            };
+            match FILE_ONLY.contains(&name) {
+                true => top += &format!("{name}: {value}  # {source}\n"),
+                false => rows += &format!("    {name}: {value}  # {source}\n"),
             }
         }
-        out += "}\n";
-        Ok(out)
+        Ok(format!(
+            "# profile {} of {}, as lh applies it\n{top}profiles:\n  {}:\n{rows}",
+            json(json!(cfg.name)),
+            crate::error::home(&cfg.path),
+            json(json!(cfg.name)),
+        ))
     }
 }
 impl Layer {
@@ -1293,6 +1369,18 @@ impl Paths {
     }
 }
 
+/// The profile the default configuration selects, and the command that
+/// prints its key: what a new user checks first.
+pub fn starter() -> (String, Option<String>) {
+    let layer = yaml::document::<Layer>(DEFAULT.as_bytes());
+    let mut layer = layer.expect("the default configuration parses");
+    let name = layer.default.take().expect("the default names a profile");
+    let profile = layer
+        .profiles
+        .as_mut()
+        .and_then(|profiles| profiles.remove(&name));
+    (name, profile.and_then(|profile| profile.api_key_command))
+}
 /// Write the default configuration to `path`, and whether it did: one
 /// already there as written is kept. One that differs fails, or with
 /// `force` moves to `NAME.old`, which must not exist yet; it is replaced
@@ -1362,9 +1450,10 @@ struct Document {
 }
 impl Document {
     /// The document in `source`, named `path`. A mistake quotes its line:
-    /// configuration holds no secret.
-    fn new(path: PathBuf, source: String) -> Result<Self> {
-        let mut layer = parse(&source, &path)?;
+    /// configuration holds no secret. A `recorded` one is a session's copy,
+    /// which may still set what lh no longer reads.
+    fn new(path: PathBuf, source: String, recorded: bool) -> Result<Self> {
+        let mut layer = parse(&source, &path, recorded)?;
         layer
             .resolve(base(&path)?)
             .map_err(|error| error.path(&path))?;
@@ -1377,7 +1466,7 @@ impl Document {
 }
 /// The file at `path`, parsed.
 fn document(path: &Path) -> Result<Document> {
-    Document::new(path.to_owned(), read(path, LIMIT)?)
+    Document::new(path.to_owned(), read(path, LIMIT)?, false)
 }
 /// The files a configuration applies, the one named last: what it includes
 /// apply beneath it, a later file over an earlier one. Only the file named
@@ -1414,9 +1503,16 @@ fn fold(documents: &[Document]) -> Layer {
 fn open(path: &Path) -> Result<Layer> {
     documents(path).map(|documents| fold(&documents))
 }
-fn parse(source: &str, path: &Path) -> Result<Layer> {
+fn parse(source: &str, path: &Path, recorded: bool) -> Result<Layer> {
     let bytes = source.as_bytes();
-    let layer: Layer = (yaml::document(bytes)).map_err(|error| error.quote(bytes).path(path))?;
+    let layer: Layer = match recorded {
+        false => yaml::document(bytes).map_err(|error| removed(error).quote(bytes).path(path))?,
+        true => {
+            let mut value = yaml::value(bytes).map_err(|error| error.path(path))?;
+            forget(&mut value);
+            yaml::typed(value).map_err(|error| error.path(path))?
+        }
+    };
     // Only a profile may set `hidden`, and a profile holds no profile.
     if layer.hidden.is_some() {
         return Err(Error::new("InvalidConfig").field("hidden").path(path));
@@ -1431,6 +1527,46 @@ fn parse(source: &str, path: &Path) -> Result<Layer> {
         return Err(Error::new("InvalidConfig").field("profiles").path(path));
     }
     Ok(layer)
+}
+/// A removed setting the parser found unknown, as the refusal that names it
+/// and says what to do: the file is the user's to edit.
+fn removed(error: Error) -> Error {
+    let key = error.facts().iter().find_map(|fact| match fact {
+        Fact::Reason(reason) => {
+            (REMOVED.into_iter()).find(|key| reason.contains(&format!("unknown field `{key}`")))
+        }
+        _ => None,
+    });
+    let Some(key) = key else {
+        return error;
+    };
+    let mut refused = Error::new("RemovedSetting")
+        .with(Fact::Reason(format!("lh no longer reads `{key}`")))
+        .field(key);
+    if let Some(&Fact::Line { line, column }) =
+        (error.facts().iter()).find(|fact| matches!(fact, Fact::Line { .. }))
+    {
+        refused = refused.with(Fact::Line { line, column });
+    }
+    refused.with(Fact::Detail("fix", "delete this line".into()))
+}
+/// A recorded document without the removed settings, its own and each
+/// profile's.
+fn forget(value: &mut yaml::Value) {
+    let Some(map) = value.as_mapping_mut() else {
+        return;
+    };
+    for key in REMOVED {
+        map.remove(key);
+    }
+    for profile in (map
+        .get_mut("profiles")
+        .and_then(yaml::Value::as_mapping_mut))
+    .into_iter()
+    .flat_map(|profiles| profiles.values_mut())
+    {
+        forget(profile);
+    }
 }
 /// The directory of the file at `path`, which its relative paths resolve
 /// against.
@@ -1455,22 +1591,28 @@ fn select(
         if !text::valid_label(name) {
             return Err(Error::new("InvalidProfile"));
         }
-        return (profiles.contains_key(name))
-            .then(|| name.to_owned())
-            .ok_or(Error::new("UnknownProfile"));
+        return match profiles.contains_key(name) {
+            true => Ok(name.to_owned()),
+            false => Err(unknown_profile(profiles)),
+        };
     }
     let mut offered = (profiles.iter()).filter(|(_, profile)| profile.hidden != Some(true));
     match (offered.next(), offered.next(), profiles.len()) {
         (Some((name, _)), None, _) => Ok(name.clone()),
         (None, _, 1) => Ok(profiles.keys().next().expect("one profile").clone()),
-        _ => {
-            let names = profiles.keys().cloned().collect::<Vec<_>>().join(", ");
-            let error = Error::new("MissingProfile");
-            Err(match names.is_empty() {
-                true => error,
-                false => error.with(Fact::Detail("profiles", names)),
-            })
-        }
+        _ => Err(listed(Error::new("MissingProfile"), profiles)),
+    }
+}
+/// A profile the file does not have, naming the ones it does.
+fn unknown_profile(profiles: &BTreeMap<String, Layer>) -> Error {
+    listed(Error::new("UnknownProfile"), profiles)
+}
+/// `error` with the names of `profiles`, when there are any.
+fn listed(error: Error, profiles: &BTreeMap<String, Layer>) -> Error {
+    let names = profiles.keys().cloned().collect::<Vec<_>>().join(", ");
+    match names.is_empty() {
+        true => error,
+        false => error.with(Fact::Detail("profiles", names)),
     }
 }
 
@@ -1492,7 +1634,7 @@ mod tests {
         source: Arc<str>,
         restored: Option<Restored>,
     ) -> Result<Config> {
-        let document = Document::new(path.to_owned(), source.to_string())?;
+        let document = Document::new(path.to_owned(), source.to_string(), false)?;
         Config::from_documents(path, profile, vec![document], restored)
     }
     fn config(value: Value) -> Result<Config> {
@@ -1555,10 +1697,27 @@ mod tests {
         assert_eq!(threshold(json!({"context_tokens": 10000})), Some(8000));
         let capped = json!({"context_tokens": 10000, "max_tokens": 5000});
         assert_eq!(threshold(capped), Some(4000));
-        let full = json!({"context_tokens": 10000, "max_tokens": 10000});
-        assert_eq!(threshold(full), Some(1));
+        let tiny = json!({"context_tokens": 10000, "max_tokens": 9999});
+        assert_eq!(threshold(tiny), Some(1));
+        // A reply that fills the window leaves no room for the prompt.
+        for max_tokens in [10000, 10001] {
+            let full = json!({"context_tokens": 10000, "max_tokens": max_tokens});
+            let error = config(profile(full)).err().unwrap();
+            assert!(error.report(false).contains("max_tokens"), "{error}");
+        }
         let set = json!({"context_tokens": 10000, "compact_threshold": 9000});
         assert_eq!(threshold(set), Some(9000));
+    }
+
+    #[test]
+    fn the_model_placeholder_is_refused_with_what_to_set() {
+        let error = config(profile(json!({"model": "MODEL"}))).err().unwrap();
+        let report = error.report(false);
+        assert!(
+            report.contains("model") && report.contains("model id"),
+            "{report}"
+        );
+        assert!(config(profile(json!({"model": "gpt-5"}))).is_ok());
     }
 
     #[test]
@@ -1605,7 +1764,7 @@ mod tests {
         assert_eq!(b.file.colors.accent, Colors::default().accent);
         assert_eq!(a.file.colors.accent.pool(), [Color::Index(1)]);
         // The default fills the rest.
-        assert_eq!(b.file.retry_max, Int(4));
+        assert_eq!(b.file.command_timeout_s, Int(60));
         assert_eq!(b.profile.command_output_bytes, Int(32_768));
     }
 
@@ -1695,7 +1854,7 @@ mod tests {
         let cfg = Config::load(&path, Some("a")).unwrap();
         assert_eq!(cfg.prompts.instructions, "own\n");
         let shown = Config::show(&path, Some("a")).unwrap();
-        assert!(shown.contains("[\"own.md\"]"), "{shown}");
+        assert!(shown.contains("own.md\"]  # profile"), "{shown}");
         // A file-level list would be a default no model wrote.
         std::fs::write(&path, format!("rules: [own.md]\nprofiles:\n{body}")).unwrap();
         let failed = Config::load(&path, Some("a")).err().unwrap();
@@ -1713,7 +1872,7 @@ mod tests {
             "rules": ["prompt.txt"], "compact": ["prompt.txt"],
             "resume": ["prompt.txt"], "tool_descriptions": {
                 "shell": "prompt.txt", "mcp": "prompt.txt", "agent": "prompt.txt"
-            }, "retry_max": 2,
+            }, "command_timeout_s": 2,
         }));
         std::fs::write(&path, source.to_string()).unwrap();
         let mut cfg = Config::load(&path, None).unwrap();
@@ -1726,7 +1885,7 @@ mod tests {
             let restored =
                 Config::restore(&path, &cfg.name, snapshot.clone(), variables.clone()).unwrap();
             assert_eq!(restored.prompts, cfg.prompts);
-            assert_eq!(restored.file.retry_max, cfg.file.retry_max);
+            assert_eq!(restored.file.command_timeout_s, cfg.file.command_timeout_s);
             assert_eq!(restored.profile.model, cfg.profile.model);
             assert_eq!(restored.profile.endpoint, cfg.profile.endpoint);
             assert_eq!(restored.name, cfg.name);
@@ -1778,32 +1937,53 @@ mod tests {
     }
 
     #[test]
-    fn show_names_where_each_field_comes_from() {
+    fn show_is_a_config_that_loads_and_names_where_each_value_comes_from() {
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
-        let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "retry_max": null}));
+        let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "cost": null}));
         file["policy"] = json!({"shell": "deny"});
         file["notify"] = json!(false);
+        file["keys"] = json!({"ctrl+d": []});
         file["default"] = json!("a");
         std::fs::write(&path, file.to_string()).unwrap();
         let shown = Config::show(&path, None).unwrap();
-        assert!(shown.starts_with("// profile \"a\" of "), "{shown}");
+        assert!(shown.starts_with("# profile \"a\" of "), "{shown}");
         for line in [
-            "  \"default\": \"a\", // file\n",
-            "  \"model\": \"m\", // profile\n",
-            "  \"policy\": {\"shell\": {\"ls\": \"allow\"}}, // profile\n",
-            "  \"notify\": false, // file\n",
+            "\ndefault: \"a\"  # selected\n",
+            "\nprofiles:\n  \"a\":\n",
+            "\n    model: \"m\"  # profile\n",
+            "\n    policy: {\"shell\": {\"ls\": \"allow\"}}  # profile\n",
+            "\n    notify: false  # file\n",
             // A null is unset, so the default applies and says so.
-            "  \"retry_max\": 4, // default\n",
-            "  \"idle_timeout_s\": 120, // default\n",
+            "\n    command_timeout_s: 60  # default\n",
+            "\n    environment: [\"bash\",\"-c\"]  # default\n",
         ] {
             assert!(shown.contains(line), "{line}{shown}");
         }
-        assert!(!shown.contains("\"profiles\""), "{shown}");
-        assert!(!shown.contains("\"cwd\""), "{shown}");
-        assert!(!shown.contains("\"rules\""), "the built-in one: {shown}");
+        // Every key, the file's over the built-in ones.
+        let keys = (shown.lines())
+            .find(|line| line.starts_with("keys: "))
+            .unwrap();
+        assert!(
+            keys.contains("\"ctrl+d\":[]") && keys.contains("\"esc\":["),
+            "{keys}"
+        );
+        assert!(keys.ends_with("  # file"), "{keys}");
+        assert!(!shown.contains("cost:"), "{shown}");
+        assert!(!shown.contains("rules:"), "the built-in one: {shown}");
+        // What it prints is a config that loads as the same settings.
+        let copy = tmp.path().join("shown.yaml");
+        std::fs::write(&copy, &shown).unwrap();
+        let (cfg, again) = (
+            Config::load(&path, None).unwrap(),
+            Config::load(&copy, None).unwrap(),
+        );
+        assert!(crate::turn::frame(&again, &[]) == crate::turn::frame(&cfg, &[]));
+        assert_eq!(again.file.policy.json(), cfg.file.policy.json());
+        assert!(!again.file.notify);
         let error = Config::show(&path, Some("b")).err().unwrap();
         assert_eq!(error.name(), "UnknownProfile");
+        assert!(error.report(false).contains("profiles: a"), "{error}");
         // Without a default, two profiles pick none, as `run` does.
         file["default"] = Value::Null;
         file["profiles"]["b"] = profile(json!({}))["profiles"]["a"].clone();
@@ -1814,6 +1994,50 @@ mod tests {
             Config::load(&path, None).err().unwrap().name(),
             "MissingProfile"
         );
+    }
+
+    #[test]
+    fn a_removed_setting_is_refused_at_its_line_and_no_file_changes() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("config.yaml");
+        let shared = tmp.path().join("shared.yaml");
+        let body = "profiles:\n  a:\n    endpoint: https://p.invalid/x\n    model: m\n";
+        for (file, include, key, line, at) in [
+            (format!("{body}retry_max: 4\n"), "", "retry_max", 5, &path),
+            (
+                format!("{body}    command_descriptions: true\n"),
+                "",
+                "command_descriptions",
+                5,
+                &path,
+            ),
+            (
+                format!("include: [shared.yaml]\n{body}"),
+                "idle_timeout_s: 120\n",
+                "idle_timeout_s",
+                1,
+                &shared,
+            ),
+        ] {
+            std::fs::write(&path, &file).unwrap();
+            std::fs::write(&shared, include).unwrap();
+            let error = Config::load(&path, None).err().unwrap();
+            assert_eq!(error.name(), "RemovedSetting");
+            let report = error.report(false);
+            let field = format!("field `{key}` of {}", crate::error::home(at));
+            assert!(report.contains(&field), "{report}");
+            assert!(report.contains("\n  fix: delete this line"), "{report}");
+            assert!(report.contains(&format!("\n  {line} | ")), "{report}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+            assert_eq!(std::fs::read_to_string(&shared).unwrap(), include);
+        }
+        // A session's recorded copy still restores, without them.
+        std::fs::write(&path, body).unwrap();
+        let mut snapshot = Config::load(&path, None).unwrap().snapshot();
+        snapshot.source = format!("{body}retry_max: 0\nidle_timeout_s: 1\n");
+        let variables = Arc::new(Variables::new(Vec::new()));
+        let restored = Config::restore(&path, "a", snapshot, variables).unwrap();
+        assert_eq!(restored.file.retry_max, RETRY_MAX);
     }
 
     #[test]
@@ -1828,9 +2052,10 @@ mod tests {
         assert_eq!(cfg.profiles, ["chatgpt", "claude", "openrouter"]);
         assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
         assert_eq!(cfg.profile.environment.program, Path::new("bash"));
-        for name in ["openrouter", "chatgpt"] {
-            Config::load(&path, Some(name)).unwrap();
-        }
+        Config::load(&path, Some("openrouter")).unwrap();
+        // ChatGPT ships without a model: the placeholder is refused.
+        let error = Config::load(&path, Some("chatgpt")).err().unwrap();
+        assert!(error.report(false).contains("model id"), "{error}");
         // The same file again is kept.
         assert!(!init(&path, false).unwrap());
         // A changed one is kept unless forced, and then saved once.
@@ -1937,7 +2162,7 @@ mod tests {
         let mut file = profile(json!({"hidden": true}));
         std::fs::write(&path, file.to_string()).unwrap();
         let show = Config::show(&path, Some("a")).unwrap();
-        assert!(show.contains("  \"hidden\": true, // profile\n"), "{show}");
+        assert!(show.contains("\n    hidden: true  # profile\n"), "{show}");
         file["hidden"] = json!(false);
         std::fs::write(&path, file.to_string()).unwrap();
         for error in [
@@ -1973,6 +2198,14 @@ mod tests {
             .name()
         };
         assert_eq!(choose(Some("three")), "UnknownProfile");
+        let unknown = from_source(
+            Path::new("/c"),
+            Some("three"),
+            file.to_string().into(),
+            None,
+        );
+        let unknown = unknown.err().unwrap().report(false);
+        assert!(unknown.contains("profiles: one, two"), "{unknown}");
         assert_eq!(choose(Some("bad name")), "UnknownProfile");
         assert_eq!(choose(Some("bad\tname")), "InvalidProfile");
         assert_eq!(choose(Some(" name")), "InvalidProfile");
@@ -2122,7 +2355,7 @@ mod tests {
             let expected = mode.unwrap_or_default();
             assert_eq!(Config::file(&path).unwrap().cache_warming, expected);
             let source = if mode.is_some() { "file" } else { "default" };
-            let line = format!("  \"cache_warming\": {}, // {source}\n", json!(expected));
+            let line = format!("\ncache_warming: {}  # {source}\n", json!(expected));
             let shown = Config::show(&path, None).unwrap();
             assert!(shown.contains(&line), "{line}{shown}");
         }
@@ -2569,10 +2802,19 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.efforts(), &[Effort::Default, Effort::Low, Effort::High]);
         cfg.set_effort(Effort::High).unwrap();
-        assert_eq!(cfg.profile.reasoning_effort, Some(Effort::High));
+        assert_eq!(cfg.reasoning_effort(), Some(Effort::High));
         assert_eq!(
-            cfg.set_effort(Effort::Max).unwrap_err().name(),
-            "InvalidEffort"
+            cfg.profile.reasoning_effort,
+            Some(Effort::Low),
+            "the file's stays"
+        );
+        let refused = cfg.set_effort(Effort::Max).unwrap_err();
+        assert_eq!(refused.name(), "InvalidEffort");
+        assert!(
+            refused
+                .report(false)
+                .contains("efforts: default, low, high"),
+            "{refused}"
         );
         assert_eq!(config(profile(json!({}))).unwrap().efforts(), &Effort::ALL);
     }
@@ -2638,27 +2880,17 @@ mod tests {
     }
 
     #[test]
-    fn switches_default_on_and_can_be_turned_off() {
-        // (command_descriptions, notify) for the given file fields.
-        let switches = |fields: Value| {
+    fn notify_defaults_on_and_can_be_turned_off() {
+        let notify = |fields: Value| {
             let mut file = profile(json!({}));
             file.as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
-            let file = config(file).unwrap().file;
-            (file.command_descriptions, file.notify)
+            config(file).unwrap().file.notify
         };
-        assert_eq!(switches(json!({})), (true, true));
-        assert_eq!(
-            switches(json!({"command_descriptions": false})),
-            (false, true)
-        );
-        assert_eq!(
-            switches(json!({"command_descriptions": true})),
-            (true, true)
-        );
-        assert_eq!(switches(json!({"notify": false})), (true, false));
-        assert_eq!(switches(json!({"notify": true})), (true, true));
+        assert!(notify(json!({})));
+        assert!(!notify(json!({"notify": false})));
+        assert!(notify(json!({"notify": true})));
     }
 
     #[test]
@@ -2695,7 +2927,7 @@ mod tests {
                 "{file}"
             );
             let shown = Config::show(&path, None).unwrap();
-            let line = format!("  \"tracing\": {expected}, // {source}\n");
+            let line = format!("\n    tracing: {expected}  # {source}\n");
             assert!(shown.contains(&line), "{line}{shown}");
         }
     }
@@ -2717,7 +2949,7 @@ mod tests {
                 "file"
             };
             let shown = Config::show(&path, None).unwrap();
-            let line = format!("  \"tracing\": {expected}, // {source}\n");
+            let line = format!("\n    tracing: {expected}  # {source}\n");
             assert!(shown.contains(&line), "{line}{shown}");
         }
     }
@@ -2806,14 +3038,14 @@ profiles:
         let tmp = lh_testkit::tempdir();
         std::fs::write(
             tmp.path().join("shared.yaml"),
-            "retry_max: 7\nidle_timeout_s: 30\n",
+            "command_timeout_s: 7\nnotify: false\n",
         )
         .unwrap();
         let path = tmp.path().join("config.yaml");
         let file = "\
 include: [shared.yaml]
 default: a
-idle_timeout_s: 90
+command_timeout_s: 90
 profiles:
   a:
     endpoint: https://provider.invalid/x
@@ -2822,10 +3054,10 @@ profiles:
         std::fs::write(&path, file).unwrap();
         let cfg = Config::load(&path, None).unwrap();
         assert_eq!(
-            cfg.file.idle_timeout_s.0, 90,
+            cfg.file.command_timeout_s.0, 90,
             "the file wins over its include"
         );
-        assert_eq!(cfg.file.retry_max.0, 7, "the include applies");
+        assert!(!cfg.file.notify, "the include applies");
         // A file it includes may not include: one level, so no cycle.
         std::fs::write(tmp.path().join("deep.yaml"), "include: [shared.yaml]\n").unwrap();
         std::fs::write(&path, "include: [deep.yaml]\n").unwrap();
@@ -2919,9 +3151,9 @@ profiles:
         .unwrap();
         let shown = Config::show(&own, None).unwrap();
         let line = (shown.lines())
-            .find(|line| line.contains("\"environment\""))
+            .find(|line| line.contains("environment: "))
             .unwrap_or_default();
-        assert!(line.ends_with("// profile"), "{shown}");
+        assert!(line.ends_with("# profile"), "{shown}");
         // A field lh no longer reads fails as unknown, naming it.
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
@@ -3080,8 +3312,8 @@ profiles:
         for (body, reason, line) in [
             ("\"version\": 1", "unknown field `version`", 3),
             (
-                "\"retry_max\": 17",
-                "integer `17`, expected a whole number in 0..=16",
+                "\"command_output_bytes\": 17",
+                "integer `17`, expected a whole number in 1024..=1048576",
                 3,
             ),
             // A duplicate is the map's mistake, not the line's.

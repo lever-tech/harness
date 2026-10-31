@@ -271,17 +271,10 @@ fn seals(wire: Wire, endpoint: &str, model: &str, message: &Message) -> bool {
         && said
         && check(message).is_ok()
 }
-/// How many replies' reasoning a request to `endpoint` and `model` leaves
-/// out. Responses and Claude send reasoning only in their own seal, so
-/// every other reply with reasoning counts. Chat sends reasoning as text,
-/// so only a sealed reply with no reasoning text counts.
-#[cfg(test)]
-fn unsent(wire: Wire, endpoint: &str, model: &str, messages: &[Message]) -> usize {
-    (messages.iter())
-        .filter(|m| !seals(wire, endpoint, model, m) && drops(wire, m))
-        .count()
-}
-/// Whether `message` loses reasoning when its seal does not go.
+/// Whether `message` loses reasoning when its seal does not go: Responses
+/// and Claude send reasoning only in their own seal, so every other reply
+/// with reasoning counts. Chat sends reasoning as text, so only a sealed
+/// reply with no reasoning text counts.
 fn drops(wire: Wire, message: &Message) -> bool {
     let sealed = (message.provider_state.as_ref())
         .is_some_and(|r| r.wire == Wire::ChatCompletions || summary(r).is_some());
@@ -562,7 +555,7 @@ mod tests {
             record(&mut reply, &first);
             vec![user, reply]
         };
-        let send = |wire: Wire, model: &str, messages: &[Message]| {
+        let request = |wire: Wire, model: &str, messages: &[Message]| {
             let (urls, ttl) = (&mut Urls::default(), CacheTtl::OneHour);
             let request = wire.request(
                 &Target {
@@ -578,8 +571,12 @@ mod tests {
                 messages,
                 urls,
             );
-            request.unwrap().body
+            request.unwrap()
         };
+        let send =
+            |wire: Wire, model: &str, messages: &[Message]| request(wire, model, messages).body;
+        let unsent =
+            |wire: Wire, model: &str, messages: &[Message]| request(wire, model, messages).unsent;
         // Chat's details go back only to the model that wrote them. Another
         // model on the same endpoint gets the reasoning text.
         let details = json!({"type":"reasoning.text","text":"t","signature":"s"});
@@ -589,15 +586,12 @@ mod tests {
         let body = send(Wire::ChatCompletions, "n", &chat);
         assert_eq!(body["messages"][1]["reasoning"], "t");
         assert_eq!(body["messages"][1].get("reasoning_details"), None);
-        assert_eq!(unsent(Wire::ChatCompletions, "https://a", "n", &chat), 0);
+        assert_eq!(unsent(Wire::ChatCompletions, "n", &chat), 0);
         // Details with no reasoning text do not go to another model, so the
         // reply counts as unsent there.
         let mut textless = chat.clone();
         textless[1].reasoning = None;
-        assert_eq!(
-            unsent(Wire::ChatCompletions, "https://a", "n", &textless),
-            1
-        );
+        assert_eq!(unsent(Wire::ChatCompletions, "n", &textless), 1);
         // Responses' seal goes to Responses only: Chat gets the reasoning
         // text, and Claude gets neither the seal nor the text.
         let responses = sealed(
@@ -628,7 +622,7 @@ mod tests {
         let body = send(Wire::OpenaiResponses, "m", &claude);
         assert!(!body.to_string().contains("sig-synthetic"));
         assert!(!body.to_string().contains("thought-synthetic"));
-        assert_eq!(unsent(Wire::OpenaiResponses, "https://a", "m", &claude), 1);
+        assert_eq!(unsent(Wire::OpenaiResponses, "m", &claude), 1);
         let body = send(Wire::AnthropicMessages, "m", &claude);
         assert!(body.to_string().contains("sig-synthetic"));
     }

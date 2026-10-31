@@ -575,11 +575,10 @@ pub(super) mod tests {
         for width in [1, 20, 70, 120] {
             let mut state = State::new(Default::default(), Default::default(), Clock::test(None));
             state.local.width = width;
-            state.meta.described = true;
             let mut reply = Message::text(Role::Assistant, String::new());
             reply.tool_calls.push(ToolCall::shell(
                 "one".into(),
-                serde_json::json!({"command":"true", "description": description}).to_string(),
+                serde_json::json!({ "command": description }).to_string(),
             ));
             state.update(Event::Record(Record::Message { message: reply }));
             let result = ToolResult {

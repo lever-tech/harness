@@ -116,7 +116,7 @@ impl Turn<'_, '_> {
                 (result.as_ref()).is_err_and(|e| retryable(e, status)) && wait <= RETRY_CEILING;
             let delay = match renew {
                 true => Some(Duration::ZERO),
-                false => (retryable && retries < self.cfg.file.retry_max.0)
+                false => (retryable && retries < self.cfg.file.retry_max)
                     .then(|| backoff(retries).max(wait)),
             };
             let Failure { error, detail, at } = Failure::of(&result);
@@ -259,11 +259,10 @@ impl Turn<'_, '_> {
         headers: &[(String, String)],
         body: &Body,
     ) -> Exchange {
-        let cfg = self.cfg;
         let request = Request {
             body: &body.bytes,
             headers,
-            timeout_ms: cfg.file.idle_timeout_s.0 * 1000,
+            timeout_ms: crate::config::IDLE_TIMEOUT_S * 1000,
             response_limit: STREAM_LIMIT,
             ..Request::default()
         };
@@ -695,12 +694,13 @@ mod tests {
             &path,
             config(json!({
                 "endpoint": CODEX, "model": "fixture", "wire": "openai_responses",
-                "proxy_env": true, "retry_max": 1, "tracing": true,
+                "proxy_env": true, "tracing": true,
                 "ca_file": concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata/chatgpt.pem"),
                 "environment": ["/bin/sh", "-c"], "policy": {"shell": "allow"}
             })),
         );
         let mut cfg = Config::load(&path, None).unwrap();
+        cfg.file.retry_max = 1;
         cfg.variables = Arc::new(Variables::new(vec![
             ("HOME".into(), root.into()),
             ("XDG_CONFIG_HOME".into(), root.into()),

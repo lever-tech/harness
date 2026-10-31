@@ -10,7 +10,7 @@ mod socket;
 use crate::{
     cancel,
     clock::Clock,
-    config::Config,
+    config::{self, Config},
     error::{Error, Result},
     file,
     policy::Approval,
@@ -1133,7 +1133,8 @@ fn environment(_: &mut View, _: Option<String>) -> Result<bool> {
 fn effort(serve: &mut View, value: Option<String>) -> Result<bool> {
     let value = value.ok_or(Error::new("InvalidArgument"))?;
     let mut next = serve.cfg.clone();
-    next.set_effort(Effort::parse(&value).ok_or(Error::new("InvalidEffort"))?)?;
+    let effort = Effort::parse(&value).ok_or_else(|| config::invalid_effort(next.efforts()))?;
+    next.set_effort(effort)?;
     serve.adopt(next)?;
     Ok(true)
 }
@@ -1633,7 +1634,7 @@ enum Body {
     /// what it is attached to; a stale one is told to replace what it showed.
     Start { reset: bool, snapshot: Snapshot },
     /// One log record, at the log offset it ends at.
-    Record { at: u64, record: Record },
+    Record { at: u64, record: Box<Record> },
     /// One live line of the run writing it, at the log offset it stands after.
     Live {
         incarnation: String,
@@ -1729,7 +1730,10 @@ fn records(
         *seen = Some(seen.unwrap_or(0).max(end));
         out.push(Piece {
             resume: Some(cursor.clone()),
-            body: Body::Record { at: end, record },
+            body: Body::Record {
+                at: end,
+                record: Box::new(record),
+            },
         });
     }
     Ok(Some(appended.settings))
@@ -1798,7 +1802,7 @@ impl Reading {
             if let Body::Record { at, record } = &piece.body
                 && *at > self.accounted.unwrap_or(0)
             {
-                if let Record::Warm(warm) = record {
+                if let Record::Warm(warm) = &**record {
                     warm.count(&mut self.warming_usage);
                     self.warm_requests = self.warm_requests.saturating_add(1);
                 }
@@ -1820,11 +1824,8 @@ impl View {
     /// thing on every connection.
     fn facts(&self) -> AuthorityEvent {
         let mut head = vec![self.cfg.name.clone()];
-        if let Some(effort) = self
-            .cfg
-            .profile
-            .reasoning_effort
-            .filter(|effort| *effort != crate::wire::Effort::Default)
+        if let Some(effort) =
+            (self.cfg.reasoning_effort()).filter(|effort| *effort != crate::wire::Effort::Default)
         {
             head.push(effort.label().into());
         }
@@ -1845,7 +1846,6 @@ impl View {
                 head: head.join(" "),
                 compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
                 http: self.cfg.file.allow_http,
-                described: self.cfg.file.command_descriptions,
                 cost: self.cfg.profile.cost.is_some(),
                 notify: self.cfg.file.notify,
                 id: id.clone(),
@@ -2325,7 +2325,10 @@ impl View {
         for record in history.tail {
             out.push(Piece {
                 resume: None,
-                body: Body::Record { at: log, record },
+                body: Body::Record {
+                    at: log,
+                    record: Box::new(record),
+                },
             });
         }
         Ok(out)
@@ -2773,13 +2776,7 @@ mod tests {
         let shown = pieces
             .iter()
             .filter(|piece| {
-                matches!(
-                    &piece.body,
-                    Body::Record {
-                        record: Record::Warm(_),
-                        ..
-                    }
-                )
+                matches!(&piece.body, Body::Record { record, .. } if matches!(**record, Record::Warm(_)))
             })
             .count();
         assert!(shown < REPLAY_LIMIT + 3, "the transcript is bounded");

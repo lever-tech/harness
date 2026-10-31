@@ -15,8 +15,12 @@ lh config show      # the settings that apply, and the layer each comes from
 lh config show --profile NAME
 ```
 
-`lh config show` prints every field one of the layers sets, with `// file`,
-`// profile`, or `// default` after it. A field no layer sets is left out.
+`lh config show` prints the selected profile as a config file lh loads: the
+file's own fields, then the profile with every other field, each line ending
+in `# file`, `# profile`, `# default`, the include that set it, or `# derived`
+for what lh works out, such as `compact_threshold`. The launcher and every
+key's actions are included, paths are resolved, and a field no layer sets is
+left out.
 
 ## Layers
 
@@ -32,9 +36,10 @@ changed file; policy rules and limits apply at once.
 
 A file may take settings from others: `include: [shared.yaml]` applies each
 listed file beneath this one, later ones over earlier ones, every path
-relative to the file that names it. Only the named file includes, one level,
-so an included file that includes is refused. A setting an included file
-makes can be overridden, never removed.
+relative to the file that names it. A field a later file sets replaces the
+earlier one's whole, maps such as `keys` and `profiles` included. Only the
+named file includes, one level, so an included file that includes is refused.
+A setting an included file makes can be overridden, never removed.
 
 YAML's own `&name` marks a block, `*name` reuses it whole, and `<<: *name`
 adds fields to a copy of it, so a block written once is used twice:
@@ -87,8 +92,10 @@ rates, whole: no rate is taken from the base then.
 `cache_warming` is global and file-only: `streaming` (the default) keeps
 caches warm during active turns, `idle` also warms between turns, and `off`
 disables warming. These are **charged provider requests**, not free cache
-maintenance. Warming requires a known cache lifetime and usable prices; it
-is not restricted to Anthropic or to a particular wire.
+maintenance. Warming requires a known cache lifetime and usable prices. It is
+live-qualified only on `anthropic_messages`; Responses and Chat warming is
+unqualified, including requests to the ChatGPT host (`chatgpt.com`) with the
+login's token.
 
 For a provider with implicit caching and a documented 15-minute lifetime:
 
@@ -139,7 +146,9 @@ a continuation is estimated at probability 1 during streaming and 0.15 while
 idle. The active window is at most one hour and the idle window at most
 30 minutes. Refreshes are scheduled at 90% of the lifetime or ten seconds
 before expiry, whichever is earlier; lifetimes of ten seconds or less cannot
-be warmed safely. Prices are local estimates, never a promise of a cache hit
+be warmed safely. So `idle` never fires with a one-hour lifetime, as on the
+built-in `claude` and `openrouter` profiles: the first refresh would fall at
+54 minutes, after the idle window closed. Prices are local estimates, never a promise of a cache hit
 or a bill.
 
 ## MCP servers

@@ -18,7 +18,7 @@ pub use terminal::require_terminal;
 use crate::{
     cancel,
     clock::Clock,
-    config::{Config, Paths},
+    config::{self, Config, Paths},
     error::{Error, PathLabel, Result},
     executor::{self, Argv},
     file::{self, Directory},
@@ -320,12 +320,7 @@ impl<'a> Ui<'a> {
     /// the profile facts, and the launcher its commands run through.
     fn meta(&self) -> (Meta, Host) {
         let mut head = vec![self.cfg.name.clone()];
-        if let Some(effort) = self
-            .cfg
-            .profile
-            .reasoning_effort
-            .filter(|e| *e != Effort::Default)
-        {
+        if let Some(effort) = (self.cfg.reasoning_effort()).filter(|e| *e != Effort::Default) {
             head.push(effort.label().into());
         }
         let meta = Meta {
@@ -336,7 +331,6 @@ impl<'a> Ui<'a> {
             // model's window: that is the number the user acts on.
             compact_at: self.cfg.profile.compact_threshold.map(|n| n.0.into()),
             http: self.cfg.file.allow_http,
-            described: self.cfg.file.command_descriptions,
             cost: self.cfg.profile.cost.is_some(),
             notify: self.cfg.file.notify,
             id: session::id(self.sessions, &self.path),
@@ -1017,7 +1011,7 @@ impl<'a> Ui<'a> {
             .collect()
     }
     fn efforts(&self) -> Vec<Item> {
-        let current = self.cfg.profile.reasoning_effort.unwrap_or(Effort::Default);
+        let current = self.cfg.reasoning_effort().unwrap_or(Effort::Default);
         (self.cfg.efforts().iter())
             .map(|effort| Item {
                 value: effort.label().into(),
@@ -1039,11 +1033,13 @@ impl<'a> Ui<'a> {
         frame.map_or(self.cfg.profile.wire, |frame| frame.wire)
     }
     fn set_effort(&mut self, value: &str) -> Result<()> {
-        let effort = Effort::parse(value).ok_or(Error::new("InvalidEffort"))?;
+        let effort =
+            Effort::parse(value).ok_or_else(|| config::invalid_effort(self.cfg.efforts()))?;
         // The wire that sends the effort must take it, whatever the config
         // now says.
-        if !self.sending_wire().efforts().contains(&effort) {
-            return Err(Error::new("InvalidEffort"));
+        let wire = self.sending_wire();
+        if !wire.efforts().contains(&effort) {
+            return Err(config::invalid_effort(wire.efforts()));
         }
         let mut next = self.cfg.clone();
         next.set_effort(effort)?;
@@ -3840,14 +3836,7 @@ mod tests {
         let end = log.bytes();
         drop(log);
 
-        let mut state = State::new(
-            Meta {
-                described: true,
-                ..Meta::default()
-            },
-            Host::default(),
-            Clock::test(None),
-        );
+        let mut state = State::new(Meta::default(), Host::default(), Clock::test(None));
         state.local.width = 40;
         // The whole log, as a replay reads it.
         let whole: Vec<Record> = (session::range(&path, 0, end).unwrap())
@@ -3892,14 +3881,7 @@ mod tests {
         }
         let end = log.bytes();
         drop(log);
-        let mut state = State::new(
-            Meta {
-                described: true,
-                ..Meta::default()
-            },
-            Host::default(),
-            Clock::test(None),
-        );
+        let mut state = State::new(Meta::default(), Host::default(), Clock::test(None));
         state.local.width = 40;
         // The view as it opens: the newest rows, folded, at a budget far
         // under the session's size.

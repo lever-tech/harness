@@ -231,7 +231,6 @@ fn shell_call(environment: &Argv, command: &str, timeout: u32) -> ShellCall {
     ShellCall {
         tool_call_id: "call".into(),
         command: command.into(),
-        description: String::new(),
         environment: environment.clone(),
         timeout,
         input: None,

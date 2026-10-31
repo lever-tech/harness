@@ -6,6 +6,9 @@ use lh_testkit::{
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
+/// Further attempts per model call, which no config changes.
+const RETRIES: usize = ::lh::config::RETRY_MAX as usize;
+
 /// `lh run` of one prompt with JSON output.
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
     [
@@ -609,7 +612,7 @@ fn ask_deny_and_unanswerable_calls_never_execute() {
             } else {
                 vec![response(&body)]
             });
-            let mut config = json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true,"retry_max":0});
+            let mut config = json!({"version":1,"endpoint":peer.url,"model":"fixture","wire":wire,"allow_http":true});
             match mode {
                 "ask" => {}
                 "deny" => config["policy"] = json!({"shell": {"sh -c.*": "deny"}}),
@@ -737,7 +740,7 @@ fn calls_that_cannot_run_are_answered_and_the_turn_goes_on() {
         );
         assert_eq!(
             result("fields"),
-            r#"not run: unknown argument "dir"; the arguments are ["command", "description", "timeout", "input", "output"]"#
+            r#"not run: unknown argument "dir"; the arguments are ["command", "timeout", "input", "output"]"#
         );
         assert_eq!(result("slow"), "timed out", "{wire}");
         assert_eq!(result("extra-15"), "exit 0", "{wire}");
@@ -836,7 +839,7 @@ fn a_rule_sees_stdin_as_a_redirect() {
     assert_eq!(policies, [json!("allow"), json!("allow"), json!("deny")]);
 }
 #[test]
-fn descriptions_off_drops_the_field_from_the_tool_schema() {
+fn the_tool_schema_asks_for_no_caption() {
     let (tmp, peer) = fixture(
         vec![
             response(&stream(
@@ -845,7 +848,7 @@ fn descriptions_off_drops_the_field_from_the_tool_schema() {
             )),
             response(&stream("chat_completions", None)),
         ],
-        json!({"command_descriptions": false}),
+        json!({}),
     );
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
@@ -2533,30 +2536,33 @@ fn opaque_replay_must_agree_with_normalized_history_before_appending() {
 fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
     for collision in [false, true] {
         let tmp = lh_testkit::tempdir();
-        let peer = Peer::start(vec![
+        // Billed, then refused: the attempt keeps what it cost. A duplicate
+        // is retried, each attempt as refused as the first.
+        let refused = response(
+            &(events(&[
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[call(
+                    0,
+                    if collision { "new" } else { "old" },
+                    "sh -c 'printf x >> counter'"
+                )]},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,
+                    "total_tokens":12}}),
+            ]) + "data: [DONE]\n\n"),
+        );
+        let mut replies = vec![
             response(&chat(Some(json!([call(
                 0,
                 "old",
                 "sh -c 'printf x >> counter'"
             )])))),
             response(&chat(None)),
-            // Billed, then refused: the attempt keeps what it cost.
-            response(
-                &(events(&[
-                    json!({"choices":[{"index":0,"delta":{"tool_calls":[call(
-                        0,
-                        if collision { "new" } else { "old" },
-                        "sh -c 'printf x >> counter'"
-                    )]},"finish_reason":"tool_calls"}]}),
-                    json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,
-                        "total_tokens":12}}),
-                ]) + "data: [DONE]\n\n"),
-            ),
-        ]);
+        ];
+        replies.extend(vec![refused; if collision { 1 } else { 1 + RETRIES }]);
+        let peer = Peer::start(replies);
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":peer.url,"model":"fixture",
-            "allow_http":true,"policy":allow(),"retry_max":0}),
+            "allow_http":true,"policy":allow()}),
         );
         assert_eq!(run_in(tmp.path()).status.code(), Some(0));
         let next = tmp.path().join("session/tool-1.bin");
@@ -2682,24 +2688,39 @@ fn a_broken_claude_stream_starts_over() {
     assert!(!log.contains("shown-text"));
 }
 
-/// With no retry left, a broken Claude stream fails, and nothing is dropped.
+/// Each retry drops what a broken Claude stream showed; with no retry left,
+/// it fails, and nothing more is dropped.
 #[test]
-fn a_broken_claude_stream_with_no_retry_drops_nothing() {
+fn a_broken_claude_stream_out_of_retries_drops_nothing_more() {
     let truncated = lh_testkit::named(&[
         json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"shown-text"}}),
     ]);
     let (tmp, peer) = fixture(
-        vec![response(&truncated)],
-        json!({"wire":"anthropic_messages","retry_max":0}),
+        vec![response(&truncated); 1 + RETRIES],
+        json!({"wire":"anthropic_messages"}),
     );
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        (kinds(&output, "attempt"), kinds(&output, "dropped")),
-        (1, 0)
-    );
+    // Each retry was preceded by a drop, and the last attempt by none. The
+    // live follower may repeat a drop it already showed (ledger RT07, M16), so
+    // the drops are counted from the log's attempts, not the stream.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let types: Vec<String> = (stdout.lines())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].to_string())
+        .collect();
+    let last = types.iter().rposition(|t| t == "\"attempt\"").unwrap();
+    assert!(types[..last].contains(&"\"dropped\"".into()), "{stdout}");
+    assert!(!types[last..].contains(&"\"dropped\"".into()), "{stdout}");
+    let log = records(&tmp.path().join("session/conversation.jsonl"));
+    let retried: Vec<_> = (log.iter())
+        .filter(|r| r["type"] == "attempt")
+        .map(|r| !r["retry_ms"].is_null())
+        .collect();
+    let mut expected = vec![true; RETRIES];
+    expected.push(false);
+    assert_eq!(retried, expected);
     peer.finish();
 }
 
@@ -2731,7 +2752,7 @@ fn persisted_thought_only_chat_work_continues_with_a_native_tool_loop() {
             )])))),
             response(&truncated),
         ],
-        json!({"retry_max":0}),
+        json!({}),
     );
     let native = Peer::start(vec![
         response(&stream(
@@ -2752,7 +2773,13 @@ fn persisted_thought_only_chat_work_continues_with_a_native_tool_loop() {
     write(&tmp.path().join("config"), config);
     let first = run(tmp.path(), "original task");
     assert_eq!(first.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&first.stderr).contains("IncompleteStream"));
+    // The thought-only reply broke; its continuations found no provider.
+    let attempts = records(&tmp.path().join("session/conversation.jsonl"));
+    assert!(
+        (attempts.iter()).any(|r| r["type"] == "attempt" && r["error"] == "IncompleteStream"),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     assert_eq!(source.stop().len(), 2);
     let log = tmp.path().join("session/conversation.jsonl");
     let before = fs::read(&log).unwrap();
@@ -2812,8 +2839,9 @@ fn persisted_thought_only_chat_work_continues_with_a_native_tool_loop() {
         "stored thinking is never projected away"
     );
     let attempts: Vec<_> = after.iter().filter(|r| r["type"] == "attempt").collect();
-    assert_eq!(attempts.len(), 4);
-    for attempt in &attempts[2..] {
+    // The first run's two replies, the broken one's retries, then two here.
+    assert_eq!(attempts.len(), 2 + RETRIES + 2);
+    for attempt in &attempts[2 + RETRIES..] {
         assert_eq!(attempt["unsent_thinking"], 1, "{attempt}");
     }
 }
@@ -2827,7 +2855,7 @@ fn blank_final_replies_retry_without_changing_history_on_each_wire() {
                 answer(wire, " \t\n "),
                 answer(wire, "usable answer"),
             ],
-            json!({"wire":wire,"retry_max":2}),
+            json!({"wire":wire}),
         );
         let output = run(tmp.path(), "answer");
         lh_testkit::succeeded(&output);
@@ -2862,7 +2890,7 @@ fn a_completed_thought_only_chat_reply_retries_without_keeping_the_thought() {
             response(&blank),
             answer("chat_completions", "usable answer"),
         ],
-        json!({"retry_max":1}),
+        json!({}),
     );
     lh_testkit::succeeded(&run(tmp.path(), "answer"));
     let requests = peer.stop();
@@ -2905,7 +2933,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":peer.url,"model":"fixture","allow_http":true,
-            "policy":allow(),"retry_max":0,"reasoning_effort":"high"}),
+            "policy":allow(),"reasoning_effort":"high"}),
     );
     let args = turn("config", "./session", "fixture");
     let output = lh_testkit::output(lh(tmp.path()).args(args).args(["--effort", "low"]));
@@ -3017,7 +3045,7 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
         configure(
             tmp.path(),
             json!({"version":1,"endpoint":endpoint,"model":"fixture",
-                "allow_http":true,"policy":allow(),"idle_timeout_s":1,"retry_max":0}),
+                "allow_http":true,"policy":allow()}),
         );
         let mut child = lh(tmp.path())
             .args(turn("config", "./session", "next message"))
@@ -3038,15 +3066,17 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             body.len()
         );
         socket.write_all(head.as_bytes()).unwrap();
+        // Past the idle limit, `IDLE_TIMEOUT_S`.
+        let silence = || lh_testkit::advance(tmp.path(), Duration::from_secs(121));
         if stall {
             socket.write_all(piece.as_bytes()).unwrap();
-            lh_testkit::until_closed(&mut socket, || {
-                lh_testkit::advance(tmp.path(), Duration::from_millis(1100));
-            });
+            lh_testkit::until_closed(&mut socket, silence);
+            // The retries find no server.
+            drop(listener);
         } else {
             // Each gap is under the idle limit; all of them are far over it.
             for _ in 0..pieces {
-                lh_testkit::advance(tmp.path(), Duration::from_millis(700));
+                lh_testkit::advance(tmp.path(), Duration::from_secs(20));
                 socket.write_all(piece.as_bytes()).unwrap();
                 // The next gap starts once this piece is through.
                 let text = |line: &str| line.contains(r#""type":"text""#);
@@ -3054,12 +3084,14 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             }
             socket.write_all(chat(None).as_bytes()).unwrap();
         }
-        lines.for_each(drop);
+        let rest: Vec<String> = lines.map(Result::unwrap).collect();
         let status = child.wait().unwrap();
         let mut stderr = String::new();
         child.stderr.unwrap().read_to_string(&mut stderr).unwrap();
         assert_eq!(status.success(), !stall, "{stderr}");
-        assert_eq!(stderr.contains("RequestTimeout"), stall, "{stderr}");
+        let first = (rest.iter()).find(|line| line.contains(r#""type":"attempt""#));
+        let timed_out = first.is_some_and(|line| line.contains(r#""error":"RequestTimeout""#));
+        assert_eq!(timed_out, stall, "{rest:?}");
     }
 }
 
@@ -3672,19 +3704,15 @@ fn a_failed_compaction_changes_nothing_and_the_turn_goes_on() {
 fn an_unusable_summary_restores_history_and_automatic_work_continues() {
     for wire in ["chat_completions", "openai_responses", "anthropic_messages"] {
         let empty = stream(wire, None).replace("\"finished\"", "\" \"");
-        let replies = vec![
-            reported(
-                wire,
-                &stream(wire, Some(json!([call(0, "work", "true")]))),
-                100,
-            ),
-            reported(wire, &empty, 100),
-            answer(wire, "continued"),
-        ];
-        let (tmp, peer) = fixture(
-            replies,
-            json!({"wire":wire,"compact_threshold":100,"retry_max":0}),
-        );
+        // The empty summary is retried until no retry is left.
+        let mut replies = vec![reported(
+            wire,
+            &stream(wire, Some(json!([call(0, "work", "true")]))),
+            100,
+        )];
+        replies.extend(vec![reported(wire, &empty, 100); 1 + RETRIES]);
+        replies.push(answer(wire, "continued"));
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
         let output = run(tmp.path(), "work");
         lh_testkit::succeeded(&output);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3693,8 +3721,8 @@ fn an_unusable_summary_restores_history_and_automatic_work_continues() {
             "{wire}: {stdout}"
         );
         let mut requests = peer.finish();
-        assert_eq!(requests.len(), 3);
-        requests.remove(1);
+        assert_eq!(requests.len(), 3 + RETRIES);
+        requests.drain(1..2 + RETRIES);
         assert_prefix_stable(wire, &requests);
         assert!(!String::from_utf8_lossy(&requests[1].body).contains(COMPACT));
     }
@@ -3868,10 +3896,7 @@ fn a_summary_retry_preserves_the_request_frame_and_attempt_accounting() {
             answer(wire, "summary after retry"),
             answer(wire, "continued"),
         ];
-        let (tmp, peer) = fixture(
-            replies,
-            json!({"wire":wire,"compact_threshold":100,"retry_max":1}),
-        );
+        let (tmp, peer) = fixture(replies, json!({"wire":wire,"compact_threshold":100}));
         let output = run(tmp.path(), "work");
         lh_testkit::succeeded(&output);
         let requests = peer.finish();
@@ -4328,7 +4353,7 @@ fn a_burst_of_output_is_not_a_measured_decode_rate() {
     configure(
         tmp.path(),
         json!({"version":1,"endpoint":endpoint,"model":"fixture",
-            "allow_http":true,"policy":allow(),"retry_max":0}),
+            "allow_http":true,"policy":allow()}),
     );
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);

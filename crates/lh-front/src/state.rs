@@ -606,9 +606,6 @@ pub fn sticky_at(
 #[derive(Clone, Debug)]
 pub struct Call {
     pub id: String,
-    /// The model's one sentence, shown in place of the command when
-    /// descriptions are on; empty when the model gave none.
-    pub description: String,
     pub command: String,
     /// The saved output it reads as stdin, and the name its own gets.
     pub input: Option<String>,
@@ -656,7 +653,7 @@ struct Group {
     start: usize,
     /// What the calls took, as their results timed them.
     elapsed: Duration,
-    /// The last thing the block ran: the model's description or the command.
+    /// The last thing the block ran: the command's first line.
     label: String,
     /// A call failed, an exit code or an edit the user cannot see folded away.
     attention: bool,
@@ -832,21 +829,16 @@ impl Core {
         }
         None
     }
-    /// One logical line: prefix, tool label, description (or command), and
-    /// metadata. Scrollback wrapping belongs to the terminal, not the log.
+    /// One logical line: prefix, tool label, command, and metadata. Scrollback wrapping belongs to the terminal, not the log.
     pub fn call(&self, call: &Call, note: Option<Line>, prefix: &str) -> Line {
         let mut text = match call.tool {
             "shell" => String::new(),
             tool => format!("{tool} "),
         };
-        if self.meta.described && !call.description.is_empty() {
-            text.push_str(&call.description);
-        } else {
-            // A literal command shows its first line, with an ellipsis for more.
-            text.push_str(call.command.lines().next().unwrap_or(""));
-            if call.command.contains('\n') {
-                text.push_str(" …");
-            }
+        // A command shows its first line, with an ellipsis for more.
+        text.push_str(call.command.lines().next().unwrap_or(""));
+        if call.command.contains('\n') {
+            text.push_str(" …");
         }
         let mut line = Line::raw(Style::Secondary, format!("{prefix}{}", safe(&text)));
         if let Some(note) = note {
@@ -878,8 +870,7 @@ impl Core {
     pub fn answered(&mut self) {
         self.asking.clear();
     }
-    /// `? command`, the call's description when the user reads them, its
-    /// details, and the rule that asks, each wrapped to `width` and kept off
+    /// `? command`, its details, and the rule that asks, each wrapped to `width` and kept off
     /// the left edge, so a long call reads as a block.
     pub fn request(&self, ask: &Ask, width: usize) -> Vec<Line> {
         let (command, _, _) = layout(&ask.question.call, "? ", "  ", width, 0);
@@ -889,16 +880,8 @@ impl Core {
                 _ => Line::raw(Style::Plain, text),
             })
             .collect();
-        // What the call is for, before the facts every call shares: a call
-        // with no description, or one the user does not read, adds no row.
-        let intent = if self.meta.described && !ask.question.description.is_empty() {
-            layout(&ask.question.description, "  ", "  ", width, 0).0
-        } else {
-            Vec::new()
-        };
         rows.extend(
             [
-                intent,
                 layout(&ask.question.details, "  ", "  ", width, 0).0,
                 layout(&ask.question.why, "  ", "  ", width, 0).0,
             ]
@@ -940,9 +923,6 @@ impl Core {
         };
         let mut rows =
             vec![Line::raw(Style::Accent, "? ".into()).and(Style::Plain, safe(&ask.question.call))];
-        if self.meta.described && !ask.question.description.is_empty() {
-            rows.push(Line::raw(Style::Secondary, safe(&ask.question.description)));
-        }
         if !ask.question.details.is_empty() {
             rows.push(Line::raw(Style::Secondary, safe(&ask.question.details)));
         }
@@ -1271,10 +1251,7 @@ impl Core {
     /// One row of a block of calls: the block the rows since the last row
     /// the user can read fold into when one arrives.
     fn call_row(&mut self, call: &Call, line: Line, elapsed: Option<u64>, attention: bool) {
-        let label = match self.meta.described && !call.description.is_empty() {
-            true => call.description.clone(),
-            false => call.command.lines().next().unwrap_or("").to_owned(),
-        };
+        let label = call.command.lines().next().unwrap_or("").to_owned();
         let group = self.open_group(Some(&call.id));
         group.calls += 1;
         group.attention |= attention;
@@ -1930,7 +1907,6 @@ impl Core {
                 for call in &message.tool_calls {
                     let mut shown = Call {
                         id: call.id.clone(),
-                        description: String::new(),
                         command: "?".into(),
                         input: None,
                         output: None,
@@ -1941,17 +1917,17 @@ impl Core {
                     };
                     match call.tool(true, true, true) {
                         Ok(Tool::Shell(a)) => {
-                            (shown.command, shown.description) = (a.command, a.description);
+                            shown.command = a.command;
                             (shown.input, shown.output, shown.view) = (a.input, a.output, a.view);
                         }
                         Ok(Tool::Mcp(a)) => {
                             shown.command = conversation::mcp_text(&a);
-                            (shown.description, shown.output) = (a.description, a.output);
+                            shown.output = a.output;
                             shown.tool = "mcp";
                         }
                         Ok(Tool::Agent(a)) => {
                             shown.command = conversation::agent_text(&a.action);
-                            (shown.description, shown.output) = (a.description, a.output);
+                            shown.output = a.output;
                             shown.tool = "agent";
                         }
                         Err(_) => {}
@@ -1966,7 +1942,6 @@ impl Core {
                     .position(|call| Some(&call.id) == message.tool_call_id.as_ref());
                 let call = index.map(|i| self.calls.remove(i)).unwrap_or(Call {
                     id: String::new(),
-                    description: String::new(),
                     command: "?".into(),
                     input: None,
                     output: None,
@@ -1979,7 +1954,7 @@ impl Core {
             }
         }
     }
-    /// A finished call: `$`, then the model's description or the command,
+    /// A finished call: `$`, then the command,
     /// then metadata, all in secondary. The output itself stays in the file
     /// and is never printed. A status other than success needs attention.
     pub fn result(&mut self, call: &Call, message: &Message) {

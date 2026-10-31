@@ -32,6 +32,12 @@ pub fn value(bytes: &[u8]) -> Result<Value> {
     strict(bytes).map(|(value, _)| value)
 }
 
+/// A value already read, as `T`: a document lh edited before typing it, so
+/// its error carries no position.
+pub fn typed<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_yaml::from_value(value).map_err(reason)
+}
+
 /// The parse behind both: the value, and whether it merged anything.
 fn strict(bytes: &[u8]) -> Result<(Value, bool)> {
     let mut value: Value = serde_yaml::from_slice(bytes).map_err(reason)?;

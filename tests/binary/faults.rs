@@ -304,10 +304,11 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
-    fuzz_parallel!(40, |rng| {
+    // Fewer cases than when the retry count was drawn: each now retries
+    // the full `RETRY_MAX` times.
+    fuzz_parallel!(28, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
-        // Left to its default of 4 at times.
-        let retry_max = rng.range(0..=4) as u64;
+        let retry_max = ::lh::config::RETRY_MAX.into();
         let mut calls = 0;
         let mut faults: Vec<Fault> = (0..64)
             .map(|_| match Fault::random(rng) {
@@ -338,7 +339,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             let _ = stream.write_all(bytes);
             if let Stall = fault {
                 lh_testkit::until_closed(stream, || {
-                    lh_testkit::advance(&dir, Duration::from_millis(250))
+                    lh_testkit::advance(&dir, Duration::from_secs(30))
                 });
             }
         });
@@ -349,13 +350,10 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             counter.display()
         );
         let mut config = lh_testkit::config(json!({"endpoint":peer.url,"model":"fixture",
-            "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},"idle_timeout_s":1,
+            "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},
             "api_key_command":command}));
         if wire == "anthropic_messages" {
             config["profiles"]["fixture"]["max_tokens"] = 1024.into();
-        }
-        if retry_max != 4 || rng.chance(50) {
-            config["retry_max"] = json!(retry_max);
         }
         lh_testkit::write(&tmp.path().join("config"), config);
         let run = |prompt: &str| {

@@ -166,7 +166,6 @@ impl Turn<'_, '_> {
         let call = |action| AgentCall {
             tool_call_id: id.into(),
             action,
-            description: args.description.clone(),
             output: args.output.clone(),
         };
         let known = |name: &String| match children.contains_key(name) {

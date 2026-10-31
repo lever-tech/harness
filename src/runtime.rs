@@ -105,7 +105,6 @@ pub(crate) fn question(
     };
     Question {
         call,
-        description: request.description().into(),
         details,
         child,
         ..Question::new(id, run, request.tool_call_id().into(), why)
@@ -549,8 +548,9 @@ struct Launch {
     snapshot: crate::config::Snapshot,
     profile: String,
     model: String,
+    /// The effort chosen over the profile's; the profile's own is in the
+    /// snapshot.
     effort: Option<Effort>,
-    effort_override: Option<Effort>,
     variables: Vec<(Vec<u8>, Vec<u8>)>,
     /// The submitting process's directory, where its commands run.
     directory: Vec<u8>,
@@ -564,8 +564,7 @@ impl Launch {
             snapshot: cfg.snapshot(),
             profile: cfg.name.clone(),
             model: cfg.profile.model.clone(),
-            effort: cfg.profile.reasoning_effort,
-            effort_override: cfg.effort,
+            effort: cfg.effort,
             auto: cfg.auto,
             variables: cfg
                 .variables
@@ -625,8 +624,7 @@ impl Launch {
         );
         let mut cfg = Config::restore(&path, &self.profile, self.snapshot.clone(), variables)?;
         cfg.profile.model.clone_from(&self.model);
-        cfg.profile.reasoning_effort = self.effort;
-        cfg.effort = self.effort_override;
+        cfg.effort = self.effort;
         cfg.auto = self.auto;
         Ok(cfg)
     }
@@ -808,7 +806,6 @@ mod tests {
         let tmp = tempdir();
         let mut cfg = config_at(tmp.path());
         cfg.profile.model = "effective-model".into();
-        cfg.profile.reasoning_effort = Some(Effort::Low);
         cfg.effort = Some(Effort::Low);
         cfg.prompts = crate::config::Prompts {
             instructions: "effective instructions\nkept exactly".into(),
@@ -835,10 +832,7 @@ mod tests {
         fs::remove_file(&cfg.path).unwrap(); // restore must not reread mutable config/prompt files
         let actual = decoded.load().unwrap();
         assert_eq!(actual.profile.model, cfg.profile.model);
-        assert_eq!(
-            actual.profile.reasoning_effort,
-            cfg.profile.reasoning_effort
-        );
+        assert_eq!(actual.reasoning_effort(), Some(Effort::Low));
         assert_eq!(actual.effort, cfg.effort);
         assert_eq!(
             actual.prompts, cfg.prompts,
@@ -899,7 +893,6 @@ mod tests {
         let request = Request::Shell(ShellCall {
             tool_call_id: "call-1".into(),
             command: "printf '\u{1b}'\nsecond line".into(),
-            description: "raw description".into(),
             environment: Argv {
                 program: "/bin/sh".into(),
                 args: vec!["-c".into()],
@@ -917,7 +910,6 @@ mod tests {
         let bytes = lh_core::json::encode(&question, 4096).unwrap();
         let decoded: Question = lh_core::json::parse(&bytes).unwrap();
         assert_eq!(decoded.call, "printf '\u{1b}'\nsecond line");
-        assert_eq!(decoded.description, "raw description");
         assert_eq!(decoded.why, "why\nraw");
         assert!(decoded.details.contains("input saved: 27 bytes"));
         assert!(
@@ -939,7 +931,6 @@ mod tests {
                 prompt: prompt.clone(),
                 input: None,
             },
-            description: "child".into(),
             output: None,
         });
         assert!(

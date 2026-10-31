@@ -160,10 +160,9 @@ fn prepare(cfg: &mut Config, case: Case) -> Result<()> {
         program: "/bin/sh".into(),
         args: vec!["-c".into()],
     };
-    cfg.file.retry_max = Int(0);
+    cfg.file.retry_max = 0;
     cfg.file.tracing = false;
     cfg.file.command_timeout_s = Int(60);
-    cfg.file.command_descriptions = true;
     cfg.profile.max_tokens = Some(Int(8192));
     cfg.profile.compact_threshold = None;
     // Exclude owner-specific request extras; reserved harness fields are already rejected.
@@ -384,7 +383,7 @@ fn replay(cfg: &Config, path: &Path, flag: &Flag, case: Case) -> Result<session:
         frame.max_tokens == Some(8192)
             && frame.extra_body.is_none()
             && frame.instructions == SYSTEM
-            && cfg.file.retry_max.0 == 0
+            && cfg.file.retry_max == 0
             && cfg.profile.compact_threshold.is_none()
             && cfg.profile.media == case.media(),
         "EvalBounds",
@@ -653,7 +652,7 @@ fn run(config: &Path, output: &Path, case: Case) -> Result<()> {
     let work_path = output.join("work");
     let mut cfg = Config::load(config, Some("luna"))?;
     let identity = json!({"profile": cfg.name, "model": cfg.profile.model,
-        "wire": cfg.profile.wire, "configured_effort": cfg.profile.reasoning_effort,
+        "wire": cfg.profile.wire, "configured_effort": cfg.reasoning_effort(),
         "endpoint_sha256": hash(cfg.profile.endpoint.as_bytes())});
     let configured_media = cfg.profile.media.clone();
     prepare(&mut cfg, case)?;
@@ -1076,7 +1075,7 @@ printf 'synthetic-eval-key\n'
             "cost":{"input_usd_per_million":1.0,"output_usd_per_million":2.0,"cache_read_usd_per_million":0.1}}},
             "tool_descriptions":{"shell":"owner-prompt"},
             "policy":{"shell":"allow"},
-            "proxy_env":false, "idle_timeout_s":2, "retry_max":7});
+            "proxy_env":false});
         if case == Case::Media {
             // Preparation must preserve only PNG, not this owner's other media/extras.
             config["profiles"]["luna"]["media"] =
@@ -1827,8 +1826,7 @@ printf 'synthetic-eval-key\n'
         let value = json!({"profiles":{"luna":{"endpoint":"http://127.0.0.1:1/responses",
             "model":MODEL,"wire":"openai_responses","reasoning_effort":"high",
             "media":["image/jpeg"],"extra_body":{"metadata":{"unchanged":true}},
-            "api_key_command":"/bin/sh -c 'printf ran > helper-ran'"}},
-            "retry_max":7});
+            "api_key_command":"/bin/sh -c 'printf ran > helper-ran'"}}});
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
         let mut cfg = Config::load(&config, Some("luna")).unwrap();
         let before = cfg.clone();
@@ -1859,7 +1857,7 @@ printf 'synthetic-eval-key\n'
         let _work = Directory::create(&temp.0.join("work")).unwrap();
         prepare(&mut cfg, Case::Media).unwrap();
         assert_eq!(cfg.profile.media, &[Kind::Png]);
-        assert_eq!(cfg.file.retry_max.0, 0);
+        assert_eq!(cfg.file.retry_max, 0);
         let records = media_seed();
         let paths = [temp.0.join("raw"), temp.0.join("compacted")];
         initialize(&cfg, &paths, &records, Case::Media).unwrap();
@@ -2069,7 +2067,7 @@ printf 'synthetic-eval-key\n'
                 .count(),
             3
         );
-        let mut shell = lh_core::conversation::shell_schema(config::SHELL, 60, true, &[Kind::Png]);
+        let mut shell = lh_core::conversation::shell_schema(config::SHELL, 60, &[Kind::Png]);
         shell["type"] = "function".into();
         shell["strict"] = false.into();
         for (i, body) in run.requests.iter().enumerate() {

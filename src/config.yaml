@@ -1,20 +1,24 @@
 # lh configuration: YAML, where # starts a comment. `lh config help` is the
 # manual: every field, what it accepts, and where it may be set. A field this
 # file leaves out takes the value lh has built in, which is this file as
-# `lh init` wrote it; `lh config show` prints what applies and where each
-# value comes from.
+# `lh init` wrote it; `lh config show` prints what applies, as a file lh
+# loads, and where each value comes from.
 # A file may take settings from others: include: [shared.yaml] applies each
 # listed file beneath this one, later ones over earlier ones, every path
-# relative to the file that names it. Only this file includes, one level, so
+# relative to the file that names it; a field a later file sets replaces the
+# earlier one's whole, maps included. Only this file includes, one level, so
 # an included file that includes is refused. Copy a block once instead with
 # `&name` and `*name`, and add fields to a copy with `<<: *name`.
 # include: [shared.yaml]
 # With several profiles, "default" names the one used without --profile.
 default: claude
-# Charged provider requests keep prompt caches warm when estimated net savings
-# reach $0.05. Requires a known lifetime and cache prices; works across providers.
-# streaming: during active turns (up to 1h); idle: also between turns (up to 30m).
-# off: never send warming requests. This setting is global, never per-profile.
+# Charged provider requests keep prompt caches warm when estimated net
+# savings reach $0.05. Requires a known lifetime and cache prices.
+# Live-qualified only on anthropic_messages; Responses and Chat warming, the
+# ChatGPT host included, is unqualified. streaming: during active turns (up
+# to 1h); idle: also between turns (up to 30m), so it never fires with a 1h
+# lifetime, as on the claude and openrouter profiles below. off: never send
+# warming requests. Global, never per-profile.
 cache_warming: streaming
 # A profile is a provider and model. It may set fields the manual marks both
 # or profile, never file-only ones; a field replaces the file's whole value.
@@ -106,23 +110,16 @@ max_running_agents: 4
 # profile's policy, and waiting for or stopping a child asks nothing. A
 # policy the file or a profile sets replaces this one whole.
 policy: {agent: allow}
-# The longest silence within a response, and a command's time limit.
-idle_timeout_s: 120
+# A command's time limit, in seconds.
 command_timeout_s: 60
 # Bytes of each command's output the model reads.
 command_output_bytes: 32768
-# The model describes each call in one sentence, shown in place of it.
-command_descriptions: true
-# An approval that waits rings the bell and posts a notification.
+# An approval that waits, and a turn that ends, ring the bell and post a
+# notification.
 notify: true
 # Record additional local execution metadata for later analysis.
 # Disabled by default. Nothing is uploaded.
 tracing: false
-# Further attempts per model call; the waits double from 0.5s to 8s.
-# Empty or whitespace-only final answers, even with thinking, retry the
-# same request. They can use all these attempts. A reply with only tool
-# calls is not empty.
-retry_max: 4
 # UI colors, each "default", a palette number 0-255, or "#rrggbb".
 # "accent" takes one color or a list of them: a session picks one from the
 # list by its own id and keeps it, so two sessions side by side read as two.

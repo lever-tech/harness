@@ -22,7 +22,8 @@ pgup, pgdn, shift-up, shift-down, wheel  read the transcript further back or nea
 ctrl-down  return to the newest row
 alt-up, alt-down  scroll the prompt when it holds more lines than fit
 ctrl-left, ctrl-right  step through the sessions that run or wait
-ctrl-p  close a list, or open every command over what is typed
+ctrl-p  in a list, move up; else open every command over what is typed
+ctrl-n  in a list, move down
 left, right, home, end, backspace, delete  move and edit
 ctrl-w, ctrl-u  delete a word, or to the line's start
 ctrl-a, ctrl-e  jump to the line's start or end

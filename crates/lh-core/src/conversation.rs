@@ -16,8 +16,6 @@ pub const CALL_LIMIT: usize = 16;
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 /// Bytes of one command: room for a whole file in a heredoc.
 pub const COMMAND_LIMIT: usize = 60 * 1024;
-/// Bytes of the one-sentence description shown in place of the command.
-const DESCRIPTION_LIMIT: usize = 512;
 /// The longest time limit a call may ask for, in seconds.
 pub const TIMEOUT_LIMIT: u32 = 1800;
 /// Bytes of the reason an `invalid` result gives.
@@ -131,7 +129,6 @@ impl Call {
                 ));
             }
         };
-        let description = description(take("description"))?;
         let timeout = timeout(take("timeout"))?;
         let input = match take("input") {
             None => None,
@@ -154,7 +151,6 @@ impl Call {
         }
         Ok(Arguments {
             command,
-            description,
             timeout,
             input,
             output,
@@ -202,7 +198,6 @@ impl Call {
             server,
             tool,
             arguments,
-            description: description(take("description"))?,
             timeout: timeout(take("timeout"))?,
             output: output(take("output"))?,
         })
@@ -215,7 +210,7 @@ impl Call {
         let (wait, stop, timeout) = (take("wait"), take("stop"), take("timeout"));
         let (name, profile, prompt, input) =
             (take("name"), take("profile"), take("prompt"), take("input"));
-        let (description, output) = (description(take("description"))?, output(take("output"))?);
+        let output = output(take("output"))?;
         let child = |name: Option<Value>| match name {
             Some(Value::String(name)) if child_named(&name) => Ok(name),
             None => Err("name is missing: give the child's name".to_string()),
@@ -328,19 +323,18 @@ impl Call {
                 input,
             }
         };
-        Ok(AgentArguments {
-            action,
-            description,
-            output,
-        })
+        Ok(AgentArguments { action, output })
     }
     /// The arguments as an object of only `known` fields.
     fn fields(&self, known: &[&str]) -> std::result::Result<Map<String, Value>, String> {
         let value = json::strict(self.function.arguments.as_bytes())
             .map_err(|e| format!("invalid arguments: {e}"))?;
-        let Value::Object(fields) = value else {
+        let Value::Object(mut fields) = value else {
             return Err("the arguments must be a JSON object".into());
         };
+        // The one-sentence caption a session's recorded tool schema may still
+        // require: taken, never shown, so the call it rides on runs.
+        fields.remove("description");
         if let Some(name) = fields.keys().find(|name| !known.contains(&name.as_str())) {
             let name = text::prefix(name, 64);
             return Err(format!(
@@ -378,22 +372,6 @@ fn kind(value: &Value) -> &'static str {
         Value::String(_) => "a string",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
-    }
-}
-/// The one sentence shown in place of a call; empty when left out.
-fn description(value: Option<Value>) -> std::result::Result<String, String> {
-    match value {
-        None => Ok(String::new()),
-        Some(Value::String(description)) if text::valid(&description, DESCRIPTION_LIMIT) => {
-            Ok(description)
-        }
-        Some(Value::String(_)) => Err(format!(
-            "description must be 1 to {DESCRIPTION_LIMIT} bytes, without NUL"
-        )),
-        Some(other) => Err(format!(
-            "description must be a string, not {}",
-            kind(&other)
-        )),
     }
 }
 /// A call's own time limit, if it gave one.
@@ -716,9 +694,6 @@ impl ToolResult {
 #[derive(Debug)]
 pub struct Arguments {
     pub command: String,
-    /// One sentence shown to the user instead of the command; empty when a
-    /// model left it out.
-    pub description: String,
     pub timeout: Option<u32>,
     /// A saved output's name or number, read whole as stdin.
     pub input: Option<String>,
@@ -734,7 +709,6 @@ pub struct McpArguments {
     pub server: String,
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
-    pub description: String,
     pub timeout: Option<u32>,
     pub output: Option<String>,
 }
@@ -750,20 +724,12 @@ pub fn mcp_text(args: &McpArguments) -> String {
     }
     text
 }
-const MCP_ARGUMENTS: [&str; 6] = [
-    "server",
-    "tool",
-    "arguments",
-    "description",
-    "timeout",
-    "output",
-];
-/// The `agent` call's arguments: what it does, and as other calls, its
-/// description and the name its result is saved under.
+const MCP_ARGUMENTS: [&str; 5] = ["server", "tool", "arguments", "timeout", "output"];
+/// The `agent` call's arguments: what it does, and as other calls, the name
+/// its result is saved under.
 #[derive(Clone, Debug)]
 pub struct AgentArguments {
     pub action: AgentAction,
-    pub description: String,
     pub output: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -804,16 +770,8 @@ pub fn agent_text(action: &AgentAction) -> String {
         AgentAction::Stop { name } => format!("stop {name}"),
     }
 }
-const AGENT_ARGUMENTS: [&str; 9] = [
-    "name",
-    "profile",
-    "prompt",
-    "input",
-    "wait",
-    "timeout",
-    "stop",
-    "description",
-    "output",
+const AGENT_ARGUMENTS: [&str; 8] = [
+    "name", "profile", "prompt", "input", "wait", "timeout", "stop", "output",
 ];
 /// A call's arguments, by its tool.
 #[derive(Debug)]
@@ -823,14 +781,7 @@ pub enum Tool {
     Agent(AgentArguments),
 }
 /// `view` last: it is offered only to models that take files.
-const ARGUMENTS: [&str; 6] = [
-    "command",
-    "description",
-    "timeout",
-    "input",
-    "output",
-    "view",
-];
+const ARGUMENTS: [&str; 5] = ["command", "timeout", "input", "output", "view"];
 
 pub fn validate_calls(calls: &[Call]) -> Result<()> {
     if calls.len() > CALL_LIMIT {
@@ -932,25 +883,13 @@ impl Transcript {
 }
 /// The shell tool: `text`, then what the user sees of each call and how many
 /// calls run in one reply. `timeout` is the default time limit, in seconds,
-/// that a call's own `timeout` overrides. `described` means the user reads
-/// each call's one-sentence description, so it is required; otherwise the
-/// command itself is what the user sees, and the field is neither offered nor
-/// mentioned to the model. `view` is offered only with `media`, the types the
-/// model takes, and names only those.
-pub fn shell_schema(text: &str, timeout: u32, described: bool, media: &[Kind]) -> Value {
-    let seen = if described {
-        "The user sees only each call's `description` and how it ended, never \
-         the command or its output, so write the description for the user."
-    } else {
-        "The user sees each command and how it ended, not its output."
-    };
-    let command = if described {
-        "Shell code for this one step, as one string. The user does not see it."
-    } else {
-        "Shell code for this one step, as one string."
-    };
+/// that a call's own `timeout` overrides. `view` is offered only with
+/// `media`, the types the model takes, and names only those.
+pub fn shell_schema(text: &str, timeout: u32, media: &[Kind]) -> Value {
+    let command = "Shell code for this one step, as one string.";
     let description = format!(
-        "{} {seen} At most {CALL_LIMIT} calls run in one reply.",
+        "{} The user sees each command and how it ended, not its output. \
+         At most {CALL_LIMIT} calls run in one reply.",
         text.trim_end()
     );
     let input = "A saved output, by its name or number, or a file the user \
@@ -961,7 +900,7 @@ pub fn shell_schema(text: &str, timeout: u32, described: bool, media: &[Kind]) -
         "command":{"type":"string","description":command},
         "input":{"type":"string","description":input},
     });
-    shared(&mut properties, timeout, described);
+    shared(&mut properties, timeout);
     if let Some(first) = media.first() {
         let image = media.iter().find(|kind| kind.pixels());
         let (names, ext) = (media::names(media), image.unwrap_or(first).extension());
@@ -979,18 +918,12 @@ pub fn shell_schema(text: &str, timeout: u32, described: bool, media: &[Kind]) -
         view += " Stderr is read as text. One file per call: send several calls to see several.";
         properties["view"] = json!({"type":"boolean","description":view});
     }
-    let required = if described {
-        json!(["command", "description"])
-    } else {
-        json!(["command"])
-    };
     json!({"name":"shell","description":description,"parameters":{
-        "type":"object","properties":properties,"required":required,"additionalProperties":false
+        "type":"object","properties":properties,"required":["command"],"additionalProperties":false
     }})
 }
-/// The fields shell and mcp share: `timeout`, `output`, and with
-/// `described`, `description`.
-fn shared(properties: &mut Value, timeout: u32, described: bool) {
+/// The fields every tool shares: `timeout` and `output`.
+fn shared(properties: &mut Value, timeout: u32) {
     let output = format!(
         "Save the whole output under this name, for later calls' `input`, and \
          read only its size. For output you mean to process, not read. 1 to \
@@ -999,13 +932,10 @@ fn shared(properties: &mut Value, timeout: u32, described: bool) {
     );
     properties["timeout"] = json!({"type":"integer","minimum":1,"maximum":TIMEOUT_LIMIT,"description":format!("How long the call may run, in seconds. Leave out for {timeout}.")});
     properties["output"] = json!({"type":"string","maxLength":NAME_LIMIT,"description":output});
-    if described {
-        properties["description"] = json!({"type":"string","maxLength":DESCRIPTION_LIMIT,"description":"One short sentence, shown to the user in place of the command: what this one step does and why, as dense and specific as possible."});
-    }
 }
 /// The `mcp` tool: `text`, then the MCP `servers` the profile names; with
 /// none, it says so, for a conversation that already called it.
-pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32, described: bool) -> Value {
+pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32) -> Value {
     let servers = match servers {
         [] => "No server is available now.".into(),
         servers => format!("Servers: {}.", servers.join(", ")),
@@ -1016,19 +946,14 @@ pub fn mcp_schema(text: &str, servers: &[&str], timeout: u32, described: bool) -
         "tool":{"type":"string","description":"A tool's name, from the list."},
         "arguments":{"type":"object","description":"The tool's arguments, as its input schema says; {} for none."},
     });
-    shared(&mut properties, timeout, described);
-    let required = if described {
-        json!(["server", "description"])
-    } else {
-        json!(["server"])
-    };
+    shared(&mut properties, timeout);
     json!({"name":"mcp","description":description,"parameters":{
-        "type":"object","properties":properties,"required":required,"additionalProperties":false
+        "type":"object","properties":properties,"required":["server"],"additionalProperties":false
     }})
 }
 /// The `agent` tool: `text`, then the `profiles` a child may run with and
 /// how many children of this session may run at once, `cap`.
-pub fn agent_schema(text: &str, profiles: &[String], cap: u32, described: bool) -> Value {
+pub fn agent_schema(text: &str, profiles: &[String], cap: u32) -> Value {
     let profiles = match profiles {
         [] => "No profile is available now.".into(),
         profiles => format!(
@@ -1045,15 +970,10 @@ pub fn agent_schema(text: &str, profiles: &[String], cap: u32, described: bool) 
         "wait":{"type":"array","items":{"type":"string"},"description":"Children to wait for until each is idle, [] for all: the result has each one's answer."},
         "stop":{"type":"boolean","description":"true stops the named child's current turn."},
     });
-    shared(&mut properties, 0, described);
+    shared(&mut properties, 0);
     properties["timeout"] = json!({"type":"integer","minimum":0,"maximum":TIMEOUT_LIMIT,"description":"With wait, how many seconds to wait at most; 0 reads how each child stands without waiting. Leave out to wait until they are idle."});
-    let required = if described {
-        json!(["description"])
-    } else {
-        json!([])
-    };
     json!({"name":"agent","description":description,"parameters":{
-        "type":"object","properties":properties,"required":required,"additionalProperties":false
+        "type":"object","properties":properties,"required":[],"additionalProperties":false
     }})
 }
 /// Whether `messages` call `tool`: then it stays declared, as providers may
@@ -1098,7 +1018,7 @@ mod tests {
             (r#"{}"#, "command is missing: give shell code as one string"),
             (
                 r#"{"cwd":"."}"#,
-                r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout", "input", "output"]"#,
+                r#"unknown argument "cwd"; the arguments are ["command", "timeout", "input", "output"]"#,
             ),
             (
                 r#"{"command":["ls","-la"]}"#,
@@ -1122,7 +1042,7 @@ mod tests {
             ),
             (
                 r#"{"command":"ls","dir":"."}"#,
-                r#"unknown argument "dir"; the arguments are ["command", "description", "timeout", "input", "output"]"#,
+                r#"unknown argument "dir"; the arguments are ["command", "timeout", "input", "output"]"#,
             ),
         ] {
             assert_eq!(args(arguments).unwrap_err(), error, "{arguments}");
@@ -1194,24 +1114,24 @@ mod tests {
         );
         assert_eq!(
             viewed(r#"{"command":"ls","cwd":"."}"#).unwrap_err(),
-            r#"unknown argument "cwd"; the arguments are ["command", "description", "timeout", "input", "output", "view"]"#
+            r#"unknown argument "cwd"; the arguments are ["command", "timeout", "input", "output", "view"]"#
         );
         assert_eq!(
             args(r#"{"command":"cat a.png","view":true}"#, false).unwrap_err(),
-            r#"unknown argument "view"; the arguments are ["command", "description", "timeout", "input", "output"]"#
+            r#"unknown argument "view"; the arguments are ["command", "timeout", "input", "output"]"#
         );
-        let schema = shell_schema(SHELL, 60, false, &[Kind::Jpeg, Kind::Webp]);
+        let schema = shell_schema(SHELL, 60, &[Kind::Jpeg, Kind::Webp]);
         let view = schema["parameters"]["properties"]["view"]["description"]
             .as_str()
             .unwrap();
         assert!(view.contains("one JPEG or WebP file to stdout, such as `cat chart.jpg`"));
         assert!(view.contains("`magick photo.heic jpg:-`"));
         assert!(view.contains("pixels") && !view.contains("PDF"));
-        let schema = shell_schema(SHELL, 60, false, &[Kind::Pdf, Kind::Png]);
+        let schema = shell_schema(SHELL, 60, &[Kind::Pdf, Kind::Png]);
         let view = schema["parameters"]["properties"]["view"]["description"].to_string();
         assert!(view.contains("one PDF or PNG file to stdout, such as `cat chart.png`"));
         assert!(view.contains("its pages") && view.contains("pixels"));
-        let text = shell_schema(SHELL, 60, false, &[]).to_string();
+        let text = shell_schema(SHELL, 60, &[]).to_string();
         assert!(!text.contains("view") && !text.contains("PNG"), "{text}");
     }
     #[test]
@@ -1292,7 +1212,7 @@ mod tests {
                 "{arguments}"
             );
         }
-        let schema = agent_schema("Start.", &["cheap".into(), "strong".into()], 4, false);
+        let schema = agent_schema("Start.", &["cheap".into(), "strong".into()], 4);
         let text = schema["description"].as_str().unwrap();
         assert_eq!(
             text,
@@ -1344,7 +1264,7 @@ mod tests {
             ),
             (
                 r#"{"server":"git","command":"ls"}"#,
-                r#"unknown argument "command"; the arguments are ["server", "tool", "arguments", "description", "timeout", "output"]"#,
+                r#"unknown argument "command"; the arguments are ["server", "tool", "arguments", "timeout", "output"]"#,
             ),
             (
                 r#"{"server":"git","timeout":0}"#,
@@ -1362,25 +1282,19 @@ mod tests {
             r#"unknown tool "web"; the tools are shell and mcp"#
         );
         // Its schema names the servers, or says there is none.
-        let schema = mcp_schema(MCP, &["git", "files"], 60, true);
+        let schema = mcp_schema(MCP, &["git", "files"], 60);
         assert_eq!(schema["name"], "mcp");
         let text = schema["description"].as_str().unwrap();
         assert!(text.contains("Servers: git, files."), "{text}");
         let parameters = &schema["parameters"];
-        assert_eq!(parameters["required"], json!(["server", "description"]));
+        assert_eq!(parameters["required"], json!(["server"]));
         assert_eq!(parameters["properties"]["arguments"]["type"], "object");
-        let none = mcp_schema(MCP, &[], 60, false);
+        let none = mcp_schema(MCP, &[], 60);
         assert!(
             none["description"]
                 .as_str()
                 .unwrap()
                 .contains("No server is available now.")
-        );
-        assert_eq!(none["parameters"]["required"], json!(["server"]));
-        assert!(
-            none["parameters"]["properties"]
-                .get("description")
-                .is_none()
         );
         // Once a conversation called it, it stays declared.
         let mut reply = Message::text(Role::Assistant, String::new());
@@ -1395,27 +1309,16 @@ mod tests {
         assert!(used(&[reply], "mcp"));
     }
     #[test]
-    fn the_schema_asks_for_descriptions_only_when_they_are_shown() {
-        let described = shell_schema(SHELL, 60, true, &[]);
-        let parameters = &described["parameters"];
-        assert_eq!(parameters["required"], json!(["command", "description"]));
-        assert_eq!(
-            parameters["properties"]["description"]["maxLength"],
-            json!(DESCRIPTION_LIMIT)
-        );
-        assert!(
-            described["description"]
-                .as_str()
-                .unwrap()
-                .contains("write the description")
-        );
-        let literal = shell_schema(SHELL, 60, false, &[]);
-        let parameters = &literal["parameters"];
+    fn a_caption_a_recorded_schema_asks_for_is_taken_and_never_offered() {
+        let args = |arguments: &str| Call::shell("c".into(), arguments.into()).arguments(false);
+        let caption = args(r#"{"command":"ls","description":"list"}"#).unwrap();
+        assert_eq!(caption.command, "ls");
+        let schema = shell_schema(SHELL, 60, &[]);
+        let parameters = &schema["parameters"];
         assert_eq!(parameters["required"], json!(["command"]));
         assert!(parameters["properties"].get("description").is_none());
-        let text = literal["description"].as_str().unwrap();
+        let text = schema["description"].as_str().unwrap();
         assert!(!text.contains("description"), "{text}");
-        assert!(text.contains("The user sees each command"), "{text}");
     }
 
     #[test]
@@ -1432,12 +1335,7 @@ mod tests {
             and stdin is empty unless `input` is set: use flags that do not ask or \
             page. Long output is cut in the middle, and the result names the input \
             that holds all of it.";
-        let shown = shell_schema(SHELL, 60, true, &[]);
-        let seen = " The user sees only each call's `description` and how it ended, \
-            never the command or its output, so write the description for the \
-            user. At most 16 calls run in one reply.";
-        assert_eq!(shown["description"], format!("{RULES}{seen}"));
-        let literal = shell_schema(SHELL, 60, false, &[]);
+        let literal = shell_schema(SHELL, 60, &[]);
         let seen = " The user sees each command and how it ended, not its output. \
             At most 16 calls run in one reply.";
         assert_eq!(literal["description"], format!("{RULES}{seen}"));
@@ -1445,12 +1343,12 @@ mod tests {
             list its tools, add `tool` to read that tool's description and input \
             schema, and add `arguments` to call it. The result reads like a \
             command's output.";
-        let listed = mcp_schema(MCP, &["git", "files"], 60, true);
+        let listed = mcp_schema(MCP, &["git", "files"], 60);
         assert_eq!(
             listed["description"],
             format!("{TOOLS} Servers: git, files.")
         );
-        let none = mcp_schema(MCP, &[], 60, false);
+        let none = mcp_schema(MCP, &[], 60);
         let empty = format!("{TOOLS} No server is available now.");
         assert_eq!(none["description"], empty);
     }

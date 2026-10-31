@@ -603,7 +603,6 @@ mod tests {
         vec![conversation::shell_schema(
             include_str!("../prompts/shell.md"),
             60,
-            true,
             &[],
         )]
     }

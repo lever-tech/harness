@@ -89,7 +89,6 @@ impl Turn<'_, '_> {
                 let shell = ShellCall {
                     tool_call_id: call.id.clone(),
                     command: args.command,
-                    description: args.description,
                     environment: environment.clone(),
                     timeout: timeout(args.timeout),
                     input: None,
@@ -124,7 +123,6 @@ impl Turn<'_, '_> {
                     env: server.env.iter().map(|name| name.to_string()).collect(),
                     tool: args.tool,
                     arguments: args.arguments,
-                    description: args.description,
                     timeout: timeout(args.timeout),
                     output: args.output,
                 }))
@@ -792,7 +790,6 @@ mod tests {
             let shell = ShellCall {
                 tool_call_id: "shell".into(),
                 command: "printf '%s|%s' \"$PATH\" \"$VIRTUAL_ENV\"".into(),
-                description: String::new(),
                 environment: turn.environment.clone(),
                 timeout: 60,
                 input: None,

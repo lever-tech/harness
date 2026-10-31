@@ -63,14 +63,6 @@ impl Request {
             Self::Agent(call) => &call.tool_call_id,
         }
     }
-    /// Shown to the user in place of the call, where descriptions are on.
-    pub fn description(&self) -> &str {
-        match self {
-            Self::Shell(call) => &call.description,
-            Self::Mcp(call) => &call.description,
-            Self::Agent(call) => &call.description,
-        }
-    }
 }
 /// An `agent` call, checked: a message's `profile` is its child's, and its
 /// prompt holds its input.
@@ -78,7 +70,6 @@ impl Request {
 pub struct AgentCall {
     pub tool_call_id: String,
     pub action: AgentAction,
-    pub description: String,
     pub output: Option<String>,
 }
 impl AgentCall {
@@ -103,7 +94,6 @@ pub struct McpCall {
     pub env: Vec<String>,
     pub tool: Option<String>,
     pub arguments: Option<Map<String, Value>>,
-    pub description: String,
     pub timeout: u32,
     pub output: Option<String>,
 }
@@ -452,11 +442,10 @@ pub fn run(
 /// them, as providers may refuse calls to a tool they were not offered.
 pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
     let profile = &cfg.profile;
-    let (timeout, described) = (cfg.file.command_timeout_s.0, cfg.file.command_descriptions);
+    let timeout = cfg.file.command_timeout_s.0;
     let mut tools = vec![conversation::shell_schema(
         &cfg.prompts.shell,
         timeout,
-        described,
         &profile.media,
     )];
     if !profile.mcp.is_empty() || conversation::used(messages, "mcp") {
@@ -465,7 +454,6 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
             &cfg.prompts.mcp,
             &servers,
             timeout,
-            described,
         ));
     }
     if !profile.agents.is_empty() || conversation::used(messages, "agent") {
@@ -473,14 +461,13 @@ pub fn frame(cfg: &Config, messages: &[Message]) -> Frame {
             &cfg.prompts.agent,
             &profile.agents,
             profile.max_running_agents.0,
-            described,
         ));
     }
     Frame {
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
         model: profile.model.clone(),
-        effort: profile.reasoning_effort,
+        effort: cfg.reasoning_effort(),
         max_tokens: profile.max_tokens.map(|n| n.0),
         instructions: cfg.prompts.instructions.clone(),
         tools,
