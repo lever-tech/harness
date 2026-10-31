@@ -11,9 +11,8 @@ use lh_core::error::{Error, Result};
 use lh_host::clock::Clock;
 use std::{os::unix::ffi::OsStrExt, path::Path, sync::Arc};
 
-/// A question read out of the request that asks it: the request holds the
-/// open stdin a call reads, so what it shows is worked out here, and the
-/// value that carries it is portable.
+/// A question read out of the request that asks it: what the user decides
+/// on, the launcher a command runs through among it.
 pub(crate) fn question(
     id: u64,
     run: u64,
@@ -23,17 +22,15 @@ pub(crate) fn question(
 ) -> Question {
     let (call, details) = match request {
         Request::Shell(call) => {
-            let input = call
-                .input
-                .as_ref()
-                .map(|input| format!(" · input {}: {} bytes", input.name, input.bytes))
+            let input = (call.input.as_ref())
+                .map(|name| format!(" · input {name}"))
                 .unwrap_or_default();
-            // The launcher is the session's, not news: the command, its
-            // limit and what it takes are what the reader decides on.
+            // Where it runs is part of what is approved.
             (
                 call.command.clone(),
                 format!(
-                    "timeout {}s{input}{}",
+                    "via {} · timeout {}s{input}{}",
+                    call.environment.line(),
                     call.timeout,
                     if call.view {
                         " · view: stdout goes to the model as a file"
@@ -293,7 +290,7 @@ mod tests {
     use super::*;
     use lh_core::conversation::AgentAction;
     use lh_core::{argv::Argv, wire::Effort};
-    use lh_host::executor::{Input, ShellCall};
+    use lh_host::executor::ShellCall;
     use lh_host::{client::Launch, config::Config, executor::Variables};
     use lh_testkit::{config, tempdir};
     use serde_json::json;
@@ -479,25 +476,17 @@ mod tests {
         );
     }
     #[test]
-    fn question_is_complete_raw_presentation_but_never_serializes_open_stdin() {
-        let tmp = tempdir();
-        let path = tmp.path().join("input");
-        fs::write(&path, "SYNTHETIC-PRIVATE-FILE-BODY").unwrap();
-        let file = Arc::new(fs::File::open(&path).unwrap());
+    fn question_is_complete_raw_presentation_and_shows_the_launcher() {
         let request = Request::Shell(ShellCall {
             tool_call_id: "call-1".into(),
             command: "printf '\u{1b}'\nsecond line".into(),
             environment: Argv {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into()],
+                program: "/usr/bin/ssh".into(),
+                args: vec!["-T".into(), "box 1".into()],
             },
             timeout: 3,
             view: true,
-            input: Some(Input {
-                name: "saved".into(),
-                bytes: 27,
-                file: file.clone(),
-            }),
+            input: Some("saved".into()),
             output: None,
         });
         let question = super::question(2, 7, &request, Some("child".into()), "why\nraw".into());
@@ -505,16 +494,10 @@ mod tests {
         let decoded: Question = lh_core::json::parse(&bytes).unwrap();
         assert_eq!(decoded.call, "printf '\u{1b}'\nsecond line");
         assert_eq!(decoded.why, "why\nraw");
-        assert!(decoded.details.contains("input saved: 27 bytes"));
         assert!(
-            !String::from_utf8(bytes)
-                .unwrap()
-                .contains("PRIVATE-FILE-BODY")
-        );
-        assert_eq!(
-            Arc::strong_count(&file),
-            2,
-            "DTO must not clone or retain the execution file"
+            (decoded.details).starts_with("via /usr/bin/ssh -T 'box 1' · timeout 3s · input saved"),
+            "{}",
+            decoded.details
         );
         let prompt = "full child prompt\n".repeat(100);
         let agent = Request::Agent(crate::turn::AgentCall {

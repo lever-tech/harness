@@ -188,9 +188,11 @@ policy:
   call that asks stops with exit 4. One tool holds at most 256 rules, and the
   same regex twice is refused.
 - A rule's value is `allow`, `ask`, `deny`, or a program as `[PROGRAM,
-  ARG...]`. The program gets the call as JSON on its stdin, with only its own
-  variables; exit 0 allows, exit 2 denies and the start of its stderr is the
-  reason, anything else asks. It has 10 seconds.
+  ARG...]`. The program gets the call as JSON on its stdin (`tool`, `text`,
+  `profile`, the launcher as `environment`, and per call `arguments`,
+  `input`, or a child's `name` and `prompt`), with only its own variables;
+  exit 0 allows, exit 2 denies and the start of its stderr is the reason,
+  anything else asks. It has 10 seconds.
 - One action in place of the map is every call: `"shell": allow`. A tool the
   policy leaves out asks for every call.
 - A regex is an implicit YAML key, which YAML reads up to 1024 characters; a

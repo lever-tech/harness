@@ -209,7 +209,11 @@
   Keep local control private. External login/TLS must not be bypassable by
   untrusted network clients through direct backend access.
 - One `policy` decides every call: whole-text regexes, last match wins, none
-  matches asks. Server hints never decide. `--auto` allows every call and
+  matches asks. Server hints never decide. A program rule reads the call as
+  JSON: `tool`, `text`, `profile`, the launcher as `environment`, and per
+  call `arguments`, `input`, or a child's `name` and `prompt`. A reply's
+  calls are all decided before the first runs, and nothing starts for a call
+  policy has not allowed, MCP servers included. `--auto` allows every call and
   records an allow that names no rule; it is a process flag, never
   configuration, and the status line names it in an accent token it drops
   last.

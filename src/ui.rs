@@ -105,15 +105,6 @@ const CTRL_C: Key = Key {
     ..Key::new(Code::Char('c'))
 };
 
-/// The launcher as one row shows it: its words, shell-quoted, one after the
-/// next.
-fn launcher_line(argv: &Argv) -> String {
-    (argv.words().iter())
-        .map(|word| lh_core::text::shell_word(word))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// What the user changed here in what the model sees, still to be recorded:
 /// the whole frame the config makes, or only its effort or instructions over
 /// the newest frame in the log, so what another view recorded stays.
@@ -364,7 +355,7 @@ impl<'a> Ui<'a> {
             cost: self.cfg.profile.cost.is_some(),
             notify: self.cfg.ui.notify,
             id: session::id::id(self.sessions, &self.path),
-            environment: launcher_line(&self.launcher_in_effect()),
+            environment: self.launcher_in_effect().line(),
             auto: self.cfg.auto,
             // The terminal keeps the colours it draws; a page reads the meta.
             colors: None,
@@ -1981,8 +1972,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.settle();
-        self.state
-            .note(&format!("environment {}", launcher_line(&next)));
+        self.state.note(&format!("environment {}", next.line()));
         Ok(())
     }
     /// The launcher this session's commands run through: the one recorded

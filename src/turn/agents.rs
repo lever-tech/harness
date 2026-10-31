@@ -3,7 +3,7 @@
 //! authority as directly opened views, with each child's profile and policy. A
 //! message returns at once; `wait` reads how they stand from their logs, so
 //! a child the user drives from another window reads the same.
-use super::{AgentCall, ChildStart, Task, Turn, Work};
+use super::{AgentCall, ChildStart, Task, Turn, Work, tools::awaiting};
 use crate::queue::Queue;
 use lh_core::conversation::{
     AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message, OUTPUT_LIMIT,
@@ -162,7 +162,6 @@ impl Turn<'_, '_> {
         &self,
         id: &str,
         args: &AgentArguments,
-        live: bool,
     ) -> std::result::Result<AgentCall, String> {
         let children = &self.session.history.children;
         let call = |action| AgentCall {
@@ -190,13 +189,9 @@ impl Turn<'_, '_> {
                 input,
             } => (name, profile, prompt, input),
             AgentAction::Wait { names, timeout } => {
-                if live {
-                    names.iter().try_for_each(known)?;
-                    if children.is_empty() {
-                        return Err(
-                            "no child has been started: there is nothing to wait for".into()
-                        );
-                    }
+                names.iter().try_for_each(known)?;
+                if children.is_empty() {
+                    return Err("no child has been started: there is nothing to wait for".into());
                 }
                 let names = match names.is_empty() {
                     true => children.keys().cloned().collect(),
@@ -206,9 +201,7 @@ impl Turn<'_, '_> {
                 return Ok(call(AgentAction::Wait { names, timeout }));
             }
             AgentAction::Stop { name } => {
-                if live {
-                    known(name)?;
-                }
+                known(name)?;
                 return Ok(call(args.action.clone()));
             }
         };
@@ -222,9 +215,6 @@ impl Turn<'_, '_> {
             })
         };
         let profile = profile.as_ref().or(child.map(|child| &child.profile));
-        if !live {
-            return Ok(send(profile, prompt));
-        }
         // Names are exact in lh, but a case-folding disk stores both in one
         // directory: a child is never started under a name that folds to another.
         if child.is_none()
@@ -320,7 +310,9 @@ impl Turn<'_, '_> {
                 prompt,
                 ..
             } => self.send(name, profile.as_deref().unwrap_or_default(), prompt, &id),
-            AgentAction::Wait { names, timeout } => self.wait(names, *timeout),
+            AgentAction::Wait { names, timeout } => {
+                awaiting(&self.lane.clone(), || self.wait(names, *timeout))
+            }
             AgentAction::Stop { name } => Ok(self.halt(name)),
         };
         let ended = |code: i32| (Status::Exited, None, Some(ExitStatus::from_raw(code << 8)));

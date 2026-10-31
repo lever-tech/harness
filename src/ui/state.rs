@@ -3177,7 +3177,10 @@ mod tests {
         // Present the next only after the authority call returns.
         ui.show(later);
         // The next waits its own guard, and says which child asks.
-        assert_eq!(shown(&ui), ["? second", "  child w · timeout 1s"]);
+        assert_eq!(
+            shown(&ui),
+            ["? second", "  child w · via /bin/sh -c · timeout 1s"]
+        );
         assert!(matches!(ui.answer(&yes, later), Action::None));
         let after = later + Duration::from_secs(1);
         assert!(matches!(
@@ -3225,7 +3228,7 @@ mod tests {
             [
                 "? echo \\u{1b}[2J\u{200b}",
                 "      ",
-                "  timeout 1s",
+                "  via /bin/sh -c · timeout 1s",
                 "  no shell rule matches: ask",
                 "y runs it once · n declines · esc cancels the turn",
             ]
@@ -3250,11 +3253,7 @@ mod tests {
                 command: "cat".into(),
                 environment: environment(&["ssh", "-T", "box 1"]),
                 timeout: 1,
-                input: Some(lh_host::executor::Input {
-                    name: "list".into(),
-                    bytes: 4,
-                    file: std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap()),
-                }),
+                input: Some("list".into()),
                 output: None,
                 view: false,
             }),

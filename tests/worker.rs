@@ -18,6 +18,8 @@
 //! - `hang`, `spin`, `flood`: never end; busy; write forever.
 //! - `orphan=FILE`: leave a process that never ends behind, its PID in FILE,
 //!   and end at once.
+//! - `escape=FILE`: leave a process that never ends in a group of its own,
+//!   holding the output, its PID in FILE, and end at once.
 //! - `large=OUT:ERR`: write both, in MiB, at once.
 //! - `wrap`: run the worker again with the words after it, a process
 //!   between lh and the command.
@@ -110,6 +112,16 @@ pub fn run(words: &[String]) {
             #[allow(clippy::zombie_processes)]
             "orphan" => {
                 let left = Command::new(exe()).args([WORKER, "hang"]).spawn();
+                let left = left.expect("a process to leave behind");
+                fs::write(value, left.id().to_string()).expect("the PID file");
+            }
+            // The worker exits at once; the test ends this process.
+            #[allow(clippy::zombie_processes)]
+            "escape" => {
+                let left = Command::new(exe())
+                    .args([WORKER, "hang"])
+                    .process_group(0)
+                    .spawn();
                 let left = left.expect("a process to leave behind");
                 fs::write(value, left.id().to_string()).expect("the PID file");
             }
