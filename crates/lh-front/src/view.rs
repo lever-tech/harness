@@ -6,7 +6,7 @@ use crate::{
     line::{Line, Row, RowKind},
     pick::Pick,
     scene::Scene,
-    state::{Core, Local, Program},
+    state::{Core, Local, Program, Replay},
 };
 use lh_core::{
     authority::Question,
@@ -217,8 +217,6 @@ impl View {
                 run,
                 busy,
                 warming,
-                warming_usage,
-                warm_requests,
                 failure,
                 warnings,
                 queued: _,
@@ -227,8 +225,6 @@ impl View {
             } => {
                 self.core.log_failed = log_failed;
                 self.core.warming = warming;
-                self.core.warming_usage = warming_usage;
-                self.core.warm_requests = warm_requests;
                 self.run = run;
                 match busy {
                     true => self.running(),
@@ -456,8 +452,23 @@ impl View {
         self.run = snapshot.run;
         self.seen = snapshot.seen;
         self.busy = snapshot.busy;
-        self.core.following = snapshot.busy;
         self.ended = None;
+        // The head folds as the terminal replays a log: the same rows, the
+        // same totals; the records after it fold one by one.
+        let head = &snapshot.head;
+        let tail: Vec<Record> = (head.tail.iter().cloned()).map(record_of).collect();
+        let replay = Replay {
+            messages: &[],
+            tail: &tail,
+            skipped: head.skipped,
+            usage: &head.usage,
+            warming: &head.warming,
+            warm_requests: head.warm_requests,
+            open: head.open,
+        };
+        let followed = snapshot.busy.then_some(self.now);
+        (self.core).replay(&mut self.local, &replay, self.now, followed, &self.program);
+        self.core.following = snapshot.busy;
         if reset {
             self.core.note("the view was reset");
         }
@@ -466,64 +477,7 @@ impl View {
     pub(crate) fn fold(&mut self, record: Recorded) {
         let turns = matches!(record, Recorded::Started { .. });
         let ends = matches!(record, Recorded::Done(_));
-        let record = match record {
-            Recorded::Message { message } => Record::Message {
-                message: message_of(message),
-            },
-            Recorded::Policy(policy) => Record::Policy(PolicyRecord {
-                tool_call_id: policy.tool_call_id,
-                command: policy.command,
-                mcp: policy.mcp,
-                agent: None,
-                decision: policy.decision,
-                rule: None,
-                why: policy.why,
-                approval: policy.approval,
-            }),
-            // The rewritten messages never cross: the fold marks the rewrite,
-            // and a view that must show its tail is reset and reads it again.
-            Recorded::Edit { rewound: _ } => Record::Edit {
-                messages: Vec::<Entry>::new(),
-            },
-            Recorded::Settings(settings) => Record::Settings(Settings {
-                name: settings.name,
-                profile: settings.profile,
-                effort: settings.effort,
-                environment: None,
-            }),
-            Recorded::Started { at_ms } => Record::Started { at_ms },
-            Recorded::Attempt(attempt) => Record::Attempt(Attempt {
-                attempt: attempt.attempt,
-                http_status: attempt.http_status,
-                error: attempt.error,
-                detail: None,
-                at: None,
-                bytes: attempt.bytes,
-                ms: attempt.ms,
-                retry_ms: attempt.retry_ms,
-                output_ms: attempt.output_ms,
-                answer_ms: attempt.answer_ms,
-                usage: attempt.usage,
-                timings: attempt.timings,
-                body_sha256: String::new(),
-                unsent_thinking: attempt.unsent_thinking,
-                cost_usd_estimate: attempt.cost_usd_estimate,
-            }),
-            Recorded::Warm(warm) => Record::Warm(warm),
-            // A child's profile is in the child's own log.
-            Recorded::Child { name } => Record::Child {
-                name,
-                profile: String::new(),
-            },
-            Recorded::Done(done) => Record::Done {
-                outcome: done.outcome,
-                error: done.error,
-                detail: done.detail,
-                at: None,
-                ms: done.ms,
-                at_ms: done.at_ms,
-            },
-        };
+        let record = record_of(record);
         self.core.update(Event::Record(record), self.now);
         if turns {
             self.running();
@@ -577,27 +531,6 @@ impl View {
                 Level::Detail => Event::Note { content },
             },
             Live::Compacted { removed, failure } => Event::Compacted { removed, failure },
-            Live::Approval {
-                id,
-                tool_call_id,
-                call,
-                why,
-                child,
-            } => Event::Approval {
-                incarnation: self.incarnation.clone(),
-                run: self.run.unwrap_or(0),
-                id,
-                tool_call_id,
-                call,
-                why,
-                child,
-            },
-            Live::Resolved { id } => Event::Resolved { id },
-            Live::Returned { sequence, text } => Event::Returned {
-                incarnation: self.incarnation.clone(),
-                sequence,
-                text,
-            },
             // The turn's own `Done` record draws the line; the live end says
             // only where in the log it lands.
             Live::TurnEnd { .. } => return,
@@ -646,6 +579,67 @@ impl View {
 
 /// A message as the wire carries it, as the fold reads it: what the provider
 /// needs back as it came did not cross, and no row shows it.
+/// A wire record as the core folds it: what never crosses is empty.
+fn record_of(record: Recorded) -> Record {
+    match record {
+        Recorded::Message { message } => Record::Message {
+            message: message_of(message),
+        },
+        Recorded::Policy(policy) => Record::Policy(PolicyRecord {
+            tool_call_id: policy.tool_call_id,
+            command: policy.command,
+            mcp: policy.mcp,
+            agent: None,
+            decision: policy.decision,
+            rule: None,
+            why: policy.why,
+            approval: policy.approval,
+        }),
+        // The rewritten messages never cross: the fold marks the rewrite,
+        // and a view that must show its tail is reset and reads it again.
+        Recorded::Edit { rewound: _ } => Record::Edit {
+            messages: Vec::<Entry>::new(),
+        },
+        Recorded::Settings(settings) => Record::Settings(Settings {
+            name: settings.name,
+            profile: settings.profile,
+            effort: settings.effort,
+            environment: None,
+        }),
+        Recorded::Started { at_ms } => Record::Started { at_ms },
+        Recorded::Attempt(attempt) => Record::Attempt(Attempt {
+            attempt: attempt.attempt,
+            http_status: attempt.http_status,
+            error: attempt.error,
+            detail: None,
+            at: None,
+            bytes: attempt.bytes,
+            ms: attempt.ms,
+            retry_ms: attempt.retry_ms,
+            output_ms: attempt.output_ms,
+            answer_ms: attempt.answer_ms,
+            usage: attempt.usage,
+            timings: attempt.timings,
+            body_sha256: String::new(),
+            unsent_thinking: attempt.unsent_thinking,
+            cost_usd_estimate: attempt.cost_usd_estimate,
+        }),
+        Recorded::Warm(warm) => Record::Warm(warm),
+        // A child's profile is in the child's own log.
+        Recorded::Child { name } => Record::Child {
+            name,
+            profile: String::new(),
+        },
+        Recorded::Done(done) => Record::Done {
+            outcome: done.outcome,
+            error: done.error,
+            detail: done.detail,
+            at: None,
+            ms: done.ms,
+            at_ms: done.at_ms,
+        },
+    }
+}
 fn message_of(message: RecordedMessage) -> Message {
     Message {
         role: message.role,
@@ -902,6 +896,7 @@ mod tests {
             seen: 0,
             busy: false,
             cursor: Default::default(),
+            head: Default::default(),
         }
     }
     fn text(record: Recorded, at: u64) -> AuthorityEvent {
@@ -1149,14 +1144,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_status_restores_authoritative_warming_totals_after_a_partial_replay() {
+    fn a_snapshot_head_carries_the_whole_logs_totals_and_later_warms_add_to_them() {
         use lh_core::{
             record::Warm,
             usage::{Usage, UsageTotal},
             warming,
         };
-        let mut view = view();
-        view.apply(AuthorityEvent::Snapshot(snapshot()));
         let warm = Warm {
             at_ms: 20,
             phase: warming::Phase::Idle,
@@ -1173,12 +1166,29 @@ mod tests {
                 ..Attempt::default()
             },
         };
+        let totals = |count: usize| {
+            let mut total = UsageTotal::default();
+            for _ in 0..count {
+                warm.count(&mut total);
+            }
+            total
+        };
+        // The bounded tail holds one of the six warms the whole log does.
+        let mut seeded = snapshot();
+        seeded.head = lh_core::Head {
+            end: 10,
+            skipped: 3,
+            warming: totals(6),
+            warm_requests: 6,
+            tail: vec![Recorded::Warm(warm.clone())],
+            ..lh_core::Head::default()
+        };
+        let mut view = view();
+        view.apply(AuthorityEvent::Snapshot(seeded));
+        assert_eq!(view.core.warming_usage, totals(6));
+        assert_eq!(view.core.warm_requests, 6);
         view.apply(text(Recorded::Warm(warm.clone()), 20));
         let inference = view.core.usage.clone();
-        let mut total = UsageTotal::default();
-        for _ in 0..7 {
-            warm.count(&mut total);
-        }
         let warming = warming::Status {
             state: warming::State::Scheduled,
             reason: Some("idle window".into()),
@@ -1189,8 +1199,6 @@ mod tests {
             run: None,
             busy: false,
             warming: warming.clone(),
-            warming_usage: total.clone(),
-            warm_requests: 7,
             failure: None,
             warnings: Vec::new(),
             queued: Vec::new(),
@@ -1199,14 +1207,10 @@ mod tests {
         };
         for _ in 0..2 {
             view.apply(status());
-            assert_eq!(view.core.warming_usage, total);
+            assert_eq!(view.core.warming_usage, totals(7));
             assert_eq!(view.core.warm_requests, 7);
             assert_eq!(view.core.usage, inference);
             assert_eq!(view.core.warming, warming);
-            assert!(
-                view.core.body.is_empty(),
-                "warming is not a conversation row"
-            );
             let state = view.state();
             assert!(
                 state["status"]
@@ -1225,8 +1229,6 @@ mod tests {
             run: None,
             busy: false,
             warming: lh_core::warming::Status::default(),
-            warming_usage: lh_core::usage::UsageTotal::default(),
-            warm_requests: 0,
             failure: None,
             warnings: Vec::new(),
             queued: Vec::new(),
@@ -1253,8 +1255,6 @@ mod tests {
             run: None,
             busy: false,
             warming: lh_core::warming::Status::default(),
-            warming_usage: lh_core::usage::UsageTotal::default(),
-            warm_requests: 0,
             failure: None,
             warnings: vec![lh_core::authority::Notice {
                 seq,
@@ -1379,8 +1379,6 @@ mod tests {
             run: Some(2),
             busy: true,
             warming: lh_core::warming::Status::default(),
-            warming_usage: lh_core::usage::UsageTotal::default(),
-            warm_requests: 0,
             failure: None,
             warnings: Vec::new(),
             queued: Vec::new(),
@@ -1403,8 +1401,6 @@ mod tests {
             run: Some(2),
             busy: true,
             warming: lh_core::warming::Status::default(),
-            warming_usage: lh_core::usage::UsageTotal::default(),
-            warm_requests: 0,
             failure: None,
             queued: Vec::new(),
             returned: Vec::new(),
@@ -1457,8 +1453,6 @@ mod tests {
             run: Some(2),
             busy,
             warming: lh_core::warming::Status::default(),
-            warming_usage: lh_core::usage::UsageTotal::default(),
-            warm_requests: 0,
             failure: None,
             warnings: Vec::new(),
             queued: Vec::new(),

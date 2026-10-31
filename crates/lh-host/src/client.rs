@@ -152,9 +152,6 @@ struct Cursors {
     warnings: u64,
     /// This view may claim returned input whose origin is gone.
     claim: bool,
-    /// The first run [`Client::poll`] may still report ended.
-    #[cfg(any(test, feature = "testing"))]
-    finished: u64,
 }
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -201,8 +198,6 @@ impl Client {
                 offered: 0,
                 warnings: 0,
                 claim: true,
-                #[cfg(any(test, feature = "testing"))]
-                finished: 0,
             })),
             launch,
         })
@@ -260,10 +255,6 @@ impl Client {
         };
         let mut cursors = lock(&self.cursors);
         cursors.run = Some(admission.receipt.run);
-        #[cfg(any(test, feature = "testing"))]
-        {
-            cursors.finished = admission.receipt.run;
-        }
         drop(cursors);
         Ok(admission)
     }
@@ -448,89 +439,12 @@ impl Client {
     }
 }
 
-/// The status in the shape tests read it: each ended run reported once.
-#[cfg(any(test, feature = "testing"))]
-pub struct Update {
-    pub questions: Vec<Question>,
-    pub finished: Vec<Failure>,
-    pub returned: Vec<Returned>,
-    pub pending: Vec<Receipt>,
-    pub busy: Option<u64>,
-    pub log_end: Option<u64>,
-}
+/// Fault injection for tests: no production call breaks a connection.
 #[cfg(any(test, feature = "testing"))]
 impl Client {
-    /// One status as a receiving view reads it; a run's end once.
-    pub fn poll(&self) -> Result<Update> {
-        let status = self.status(true)?;
-        let mut cursors = lock(&self.cursors);
-        let finished = status
-            .failure
-            .filter(|failure| failure.run >= cursors.finished)
-            .inspect(|failure| cursors.finished = failure.run + 1)
-            .into_iter()
-            .collect();
-        Ok(Update {
-            questions: status.questions,
-            finished,
-            returned: status.returned,
-            pending: status.queued,
-            busy: status.busy,
-            log_end: status.seen,
-        })
-    }
-    fn admit_as(&self, task: Task, seen: Option<u64>, expected: Option<u64>) -> Result<Receipt> {
-        self.admit(Admit {
-            task,
-            seen,
-            expected,
-            scripted: false,
-            name: None,
-        })
-        .map(|admission| admission.receipt)
-    }
-    /// Work against the run this view last saw.
-    pub fn start(&self, task: Task, seen: Option<u64>) -> Result<Receipt> {
-        self.admit_as(task, seen, self.current_run())
-    }
-    pub fn submit(&self, text: &str, seen: Option<u64>) -> Result<Receipt> {
-        self.start(Task::Prompt(text.into()), seen)
-    }
-    pub fn submit_target(
-        &self,
-        text: &str,
-        seen: Option<u64>,
-        incarnation: &str,
-        run: Option<u64>,
-    ) -> Result<Receipt> {
-        self.target(incarnation)?;
-        self.admit_as(Task::Prompt(text.into()), seen, run)
-    }
-    pub fn start_scripted(
-        &self,
-        task: Task,
-        seen: Option<u64>,
-        name: Option<&str>,
-    ) -> Result<Admission> {
-        self.admit(Admit {
-            task,
-            seen,
-            expected: None,
-            scripted: true,
-            name: name.map(str::to_owned),
-        })
-    }
     /// Break the command connection as a lost reply does.
     pub fn sever(&self) {
         lock(&self.commands).broken = true;
-    }
-    /// Whether this view may claim input whose origin is gone.
-    pub fn claims(&self) -> bool {
-        lock(&self.cursors).claim
-    }
-    /// The delivery cursor this view applied.
-    pub fn returned(&self) -> u64 {
-        lock(&self.cursors).returned
     }
 }
 

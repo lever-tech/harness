@@ -923,6 +923,7 @@ mod tests {
             seen: 0,
             busy: false,
             cursor: lh_core::event::Cursor { log: 0, live: 0 },
+            head: lh_core::Head::default(),
         }));
         for (at, record) in records.iter().enumerate() {
             if let Some(record) = lh_core::Recorded::from_record(record) {
@@ -937,6 +938,89 @@ mod tests {
             serde_json::to_value(&native).unwrap(),
             serde_json::to_value(&portable).unwrap(),
             "the two folds must draw identical cells"
+        );
+    }
+
+    #[test]
+    fn a_view_seeded_with_a_snapshot_head_draws_what_a_terminal_replay_does() {
+        let turn = |n: usize| {
+            vec![
+                Record::Started { at_ms: 0 },
+                Record::Message {
+                    message: Message::text(Role::User, format!("question {n}")),
+                },
+                Record::Message {
+                    message: Message::text(Role::Assistant, format!("answer {n} 世界")),
+                },
+                Record::done(&Ok(Outcome::Completed), 1500),
+            ]
+        };
+        // A bounded tail of a longer log, and the whole log's totals.
+        let mut history = History::default();
+        history.tail = (0..3).flat_map(turn).collect();
+        history.skipped = 7;
+        history.usage = lh_core::usage::UsageTotal {
+            prompt: 1_200,
+            completion: 30,
+            ..lh_core::usage::UsageTotal::default()
+        };
+        history.warming = lh_core::usage::UsageTotal {
+            prompt: 400,
+            completion: 4,
+            ..lh_core::usage::UsageTotal::default()
+        };
+        history.warm_requests = 4;
+        let later = turn(3);
+        let meta = Meta {
+            head: "fast".into(),
+            environment: "bash -c".into(),
+            id: "abcd1234".into(),
+            ..Meta::default()
+        };
+        let mut native = State::new(meta.clone(), Host::default(), Clock::test(None));
+        native.local.width = 30;
+        native.local.height = 12;
+        native.replay(&history);
+        for record in &later {
+            native.update(Event::Record(record.clone()));
+        }
+
+        let mut view = lh_front::View::new(
+            lh_front::Env { meta, window: None },
+            PROGRAM,
+            lh_front::Size {
+                width: 30,
+                height: 12,
+            },
+        );
+        view.tick(0);
+        let end = 100;
+        view.apply(lh_core::AuthorityEvent::Snapshot(lh_core::Snapshot {
+            incarnation: "inc".into(),
+            run: None,
+            seen: end,
+            busy: false,
+            cursor: lh_core::event::Cursor { log: end, live: 0 },
+            head: lh_core::Head::of(&history, end),
+        }));
+        for (at, record) in later.iter().enumerate() {
+            if let Some(record) = lh_core::Recorded::from_record(record) {
+                view.apply(lh_core::AuthorityEvent::Recorded {
+                    at: end + 1 + at as u64,
+                    record,
+                });
+            }
+        }
+        assert_eq!(view.core.usage, native.core.usage);
+        assert_eq!(view.core.warming_usage, native.core.warming_usage);
+        assert_eq!(view.core.warm_requests, native.core.warm_requests);
+        assert_eq!(view.core.body.len(), native.core.body.len());
+        let native = native.frame(30, 12).scene();
+        let portable = view.scene();
+        assert_eq!(
+            serde_json::to_value(&native).unwrap(),
+            serde_json::to_value(&portable).unwrap(),
+            "the seeded view and the replay must draw identical rows and status"
         );
     }
 

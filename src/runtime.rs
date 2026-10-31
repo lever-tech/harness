@@ -192,6 +192,65 @@ pub const START: lh_host::client::Start = |root, clock| {
     Ok(exited)
 };
 
+/// Tests reach the runtime through the calls every view makes: admission,
+/// status and watch. These name the admissions tests make most.
+#[cfg(test)]
+pub(crate) mod testing {
+    use crate::{runtime::Receipt, turn::Task};
+    use lh_core::error::Result;
+    use lh_host::client::{Admission, Admit, Client};
+    /// Work for the run `expected`, or for no run when that is `None`.
+    pub(crate) fn admit(
+        client: &Client,
+        task: Task,
+        seen: Option<u64>,
+        expected: Option<u64>,
+    ) -> Result<Receipt> {
+        let admit = Admit {
+            task,
+            seen,
+            expected,
+            scripted: false,
+            name: None,
+        };
+        Ok(client.admit(admit)?.receipt)
+    }
+    /// Work against the run this view last saw.
+    pub(crate) fn start(client: &Client, task: Task, seen: Option<u64>) -> Result<Receipt> {
+        admit(client, task, seen, client.current_run())
+    }
+    /// A prompt against the run this view last saw.
+    pub(crate) fn prompt(client: &Client, text: &str, seen: Option<u64>) -> Result<Receipt> {
+        start(client, Task::Prompt(text.into()), seen)
+    }
+    /// A prompt for exactly the authority `incarnation` and run `run`.
+    pub(crate) fn aimed(
+        client: &Client,
+        text: &str,
+        seen: Option<u64>,
+        incarnation: &str,
+        run: Option<u64>,
+    ) -> Result<Receipt> {
+        client.target(incarnation)?;
+        admit(client, Task::Prompt(text.into()), seen, run)
+    }
+    /// A one-shot caller's admission, which owns its output.
+    pub(crate) fn scripted(
+        client: &Client,
+        task: Task,
+        seen: Option<u64>,
+        name: Option<&str>,
+    ) -> Result<Admission> {
+        client.admit(Admit {
+            task,
+            seen,
+            expected: None,
+            scripted: true,
+            name: name.map(str::to_owned),
+        })
+    }
+}
+
 /// Hidden CLI entry, dispatched before the ordinary command grammar.
 pub fn main(root: &Path) -> Result<()> {
     let _signals = lh_host::cancel::Signals::install()?;

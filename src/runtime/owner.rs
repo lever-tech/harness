@@ -1194,6 +1194,11 @@ impl Session {
         let mut configure_warming = true;
         // Where the log ends after each record the turn reports.
         let reported = AtomicU64::new(0);
+        // A live line shows: the views of the run read it.
+        let lines: Arc<dyn Fn() + Send + Sync> = {
+            let signal = self.signal.clone();
+            Arc::new(move || signal.bump())
+        };
         loop {
             let mut done = None;
             let mut emit = |event| {
@@ -1206,9 +1211,13 @@ impl Session {
                     done = Some(record);
                     Ok(())
                 } else {
+                    // A record or a warning shows; what the live file says
+                    // shows when its line lands.
+                    let shows = matches!(&event, Event::Record(_) | Event::Warning { .. });
                     let result = lock(&self.state).event(event, reported.load(Ordering::Acquire));
-                    // A record, live output or a warning: all show.
-                    self.signal.bump();
+                    if shows {
+                        self.signal.bump();
+                    }
                     result
                 }
             };
@@ -1254,6 +1263,7 @@ impl Session {
                     spawn,
                     live: None,
                     incarnation: Some(&incarnation),
+                    wake: Some(lines.clone()),
                     run: run.id,
                     emit: &mut emit,
                     approve: interactive.then_some(&mut approve as &mut turn::Approve),
@@ -3916,6 +3926,7 @@ mod tests {
             spawn: host.spawn(),
             live: None,
             incarnation: None,
+            wake: None,
             run: 0,
             emit: &mut emit,
             approve: None,

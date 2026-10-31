@@ -112,13 +112,49 @@ pub struct Cursor {
 /// The bounded state a client starts from, and what a `Reset` carries: the
 /// authority it is attached to, the run, the log boundary it has read, whether
 /// a turn still runs, and where the client's own reading stopped.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Snapshot {
     pub incarnation: String,
     pub run: Option<u64>,
     pub seen: u64,
     pub busy: bool,
     pub cursor: Cursor,
+    /// The session through `head.end`, folded as a replay folds it: a view
+    /// adds only the records after it.
+    #[serde(default)]
+    pub head: Head,
+}
+
+/// What the log holds through `end`, as one fold of all of it says: the
+/// bounded tail a view shows, how many messages fell out before it, whether
+/// a turn is open, and the whole log's spending, which no bounded tail can
+/// add up.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Head {
+    pub end: u64,
+    pub skipped: usize,
+    pub open: bool,
+    pub usage: crate::usage::UsageTotal,
+    pub warming: crate::usage::UsageTotal,
+    pub warm_requests: usize,
+    pub tail: Vec<wire::Recorded>,
+}
+impl Head {
+    /// The head of `history`, folded with its tail kept, through log length
+    /// `end`: what of the tail a view may see, and every total.
+    pub fn of(history: &crate::history::History, end: u64) -> Self {
+        Self {
+            end,
+            skipped: history.skipped,
+            open: history.open,
+            usage: history.usage.clone(),
+            warming: history.warming.clone(),
+            warm_requests: history.warm_requests,
+            tail: (history.tail.iter())
+                .filter_map(wire::Recorded::from_record)
+                .collect(),
+        }
+    }
 }
 
 /// What the session authority publishes: one schema for every front end. The
@@ -189,9 +225,6 @@ pub enum AuthorityEvent {
         run: Option<u64>,
         busy: bool,
         warming: crate::warming::Status,
-        /// Whole-log refresh totals, replacing a bounded replay's partial fold.
-        warming_usage: crate::usage::UsageTotal,
-        warm_requests: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<wire::Failed>,
         warnings: Vec<authority::Notice>,
@@ -245,6 +278,7 @@ mod authority_events {
             seen: 40,
             busy: true,
             cursor: cursor(),
+            head: Head::default(),
         }
     }
     fn notice() -> Notice {
@@ -287,15 +321,6 @@ mod authority_events {
             run: Some(3),
             busy: false,
             warming: crate::warming::Status::default(),
-            warming_usage: crate::usage::UsageTotal {
-                prompt: 200,
-                completion: 2,
-                cost_usd: 0.25,
-                priced: true,
-                unpriced: true,
-                ..crate::usage::UsageTotal::default()
-            },
-            warm_requests: 2,
             failure: Some(Failed::of(&failure)),
             warnings: vec![notice()],
             queued: vec![receipt(true)],
@@ -454,6 +479,7 @@ mod authority_events {
             "seen": 40,
             "busy": true,
             "cursor": {"log": 40, "live": 3},
+            "head": serde_json::to_value(Head::default()).unwrap(),
         });
         let flat = serde_json::to_value(AuthorityEvent::Snapshot(snapshot())).unwrap();
         assert_eq!(flat["type"], json!("snapshot"));
@@ -472,8 +498,12 @@ mod authority_events {
             busy: false,
             ..snapshot()
         };
+        let mut value = serde_json::to_value(AuthorityEvent::Snapshot(idle)).unwrap();
+        let head = value.as_object_mut().unwrap().remove("head").unwrap();
+        assert_eq!(head["end"], json!(0));
+        assert_eq!(head["tail"], json!([]));
         assert_eq!(
-            serde_json::to_value(AuthorityEvent::Snapshot(idle)).unwrap(),
+            value,
             json!({
                 "type": "snapshot",
                 "incarnation": "incarnation-7",
@@ -498,9 +528,8 @@ mod authority_events {
         );
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["warming"]["state"], json!("inactive"));
-        assert_eq!(value["warming_usage"]["prompt"], json!(200));
-        assert_eq!(value["warming_usage"]["cost_usd"], json!(0.25));
-        assert_eq!(value["warm_requests"], json!(2));
+        // Spending is the snapshot head's and the records', never a status's.
+        assert!(value.get("warming_usage").is_none());
         assert_eq!(value["failure"]["error"], json!("RemoteTurnFailed"));
         assert_eq!(value["failure"]["done"]["detail"], json!("boom"));
         assert_eq!(value["warnings"][0]["level"], json!("warning"));

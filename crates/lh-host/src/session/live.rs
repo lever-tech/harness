@@ -5,33 +5,47 @@
 //! daemon is never read as this run's.
 //!
 //! Every line carries `at`, the log length when it was written, so a reader
-//! orders these lines and the log's records as one stream. Nothing here is
-//! fsynced and nothing here is the record: a line that fails to land costs a
-//! display, never a turn.
+//! orders these lines and the log's records as one stream. The file only
+//! grows: a reply the turn drops is a `dropping` line, never a rewrite, so a
+//! reader never reads a line twice or misses one. Streamed text is coalesced
+//! into one line per [`COALESCE`], and each model step streams at most
+//! [`STEP_BYTES`] of it. Nothing here is fsynced and nothing here is the
+//! record: a line that fails to land costs a display, never a turn.
+use crate::clock::Clock;
 use crate::file::{self, Directory, Open};
 use lh_core::error::{Error, Result};
 use lh_core::json;
+use lh_core::live::{Chunk, Kind, Level, Phase};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom, Write},
-    time::SystemTime,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::JoinHandle,
+    time::{Duration, Instant, SystemTime},
 };
 
-/// Past this many bytes, or `LIVE_LINES` lines, the file takes no more
-/// streamed text: a long reply shows short instead of leaving a reader behind.
-pub const LIVE_BYTES: u64 = 8 * 1024 * 1024;
-pub const LIVE_LINES: usize = 8_192;
+/// Streamed text waits this long for more before it is written, so a reply
+/// of many small chunks is one line per window, not one per token.
+pub const COALESCE: Duration = Duration::from_millis(30);
+/// The streamed text one model step writes; past it the step's text stops
+/// and one note says so. The next step starts again.
+pub const STEP_BYTES: usize = 8 * 1024 * 1024;
+/// Coalesced text past this many bytes is written at once.
+const PENDING_BYTES: usize = 64 * 1024;
 /// One line is a streamed chunk, far smaller than a log record.
 const LINE: usize = 1024 * 1024;
 /// The lines one read returns, so a reader that fell behind stays responsive.
-const BATCH: usize = 256;
+pub const BATCH: usize = 256;
 /// How far back a sweep looks for a file's last whole line.
 const TAIL: u64 = 4 * 1024;
 /// How many finished files a session keeps.
 const KEPT: usize = 4;
-
-use lh_core::live::{Kind, Level};
+/// What the writer tells after each line it writes: the views of the run
+/// read the file then.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+/// What a step whose text passed [`STEP_BYTES`] says, once.
+pub const CAPPED: &str = "the reply is too long to show while it is written";
 
 /// One line of a live file: its payload and where it belongs in the stream.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,129 +60,235 @@ pub struct Line {
     pub kind: Kind,
 }
 
-/// Writes one run's live file. Held by the turn's sink for as long as it runs.
+/// Writes one run's live file. Held by the turn's sink for as long as it
+/// runs; a thread of its own writes coalesced text whose window passed.
 pub struct Live {
-    file: File,
     name: String,
+    shared: Arc<Shared>,
+    flusher: Option<JoinHandle<()>>,
+}
+struct Shared {
+    writer: Mutex<Writer>,
+    due: Condvar,
+}
+struct Writer {
+    file: File,
     run: u64,
     turn: u64,
     bytes: u64,
-    lines: usize,
-    /// The `at` of the last line written, so `at` never goes backwards.
+    /// The `at` of the next line, so `at` never goes backwards.
     at: u64,
+    /// Told after each line lands.
+    wake: Option<Wake>,
+    /// Streamed text not written yet, and when it must be.
+    pending: Option<(Chunk, String, Option<u64>, Instant)>,
+    /// The text this model step streamed, and whether it passed the cap.
+    step: usize,
     capped: bool,
     broken: bool,
+    closed: bool,
 }
 impl Live {
     /// Creates this run's file, cutting any older file of that name: run
     /// numbers restart per process, so the name can be one an earlier daemon
     /// used.
-    pub fn create(dir: &Directory, incarnation: &str, run: u64) -> Result<Self> {
+    pub fn create(
+        dir: &Directory,
+        incarnation: &str,
+        run: u64,
+        wake: Option<Wake>,
+    ) -> Result<Self> {
         let name = lh_core::live::file_name(incarnation, run);
         let file = dir.file(&name, Open::Either)?;
         file.set_len(0)?;
         crate::file::sync(&file)?;
+        let shared = Arc::new(Shared {
+            writer: Mutex::new(Writer {
+                file,
+                run,
+                turn: 0,
+                bytes: 0,
+                at: 0,
+                wake,
+                pending: None,
+                step: 0,
+                capped: false,
+                broken: false,
+                closed: false,
+            }),
+            due: Condvar::new(),
+        });
+        let flushing = Arc::clone(&shared);
+        let flusher = std::thread::Builder::new()
+            .name("live-flush".into())
+            .spawn(move || flushing.flush_when_due())?;
         Ok(Self {
-            file,
             name,
-            run,
-            turn: 0,
-            bytes: 0,
-            lines: 0,
-            at: 0,
-            capped: false,
-            broken: false,
+            shared,
+            flusher: Some(flusher),
         })
+    }
+    fn writer(&self) -> MutexGuard<'_, Writer> {
+        self.shared.writer()
     }
     /// Names the turn these lines belong to: the index of its `started`
     /// record, which a turn writes before it says anything else.
     pub fn turn(&mut self, turn: u64) {
-        self.turn = turn;
+        self.writer().turn = turn;
     }
     /// The name a reader opens in the session directory.
     pub fn name(&self) -> &str {
         &self.name
     }
-    /// The bytes written so far.
+    /// The bytes written so far, coalesced text included.
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        let mut writer = self.writer();
+        writer.flush();
+        writer.bytes
     }
-    /// The log length the last line was written at.
+    /// The log length the next line is written at.
     pub fn at(&self) -> u64 {
-        self.at
+        self.writer().at
     }
     /// Sets the log length the lines from here carry: the length when they
     /// are written. A turn sets it after every record it appends, so a line
-    /// never claims to stand before a record the log already holds.
+    /// never claims to stand before a record the log already holds; text
+    /// streamed before the record is written first, at the length before it.
     pub fn mark(&mut self, at: u64) {
-        self.at = self.at.max(at);
+        let mut writer = self.writer();
+        writer.flush();
+        writer.at = writer.at.max(at);
     }
-    /// Removes every streamed text line and keeps the rest, in order. A reply
-    /// the turn did not keep is not the log's, so this file does not keep it
-    /// either: what a reader already saw is not what it may still read. An
-    /// approval or a note written after the text stays where it was.
-    pub fn discard_text(&mut self) {
-        if self.broken || self.bytes == 0 {
-            return;
-        }
-        let (mut kept, mut bytes, mut lines) = (Vec::new(), 0u64, 0usize);
-        let read = (|| -> Result<()> {
-            self.file.seek(SeekFrom::Start(0))?;
-            let mut reader = BufReader::new((&self.file).take(self.bytes));
-            loop {
-                let line = file::line(&mut reader, LINE + 1)?;
-                if line.last() != Some(&b'\n') {
-                    return Ok(());
-                }
-                if json::parse::<Line>(&line)?.kind.is_delta() {
-                    continue;
-                }
-                bytes += line.len() as u64;
-                lines += 1;
-                kept.extend_from_slice(&line);
-            }
-        })();
-        if read.is_err()
-            || self.file.set_len(0).is_err()
-            || self.file.seek(SeekFrom::Start(0)).is_err()
-            || self.file.write_all(&kept).is_err()
-        {
-            self.broken = true;
-            return;
-        }
-        self.bytes = bytes;
-        self.lines = lines;
-    }
-    /// Writes one line at the marked length. Past the cap streamed text
-    /// stops and one note says why; every other line still lands, so the
-    /// turn still closes here.
+    /// Writes one line at the marked length. Streamed text waits up to
+    /// [`COALESCE`] for more of its kind; any other line writes it first. A
+    /// request starts a model step, and its text cap again.
     pub fn append(&mut self, kind: Kind) {
+        let mut writer = self.writer();
+        if writer.broken {
+            return;
+        }
+        let Kind::Delta {
+            kind: chunk,
+            content,
+            elapsed_ms,
+        } = kind
+        else {
+            writer.flush();
+            if matches!(
+                kind,
+                Kind::State {
+                    name: Phase::Requested
+                }
+            ) {
+                writer.step = 0;
+                writer.capped = false;
+            }
+            writer.write(kind);
+            return;
+        };
+        if writer.capped {
+            return;
+        }
+        writer.step = writer.step.saturating_add(content.len());
+        if writer.step > STEP_BYTES {
+            writer.flush();
+            writer.capped = true;
+            writer.write(Kind::Note {
+                content: CAPPED.into(),
+                level: Level::Warning,
+            });
+            return;
+        }
+        match &mut writer.pending {
+            Some((pending, text, elapsed, _)) if *pending == chunk => {
+                text.push_str(&content);
+                if elapsed_ms.is_some() {
+                    *elapsed = elapsed_ms;
+                }
+            }
+            _ => {
+                writer.flush();
+                writer.pending = Some((
+                    chunk,
+                    content,
+                    elapsed_ms,
+                    Clock::default().now() + COALESCE,
+                ));
+                self.shared.due.notify_one();
+            }
+        }
+        if writer
+            .pending
+            .as_ref()
+            .is_some_and(|(_, text, ..)| text.len() >= PENDING_BYTES)
+        {
+            writer.flush();
+        }
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        {
+            let mut writer = self.writer();
+            writer.flush();
+            writer.closed = true;
+        }
+        self.shared.due.notify_one();
+        if let Some(flusher) = self.flusher.take() {
+            let _ = flusher.join();
+        }
+    }
+}
+impl Shared {
+    fn writer(&self) -> MutexGuard<'_, Writer> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+    /// Writes coalesced text once its window passed, until the turn lets go.
+    fn flush_when_due(&self) {
+        let mut writer = self.writer();
+        while !writer.closed {
+            let due = writer.pending.as_ref().map(|(.., due)| *due);
+            writer = match due {
+                None => self
+                    .due
+                    .wait(writer)
+                    .unwrap_or_else(|error| error.into_inner()),
+                Some(due) => match due.checked_duration_since(Clock::default().now()) {
+                    None => {
+                        writer.flush();
+                        writer
+                    }
+                    Some(wait) => {
+                        (self.due.wait_timeout(writer, wait))
+                            .unwrap_or_else(|error| error.into_inner())
+                            .0
+                    }
+                },
+            };
+        }
+    }
+}
+impl Writer {
+    /// Writes the coalesced text, if any.
+    fn flush(&mut self) {
+        if let Some((kind, content, elapsed_ms, _)) = self.pending.take() {
+            self.write(Kind::Delta {
+                kind,
+                content,
+                elapsed_ms,
+            });
+        }
+    }
+    fn write(&mut self, kind: Kind) {
         if self.broken {
             return;
         }
-        let at = self.at;
-        if self.bytes < LIVE_BYTES && self.lines < LIVE_LINES {
-            self.write(kind, at);
-        } else if kind.is_delta() {
-            if !self.capped {
-                self.capped = true;
-                self.write(
-                    Kind::Note {
-                        content: "the reply is too long to show while it is written".into(),
-                        level: Level::Warning,
-                    },
-                    at,
-                );
-            }
-        } else {
-            self.write(kind, at);
-        }
-    }
-    fn write(&mut self, kind: Kind, at: u64) {
         let line = Line {
             run: self.run,
             turn: self.turn,
-            at,
+            at: self.at,
             kind,
         };
         let mut bytes = match json::encode(&line, LINE) {
@@ -177,21 +297,29 @@ impl Live {
             Err(_) => return,
         };
         bytes.push(b'\n');
+        let text = line.kind.is_delta();
         if self.file.write_all(&bytes).is_err() {
-            // A file that cannot grow keeps what matters: streamed text is
-            // what made it large, and a reader already has it. Dropping the
-            // text frees the room the next line needs.
-            self.discard_text();
-            if self.broken || self.file.write_all(&bytes).is_err() {
-                self.broken = true;
-                let _ = self.file.set_len(self.bytes);
-                let _ = self.file.seek(SeekFrom::Start(self.bytes));
-                return;
+            // A line half written would be read as the next one's start: the
+            // file goes back to its last whole line. Streamed text is what
+            // made it large, so the step's text stops there, as at the cap,
+            // and the smaller lines that close the turn still land; a file
+            // that takes no line at all stops.
+            let whole = self.file.set_len(self.bytes).is_ok()
+                && self.file.seek(SeekFrom::Start(self.bytes)).is_ok();
+            self.broken = !whole || !text || self.capped;
+            if !self.broken {
+                self.capped = true;
+                self.write(Kind::Note {
+                    content: CAPPED.into(),
+                    level: Level::Warning,
+                });
             }
+            return;
         }
         self.bytes += bytes.len() as u64;
-        self.lines += 1;
-        self.at = at;
+        if let Some(wake) = &self.wake {
+            wake();
+        }
     }
 }
 
@@ -208,32 +336,27 @@ impl Reader {
         };
         Ok(Some(Self { file, offset: 0 }))
     }
+    /// Goes on from `offset`, a line end an earlier reader of this file
+    /// took lines through.
+    pub fn skip(&mut self, offset: u64) {
+        self.offset = offset;
+    }
     /// The offset this reader has read to.
     pub fn offset(&self) -> u64 {
         self.offset
     }
-    /// The file was cut under this reader — the turn dropped the text it had
-    /// streamed. Go on from the file's new end rather than reading it again:
-    /// what was already shown stays shown.
-    pub fn resync(&mut self) -> Result<()> {
-        self.offset = self.file.metadata()?.len();
-        Ok(())
-    }
     /// The whole lines written since the last read, each with the offset it
-    /// ends at, at most `BATCH` of them. A line still being written waits for
-    /// the next read. A file the turn wrote again — it dropped the text it had
-    /// streamed — starts at zero with the lines it kept, so a reader that
-    /// finds it shorter, or a line that does not start at zero, reads it
-    /// whole from there: what it already read no longer exists.
-    pub fn read(&mut self) -> Result<Option<Vec<(u64, Line)>>> {
+    /// ends at, at most [`BATCH`] of them. A line still being written waits
+    /// for the next read. The file only grows, so what was read stays read.
+    pub fn read(&mut self) -> Result<Vec<(u64, Line)>> {
         let len = self.file.metadata()?.len();
         if len < self.offset {
-            self.offset = 0;
+            return Err(Error::new("SessionChanged"));
         }
         self.file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new((&self.file).take(len - self.offset));
-        let (mut lines, mut offset) = (Vec::new(), self.offset);
-        loop {
+        let mut lines = Vec::new();
+        while lines.len() < BATCH {
             let line = file::line(&mut reader, LINE + 1)?;
             if line.len() > LINE {
                 return Err(Error::new("RecordLimit"));
@@ -241,26 +364,12 @@ impl Reader {
             if line.last() != Some(&b'\n') {
                 break;
             }
-            let start = offset;
-            offset += line.len() as u64;
-            match json::parse(&line) {
-                Ok(parsed) => lines.push((offset, parsed)),
-                // Read from the middle of a line the file no longer holds.
-                Err(_) if start > 0 => {
-                    self.offset = 0;
-                    return self.read();
-                }
-                Err(error) => return Err(error),
-            }
-            if lines.len() == BATCH {
-                break;
-            }
+            self.offset += line.len() as u64;
+            lines.push((self.offset, json::parse(&line)?));
         }
-        self.offset = offset;
-        Ok(Some(lines))
+        Ok(lines)
     }
 }
-
 /// Deletes the live files no turn will finish: every one whose last whole
 /// line is not `turn_end`, and every finished one but the newest `KEPT`.
 ///
@@ -313,7 +422,7 @@ fn ended(dir: &Directory, name: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_core::live::{Chunk, Disposition, Phase};
+    use lh_core::live::Disposition;
     use lh_core::record::Failure;
     use lh_testkit::{TempDir, tempdir};
 
@@ -339,45 +448,53 @@ mod tests {
     fn lines(dir: &Directory, name: &str) -> Vec<Line> {
         let mut reader = Reader::open(dir, name).unwrap().unwrap();
         let mut all = Vec::new();
-        while let Some(batch) = reader.read().unwrap() {
+        loop {
+            let batch = reader.read().unwrap();
             if batch.is_empty() {
-                break;
+                return all;
             }
             all.extend(batch.into_iter().map(|(_, line)| line));
         }
-        all
+    }
+    fn text(lines: &[Line]) -> Vec<&str> {
+        (lines.iter())
+            .filter_map(|line| match &line.kind {
+                Kind::Delta { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
     fn a_line_still_being_written_is_not_returned() {
         let (_tmp, dir) = open();
-        let mut live = Live::create(&dir, "a1", 1).unwrap();
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
         live.append(delta("one"));
+        let written = live.bytes();
         let name = live.name().to_owned();
         let mut reader = Reader::open(&dir, &name).unwrap().unwrap();
-        assert_eq!(reader.read().unwrap().unwrap().len(), 1);
+        assert_eq!(reader.read().unwrap().len(), 1);
         // A daemon killed mid-write leaves a line without its newline.
         let mut file = dir.file(&name, Open::Write).unwrap();
         file.seek(SeekFrom::End(0)).unwrap();
         file.write_all(b"{\"run\":1,\"turn\":0,\"at\":0,\"type\":")
             .unwrap();
-        assert!(reader.read().unwrap().unwrap().is_empty());
-        assert_eq!(reader.offset(), live.bytes());
-        // The rest of the line still arrives, and the reader takes it.
-        live.append(delta("two"));
-        assert_eq!(lines(&dir, &name).len(), 2);
+        assert!(reader.read().unwrap().is_empty());
+        assert_eq!(reader.offset(), written);
     }
 
     #[test]
     fn a_second_create_cuts_the_file_and_two_runs_never_share_one() {
         let (_tmp, dir) = open();
-        let mut first = Live::create(&dir, "a1", 1).unwrap();
+        let mut first = Live::create(&dir, "a1", 1, None).unwrap();
         first.turn(7);
         first.append(delta("gone"));
-        let mut second = Live::create(&dir, "a1", 2).unwrap();
+        first.bytes();
+        let mut second = Live::create(&dir, "a1", 2, None).unwrap();
         second.turn(7);
         second.mark(5);
         second.append(delta("kept"));
+        second.bytes();
         assert_ne!(first.name(), second.name());
         let kept = lines(&dir, second.name());
         assert_eq!(kept.len(), 1, "an older file of the same name is cut");
@@ -385,85 +502,131 @@ mod tests {
         assert_eq!((kept[0].run, kept[0].turn, kept[0].at), (2, 7, 5));
         // A restarted daemon reuses run numbers: the name is what tells them
         // apart, and it carries the daemon.
-        let mut third = Live::create(&dir, "b2", 1).unwrap();
+        let mut third = Live::create(&dir, "b2", 1, None).unwrap();
         third.mark(9);
         third.append(delta("next"));
+        third.bytes();
         assert_eq!(lines(&dir, second.name()).len(), 1);
         assert_eq!(lines(&dir, third.name()).len(), 1);
     }
 
     #[test]
-    fn at_never_goes_backwards() {
+    fn at_never_goes_backwards_and_text_lands_before_the_record_after_it() {
         let (_tmp, dir) = open();
-        let mut live = Live::create(&dir, "a1", 1).unwrap();
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
         live.mark(40);
         live.append(delta("one"));
+        // A record appended after the text: the text keeps the length it
+        // was streamed at, so a reader shows it before the record.
+        live.mark(50);
+        live.append(delta("two"));
         // A length read before a write cannot reorder the file.
         live.mark(12);
-        live.append(delta("two"));
-        assert_eq!(live.at(), 40);
-        assert_eq!(lines(&dir, live.name())[1].at, 40);
+        assert_eq!(live.at(), 50);
+        let read = lines(&dir, live.name());
+        assert_eq!((read.len(), read[0].at, read[1].at), (2, 40, 50));
     }
 
     #[test]
-    fn a_capped_file_stops_text_says_so_once_and_still_closes() {
+    fn many_small_chunks_coalesce_into_one_line_per_window_without_a_cap_note() {
         let (_tmp, dir) = open();
-        let mut live = Live::create(&dir, "a1", 1).unwrap();
-        for _ in 0..LIVE_LINES {
-            live.append(delta("x"));
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
+        let began = Instant::now();
+        for _ in 0..20_000 {
+            live.append(delta("t"));
+        }
+        live.append(end(1));
+        let elapsed = began.elapsed();
+        let read = lines(&dir, live.name());
+        let text = text(&read);
+        let windows = (elapsed.as_millis() / COALESCE.as_millis()) as usize;
+        assert!(
+            text.len() <= windows + 2,
+            "{} lines in {elapsed:?}: at most one per window",
+            text.len()
+        );
+        assert_eq!(text.concat().len(), 20_000, "no chunk is lost");
+        assert!(
+            !read
+                .iter()
+                .any(|line| matches!(line.kind, Kind::Note { .. })),
+            "coalesced text is far from any cap"
+        );
+        assert!(read.last().unwrap().kind.ends());
+    }
+
+    #[test]
+    fn text_that_waits_is_written_when_its_window_passes() {
+        let (_tmp, dir) = open();
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
+        live.append(delta("alone"));
+        // Nothing else is appended: the writer's own thread lands it.
+        assert!(lh_testkit::until(
+            || text(&lines(&dir, live.name())) == ["alone"]
+        ));
+    }
+
+    #[test]
+    fn a_step_past_its_text_cap_stops_says_so_once_and_the_next_step_streams_again() {
+        let (_tmp, dir) = open();
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
+        let chunk = "x".repeat(PENDING_BYTES);
+        for _ in 0..STEP_BYTES / PENDING_BYTES {
+            live.append(delta(&chunk));
         }
         live.append(delta("dropped"));
         live.append(delta("dropped too"));
+        live.append(Kind::State {
+            name: Phase::Requested,
+        });
+        live.append(delta("next step"));
         live.mark(4);
         live.append(end(3));
-        let lines = lines(&dir, live.name());
-        assert_eq!(lines.len(), LIVE_LINES + 2);
-        let notes: Vec<_> = (lines.iter())
+        let read = lines(&dir, live.name());
+        let notes: Vec<_> = (read.iter())
             .filter_map(|line| match &line.kind {
                 Kind::Note { content, level } => Some((content.as_str(), *level)),
                 _ => None,
             })
             .collect();
-        assert_eq!(notes.len(), 1, "one note, not one per dropped chunk");
-        assert_eq!(notes[0].1, Level::Warning);
-        assert!(notes[0].0.contains("too long"));
-        let last = lines.last().unwrap();
+        assert_eq!(notes, [(CAPPED, Level::Warning)], "one note per step");
+        let text = text(&read);
+        assert!(!text.iter().any(|text| text.contains("dropped")));
+        assert_eq!(text.last(), Some(&"next step"), "the cap is per step");
+        let last = read.last().unwrap();
         assert!(last.kind.ends(), "the turn still closes here");
         assert_eq!(last.at, 4);
-        // Without text the file is small: the cap costs a reply, not a reader.
-        assert!(live.bytes() < LIVE_BYTES);
     }
 
     #[test]
-    fn a_dropped_reply_leaves_no_text_behind_and_keeps_what_came_after() {
+    fn a_dropped_reply_is_a_line_and_nothing_written_is_rewritten() {
         let (_tmp, dir) = open();
-        let mut live = Live::create(&dir, "a1", 1).unwrap();
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
         live.append(Kind::State {
             name: Phase::Requested,
         });
         live.append(delta("gone"));
-        live.append(Kind::Resolved { id: 7 });
-        live.append(delta("also gone"));
         let streamed = live.bytes();
-        live.discard_text();
-        assert!(live.bytes() < streamed);
+        let mut reader = Reader::open(&dir, live.name()).unwrap().unwrap();
+        assert_eq!(reader.read().unwrap().len(), 2);
+        live.append(Kind::State {
+            name: Phase::Dropping,
+        });
         live.append(delta("kept"));
-        let read = lines(&dir, live.name());
-        let kinds: Vec<_> = (read.iter()).map(|line| &line.kind).collect();
-        assert_eq!(kinds.len(), 3);
-        assert!(matches!(kinds[0], Kind::State { .. }));
-        assert!(matches!(kinds[1], Kind::Resolved { id: 7 }));
-        assert!(matches!(kinds[2], Kind::Delta { content, .. } if content == "kept"));
-        // Nothing streamed, nothing to drop.
-        live.discard_text();
-        assert!(matches!(lines(&dir, live.name()).as_slice(),
-            [_, _] if true));
+        assert!(live.bytes() > streamed, "the file only grows");
+        let after: Vec<_> = (reader.read().unwrap().into_iter())
+            .map(|(_, line)| line.kind)
+            .collect();
+        assert!(matches!(
+            after.as_slice(),
+            [Kind::State { name: Phase::Dropping }, Kind::Delta { content, .. }] if content == "kept"
+        ));
     }
 
     #[test]
     fn a_compaction_line_carries_the_numbers_the_state_line_cannot() {
         let (_tmp, dir) = open();
-        let mut live = Live::create(&dir, "a1", 1).unwrap();
+        let mut live = Live::create(&dir, "a1", 1, None).unwrap();
         live.append(Kind::Compacted {
             removed: 3,
             failure: Failure::default(),
@@ -491,15 +654,16 @@ mod tests {
     fn a_sweep_keeps_finished_files_and_drops_the_rest() {
         let (_tmp, dir) = open();
         for run in 1..=5 {
-            let mut live = Live::create(&dir, "a1", run).unwrap();
+            let mut live = Live::create(&dir, "a1", run, None).unwrap();
             live.append(delta("x"));
             live.mark(2);
             live.append(end(1));
         }
         // A turn that died, and a file cut before its turn ended.
-        let mut dead = Live::create(&dir, "c3", 9).unwrap();
+        let mut dead = Live::create(&dir, "c3", 9, None).unwrap();
         dead.append(delta("half"));
-        let torn = Live::create(&dir, "c3", 10).unwrap();
+        dead.bytes();
+        let torn = Live::create(&dir, "c3", 10, None).unwrap();
         dir.file(torn.name(), Open::Write)
             .unwrap()
             .write_all(b"{\"run\":10")

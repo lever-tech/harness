@@ -611,6 +611,7 @@ fn phase(
         origin: None,
         spawn: host.spawn(),
         warming: None,
+        wake: None,
         emit: &mut emit,
         approve: None,
         servers: &servers,

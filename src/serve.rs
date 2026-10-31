@@ -531,6 +531,9 @@ struct View {
     /// The log, as far as this server has read it: another view of the
     /// session's settings are taken from here.
     tail: Option<session::follow::Tail>,
+    /// The log folded once, through what `tail` read, with its bounded tail
+    /// kept: the head every client starts from, and `/cache`'s totals.
+    history: lh_core::history::History,
     /// The log could not be read. Noted once; listener ticks retry it.
     lost: bool,
     /// Attached lazily and released when idle without pinned HTTP requests
@@ -550,8 +553,6 @@ struct View {
     /// The streams a browser holds open on this view. An input whose origin
     /// is gone is only claimed while one is reading.
     streams: usize,
-    /// Messages the bounded replay leaves out of a fresh view.
-    skipped: usize,
     /// Runtime-owned until the client that received the frame acknowledges
     /// it; then the authority may forget the text.
     returned: BTreeMap<u64, Returned>,
@@ -568,6 +569,15 @@ struct View {
     failure: Option<Failure>,
     /// The run whose failure this server already reported to its own stderr.
     failed: Option<u64>,
+    /// The authority's last answer, which each client's follower reads by.
+    status: Option<lh_host::client::Status>,
+    /// The one watch that keeps this view current while streams read it.
+    watch: Option<Client>,
+    /// Bumped whenever this view changed: the streams wait on it.
+    changed: Arc<Changed>,
+    /// Admissions this view made: a watch answer that began before the
+    /// latest one is older than what the view holds, and is not applied.
+    admissions: u64,
     clock: Clock,
 }
 impl View {
@@ -593,6 +603,7 @@ impl View {
             // UI follows one it just made: the guard stays on.
             seen: Some(0),
             tail: None,
+            history: lh_core::history::History::default(),
             lost: false,
             client: None,
             pending: BTreeMap::new(),
@@ -600,7 +611,6 @@ impl View {
             notes: Vec::new(),
             said: 0,
             streams: 0,
-            skipped: 0,
             returned: BTreeMap::new(),
             queued: Vec::new(),
             run: None,
@@ -609,12 +619,15 @@ impl View {
             log_failed: false,
             failure: None,
             failed: None,
+            status: None,
+            watch: None,
+            changed: Arc::default(),
+            admissions: 0,
             clock,
         };
         match session {
             Some(path) if path.exists() => {
                 let (history, tail) = session::follow(path, &cancel::CANCELLED)?;
-                let records: Vec<Record> = history.tail.iter().cloned().collect();
                 server.name = server
                     .name
                     .or_else(|| history.settings.as_ref()?.name.clone());
@@ -626,10 +639,7 @@ impl View {
                 server.seen = Some(tail.bytes());
                 server.tail = Some(tail);
                 server.path = path.to_owned();
-                // A client that reads the session again from its start is
-                // told what the bounded replay leaves out.
-                server.skipped = history.skipped;
-                drop(records);
+                server.history = history;
             }
             Some(path) => {
                 server.tail = Some(session::follow::Tail::new(path, 0));
@@ -645,6 +655,8 @@ impl View {
     fn detach(&mut self) {
         // Drop without ACK: the runtime re-orphans anything not delivered.
         self.client = None;
+        self.status = None;
+        self.unwatch();
         self.returned.clear();
         self.queued.clear();
     }
@@ -707,9 +719,6 @@ impl View {
     /// goes on from there.
     fn wrote(&mut self, range: std::ops::Range<u64>) {
         self.seen = Some(range.end);
-        if let Some(tail) = &mut self.tail {
-            tail.wrote(range);
-        }
         // The runtime did not make this change: every view of the session
         // is told.
         if let Some(client) = &self.client {
@@ -728,8 +737,8 @@ impl View {
         let Some(tail) = &mut self.tail else {
             return;
         };
-        let settings = match tail.read() {
-            Ok(Some(appended)) => appended.settings,
+        let appended = match tail.read() {
+            Ok(Some(appended)) => appended,
             // The log no longer goes on from what this server read, or it
             // began again: read it whole for the settings. Each client
             // notices the rewrite itself and reads the session again from
@@ -737,7 +746,13 @@ impl View {
             Ok(None) | Err(_) => return self.reread(),
         };
         self.lost = false;
-        if let Some(settings) = settings {
+        // The head goes on with every record, in the log's order.
+        for (_, record) in appended.records {
+            if self.history.apply(record).is_err() {
+                return self.reread();
+            }
+        }
+        if let Some(settings) = appended.settings {
             self.take_settings(settings);
         }
     }
@@ -758,9 +773,10 @@ impl View {
         if self.seen.is_some_and(|seen| seen > tail.bytes()) {
             self.seen = Some(0);
         }
-        self.skipped = history.skipped;
         self.tail = Some(tail);
-        if let Some(settings) = history.settings {
+        let settings = history.settings.clone();
+        self.history = history;
+        if let Some(settings) = settings {
             self.take_settings(settings);
         }
     }
@@ -837,8 +853,7 @@ impl View {
                 name: None,
             })?
             .receipt;
-        self.run = Some(receipt.run);
-        self.busy = true;
+        self.admitted(&receipt);
         if receipt.queued {
             let first = text.lines().next().unwrap_or("");
             self.note(&format!("queued: {first}"));
@@ -878,9 +893,20 @@ impl View {
                 name: None,
             })?
             .receipt;
-        self.run = Some(receipt.run);
-        self.busy = true;
+        self.admitted(&receipt);
         Ok(())
+    }
+    /// An admission was accepted: what the authority holds now, which every
+    /// client's follower reads by, replaces what it held before.
+    /// A run that already ended stays this view's target until the watch,
+    /// which asks again at once, says so.
+    fn admitted(&mut self, receipt: &Receipt) {
+        self.admissions += 1;
+        self.applied();
+        if self.run.is_none() {
+            self.run = Some(receipt.run);
+            self.busy = true;
+        }
     }
     /// Ask the common authority without retaining an execution owner. Its
     /// callbacks never wait on HTTP clients; SSE keeps this view's replay.
@@ -894,7 +920,10 @@ impl View {
     /// Take what the authority answered, or that it went away.
     fn apply(&mut self, status: Result<lh_host::client::Status>) {
         let status = match status {
-            Ok(status) => status,
+            Ok(status) => {
+                self.status = Some(status.clone());
+                status
+            }
             Err(_) => {
                 self.note("RuntimeDisconnected; accepted work may still be running");
                 self.pending.clear();
@@ -1091,16 +1120,13 @@ impl View {
     }
 }
 /// `/cache`: the same status, economics and accounting the terminal shows.
+/// The totals are the view's own fold of the whole log, kept current.
 fn cache(serve: &mut View, _: Option<String>) -> Result<bool> {
-    let history = match session::history(&serve.path, &cancel::CANCELLED) {
-        Ok(history) => history,
-        Err(error) if error.name() == Error::FILE_NOT_FOUND => lh_core::history::History::default(),
-        Err(error) => return Err(error),
-    };
+    serve.follow();
     serve.note(&lh_front::state::cache_diagnostic(
         &serve.warming,
-        &history.warming,
-        history.warm_requests,
+        &serve.history.warming,
+        serve.history.warm_requests,
         serve.clock.wall_ms(),
     ));
     Ok(false)
@@ -1646,16 +1672,14 @@ struct Piece {
 enum Body {
     /// The bounded state a client starts from. A fresh connection is told
     /// what it is attached to; a stale one is told to replace what it showed.
-    Start { reset: bool, snapshot: Snapshot },
+    Start {
+        reset: bool,
+        snapshot: Box<Snapshot>,
+    },
     /// One log record, at the log offset it ends at.
     Record { at: u64, record: Box<Record> },
     /// One live line of the run writing it, at the log offset it stands after.
-    Live {
-        incarnation: String,
-        run: u64,
-        at: u64,
-        kind: LiveLine,
-    },
+    Live { at: u64, kind: LiveLine },
     /// What `/name`, `/profile`, or `/effort` now say.
     Settings(Settings),
     /// A call waits for the user's answer.
@@ -1718,56 +1742,58 @@ impl Drop for Pinned {
     fn drop(&mut self) {
         let mut view = self.0.lock().unwrap_or_else(|error| error.into_inner());
         view.streams = view.streams.saturating_sub(1);
+        // No stream reads the view: nothing keeps it current but ticks.
+        if view.streams == 0 {
+            view.unwatch();
+        }
     }
 }
-/// The log's records through `end`, or to its end, each piece carrying the
-/// cursor that resumes after it. `None` when the log no longer goes on from
-/// what this client read.
-fn records(
-    tail: &mut session::follow::Tail,
-    end: Option<u64>,
-    cursor: &mut Cursor,
-    seen: &mut Option<u64>,
-    out: &mut Vec<Piece>,
-) -> Result<Option<Option<Settings>>> {
-    let appended = match end {
-        // The records before a line are the ones already read.
-        Some(end) if end <= tail.bytes() => return Ok(Some(None)),
-        Some(end) => tail.read_through(end)?,
-        None => tail.read()?,
-    };
-    let Some(appended) = appended else {
-        return Ok(None);
-    };
-    for (end, record) in appended.records {
-        cursor.log = end;
-        *seen = Some(seen.unwrap_or(0).max(end));
-        out.push(Piece {
-            resume: Some(cursor.clone()),
-            body: Body::Record {
-                at: end,
-                record: Box::new(record),
-            },
-        });
+/// A view's version, bumped as it changes: its streams wait on it.
+#[derive(Default)]
+struct Changed {
+    version: Mutex<u64>,
+    signal: std::sync::Condvar,
+}
+impl Changed {
+    fn version(&self) -> u64 {
+        *self.version.lock().unwrap_or_else(|e| e.into_inner())
     }
-    Ok(Some(appended.settings))
+    fn bump(&self) {
+        *self.version.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.signal.notify_all();
+    }
+    /// Wake every waiter without a change: one whose stream ended stops.
+    fn nudge(&self) {
+        let _version = self.version.lock().unwrap_or_else(|e| e.into_inner());
+        self.signal.notify_all();
+    }
+    /// Wait until the version passes `since`, `ended` is set, or `wait`
+    /// passes; true when it changed.
+    fn wait(&self, since: u64, ended: &AtomicBool, wait: std::time::Duration) -> bool {
+        let version = self.version.lock().unwrap_or_else(|e| e.into_inner());
+        let (version, _) = self
+            .signal
+            .wait_timeout_while(version, wait, |version| {
+                *version == since && !ended.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        *version != since
+    }
 }
 /// One browser connection's own reading of the session: its place in the log,
 /// its live file, and what it has already been told. Nothing here is shared,
 /// so two devices each continue from where each of them stopped.
 struct Reading {
     cursor: Cursor,
-    tail: Option<session::follow::Tail>,
-    live: Option<session::live::Reader>,
-    /// The live file this reader has open, which the next run replaces.
-    file: Option<String>,
+    /// The log and the live file of the run, read as one order.
+    follower: Option<session::follow::Follower>,
+    /// The last read left a chunk unread: the next one does not wait.
+    more: bool,
     questions: BTreeMap<(u64, u64), Question>,
     warned: u64,
     said: u64,
     returned: u64,
     control: Option<(String, Option<u64>)>,
-    /// The run whose live file this connection read to its end.
-    ended: Option<u64>,
     /// Inputs whose frame was built, and the one whose write is confirmed.
     ack: Option<u64>,
     done: Option<u64>,
@@ -1775,11 +1801,6 @@ struct Reading {
     /// session that has not begun keeps no log to read, so a fresh view is
     /// sent once, and not again at every look.
     started: bool,
-    /// Refresh totals cover the whole log through this boundary, independent
-    /// of the bounded transcript or the client's reconnect cursor.
-    accounted: Option<u64>,
-    warming_usage: lh_core::usage::UsageTotal,
-    warm_requests: usize,
     /// The last complete status sent, so idle policy changes are news too.
     status: Option<AuthorityEvent>,
     /// The session's facts as this connection was last told them: a change
@@ -1790,38 +1811,18 @@ impl Reading {
     fn new(cursor: Cursor) -> Self {
         Self {
             cursor,
-            tail: None,
-            live: None,
-            file: None,
+            follower: None,
+            more: false,
             questions: BTreeMap::new(),
             warned: 0,
             said: 0,
             returned: 0,
             control: None,
-            ended: None,
             ack: None,
             done: None,
             started: false,
-            accounted: None,
-            warming_usage: lh_core::usage::UsageTotal::default(),
-            warm_requests: 0,
             status: None,
             facts: None,
-        }
-    }
-    /// Add only records beyond the authoritative whole-log checkpoint. The
-    /// tail of a snapshot and a resumed interval can overlap that checkpoint.
-    fn account(&mut self, pieces: &[Piece]) {
-        for piece in pieces {
-            if let Body::Record { at, record } = &piece.body
-                && *at > self.accounted.unwrap_or(0)
-            {
-                if let Record::Warm(warm) = &**record {
-                    warm.count(&mut self.warming_usage);
-                    self.warm_requests = self.warm_requests.saturating_add(1);
-                }
-                self.accounted = Some(*at);
-            }
         }
     }
     /// The frames just built reached the client: the inputs they carried may
@@ -1873,22 +1874,8 @@ impl View {
     /// What one browser connection reads next, written in the authority's
     /// wire. A frame and a trace carry what no view may see.
     fn frames(&mut self, reading: &mut Reading) -> Result<Vec<Vec<u8>>> {
-        // A reconnect may begin after the warm records it already saw. Seed
-        // from the whole log, not from the interval after that cursor.
-        if reading.accounted.is_none() && reading.cursor.log > 0 {
-            match session::follow(&self.path, &cancel::CANCELLED) {
-                Ok((history, tail)) => {
-                    reading.warming_usage = history.warming;
-                    reading.warm_requests = history.warm_requests;
-                    reading.accounted = Some(tail.bytes());
-                }
-                Err(error) if error.name() == Error::FILE_NOT_FOUND => {}
-                Err(error) => return Err(error),
-            }
-        }
         let pieces = self.reading(reading)?;
-        reading.account(&pieces);
-        let status = self.status(reading);
+        let status = self.status();
         let mut out = self.encode(&pieces)?;
         // `encode` sends the facts right after a snapshot; between snapshots
         // they go out when they changed.
@@ -1921,23 +1908,27 @@ impl View {
                         Some(frame(
                             None,
                             &AuthorityEvent::Reset {
-                                snapshot: snapshot.clone(),
+                                snapshot: (**snapshot).clone(),
                             },
                         )?)
                     } else {
-                        Some(frame(None, &AuthorityEvent::Snapshot(snapshot.clone()))?)
+                        Some(frame(
+                            None,
+                            &AuthorityEvent::Snapshot((**snapshot).clone()),
+                        )?)
                     }
                 }
                 Body::Record { at, record } => match Recorded::from_record(record) {
                     Some(record) => Some(frame(id, &AuthorityEvent::Recorded { at: *at, record })?),
                     None => None,
                 },
-                Body::Live {
-                    incarnation,
-                    run,
-                    at,
-                    kind,
-                } => Some(frame(id, &live_event(incarnation, *run, *at, kind))?),
+                Body::Live { at, kind } => Some(frame(
+                    id,
+                    &AuthorityEvent::Live {
+                        at: *at,
+                        live: redact(kind),
+                    },
+                )?),
                 Body::Settings(settings) => Some(frame(
                     None,
                     &AuthorityEvent::Settings(RecordedSettings::from(settings)),
@@ -2015,13 +2006,11 @@ impl View {
         Ok(out)
     }
     /// What the authority holds right now, as one status.
-    fn status(&self, reading: &Reading) -> AuthorityEvent {
+    fn status(&self) -> AuthorityEvent {
         AuthorityEvent::Status {
             run: self.run,
             busy: self.busy,
             warming: self.warming.clone(),
-            warming_usage: reading.warming_usage.clone(),
-            warm_requests: reading.warm_requests,
             failure: self.failure.as_ref().map(Failed::of),
             warnings: (self.warnings.iter())
                 .map(|(seq, text)| crate::authority::Notice {
@@ -2064,18 +2053,22 @@ impl View {
                 },
             });
         }
-        if reading.cursor.incarnation.is_empty() || reading.cursor.log == 0 {
+        // A client told the session before it began reads it from its
+        // start, as a fresh one reads what follows the head.
+        if reading.cursor.incarnation.is_empty() || (reading.cursor.log == 0 && !reading.started) {
             out.extend(self.snapshot(reading, &incarnation, false)?);
-            // A client that joins mid-turn reads the session's tail and then
-            // the part of the reply the turn has not recorded yet.
-            out.extend(self.advance(reading, &incarnation)?);
-        } else {
+        } else if reading.cursor.incarnation != incarnation {
             // Another runtime wrote what this client read: the log is the
             // same file, but the live file of a run is not, so only that
             // part starts over.
             reading.cursor.incarnation = incarnation.clone();
-            out.extend(self.advance(reading, &incarnation)?);
+            reading.cursor.run = 0;
+            reading.cursor.live = 0;
+            reading.follower = None;
         }
+        // A client that joins mid-turn reads the session's tail and then
+        // the part of the reply the turn has not recorded yet.
+        out.extend(self.advance(reading, &incarnation)?);
         // The approvals this client has not been told about, then the ones
         // that went away: a browser shows a call and its resolution by id.
         let (resolved, added) = Question::replace(
@@ -2165,103 +2158,55 @@ impl View {
         }
         Ok(out)
     }
-    /// The records and the live lines this connection has not read. A log
-    /// that no longer goes on from what it read sends it back to the bounded
-    /// tail, and the frames before that point are dropped with it.
+    /// The next chunk of records and live lines this connection has not
+    /// read, in the one order its follower keeps. A log that no longer goes
+    /// on from what it read sends it back to the snapshot head.
     fn advance(&mut self, reading: &mut Reading, incarnation: &str) -> Result<Vec<Piece>> {
-        if reading.tail.is_none() {
-            reading.tail = Some(session::follow::Tail::new(&self.path, reading.cursor.log));
-        }
-        let mut tail = reading.tail.take().expect("a tail");
-        let mut out = Vec::new();
-        // The live file of the run the authority holds: what a turn reports
-        // while it runs, which the log only holds once it ends. Each line
-        // stands after the log its `at` names, so the two files read as one
-        // order.
-        let run = match (self.run, reading.file.is_some()) {
-            (Some(run), _) if reading.ended != Some(run) => Some(run),
-            // The run ended since the last read: what it wrote last is still
-            // its own, up to the line that closes it.
-            (None, true) => Some(reading.cursor.run),
-            _ => None,
+        reading.more = false;
+        let Some(status) = self.status.clone() else {
+            return Ok(Vec::new());
         };
-        if let Some(run) = run {
-            let name = lh_core::live::file_name(incarnation, run);
-            if reading.file.as_deref() != Some(name.as_str()) {
-                reading.file = Some(name.clone());
-                reading.live = None;
-                reading.cursor.run = run;
-                reading.cursor.live = 0;
-            }
-            if reading.live.is_none()
-                && let Some(dir) = file::missing(file::Directory::open(&self.path))?
-            {
-                reading.live = session::live::Reader::open(&dir, &name)?;
-            }
-            if let Some(mut live) = reading.live.take() {
-                for (offset, line) in live.read()?.unwrap_or_default() {
-                    match records(
-                        &mut tail,
-                        Some(line.at),
-                        &mut reading.cursor,
-                        &mut self.seen,
-                        &mut out,
-                    )? {
-                        Some(settings) => {
-                            if let Some(settings) = settings {
-                                self.took_settings(&mut out, settings);
-                            }
-                        }
-                        None => {
-                            reading.live = Some(live);
-                            return self.snapshot(reading, incarnation, true);
-                        }
-                    }
-                    reading.cursor.live = offset;
-                    if line.kind.ends() {
-                        // The turn closed this file: the next run opens one.
-                        reading.live = None;
-                        reading.file = None;
-                        reading.ended = Some(run);
-                    }
-                    if line.run != run || line.kind.ends() {
-                        continue;
-                    }
-                    out.push(Piece {
-                        resume: Some(reading.cursor.clone()),
-                        body: Body::Live {
-                            incarnation: incarnation.into(),
-                            run,
-                            at: line.at,
-                            kind: line.kind,
-                        },
-                    });
-                }
-                if reading.file.is_some() {
-                    reading.live = Some(live);
-                }
-            }
-        }
-        match records(
-            &mut tail,
-            None,
-            &mut reading.cursor,
-            &mut self.seen,
-            &mut out,
-        )? {
-            Some(settings) => {
-                reading.tail = Some(tail);
-                if let Some(settings) = settings {
-                    self.took_settings(&mut out, settings);
-                }
-            }
-            // The log no longer goes on from what this client read, or a
-            // session that has not begun: the reading starts over.
-            None if tail.bytes() == 0 && reading.cursor.log == 0 => {
-                reading.tail = Some(tail);
+        let cursor = &reading.cursor;
+        let follower = (reading.follower).get_or_insert_with(|| {
+            session::follow::Follower::new(&self.path, cursor.log).resume(cursor.run, cursor.live)
+        });
+        let Some(followed) = follower.read(incarnation, &status)? else {
+            // A session that has not begun has nothing to read yet.
+            if follower.bytes() == 0 && reading.cursor.log == 0 {
+                reading.follower = None;
                 return Ok(Vec::new());
             }
-            None => return self.snapshot(reading, incarnation, true),
+            // The log was rewritten: the head is folded again first.
+            self.reread();
+            return self.snapshot(reading, incarnation, true);
+        };
+        reading.more = followed.more;
+        let mut out = Vec::new();
+        for item in followed.items {
+            let piece = match item {
+                session::follow::Item::Record { end, record } => {
+                    reading.cursor.log = end;
+                    self.seen = Some(self.seen.unwrap_or(0).max(end));
+                    if let Record::Settings(settings) = &record {
+                        self.took_settings(&mut out, settings.clone());
+                    }
+                    Body::Record {
+                        at: end,
+                        record: Box::new(record),
+                    }
+                }
+                session::follow::Item::Live { offset, line } => {
+                    (reading.cursor.run, reading.cursor.live) = (line.run, offset);
+                    Body::Live {
+                        at: line.at,
+                        kind: line.kind,
+                    }
+                }
+            };
+            out.push(Piece {
+                resume: Some(reading.cursor.clone()),
+                body: piece,
+            });
         }
         Ok(out)
     }
@@ -2292,11 +2237,7 @@ impl View {
             incarnation: incarnation.into(),
             ..Cursor::default()
         };
-        reading.live = None;
-        reading.file = None;
-        reading.warming_usage = lh_core::usage::UsageTotal::default();
-        reading.warm_requests = 0;
-        reading.accounted = Some(0);
+        reading.follower = None;
         if reset {
             // What this connection was told is replaced with the session.
             reading.questions.clear();
@@ -2306,46 +2247,13 @@ impl View {
             reading.said = self.said;
             reading.warned = self.warnings.last().map_or(0, |(sequence, _)| *sequence);
         }
-        let (history, tail) = match session::follow(&self.path, &cancel::CANCELLED) {
-            Ok(read) => read,
-            Err(error) if error.name() == Error::FILE_NOT_FOUND => {
-                // A session that has not begun has nothing to show yet, but a
-                // client still learns once what it is attached to.
-                reading.tail = Some(session::follow::Tail::new(&self.path, 0));
-                return Ok(self.begins(reading, reset));
-            }
-            Err(error) => return Err(error),
-        };
-        let log = tail.bytes();
+        // The head is this view's own fold, brought up to date: no client
+        // reads the whole log again.
+        self.follow();
+        let log = self.tail.as_ref().map_or(0, session::follow::Tail::bytes);
         reading.cursor.log = log;
-        reading.tail = Some(session::follow::Tail::new(&self.path, log));
         self.seen = Some(self.seen.unwrap_or(0).max(log));
-        self.skipped = history.skipped;
-        reading.warming_usage = history.warming;
-        reading.warm_requests = history.warm_requests;
-        reading.accounted = Some(log);
-        let mut out = Vec::new();
-        out.extend(self.begins(reading, reset));
-        if self.skipped > 0 {
-            out.push(Piece {
-                resume: None,
-                body: Body::Notice {
-                    seq: 0,
-                    level: lh_core::Level::Detail,
-                    text: format!("{} earlier messages are not shown", self.skipped),
-                },
-            });
-        }
-        for record in history.tail {
-            out.push(Piece {
-                resume: None,
-                body: Body::Record {
-                    at: log,
-                    record: Box::new(record),
-                },
-            });
-        }
-        Ok(out)
+        Ok(self.begins(reading, reset))
     }
     /// Tell a client what it is attached to: the first time, and whenever
     /// what it showed is replaced. A session with no log to read is looked at
@@ -2366,7 +2274,7 @@ impl View {
                 resume: None,
                 body: Body::Start {
                     reset,
-                    snapshot: self.bounded(reading),
+                    snapshot: Box::new(self.bounded(reading)),
                 },
             },
             Piece {
@@ -2388,43 +2296,8 @@ impl View {
                 log: reading.cursor.log,
                 live: reading.cursor.live,
             },
+            head: lh_core::Head::of(&self.history, reading.cursor.log),
         }
-    }
-}
-/// One live line as the authority's wire carries it: the identity travels
-/// with a call, an answer, and a returned input, and reasoning text never
-/// does.
-fn live_event(incarnation: &str, run: u64, at: u64, kind: &LiveLine) -> AuthorityEvent {
-    match kind {
-        LiveLine::Approval {
-            id,
-            tool_call_id,
-            call,
-            why,
-            child,
-        } => AuthorityEvent::Approval {
-            incarnation: incarnation.into(),
-            run,
-            id: *id,
-            tool_call_id: tool_call_id.clone(),
-            call: call.clone(),
-            why: why.clone(),
-            child: child.clone(),
-        },
-        LiveLine::Resolved { id } => AuthorityEvent::Resolved {
-            incarnation: incarnation.into(),
-            run,
-            id: *id,
-        },
-        LiveLine::Returned { sequence, text } => AuthorityEvent::Returned {
-            incarnation: incarnation.into(),
-            sequence: *sequence,
-            text: text.clone(),
-        },
-        kind => AuthorityEvent::Live {
-            at,
-            live: redact(kind),
-        },
     }
 }
 /// `GET /view`: the authority's own events from the same place in the
@@ -2436,6 +2309,8 @@ fn view_stream(
 ) -> Result<()> {
     watch(serve, request, stream)
 }
+/// How long a stream waits with nothing to send before it says lh is there.
+const PING: std::time::Duration = std::time::Duration::from_secs(25);
 /// Read the session for one connection until it goes away. A client that
 /// reconnects itself sends the id of the last event it read; one that opens
 /// the stream afresh says where from, or nowhere.
@@ -2448,94 +2323,60 @@ fn watch(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream)
     // While the stream is open the view keeps its attachment: the listener
     // detaches only views nothing holds.
     let _pinned = Pinned::hold(serve);
+    let changed = serve
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .changed
+        .clone();
     // A browser sends nothing more on its stream, so input there means it
-    // went away: that closes the watch this stream waits on, its own.
-    let watcher = Watcher::default();
+    // went away: that ends this stream's wait, and only its own.
+    let ended = AtomicBool::new(false);
     let done = Wake::new()?;
     let fd = stream.as_raw_fd();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !watcher.ended.load(Ordering::Acquire) {
+            while !ended.load(Ordering::Acquire) {
                 if done.wait(Some(fd), None) {
-                    watcher.end();
+                    ended.store(true, Ordering::Release);
+                    changed.nudge();
                 }
             }
         });
-        let streamed = stream_view(serve, &watcher, &mut reading, stream);
-        watcher.end();
+        let streamed = stream_view(serve, &changed, &ended, &mut reading, stream);
+        ended.store(true, Ordering::Release);
         done.poke();
         streamed
     })
 }
-/// The watch one stream waits on, and whether the stream has ended.
-#[derive(Default)]
-struct Watcher {
-    client: Mutex<Option<Client>>,
-    ended: AtomicBool,
-}
-impl Watcher {
-    fn end(&self) {
-        self.ended.store(true, Ordering::Release);
-        if let Some(client) = &*self.client.lock().unwrap_or_else(|e| e.into_inner()) {
-            client.close_watch();
-        }
-    }
-    /// The watch for the view's `client`: the same one while the view keeps
-    /// it, a new one when it changed, none once the stream ended.
-    fn follow(&self, client: &Client) -> Option<(Client, bool)> {
-        let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = !slot.as_ref().is_some_and(|watching| watching.same(client));
-        if fresh {
-            if let Some(old) = slot.take() {
-                old.close_watch();
-            }
-            *slot = Some(client.watcher());
-        }
-        let watching = slot.clone()?;
-        drop(slot);
-        (!self.ended.load(Ordering::Acquire)).then_some((watching, fresh))
-    }
-}
-/// What one stream reads, written as the session changes, until it closes.
+/// What one stream reads, written as the view changes, until it closes.
 fn stream_view(
     serve: &Arc<Mutex<View>>,
-    watcher: &Watcher,
+    changed: &Changed,
+    ended: &AtomicBool,
     reading: &mut Reading,
     stream: &mut Stream,
 ) -> Result<()> {
-    // The session's version this stream has read through, on the view it
-    // read it from.
-    let mut since = 0;
     let mut open = false;
     while cancel::check(&cancel::CANCELLED).is_ok() {
         // A client that went away holds no connection and has seen nothing
         // of what comes next.
-        if watcher.ended.load(Ordering::Acquire) || http::gone(stream) {
+        if ended.load(Ordering::Acquire) || http::gone(stream) {
             break;
         }
-        let client = {
+        let since = changed.version();
+        {
             let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
             view.connected()?;
-            (view.client.clone()).ok_or(Error::new(Error::RUNTIME_DISCONNECTED))?
-        };
-        let Some((client, fresh)) = watcher.follow(&client) else {
-            break;
-        };
-        // A new watch joins, and is answered at once, before the client
-        // hears the stream is open: what it does next reaches this watch.
-        if fresh {
-            since = 0;
-            let answer = client.watch(since, true);
-            if watcher.ended.load(Ordering::Acquire) {
-                break;
-            }
-            take(serve, answer, &mut since);
+            view.watched(serve);
         }
+        // The view is current before the client hears the stream is open:
+        // what it does next reaches the view's watch.
         if !std::mem::replace(&mut open, true) {
             http::view_events(stream)?;
         }
         let frames = (serve.lock().unwrap_or_else(|e| e.into_inner())).frames(reading)?;
-        if !frames.is_empty() {
+        let sent = !frames.is_empty();
+        if sent {
             for frame in frames {
                 stream.write_all(&frame)?;
             }
@@ -2545,51 +2386,97 @@ fn stream_view(
             stream.flush()?;
             reading.written();
         }
-        // Wait, outside the view's lock, until the session changes or a
-        // request of this server wakes the watch.
-        let answer = client.watch(since, true);
-        if watcher.ended.load(Ordering::Acquire) {
-            break;
+        // A chunk that brought something goes on at once; one that brought
+        // nothing waits like any other.
+        if reading.more && sent {
+            continue;
         }
-        if take(serve, answer, &mut since) {
+        // Wait, outside the view's lock, until the view changes.
+        if !changed.wait(since, ended, PING) && !ended.load(Ordering::Acquire) {
             // Nothing new for a while: the client must know lh is there.
             stream.write_all(b": ping\n\n")?;
         }
     }
     Ok(())
 }
-/// Apply a watch's answer to the view; true when nothing changed since the
-/// version the stream had read.
-fn take(
-    serve: &Arc<Mutex<View>>,
-    answer: Result<(u64, lh_host::client::Status)>,
-    since: &mut u64,
-) -> bool {
-    let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
-    match answer {
-        Ok((version, status)) => {
-            let unchanged = version == *since;
-            *since = version;
-            view.apply(Ok(status));
-            view.follow();
-            unchanged
+impl View {
+    /// Keep this view current from one watch of the runtime while streams
+    /// read it: started once per attachment, it applies each answer and
+    /// wakes the streams.
+    fn watched(&mut self, serve: &Arc<Mutex<View>>) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        if self.watch.as_ref().is_some_and(|watch| watch.same(client)) {
+            return;
         }
-        Err(error) => {
-            *since = 0;
-            view.apply(Err(error));
-            false
+        let watch = client.watcher();
+        self.unwatch();
+        self.watch = Some(watch.clone());
+        // What holds now, before the first wait.
+        self.applied();
+        self.follow();
+        let serve = serve.clone();
+        let spawned = std::thread::Builder::new()
+            .name("serve-watch".into())
+            .spawn(move || watching(&serve, &watch));
+        if spawned.is_err() {
+            self.watch = None;
+        }
+    }
+    /// End this view's watch; its thread stops.
+    fn unwatch(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            watch.close_watch();
         }
     }
 }
-/// A request changed what this server holds: a stream that waits on the
-/// runtime reads it now.
+/// The view's watch: each answer applied, then the streams woken, until the
+/// view drops this watch.
+fn watching(serve: &Arc<Mutex<View>>, watch: &Client) {
+    let current = |view: &View| view.watch.as_ref().is_some_and(|own| own.same(watch));
+    let mut since = 0;
+    loop {
+        let (claim, before) = {
+            let view = serve.lock().unwrap_or_else(|e| e.into_inner());
+            if !current(&view) {
+                return;
+            }
+            (view.streams > 0, view.admissions)
+        };
+        let answer = watch.watch(since, claim);
+        let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
+        if !current(&view) {
+            return;
+        }
+        // An admission made meanwhile is newer than this answer: the next
+        // watch answers at once.
+        if view.admissions != before {
+            since = 0;
+            continue;
+        }
+        match answer {
+            Ok((version, status)) => {
+                let fresh = version != since;
+                since = version;
+                if fresh {
+                    view.apply(Ok(status));
+                    view.follow();
+                    view.changed.bump();
+                }
+            }
+            Err(error) => {
+                view.apply(Err(error));
+                view.changed.bump();
+                return;
+            }
+        }
+    }
+}
+/// A request changed what this server holds: the streams read it now.
 fn woken(view: &Arc<Mutex<View>>) {
     let view = view.lock().unwrap_or_else(|e| e.into_inner());
-    if view.streams > 0
-        && let Some(client) = &view.client
-    {
-        let _ = client.wake();
-    }
+    view.changed.bump();
 }
 
 /// `GET /commands`: the `/` grammar, for the client's palette.
@@ -2781,6 +2668,7 @@ fn artifact(serve: &Arc<Mutex<View>>, name: &str, stream: &mut Stream) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::testing::{aimed, start as begin};
     use lh_core::conversation::{Message, Role};
     use lh_testkit::{HANG, Peer, call, chat, config, records, response, tempdir, write};
     use serde_json::Value;
@@ -2850,7 +2738,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_snapshot_and_reconnect_keep_warming_omitted_from_the_tail() {
+    fn the_snapshot_head_and_cache_carry_the_whole_logs_totals_past_the_window() {
         use lh_core::{
             record::{Attempt, REPLAY_LIMIT, Warm},
             usage::Usage,
@@ -2887,20 +2775,24 @@ mod tests {
         for _ in 0..REPLAY_LIMIT + 3 {
             log.append(Record::Warm(warm.clone())).unwrap();
         }
-        let expected = log.history.warming.clone();
         drop(log);
+        // The head is the view's one fold of the whole log; the bounded
+        // tail leaves warms out, the totals none.
+        let path = serve.path.clone();
+        let full = || session::history(&path, &cancel::CANCELLED).unwrap();
         let mut reading = Reading::new(Cursor::default());
         let pieces = serve.snapshot(&mut reading, "offline", false).unwrap();
-        let shown = pieces
-            .iter()
-            .filter(|piece| {
-                matches!(&piece.body, Body::Record { record, .. } if matches!(**record, Record::Warm(_)))
-            })
-            .count();
-        assert!(shown < REPLAY_LIMIT + 3, "the transcript is bounded");
-        reading.account(&pieces);
-        assert_eq!(reading.warm_requests, REPLAY_LIMIT + 3);
-        assert_eq!(reading.warming_usage, expected);
+        let Some(Body::Start { snapshot, .. }) = pieces.first().map(|piece| &piece.body) else {
+            panic!("a snapshot starts the reading");
+        };
+        let snapshot = (**snapshot).clone();
+        assert!(
+            snapshot.head.tail.len() < REPLAY_LIMIT + 3,
+            "the transcript is bounded"
+        );
+        assert_eq!(snapshot.head.end, reading.cursor.log);
+        assert_eq!(snapshot.head.warm_requests, REPLAY_LIMIT + 3);
+        assert_eq!(snapshot.head.warming, full().warming);
         let mut browser = lh_front::View::new(
             lh_front::Env::default(),
             lh_front::state::Program::default(),
@@ -2909,32 +2801,34 @@ mod tests {
                 height: 24,
             },
         );
-        for piece in &pieces {
-            if let Body::Record { at, record } = &piece.body
-                && let Some(record) = Recorded::from_record(record)
-            {
-                browser.apply(AuthorityEvent::Recorded { at: *at, record });
-            }
-        }
-        browser.apply(serve.status(&reading));
-        browser.apply(serve.status(&reading));
-        assert_eq!(browser.core.warming_usage, expected);
+        browser.apply(AuthorityEvent::Snapshot(snapshot));
+        browser.apply(serve.status());
+        browser.apply(serve.status());
+        assert_eq!(browser.core.warming_usage, full().warming);
         assert_eq!(browser.core.warm_requests, REPLAY_LIMIT + 3);
         assert_eq!(browser.core.usage, lh_core::usage::UsageTotal::default());
+        // A later warm: the view adds the record, and `/cache` reads the
+        // view's fold, which equals the whole log's.
         let (mut log, _) = session::Session::open(&serve.path).unwrap();
         log.load(&cancel::CANCELLED).unwrap();
-        log.append(Record::Warm(warm)).unwrap();
-        let expected = log.history.warming.clone();
+        log.append(Record::Warm(warm.clone())).unwrap();
+        let end = log.bytes();
         drop(log);
-        let pieces = serve.advance(&mut reading, "offline").unwrap();
-        reading.account(&pieces);
-        reading.account(&pieces);
-        assert_eq!(reading.warm_requests, REPLAY_LIMIT + 4);
-        assert_eq!(reading.warming_usage, expected);
-        let mut resumed = Reading::new(reading.cursor.clone());
-        serve.frames(&mut resumed).unwrap();
-        assert_eq!(resumed.warming_usage, expected);
-        assert_eq!(resumed.warm_requests, REPLAY_LIMIT + 4);
+        browser.apply(AuthorityEvent::Recorded {
+            at: end,
+            record: Recorded::Warm(warm),
+        });
+        assert_eq!(browser.core.warming_usage, full().warming);
+        assert_eq!(browser.core.warm_requests, REPLAY_LIMIT + 4);
+        cache(&mut serve, None).unwrap();
+        let expected = lh_front::state::cache_diagnostic(
+            &serve.warming,
+            &full().warming,
+            full().warm_requests,
+            serve.clock.wall_ms(),
+        );
+        assert_eq!(serve.notes.last().unwrap().1, expected);
+        assert_eq!(serve.history.warm_requests, REPLAY_LIMIT + 4);
     }
 
     /// A server on a loopback port, and the flag that stops it.
@@ -3341,11 +3235,10 @@ mod tests {
         let deadline = Instant::now() + HANG;
         loop {
             if let Some(done) = client
-                .poll()
+                .status(true)
                 .unwrap()
-                .finished
-                .into_iter()
-                .find(|done| done.run == run)
+                .failure
+                .filter(|done| done.run == run)
             {
                 return done;
             }
@@ -3372,7 +3265,7 @@ mod tests {
     fn wait_returned(client: &Client) -> Returned {
         let deadline = Instant::now() + HANG;
         loop {
-            let mut returned = client.poll().unwrap().returned;
+            let mut returned = client.status(true).unwrap().returned;
             if !returned.is_empty() {
                 assert_eq!(returned.len(), 1);
                 return returned.remove(0);
@@ -3459,9 +3352,7 @@ mod tests {
             crate::runtime::START,
         )
         .unwrap();
-        let receipt = origin
-            .submit_target(text, Some(0), &origin.incarnation, None)
-            .unwrap();
+        let receipt = aimed(&origin, text, Some(0), &origin.incarnation, None).unwrap();
         drop(state);
         let finished = wait_finished(&origin, receipt.run);
         assert_eq!(finished.error.as_deref(), Some("SessionChanged"));
@@ -4083,9 +3974,7 @@ mod tests {
             )
             .unwrap()
         };
-        let second = terminal
-            .start(Task::Prompt("successor".into()), None)
-            .unwrap();
+        let second = begin(&terminal, Task::Prompt("successor".into()), None).unwrap();
         let question = wait_question(&view);
         assert_ne!(second.run, first["run"].as_u64().unwrap());
         assert_eq!(question["run"], second.run);
@@ -4100,12 +3989,12 @@ mod tests {
         );
         assert_eq!(status, 409);
         assert_eq!(failure["error"], "RuntimeChanged");
-        let update = terminal.poll().unwrap();
+        let update = terminal.status(true).unwrap();
         assert_eq!(update.busy, Some(second.run));
         assert_eq!(update.questions.len(), 1);
         assert_eq!(terminal.stop(second.run).unwrap(), Stop::Stopped);
         loop {
-            if terminal.poll().unwrap().busy.is_none() {
+            if terminal.status(true).unwrap().busy.is_none() {
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -4154,9 +4043,12 @@ mod tests {
             )
             .unwrap()
         };
-        let active = terminal
-            .start(Task::Prompt("someone else's work".into()), Some(0))
-            .unwrap();
+        let active = begin(
+            &terminal,
+            Task::Prompt("someone else's work".into()),
+            Some(0),
+        )
+        .unwrap();
         wait_question(&view);
         for (incarnation, error) in [
             (idle["incarnation"].clone(), "RuntimeChanged"),
@@ -4176,11 +4068,11 @@ mod tests {
         }
         assert_eq!(exchange(&server, &Access::local(), "POST", &format!("/s/{id}/prompt"),
             Some(json!({"text": "/compact", "target": {"incarnation": idle["incarnation"], "run": null, "seen": idle["seen"]}}))).0, 409);
-        assert_eq!(terminal.poll().unwrap().busy, Some(active.run));
+        assert_eq!(terminal.status(true).unwrap().busy, Some(active.run));
         assert_eq!(terminal.stop(active.run).unwrap(), Stop::Stopped);
         let deadline = Instant::now() + HANG;
         loop {
-            if terminal.poll().unwrap().busy.is_none() {
+            if terminal.status(true).unwrap().busy.is_none() {
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -4225,9 +4117,12 @@ mod tests {
             )
             .unwrap()
         };
-        let other = terminal
-            .start(Task::Prompt("another view's complete turn".into()), Some(0))
-            .unwrap();
+        let other = begin(
+            &terminal,
+            Task::Prompt("another view's complete turn".into()),
+            Some(0),
+        )
+        .unwrap();
         assert_eq!(
             wait_finished(&terminal, other.run).outcome,
             Some(lh_core::record::Outcome::Completed)
@@ -4372,7 +4267,7 @@ mod tests {
         // still owns the recovery until a client actually took it.
         assert_eq!(state.returned.len(), 1);
         assert!(
-            observer.poll().unwrap().returned.is_empty(),
+            observer.status(true).unwrap().returned.is_empty(),
             "the adapter still owns recovery"
         );
         reading.written();
@@ -4382,7 +4277,7 @@ mod tests {
         drop(watching);
         view.lock().unwrap().detach();
         assert!(
-            observer.poll().unwrap().returned.is_empty(),
+            observer.status(true).unwrap().returned.is_empty(),
             "successful delivery was explicitly ACKed"
         );
     }
@@ -4517,7 +4412,7 @@ mod tests {
         );
         let deadline = Instant::now() + HANG;
         loop {
-            let update = terminal.poll().unwrap();
+            let update = terminal.status(true).unwrap();
             let settings = session::list::recorded(&path).unwrap().1.unwrap();
             // The settings and the frame they start are two appends: the
             // frame may land just after.
@@ -4792,7 +4687,7 @@ mod tests {
         )
         .unwrap();
         let question = observer
-            .poll()
+            .status(true)
             .unwrap()
             .questions
             .pop()
@@ -4803,7 +4698,7 @@ mod tests {
                 .unwrap()
         );
         loop {
-            let update = observer.poll().unwrap();
+            let update = observer.status(true).unwrap();
             if update.busy.is_none() {
                 break;
             }
@@ -5543,9 +5438,7 @@ mod tests {
         // reachable runtime view, and this independently opened terminal
         // client can start work in its selected session.
         let terminal = server.other_view();
-        let receipt = terminal
-            .start(Task::Prompt("from terminal".into()), Some(0))
-            .unwrap();
+        let receipt = begin(&terminal, Task::Prompt("from terminal".into()), Some(0)).unwrap();
         let acted = Cell::new(false);
         let queued = "from browser\nkeep the full queued prompt";
         let events = server.events(
@@ -5577,7 +5470,7 @@ mod tests {
                 ] {
                     assert_eq!(server.request("POST", "/cancel", Some(&payload.to_string())).0, 400);
                 }
-                let still_waiting = terminal.poll().unwrap();
+                let still_waiting = terminal.status(true).unwrap();
                 assert_eq!(still_waiting.busy, Some(run));
                 assert_eq!(still_waiting.questions.len(), 1);
                 assert!(!tmp.path().join("approved").exists());
@@ -5641,9 +5534,7 @@ mod tests {
         ]);
         let server = server(tmp.path(), &peer.url, json!({}));
         let terminal = server.other_view();
-        let receipt = terminal
-            .start(Task::Prompt("terminal approval".into()), Some(0))
-            .unwrap();
+        let receipt = begin(&terminal, Task::Prompt("terminal approval".into()), Some(0)).unwrap();
         let answered = Cell::new(None);
         let events = server.events(
             || {},
@@ -5654,7 +5545,7 @@ mod tests {
                     }
                     let id = event["id"].as_u64().unwrap();
                     let question = terminal
-                        .poll()
+                        .status(true)
                         .unwrap()
                         .questions
                         .pop()
@@ -5697,9 +5588,12 @@ mod tests {
         ]);
         let server = server(tmp.path(), &peer.url, json!({}));
         let terminal = server.other_view();
-        let first = terminal
-            .start(Task::Prompt("first terminal turn".into()), Some(0))
-            .unwrap();
+        let first = begin(
+            &terminal,
+            Task::Prompt("first terminal turn".into()),
+            Some(0),
+        )
+        .unwrap();
         let stale = json!({"incarnation": terminal.incarnation, "run": first.run});
         let cancelled = Cell::new(false);
         let events = server.events(
@@ -5731,10 +5625,8 @@ mod tests {
                 .any(|event| event["type"] == "done" && event["error"] == "Cancelled"),
             "{events:?}"
         );
-        assert_eq!(terminal.poll().unwrap().busy, None);
-        let second = terminal
-            .start(Task::Prompt("second terminal turn".into()), None)
-            .unwrap();
+        assert_eq!(terminal.status(true).unwrap().busy, None);
+        let second = begin(&terminal, Task::Prompt("second terminal turn".into()), None).unwrap();
         assert_ne!(first.run, second.run);
         let cancelled = Cell::new(false);
         let events = server.events(
@@ -5760,7 +5652,7 @@ mod tests {
                         .1["ok"],
                     false
                 );
-                assert_eq!(terminal.poll().unwrap().busy, Some(second.run));
+                assert_eq!(terminal.status(true).unwrap().busy, Some(second.run));
                 let target = json!({"incarnation": event["incarnation"], "run": event["run"]});
                 assert_eq!(
                     server
@@ -6169,8 +6061,12 @@ mod tests {
                 "type": if event["level"] == "warning" { "warning" } else { "note" },
                 "content": event["text"],
             })],
-            Some("snapshot" | "settings" | "meta") => Vec::new(),
-            Some("reset") => vec![json!({"type": "reset"})],
+            // The head's records fold first, as a view folds them.
+            Some("snapshot") => head(&event["head"]).cloned().collect(),
+            Some("reset") => std::iter::once(json!({"type": "reset"}))
+                .chain(head(&event["snapshot"]["head"]).cloned())
+                .collect(),
+            Some("settings" | "meta") => Vec::new(),
             _ => vec![event.clone()],
         }
     }
@@ -6183,9 +6079,19 @@ mod tests {
     /// offset, and the record keeps its own tag.
     fn recorded(events: &[Value]) -> Vec<&Value> {
         (events.iter())
-            .filter(|event| event["type"] == "recorded")
-            .map(|event| &event["record"])
+            .flat_map(|event| -> Box<dyn Iterator<Item = &Value>> {
+                match event["type"].as_str() {
+                    Some("recorded") => Box::new(std::iter::once(&event["record"])),
+                    Some("snapshot") => Box::new(head(&event["head"])),
+                    Some("reset") => Box::new(head(&event["snapshot"]["head"])),
+                    _ => Box::new(std::iter::empty()),
+                }
+            })
             .collect()
+    }
+    /// The records a snapshot's head carries, in order.
+    fn head(head: &Value) -> impl Iterator<Item = &Value> {
+        head["tail"].as_array().into_iter().flatten()
     }
     /// The wrapper a record came in, which is where its offset is.
     fn recorded_with<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
@@ -6764,6 +6670,20 @@ mod tests {
         assert_eq!(approval["call"], "echo asked");
         assert_eq!(approval["tool_call_id"], "call-1");
         assert!(approval["why"].as_str().unwrap().contains("rule"));
+        // The runtime's status is the one source of questions and their
+        // resolutions: each reaches the page once per (run, id).
+        let count = |kind: &str| {
+            let mut seen = BTreeMap::new();
+            for event in events.iter().filter(|event| event["type"] == kind) {
+                let key = (event["run"].as_u64(), event["id"].as_u64());
+                *seen.entry(key).or_insert(0) += 1;
+            }
+            seen
+        };
+        let asked = count("approval");
+        assert_eq!(asked.len(), 1, "{events:?}");
+        assert!(asked.values().all(|n| *n == 1), "{events:?}");
+        assert!(count("resolved").values().all(|n| *n == 1), "{events:?}");
         // A status while it waited says a turn runs.
         assert!(
             events.iter().any(|event| event["type"] == "status"

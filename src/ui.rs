@@ -43,7 +43,6 @@ use lh_core::{
     wire::{Effort, Wire},
 };
 use lh_front::pick::{Item, Kind, Pick};
-use lh_front::state::Child;
 use line::{Line, Row, RowKind, plural};
 use palette::Drawn;
 use state::{Action, Host, Meta, State};
@@ -165,6 +164,9 @@ struct Ui<'a> {
     /// The settings as last recorded or taken from the log: what differs
     /// now is the user's change here, still to be recorded.
     settled: Option<Settings>,
+    /// Questions that came while the terminal was lent: asked once it is
+    /// back, unless resolved or their run finished meanwhile.
+    asked: Vec<lh_core::authority::Question>,
     /// What the user changed here in the frame, still to be recorded.
     reframe: Reframe,
     /// Instructions edited with ctrl-g, here or in another view: this
@@ -314,6 +316,7 @@ impl<'a> Ui<'a> {
             sessions,
             name: None,
             settled: None,
+            asked: Vec::new(),
             reframe: Reframe::default(),
             instructions: None,
             launcher: None,
@@ -451,7 +454,7 @@ impl<'a> Ui<'a> {
             cancel::check(&cancel::CANCELLED)?;
             // The rows this tick adds began at the log length it read from:
             // a read back continues where the oldest of them started.
-            dirty |= self.drain(term)?;
+            dirty |= self.drain(Some(term))?;
             dirty |= self.released();
             // A change the turn deferred applies as soon as this view learns
             // the turn is over, whatever ended it.
@@ -641,18 +644,36 @@ impl<'a> Ui<'a> {
             let bounds = (limit, timeout);
             let run = scope
                 .spawn(move || executor::output(command, bounds, "SnippetFailed", flag, &clock));
+            let mut fault = None;
             while !run.is_finished() {
-                self.worker
-                    .as_mut()
-                    .map(|worker| worker.idle(&mut self.state));
-                let key = term.keys.read(Duration::from_millis(16));
+                if fault.is_none()
+                    && let Err(error) = self.follow_lent()
+                {
+                    fault = Some(error);
+                }
+                let key = term.keys.read(Duration::ZERO);
                 let stop = key.map_or(true, |key| key == Some(Input::Key(CTRL_C)));
-                if stop || cancel::check(&cancel::CANCELLED).is_err() {
+                if stop || fault.is_some() || cancel::check(&cancel::CANCELLED).is_err() {
                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            run.join().unwrap_or(Err(Error::new("SnippetFailed")))
+            let output = run.join().unwrap_or(Err(Error::new("SnippetFailed")));
+            fault.map_or(output, Err)
         })
+    }
+    /// Wait a little for the reader and fold what it posted, with nothing
+    /// painted. False when there is no reader to wait for.
+    fn follow_lent(&mut self) -> Result<bool> {
+        let Some(worker) = self.worker.as_mut() else {
+            // Only an interrupt cuts the wait short, and the caller reads it.
+            let _ = (self.clock).sleep(&cancel::CANCELLED, Duration::from_millis(16));
+            return Ok(false);
+        };
+        if !worker.wait(Duration::from_millis(16)) {
+            return Ok(false);
+        }
+        self.drain(None)?;
+        Ok(true)
     }
     fn working(&self) -> bool {
         self.worker.as_ref().is_some_and(Worker::running)
@@ -713,8 +734,15 @@ impl<'a> Ui<'a> {
         }
     }
     /// Apply what the turn reported. True if anything changed.
-    fn drain(&mut self, term: &mut Terminal) -> Result<bool> {
+    /// Without a terminal, which is lent, questions wait for it.
+    fn drain(&mut self, mut term: Option<&mut Terminal>) -> Result<bool> {
         let mut changed = false;
+        if let Some(term) = term.as_deref_mut() {
+            for question in std::mem::take(&mut self.asked) {
+                self.ask(question, term)?;
+                changed = true;
+            }
+        }
         // An edit or a gap replaces the conversation. Read whole once the
         // lines this batch carried are applied, so a note they hold is not
         // lost to the replay.
@@ -783,24 +811,15 @@ impl<'a> Ui<'a> {
                         worker.rendered(end);
                     }
                 }
-                Message::Approval(question) => {
-                    let Some(active) = self.worker.as_ref() else {
-                        break;
-                    };
-                    if active.stopped() {
-                        continue;
-                    }
-                    if !self.state.asking() && active.discard_input(&mut term.keys)? {
-                        self.state.message = "input flood before approval".into();
-                    }
-                    if active.stopped() {
-                        self.state.model_stopped();
-                        self.state.activity = Some("cancelling");
-                        continue;
-                    }
-                    self.state.ask_display(question, self.clock.now());
+                Message::Approval(question) => match term.as_deref_mut() {
+                    Some(term) => self.ask(question, term)?,
+                    None => self.asked.push(question),
+                },
+                Message::Resolved(run, id) => {
+                    self.asked
+                        .retain(|question| (question.run, question.id) != (run, id));
+                    self.state.resolved(run, id, self.clock.now());
                 }
-                Message::Resolved(run, id) => self.state.resolved(run, id, self.clock.now()),
                 Message::Returned(returned) => {
                     let through = returned.iter().map(|entry| entry.sequence).max();
                     self.state
@@ -826,6 +845,7 @@ impl<'a> Ui<'a> {
                 }
                 Message::Finished(failure) => {
                     self.took();
+                    self.asked.retain(|question| question.run != failure.run);
                     // The authority finished this run: a poll that predates
                     // our own admission must not leave it as the target.
                     if let Some(worker) = &mut self.worker {
@@ -848,42 +868,13 @@ impl<'a> Ui<'a> {
                         session::list::checked(&self.path);
                     }
                 }
-                Message::Spending(snapshot) => {
-                    let mut agents: Vec<_> = snapshot
-                        .agents
-                        .into_iter()
-                        .map(|agent| {
-                            let id = session::id::argument(Some(self.sessions), &agent.path);
-                            let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
-                            // A running child says what it is doing, as the
-                            // turn's own rule names it; an idle one says
-                            // nothing and keeps no strip row.
-                            let (activity, since) = match agent.busy {
-                                true => session::list::working(&agent.path).ok().flatten(),
-                                false => None,
-                            }
-                            .map_or(
-                                (None, None),
-                                |(activity, since)| {
-                                    (Some(activity), since.map(lh_core::Moment::from_millis))
-                                },
-                            );
-                            Child {
-                                id,
-                                name,
-                                busy: agent.busy,
-                                activity,
-                                since,
-                            }
-                        })
-                        .collect();
-                    agents.sort_by(|a, b| b.busy.cmp(&a.busy).then_with(|| a.name.cmp(&b.name)));
+                Message::Spending(total, agents) => {
                     // The same counts and children are no news: a view that
                     // is told them again has nothing to redraw.
-                    if self.state.children == snapshot.total && self.state.agents == agents {
+                    if self.state.children == total && self.state.agents == agents {
                         continue;
                     }
-                    self.state.children = snapshot.total;
+                    self.state.children = total;
                     self.state.agents = agents;
                 }
                 Message::Warming(warming) => {
@@ -915,6 +906,26 @@ impl<'a> Ui<'a> {
             self.state.since = Some(self.clock.moment());
         }
         Ok(changed)
+    }
+    /// Put the run's question to the user, unless a stop came first; keys
+    /// typed before it flooded in are not its answer.
+    fn ask(&mut self, question: lh_core::authority::Question, term: &mut Terminal) -> Result<()> {
+        let Some(active) = self.worker.as_ref() else {
+            return Ok(());
+        };
+        if active.stopped() {
+            return Ok(());
+        }
+        if !self.state.asking() && active.discard_input(&mut term.keys)? {
+            self.state.message = "input flood before approval".into();
+        }
+        if active.stopped() {
+            self.state.model_stopped();
+            self.state.activity = Some("cancelling");
+            return Ok(());
+        }
+        self.state.ask_display(question, self.clock.now());
+        Ok(())
     }
     /// Run a `/` command, `confirmed` once its cost was asked about. True to
     /// exit. Failures show in the status line.
@@ -1882,10 +1893,20 @@ impl<'a> Ui<'a> {
         path: &Path,
         failed: &'static str,
     ) -> Result<()> {
-        let worker = &mut self.worker;
-        let result = term.lend(&mut self.state, program, path, failed, |state| {
-            worker.as_mut().is_some_and(|worker| worker.idle(state))
+        // Folding goes on while the program has the screen; only painting
+        // waits for it to give the screen back.
+        let mut fault = None;
+        let result = term.lend(program, path, failed, || {
+            fault.is_none()
+                && self
+                    .follow_lent()
+                    .map_err(|error| fault = Some(error))
+                    .unwrap_or(false)
         });
+        self.state.local.repaint();
+        if let Some(error) = fault {
+            return Err(error);
+        }
         // The program had the screen: read the log again, so the next draw
         // writes the transcript back from the top instead of leaving the
         // program's own rows there.
@@ -2241,13 +2262,13 @@ mod tests {
         /// applied. True if anything was. Without a reader, what is waiting.
         fn polled(&mut self) -> bool {
             let Some(worker) = &self.worker else {
-                return self.drain(&mut terminal::tests::undrawn()).unwrap();
+                return self.drain(Some(&mut terminal::tests::undrawn())).unwrap();
             };
             let fresh = worker.fresh();
             let mut applied = false;
             let came = until(|| {
                 let done = self.worker.as_ref().is_none_or(|w| w.rounds() >= fresh);
-                applied |= self.drain(&mut terminal::tests::undrawn()).unwrap();
+                applied |= self.drain(Some(&mut terminal::tests::undrawn())).unwrap();
                 done
             });
             assert!(came, "the reader stopped polling");
@@ -2284,7 +2305,7 @@ mod tests {
         fn pump<T>(&mut self, mut done: impl FnMut(&mut Self) -> Option<T>) -> T {
             let mut value = None;
             let came = until(|| {
-                self.drain(&mut terminal::tests::undrawn()).unwrap();
+                self.drain(Some(&mut terminal::tests::undrawn())).unwrap();
                 value = done(self);
                 value.is_some()
             });

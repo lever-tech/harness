@@ -77,26 +77,6 @@ pub enum Kind {
         removed: usize,
         failure: Failure,
     },
-    /// A call waiting for the user: `id` is what an answer names, `call` is
-    /// the command, the MCP call, or the message to a child, as it is shown.
-    Approval {
-        id: u64,
-        tool_call_id: String,
-        call: String,
-        why: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        child: Option<String>,
-    },
-    /// Another view answered, or cancellation closed this question.
-    Resolved {
-        id: u64,
-    },
-    /// An accepted input was not sent. The text comes back for editing; it is
-    /// not permission to send it again.
-    Returned {
-        sequence: u64,
-        text: String,
-    },
     /// The turn is over. `done_at` is the log length its `done` record ends
     /// at, and `None` when the turn wrote none.
     TurnEnd {

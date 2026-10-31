@@ -38,7 +38,7 @@ pub use authority::Notice;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use error::{Error, Fact, Result};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
-pub use event::{AuthorityEvent, Event, Snapshot, Task};
+pub use event::{AuthorityEvent, Event, Head, Snapshot, Task};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use live::{Kind as Live, Level};
 #[allow(clippy::useless_attribute, clippy::pub_use)]
