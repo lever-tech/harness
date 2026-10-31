@@ -5,7 +5,6 @@
 //! far; every attempt and decision is reported as an `Event`. A turn ends
 //! only once the children it started are idle.
 mod agents;
-mod compact;
 mod model;
 mod tools;
 
@@ -38,7 +37,7 @@ use lh_core::{
     history::History, policy::Approval, record::Frame, record::Header, record::Outcome,
     record::Record, record::Settings, wire::Effort,
 };
-pub use model::unsent;
+pub use model::dropped;
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},
@@ -47,8 +46,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-
-use crate::record::Failure;
 
 /// What a turn reports and what a run does: the portable core's, re-exported
 /// so the worker, `--json`, and both front ends read one vocabulary.
@@ -466,15 +463,10 @@ fn build() -> lh_core::trace::Build {
 /// such as "changes model, tools; re-reads ~N tokens, $X": the frame's
 /// fields, then what `change` says.
 pub fn note(cfg: &Config, history: &History, session: &Path) -> Option<String> {
-    match check(cfg, history, session) {
-        Ok(note) => note,
+    let (changed, cache) = projected(cfg, history, session)?;
+    match cache {
+        Ok(cache) => cache.map(|cache| format!("changes {}; {cache}", changed.join(", "))),
         Err(error) => {
-            let new = frame(cfg, &history.messages);
-            let changed = history
-                .frame
-                .as_ref()
-                .map(|old| changed(old, &new))
-                .unwrap_or_default();
             let prefix = match changed.is_empty() {
                 true => String::new(),
                 false => format!("changes {}; ", changed.join(", ")),
@@ -504,22 +496,23 @@ fn changed(old: &Frame, new: &Frame) -> Vec<&'static str> {
 /// A headless profile application must validate before it writes settings or
 /// a frame. Interactive previews show the same failure without changing it.
 fn check(cfg: &Config, history: &History, session: &Path) -> Result<Option<String>> {
-    let Some(old) = history.frame.as_ref() else {
+    let Some((changed, cache)) = projected(cfg, history, session) else {
         return Ok(None);
     };
+    Ok(cache?.map(|cache| format!("changes {}; {cache}", changed.join(", "))))
+}
+/// The frame `cfg` makes over the newest in `history`, built once (TRN13): the
+/// fields it changes, and what it does to the cache or why it cannot send.
+fn projected(
+    cfg: &Config,
+    history: &History,
+    session: &Path,
+) -> Option<(Vec<&'static str>, Result<Option<String>>)> {
+    let old = history.frame.as_ref()?;
     let new = frame(cfg, &history.messages);
-    let changed = changed(old, &new);
-    let Some(cache) = project(
-        history,
-        &new,
-        rates(cfg, &new.model),
-        session,
-        &cfg.profile.media,
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(format!("changes {}; {cache}", changed.join(", "))))
+    let cost = lh_engine::settings::rates(&cfg.profile, &new.model);
+    let cache = project(history, &new, cost, session, &cfg.profile.media);
+    Some((changed(old, &new), cache))
 }
 /// What recording `new` over the newest frame in `history` does to the
 /// provider's cache, in words, such as "re-reads ~N tokens, $X": `None`
@@ -589,12 +582,6 @@ fn project(
     }
     Ok(Some(note))
 }
-/// The rates of `cfg`'s profile, when they price `model`: a price belongs to
-/// the model the request goes to, not to a profile edited or picked since.
-pub fn rates(cfg: &Config, model: &str) -> Option<Cost> {
-    cfg.profile.cost.filter(|_| cfg.profile.model == model)
-}
-
 /// Writes the settings and frame `cfg` makes to the session at `path`,
 /// where they differ from the newest: what `--profile` does to a session
 /// that exists. What it changes, in words, or `None`.
@@ -704,17 +691,11 @@ struct Turn<'a, 'b> {
     /// loaded session's settings record, else its header.
     environment: Argv,
     key: Option<String>,
-    /// First server routing token for this Started..Done interval, including
-    /// queued input and compaction. Private: never recorded or inherited.
-    codex_turn_state: Option<String>,
+    /// The policy of its model calls and compaction, and the run's own
+    /// state: its routing token and what failed in it.
+    engine: Arc<lh_engine::Engine>,
+    run: lh_engine::Run,
     agents: agents::Agents,
-    /// The last model call failed by its request: the network, the provider,
-    /// or what the provider sent; not lh, its log, or a cancel.
-    request_failed: bool,
-    /// An automatic compaction failed on its own in this turn: the next one
-    /// waits for the next turn or `/compact`, so one context is not
-    /// summarized again after every batch.
-    compaction_failed: bool,
     sink: &'a mut Sink<'b>,
     flag: &'a Flag,
 }
@@ -812,6 +793,11 @@ impl<'a, 'b> Turn<'a, 'b> {
             .as_ref()
             .and_then(|settings| settings.environment.clone());
         let environment = recorded.unwrap_or_else(|| header.environment.clone());
+        let engine = Arc::new(lh_engine::Engine::open(
+            lh_engine::settings::EngineSettings::of(cfg),
+            file::sha256,
+            std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()),
+        ));
         cancel::check(flag)?;
         Ok(Turn {
             cfg,
@@ -820,10 +806,9 @@ impl<'a, 'b> Turn<'a, 'b> {
             path,
             environment,
             key,
-            codex_turn_state: None,
+            engine,
+            run: lh_engine::Run::default(),
             agents: agents::Agents::default(),
-            request_failed: false,
-            compaction_failed: false,
             sink,
             flag,
         })
@@ -893,7 +878,7 @@ impl Turn<'_, '_> {
         }
         self.sink.live = live;
         if self.cfg.file.tracing {
-            let cost = rates(self.cfg, &self.frame().model);
+            let cost = lh_engine::settings::rates(&self.cfg.profile, &self.frame().model);
             let trace =
                 lh_host::session::trace::turn(self.cfg, build(), cost, self.sink.origin.clone());
             self.log(Record::Trace(trace))?;
@@ -957,7 +942,7 @@ impl Turn<'_, '_> {
             // A prompt sent while the last reply or its commands ran goes in
             // here: after the batch, before the next request.
             self.deliver()?;
-            let response = self.respond()?;
+            let response = self.model_call()?;
             let calls = response.message.tool_calls.clone();
             self.record(response.message)?;
             let (calls, replaced) = match calls.is_empty() {
@@ -998,25 +983,49 @@ impl Turn<'_, '_> {
         Ok(delivered)
     }
 
+    /// Runs `f` with the engine and the run, this turn as their host.
+    fn engine<T>(
+        &mut self,
+        f: impl FnOnce(&lh_engine::Engine, &mut Self, &mut lh_engine::Run) -> T,
+    ) -> T {
+        let (engine, mut run) = (Arc::clone(&self.engine), std::mem::take(&mut self.run));
+        let result = f(&engine, self, &mut run);
+        self.run = run;
+        result
+    }
+    /// One model call, retried and renewed as the engine decides.
+    fn model_call(&mut self) -> Result<lh_core::wire::ModelResult> {
+        self.engine(|engine, host, run| engine.call(host, run))
+    }
+    fn auto_compact(&mut self, resume: bool) -> Result<()> {
+        self.engine(|engine, host, run| engine.auto_compact(host, run, resume))
+    }
+    fn compact(&mut self, prompt: String) -> Result<()> {
+        self.engine(|engine, host, run| engine.compact(host, run, prompt))
+    }
     fn record(&mut self, message: Message) -> Result<()> {
         self.log(Record::Message { message })
     }
     /// Append the record to the session, then report it.
     fn log(&mut self, record: Record) -> Result<()> {
+        self.write(record.clone())?;
+        self.emit(Event::Record(record))
+    }
+    /// Append the record to the session: refresh billing first, and a user
+    /// message ends the warm prefix. A failed write faults the log.
+    fn write(&mut self, record: Record) -> Result<()> {
         if let Some(lane) = self.sink.warming.clone() {
             self.warm_records(lane.take_records());
             if matches!(&record, Record::Message {message} if message.role == Role::User) {
                 lane.invalidate("new user input");
             }
         }
-        if let Err(error) = self.session.append(record.clone()) {
+        self.session.append(record).inspect_err(|error| {
             // A write or sync that failed faults the log: say so with why.
             if self.session.journal.failed {
-                self.fault(&error);
+                self.fault(error);
             }
-            return Err(error);
-        }
-        self.emit(Event::Record(record))
+        })
     }
     /// Append refresh billing. A refresh never changes the turn: a record
     /// the log cannot take faults it, and the rest of the batch is dropped
@@ -1109,6 +1118,7 @@ impl Turn<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::Failure;
     use lh_host::executor::Variables;
     use lh_testkit::{Peer, chat, config, response, tempdir, write};
     use serde_json::json;
@@ -1931,5 +1941,152 @@ mod tests {
                 .contains("authorization: Bearer synthetic-turn-submitting-key\r\n")
         );
         assert!(!requests[0].head.contains("project-key"));
+    }
+
+    #[test]
+    fn a_failed_log_stops_compaction_without_a_request_or_history_change() {
+        use crate::turn::{Sink, Task};
+        use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
+        use lh_testkit::{config, tempdir, write};
+        use serde_json::json;
+        let tmp = tempdir();
+        let path = tmp.path().join("config");
+        write(
+            &path,
+            config(json!({"endpoint":"http://127.0.0.1:1","model":"fixture","allow_http":true})),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let flag = Flag::new(false);
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let host = crate::runtime::Host::new(None, clock.clone()).unwrap();
+        let mut events = Vec::new();
+        let mut emit = |event| {
+            events.push(serde_json::to_value(event).unwrap());
+            Ok(())
+        };
+        let mut sink = Sink {
+            faulted: false,
+            warming: None,
+            origin: None,
+            spawn: host.spawn(),
+            live: None,
+            incarnation: None,
+            wake: None,
+            run: 0,
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: None,
+            done_at: None,
+            end: None,
+        };
+        let session = tmp.path().join("session");
+        let task = Task::Prompt("work".into());
+        let mut log = None;
+        let mut turn =
+            Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
+        turn.record(Message::text(Role::User, "work".into()))
+            .unwrap();
+        turn.record(Message::text(Role::Assistant, "answer".into()))
+            .unwrap();
+        let before = serde_json::to_value(&turn.session.history.messages).unwrap();
+        turn.session.journal.failed = true;
+        assert_eq!(
+            turn.compact("summarize".into()).unwrap_err().name(),
+            "LogFailed"
+        );
+        assert_eq!(
+            serde_json::to_value(&turn.session.history.messages).unwrap(),
+            before
+        );
+        drop(turn);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "compacted" && e["error"] == "LogFailed")
+        );
+        assert!(!events.iter().any(|e| e["type"] == "attempt"));
+    }
+
+    #[test]
+    fn a_rollback_reporting_failure_is_fatal_and_ends_compaction() {
+        use crate::turn::{Sink, Task};
+        use lh_host::{cancel::Flag, clock::Clock, config::Config, mcp::Servers};
+        use lh_testkit::{Peer, config, tempdir, write};
+        use serde_json::json;
+        let tmp = tempdir();
+        let peer = Peer::start(vec![
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let path = tmp.path().join("config");
+        write(
+            &path,
+            config(json!({"endpoint":peer.url,"model":"fixture","allow_http":true})),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let flag = Flag::new(false);
+        let clock = Clock::test(None);
+        let servers = Servers::new(clock.clone());
+        let host = crate::runtime::Host::new(None, clock.clone()).unwrap();
+        let mut events = Vec::new();
+        let mut emit = |event| {
+            let restoring = matches!(&event, Event::Record(Record::Edit { .. }));
+            events.push(serde_json::to_value(event).unwrap());
+            if restoring {
+                Err(Error::new("RestoreReportingFailed"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut sink = Sink {
+            faulted: false,
+            warming: None,
+            origin: None,
+            spawn: host.spawn(),
+            live: None,
+            incarnation: None,
+            wake: None,
+            run: 0,
+            emit: &mut emit,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: None,
+            done_at: None,
+            end: None,
+        };
+        let session = tmp.path().join("session");
+        let task = Task::Prompt("work".into());
+        let mut log = None;
+        let mut turn =
+            Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
+        turn.log(Record::Started { at_ms: 1 }).unwrap();
+        turn.record(Message::text(Role::User, "work".into()))
+            .unwrap();
+        let before = serde_json::to_value(&turn.session.history.messages).unwrap();
+        // A request failure would normally be recoverable. Failure to report
+        // its rollback must instead be fatal, even though the log is writable.
+        assert_eq!(
+            turn.compact("summarize".into()).unwrap_err().name(),
+            "RestoreReportingFailed"
+        );
+        assert!(!turn.session.journal.failed);
+        assert_eq!(
+            serde_json::to_value(&turn.session.history.messages).unwrap(),
+            before
+        );
+        drop(turn);
+        let persisted = lh_host::session::history(&session, &flag).unwrap();
+        assert_eq!(serde_json::to_value(&persisted.messages).unwrap(), before);
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "compacted" && e["error"] == "RestoreReportingFailed")
+        );
+        assert_eq!(peer.finish().len(), 1);
     }
 }

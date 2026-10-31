@@ -1087,7 +1087,7 @@ impl View {
         if let Some(effort) = cfg.effort {
             frame.effort = Some(effort);
         }
-        let cost = turn::rates(cfg, &frame.model);
+        let cost = lh_engine::settings::rates(&cfg.profile, &frame.model);
         let change = turn::change(&history, &frame, cost, &self.path, &cfg.profile.media);
         Ok((tail.bytes(), change))
     }

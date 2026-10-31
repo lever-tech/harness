@@ -219,8 +219,10 @@
 - `cargo fmt`, Clippy clean, direct control flow.
 - Crate edges point down; Cargo enforces them. `lh-core` holds values,
   formats and rules; `lh-config` the settings parsed from text, on
-  `lh-core`; `lh-front` the portable front end, on `lh-core`; `lh-host` the
-  native host effects, on `lh-core` and `lh-config`; the native root and
+  `lh-core`; `lh-engine` the session engine, a run's model calls, retry,
+  renewal and compaction over a `Host`, on `lh-core` and `lh-config`;
+  `lh-front` the portable front end, on `lh-core`; `lh-host` the native host
+  effects, on `lh-core` and `lh-config`; the native root and
   `lh-wasm` sit above them. A crate names another's items by
   their module paths; only a crate root re-exports, each line under
   `#[allow(clippy::useless_attribute, clippy::pub_use)]`.
@@ -230,7 +232,7 @@
   library crate's `#![deny(unreachable_pub, clippy::pub_use)]` and `//!` doc;
   each portable crate's `clippy.toml`, which refuses files, sockets,
   processes, threads, the environment, clock reads and `libc` (`lh-front`
-  links `lh-core`'s); and `mk wasm-core`, which builds the portable crates
+  links `lh-core`'s; `lh-engine` also refuses locks and channels); and `mk wasm-core`, which builds the portable crates
   for `wasm32-unknown-unknown`. A new fence is proved by one planted
   violation.
 - Tests are offline, seeded, with synthetic secrets, and never wait on real

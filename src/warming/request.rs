@@ -319,7 +319,7 @@ mod tests {
         prepare(
             cfg,
             frame,
-            &json::encode(body, lh_host::http::BODY_LIMIT).unwrap(),
+            &json::encode(body, lh_core::wire::BODY_LIMIT).unwrap(),
             headers(),
             77,
         )

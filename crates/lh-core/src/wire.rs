@@ -31,6 +31,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, io::BufRead};
 
+/// Bytes one request body may take: a model request, or a refresh made
+/// from one.
+pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Wire {

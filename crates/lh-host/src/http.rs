@@ -27,9 +27,6 @@ use std::{
 };
 use stream::{Idle, Stream};
 
-/// Bytes of a request body.
-pub const BODY_LIMIT: usize = 512 * 1024 * 1024;
-
 /// Idle connections one client keeps.
 const POOL: usize = 4;
 /// The TLS config on the system's roots, one per process: made at the first
@@ -207,7 +204,7 @@ impl Client {
         if options.deadline.is_some_and(|end| self.clock.now() >= end) {
             return Err(Error::new("RequestTimeout"));
         }
-        if options.body.len() > BODY_LIMIT || options.timeout_ms == 0 {
+        if options.body.len() > lh_core::wire::BODY_LIMIT || options.timeout_ms == 0 {
             return Err(Error::new("RequestLimit"));
         }
         let url = Url::parse(url)?;

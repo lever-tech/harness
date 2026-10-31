@@ -30,11 +30,7 @@ impl Store {
     /// token refresh holds it.
     pub fn open(path: &Path, create: bool, flag: &Flag, clock: &Clock) -> Result<Self> {
         cancel::check(flag)?;
-        if create {
-            create_dir(path)?;
-        }
-        let dir = Directory::open(path)?;
-        let held = dir.file("lock", if create { Open::Either } else { Open::Write })?;
+        let (dir, held) = Self::prepare(path, create)?;
         let deadline = clock.now() + Duration::from_secs(60);
         while !lock(&held)? {
             if clock.now() >= deadline {
@@ -47,6 +43,17 @@ impl Store {
         }
         cancel::check(flag)?;
         Ok(Self { dir, lock: held })
+    }
+    /// The store's private directory, made if `create`, and its lock file,
+    /// opened for writing but not locked: what a write needs, checked before
+    /// a long wait such as a login the user must approve.
+    pub fn prepare(path: &Path, create: bool) -> Result<(Directory, File)> {
+        if create {
+            create_dir(path)?;
+        }
+        let dir = Directory::open(path)?;
+        let lock = dir.file("lock", if create { Open::Either } else { Open::Write })?;
+        Ok((dir, lock))
     }
     /// The file's bytes, or `None` if it does not exist.
     pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
