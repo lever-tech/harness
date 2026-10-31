@@ -9,6 +9,7 @@ description = "Portable values, formats and rules for lh"
 doctest = false
 
 [dependencies]
+regex-lite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

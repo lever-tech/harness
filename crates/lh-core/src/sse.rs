@@ -1,9 +1,6 @@
 //! Bounded SSE framing. Lines end with LF or CRLF. EOF publishes nothing.
-use crate::{
-    error::{Error, Result},
-    file,
-};
-use std::io::BufRead;
+use crate::error::{Error, Result};
+use std::io::{BufRead, Read};
 
 #[derive(Debug)]
 pub struct Event {
@@ -65,7 +62,8 @@ impl<R: BufRead> Events<R> {
     /// unended line.
     fn line(&mut self) -> Result<Option<Vec<u8>>> {
         let max = self.limit + 2;
-        let mut line = file::line(&mut self.input, max)?;
+        let mut line = Vec::new();
+        (self.input.by_ref().take(max as u64)).read_until(b'\n', &mut line)?;
         if line.pop() != Some(b'\n') {
             return match line.len() + 1 {
                 n if n >= max => Err(Error::new("SseLimit")),

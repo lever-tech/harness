@@ -569,8 +569,9 @@ pub(super) mod tests {
 
     #[test]
     fn finished_tool_logs_leave_wrapping_to_the_view() {
-        use crate::{clock::Clock, session::Record, turn::Event};
+        use crate::{clock::Clock, turn::Event};
         use lh_core::conversation::{Call as ToolCall, Message, Role, Status, ToolResult};
+        use lh_core::record::Record;
         let description = "Check phase-event transport compatibility, tool-output detection, cancellation handling, and existing model test support.";
         for width in [1, 20, 70, 120] {
             let mut state = State::new(Default::default(), Default::default(), Clock::test(None));

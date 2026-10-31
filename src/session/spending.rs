@@ -1,11 +1,12 @@
 //! Bounded, read-only descendant accounting. Keep one total and one append
 //! cursor per log, not its history; a finished turn adds nothing a second time.
-use super::{HISTORY_LIMIT, Record, Tail};
+use super::{HISTORY_LIMIT, Tail};
 use crate::{
     cancel::{self, Flag},
     error::{Error, Result},
     file::Directory,
 };
+use lh_core::record::Record;
 use lh_core::{conversation, text, usage::UsageTotal};
 use std::{
     collections::HashSet,
@@ -86,7 +87,7 @@ impl Spending {
                     }
                     match node.read(&log, stamp, flag) {
                         Ok(found) => names = found,
-                        Err(error) if error.name() == "Cancelled" => node.seen = None,
+                        Err(error) if error.name() == Error::CANCELLED => node.seen = None,
                         Err(_) => {}
                     }
                 }
@@ -404,10 +405,10 @@ mod tests {
     use super::*;
     use crate::{
         file,
-        session::{Attempt, Frame, Header, LOG, Outcome, Session},
-        wire::Wire,
+        session::{LOG, Session},
     };
     use lh_core::usage::Usage;
+    use lh_core::{record::Attempt, record::Frame, record::Header, record::Outcome, wire::Wire};
     use std::{
         io::Write,
         os::unix::fs::{PermissionsExt, symlink},
@@ -602,7 +603,7 @@ mod tests {
                 unreachable!();
             };
             exchange.error = Some("IncompleteResponse".into());
-            Record::Warm(crate::session::Warm {
+            Record::Warm(lh_core::record::Warm {
                 at_ms: 2,
                 phase: lh_core::warming::Phase::Idle,
                 source,

@@ -1,12 +1,13 @@
 //! Following a log as other processes append to it, without a lock: only
 //! whole lines are read, so a record still being written waits for the next
 //! read.
-use super::{Frame, HEADER_LIMIT, LOG, RECORD_LIMIT, Record, Settings};
+use super::{HEADER_LIMIT, LOG, RECORD_LIMIT};
 use crate::{
     error::{Error, Result},
     file::{self, Directory, Open},
 };
 use lh_core::json;
+use lh_core::record::{Frame, Record, Settings};
 use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     ops::Range,
@@ -185,7 +186,8 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Outcome, VERSION};
+    use crate::session::VERSION;
+    use lh_core::record::Outcome;
     use lh_testkit::tempdir;
     use std::{fs, io::Write};
     fn write_log(path: &Path, bytes: &[u8]) {

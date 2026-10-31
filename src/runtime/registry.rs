@@ -7,9 +7,9 @@ use crate::{
     cancel::Flag,
     clock::Clock,
     error::{Error, Result},
-    policy::Approval,
     turn::{ChildStart, Spawn},
 };
+use lh_core::policy::Approval;
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -45,7 +45,7 @@ impl QuestionBudget {
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Charge> {
         let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if used.0 >= 65 || used.1 + bytes > 1024 * 1024 {
-            return Err(Error::new("RuntimeQuestionLimit"));
+            return Err(Error::new(Error::RUNTIME_QUESTION_LIMIT));
         }
         used.0 += 1;
         used.1 += bytes;
@@ -249,7 +249,7 @@ impl Registry {
         Arc::new(move |mut start: ChildStart| {
             let registry = registry.upgrade().ok_or(Error::new("RuntimeUnavailable"))?;
             if start.link.load(Ordering::Acquire) {
-                return Err(Error::new("Cancelled"));
+                return Err(Error::new(Error::CANCELLED));
             }
             if let Some(parent) = &parent {
                 let owner = registry

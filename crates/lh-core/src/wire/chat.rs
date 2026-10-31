@@ -1,16 +1,17 @@
 use super::{
-    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Reasoning, Request, Wire,
-    append, bounded,
+    Decode, Effort, ITEM_LIMIT, ModelResult, Prefix, REPLAY_LIMIT, Reasoning, Request, Target,
+    Wire, append, bounded,
 };
 use crate::{
-    error::{Error, Result},
-    media::{Media, Urls},
-    sse,
-};
-use lh_core::{
     conversation::{self, Call, Function, Message, Replay, Role},
     json::{self, field, optional, present},
     usage::{Speed, Usage},
+};
+use crate::{
+    digest::Digest,
+    error::{Error, Result},
+    media::{Media, Urls},
+    sse,
 };
 use serde_json::{Map, Value, json};
 
@@ -124,7 +125,7 @@ impl Decode for Decoder {
         }
         conversation::validate_calls(&message.tool_calls)?;
         if self.content.trim().is_empty() && message.tool_calls.is_empty() {
-            return Err(Error::new("EmptyResponse"));
+            return Err(Error::new(Error::EMPTY_RESPONSE));
         }
         Ok(ModelResult {
             message,
@@ -390,14 +391,19 @@ fn accounting(value: &Value, finish: &str) -> Result<bool> {
 /// The request body without `extra_body`, which the caller merges, and the
 /// hash of all it sends: the `Prefix` of its reply.
 pub fn request(
-    model: &str,
+    to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
     urls: &mut Urls,
-    max_tokens: Option<u32>,
-    effort: Option<Effort>,
-    reasoning: Reasoning,
+    digest: Digest,
 ) -> Result<Request> {
+    let &Target {
+        model,
+        max_tokens,
+        effort,
+        reasoning,
+        ..
+    } = to;
     for message in messages {
         validate_replay(message)?;
     }
@@ -405,7 +411,7 @@ pub fn request(
         .map(|tool| json!({"type":"function","function":tool}))
         .collect();
     let tools = Value::from(tools);
-    let mut prefix = Prefix::new(&tools);
+    let mut prefix = Prefix::new(&tools, digest);
     // Tool messages are text only: the files of a batch of calls follow it
     // in one user message.
     let mut wired = Vec::new();
@@ -529,19 +535,17 @@ mod tests {
         max_tokens: Option<u32>,
         effort: Option<Effort>,
     ) -> Result<Request> {
-        super::request(
+        let to = Target {
             model,
-            tools,
-            messages,
-            urls,
             max_tokens,
             effort,
-            Reasoning::Text,
-        )
+            ..Target::default()
+        };
+        super::request(&to, tools, messages, urls, lh_testkit::sha256)
     }
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
-            include_str!("../prompts/shell.md"),
+            include_str!("../../../../src/prompts/shell.md"),
             60,
             &[],
         )]
@@ -918,14 +922,17 @@ mod tests {
             Message::text(Role::User, "go on".into()),
         ];
         let body = |reasoning: Reasoning| {
+            let to = Target {
+                model: "m",
+                reasoning,
+                ..Target::default()
+            };
             super::request(
-                "m",
+                &to,
                 tool(),
                 &history,
                 &mut Urls::default(),
-                None,
-                None,
-                reasoning,
+                lh_testkit::sha256,
             )
             .unwrap()
             .body
@@ -1197,7 +1204,7 @@ mod tests {
         let rules = changed(0, Message::text(Role::System, "new rules".into()));
         assert_eq!(sent(&rules, tool()), [false, false]);
         let tools = vec![conversation::shell_schema(
-            include_str!("../prompts/shell.md"),
+            include_str!("../../../../src/prompts/shell.md"),
             61,
             &[],
         )];

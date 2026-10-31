@@ -45,10 +45,10 @@ task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--a
 task("test", seq(
   tests(10, "-p", "lh", "--lib"),
   tests(16, "-p", "lh", "--test", "binary"),
-  tests(5, "-p", "lh", "--test", "spawn"),
-  tests(3, "-p", "lh-core"),
+  tests(4, "-p", "lh", "--test", "spawn"),
+  tests(5, "-p", "lh-core"),
   tests(3, "-p", "lh-front"),
-  tests(3, "-p", "lh-wasm")
+  tests(2, "-p", "lh-wasm")
 ))
 -- The page's tests that need no WebAssembly build: `web/lh.test.mjs` needs
 -- one and runs in `wasm-test`.

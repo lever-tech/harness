@@ -72,7 +72,7 @@ pub fn locate(sessions: &Path, argument: &str) -> Result<PathBuf> {
         return Err(Error::new("InvalidArgument"));
     }
     find(sessions, argument)
-        .ok_or_else(|| Error::new("UnknownSession").path(sessions.join(argument)))
+        .ok_or_else(|| Error::new(Error::UNKNOWN_SESSION).path(sessions.join(argument)))
 }
 
 /// The id of the session at `path` under `sessions`: its directory's name,

@@ -175,7 +175,7 @@ impl Failure {
     pub fn result(&self) -> Result<Outcome> {
         match self.error.as_deref() {
             None => Ok(self.outcome.unwrap_or(Outcome::Completed)),
-            Some("Cancelled") => Err(Error::new("Cancelled")),
+            Some("Cancelled") => Err(Error::new(Error::CANCELLED)),
             Some("SessionChanged") => Err(Error::new("SessionChanged")),
             Some("SessionBusy") => Err(Error::new("SessionBusy")),
             Some(_) => Err(Error::new("RemoteTurnFailed")),

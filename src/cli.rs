@@ -10,15 +10,16 @@ use crate::{
     http::Client,
     mcp::{Failure as McpFailure, Launch, Servers},
     output,
-    policy::{Action, Rules, Verdict},
     record::Failure,
-    roff,
-    session::{self, Attempt, Outcome, PolicyRecord, Record},
+    roff, session,
     turn::{self, Event, Task},
     ui,
-    wire::Effort,
 };
-use lh_core::{conversation::Role, text};
+use lh_core::{conversation::Role, error::Class, text};
+use lh_core::{
+    policy::Action, policy::Rules, policy::Verdict, record::Attempt, record::Outcome,
+    record::PolicyRecord, record::Record, wire::Effort,
+};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -207,7 +208,7 @@ fn spec(args: &[String]) -> Option<&'static (&'static str, &'static str, &'stati
     (SPECS.iter().find(|(words, ..)| given(words))).or(bare.then_some(&SPECS[0]))
 }
 fn parse(args: &[String]) -> Result<Invocation<'_>> {
-    let invalid = || Error::new("InvalidInvocation");
+    let invalid = || Error::new(Error::INVALID_INVOCATION);
     if args.len() > 32 {
         return Err(invalid());
     }
@@ -502,7 +503,10 @@ pub fn main() -> u8 {
         }
         let args = raw
             .into_iter()
-            .map(|a| a.into_string().map_err(|_| Error::new("InvalidInvocation")))
+            .map(|a| {
+                a.into_string()
+                    .map_err(|_| Error::new(Error::INVALID_INVOCATION))
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut out = output::Stdout::new()?;
         match args.as_slice() {
@@ -605,7 +609,7 @@ fn turn_once(
     };
     let seen = match session::follow(&path, &cancel::CANCELLED) {
         Ok((_, tail)) => tail.bytes(),
-        Err(error) if error.name() == "FileNotFound" => 0,
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => 0,
         Err(error) => return Err(error),
     };
     let client =
@@ -617,7 +621,7 @@ fn turn_once(
                 admission
             }
             Err(error) => {
-                *may_run = matches!(error.name(), "RuntimeAmbiguous" | "RuntimeProtocol");
+                *may_run = error.class() == Class::Uncertain;
                 return Err(error);
             }
         };
@@ -626,9 +630,9 @@ fn turn_once(
         emit(Event::Record(record))?;
     }
     let diagnostic = failure.diagnostic;
-    let completed = completed.ok_or(Error::new("RuntimeProtocol"))?;
+    let completed = completed.ok_or(Error::new(Error::RUNTIME_PROTOCOL))?;
     let Record::Done { outcome, error, .. } = &completed else {
-        return Err(Error::new("RuntimeProtocol"));
+        return Err(Error::new(Error::RUNTIME_PROTOCOL));
     };
     if error.is_some() {
         remote_failure(&completed, diagnostic.as_ref(), invocation.get("config"))?;
@@ -685,7 +689,7 @@ fn follow_scripted(
                 stopping = Some(clock.now() + Duration::from_secs(5));
             }
             if stopping.is_some_and(|end| clock.now() >= end) {
-                return Err(Error::new("Cancelled"));
+                return Err(Error::new(Error::CANCELLED));
             }
         }
         // What no file holds, whole: the run, the end it reported, the
@@ -966,7 +970,9 @@ fn config_path(invocation: &Invocation<'_>) -> Result<PathBuf> {
 fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Result<T> {
     match loaded {
         Err(error)
-            if error.name() == "FileNotFound" && !invocation.has("config") && !path.exists() =>
+            if error.name() == Error::FILE_NOT_FOUND
+                && !invocation.has("config")
+                && !path.exists() =>
         {
             let hint = format!(
                 "lh: no config at {}; create one with: lh init\n",
@@ -1019,11 +1025,7 @@ fn failure(error: Error, config: Option<&str>) -> u8 {
     if cancel::check(&cancel::CANCELLED).is_err() {
         return 130;
     }
-    match error.name() {
-        "InvalidInvocation" => 2,
-        "Cancelled" => 130,
-        _ => 1,
-    }
+    error.class().exit_code()
 }
 fn files_hint(dir: &Path, config: Option<&str>) -> Result<()> {
     let quote = text::shell_word;
@@ -1188,18 +1190,15 @@ fn headless(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         }
     }
     let Record::Done { outcome, error, .. } = result? else {
-        return Err(Error::new("RuntimeProtocol"));
+        return Err(Error::new(Error::RUNTIME_PROTOCOL));
     };
     if let Some(error) = error {
-        return Ok(
-            if error == "Cancelled" || cancel::check(&cancel::CANCELLED).is_err() {
-                130
-            } else {
-                1
-            },
-        );
+        return Ok(match cancel::check(&cancel::CANCELLED) {
+            Err(_) => 130,
+            Ok(()) => Class::of(&error).exit_code(),
+        });
     }
-    Ok(match outcome.ok_or(Error::new("RuntimeProtocol"))? {
+    Ok(match outcome.ok_or(Error::new(Error::RUNTIME_PROTOCOL))? {
         Outcome::ApprovalRequired => 4,
         Outcome::Completed => 0,
     })
@@ -1373,7 +1372,7 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
         let listed = running.tools(name, &launch, true, until);
         let tools = listed.map_err(|failure| {
             let why = match failure {
-                McpFailure::Cancelled => return Error::new("Cancelled"),
+                McpFailure::Cancelled => return Error::new(Error::CANCELLED),
                 McpFailure::Timeout => format!("no list within {}s", timeout.as_secs()),
                 McpFailure::Failed(why) => why,
             };

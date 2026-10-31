@@ -23,12 +23,20 @@ use crate::{
     executor::{self, Argv},
     file::{self, Directory},
     media::{self, Media, Store},
-    session::{self, Entry, Frame, History, Record, Settings},
+    session,
     turn::{self, Task},
+};
+
+use input::{Code, Input, Key};
+use lh_core::{command::Command, error::Class};
+use lh_core::{
+    history::History,
+    record::Entry,
+    record::Frame,
+    record::Record,
+    record::Settings,
     wire::{Effort, Wire},
 };
-use input::{Code, Input, Key};
-use lh_core::command::Command;
 use lh_front::pick::{Item, Kind, Pick};
 use lh_front::state::Child;
 use line::{Line, Row, RowKind, plural};
@@ -131,7 +139,7 @@ struct Opened {
     cfg: Config,
     path: PathBuf,
     existing: bool,
-    history: session::History,
+    history: lh_core::history::History,
     /// The log length the replay showed: where the reader goes on from.
     seen: u64,
     name: Option<String>,
@@ -521,11 +529,13 @@ impl<'a> Ui<'a> {
                     Err(error) => {
                         self.state.fail(&error);
                         self.state.prompt.set(text);
-                        self.state.note(match error.name() {
-                            "RuntimeChanged" => "the turn changed; the prompt is back, send again",
+                        self.state.note(match (error.name(), error.class()) {
+                            ("RuntimeChanged", _) => {
+                                "the turn changed; the prompt is back, send again"
+                            }
                             // The command went out and its answer did not
                             // come back: the runtime may have taken it.
-                            "RuntimeAmbiguous" | "RuntimeDisconnected" | "RuntimeProtocol" => {
+                            (_, Class::Uncertain) => {
                                 "may have been sent; check the transcript before sending again"
                             }
                             _ => "the prompt is back",
@@ -566,7 +576,7 @@ impl<'a> Ui<'a> {
                     Ok(Some(snippet::Found::One { path, .. })) => {
                         snippet::text(&path, room, runs, || self.output(&path, room, term))
                     }
-                    Ok(_) => Err(Error::new("FileNotFound")),
+                    Ok(_) => Err(Error::new(Error::FILE_NOT_FOUND)),
                     Err(error) => Err(error),
                 };
                 self.state.insert(start, text);
@@ -1262,7 +1272,7 @@ impl<'a> Ui<'a> {
     fn rewind(&mut self, count: usize) -> Result<()> {
         let nothing = || Error::new("NothingToRewind");
         let (history, read) = match session::follow(&self.path, &cancel::CANCELLED) {
-            Err(error) if error.name() == "FileNotFound" => return Err(nothing()),
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => return Err(nothing()),
             read => read?,
         };
         // The prompts dropped are ones the user saw.
@@ -1290,7 +1300,7 @@ impl<'a> Ui<'a> {
     /// The prompts `/rewind` can drop, newest first: N drops the last N.
     fn prompts(&self) -> Result<Vec<Item>> {
         let history = match session::history(&self.path, &cancel::CANCELLED) {
-            Err(error) if error.name() == "FileNotFound" => None,
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => None,
             read => Some(read?),
         };
         let typed = history
@@ -1401,7 +1411,7 @@ impl<'a> Ui<'a> {
             history.header().ok_or(Error::new("InvalidSession"))?;
             (history, follow.bytes())
         } else {
-            (session::History::default(), 0)
+            (lh_core::history::History::default(), 0)
         };
         Ok(Opened {
             cfg,
@@ -1595,7 +1605,7 @@ impl<'a> Ui<'a> {
     fn resume(&mut self, arg: &str) -> Result<()> {
         let path = session::locate(self.sessions, arg)?;
         let cfg = turn::resume(self.config_path, &path, None, false)?;
-        let cfg = cfg.ok_or_else(|| Error::new("UnknownSession").path(&path))?;
+        let cfg = cfg.ok_or_else(|| Error::new(Error::UNKNOWN_SESSION).path(&path))?;
         self.open(cfg, path, None)
     }
     /// Edit the conversation and the prompt in `$VISUAL` or `$EDITOR`.
@@ -1659,7 +1669,7 @@ impl<'a> Ui<'a> {
         // be framed before its first prompt.
         let mut history = match session::history(&self.path, &cancel::CANCELLED) {
             Ok(history) => history,
-            Err(error) if error.name() == "FileNotFound" => History::default(),
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => History::default(),
             Err(error) => return Err(error),
         };
         let fresh = history.messages.is_empty();
@@ -3798,13 +3808,13 @@ mod tests {
     fn session_log(path: &std::path::Path) -> super::session::Session {
         let mut log = super::session::Session::open(path).unwrap().0;
         log.start(
-            super::session::Header {
+            lh_core::record::Header {
                 environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                 created_ms: 0,
             },
-            super::session::Frame {
+            lh_core::record::Frame {
                 endpoint: "http://127.0.0.1:1/model".into(),
-                wire: crate::wire::Wire::ChatCompletions,
+                wire: lh_core::wire::Wire::ChatCompletions,
                 model: "fixture".into(),
                 effort: None,
                 max_tokens: None,

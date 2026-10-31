@@ -13,12 +13,11 @@ use crate::{
     config::{self, Config},
     error::{Error, Result},
     file,
-    policy::Approval,
     runtime::{Client, Failure, Receipt, Returned},
-    session::{self, Entry, Record, Settings},
+    session,
     turn::{self, Task},
-    wire::Effort,
 };
+
 use http::Stream;
 use lh_core::authority::Question;
 use lh_core::{
@@ -31,6 +30,7 @@ use lh_core::{
     live::Kind as LiveLine,
     wire::{Failed, Recorded, RecordedSettings, redact},
 };
+use lh_core::{policy::Approval, record::Entry, record::Record, record::Settings, wire::Effort};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -289,10 +289,10 @@ impl Serve {
         let path = if id == self.initial && self.initial_path.exists() {
             self.initial_path.clone()
         } else {
-            session::find(&self.sessions, id).ok_or(Error::new("UnknownSession"))?
+            session::find(&self.sessions, id).ok_or(Error::new(Error::UNKNOWN_SESSION))?
         };
         if session::id(&self.sessions, &path) != id {
-            return Err(Error::new("UnknownSession"));
+            return Err(Error::new(Error::UNKNOWN_SESSION));
         }
         let (_, settings) = session::recorded(&path)?;
         if settings
@@ -302,7 +302,7 @@ impl Serve {
             return Err(Error::new("SessionProfileMismatch"));
         }
         let mut cfg = turn::resume(&self.config_path, &path, None, true)?
-            .ok_or(Error::new("UnknownSession"))?;
+            .ok_or(Error::new(Error::UNKNOWN_SESSION))?;
         if cfg.name != self.cfg.name {
             return Err(Error::new("SessionProfileMismatch"));
         }
@@ -371,7 +371,7 @@ impl Serve {
     fn landing(&self) -> Result<String> {
         match self.view(&self.initial) {
             Ok(_) => Ok(page(&self.initial)),
-            Err(error) if error.name() == "UnknownSession" => Ok(page(&self.reserve(None)?)),
+            Err(error) if error.name() == Error::UNKNOWN_SESSION => Ok(page(&self.reserve(None)?)),
             Err(error) => Err(error),
         }
     }
@@ -868,7 +868,7 @@ impl View {
         };
         let status = match client.status(self.streams > 0) {
             Ok(status) => status,
-            Err(error) if error.name() == "RuntimeQuestionLimit" => {
+            Err(error) if error.name() == Error::RUNTIME_QUESTION_LIMIT => {
                 // Keep exact pending targets until a complete read snapshot
                 // fits. This is not transport loss or an action retry.
                 return;
@@ -1043,7 +1043,7 @@ impl View {
     fn rewind(&mut self, count: usize) -> Result<()> {
         let nothing = || Error::new("NothingToRewind");
         let (history, follow) = match session::follow(&self.path, &cancel::CANCELLED) {
-            Err(error) if error.name() == "FileNotFound" => return Err(nothing()),
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => return Err(nothing()),
             read => read?,
         };
         if self.seen != Some(follow.bytes()) {
@@ -1070,7 +1070,7 @@ impl View {
 fn cache(serve: &mut View, _: Option<String>) -> Result<bool> {
     let history = match session::history(&serve.path, &cancel::CANCELLED) {
         Ok(history) => history,
-        Err(error) if error.name() == "FileNotFound" => session::History::default(),
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => lh_core::history::History::default(),
         Err(error) => return Err(error),
     };
     serve.note(&lh_front::state::cache_diagnostic(
@@ -1556,7 +1556,7 @@ fn route(
         Ok(()) => Ok(()),
         Err(error) => http::json(
             &mut stream,
-            http::status(&error),
+            error.class().http_status(),
             &json!({"error": error.name()}),
         ),
     }
@@ -1825,7 +1825,7 @@ impl View {
     fn facts(&self) -> AuthorityEvent {
         let mut head = vec![self.cfg.name.clone()];
         if let Some(effort) =
-            (self.cfg.reasoning_effort()).filter(|effort| *effort != crate::wire::Effort::Default)
+            (self.cfg.reasoning_effort()).filter(|effort| *effort != lh_core::wire::Effort::Default)
         {
             head.push(effort.label().into());
         }
@@ -1868,7 +1868,7 @@ impl View {
                     reading.warm_requests = history.warm_requests;
                     reading.accounted = Some(tail.bytes());
                 }
-                Err(error) if error.name() == "FileNotFound" => {}
+                Err(error) if error.name() == Error::FILE_NOT_FOUND => {}
                 Err(error) => return Err(error),
             }
         }
@@ -2294,7 +2294,7 @@ impl View {
         }
         let (history, tail) = match session::follow(&self.path, &cancel::CANCELLED) {
             Ok(read) => read,
-            Err(error) if error.name() == "FileNotFound" => {
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => {
                 // A session that has not begun has nothing to show yet, but a
                 // client still learns once what it is attached to.
                 reading.tail = Some(session::Tail::new(&self.path, 0));
@@ -2742,7 +2742,7 @@ mod tests {
         let mut serve = offline_view(tmp.path());
         let (mut log, _) = session::Session::open(&serve.path).unwrap();
         log.start(
-            session::Header {
+            lh_core::record::Header {
                 environment: serve.cfg.profile.environment.clone(),
                 created_ms: 0,
             },
@@ -3318,7 +3318,7 @@ mod tests {
         let mut state = view.lock().unwrap();
         let (mut log, _) = session::Session::open(&state.path).unwrap();
         log.start(
-            session::Header {
+            lh_core::record::Header {
                 environment: state.cfg.profile.environment.clone(),
                 created_ms: 0,
             },
@@ -4108,7 +4108,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             wait_finished(&terminal, other.run).outcome,
-            Some(session::Outcome::Completed)
+            Some(lh_core::record::Outcome::Completed)
         );
         wait_idle(&view);
         for edited in [false, true] {
@@ -4118,7 +4118,7 @@ mod tests {
                 session::edit(
                     &path,
                     &history.messages,
-                    vec![session::Entry::Keep(0)],
+                    vec![lh_core::record::Entry::Keep(0)],
                     &cancel::CANCELLED,
                 )
                 .unwrap();
@@ -4486,7 +4486,7 @@ mod tests {
         file::create_dir(path.parent().unwrap()).unwrap();
         let (mut log, _) = session::Session::open(&path).unwrap();
         log.start(
-            session::Header {
+            lh_core::record::Header {
                 environment: cfg.profile.environment.clone(),
                 created_ms: 0,
             },
@@ -4562,7 +4562,7 @@ mod tests {
             .unwrap();
         let (mut log, _) = session::Session::open(&path).unwrap();
         log.start(
-            session::Header {
+            lh_core::record::Header {
                 environment: cfg.profile.environment.clone(),
                 created_ms: 0,
             },
@@ -6123,7 +6123,7 @@ mod tests {
         };
         assert_eq!(
             wait_finished(&terminal, first.run).outcome,
-            Some(session::Outcome::Completed)
+            Some(lh_core::record::Outcome::Completed)
         );
         wait_idle(&view);
         let (target, path) = {
@@ -6191,7 +6191,7 @@ mod tests {
         drop(state);
         assert_eq!(
             wait_finished(&terminal, receipt.run).outcome,
-            Some(session::Outcome::Completed)
+            Some(lh_core::record::Outcome::Completed)
         );
         wait_idle(&view);
         assert_eq!(peer.finish().len(), 2);

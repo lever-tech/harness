@@ -12,12 +12,12 @@ use crate::{
     config::Config,
     error::{Error, Result},
     file,
-    policy::Approval,
     runtime::{self, Client},
     session,
     turn::{Event, Task},
 };
 use lh_core::authority::Question;
+use lh_core::policy::Approval;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -138,7 +138,7 @@ impl Worker {
                     };
                     let (status, through) = match read {
                         Ok(read) => read,
-                        Err(error) if error.name() == "RuntimeQuestionLimit" => {
+                        Err(error) if error.name() == Error::RUNTIME_QUESTION_LIMIT => {
                             // A mixed parent/child snapshot can race question
                             // replacement. Retry only this read, retaining the
                             // current questions and connection, never actions.
@@ -281,9 +281,9 @@ impl Worker {
     }
     pub(super) fn settle(
         &self,
-        base: Option<&session::Settings>,
-        now: &session::Settings,
-        effort: Option<crate::wire::Effort>,
+        base: Option<&lh_core::record::Settings>,
+        now: &lh_core::record::Settings,
+        effort: Option<lh_core::wire::Effort>,
     ) -> Result<()> {
         self.client
             .lock()

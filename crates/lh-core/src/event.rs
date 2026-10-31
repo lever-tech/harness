@@ -190,7 +190,6 @@ pub enum AuthorityEvent {
         busy: bool,
         warming: crate::warming::Status,
         /// Whole-log refresh totals, replacing a bounded replay's partial fold.
-        #[serde(with = "usage_total::Total")]
         warming_usage: crate::usage::UsageTotal,
         warm_requests: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,32 +219,6 @@ pub enum AuthorityEvent {
     /// stream, and re-encodes it unchanged.
     #[serde(untagged)]
     Unknown(serde_json::Value),
-}
-
-// UsageTotal is an in-memory fold, not a log record. Its authority projection
-// is explicit here so a bounded replay can restore all refresh accounting.
-mod usage_total {
-    use crate::usage::{Rate, Usage, UsageTotal};
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Deserialize, Serialize)]
-    #[serde(remote = "UsageTotal")]
-    pub(super) struct Total {
-        prompt: u64,
-        completion: u64,
-        cached: u64,
-        cache_write: u64,
-        cache_write_1h: u64,
-        reasoning: u64,
-        last: Option<Usage>,
-        complete: bool,
-        cost_usd: f64,
-        priced: bool,
-        estimated: bool,
-        unpriced: bool,
-        encode: Rate,
-        decode: Rate,
-    }
 }
 
 /// What the wire promises, as tests: one tag per event, the identity a

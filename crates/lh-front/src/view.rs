@@ -667,7 +667,7 @@ fn message_of(message: RecordedMessage) -> Message {
 fn failure_result(failure: &wire::Failed) -> Result<Outcome> {
     match failure.error.as_deref() {
         None => Ok(failure.outcome.unwrap_or(Outcome::Completed)),
-        Some("Cancelled") => Err(Error::new("Cancelled")),
+        Some("Cancelled") => Err(Error::new(Error::CANCELLED)),
         Some("SessionChanged") => Err(Error::new("SessionChanged")),
         Some("SessionBusy") => Err(Error::new("SessionBusy")),
         Some(_) => Err(Error::new("RemoteTurnFailed")),

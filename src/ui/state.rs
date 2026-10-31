@@ -19,7 +19,6 @@ use crate::turn::Request;
 use crate::{
     clock::Clock,
     error::{Error, Result},
-    session::{History, Outcome, Record},
     turn::Event,
 };
 use lh_core::command::{Command, parse};
@@ -29,6 +28,7 @@ use lh_core::{
     conversation::{self, Message, Role},
     usage::Rate,
 };
+use lh_core::{history::History, record::Outcome, record::Record};
 #[cfg(test)]
 use lh_front::width::columns;
 use lh_front::{
@@ -41,11 +41,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-use crate::policy::Approval;
 /// Profile facts shown; set from the configuration. The portable core owns
 /// them; the host's own sit beside them in [`Host`].
 pub use lh_core::meta::Meta;
+#[cfg(test)]
+use lh_core::policy::Approval;
 pub use lh_front::state::{Action, Click, Core, Frame, Local, Pinned, Program, Selection};
 #[cfg(test)]
 use lh_front::state::{COMPACTING, Call, GUARD, ModelActivity, duration};
@@ -769,7 +769,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{executor::ShellCall, session::Attempt};
+    use crate::executor::ShellCall;
+    use lh_core::record::Attempt;
     use lh_core::{
         command::{entries, usages},
         conversation::{Call as ToolCall, Function, ToolResult},
@@ -1419,12 +1420,12 @@ mod tests {
         say(&mut ui, reply);
         let why = r#"shell rule 3 "git push.*": deny"#;
         ui.update(Event::Record(Record::Policy(
-            crate::session::PolicyRecord {
+            lh_core::record::PolicyRecord {
                 tool_call_id: "one".into(),
                 command: Some("git push".into()),
                 mcp: None,
                 agent: None,
-                decision: Some(crate::policy::Action::Deny),
+                decision: Some(lh_core::policy::Action::Deny),
                 rule: Some(3),
                 why: Some(why.into()),
                 approval: None,
@@ -2092,7 +2093,7 @@ mod tests {
         assert_eq!(ui.activity, Some("thinking"));
         assert!(ui.take().is_empty());
         ui.local.width = 34;
-        finish(&mut ui, Err(Error::new("Cancelled")), 0);
+        finish(&mut ui, Err(Error::new(Error::CANCELLED)), 0);
         let lines = ui.take();
         // The end of the turn is a row the user reads: the calls above it
         // fold into one row, and the end line follows it.

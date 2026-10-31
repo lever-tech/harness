@@ -14,17 +14,16 @@ use crate::{
     error::{Error, Result},
     executor::{Argv, Variables},
     mcp::Servers,
-    policy::Approval,
     queue::Queue,
-    session::{self, Outcome, Record, Settings},
+    session,
     turn::{self, ChildStart, Event, Sink, Task, Work},
-    wire::Effort,
 };
 use lh_core::{
     authority::Question,
     conversation::{PROMPT_LIMIT, Role},
     json,
 };
+use lh_core::{policy::Approval, record::Outcome, record::Record, record::Settings, wire::Effort};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{Read, Seek, SeekFrom},
@@ -642,7 +641,7 @@ impl Session {
         }
         let mut writer = match session::Session::existing(&self.path) {
             Ok(writer) => writer,
-            Err(error) if error.name() == "FileNotFound" => return Ok(false),
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => return Ok(false),
             Err(error) => return Err(error),
         };
         writer.load(&crate::cancel::Flag::new(false))?;
@@ -1170,7 +1169,7 @@ impl Session {
         state.finish_sequence += 1;
         end.sequence = state.finish_sequence;
         let result = if stopped {
-            Err(Error::new("Cancelled"))
+            Err(Error::new(Error::CANCELLED))
         } else if let Some(error) = &end.error {
             Err(Error::new("ChildFailed").with(crate::error::Fact::Reason(error.clone())))
         } else {
@@ -1482,10 +1481,10 @@ impl State {
     }
     fn question(&mut self, question: Question) -> Result<()> {
         let bytes = json::encode(&question, QUESTION_BYTES)
-            .map_err(|_| Error::new("RuntimeQuestionLimit"))?
+            .map_err(|_| Error::new(Error::RUNTIME_QUESTION_LIMIT))?
             .len();
         if self.questions.len() >= QUESTIONS || self.question_bytes + bytes > QUESTION_BYTES {
-            return Err(Error::new("RuntimeQuestionLimit"));
+            return Err(Error::new(Error::RUNTIME_QUESTION_LIMIT));
         }
         let charge = self
             .budget
@@ -1721,7 +1720,7 @@ mod tests {
         let (mut writer, _) = session::Session::open(&owner.path).unwrap();
         writer
             .start(
-                session::Header {
+                lh_core::record::Header {
                     environment: cfg.profile.environment.clone(),
                     created_ms: clock.wall_ms(),
                 },
@@ -3768,7 +3767,7 @@ mod tests {
             tmp.path(),
             Some(0),
             Some(first),
-            &Record::done(&Err(Error::new("Cancelled")), 0)
+            &Record::done(&Err(Error::new(Error::CANCELLED)), 0)
         ));
     }
     #[test]
@@ -3934,7 +3933,7 @@ mod tests {
             let mut state = lock(&session.state);
             state
                 .event(
-                    Event::Record(Record::done(&Err(Error::new("Cancelled")), 0)),
+                    Event::Record(Record::done(&Err(Error::new(Error::CANCELLED)), 0)),
                     &session.path,
                 )
                 .unwrap();
@@ -4453,7 +4452,7 @@ mod tests {
                 let (mut writer, _) = session::Session::open(&owner.path).unwrap();
                 writer
                     .start(
-                        session::Header {
+                        lh_core::record::Header {
                             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                             created_ms: 0,
                         },
@@ -4755,7 +4754,7 @@ mod tests {
             let (mut writer, _) = session::Session::open(&session.path).unwrap();
             writer
                 .start(
-                    session::Header {
+                    lh_core::record::Header {
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
@@ -5409,7 +5408,7 @@ mod tests {
             let (mut writer, _) = session::Session::open(&session.path).unwrap();
             writer
                 .start(
-                    session::Header {
+                    lh_core::record::Header {
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },
@@ -5523,7 +5522,7 @@ mod tests {
             let (mut writer, _) = session::Session::open(&session.path).unwrap();
             writer
                 .start(
-                    session::Header {
+                    lh_core::record::Header {
                         environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
                         created_ms: 0,
                     },

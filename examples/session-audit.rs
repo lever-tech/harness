@@ -144,6 +144,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
     ("src/output.rs", include_bytes!("../src/output.rs")),
     ("src/policy.rs", include_bytes!("../src/policy.rs")),
     (
+        "crates/lh-core/src/policy.rs",
+        include_bytes!("../crates/lh-core/src/policy.rs"),
+    ),
+    (
         "src/prompts/agent.md",
         include_bytes!("../src/prompts/agent.md"),
     ),
@@ -213,8 +217,8 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../src/session/spending.rs"),
     ),
     (
-        "src/session/history.rs",
-        include_bytes!("../src/session/history.rs"),
+        "crates/lh-core/src/history.rs",
+        include_bytes!("../crates/lh-core/src/history.rs"),
     ),
     ("src/session/id.rs", include_bytes!("../src/session/id.rs")),
     (
@@ -226,7 +230,10 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../src/session/trace.rs"),
     ),
     ("src/roff.rs", include_bytes!("../src/roff.rs")),
-    ("src/sse.rs", include_bytes!("../src/sse.rs")),
+    (
+        "crates/lh-core/src/sse.rs",
+        include_bytes!("../crates/lh-core/src/sse.rs"),
+    ),
     ("src/turn.rs", include_bytes!("../src/turn.rs")),
     (
         "src/turn/agents.rs",
@@ -259,15 +266,21 @@ const RECIPE_INPUTS: &[(&str, &[u8])] = &[
         include_bytes!("../src/ui/terminal.rs"),
     ),
     ("src/ui/worker.rs", include_bytes!("../src/ui/worker.rs")),
-    ("src/wire.rs", include_bytes!("../src/wire.rs")),
     (
-        "src/wire/anthropic.rs",
-        include_bytes!("../src/wire/anthropic.rs"),
+        "crates/lh-core/src/wire.rs",
+        include_bytes!("../crates/lh-core/src/wire.rs"),
     ),
-    ("src/wire/chat.rs", include_bytes!("../src/wire/chat.rs")),
     (
-        "src/wire/responses.rs",
-        include_bytes!("../src/wire/responses.rs"),
+        "crates/lh-core/src/wire/anthropic.rs",
+        include_bytes!("../crates/lh-core/src/wire/anthropic.rs"),
+    ),
+    (
+        "crates/lh-core/src/wire/chat.rs",
+        include_bytes!("../crates/lh-core/src/wire/chat.rs"),
+    ),
+    (
+        "crates/lh-core/src/wire/responses.rs",
+        include_bytes!("../crates/lh-core/src/wire/responses.rs"),
     ),
     ("src/yaml.rs", include_bytes!("../src/yaml.rs")),
 ];

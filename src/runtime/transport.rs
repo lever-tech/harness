@@ -139,7 +139,7 @@ fn matches(greeting: &Greeting, executable: &Identity) -> Result<()> {
     // Paths remain provenance, not executable identity: a symlinked launch
     // of the same bytes must attach to the same authority.
     if greeting.executable.digest != executable.digest {
-        return Err(Error::new("RuntimeIdentity"));
+        return Err(Error::new(Error::RUNTIME_IDENTITY));
     }
     Ok(())
 }
@@ -177,7 +177,7 @@ impl Connection {
     /// reads the receipt it was owed; a fresh key asks the session again.
     pub fn call_keyed(&mut self, key: [u8; KEY], action: Action) -> Result<Reply> {
         if self.broken {
-            return Err(Error::new("RuntimeDisconnected"));
+            return Err(Error::new(Error::RUNTIME_DISCONNECTED));
         }
         let id = self
             .id
@@ -203,7 +203,7 @@ impl Connection {
             Ok(reply) => reply,
             Err(_) => {
                 self.broken = true;
-                return Err(Error::new("RuntimeAmbiguous"));
+                return Err(Error::new(Error::RUNTIME_AMBIGUOUS));
             }
         };
         match reply {
@@ -244,7 +244,7 @@ fn remote_error(name: String) -> Error {
     if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         Error::new("RuntimeRejected").with(Fact::Reason(name))
     } else {
-        Error::new("RuntimeProtocol")
+        Error::new(Error::RUNTIME_PROTOCOL)
     }
 }
 
@@ -475,7 +475,7 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
             stream.set_nonblocking(false)?;
             peer(&stream)?;
             if !matches!(greeting_reply(&mut stream)?, GreetingReply::Continue) {
-                return Err(Error::new("RuntimeProtocol"));
+                return Err(Error::new(Error::RUNTIME_PROTOCOL));
             }
             write(
                 &mut stream,
@@ -488,11 +488,11 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
                 )?,
             )?;
             let GreetingReply::Ready(greeting) = greeting_reply(&mut stream)? else {
-                return Err(Error::new("RuntimeProtocol"));
+                return Err(Error::new(Error::RUNTIME_PROTOCOL));
             };
             matches(&greeting, &identity)?;
             if !valid_incarnation(&greeting.incarnation) {
-                return Err(Error::new("RuntimeProtocol"));
+                return Err(Error::new(Error::RUNTIME_PROTOCOL));
             }
             Ok(Connection {
                 warnings: 0,
@@ -524,7 +524,10 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
     Err(Error::new("RuntimeStartup"))
 }
 fn startup_error(error: Error) -> Error {
-    if matches!(error.name(), "RuntimeProtocol" | "RuntimeIdentity") {
+    if matches!(
+        error.name(),
+        Error::RUNTIME_PROTOCOL | Error::RUNTIME_IDENTITY
+    ) {
         error.with(Fact::Detail("next", "the runtime named for this build answers as another executable; finish or cancel its work and close its views, or wait for it to exit, then retry; do not delete sockets or locks".into()))
     } else {
         error
@@ -782,7 +785,7 @@ fn serve_with_registry(
     }
     match stale_socket(&path) {
         Ok(_) => directory.remove(&name)?,
-        Err(error) if error.name() == "FileNotFound" => {}
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => {}
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(&path)?;
@@ -872,7 +875,7 @@ fn serve_with_registry(
                     // Every owner and MCP set is reaped, even if a view still
                     // retains its Session. No callback lock is held here.
                     shared.registry.clear();
-                    return Err(Error::new("RuntimeInterrupted"));
+                    return Err(Error::new(Error::RUNTIME_INTERRUPTED));
                 }
             }
             if startup.now() >= end {
@@ -1036,7 +1039,7 @@ fn handle(
                             .as_ref()
                             .is_some_and(|name| !lh_core::text::valid_label(name))
                     {
-                        Err(Error::new("RuntimeProtocol"))
+                        Err(Error::new(Error::RUNTIME_PROTOCOL))
                     } else {
                         let path = PathBuf::from(OsString::from_vec(path));
                         let sessions = PathBuf::from(OsString::from_vec(sessions));
@@ -1050,7 +1053,7 @@ fn handle(
                     }
                 }
                 action => match &view {
-                    None => Err(Error::new("RuntimeProtocol")),
+                    None => Err(Error::new(Error::RUNTIME_PROTOCOL)),
                     Some(view) => match action {
                         Action::StartScripted {
                             task,
@@ -1159,7 +1162,7 @@ fn write(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
             }
             stream.set_write_timeout(Some(left))?;
             match stream.write(part) {
-                Ok(0) => return Err(Error::new("RuntimeEof")),
+                Ok(0) => return Err(Error::new(Error::RUNTIME_EOF)),
                 Ok(count) => part = &part[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error.into()),
@@ -1169,7 +1172,7 @@ fn write(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 fn read<T: DeserializeOwned>(stream: &mut UnixStream, clock: &Clock) -> Result<T> {
-    let bytes = incoming(stream, clock)?.ok_or(Error::new("RuntimeEof"))?;
+    let bytes = incoming(stream, clock)?.ok_or(Error::new(Error::RUNTIME_EOF))?;
     json::parse(&bytes)
 }
 /// Only an authenticated, opened view gets an unbounded idle interval.
@@ -1222,7 +1225,7 @@ fn incoming(stream: &mut UnixStream, clock: &Clock) -> Result<Option<Vec<u8>>> {
     let end = clock.now() + WAIT;
     let mut head = [0; 4];
     match exact(stream, &mut head[..1], clock, end) {
-        Err(error) if error.name() == "RuntimeEof" => return Ok(None),
+        Err(error) if error.name() == Error::RUNTIME_EOF => return Ok(None),
         result => result?,
     }
     exact(stream, &mut head[1..], clock, end)?;
@@ -1258,7 +1261,7 @@ fn exact(
             )
         };
         if count == 0 {
-            return Err(Error::new("RuntimeEof"));
+            return Err(Error::new(Error::RUNTIME_EOF));
         }
         if count > 0 {
             bytes = &mut bytes[count as usize..];
@@ -1280,7 +1283,8 @@ fn exact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Config, policy::Approval, runtime::Client, session::Outcome};
+    use crate::{config::Config, runtime::Client};
+    use lh_core::{policy::Approval, record::Outcome};
     use lh_testkit::{HANG, Peer, call, chat, response, tempdir};
     use serde_json::json;
     use std::os::unix::fs::symlink;
@@ -2615,10 +2619,10 @@ mod tests {
         let durable = tail.read_through(own.log_end.unwrap()).unwrap().unwrap();
         assert_eq!(tail.bytes(), own.log_end.unwrap());
         assert!(durable.records.iter().any(|(_, record)| {
-            matches!(record, crate::session::Record::Message { message } if message.content.as_deref() == Some("scripted root"))
+            matches!(record, lh_core::record::Record::Message { message } if message.content.as_deref() == Some("scripted root"))
         }));
         assert!(!durable.records.iter().any(|(_, record)| {
-            matches!(record, crate::session::Record::Message { message } if message.content.as_deref() == Some("previous run"))
+            matches!(record, lh_core::record::Record::Message { message } if message.content.as_deref() == Some("previous run"))
         }));
         let history = crate::session::history(&path, &crate::cancel::Flag::new(false)).unwrap();
         assert_eq!(

@@ -4,7 +4,6 @@
 //! crash is ignored, and the next write drops it after saving the log as it
 //! was.
 mod follow;
-mod history;
 mod id;
 mod list;
 mod live;
@@ -16,10 +15,6 @@ pub use live::{
     Chunk, Disposition, Kind, LIVE_BYTES, LIVE_LINES, Level, Line, Live, Phase, Reader,
 };
 
-pub use history::{
-    Attempt, Child, Entry, Frame, History, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record,
-    Settings, Warm,
-};
 pub use id::{argument, find, id, locate, new_id, under_root, valid_id};
 pub use list::{Inventory, Listing, checked, inventory, recorded, unchecked, working};
 pub use spending::{Agent, Snapshot, Spending};
@@ -29,11 +24,15 @@ pub use trace::{Build, Origin, Trace};
 use crate::{
     cancel::{self, Flag},
     error::{Error, Fact, PathLabel, Result},
-    executor::Argv,
     file::{self, Directory, Open},
 };
-use lh_core::{conversation::Message, json};
-use serde::{Deserialize, Serialize};
+use lh_core::{
+    conversation::Message,
+    history::History,
+    json,
+    record::{Entry, Frame, Header, Record, Settings},
+};
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs::File,
@@ -55,33 +54,6 @@ const WARM_RECORD_LIMIT: usize = 64 * 1024;
 /// header-only read independently so listing many sessions stays cheap.
 const HEADER_LIMIT: usize = 512 * 1024;
 
-/// The command launcher the session began with, fixed for a loaded turn.
-/// `/environment` records a later one as a settings record; lh edits neither.
-/// Target context belongs to the launcher, whatever it is: a directory, a
-/// host, a database. Where requests go and what the model sees are frames.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Header {
-    pub environment: Argv,
-    /// When the session began, unix milliseconds.
-    pub created_ms: u64,
-}
-impl Header {
-    fn validate(&self) -> Result<()> {
-        self.environment
-            .validate()
-            .map_err(|e| e.field("environment"))?;
-        let program = &self.environment.program;
-        if program.to_str().unwrap().contains('/')
-            && (!program.is_absolute()
-                || file::resolve(Path::new("/"), program)?.as_os_str() != program.as_os_str())
-        {
-            return Err(Error::new("InvalidArgv").field("environment"));
-        }
-        Ok(())
-    }
-}
-
 /// The locked log and the history it holds. Every record is applied to the
 /// history before it is written, so a written log always loads.
 pub struct Session {
@@ -100,7 +72,9 @@ impl Session {
     pub fn open(path: &Path) -> Result<(Self, bool)> {
         let (dir, created) = match Directory::create(path) {
             Ok(dir) => (dir, true),
-            Err(error) if error.name() == "PathAlreadyExists" => (Directory::open(path)?, false),
+            Err(error) if error.name() == Error::PATH_ALREADY_EXISTS => {
+                (Directory::open(path)?, false)
+            }
             Err(error) => return Err(error),
         };
         let session = Self::lock(dir, created)?;
@@ -400,9 +374,9 @@ impl Scan {
             return Err(Error::new("RecordLimit"));
         }
         if line.last() != Some(&b'\n') {
-            return Err(Error::new("IncompleteRecord"));
+            return Err(Error::new(Error::INCOMPLETE_RECORD));
         }
-        match self.history.header {
+        match self.history.header() {
             None => {
                 let limit = self.history.limit();
                 self.history = History::new(parse_header(line)?);
@@ -438,7 +412,7 @@ fn replay(log: &mut File, keep: bool, limit: Option<usize>, flag: &Flag) -> Resu
         }
         scan.history.keep = keep;
         match scan.line(&line) {
-            Err(error) if error.name() == "IncompleteRecord" && scan.records > 0 => {
+            Err(error) if error.name() == Error::INCOMPLETE_RECORD && scan.records > 0 => {
                 scan.history.torn = true;
             }
             result => result?,
@@ -507,7 +481,7 @@ pub fn removed_by(path: &Path) -> Result<()> {
 /// A session directory this build may mark: its log reads, or it has none.
 fn recognized(path: &Path) -> Result<()> {
     match recorded(path) {
-        Err(error) if error.name() == "FileNotFound" => Ok(()),
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(()),
         result => result.map(drop),
     }
 }
@@ -698,7 +672,7 @@ fn save(dir: &Directory, log: &mut File) -> Result<String> {
     for n in 1..=1000 {
         let name = format!("damaged-{n}.jsonl");
         let mut copy = match dir.file(&name, Open::New) {
-            Err(error) if error.name() == "PathAlreadyExists" => continue,
+            Err(error) if error.name() == Error::PATH_ALREADY_EXISTS => continue,
             copy => copy?,
         };
         log.seek(SeekFrom::Start(0))?;
@@ -707,14 +681,17 @@ fn save(dir: &Directory, log: &mut File) -> Result<String> {
         dir.sync()?;
         return Ok(name);
     }
-    Err(Error::new("PathAlreadyExists"))
+    Err(Error::new(Error::PATH_ALREADY_EXISTS))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Wire;
     use lh_core::conversation::{Call, Role, artifact, artifact_index};
+    use lh_core::{
+        record::{Attempt, Child, Outcome, PolicyRecord, REPLAY_LIMIT, Warm},
+        wire::Wire,
+    };
     use lh_testkit::{Rng, fuzz, tempdir};
     use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool};
@@ -1126,7 +1103,7 @@ mod tests {
             writeln!(session.log, "{}", serde_json::to_string(&record).unwrap()).unwrap();
             drop(session);
             let original = fs::read(path.join(LOG)).unwrap();
-            let checked = crate::wire::check(&assistant);
+            let checked = lh_core::wire::check(&assistant);
             let (mut session, _) = Session::open(&path).unwrap();
             let loaded = session.load(&flag());
             assert_eq!(
@@ -2144,7 +2121,9 @@ mod tests {
         );
         assert_eq!(usage.decode.tokens, 40);
         session.append(started()).unwrap();
-        session.append(done(Err(Error::new("Cancelled")))).unwrap();
+        session
+            .append(done(Err(Error::new(Error::CANCELLED))))
+            .unwrap();
         assert!(!session.history.open);
     }
 
@@ -2260,7 +2239,7 @@ mod tests {
         drop(session);
         let (mut session, _) = Session::open(&path).unwrap();
         session.load(&flag()).unwrap();
-        let expected = history::Child {
+        let expected = Child {
             profile: "worker".into(),
             sent: 2,
         };
@@ -2421,7 +2400,7 @@ mod tests {
         // How the last policy record says the call ends, if it came last.
         let policy = serde_json::from_value::<PolicyRecord>(last.clone()).ok();
         let skip = policy.map(|p| {
-            let skip = crate::policy::skip_reason(p.decision, p.approval);
+            let skip = lh_core::policy::skip_reason(p.decision, p.approval);
             skip.unwrap()
                 .map(|reason| serde_json::to_value(reason).unwrap())
         });

@@ -5,8 +5,6 @@ use crate::{
     executor::{Argv, Variables},
     file::{self, absolute, read, resolve},
     media::Kind,
-    policy::Policy,
-    wire::{CacheTtl, Effort, Native, Wire},
     yaml,
 };
 use lh_core::{color::Colors, warming};
@@ -18,6 +16,10 @@ use lh_core::{
     text,
     url::Url,
     usage::Cost,
+};
+use lh_core::{
+    policy::Policy,
+    wire::{CacheTtl, Effort, Wire},
 };
 use lh_fields::Fields;
 use serde::{Deserialize, Serialize};
@@ -671,7 +673,7 @@ impl Profile {
             }
             return (if long { cache.long } else { cache.short }).map(|n| n.0);
         }
-        let url = endpoint_url(&frame.endpoint).ok()?;
+        let url = Url::endpoint(&frame.endpoint).ok()?;
         (frame.wire == Wire::AnthropicMessages
             && url.scheme == "https"
             && url.host == "api.anthropic.com"
@@ -735,7 +737,7 @@ impl Profile {
     /// One credential source; plain HTTP only to a loopback host, unless
     /// allowed.
     fn validate_auth(&self, file: &File) -> Result<()> {
-        let url = endpoint_url(&self.endpoint).map_err(|e| e.field("endpoint"))?;
+        let url = Url::endpoint(&self.endpoint).map_err(|e| e.field("endpoint"))?;
         if url.scheme == "http" && !file.allow_http && !loopback(&url) {
             return Err(Error::new("InvalidTransport").field("endpoint"));
         }
@@ -1390,7 +1392,7 @@ pub fn init(path: &Path, force: bool) -> Result<bool> {
     let dir = base(path)?;
     let old = match file::missing(file::read_bytes(path, LIMIT))? {
         Some(old) if old == DEFAULT.as_bytes() => return Ok(false),
-        Some(_) if !force => return Err(Error::new("PathAlreadyExists").path(path)),
+        Some(_) if !force => return Err(Error::new(Error::PATH_ALREADY_EXISTS).path(path)),
         old => old,
     };
     file::create_dir(dir)?;
@@ -1403,7 +1405,7 @@ pub fn init(path: &Path, force: bool) -> Result<bool> {
     saved.push(".old");
     let saved = PathBuf::from(saved);
     if saved.symlink_metadata().is_ok() {
-        return Err(Error::new("PathAlreadyExists").path(&saved));
+        return Err(Error::new(Error::PATH_ALREADY_EXISTS).path(&saved));
     }
     durable(&saved, &old)?;
     let mut temporary = path.to_owned().into_os_string();
@@ -1616,15 +1618,11 @@ fn listed(error: Error, profiles: &BTreeMap<String, Layer>) -> Error {
     }
 }
 
-/// URL shape shared by configuration endpoints and session frames.
-pub fn endpoint_url(endpoint: &str) -> Result<Url> {
-    Url::endpoint(endpoint)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Action, Rules, Verdict};
     use lh_core::color::Color;
+    use lh_core::policy::{Action, Rules, Verdict};
     use serde_json::json;
 
     /// A config from `source` as the loader reads it, holding no include.
@@ -3488,7 +3486,7 @@ profiles:
         std::fs::write(&path, file.to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
         assert!(error.to_string().contains("InvalidRule"), "{error}");
-        let many = (0..=crate::policy::RULES).map(|n| (format!("ls {n}"), json!("deny")));
+        let many = (0..=lh_core::policy::RULES).map(|n| (format!("ls {n}"), json!("deny")));
         file["policy"] = json!({"shell": many.collect::<serde_json::Map<_, _>>()});
         std::fs::write(&path, file.to_string()).unwrap();
         assert!(

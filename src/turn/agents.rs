@@ -10,12 +10,13 @@ use crate::{
     executor::Run,
     file::Open,
     queue::Queue,
-    session::{self, History, Outcome, Record},
+    session,
 };
 use lh_core::conversation::{
     AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message, OUTPUT_LIMIT,
     PROMPT_LIMIT, Role, Status, Tool,
 };
+use lh_core::{history::History, record::Outcome, record::Record};
 use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom, Write},
@@ -76,7 +77,7 @@ impl Agents {
             running.reported = true;
             match result {
                 Ok(Outcome::ApprovalRequired) => self.stuck = true,
-                Err(error) if error.name() != "Cancelled" => {
+                Err(error) if error.name() != Error::CANCELLED => {
                     self.failed.insert(name.clone(), error.to_string());
                 }
                 _ => {}
@@ -324,7 +325,7 @@ impl Turn<'_, '_> {
         let ended = |code: i32| (Status::Exited, None, Some(ExitStatus::from_raw(code << 8)));
         let (ended, text) = match given {
             Ok((text, failed)) => (ended(failed as i32), text),
-            Err(error) if error.name() == "Cancelled" => {
+            Err(error) if error.name() == Error::CANCELLED => {
                 ((Status::Cancelled, None, None), String::new())
             }
             Err(error) => return self.failed(id, error),
@@ -502,7 +503,7 @@ impl Turn<'_, '_> {
         let history = match session::history(&path, &Flag::new(false)) {
             Ok(history) => history,
             Err(_) if here => return Ok(format!("{head}: running")),
-            Err(error) if error.name() == "FileNotFound" => {
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => {
                 return Ok(format!("{head}: not started"));
             }
             Err(error) => return Ok(format!("{head}: unreadable: {error}")),
@@ -668,8 +669,9 @@ mod tests {
         clock::Clock,
         config::Config,
         executor::{Argv, Variables},
-        session::{Header, Session, Settings},
+        session::Session,
     };
+    use lh_core::{record::Header, record::Settings};
     use lh_testkit::{tempdir, write};
     use serde_json::json;
 
@@ -710,7 +712,7 @@ mod tests {
         append(
             &mut bytes,
             Record::Edit {
-                messages: vec![session::Entry::New(Box::new(Message::text(
+                messages: vec![lh_core::record::Entry::New(Box::new(Message::text(
                     Role::User,
                     "history edit, not a Message record".into(),
                 )))],
