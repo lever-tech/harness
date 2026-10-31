@@ -94,7 +94,7 @@ impl Turn<'_, '_> {
             }
             Err(error) => error,
         };
-        let mut own = !self.session.failed
+        let mut own = !self.session.journal.failed
             && match error.name() {
                 Error::CANCELLED => false,
                 "EmptySummary" | "SummaryToolCall" => true,
@@ -103,7 +103,7 @@ impl Turn<'_, '_> {
         // A failed write admits no rollback: preserve its original error.
         // Otherwise restore the conversation before the prompt. A restore
         // failure is fatal too, but still ends the compaction activity.
-        if !self.session.failed && self.session.history.messages.len() > before {
+        if !self.session.journal.failed && self.session.history.messages.len() > before {
             let messages = (0..before).map(Entry::Keep).collect();
             if let Err(restore) = self.log(Record::Edit { messages }) {
                 error = restore;
@@ -200,14 +200,18 @@ mod tests {
             sessions: None,
             queued: None,
             seen: None,
+            done_at: None,
+            end: None,
         };
         let session = tmp.path().join("session");
         let task = Task::Prompt("work".into());
-        let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
+        let mut log = None;
+        let mut turn =
+            Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
         turn.record(text(Role::User, "work")).unwrap();
         turn.record(text(Role::Assistant, "answer")).unwrap();
         let before = serde_json::to_value(&turn.session.history.messages).unwrap();
-        turn.session.failed = true;
+        turn.session.journal.failed = true;
         assert_eq!(
             turn.compact("summarize".into()).unwrap_err().name(),
             "LogFailed"
@@ -274,10 +278,14 @@ mod tests {
             sessions: None,
             queued: None,
             seen: None,
+            done_at: None,
+            end: None,
         };
         let session = tmp.path().join("session");
         let task = Task::Prompt("work".into());
-        let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
+        let mut log = None;
+        let mut turn =
+            Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
         turn.log(Record::Started { at_ms: 1 }).unwrap();
         turn.record(text(Role::User, "work")).unwrap();
         let before = serde_json::to_value(&turn.session.history.messages).unwrap();
@@ -287,7 +295,7 @@ mod tests {
             turn.summarize("summarize".into()).unwrap_err().name(),
             "RestoreReportingFailed"
         );
-        assert!(!turn.session.failed);
+        assert!(!turn.session.journal.failed);
         assert_eq!(
             serde_json::to_value(&turn.session.history.messages).unwrap(),
             before

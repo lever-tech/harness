@@ -275,7 +275,6 @@ fn successful_refreshes_never_extend_the_real_request_horizon() {
             clock.advance(Duration::from_millis(delta));
             let record = refresh(&lane, &clock, true);
             assert_eq!(lane.take_records(), vec![record]);
-            lane.records_persisted();
             tick(&lane, active);
             assert_eq!(lane.status().state, State::Scheduled);
             assert_eq!(lock(&lane.inner).real_at_ms, real_at);
@@ -299,7 +298,8 @@ fn successful_refreshes_never_extend_the_real_request_horizon() {
 
 #[test]
 fn an_external_log_boundary_invalidates_the_snapshot() {
-    for changed in [None, Some(SOURCE - 1), Some(SOURCE + 1)] {
+    // The owner reads a missing log as empty; `None` is a tick that did not look.
+    for changed in [Some(0), Some(SOURCE - 1), Some(SOURCE + 1)] {
         let (lane, _) = ready(Mode::Idle);
         lane.tick(false, true, false, false, changed);
         inactive(&lane, "session changed");
@@ -334,7 +334,6 @@ fn a_failed_refresh_blocks_retries_until_a_new_real_request() {
     let record = refresh(&lane, &clock, false);
     assert!(record.valid());
     assert_eq!(lane.take_records(), vec![record]);
-    lane.records_persisted();
     for delta in [0, DELAY_MS] {
         clock.advance(Duration::from_millis(delta));
         tick(&lane, true);
@@ -351,47 +350,31 @@ fn a_failed_refresh_blocks_retries_until_a_new_real_request() {
 }
 
 #[test]
-fn a_persistence_lease_blocks_new_jobs_until_acknowledged() {
+fn pending_billing_blocks_new_jobs_until_taken_and_never_retains_the_owner() {
     let (lane, clock) = ready(Mode::Streaming);
     let record = refresh(&lane, &clock, true);
     clock.advance(Duration::from_millis(DELAY_MS));
     tick(&lane, true);
     inactive(&lane, "persisting refresh usage");
-    assert!(lane.retained());
-    let records = lane.take_records();
-    assert_eq!(records, vec![record.clone()]);
-    assert!(lock(&lane.inner).pending.is_empty());
-    assert!(lock(&lane.inner).persisting);
-    assert!(lane.take_records().is_empty());
-    tick(&lane, true);
-    inactive(&lane, "persisting refresh usage");
     assert!(lock(&lane.inner).job.is_none());
-    assert!(lane.retained());
-    // A failed append restores the same bill, not permission to run again.
-    lane.restore_records(records);
-    assert!(!lock(&lane.inner).persisting);
-    tick(&lane, true);
-    inactive(&lane, "persisting refresh usage");
+    assert!(!lane.retained(), "finished billing never holds the owner");
     assert_eq!(lane.take_records(), vec![record]);
+    // Taken billing is the owner's to append or drop: the lane forgets it.
+    assert!(lane.take_records().is_empty());
     lane.boundary(SOURCE + 64);
-    lane.records_persisted();
     tick(&lane, true);
     assert_eq!(lane.status().state, State::Scheduled);
     assert!(!lane.retained());
-    assert!(lane.take_records().is_empty());
 }
 
 #[test]
-fn restoring_a_failed_append_keeps_older_bills_before_newer_ones() {
+fn pending_billing_keeps_older_bills_before_newer_ones() {
     let (lane, clock) = ready(Mode::Streaming);
     let first = refresh(&lane, &clock, true);
-    let leased = lane.take_records();
     clock.advance(Duration::from_millis(1));
     let second = refresh(&lane, &clock, false);
-    lane.restore_records(leased);
     assert_eq!(lane.take_records(), vec![first, second]);
     assert!(lane.take_records().is_empty());
-    lane.records_persisted();
     assert!(!lane.retained());
 }
 
@@ -427,7 +410,6 @@ fn real_request_preemption_keeps_stale_billing_without_changing_new_state() {
         }
         assert!(lane.take_records().is_empty());
         assert!(lane.finish_active().unwrap().is_empty());
-        lane.records_persisted();
         lane.set_active(false);
         assert!(lock(&lane.inner).snapshot.is_none());
         lane.real_request(prepared(&cfg, SOURCE + 64));
@@ -472,7 +454,6 @@ fn lifecycle_preemption_cancels_without_forgetting_in_flight_usage() {
         release.send(()).unwrap();
         assert_eq!(lane.finish_active().unwrap(), vec![record], "{cause}");
         assert!(lane.finish_active().unwrap().is_empty(), "{cause}");
-        lane.records_persisted();
         assert!(!lane.retained(), "{cause}");
     }
 }
@@ -493,7 +474,6 @@ fn in_flight_refresh_timeout_uses_only_the_test_clock() {
     assert!(lane.retained());
     release.send(()).unwrap();
     assert_eq!(lane.finish_active().unwrap(), vec![record]);
-    lane.records_persisted();
     assert!(!lane.retained());
 }
 
@@ -511,7 +491,7 @@ fn finalization_cancels_and_meters_once_without_entering_inference_state() {
     assert!(!lock(&lane.inner).active);
     assert!(!lock(&lane.inner).real_busy);
     assert!(lock(&lane.inner).job.is_none());
-    assert!(lane.retained(), "billing remains leased until persisted");
+    assert!(!lane.retained(), "joined billing never holds the owner");
     let mut core = lh_front::Core::default();
     core.usage.add(Some(usage(123)), None);
     core.turn = core.usage.clone();
@@ -534,7 +514,6 @@ fn finalization_cancels_and_meters_once_without_entering_inference_state() {
     assert!(core.activity.is_none());
     assert!(core.streamed_text.is_empty());
     assert_eq!(core.body.len(), rows);
-    lane.records_persisted();
     assert!(!lane.retained());
 }
 
@@ -574,7 +553,6 @@ fn writer_handoff_stays_closed_after_billing_until_the_turn_is_inactive() {
     release.send(()).unwrap();
     assert_eq!(lane.finish_active().unwrap(), vec![record]);
     assert!(flag.load(Ordering::Acquire));
-    lane.records_persisted();
     tick(&lane, true);
     inactive(&lane, "writer handoff");
     assert!(lock(&lane.inner).job.is_none());
@@ -605,7 +583,6 @@ fn a_worker_without_a_result_cannot_be_retried_after_finalization() {
     // silently admitting another charged job against this snapshot is not.
     let records = lane.finish_active().unwrap();
     assert_eq!(records.len(), 1);
-    lane.records_persisted();
     lane.set_active(false);
     tick(&lane, false);
     assert!(lock(&lane.inner).blocked);

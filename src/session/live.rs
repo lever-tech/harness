@@ -71,7 +71,7 @@ impl Live {
         let name = lh_core::live::file_name(incarnation, run);
         let file = dir.file(&name, Open::Either)?;
         file.set_len(0)?;
-        file.sync_all()?;
+        crate::file::sync(&file)?;
         Ok(Self {
             file,
             name,

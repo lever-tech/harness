@@ -9,5 +9,6 @@ mod agent;
 mod faults;
 mod local;
 mod phone;
+mod scenario;
 mod setup;
 mod tui;

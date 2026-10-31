@@ -278,7 +278,7 @@ mod tests {
         found.sort();
         let polls = [
             ("file.rs", "thread::sleep", 1),
-            ("session.rs", "thread::sleep", 1),
+            ("session/journal.rs", "thread::sleep", 1),
         ];
         assert_eq!(
             found,

@@ -245,7 +245,7 @@ impl Turn<'_, '_> {
             Ok(()) => Ok(None),
             // Losing the UI must stop execution, but still reconcile the rest
             // of the immutable batch as not executed in the private log.
-            Err(error) if !self.session.failed => Ok(Some(error)),
+            Err(error) if !self.session.journal.failed => Ok(Some(error)),
             Err(error) => Err(error),
         }
     }
@@ -256,7 +256,7 @@ impl Turn<'_, '_> {
         let file = (history.input(name)).ok_or_else(|| format!("no output is named \"{name}\""))?;
         let unreadable =
             |error: Error| format!("input \"{name}\" cannot be read: {}", error.name());
-        let file = (self.session.dir)
+        let file = (self.session.journal.dir)
             .file(&file, Open::Read)
             .map_err(unreadable)?;
         let bytes = (file.metadata())
@@ -335,7 +335,7 @@ impl Turn<'_, '_> {
                     _ => {}
                 }
                 let variables = self.variables();
-                let place = (&self.session.dir, variables.as_slice());
+                let place = (&self.session.journal.dir, variables.as_slice());
                 match policy::consult(program, &input, place, flag, self.client.clock()) {
                     Ok(ruling) => (ruling.action, ruling.why),
                     Err(error) => return stopped(error),
@@ -381,7 +381,7 @@ impl Turn<'_, '_> {
             args: &call.args,
             environment: scrub(&self.cfg.variables, &call.env, self.key.as_deref()),
             directory: self.cfg.variables.directory(),
-            logs: Some(&self.session.dir),
+            logs: Some(&self.session.journal.dir),
         }
     }
     /// The tools of `call`'s server that the profile shows: as listed
@@ -431,8 +431,8 @@ impl Turn<'_, '_> {
         let limit = Duration::from_secs(call.timeout.into());
         let deadline = started + limit.saturating_sub(checking);
         let until = (deadline, self.flag);
-        let file =
-            cancel::check(self.flag).and_then(|()| self.session.dir.file(&artifact, Open::New));
+        let file = cancel::check(self.flag)
+            .and_then(|()| self.session.journal.dir.file(&artifact, Open::New));
         // Its policy record expects it to run: a cancel from here on fails it.
         let mut file = match file {
             Ok(file) => file,
@@ -507,7 +507,7 @@ impl Turn<'_, '_> {
         let id = call.tool_call_id.clone();
         let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
         let variables = (&self.variables()[..], self.cfg.variables.directory());
-        let (dir, flag) = (&self.session.dir, self.flag);
+        let (dir, flag) = (&self.session.journal.dir, self.flag);
         let clock = self.client.clock();
         let mut stdout = Vec::new();
         let run = cancel::check(flag)
@@ -555,7 +555,7 @@ impl Turn<'_, '_> {
             (Status::Exited, Some(0)) => {
                 match media::detect(stdout, &self.cfg.profile.media, "stdout") {
                     Ok(media) => {
-                        media.store(&self.session.dir, stdout)?;
+                        media.store(&self.session.journal.dir, stdout)?;
                         return Ok(Ok(media));
                     }
                     Err(why) => why,
@@ -575,7 +575,7 @@ impl Turn<'_, '_> {
     /// The next artifact's name if its file exists.
     pub(super) fn claim_artifact(&self) -> Option<String> {
         let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
-        self.session.dir.file(&artifact, Open::Read).ok()?;
+        self.session.journal.dir.file(&artifact, Open::Read).ok()?;
         Some(artifact)
     }
 }
@@ -786,11 +786,15 @@ mod tests {
 
                 queued: None,
                 seen: None,
+                done_at: None,
+                end: None,
             };
             let task = Task::Prompt("go".into());
             let session = tmp.path().join(format!("session-{view}"));
             let flag = Flag::new(false);
-            let mut turn = Turn::open(&cfg, &task, &session, &mut sink, &flag, &clock).unwrap();
+            let mut log = None;
+            let mut turn =
+                Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
             let shell = ShellCall {
                 tool_call_id: "shell".into(),
                 command: "printf '%s|%s' \"$PATH\" \"$VIRTUAL_ENV\"".into(),
@@ -904,10 +908,12 @@ mod tests {
                 servers: &servers,
                 sessions: Some(tmp.path()),
                 seen: None,
+                done_at: None,
+                end: None,
             };
             let session = tmp.path().join("session");
             let task = Task::Prompt("go".into());
-            let outcome = turn::run(&cfg, &task, &session, None, sink, &flag, &clock);
+            let outcome = turn::run(&cfg, &task, &session, &mut None, None, sink, &flag, &clock);
             assert_eq!(outcome.err().map(|error| error.name()), Some("Cancelled"));
             crate::session::history(&session, &Flag::new(false)).unwrap();
             let log = records(&session.join("conversation.jsonl"));

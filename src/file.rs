@@ -39,6 +39,8 @@ impl Store {
             if clock.now() >= deadline {
                 return Err(Error::new("StoreBusy").path(path));
             }
+            #[cfg(test)]
+            store_wait::waiting(path);
             cancel::check(flag)?;
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -291,7 +293,7 @@ impl Directory {
         remove().map_err(|error| self.named(name, error))
     }
     pub fn sync(&self) -> Result<()> {
-        sync_entries(&self.file).map_err(|error| Error::from(error).path(&self.path))
+        sync(&self.file).map_err(|error| Error::from(error).path(&self.path))
     }
     /// The names this directory holds, one component each. A name that is not
     /// UTF-8 is left out: this program writes no such name.
@@ -306,12 +308,20 @@ impl Directory {
         Ok(names)
     }
 }
-/// Makes the entries of an open directory durable. A directory needs the
-/// kernel's `fsync`, not the drive-cache flush (`F_FULLFSYNC` on macOS) that
-/// `sync_all` asks for and that queues behind every writer on the device.
-fn sync_entries(dir: &File) -> std::io::Result<()> {
+/// Makes what `file` holds durable, a session log or a directory's entries:
+/// the one durability primitive per platform, `fdatasync(2)` on Linux and
+/// `fsync(2)` on macOS. On macOS that orders the data against a kernel
+/// crash, not against power loss: the drive-cache flush (`F_FULLFSYNC`)
+/// that std's `sync_all`/`sync_data` ask for queues behind every writer on
+/// the device.
+pub fn sync(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a held descriptor; fdatasync reads no memory of ours.
+    let synced = unsafe { libc::fdatasync(file.as_raw_fd()) };
+    #[cfg(not(target_os = "linux"))]
     // SAFETY: a held descriptor; fsync reads no memory of ours.
-    if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
+    let synced = unsafe { libc::fsync(file.as_raw_fd()) };
+    if synced != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -319,8 +329,7 @@ fn sync_entries(dir: &File) -> std::io::Result<()> {
 /// Makes the entries of the directory at `path` durable; it may be any
 /// directory the user names, private or not.
 pub fn sync_directory(path: &Path) -> Result<()> {
-    (File::open(path).and_then(|dir| sync_entries(&dir)))
-        .map_err(|error| Error::from(error).path(path))
+    (File::open(path).and_then(|dir| sync(&dir))).map_err(|error| Error::from(error).path(path))
 }
 fn name_c(name: &str) -> Result<CString> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
@@ -359,5 +368,32 @@ pub fn lock(file: &File) -> Result<bool> {
         Ok(false)
     } else {
         Err(error.into())
+    }
+}
+
+/// Hooks a test plants to act once a store's opener is waiting for its lock:
+/// after a look found it held, before the next.
+#[cfg(test)]
+pub(crate) mod store_wait {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+    /// `hook` runs the first time an opener of the store at `path` waits.
+    pub(crate) fn on(path: &Path, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.push((path.to_owned(), Box::new(hook)));
+    }
+    pub(super) fn waiting(path: &Path) {
+        let hook = {
+            let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            let found = hooks.iter().position(|(at, _)| at == path);
+            found.map(|at| hooks.remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }

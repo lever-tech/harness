@@ -23,8 +23,16 @@
   persistent network entry. No internal service supervisor or automatic
   service installation. A trait needs two real users.
 - Module edges point down. One concept per file. `lib.rs` is the module map.
-- Unit tests sit with their code; `tests/` runs the built binary.
+- Unit tests sit with their code; `tests/` runs the built binary. A binary
+  scenario is a table in `tests/scenarios/`: scripted replies, steps, and the
+  requests, records and results it must end with.
 - Parse into types that reject bad values. Check a record before writing it.
+- A session log has one writer, its `Journal`: it holds the file and its
+  lock, writes, then syncs (`file::sync`: fdatasync on Linux, fsync
+  elsewhere). History checks a record before the write and applies it,
+  infallibly, after; a failed write or sync marks the journal failed and it
+  writes nothing more. The journal lock is innermost: no runtime lock is held
+  across disk, network, output or a child.
 - Formats change without shims; invalidating old logs bumps the session
   version.
 - Each request extends the last byte for byte. Only explicit user actions

@@ -305,8 +305,8 @@ impl Turn<'_, '_> {
         let artifact = lh_core::conversation::artifact(number);
         let clock = self.client.clock().clone();
         let started = clock.moment();
-        let file =
-            cancel::check(self.flag).and_then(|()| self.session.dir.file(&artifact, Open::New));
+        let file = cancel::check(self.flag)
+            .and_then(|()| self.session.journal.dir.file(&artifact, Open::New));
         // Its policy record expects it to run: a cancel from here on fails it.
         let mut file = match file {
             Ok(file) => file,
@@ -825,11 +825,14 @@ mod tests {
 
                     queued: None,
                     seen: None,
+                    done_at: None,
+                    end: None,
                 };
                 let outcome = crate::turn::run(
                     cfg,
                     &Task::Prompt("go".into()),
                     session,
+                    &mut None,
                     None,
                     &mut sink,
                     &flag,
@@ -925,12 +928,16 @@ mod tests {
             sessions: None,
             queued: Some(&queue),
             seen: None,
+            done_at: None,
+            end: None,
         };
         let seed = Task::Prompt("seed".into());
+        let mut log = None;
         let mut turn = Turn::open(
             &cfg,
             &seed,
             &tmp.path().join("session"),
+            &mut log,
             &mut sink,
             &flag,
             &clock,
