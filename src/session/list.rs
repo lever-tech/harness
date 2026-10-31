@@ -137,12 +137,16 @@ pub fn unchecked(path: &Path) -> bool {
 }
 
 /// Record only the completion observed now, not a later append's mtime.
-/// A missing or unwritable marker leaves the completion unchecked.
+/// A missing or unwritable marker leaves the completion unchecked, and a log
+/// this build does not read gets no marker at all.
 pub fn checked(path: &Path) {
-    let end = reader(path)
-        .ok()
-        .and_then(|log| newest_at(&log, &[DONE]))
-        .map_or(0, |(_, end)| end);
+    let Ok(log) = reader(path) else {
+        return;
+    };
+    if header_of(&log).is_err() {
+        return;
+    }
+    let end = newest_at(&log, &[DONE]).map_or(0, |(_, end)| end);
     let _ = std::fs::write(path.join(SEEN), end.to_string());
 }
 
@@ -242,7 +246,9 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let path = tmp.path();
         let log = path.join(LOG);
-        crate::file::create_file(&log, b"{}\n").unwrap();
+        let header = serde_json::json!({"type": "session", "version": super::super::VERSION,
+            "environment": ["/bin/sh", "-c"], "created_ms": 0});
+        crate::file::create_file(&log, format!("{header}\n").as_bytes()).unwrap();
         let append = |record: Record| {
             let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
             writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();

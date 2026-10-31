@@ -165,7 +165,6 @@ fn prepare(cfg: &mut Config, case: Case) -> Result<()> {
     cfg.file.command_timeout_s = Int(60);
     cfg.file.command_descriptions = true;
     cfg.profile.max_tokens = Some(Int(8192));
-    cfg.profile.context_tokens = Some(Int(200_000));
     cfg.profile.compact_threshold = None;
     // Exclude owner-specific request extras; reserved harness fields are already rejected.
     cfg.profile.extra_body = None;
@@ -226,6 +225,7 @@ fn seed() -> Vec<Record> {
             agent: None,
             decision: Some(Action::Allow),
             rule: None,
+            why: None,
             approval: None,
         }),
         Record::Message {
@@ -304,6 +304,7 @@ fn media_seed() -> Vec<Record> {
             agent: None,
             decision: Some(Action::Allow),
             rule: None,
+            why: None,
             approval: None,
         }),
         Record::Message { message: viewed },
@@ -598,6 +599,7 @@ fn phase(
     };
     let mut emit = |event| phase.emit(event, summary, case);
     let mut sink = Sink {
+        faulted: false,
         origin: None,
         spawn: host.spawn(),
         warming: None,
@@ -681,7 +683,7 @@ fn run(config: &Path, output: &Path, case: Case) -> Result<()> {
         "configured_identity": identity, "identity_sha256": hash(&serde_json::to_vec(&identity)?),
         "model": MODEL, "wire": Wire::OpenaiResponses, "effort": Effort::Medium,
         "attempt_limit": 3, "max_tokens_per_attempt_including_reasoning": 8192,
-        "context_tokens": 200_000, "automatic_compaction": false,
+        "context_tokens": cfg.profile.context_tokens, "automatic_compaction": false,
         "cost_rates": cfg.profile.cost, "seed_log_sha256": seed_hashes[0],
         "branch_seed_sha256": seed_hashes,
         "seed_records_sha256": hash(&serde_json::to_vec(&records)?),

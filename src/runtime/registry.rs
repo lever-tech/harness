@@ -82,15 +82,15 @@ impl Registry {
     pub fn new(sessions: Option<PathBuf>, clock: Clock, approvals: bool) -> Result<Arc<Self>> {
         // Lifecycle cleanup must not consume the model/test clock.
         let reaper = Reaper::new(Clock::default())?;
-        Ok(Self::with_reaper(sessions, clock, approvals, reaper))
+        Self::with_reaper(sessions, clock, approvals, reaper)
     }
     pub fn with_reaper(
         sessions: Option<PathBuf>,
         clock: Clock,
         approvals: bool,
         reaper: Arc<Reaper>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
             entries: Mutex::new(BTreeMap::new()),
             sessions,
             clock,
@@ -102,11 +102,10 @@ impl Registry {
             // One authority per registry, and a registry is one runtime: the
             // socket server greets clients with it and a run's live file is
             // named for it, so both name the same thing.
-            incarnation: crate::file::random()
-                .unwrap_or_else(|_| format!("{:x}", std::process::id())),
+            incarnation: crate::file::random()?,
             #[cfg(test)]
             after_snapshot: Mutex::new(None),
-        })
+        }))
     }
     pub fn incarnation(&self) -> &str {
         &self.incarnation
@@ -566,7 +565,8 @@ mod tests {
     fn blocked_cleanup_keeps_full_idle_registry_resident_without_extra_owners() {
         let tmp = tempdir();
         let reaper = Reaper::new(Clock::test(None)).unwrap();
-        let registry = Registry::with_reaper(None, Clock::test(None), true, reaper.clone());
+        let registry =
+            Registry::with_reaper(None, Clock::test(None), true, reaper.clone()).unwrap();
         let (entered, release) = reaper.pause();
         reaper
             .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
@@ -607,7 +607,8 @@ mod tests {
     fn registry_drop_hands_unretired_owners_to_the_same_blocked_worker() {
         let tmp = tempdir();
         let reaper = Reaper::new(Clock::test(None)).unwrap();
-        let registry = Registry::with_reaper(None, Clock::test(None), true, reaper.clone());
+        let registry =
+            Registry::with_reaper(None, Clock::test(None), true, reaper.clone()).unwrap();
         let session = registry.session(&tmp.path().join("idle")).unwrap();
         let weak = Arc::downgrade(&session);
         drop(session);

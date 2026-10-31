@@ -277,7 +277,7 @@ fn run_call(call: &ShellCall, bounds: (usize, usize), flag: &Flag) -> (ToolResul
     let clock = Clock::test(Some(file));
     let run = execute(
         call,
-        &environment,
+        (&environment, None),
         &mut output,
         &mut Vec::new(),
         bounds,
@@ -374,7 +374,7 @@ fn view_png(steps: &[&str]) {
     let clock = Clock::test(None);
     let run = execute(
         &call,
-        &[],
+        (&[], None),
         &mut text,
         &mut file,
         (1024, 1024),

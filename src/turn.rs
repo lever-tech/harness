@@ -171,7 +171,14 @@ impl Work {
         }
     }
 }
+/// What a view shows while a session's log is faulted, and what the warning
+/// that faulted it begins with.
+pub const LOG_FAILED: &str = lh_core::authority::LOG_FAILED;
+
 pub struct Sink<'a> {
+    /// Set when this turn faulted the session's log: a write or sync failed,
+    /// so no follow-up may start before the session is reopened.
+    pub faulted: bool,
     /// Auxiliary cache refreshes owned by the canonical session authority.
     pub warming: Option<Arc<crate::warming::Lane>>,
     /// Parent dispatch, present only when this child's own tracing is on.
@@ -398,12 +405,20 @@ pub fn run(
         Ok(Outcome::Completed) if turn.agents.stuck => Ok(Outcome::ApprovalRequired),
         result => result,
     };
-    let metering = turn.finish_warming();
-    let result = result.and_then(|outcome| metering.map(|()| outcome));
+    // Refresh billing never changes the turn's outcome.
+    turn.finish_warming();
     let done = done(&result);
-    // A turn that began ends in the log; else it is only reported.
+    // A turn that began ends in the log; else it is only reported. A Done
+    // the log could not take, or not make durable, faults it: nothing
+    // follows this turn until the session is reopened.
     let done_at = if turn.session.history.open {
-        (turn.session.append(done.clone()).ok()).map(|()| turn.session.bytes())
+        match turn.session.append(done.clone()) {
+            Ok(()) => Some(turn.session.bytes()),
+            Err(error) => {
+                turn.fault(&error);
+                None
+            }
+        }
     } else {
         None
     };
@@ -421,7 +436,11 @@ pub fn run(
             done_at,
         });
     }
-    if let Some(seen) = turn.sink.seen.as_deref_mut() {
+    // A faulted log's length is no completion boundary: the owner reads
+    // this turn's end from its report instead.
+    if turn.session.failed {
+        turn.sink.faulted = true;
+    } else if let Some(seen) = turn.sink.seen.as_deref_mut() {
         *seen = turn.session.bytes();
     }
     let _ = turn.emit(Event::Record(done));
@@ -950,41 +969,57 @@ impl Turn<'_, '_> {
     /// Append the record to the session, then report it.
     fn log(&mut self, record: Record) -> Result<()> {
         if let Some(lane) = self.sink.warming.clone() {
-            self.warm_records(lane.take_records())?;
+            self.warm_records(lane.take_records());
             if matches!(&record, Record::Message {message} if message.role == Role::User) {
                 lane.invalidate("new user input");
             }
         }
-        self.session.append(record.clone())?;
+        if let Err(error) = self.session.append(record.clone()) {
+            // A write or sync that failed faults the log: say so with why.
+            if self.session.failed {
+                self.fault(&error);
+            }
+            return Err(error);
+        }
         self.emit(Event::Record(record))
     }
-    fn warm_records(&mut self, records: Vec<crate::record::Warm>) -> Result<()> {
-        let mut records = records.into_iter();
-        while let Some(warm) = records.next() {
-            let record = Record::Warm(warm.clone());
+    /// Append refresh billing. A refresh never changes the turn: a record
+    /// the log cannot take faults it, and the rest of the batch is dropped
+    /// rather than kept to be written again.
+    fn warm_records(&mut self, records: Vec<crate::record::Warm>) {
+        for warm in records {
+            let record = Record::Warm(warm);
             if let Err(error) = self.session.append(record.clone()) {
-                if let Some(lane) = &self.sink.warming {
-                    lane.restore_records(std::iter::once(warm).chain(records).collect());
-                }
-                return Err(error);
+                self.fault(&error);
+                break;
             }
-            if let Err(error) = self.emit(Event::Record(record)) {
-                if let Some(lane) = &self.sink.warming {
-                    lane.restore_records(records.collect());
-                }
-                return Err(error);
-            }
+            // Published or not, the record is in the log a view reads.
+            let _ = self.emit(Event::Record(record));
         }
         if let Some(lane) = &self.sink.warming {
             lane.records_persisted();
         }
-        Ok(())
     }
-    fn finish_warming(&mut self) -> Result<()> {
+    fn finish_warming(&mut self) {
         let Some(lane) = self.sink.warming.clone() else {
-            return Ok(());
+            return;
         };
-        self.warm_records(lane.finish_active()?)
+        match lane.finish_active() {
+            Ok(records) => self.warm_records(records),
+            Err(error) => {
+                let content = format!("cache warming failed: {}", error.name());
+                let _ = self.sink.report(Event::Warning { content });
+            }
+        }
+    }
+    /// Fault the log after `error`: it takes no more records until the
+    /// session is reopened, and the user is told once.
+    fn fault(&mut self, error: &Error) {
+        self.session.failed = true;
+        if !std::mem::replace(&mut self.sink.faulted, true) {
+            let content = format!("{LOG_FAILED}: {}", error.name());
+            let _ = self.sink.report(Event::Warning { content });
+        }
     }
     fn emit(&mut self, event: Event) -> Result<()> {
         if matches!(
@@ -1126,6 +1161,7 @@ mod tests {
         ];
         {
             let mut sink = Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -1191,6 +1227,7 @@ mod tests {
             &path,
             None,
             &mut Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -1262,6 +1299,7 @@ mod tests {
             &path,
             None,
             &mut Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -1298,6 +1336,167 @@ mod tests {
         );
     }
 
+    /// One reply with the next `kind` sync of its session failing, and a
+    /// refresh billed as the reply ends: the result, whether the turn
+    /// faulted the log, its warnings, and the log length it reported.
+    fn planted(
+        tmp: &std::path::Path,
+        kind: &'static str,
+    ) -> (Result<Outcome>, bool, Vec<String>, u64) {
+        let (_peer, cfg, clock) = followed(tmp, response(&chat(None)));
+        let path = tmp.join("session");
+        crate::session::fault::plant(&path, kind);
+        let servers = Servers::new(clock.clone());
+        let lane = crate::warming::Lane::new(clock.clone());
+        let bill = lane.clone();
+        let warm = crate::record::Warm {
+            at_ms: clock.wall_ms(),
+            phase: lh_core::warming::Phase::Streaming,
+            source: 0,
+            exchange: crate::record::Attempt {
+                attempt: 1,
+                http_status: 200,
+                body_sha256: "0123456789abcdef".into(),
+                ..Default::default()
+            },
+        };
+        let flag = Flag::new(false);
+        let mut warnings = Vec::new();
+        let mut emit = |event: Event| {
+            match event {
+                // The reply is the last record before the turn finishes.
+                Event::Record(Record::Message { message }) if message.role == Role::Assistant => {
+                    bill.restore_records(vec![warm.clone()]);
+                }
+                Event::Warning { content } if content.starts_with(LOG_FAILED) => {
+                    warnings.push(content);
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        let mut seen = 0;
+        let mut sink = Sink {
+            faulted: false,
+            warming: Some(lane),
+            origin: None,
+            spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+            emit: &mut emit,
+            live: None,
+            incarnation: None,
+            run: 1,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: Some(&mut seen),
+        };
+        let result = run(
+            &cfg,
+            &Task::Prompt("ask".into()),
+            &path,
+            None,
+            &mut sink,
+            &flag,
+            &clock,
+        );
+        let faulted = sink.faulted;
+        drop(sink);
+        (result, faulted, warnings, seen)
+    }
+
+    #[test]
+    fn a_done_the_log_cannot_keep_faults_it_once_and_reports_no_end() {
+        let tmp = tempdir();
+        let (result, faulted, warnings, seen) = planted(tmp.path(), "done");
+        assert_eq!(result.unwrap(), Outcome::Completed);
+        assert!(faulted, "the owner starts nothing after this turn");
+        assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
+        assert_eq!(seen, 0, "an unsynced Done is no completion boundary");
+    }
+
+    #[test]
+    fn a_refresh_the_log_cannot_keep_faults_it_and_the_turn_still_completes() {
+        let tmp = tempdir();
+        let (result, faulted, warnings, seen) = planted(tmp.path(), "warm");
+        assert_eq!(result.unwrap(), Outcome::Completed);
+        assert!(faulted);
+        assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
+        assert_eq!(seen, 0);
+        // Nothing follows the faulted refresh: not even the Done.
+        let history =
+            crate::session::history(&tmp.path().join("session"), &Flag::new(false)).unwrap();
+        assert!(history.open);
+    }
+
+    #[test]
+    fn a_decision_the_log_cannot_keep_runs_no_call() {
+        let tmp = tempdir();
+        let counter = tmp.path().join("counter");
+        let command = format!("printf x > {}", counter.display());
+        let peer = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
+            0, "c1", &command
+        )]))))]);
+        let path = tmp.path().join("config.json");
+        write(
+            &path,
+            config(
+                json!({"endpoint": format!("{}/model", peer.url), "model": "fixture",
+                "allow_http": true, "environment": ["/bin/sh", "-c"],
+                "policy": {"shell": "allow"}}),
+            ),
+        );
+        let cfg = Config::load(&path, None).unwrap();
+        let clock = Clock::test(None);
+        let session = tmp.path().join("session");
+        crate::session::fault::plant(&session, "policy");
+        let servers = Servers::new(clock.clone());
+        let mut warnings = Vec::new();
+        let mut emit = |event: Event| {
+            if let Event::Warning { content } = event
+                && content.starts_with(LOG_FAILED)
+            {
+                warnings.push(content);
+            }
+            Ok(())
+        };
+        let mut sink = Sink {
+            faulted: false,
+            warming: None,
+            origin: None,
+            spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+            emit: &mut emit,
+            live: None,
+            incarnation: None,
+            run: 1,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: None,
+        };
+        let flag = Flag::new(false);
+        let result = run(
+            &cfg,
+            &Task::Prompt("ask".into()),
+            &session,
+            None,
+            &mut sink,
+            &flag,
+            &clock,
+        );
+        assert_eq!(result.unwrap_err().name(), "IoError");
+        assert!(sink.faulted);
+        drop(sink);
+        assert_eq!(warnings, [format!("{LOG_FAILED}: IoError")]);
+        assert!(
+            !counter.exists(),
+            "the call ran before its decision was durable"
+        );
+        let history = crate::session::history(&session, &Flag::new(false)).unwrap();
+        assert!(history.open);
+    }
+
     #[test]
     fn queued_delivery_checks_cancellation_before_each_record_and_keeps_the_suffix() {
         let tmp = tempdir();
@@ -1328,6 +1527,7 @@ mod tests {
             &tmp.path().join("session"),
             None,
             &mut Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -1383,6 +1583,7 @@ mod tests {
                 _ => Ok(()),
             };
             let mut sink = Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -1521,6 +1722,7 @@ mod tests {
                 agent: None,
                 decision: Some(crate::policy::Action::Allow),
                 rule: Some(1),
+                why: None,
                 approval: None,
             }),
             Record::Edit {
@@ -1630,6 +1832,7 @@ mod tests {
         let mut emit = |_| Ok(());
         let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
         let mut sink = Sink {
+            faulted: false,
             warming: None,
             origin: None,
             spawn: host.spawn(),

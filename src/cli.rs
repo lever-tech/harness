@@ -1346,6 +1346,7 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
             program: &server.command.program,
             args: &server.command.args,
             environment,
+            directory: None,
             logs: None,
         };
         let timeout = Duration::from_secs(cfg.file.command_timeout_s.0.into());

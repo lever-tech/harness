@@ -41,6 +41,8 @@ pub(super) enum Message {
     Finished(runtime::Failure),
     Spending(session::Snapshot),
     Warming(lh_core::warming::Status),
+    /// Whether the session's log is faulted, when that changes.
+    LogFailed(bool),
     Failed(Error),
 }
 pub(super) struct Worker {
@@ -331,6 +333,7 @@ impl Worker {
             }
             Ok(Message::Resolved(run, id)) => state.resolved(run, id, self.clock.now()),
             Ok(Message::Warming(warming)) => state.warming = warming,
+            Ok(Message::LogFailed(failed)) => state.log_failed = failed,
             Ok(message) => {
                 self.held = Some(message);
                 return false;
@@ -453,6 +456,7 @@ struct Files {
     /// The busy state and admission this view was last told of.
     observed: Option<(Option<u64>, u64)>,
     warming: Option<lh_core::warming::Status>,
+    log_failed: Option<bool>,
     /// The log length a failed read was last reported at: a log that stays
     /// unreadable is announced once, not on every tick.
     trouble: Option<u64>,
@@ -470,6 +474,7 @@ impl Files {
             ended: None,
             observed: None,
             warming: None,
+            log_failed: None,
             trouble: None,
             joined: false,
         }
@@ -576,6 +581,10 @@ impl Files {
         if self.warming.as_ref() != Some(&status.warming) {
             post(sender, Message::Warming(status.warming.clone()))?;
             self.warming = Some(status.warming);
+        }
+        if self.log_failed != Some(status.log_failed) {
+            post(sender, Message::LogFailed(status.log_failed))?;
+            self.log_failed = Some(status.log_failed);
         }
         if !std::mem::replace(&mut self.joined, true) {
             self.ended = status.failure.as_ref().map(|failure| failure.run);
@@ -731,6 +740,7 @@ mod tests {
             returned: Vec::new(),
             failure: None,
             warnings: Vec::new(),
+            log_failed: false,
         }
     }
     #[test]

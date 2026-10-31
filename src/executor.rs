@@ -25,6 +25,7 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -36,18 +37,32 @@ use std::{
 /// another process capturing the same values has no remembered keys.
 ///
 /// Retention is bounded by the distinct values already in this environment;
-/// dropping the last Arc releases it. Equality compares only launch values,
-/// never the mutable redaction state. Deliberately not Debug: values are secret.
+/// dropping the last Arc releases it. Equality compares only launch values
+/// and the directory, never the mutable redaction state. Deliberately not Debug: values are secret.
 pub struct Variables {
     values: Vec<(OsString, OsString)>,
+    /// The directory commands run in: the submitting `lh` process's. None
+    /// runs them in lh's own.
+    directory: Option<PathBuf>,
     fetched: Mutex<Vec<String>>,
 }
 impl Variables {
     pub fn new(values: Vec<(OsString, OsString)>) -> Self {
         Self {
             values,
+            directory: None,
             fetched: Mutex::new(Vec::new()),
         }
+    }
+    /// These variables, with commands run in `directory`.
+    pub fn at(self, directory: PathBuf) -> Self {
+        Self {
+            directory: Some(directory),
+            ..self
+        }
+    }
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
     }
     pub fn as_slice(&self) -> &[(OsString, OsString)] {
         &self.values
@@ -74,7 +89,7 @@ impl Variables {
 }
 impl PartialEq for Variables {
     fn eq(&self, other: &Self) -> bool {
-        self.values == other.values
+        self.values == other.values && self.directory == other.directory
     }
 }
 impl Eq for Variables {}
@@ -117,7 +132,7 @@ pub struct Input {
 /// early, is never waited on.
 pub fn execute(
     call: &ShellCall,
-    variables: &[(OsString, OsString)],
+    (variables, directory): (&[(OsString, OsString)], Option<&Path>),
     sink: &mut dyn Write,
     file: &mut Vec<u8>,
     (limit, keep): (usize, usize),
@@ -130,6 +145,9 @@ pub fn execute(
         .arg(&call.command)
         .env_clear()
         .envs(variables.iter().cloned());
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
     let input = (call.input.as_ref()).map(|input| input.file.try_clone());
     let command = (command, input.transpose()?);
     let timeout = Duration::from_secs(call.timeout.into());
@@ -987,7 +1005,7 @@ mod tests {
             let mut file = Vec::new();
             execute(
                 call,
-                &[],
+                (&[], None),
                 &mut std::io::sink(),
                 &mut file,
                 (64 * 1024, 64 * 1024),

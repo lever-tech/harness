@@ -86,6 +86,11 @@ pub struct Returned {
     pub sequence: u64,
 }
 
+/// The status token every view shows while a session's log is faulted: a
+/// write or sync failed, so the session takes no more records and starts no
+/// follow-up until it is reopened.
+pub const LOG_FAILED: &str = "log failed · reopen";
+
 /// A warning or a detail line the authority published, with the sequence it
 /// published at. Ephemeral: a warning may echo what the provider said, so no
 /// file holds one, and a view that joins after it still reads it from the

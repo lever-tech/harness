@@ -558,6 +558,8 @@ struct View {
     run: Option<u64>,
     busy: bool,
     warming: lh_core::warming::Status,
+    /// The session's log is faulted until a run reopens it.
+    log_failed: bool,
     /// The run that ended last and what it reported, when the log holds no
     /// `Done` for it: a refusal or an unwind before the turn began.
     failure: Option<Failure>,
@@ -601,6 +603,7 @@ impl View {
             run: None,
             busy: false,
             warming: lh_core::warming::Status::default(),
+            log_failed: false,
             failure: None,
             failed: None,
             clock,
@@ -893,6 +896,7 @@ impl View {
             self.returned.insert(returned.sequence, returned);
         }
         self.warming = status.warming;
+        self.log_failed = status.log_failed;
         self.run = status.busy;
         self.busy = self.run.is_some();
         self.failure = status.failure;
@@ -1992,6 +1996,7 @@ impl View {
                 .collect(),
             queued: self.queued.clone(),
             returned: self.returned.values().cloned().collect(),
+            log_failed: self.log_failed,
         }
     }
     /// What one browser connection reads next: the session again from its
@@ -6491,13 +6496,22 @@ mod tests {
         assert_eq!(policy["approval"], "allow_once");
         assert_eq!(policy["command"], "echo asked");
         assert!(policy.get("rule").is_none(), "{policy}");
-        // What the wire carries of that record is the table's, whole: no
-        // detail, no request hash, and no place in the source.
+        // What the wire carries of that record is the table's, whole, with
+        // the words its call row shows: no detail, no request hash, and no
+        // place in the source.
+        assert_eq!(policy["why"], "no shell rule matches: ask");
         let mut keys: Vec<&String> = policy.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(
             keys,
-            ["approval", "command", "decision", "tool_call_id", "type"],
+            [
+                "approval",
+                "command",
+                "decision",
+                "tool_call_id",
+                "type",
+                "why"
+            ],
             "{policy}"
         );
     }

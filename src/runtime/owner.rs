@@ -218,6 +218,8 @@ struct State {
     return_sequence: u64,
     returned_bytes: usize,
     settings_pending: bool,
+    /// A run faulted the session's log; the next run reopens it.
+    log_failed: bool,
     shutting_down: bool,
     handle: Option<control::Handle>,
     link: Option<Link>,
@@ -245,7 +247,7 @@ impl Session {
             Weak::new(),
             true,
             Reaper::new(Clock::default()).unwrap(),
-            crate::file::random().unwrap_or_else(|_| format!("{:x}", std::process::id())),
+            crate::file::random().unwrap(),
         )
     }
     pub fn registered(
@@ -915,6 +917,7 @@ impl Session {
             let fence = (log_end, state.finish_sequence);
             state.log_end = log_end;
             state.busy = Some(run);
+            state.log_failed = false;
             state.restarted = None;
             state.initial = initial;
             state.handle = Some(target.handle.clone());
@@ -1025,6 +1028,7 @@ impl Session {
             if let Some(launcher) = pending {
                 cfg.profile.environment = launcher;
             }
+            let mut faulted = false;
             let result = catch_unwind(AssertUnwindSafe(|| {
                 // Client setup may read a custom CA file. Do it once for the
                 // accepted worker, outside both owner locks, like inference.
@@ -1036,35 +1040,44 @@ impl Session {
                         return result;
                     }
                 }
-                turn::run(
+                let mut sink = Sink {
+                    faulted: false,
+                    origin: origin.take(),
+                    spawn,
+                    live: None,
+                    incarnation: Some(&incarnation),
+                    run: run.id,
+                    emit: &mut emit,
+                    approve: interactive.then_some(&mut approve as &mut turn::Approve),
+                    queued: Some(&queue),
+                    warming: Some(self.warming.clone()),
+                    servers: servers.as_deref().expect("active MCP set"),
+                    sessions: self.sessions.as_deref(),
+                    seen: seen.as_mut(),
+                };
+                let result = turn::run(
                     &cfg,
                     &task,
                     &self.path,
                     name.as_deref(),
-                    &mut Sink {
-                        origin: origin.take(),
-                        spawn,
-                        live: None,
-                        incarnation: Some(&incarnation),
-                        run: run.id,
-                        emit: &mut emit,
-                        approve: interactive.then_some(&mut approve as &mut turn::Approve),
-                        queued: Some(&queue),
-                        warming: Some(self.warming.clone()),
-                        servers: servers.as_deref().expect("active MCP set"),
-                        sessions: self.sessions.as_deref(),
-                        seen: seen.as_mut(),
-                    },
+                    &mut sink,
                     run.handle.flag(),
                     &clock,
-                )
+                );
+                faulted = sink.faulted;
+                result
             }));
+            // The log stays faulted for every view until a run reopens it.
+            if faulted {
+                lock(&self.state).log_failed = true;
+            }
             // Approval publication and resolution finish before completion,
             // including engine/output unwinds. No session lock is held.
             run.handle.close();
             let failed = result.is_err();
             let result = result.unwrap_or_else(|_| Err(Error::new("RuntimeEngineFailed")));
             let recorded = !failed
+                && !faulted
                 && done
                     .as_ref()
                     .is_some_and(|done| recorded_done(&self.path, run.seen, seen, done));
@@ -1150,8 +1163,10 @@ impl Session {
             !send_now || !prompts.is_empty(),
             "fenced input must remain queued"
         );
+        // A follow-up starts only after a Done the log made durable: one it
+        // could not keep faulted the log, and nothing may build on it.
         let next = (!state.shutting_down
-            && (forced || (end.outcome == Some(Outcome::Completed) && !stopped))
+            && (forced || (end.recorded && end.outcome == Some(Outcome::Completed) && !stopped))
             && !prompts.is_empty())
         .then(|| next_run().and_then(|id| session::complete_end(&self.path).map(|tail| (id, tail))))
         .and_then(Result::ok);
@@ -1369,6 +1384,7 @@ impl Session {
                 .filter(|(sequence, _)| *sequence > warnings)
                 .cloned()
                 .collect(),
+            log_failed: state.log_failed,
         })
     }
 }
@@ -3247,6 +3263,7 @@ mod tests {
             .into_iter()
             .map(|name| (name.into(), tmp.path().as_os_str().to_owned()))
             .collect(),
+            directory: None,
             logs: None,
         };
         let flag = crate::cancel::Flag::new(false);
@@ -3326,6 +3343,7 @@ mod tests {
         let servers = Servers::new(clock.clone());
         let mut emit = |_| Ok(());
         let mut sink = crate::turn::Sink {
+            faulted: false,
             warming: None,
             origin: None,
             spawn: host.spawn(),
@@ -5062,10 +5080,13 @@ mod tests {
         );
         session.attach("view", Some("before".into())).unwrap();
         let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
-        let expected_variables = cfg.variables.clone();
+        let expected_variables = launch.load().unwrap().variables;
+        assert!(expected_variables.directory().is_some());
         let path = cfg.path.clone();
         let mut queued_launch = launch.clone();
         queued_launch.model = "unrelated-submitter-model".into();
+        // A follow-up queued from elsewhere runs where its turn runs.
+        queued_launch.directory = b"/elsewhere".to_vec();
         queued_launch.variables = vec![(
             b"LH_SAVED_WORKER".to_vec(),
             b"not-the-accepted-environment".to_vec(),
@@ -5176,6 +5197,66 @@ mod tests {
                 .any(|message| message["role"] == "user"
                     && message["content"] == "late complete input")
         );
+    }
+    #[test]
+    fn a_done_the_log_cannot_keep_starts_no_followup_and_shows_its_token() {
+        let tmp = tempdir();
+        let peer = Peer::start(vec![response(&chat(None))]);
+        let cfg = config_at(tmp.path(), &peer.url);
+        let launch = Launch::capture(&cfg).unwrap();
+        let session = Session::new(
+            tmp.path().join("session"),
+            tmp.path().join("sessions"),
+            Clock::test(None),
+        );
+        session.attach("view", None).unwrap();
+        crate::session::fault::plant(&session.path, "done");
+        let weak = Arc::downgrade(&session);
+        let queued_launch = launch.clone();
+        *lock(&session.before_finish) = Some(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            let run = lock(&session.state).busy.unwrap();
+            let queued = session
+                .submit_target(
+                    "view",
+                    2,
+                    "queued input".into(),
+                    None,
+                    Some(run),
+                    &queued_launch,
+                )
+                .unwrap();
+            assert!(queued.queued);
+        }));
+        let receipt = session
+            .admit(
+                "view",
+                1,
+                Task::Prompt("first input".into()),
+                Some(0),
+                true,
+                None,
+                &launch,
+            )
+            .unwrap();
+        let ended = finished(&session, "view");
+        assert_eq!(ended.finished.len(), 1, "no follow-up builds on it");
+        assert_eq!(ended.finished[0].run, receipt.run);
+        assert_eq!(ended.finished[0].outcome, Some(Outcome::Completed));
+        assert!(!ended.finished[0].recorded);
+        let returned: Vec<_> = ended.returned.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(returned, ["queued input"]);
+        let status = session.status("view", 0, 0, false).unwrap();
+        assert!(status.log_failed);
+        assert!(
+            status
+                .warnings
+                .iter()
+                .any(|(_, w)| w.starts_with(turn::LOG_FAILED)),
+            "{:?}",
+            status.warnings
+        );
+        assert_eq!(peer.finish().len(), 1);
     }
     #[test]
     fn prompt_admitted_after_last_deliver_starts_a_subsequent_normal_turn() {

@@ -757,9 +757,12 @@ config, even when the frame is explicitly applied: `/environment` and
 ### The launcher
 
 `environment` is a program and its arguments. lh appends the command as the
-last argument and starts it in its own directory, so a command runs where lh
-was started unless the launcher puts it elsewhere. lh saves no directory: a
-place belongs to the launcher, not to the session.
+last argument and starts it in the directory of the `lh` process that
+submitted the turn, so a command runs where that `lh` was started unless the
+launcher puts it elsewhere; an MCP server starts there too, and one started
+elsewhere is started again. A prompt queued into a running turn runs where
+that turn runs. lh saves no directory: a place belongs to the launcher, not
+to the session.
 
 A directory is then one word in the launcher, and a place is a profile:
 
@@ -811,7 +814,9 @@ append to, and the launcher the first turn's header saves is the edited one.
   profile. A command that reads a saved output is checked as
   `COMMAND < "NAME"`.
 - The last rule that matches wins. A call no rule matches asks. Headless, a
-  call that asks stops with exit 4.
+  call that asks stops with exit 4, and stderr carries its policy record,
+  whose `why` names the rule as `lh policy check` does. A call row that
+  asked or was denied shows the same.
 - An action is `allow`, `ask`, `deny`, or a program that decides (exit 0
   allows, 2 denies, anything else asks). `"shell": "allow"` allows every
   call.
@@ -904,8 +909,8 @@ The first record saves `environment` as a program/argument array: the
 launcher the session began with. Programs containing `/` are saved as
 normalized absolute host paths. Bare program names are looked up on the
 host's `PATH` at each spawn: the argv is saved, not the binary or its contents.
-No record saves a directory: lh spawns each command with no working directory
-of its own, so the command inherits lh's.
+No record saves a directory: each command runs in the directory of the `lh`
+process that submitted its turn.
 
 `/environment` changes the launcher for one session and appends a settings
 record; the next turn runs through it and a running turn keeps the one it

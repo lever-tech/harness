@@ -162,6 +162,9 @@ pub struct Status {
     /// asked, so no file holds one: they live in this process's memory,
     /// bounded, and a view that joins after them still reads them here.
     pub warnings: Vec<(u64, String)>,
+    /// The last run faulted the session's log: views show `LOG_FAILED`
+    /// until a run reopens it.
+    pub log_failed: bool,
 }
 
 /// A test-only snapshot of the authority, at one moment: the questions, the
@@ -541,6 +544,8 @@ struct Launch {
     effort: Option<Effort>,
     effort_override: Option<Effort>,
     variables: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The submitting process's directory, where its commands run.
+    directory: Vec<u8>,
     /// `--auto`, which belongs to the submitting process, not the file.
     auto: bool,
 }
@@ -559,6 +564,7 @@ impl Launch {
                 .iter()
                 .map(|(key, value)| (key.as_bytes().into(), value.as_bytes().into()))
                 .collect(),
+            directory: std::env::current_dir()?.into_os_string().into_vec(),
         };
         launch.validate()?;
         Ok(launch)
@@ -569,6 +575,7 @@ impl Launch {
             !bytes.is_empty() && bytes.len() <= 4096 && !bytes.contains(&0) && bytes[0] == b'/'
         };
         if !path(&self.config)
+            || !path(&self.directory)
             || !lh_core::text::valid(&self.profile, 128)
             || !lh_core::text::valid(&self.model, 256)
             || self.variables.len() > 4096
@@ -594,17 +601,20 @@ impl Launch {
     fn load(&self) -> Result<Config> {
         self.validate()?;
         let path = PathBuf::from(OsString::from_vec(self.config.clone()));
-        let variables = Arc::new(Variables::new(
-            self.variables
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        OsString::from_vec(key.clone()),
-                        OsString::from_vec(value.clone()),
-                    )
-                })
-                .collect(),
-        ));
+        let variables = Arc::new(
+            Variables::new(
+                self.variables
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            OsString::from_vec(key.clone()),
+                            OsString::from_vec(value.clone()),
+                        )
+                    })
+                    .collect(),
+            )
+            .at(PathBuf::from(OsString::from_vec(self.directory.clone()))),
+        );
         let mut cfg = Config::restore(&path, &self.profile, self.snapshot.clone(), variables)?;
         cfg.profile.model.clone_from(&self.model);
         cfg.profile.reasoning_effort = self.effort;
@@ -827,6 +837,8 @@ mod tests {
             "all six resolved prompts survive the launch snapshot"
         );
         assert_eq!(actual.variables.as_slice(), cfg.variables.as_slice());
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(actual.variables.directory(), Some(here.as_path()));
     }
     #[test]
     fn launch_bounds_reject_duplicate_names_nuls_counts_bytes_and_relative_paths() {
@@ -857,8 +869,14 @@ mod tests {
                 "RuntimeEnvironmentLimit"
             );
         }
-        let mut bad = good;
+        let mut bad = good.clone();
         bad.config = b"relative".to_vec();
+        assert_eq!(
+            bad.validate().unwrap_err().name(),
+            "RuntimeEnvironmentLimit"
+        );
+        let mut bad = good;
+        bad.directory = b"relative".to_vec();
         assert_eq!(
             bad.validate().unwrap_err().name(),
             "RuntimeEnvironmentLimit"

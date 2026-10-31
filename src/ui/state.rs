@@ -1342,6 +1342,7 @@ mod tests {
             view: false,
             tool: "shell",
             since: ui.clock.moment(),
+            why: None,
         };
         let message = Message {
             tool_call_id: Some("c1".into()),
@@ -1357,6 +1358,39 @@ mod tests {
         // The row a click lands on opens the file, never the output's text.
         assert_eq!(ui.call_output(&row), Some("c1.out"));
         assert_eq!(ui.call_output("$ pwd"), None, "the note is part of the row");
+    }
+
+    #[test]
+    fn a_denied_calls_row_names_the_rule_that_denied_it() {
+        let mut ui = state();
+        ui.local.width = 120;
+        let mut reply = Message::text(Role::Assistant, String::new());
+        reply.tool_calls.push(ToolCall::shell(
+            "one".into(),
+            r#"{"command":"git push"}"#.into(),
+        ));
+        say(&mut ui, reply);
+        let why = r#"shell rule 3 "git push.*": deny"#;
+        ui.update(Event::Record(Record::Policy(
+            crate::session::PolicyRecord {
+                tool_call_id: "one".into(),
+                command: Some("git push".into()),
+                mcp: None,
+                agent: None,
+                decision: Some(crate::policy::Action::Deny),
+                rule: Some(3),
+                why: Some(why.into()),
+                approval: None,
+            },
+        )));
+        let skipped = ToolResult::skipped(lh_core::conversation::Skip::Denied);
+        say(&mut ui, Message::tool("one".into(), skipped, String::new()));
+        let rows = texts(&ui.take());
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("$ git push") && row.contains(why)),
+            "{rows:?}"
+        );
     }
 
     #[test]
@@ -2493,6 +2527,7 @@ mod tests {
                 view: false,
                 tool,
                 since,
+                why: None,
             });
         }
         assert_eq!(
@@ -2627,6 +2662,7 @@ mod tests {
                     output: None,
                     view: false,
                     since: ui.clock.moment(),
+                    why: None,
                 };
                 let result = ToolResult {
                     exit_code: Some(0),

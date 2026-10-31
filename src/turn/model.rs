@@ -89,6 +89,7 @@ impl Turn<'_, '_> {
             let started = self.client.clock().moment();
             let Exchange {
                 result,
+                usage,
                 content,
                 reasoning,
                 status,
@@ -121,7 +122,6 @@ impl Turn<'_, '_> {
             let Failure { error, detail, at } = Failure::of(&result);
             let reply = result.as_ref().ok();
             let timings = reply.map(|r| r.speed).filter(|s| *s != Speed::default());
-            let usage = reply.and_then(|r| r.usage);
             // The profile's price for the model the request went to, when
             // the provider sends none, or sends a zero against real tokens.
             let frame = self.frame();
@@ -331,6 +331,9 @@ impl Turn<'_, '_> {
                 result
             })
             .and_then(|()| decoder.result());
+        // What the reply was billed, kept even when a check or a late cancel
+        // below refuses it: the tokens were spent all the same.
+        let usage = result.as_ref().ok().and_then(|r| r.usage);
         // A reply that reuses an earlier call ID cannot be answered.
         let transcript = &self.session.history.transcript;
         let result = result.and_then(|r| transcript.check(&r.message).map(|()| r));
@@ -348,6 +351,7 @@ impl Turn<'_, '_> {
         };
         Exchange {
             result,
+            usage,
             content: text[..shown.0].into(),
             reasoning: thought[..shown.1].into(),
             status,
@@ -377,6 +381,8 @@ struct Body {
 /// and its answer alone first and last grew, in ms since it began.
 struct Exchange {
     result: Result<ModelResult>,
+    /// The reply's usage, once decoded, whatever became of the reply.
+    usage: Option<Usage>,
     content: String,
     reasoning: String,
     status: u16,
@@ -733,6 +739,7 @@ mod tests {
             Ok(())
         };
         let mut sink = Sink {
+            faulted: false,
             warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -799,6 +806,7 @@ mod tests {
             Ok(())
         };
         let mut sink = Sink {
+            faulted: false,
             warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
@@ -1138,6 +1146,7 @@ mod tests {
                 Ok(())
             };
             let mut sink = Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),

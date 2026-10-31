@@ -860,6 +860,12 @@ impl<'a> Ui<'a> {
                     }
                     self.state.warming = warming;
                 }
+                Message::LogFailed(failed) => {
+                    if self.state.log_failed == failed {
+                        continue;
+                    }
+                    self.state.log_failed = failed;
+                }
                 Message::Failed(error) => return Err(error),
             }
             changed = true;
