@@ -1,4 +1,5 @@
 //! Small explicit grammar; help and validation share the same command table.
+mod control;
 use crate::{
     auth,
     cancel::{self, Signals},
@@ -48,6 +49,24 @@ const SPECS: &[(&str, &str, &str, Handler)] = &[
         "[--config FILE] --session ID|DIR (--prompt TEXT | --prompt-file FILE) [--profile NAME] [--model ID] [--effort VALUE] [--name TEXT] [--auto] [--json]",
         "send one message and print the reply, then stop at the first approval",
         headless,
+    ),
+    (
+        "status",
+        "[--config FILE] --session ID|DIR",
+        "print a live-session snapshot and an exact busy target as JSON",
+        control::status,
+    ),
+    (
+        "send",
+        "[--config FILE] --target TOKEN (--prompt TEXT | --prompt-file FILE)",
+        "queue text to the observed run and print its admission receipt as JSON",
+        control::send,
+    ),
+    (
+        "cancel",
+        "[--config FILE] --target TOKEN",
+        "request cancellation of the observed run and print JSON",
+        control::cancel,
     ),
     (
         "serve",
@@ -245,12 +264,15 @@ const NOTES: &[&str] = &[
      id or by a path that starts with /, ./, ../ or ~/.",
     "run sends one message through the shared authority and stops at the \
      first approval; a busy session is refused. --prompt-file - reads stdin.",
+    "status, send and cancel control existing local sessions only. Pass the \
+     opaque busy target from status unchanged to send or cancel; stale targets \
+     refuse, never start work. Receipts are memory-only, not task completion.",
     "Views of one session share its execution, queued input, approvals and \
      cancellation, through one private local runtime. Closing a view does \
      not cancel accepted work.",
-    "SIGINT and SIGTERM request cancellation; HUP or lost output detach \
-     without one, and the work goes on. An uncertain shared status is not a \
-     task-done claim, and is never retried.",
+    "In run or a UI, SIGINT and SIGTERM request cancellation; HUP or lost \
+     output detach without one, and the work goes on. An uncertain shared \
+     status is not a task-done claim, and is never retried.",
     "serve --bind/--port takes only 127.0.0.1 or ::1, and prints a private \
      startup link to open in desktop Chrome or Brave. --socket PATH --origin \
      URL is for the phone, behind authenticated TLS.",

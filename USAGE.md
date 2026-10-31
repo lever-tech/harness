@@ -612,12 +612,70 @@ hosts alone use the same registry in-process without a control socket.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Done, or the rules allow |
+| 0 | Done, rules allow, or a control operation returned its JSON result |
 | 1 | Failure |
 | 2 | Invalid invocation |
 | 3 | The rules deny |
 | 4 | Approval required |
 | 130 | Caller interrupted; a hangup may leave shared work running |
+
+### Control an existing live session
+
+```sh
+lh status --session ./s1
+target=$(lh status --session ./s1 | jq -er '.target') || exit 1
+lh send --target "$target" --prompt-file - < failure.txt
+# Cancel only that observed run; if it has ended, this refuses.
+lh cancel --target "$target"
+```
+
+`status`, `send` and `cancel` print one JSON line on success, with
+`"version":1`. All accept `--config FILE`. Errors use the usual stderr and
+nonzero exit status; stdout is not a failure or completion stream.
+
+- **status --session ID|DIR** requires an existing session with a recorded
+  header. It returns `{"version":1,"type":"status","busy":7,"seen":123,
+  "queued":0,"questions":0,"target":"lh1.…"}`. `busy` is the current run
+  number or null, `seen` the runtime's observed log cutoff or null, and
+  `queued`/`questions` are counts, not input or approval delivery. The opaque
+  `target` is null when idle. Status never claims or acknowledges recoverable
+  input for another view. It attaches to the same private runtime and may
+  start one if needed; it is not a side-effect-free filesystem inspection.
+- **send --target TOKEN (--prompt TEXT | --prompt-file FILE)** accepts the
+  same bounded text and `--prompt-file -` stdin as `run`. It queues ordinary
+  input to exactly the observed busy run and returns
+  `{"version":1,"type":"accepted","receipt":{"client":"…","id":1,
+  "run":7,"queued":true}}`. This is **memory-only admission**, not delivery,
+  model execution, synchronized storage or task completion. The sender exits
+  without cancelling accepted work. Input follows normal safe delivery and
+  follow-up boundaries and keeps the running turn's environment and approval
+  mode. Receipt identity is `(client,id)`; its run is the admission run, not a
+  target for controlling a later follow-up.
+- **cancel --target TOKEN** returns
+  `{"version":1,"type":"cancel","run":7,"requested":true}` only when
+  cancellation was requested for that exact run (including its linked work).
+  It does not wait for cleanup, roll back effects or guarantee stopped billing.
+
+Pass targets unchanged, not edited or constructed: they bind the canonical
+session path, authority incarnation, busy run and observed cutoff. They are
+local observations, **not credentials**; keep session paths private. Sending
+or cancelling a stale run/authority refuses (`RuntimeChanged` or
+`RuntimeIncarnation`), never redirects to a successor or starts idle work.
+Malformed targets refuse with `InvalidTarget`. A run's normal log progress
+does not invalidate its busy target. Use `lh run` to start idle scripted work,
+and the terminal/browser to receive recovered text or answer approvals.
+
+These controls use the same executable/build and state root as the live
+session, and need its saved profile to remain available in the config. They
+never request a name, profile, model, effort or launcher change and never
+create a session for an unknown ID/path. An idle snapshot is **not proof of
+successful or durable completion**; inspect the session log for recorded
+outcomes. No streaming/watch, result replay, approval API or crash recovery is
+provided. A lost response/output can leave admission or cancellation uncertain:
+inspect the conversation before retrying; these commands never resubmit on
+transport failure. Reusing a target is not idempotent: each send is a new
+message. Polling status is not an exactly-once receipt lookup. Interrupting a
+control command does not request cancellation of shared work; use `cancel`.
 
 ## Sub-agents
 
