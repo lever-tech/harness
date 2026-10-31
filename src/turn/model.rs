@@ -23,6 +23,7 @@ use lh_host::{
     http::{Request, Response},
 };
 use std::{
+    collections::HashMap,
     io::{BufReader, Read},
     os::unix::ffi::OsStrExt,
     path::Path,
@@ -48,13 +49,13 @@ impl Host for Turn<'_, '_> {
         self.emit(event)
     }
     fn now(&self) -> Moment {
-        self.client.clock().moment()
+        self.clock.moment()
     }
     fn pause(&mut self, at: Boundary) -> Result<()> {
         match at {
             Boundary::Step => cancel::check(self.flag),
             Boundary::Until(until) => {
-                let clock = self.client.clock();
+                let clock = &self.clock;
                 let wait = Duration::from_millis(until.since(clock.moment()));
                 clock.sleep(self.flag, wait)
             }
@@ -62,13 +63,14 @@ impl Host for Turn<'_, '_> {
     }
     fn media(&mut self, taken: &[Kind]) -> Result<Urls> {
         let session = &self.session;
-        urls(taken, &session.history.messages, &session.journal.dir)
+        let messages = &session.history.messages;
+        urls(taken, messages, &session.journal.dir, &mut self.media)
     }
     fn post(&mut self, request: ModelRequest<'_>) -> Exchange {
         // One parse of the endpoint's host for every backend rule (TRN16).
         let backend = backend_host(request.endpoint);
         let headers = self.headers(backend.as_deref(), request.affinity);
-        if let Some(lane) = &self.sink.warming {
+        if let Some(lane) = &self.lane {
             let prepared = match &request.body.warm {
                 None => Err(Error::new("disabled")),
                 Some(Err(error)) => Err(error.clone()),
@@ -81,7 +83,7 @@ impl Host for Turn<'_, '_> {
                 ),
             };
             match prepared {
-                Ok(prepared) => lane.real_request(prepared, self.key.clone(), self.client.clone()),
+                Ok(prepared) => lane.real_request(prepared, self.connection.clone()),
                 Err(error) => lane.invalidate(error.name()),
             }
         }
@@ -95,7 +97,7 @@ impl Host for Turn<'_, '_> {
                 self.attempt::<anthropic::Decoder>(&headers, &request, chatgpt)
             }
         };
-        if let Some(lane) = &self.sink.warming {
+        if let Some(lane) = &self.lane {
             lane.real_usage(metering.map(|usage| usage.prompt_tokens));
         }
         exchange
@@ -103,12 +105,12 @@ impl Host for Turn<'_, '_> {
     /// Runs the key command again, for a key that expired during the turn.
     /// Commands lose any variable that holds either key: both were fetched.
     fn renew_credential(&mut self) -> Result<Renewal> {
-        let command = (self.cfg.profile.api_key_command.as_deref()).unwrap_or_default();
-        let key = super::api_key(self.cfg, command, self.flag, self.client.clock())?;
-        if self.key.as_ref() == Some(&key) {
+        let renewed = (self.connection).credential(self.cfg, true, self.flag, &self.clock)?;
+        let key = renewed;
+        if key.is_none() || self.key == key {
             return Ok(Renewal::Same);
         }
-        self.key = Some(key);
+        self.key = key;
         Ok(Renewal::Renewed)
     }
     fn credential_failure(&self, error: Error) -> Error {
@@ -162,9 +164,9 @@ impl Turn<'_, '_> {
         let (mut retry_after, mut request_id, mut affinity) = (None, None, None);
         let mut timed = Timed::default();
         let mut accounted = false;
-        let clock = self.client.clock();
+        let clock = &self.clock;
         let started = clock.now();
-        let result = (self.client.post(model.endpoint, request, flag))
+        let result = (self.connection.client.post(model.endpoint, request, flag))
             .and_then(|mut response| {
                 status = response.status;
                 request_id = response.request_id.take();
@@ -290,26 +292,54 @@ fn show(
 }
 
 /// The conversation's files as data URLs, each read back and checked: still
-/// there, unchanged, and of a type in `taken`.
-fn urls(taken: &[lh_core::media::Kind], messages: &[Message], dir: &Directory) -> Result<Urls> {
-    let mut urls = Urls::default();
-    for media in messages.iter().flat_map(|m| &m.files) {
+/// there, unchanged, and of a type in `taken`. `encoded` keeps them for the
+/// run.
+fn urls(
+    taken: &[lh_core::media::Kind],
+    messages: &[Message],
+    dir: &Directory,
+    encoded: &mut HashMap<String, String>,
+) -> Result<Urls> {
+    let files = || messages.iter().flat_map(|m| &m.files);
+    // What the files take in a body is summed before any is read (R09):
+    // a URL is about 4/3 of its file.
+    let (mut unread, mut size) = (Vec::new(), 0u64);
+    let mut seen = std::collections::HashSet::new();
+    for media in files() {
         let name = media.file();
         let path = dir.path().join(&name);
         let fail = |error: &'static str| Error::new(error).path(&path);
         if !taken.contains(&media.kind) {
             return Err(fail("UnsupportedMedia"));
         }
-        if urls.again(&media.sha256) {
+        if !seen.insert(&media.sha256) {
+            continue;
+        }
+        if let Some(url) = encoded.get(&media.sha256) {
+            size += url.len() as u64;
             continue;
         }
         let file =
             file::missing(dir.file(&name, Open::Read))?.ok_or_else(|| fail("MissingMedia"))?;
+        size += file.metadata()?.len().div_ceil(3) * 4;
+        unread.push((media, path, file));
+    }
+    if size > lh_core::wire::BODY_LIMIT as u64 {
+        return Err(Error::new("RequestLimit"));
+    }
+    // Each file is read, checked and encoded once per run (UX10).
+    for (media, path, file) in unread {
         let bytes = file::read_all(file, FILE_LIMIT).map_err(|error| error.path(&path))?;
         if lh_core::digest::hex(&file::sha256(&bytes)) != media.sha256 {
-            return Err(fail("MediaChanged"));
+            return Err(Error::new("MediaChanged").path(&path));
         }
-        urls.insert(media.sha256.clone(), media.url(&bytes));
+        encoded.insert(media.sha256.clone(), media.url(&bytes));
+    }
+    let mut urls = Urls::default();
+    for media in files() {
+        if !urls.again(&media.sha256) {
+            urls.insert(media.sha256.clone(), encoded[&media.sha256].clone());
+        }
     }
     Ok(urls)
 }
@@ -325,7 +355,7 @@ pub fn dropped(frame: &Frame, messages: &[Message], path: &Path, taken: &[Kind])
         Some(system) => *system = frame.system(),
         None => messages.push(frame.system()),
     }
-    let mut urls = urls(taken, &messages, &dir)?;
+    let mut urls = urls(taken, &messages, &dir, &mut HashMap::new())?;
     let key = cache_key(file::sha256, path.as_os_str().as_bytes());
     Ok(lh_engine::model::body(frame, &messages, &mut urls, &key, file::sha256, false)?.unsent)
 }
@@ -384,9 +414,28 @@ fn provider_message(response: &mut Response<'_>) -> Option<String> {
     let mut bytes = Vec::new();
     let mut reader = (&mut *response).take(BODY);
     reader.read_to_end(&mut bytes).ok()?;
-    let value = json::value(&bytes).ok()?;
-    let message = json::text(json::field(&value, "error").ok()?, "message").ok()?;
-    provider_line(message)
+    provider_said(&bytes)
+}
+/// What a provider said in an error body, on one line: OpenAI's
+/// `error.message`, else a string `error`, a top-level `message` or a string
+/// `detail`, else a short UTF-8 text body (TRN05).
+fn provider_said(bytes: &[u8]) -> Option<String> {
+    const TEXT: usize = 1024;
+    let said = match json::value(bytes) {
+        Ok(value) => {
+            let error = value.get("error");
+            let fields = [error.and_then(|error| error.get("message")), error];
+            (fields
+                .into_iter()
+                .chain([value.get("message"), value.get("detail")]))
+            .flatten()
+            .find_map(serde_json::Value::as_str)?
+            .to_owned()
+        }
+        Err(_) if bytes.len() <= TEXT => std::str::from_utf8(bytes).ok()?.to_owned(),
+        Err(_) => return None,
+    };
+    provider_line(&said)
 }
 
 #[cfg(test)]
@@ -527,7 +576,6 @@ mod tests {
         };
         let mut sink = Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             emit: &mut emit,
@@ -544,7 +592,7 @@ mod tests {
             end: None,
         };
         let task = Task::Prompt("ask".into());
-        let mut log = None;
+        let mut log = crate::turn::NativeHost::default();
         let mut turn = Turn::open(cfg, &task, path, &mut log, &mut sink, &flag, &clock).unwrap();
         assert!(turn.run.affinity().is_none());
         turn.log(Record::Started {
@@ -598,7 +646,6 @@ mod tests {
         };
         let mut sink = Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
             emit: &mut emit,
@@ -620,7 +667,7 @@ mod tests {
                 &cfg,
                 &Task::Prompt(prompt.into()),
                 &path,
-                &mut None,
+                &mut crate::turn::NativeHost::default(),
                 None,
                 &mut sink,
                 &flag,
@@ -728,6 +775,141 @@ mod tests {
             ]
         );
         private_files(tmp.path());
+    }
+
+    /// UX10/R09: a file is read and encoded once per run, however many
+    /// requests send it; what the files take is summed before any is read.
+    #[test]
+    fn media_is_encoded_once_per_run_and_measured_before_it_is_read() {
+        let tmp = tempdir();
+        let dir = Directory::open(tmp.path()).unwrap();
+        let png = |bytes: &[u8]| lh_core::media::Media {
+            kind: Kind::Png,
+            bytes: bytes.len(),
+            width: 1,
+            height: 1,
+            sha256: lh_core::digest::hex(&file::sha256(bytes)),
+            name: None,
+        };
+        // Session files are private, or lh refuses them.
+        let private = |name: String| {
+            use std::os::unix::fs::OpenOptionsExt;
+            (std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true))
+            .mode(0o600)
+            .open(tmp.path().join(name))
+            .unwrap()
+        };
+        let media = png(b"synthetic");
+        private(media.file()).write_all(b"synthetic").unwrap();
+        let mut message = Message::text(Role::User, "look".into());
+        message.files = vec![media.clone()];
+        let messages = [message.clone(), message];
+        let mut encoded = HashMap::new();
+        let first = urls(&[Kind::Png], &messages, &dir, &mut encoded).unwrap();
+        // Changed on disk mid-run: the run sends what it checked, unread.
+        private(media.file()).write_all(b"changed").unwrap();
+        let mut again = urls(&[Kind::Png], &messages, &dir, &mut encoded).unwrap();
+        let mut first = first;
+        assert_eq!(again.take(&media.sha256), first.take(&media.sha256));
+        assert_eq!(again.take(&media.sha256), media.url(b"synthetic"));
+        let fresh = urls(&[Kind::Png], &messages, &dir, &mut HashMap::new());
+        assert_eq!(
+            fresh.err().map(|e| e.name().to_owned()).as_deref(),
+            Some("MediaChanged")
+        );
+        // Files whose URLs outgrow a body fail before one is read.
+        let huge = png(b"huge");
+        private(huge.file())
+            .set_len(lh_core::wire::BODY_LIMIT as u64)
+            .unwrap();
+        let mut message = Message::text(Role::User, "look".into());
+        message.files = vec![huge];
+        let error = urls(&[Kind::Png], &[message], &dir, &mut HashMap::new())
+            .err()
+            .unwrap();
+        assert_eq!(error.name(), "RequestLimit");
+    }
+
+    #[test]
+    fn an_error_body_says_what_the_provider_said_in_each_shape() {
+        let said = |body: &str| provider_said(body.as_bytes());
+        let words = Some("over capacity".to_owned());
+        for body in [
+            r#"{"error":{"message":"over capacity"}}"#,
+            r#"{"error":"over capacity"}"#,
+            r#"{"message":"over capacity"}"#,
+            r#"{"detail":"over capacity"}"#,
+            "over capacity\n",
+        ] {
+            assert_eq!(said(body), words, "{body}");
+        }
+        assert_eq!(said(r#"{"detail":[{"loc":"body"}]}"#), None);
+        assert_eq!(
+            said(&"x".repeat(2048)),
+            None,
+            "a long text body is not words"
+        );
+        assert_eq!(provider_said(&[0xff, 0xfe]), None);
+    }
+
+    /// TRN08/H5: the host keeps the key its command printed for the
+    /// session, runs the command again only when the provider refuses the
+    /// key, and never for a turn a changed endpoint refuses.
+    #[test]
+    fn the_key_command_runs_once_per_session_until_the_provider_refuses_it() {
+        let tmp = tempdir();
+        let peer = CodexPeer::start(vec![
+            reply(200, None, &stream(None)),
+            reply(401, None, ""),
+            reply(200, None, &stream(None)),
+        ]);
+        let mut cfg = codex_config(tmp.path(), &peer);
+        cfg.profile.api_key_command = Some(
+            "n=1; [ -f r1 ] && n=2; [ -f r2 ] && n=3; : > r$n; printf synthetic-key-$n".into(),
+        );
+        let path = tmp.path().join("session");
+        let clock = Clock::test(None);
+        let flag = Flag::new(false);
+        let servers = Servers::new(clock.clone());
+        let mut emit = |_: Event| Ok(());
+        let mut sink = Sink {
+            faulted: false,
+            origin: None,
+            spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
+            emit: &mut emit,
+            live: None,
+            incarnation: None,
+            wake: None,
+            run: 1,
+            approve: None,
+            servers: &servers,
+            sessions: None,
+            queued: None,
+            seen: None,
+            done_at: None,
+            end: None,
+        };
+        let mut host = crate::turn::NativeHost::default();
+        let mut turn = |cfg: &Config, sink: &mut Sink<'_>| {
+            let task = Task::Prompt("ask".into());
+            crate::turn::run(cfg, &task, &path, &mut host, None, sink, &flag, &clock)
+        };
+        for _ in 0..2 {
+            assert_eq!(turn(&cfg, &mut sink).unwrap(), Outcome::Completed);
+        }
+        cfg.profile.endpoint = "https://elsewhere.invalid/v1/responses".into();
+        cfg.profile.api_key_command = Some("exit 3".into());
+        let error = turn(&cfg, &mut sink).unwrap_err();
+        assert_eq!(error.name(), "EndpointChanged");
+        let keys: Vec<_> = (peer.finish().iter())
+            .map(|r| header(r, "authorization").map(str::to_owned))
+            .collect();
+        let key = |n: u8| Some(format!("Bearer synthetic-key-{n}"));
+        assert_eq!(keys, [key(1), key(1), key(2)]);
+        assert!(tmp.path().join("r2").exists() && !tmp.path().join("r3").exists());
     }
 
     #[test]
@@ -930,7 +1112,6 @@ mod tests {
             };
             let mut sink = Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: Arc::new(|_| Err(Error::new("UnexpectedChild"))),
                 emit: &mut emit,
@@ -950,7 +1131,7 @@ mod tests {
                 &cfg,
                 &Task::Prompt("ask".into()),
                 &path,
-                &mut None,
+                &mut crate::turn::NativeHost::default(),
                 None,
                 &mut sink,
                 &flag,

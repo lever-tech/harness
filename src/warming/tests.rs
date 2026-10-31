@@ -4,7 +4,7 @@ use super::*;
 use crate::record::{Attempt, Record};
 use lh_core::usage::Usage;
 use lh_core::warming::{Phase, State};
-use lh_host::config::Config;
+use lh_host::{config::Config, http::Client};
 use lh_testkit::{Peer, config, tempdir, write};
 use serde_json::json;
 use std::{sync::mpsc::SyncSender, time::Duration};
@@ -48,7 +48,10 @@ fn ready(mode: Mode, endpoint: &str, notify: Arc<dyn Fn() + Send + Sync>) -> (Ar
     lane.configure(mode);
     lane.capacity(true);
     let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
-    lane.real_request(prepared(&cfg, SOURCE), Some("synthetic-key".into()), client);
+    lane.real_request(
+        prepared(&cfg, SOURCE),
+        Connection::fixed(client, Some("synthetic-key")),
+    );
     lane.real_usage(Some(TOKENS));
     (lane, clock)
 }
@@ -160,7 +163,7 @@ fn a_refresh_that_never_connected_leaves_no_billing_and_blocks_replay() {
     );
     assert!(lock(&lane.inner).request.is_none());
     assert!(
-        lock(&lane.inner).key.is_none(),
+        lock(&lane.inner).connection.is_none(),
         "no key kept without a snapshot"
     );
 }
@@ -205,7 +208,7 @@ fn real_request_preemption_keeps_stale_billing_without_changing_new_state() {
         let (flag, release) = fake_job(&lane, &clock, Some((record.clone(), succeeded)));
         let cfg = fixture(NOWHERE);
         let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
-        lane.real_request(prepared(&cfg, SOURCE + 64), None, client);
+        lane.real_request(prepared(&cfg, SOURCE + 64), Connection::fixed(client, None));
         assert!(flag.load(Ordering::Acquire));
         lane.real_usage(Some(TOKENS));
         release.send(()).unwrap();
@@ -323,7 +326,7 @@ fn a_failed_or_panicking_worker_warns_once_and_is_never_retried() {
     // Another failure, after a new real request, is not said again.
     let cfg = fixture(NOWHERE);
     let client = Arc::new(Client::new(None, false, clock.clone()).unwrap());
-    lane.real_request(prepared(&cfg, SOURCE), None, client);
+    lane.real_request(prepared(&cfg, SOURCE), Connection::fixed(client, None));
     lane.real_usage(Some(TOKENS));
     let (_flag, release) = fake_job(&lane, &clock, None);
     drop(release);

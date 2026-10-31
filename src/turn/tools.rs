@@ -161,7 +161,7 @@ impl Turn<'_, '_> {
                 Request::Shell(call)
             }
             Checked::Mcp(call) => {
-                let clock = self.client.clock().clone();
+                let clock = self.clock.clone();
                 let started = clock.now();
                 // Asking about a tool the server does not have helps no one.
                 if let Some(why) = self.unknown(call).filter(|_| live) {
@@ -340,7 +340,7 @@ impl Turn<'_, '_> {
                 }
                 let variables = self.variables();
                 let place = (&self.session.journal.dir, variables.as_slice());
-                match policy::consult(program, &input, place, flag, self.client.clock()) {
+                match policy::consult(program, &input, place, flag, &self.clock) {
                     Ok(ruling) => (ruling.action, ruling.why),
                     Err(error) => return stopped(error),
                 }
@@ -406,7 +406,7 @@ impl Turn<'_, '_> {
     /// nothing: the policy step stops the batch.
     fn unknown(&self, call: &McpCall) -> Option<String> {
         let tool = call.tool.as_deref()?;
-        let clock = self.client.clock();
+        let clock = &self.clock;
         let deadline = clock.now() + Duration::from_secs(call.timeout.into());
         let server = &call.server;
         match self.tools(call, false, (deadline, self.flag)) {
@@ -430,7 +430,7 @@ impl Turn<'_, '_> {
         let id = call.tool_call_id.clone();
         let number = self.session.history.tool_index;
         let artifact = lh_core::conversation::artifact(number);
-        let clock = self.client.clock().clone();
+        let clock = self.clock.clone();
         let started = clock.now();
         let limit = Duration::from_secs(call.timeout.into());
         let deadline = started + limit.saturating_sub(checking);
@@ -512,7 +512,7 @@ impl Turn<'_, '_> {
         let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
         let variables = (&self.variables()[..], self.cfg.variables.directory());
         let (dir, flag) = (&self.session.journal.dir, self.flag);
-        let clock = self.client.clock();
+        let clock = &self.clock;
         let mut stdout = Vec::new();
         let run = cancel::check(flag)
             .and_then(|()| dir.file(&artifact, Open::New))
@@ -715,7 +715,6 @@ mod tests {
             let mut emit = |_| Ok(());
             let mut sink = Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: host.spawn(),
                 live: None,
@@ -735,7 +734,7 @@ mod tests {
             let task = Task::Prompt("go".into());
             let session = tmp.path().join(format!("session-{view}"));
             let flag = Flag::new(false);
-            let mut log = None;
+            let mut log = crate::turn::NativeHost::default();
             let mut turn =
                 Turn::open(&cfg, &task, &session, &mut log, &mut sink, &flag, &clock).unwrap();
             let shell = ShellCall {
@@ -834,7 +833,6 @@ mod tests {
             let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
             let sink = &mut Sink {
                 faulted: false,
-                warming: None,
                 origin: None,
                 spawn: host.spawn(),
                 live: None,
@@ -853,7 +851,16 @@ mod tests {
             };
             let session = tmp.path().join("session");
             let task = Task::Prompt("go".into());
-            let outcome = turn::run(&cfg, &task, &session, &mut None, None, sink, &flag, &clock);
+            let outcome = turn::run(
+                &cfg,
+                &task,
+                &session,
+                &mut turn::NativeHost::default(),
+                None,
+                sink,
+                &flag,
+                &clock,
+            );
             assert_eq!(outcome.err().map(|error| error.name()), Some("Cancelled"));
             lh_host::session::history(&session, &Flag::new(false)).unwrap();
             let log = records(&session.join("conversation.jsonl"));
@@ -903,7 +910,6 @@ mod tests {
         let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
         let sink = &mut Sink {
             faulted: false,
-            warming: None,
             origin: None,
             spawn: host.spawn(),
             live: None,
@@ -921,7 +927,16 @@ mod tests {
         };
         let session = tmp.path().join("session");
         let task = Task::Prompt("go".into());
-        let outcome = turn::run(&cfg, &task, &session, &mut None, None, sink, &flag, &clock);
+        let outcome = turn::run(
+            &cfg,
+            &task,
+            &session,
+            &mut turn::NativeHost::default(),
+            None,
+            sink,
+            &flag,
+            &clock,
+        );
         assert_eq!(outcome.err().map(|error| error.name()), None);
         let again = server.join().unwrap();
         assert_eq!(

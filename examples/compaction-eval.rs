@@ -610,7 +610,6 @@ fn phase(
         faulted: false,
         origin: None,
         spawn: host.spawn(),
-        warming: None,
         wake: None,
         emit: &mut emit,
         approve: None,
@@ -637,9 +636,18 @@ fn phase(
             || history.messages.iter().all(|m| m.files.is_empty()),
         "EvalRetainedImage",
     )?;
-    phase.error = turn::run(cfg, &task, path, &mut None, None, &mut sink, flag, clock)
-        .err()
-        .map(|e| e.name().to_owned());
+    phase.error = turn::run(
+        cfg,
+        &task,
+        path,
+        &mut turn::NativeHost::default(),
+        None,
+        &mut sink,
+        flag,
+        clock,
+    )
+    .err()
+    .map(|e| e.name().to_owned());
     phase.score = (!phase.messages.is_empty()
         && matches!(phase.error.as_deref(), None | Some("EvalToolProposal")))
     .then(|| score_case(&phase.messages, summary, case));

@@ -17,8 +17,8 @@ pub mod warming;
 use lh_core::digest::Digest;
 use settings::EngineSettings;
 
-/// What one session's runs share: the settings they run by, the digest the
-/// host supplies, and the session's prompt-cache key.
+/// What one session's runs share, for the session's life: the settings they
+/// run by, the digest the host supplies, and the session's prompt-cache key.
 pub struct Engine {
     settings: EngineSettings,
     digest: Digest,
@@ -32,6 +32,11 @@ impl Engine {
             settings,
             digest,
         }
+    }
+    /// The settings the next run goes by: the session's engine outlives
+    /// a settings change, its prompt-cache key does not change with them.
+    pub fn configure(&mut self, settings: EngineSettings) {
+        self.settings = settings;
     }
     pub fn settings(&self) -> &EngineSettings {
         &self.settings

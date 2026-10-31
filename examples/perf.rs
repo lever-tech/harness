@@ -1,20 +1,23 @@
 //! `mk perf`: the performance budgets that exist so far, measured on a
-//! release build in a temporary HOME whose provider is a loopback peer that
-//! is never asked. Prints one `budget:` row per measure against its target; a
+//! release build in a temporary HOME whose provider is a loopback peer,
+//! asked once, by P3. Prints one `budget:` row per measure against its target; a
 //! missed budget is a finding, not a failure. Real time is the point here, so
 //! this is no test.
 //!
 //! P2 key to frame: from a key written to the terminal to the end of the
 //! frame that shows it. P4 idle CPU: what the view and its runtime spend over
-//! 10 s with nothing to do.
+//! 10 s with nothing to do. P3 admission to request: from the Enter that
+//! sends a prompt to the peer reading the request it makes.
 use serde_json::json;
 use std::{
     fs::File,
     io::{Read, Write},
+    net::TcpListener,
     os::fd::{AsRawFd, FromRawFd},
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -22,6 +25,7 @@ use std::{
 /// Keys P2 times.
 const KEYS: usize = 40;
 const KEY_BUDGET: Duration = Duration::from_millis(16);
+const ADMISSION_BUDGET: Duration = Duration::from_millis(50);
 /// How long P4 watches an idle view.
 const IDLE: Duration = Duration::from_secs(10);
 /// The end of every frame the view writes while it waits in Insert mode: the
@@ -33,8 +37,18 @@ fn main() {
         .nth(1)
         .expect("usage: perf PATH-TO-RELEASE-LH");
     let tmp = lh_testkit::tempdir();
-    let peer = lh_testkit::Peer::start(Vec::new());
-    configure(tmp.path(), &format!("{}/model", peer.url));
+    // The provider: it notes when each request has arrived, then answers.
+    let peer = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/model", peer.local_addr().unwrap());
+    let (asked, arrived) = mpsc::channel();
+    thread::spawn(move || {
+        for mut stream in peer.incoming().map_while(Result::ok) {
+            lh_testkit::read_request(&mut stream);
+            let _ = asked.send(Instant::now());
+            let _ = stream.write_all(&lh_testkit::response(&lh_testkit::chat(None)));
+        }
+    });
+    configure(tmp.path(), &endpoint);
     let mut view = Pty::start(&binary, tmp.path());
     view.frame(Duration::from_secs(10))
         .expect("the view drew no first frame");
@@ -81,6 +95,21 @@ fn main() {
         verdict(view_used.quiet() && runtime_used.quiet() && written == 0),
     );
 
+    // P3: the prompt P2 typed, sent.
+    view.drain();
+    let sent = Instant::now();
+    view.send(b"\r");
+    let took = arrived
+        .recv_timeout(Duration::from_secs(5))
+        .map(|at| at - sent);
+    println!(
+        "budget: P3 admission to request on loopback: {} (target <= {} ms) {}",
+        took.map_or("no request".into(), |took| format!("{:.2} ms", ms(took))),
+        ADMISSION_BUDGET.as_millis(),
+        verdict(took.is_ok_and(|took| took <= ADMISSION_BUDGET)),
+    );
+    view.frame(Duration::from_secs(5));
+
     view.send(b"\x04");
     view.exit();
     // The runtime leaves once its last view has; one that stays is stopped.
@@ -91,7 +120,6 @@ fn main() {
     }
     // SAFETY: the runtime's PID came from its socket's peer just now.
     unsafe { libc::kill(runtime, libc::SIGTERM) };
-    drop(peer);
 }
 
 fn ms(duration: Duration) -> f64 {

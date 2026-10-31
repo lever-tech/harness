@@ -19,9 +19,11 @@ call and makes shell and mcp calls ask first; `--force` moves a differing
 file to `NAME.old`. Edit its profiles: each names an endpoint, a model, and an
 `api_key_command` that prints the key, such as `printenv ANTHROPIC_API_KEY` or
 `lh auth token` for a ChatGPT login. A key command that fails names the
-profile and the field, never the command itself. A key the provider refuses
-with 401 is fetched once more; the same key again fails at once as
-`KeyRejected`.
+profile and the field, never the command itself. A session's runtime runs
+the command once and keeps the key in memory until the profile, its command
+or the configuration file changes; a turn whose endpoint changed refuses
+before the command runs. A key the provider refuses with 401 is fetched once
+more; the same key again fails at once as `KeyRejected`.
 
 ## Develop
 
