@@ -99,7 +99,7 @@ impl<R: BufRead> Events<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Pieces, Rng, fuzz};
+    use lh_testkit::{Pieces, Rng, fuzz};
     use std::io::BufReader;
     fn events(input: &[u8], width: usize, limit: usize) -> Result<Vec<Event>> {
         let mut events = Events::new(BufReader::with_capacity(width, input), limit);
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn random_streams_give_their_events_within_the_limit() {
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let stream = stream(rng);
             let limit = if rng.chance(50) {
                 1 << 16
@@ -226,7 +226,7 @@ mod tests {
     }
     #[test]
     fn a_stream_cut_short_gives_the_events_that_ended() {
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let stream = stream(rng);
             let cut = rng.below(stream.input.len() + 1);
             let expected: Vec<_> = (stream.events.into_iter())

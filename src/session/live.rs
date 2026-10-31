@@ -11,8 +11,8 @@
 use crate::{
     error::{Error, Result},
     file::{self, Directory, Open},
-    json,
 };
+use lh_core::json;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -68,7 +68,7 @@ impl Live {
     /// numbers restart per process, so the name can be one an earlier daemon
     /// used.
     pub fn create(dir: &Directory, incarnation: &str, run: u64) -> Result<Self> {
-        let name = format!("live-{incarnation}-{run}.jsonl");
+        let name = lh_core::live::file_name(incarnation, run);
         let file = dir.file(&name, Open::Either)?;
         file.set_len(0)?;
         file.sync_all()?;
@@ -276,7 +276,10 @@ pub fn sweep(dir: &Directory) {
         return;
     };
     let mut finished = Vec::new();
-    for name in names.iter().filter(|name| live_name(name)) {
+    for name in names
+        .iter()
+        .filter(|name| lh_core::live::is_file_name(name))
+    {
         match ended(dir, name) {
             Some(modified) => finished.push((modified, name.clone())),
             None => {
@@ -288,11 +291,6 @@ pub fn sweep(dir: &Directory) {
     for (_, name) in finished.into_iter().rev().skip(KEPT) {
         let _ = dir.remove(&name);
     }
-}
-
-/// `name` names a live file.
-fn live_name(name: &str) -> bool {
-    name.starts_with("live-") && name.ends_with(".jsonl")
 }
 
 /// When a file's last whole line is `turn_end`: its modification time, which
@@ -320,7 +318,7 @@ fn ended(dir: &Directory, name: &str) -> Option<SystemTime> {
 mod tests {
     use super::*;
     use crate::record::Failure;
-    use crate::test_support::{TempDir, tempdir};
+    use lh_testkit::{TempDir, tempdir};
 
     fn open() -> (TempDir, Directory) {
         let tmp = tempdir();
@@ -514,7 +512,7 @@ mod tests {
         sweep(&dir);
         let left = dir.entries().unwrap();
         let mut live: Vec<_> = (left.iter())
-            .filter(|name| live_name(name))
+            .filter(|name| lh_core::live::is_file_name(name))
             .cloned()
             .collect();
         live.sort();

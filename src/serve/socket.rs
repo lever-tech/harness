@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn private_socket_permissions_identity_cleanup_and_same_uid_peer() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("http.sock");
         let bound = Bound::bind(&path).unwrap();
         assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o7777, 0o600);
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_live_listener_without_our_lock_is_never_unlinked() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("http.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let before = fs::symlink_metadata(&path).unwrap();
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn linked_parents_and_lock_files_are_refused_without_following_them() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let private = tmp.path().join("private");
         Directory::create(&private).unwrap();
         let linked = tmp.path().join("linked");
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn a_private_parent_below_a_replaceable_ancestor_is_refused_without_repair() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let private = tmp.path().join("private");
         Directory::create(&private).unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o777)).unwrap();
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn cleanup_never_unlinks_a_replacement_at_the_same_path() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("http.sock");
         let bound = Bound::bind(&path).unwrap();
         fs::remove_file(&path).unwrap();
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn links_regular_files_and_nonprivate_parents_are_refused_without_repair() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("http.sock");
         let other = tmp.path().join("other");
         fs::write(&other, "kept").unwrap();

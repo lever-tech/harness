@@ -11,17 +11,21 @@ use crate::{
     cancel,
     clock::Clock,
     config::Config,
-    conversation::PROMPT_LIMIT,
     error::{Error, Result},
-    file, json,
+    file,
     policy::Approval,
-    runtime::{Client, Failure, Question, Receipt, Returned},
+    runtime::{Client, Failure, Receipt, Returned},
     session::{self, Entry, Record, Settings},
     turn::{self, Task},
-    ui::command::{self, Aliases, Command},
     wire::Effort,
 };
 use http::Stream;
+use lh_core::authority::Question;
+use lh_core::{
+    command::{self, Aliases, Command},
+    conversation::PROMPT_LIMIT,
+    json,
+};
 use lh_core::{
     event::{AuthorityEvent, Cursor as WireCursor, Snapshot},
     live::Kind as LiveLine,
@@ -325,7 +329,7 @@ impl Serve {
     fn reserve(&self, name: Option<String>) -> Result<String> {
         if name
             .as_deref()
-            .is_some_and(|name| !crate::text::valid_label(name))
+            .is_some_and(|name| !lh_core::text::valid_label(name))
         {
             return Err(Error::new("InvalidName"));
         }
@@ -903,7 +907,7 @@ impl View {
                     let _ = writeln!(
                         std::io::stderr(),
                         "lh: turn failed: {}",
-                        crate::text::escape(error, &[])
+                        lh_core::text::escape(error, &[])
                     );
                 }
                 None => {
@@ -1086,7 +1090,7 @@ fn remove(_: &mut View, _: Option<String>) -> Result<bool> {
 fn name(serve: &mut View, name: Option<String>) -> Result<bool> {
     if name
         .as_deref()
-        .is_some_and(|name| !crate::text::valid_label(name))
+        .is_some_and(|name| !lh_core::text::valid_label(name))
     {
         return Err(Error::new("InvalidName"));
     }
@@ -1165,7 +1169,7 @@ impl Access {
         }
     }
     fn proxy(origin: &str) -> Result<Self> {
-        let url = crate::http::Url::parse(origin).map_err(|_| Error::new("InvalidOrigin"))?;
+        let url = lh_core::url::Url::parse(origin).map_err(|_| Error::new("InvalidOrigin"))?;
         if url.scheme != "https"
             || url.path != "/"
             || url.query.is_some()
@@ -1198,8 +1202,8 @@ fn page_colors(cfg: &Config) -> Option<crate::ui::Colors> {
         return None;
     }
     let colors = &cfg.file.colors;
-    let rgb = |color: crate::config::Color| match color {
-        crate::config::Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+    let rgb = |color: lh_core::color::Color| match color {
+        lh_core::color::Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
         _ => None,
     };
     let seed = cfg.name.clone();
@@ -1291,16 +1295,6 @@ fn authorize(access: &Access, request: &http::Request) -> Result<()> {
 /// Navigation omits Origin, but every supplied Origin is exact on every
 /// route. Mutations require it. Fresh local hosts and configured proxy hosts
 /// are never interchangeable; no alias or old-origin redirect is accepted.
-#[cfg(test)]
-fn guard(request: &http::Request) -> Result<()> {
-    let access = Access::local();
-    guard_for(&access, request)
-}
-#[cfg(test)]
-fn guard_for(access: &Access, request: &http::Request) -> Result<()> {
-    guard_authority(access, request)?;
-    content_type(request)
-}
 fn guard_authority(access: &Access, request: &http::Request) -> Result<()> {
     for name in ["host", "origin", "sec-fetch-site", "content-type"] {
         if request
@@ -1370,7 +1364,7 @@ impl Asked {
     /// Validate before looking up/admitting a cached adapter. Local commands
     /// stay lazy; requests that accept work require an actual observation.
     fn command(&self, aliases: &Aliases) -> Result<Option<Command>> {
-        if !crate::text::valid(&self.text, PROMPT_LIMIT) {
+        if !lh_core::text::valid(&self.text, PROMPT_LIMIT) {
             return Err(Error::new("InvalidPrompt"));
         }
         if let Some(target) = &self.target {
@@ -1410,7 +1404,7 @@ fn observed_run<'de, D: serde::Deserializer<'de>>(
 }
 impl Observed {
     fn validate(&self) -> Result<()> {
-        if !crate::text::valid(&self.incarnation, 128) || self.run == Some(0) {
+        if !lh_core::text::valid(&self.incarnation, 128) || self.run == Some(0) {
             return Err(Error::new("InvalidArgument"));
         }
         Ok(())
@@ -1448,7 +1442,7 @@ struct Target {
 }
 impl Target {
     fn validate(&self) -> Result<()> {
-        if !crate::text::valid(&self.incarnation, 128) || self.run == 0 {
+        if !lh_core::text::valid(&self.incarnation, 128) || self.run == 0 {
             return Err(Error::new("InvalidArgument"));
         }
         Ok(())
@@ -1754,7 +1748,7 @@ struct Reading {
     /// Refresh totals cover the whole log through this boundary, independent
     /// of the bounded transcript or the client's reconnect cursor.
     accounted: Option<u64>,
-    warming_usage: crate::usage::UsageTotal,
+    warming_usage: lh_core::usage::UsageTotal,
     warm_requests: usize,
     /// The last complete status sent, so idle policy changes are news too.
     status: Option<AuthorityEvent>,
@@ -1776,7 +1770,7 @@ impl Reading {
             done: None,
             started: false,
             accounted: None,
-            warming_usage: crate::usage::UsageTotal::default(),
+            warming_usage: lh_core::usage::UsageTotal::default(),
             warm_requests: 0,
             status: None,
         }
@@ -1826,7 +1820,7 @@ impl View {
             .as_ref()
             .map(|argv| {
                 (argv.words().iter())
-                    .map(|word| crate::text::shell_word(word))
+                    .map(|word| lh_core::text::shell_word(word))
                     .collect::<Vec<_>>()
                     .join(" ")
             })
@@ -2151,7 +2145,7 @@ impl View {
             _ => None,
         };
         if let Some(run) = run {
-            let name = format!("live-{incarnation}-{run}.jsonl");
+            let name = lh_core::live::file_name(incarnation, run);
             if reading.file.as_deref() != Some(name.as_str()) {
                 reading.file = Some(name.clone());
                 reading.live = None;
@@ -2259,7 +2253,7 @@ impl View {
         };
         reading.live = None;
         reading.file = None;
-        reading.warming_usage = crate::usage::UsageTotal::default();
+        reading.warming_usage = lh_core::usage::UsageTotal::default();
         reading.warm_requests = 0;
         reading.accounted = Some(0);
         if reset {
@@ -2639,10 +2633,8 @@ fn artifact(serve: &Arc<Mutex<View>>, name: &str, stream: &mut Stream) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        conversation::{Message, Role},
-        test_support::{HANG, Peer, call, chat, config, records, response, tempdir, write},
-    };
+    use lh_core::conversation::{Message, Role};
+    use lh_testkit::{HANG, Peer, call, chat, config, records, response, tempdir, write};
     use serde_json::Value;
     use std::{
         cell::{Cell, RefCell},
@@ -2701,7 +2693,7 @@ mod tests {
         assert!(serve.frames(&mut reading).unwrap().is_empty());
         let expected = lh_core::state::cache_diagnostic(
             &serve.warming,
-            &crate::usage::UsageTotal::default(),
+            &lh_core::usage::UsageTotal::default(),
             0,
             serve.clock.wall_ms(),
         );
@@ -2786,7 +2778,7 @@ mod tests {
         browser.apply(serve.status(&reading));
         assert_eq!(browser.core.warming_usage, expected);
         assert_eq!(browser.core.warm_requests, REPLAY_LIMIT + 3);
-        assert_eq!(browser.core.usage, crate::usage::UsageTotal::default());
+        assert_eq!(browser.core.usage, lh_core::usage::UsageTotal::default());
         let (mut log, _) = session::Session::open(&serve.path).unwrap();
         log.load(&cancel::CANCELLED).unwrap();
         log.append(Record::Warm(warm)).unwrap();
@@ -4687,13 +4679,13 @@ mod tests {
                 body: b"{}".to_vec(),
             }
         };
-        guard_for(
+        authorize(
             &access,
             &request("phone.example:8443", Some("https://phone.example:8443")),
         )
         .unwrap();
         assert_eq!(
-            guard_for(&access, &request("phone.example:8443", None))
+            authorize(&access, &request("phone.example:8443", None))
                 .unwrap_err()
                 .name(),
             "InvalidOrigin"
@@ -4701,12 +4693,12 @@ mod tests {
         let mut navigation = request("phone.example:8443", None);
         navigation.method = "GET".into();
         navigation.target = "/s/fixture/".into();
-        guard_for(&access, &navigation).unwrap();
+        authorize(&access, &navigation).unwrap();
         navigation
             .headers
             .push(("origin".into(), "https://evil.example".into()));
         assert_eq!(
-            guard_for(&access, &navigation).unwrap_err().name(),
+            authorize(&access, &navigation).unwrap_err().name(),
             "InvalidOrigin"
         );
         for host in [
@@ -4718,7 +4710,7 @@ mod tests {
             "phone.example:8443.evil",
         ] {
             assert_eq!(
-                guard_for(&access, &request(host, None)).unwrap_err().name(),
+                authorize(&access, &request(host, None)).unwrap_err().name(),
                 "InvalidHost"
             );
         }
@@ -4730,7 +4722,7 @@ mod tests {
             "https://phone.example:8443/",
         ] {
             assert_eq!(
-                guard_for(&access, &request("phone.example:8443", Some(origin)))
+                authorize(&access, &request("phone.example:8443", Some(origin)))
                     .unwrap_err()
                     .name(),
                 "InvalidOrigin"
@@ -4747,7 +4739,7 @@ mod tests {
                     .push((header.into(), "same-origin".into()));
             }
             assert_eq!(
-                guard_for(&access, &duplicate).unwrap_err().name(),
+                authorize(&access, &duplicate).unwrap_err().name(),
                 "InvalidRequest"
             );
         }
@@ -4756,13 +4748,13 @@ mod tests {
             .headers
             .push(("sec-fetch-site".into(), "cross-site".into()));
         assert_eq!(
-            guard_for(&access, &cross_site).unwrap_err().name(),
+            authorize(&access, &cross_site).unwrap_err().name(),
             "InvalidOrigin"
         );
         let mut plain = request("phone.example:8443", Some("https://phone.example:8443"));
         plain.headers[1].1 = "text/plain".into();
         assert_eq!(
-            guard_for(&access, &plain).unwrap_err().name(),
+            authorize(&access, &plain).unwrap_err().name(),
             "InvalidContentType"
         );
         for origin in [
@@ -4911,6 +4903,10 @@ mod tests {
     #[test]
     fn only_the_exact_nonce_host_and_same_origin_actions_are_accepted() {
         let expected = "lh-fixture.localhost:8790";
+        let access = Access::local();
+        let Access::Local { capability, .. } = &access else {
+            unreachable!("a local access")
+        };
         let request = |host: &str| http::Request {
             method: "POST".into(),
             target: "/cancel".into(),
@@ -4918,9 +4914,11 @@ mod tests {
                 ("host".into(), host.into()),
                 ("origin".into(), format!("http://{expected}")),
                 ("content-type".into(), "application/json".into()),
+                ("authorization".into(), capability.header()),
             ],
             body: Vec::new(),
         };
+        let guard = |request: &http::Request| authorize(&access, request);
         assert!(guard(&request(expected)).is_ok());
         for host in [
             "",
@@ -6234,7 +6232,7 @@ mod tests {
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
             json!({"type":"message_stop"}),
         ];
-        crate::test_support::named(&values)
+        lh_testkit::named(&values)
     }
 
     #[test]

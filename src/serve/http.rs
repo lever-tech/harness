@@ -3,8 +3,9 @@
 //! bounded, and a connection that stops talking is dropped.
 use crate::{
     error::{Error, Result},
-    file, text,
+    file,
 };
+use lh_core::text;
 use serde::Serialize;
 use std::{
     io::{self, BufReader, Read, Write},
@@ -25,7 +26,7 @@ use std::{
 const HEAD_LIMIT: usize = 8 * 1024;
 const HEADERS: usize = 32;
 /// Bytes of a request body: a prompt, and the JSON around it.
-pub const BODY_LIMIT: usize = crate::conversation::PROMPT_LIMIT + 4 * 1024;
+pub const BODY_LIMIT: usize = lh_core::conversation::PROMPT_LIMIT + 4 * 1024;
 /// Timeout of each blocking socket read or write, not the whole request.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections answered at once; further ones are refused. A browser holds
@@ -588,13 +589,12 @@ mod tests {
         let ipv6 = bound.ipv6.as_ref().map(|_| {
             TcpStream::connect_timeout(
                 &std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-                crate::test_support::HANG,
+                lh_testkit::HANG,
             )
             .unwrap()
         });
         let _ipv4 =
-            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), crate::test_support::HANG)
-                .unwrap();
+            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), lh_testkit::HANG).unwrap();
         // connect() returning does not guarantee accept-queue readiness on
         // both families yet. Assert fairness only after both queues are ready.
         for socket in std::iter::once(&bound.ipv4).chain(bound.ipv6.iter()) {
@@ -608,7 +608,7 @@ mod tests {
                 libc::poll(
                     &mut ready,
                     1,
-                    crate::test_support::HANG.as_millis().try_into().unwrap(),
+                    lh_testkit::HANG.as_millis().try_into().unwrap(),
                 )
             };
             assert_eq!(count, 1, "loopback connection did not reach accept queue");
@@ -685,8 +685,7 @@ mod tests {
         listen(listener.into(), &stop, handler, Arc::new(|_| Ok(())), &tick).unwrap();
         assert_eq!(ticks.load(Ordering::Relaxed), CONNECTIONS + 2);
         for peer in &mut peers[CONNECTIONS..] {
-            peer.set_read_timeout(Some(crate::test_support::HANG))
-                .unwrap();
+            peer.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
             let mut response = String::new();
             peer.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.1 503 "), "{response}");

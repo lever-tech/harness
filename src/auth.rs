@@ -65,7 +65,7 @@ pub fn command_key_with_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::tempdir;
+    use lh_testkit::tempdir;
     use std::ffi::OsStr;
 
     #[test]

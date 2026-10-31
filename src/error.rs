@@ -33,7 +33,7 @@ impl PathLabel for Error {
 }
 
 fn plain(text: &str) -> String {
-    crate::text::escape(text, &[])
+    lh_core::text::escape(text, &[])
 }
 
 #[cfg(test)]

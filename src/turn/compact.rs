@@ -4,10 +4,10 @@
 //! explicit compaction stops unless the user submitted more work.
 use super::{Event, Failure, Turn};
 use crate::{
-    conversation::{Message, Prompt, Role},
     error::{Error, Result},
     session::{Entry, Record},
 };
+use lh_core::conversation::{Message, Prompt, Role};
 
 impl Turn<'_, '_> {
     /// Compacts once the last response reached `compact_threshold`. `resume`
@@ -43,7 +43,7 @@ impl Turn<'_, '_> {
         let last = self.session.history.usage.last;
         // Counts are the provider's: a sum past u64 is still full.
         let tokens =
-            |last: crate::usage::Usage| last.prompt_tokens.saturating_add(last.completion_tokens);
+            |last: lh_core::usage::Usage| last.prompt_tokens.saturating_add(last.completion_tokens);
         last.is_some_and(|last| tokens(last) >= u64::from(limit.0))
     }
     /// Sends `prompt` as a user message and keeps its summary. On failure
@@ -148,7 +148,7 @@ fn summary(messages: &[Message], from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Call, Status, ToolResult};
+    use lh_core::conversation::{Call, Status, ToolResult};
 
     fn text(role: Role, content: &str) -> Message {
         Message::text(role, content.into())
@@ -162,7 +162,6 @@ mod tests {
 
     #[test]
     fn a_failed_log_stops_compaction_without_a_request_or_history_change() {
-        use crate::test_support::{config, tempdir, write};
         use crate::{
             cancel::Flag,
             clock::Clock,
@@ -170,6 +169,7 @@ mod tests {
             mcp::Servers,
             turn::{Sink, Task},
         };
+        use lh_testkit::{config, tempdir, write};
         use serde_json::json;
         let tmp = tempdir();
         let path = tmp.path().join("config");
@@ -227,7 +227,6 @@ mod tests {
 
     #[test]
     fn a_rollback_reporting_failure_is_fatal_and_ends_compaction() {
-        use crate::test_support::{Peer, config, tempdir, write};
         use crate::{
             cancel::Flag,
             clock::Clock,
@@ -235,6 +234,7 @@ mod tests {
             mcp::Servers,
             turn::{Sink, Task},
         };
+        use lh_testkit::{Peer, config, tempdir, write};
         use serde_json::json;
         let tmp = tempdir();
         let peer = Peer::start(vec![

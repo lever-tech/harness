@@ -1,5 +1,5 @@
 //! Real CLI acceptance of the private phone backend; no proxy, TLS or exposure.
-use crate::support::{self, Peer};
+use lh_testkit::Peer;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -23,9 +23,9 @@ const ORIGIN: &str = "https://phone.example";
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 
 fn configure(root: &Path, endpoint: &str) {
-    support::write(
+    lh_testkit::write(
         &root.join("phone.json"),
-        support::config(json!({
+        lh_testkit::config(json!({
             "endpoint": endpoint, "model": "phone-fixture", "wire": "chat_completions",
             "allow_http": true, "policy": {},
         })),
@@ -33,7 +33,7 @@ fn configure(root: &Path, endpoint: &str) {
 }
 
 fn command(root: &Path) -> Command {
-    let mut command = support::lh(root);
+    let mut command = crate::lh(root);
     command
         .args(["serve", "--config", "phone.json"])
         .env("XDG_CACHE_HOME", root.join("cache"))
@@ -58,7 +58,7 @@ impl Provider {
             } else {
                 // Capture and finish an unexpected duplicate instead of
                 // leaving a runtime waiting for a reply during cleanup.
-                let _ = stream.write_all(&support::response(&support::chat(None)));
+                let _ = stream.write_all(&lh_testkit::response(&lh_testkit::chat(None)));
             }
         });
         Self { reached, peer }
@@ -69,7 +69,7 @@ impl Provider {
     fn arrived_while(&self, expected: usize, mut pump: impl FnMut()) -> std::net::TcpStream {
         let mut received = None;
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 // A TUI can fill its PTY while sending/admitting the request.
                 // Drain it throughout the provider wait, not only afterwards.
                 pump();
@@ -87,7 +87,7 @@ impl Provider {
             }),
             "fake provider {} did not receive request {expected} within {:?} while pumping the client",
             self.peer.url,
-            support::HANG
+            lh_testkit::HANG
         );
         let (index, stream) = received.unwrap();
         assert_eq!(
@@ -97,13 +97,13 @@ impl Provider {
         );
         stream
     }
-    fn finish(self) -> Vec<support::Captured> {
+    fn finish(self) -> Vec<lh_testkit::Captured> {
         self.peer.stop()
     }
 }
 fn reply(mut stream: std::net::TcpStream) {
     stream
-        .write_all(&support::response(&support::chat(None)))
+        .write_all(&lh_testkit::response(&lh_testkit::chat(None)))
         .unwrap();
 }
 
@@ -137,7 +137,7 @@ impl Server {
             socket,
         };
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 let status = server.process.0.try_wait().unwrap();
                 assert!(
                     status.is_none(),
@@ -216,7 +216,7 @@ impl Server {
     }
     fn idle_runtime(&mut self) {
         assert!(
-            support::until(|| support::runtime_socket(&self.root).is_none()),
+            lh_testkit::until(|| lh_testkit::runtime_socket(&self.root).is_none()),
             "unused browser adapters kept the runtime alive"
         );
         self.alive();
@@ -233,12 +233,12 @@ impl Drop for Server {
 }
 /// Signal the private runtime a fixture left behind, if it is still running.
 pub(super) fn stop(root: &Path) {
-    let Some(socket) = support::runtime_socket(root) else {
+    let Some(socket) = lh_testkit::runtime_socket(root) else {
         return;
     };
     stop_runtime(&socket, libc::SIGTERM);
-    if !support::until(|| support::runtime_socket(root).is_none())
-        && let Some(socket) = support::runtime_socket(root)
+    if !lh_testkit::until(|| lh_testkit::runtime_socket(root).is_none())
+        && let Some(socket) = lh_testkit::runtime_socket(root)
     {
         stop_runtime(&socket, libc::SIGKILL);
     }
@@ -336,7 +336,7 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
             events: libc::POLLOUT,
             revents: 0,
         };
-        let end = Instant::now() + support::HANG;
+        let end = Instant::now() + lh_testkit::HANG;
         loop {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -406,7 +406,7 @@ impl Wire {
         origin: Option<&str>,
         kind: Option<&str>,
     ) -> Self {
-        let end = Instant::now() + support::HANG;
+        let end = Instant::now() + lh_testkit::HANG;
         let mut wire = Self {
             stream: connect(socket).unwrap(),
             end,
@@ -611,7 +611,7 @@ fn log_path(root: &Path, page: &str) -> PathBuf {
 }
 fn wait_done(path: &Path) {
     assert!(
-        support::until(|| {
+        lh_testkit::until(|| {
             let Ok(text) = fs::read_to_string(path) else {
                 return false;
             };
@@ -623,7 +623,7 @@ fn wait_done(path: &Path) {
     );
 }
 fn assert_log(path: &Path, text: &str) {
-    let records = support::records(path);
+    let records = lh_testkit::records(path);
     let users: Vec<_> = records
         .iter()
         .filter(|r| r["message"]["role"] == "user")
@@ -636,14 +636,14 @@ fn assert_log(path: &Path, text: &str) {
     assert_eq!(done[0]["outcome"], "completed");
     assert!(done[0]["error"].is_null());
 }
-fn assert_requests(requests: &[support::Captured], texts: &[&str]) {
+fn assert_requests(requests: &[lh_testkit::Captured], texts: &[&str]) {
     assert_eq!(
         requests.len(),
         texts.len(),
         "unexpected inference/duplicate request"
     );
     for (request, text) in requests.iter().zip(texts) {
-        let body = support::body(request);
+        let body = lh_testkit::body(request);
         let users: Vec<_> = body["messages"]
             .as_array()
             .unwrap()
@@ -657,7 +657,7 @@ fn assert_requests(requests: &[support::Captured], texts: &[&str]) {
 
 #[test]
 fn private_phone_pages_navigate_independently_and_stale_cancel_cannot_cross_sessions() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(2);
     configure(tmp.path(), &provider.peer.url);
     let server = Server::start(tmp.path());
@@ -701,7 +701,7 @@ fn private_phone_pages_navigate_independently_and_stale_cancel_cannot_cross_sess
 
 #[test]
 fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(2);
     configure(tmp.path(), &provider.peer.url);
     let mut server = Server::start(tmp.path());
@@ -710,7 +710,7 @@ fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
     let events = server.events(&first);
     let old = prompt(&server, &first, "accepted before closing browser");
     let first_reply = provider.arrived(0);
-    assert!(support::runtime_socket(tmp.path()).is_some());
+    assert!(lh_testkit::runtime_socket(tmp.path()).is_some());
     drop(events);
     reply(first_reply);
     let old_log = log_path(tmp.path(), &first);
@@ -721,7 +721,7 @@ fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
 
     let next = navigate(&server, &first, "/new after idle");
     assert!(
-        support::runtime_socket(tmp.path()).is_none(),
+        lh_testkit::runtime_socket(tmp.path()).is_none(),
         "navigation eagerly restarted execution resources"
     );
     let new = prompt(
@@ -752,7 +752,7 @@ fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
 
 #[test]
 fn private_phone_cli_enforces_headers_permissions_and_options_before_session_effects() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(1);
     configure(tmp.path(), &provider.peer.url);
     let mut server = Server::start(tmp.path());
@@ -798,7 +798,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
             .json(403);
         assert_eq!(rejected["error"], error);
         assert!(!log.exists());
-        assert!(support::runtime_socket(tmp.path()).is_none());
+        assert!(lh_testkit::runtime_socket(tmp.path()).is_none());
     }
     // Navigation commands need no runtime observation. Using one here
     // checks POST's stricter Origin guard without first starting a runtime.
@@ -825,7 +825,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
             .json(403);
         assert_eq!(rejected["error"], error);
         assert!(!log.exists());
-        assert!(support::runtime_socket(tmp.path()).is_none());
+        assert!(lh_testkit::runtime_socket(tmp.path()).is_none());
     }
     let rejected = server
         .request(
@@ -905,7 +905,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
                 .unwrap(),
         );
         assert!(
-            support::until(|| child.0.try_wait().unwrap().is_some()),
+            lh_testkit::until(|| child.0.try_wait().unwrap().is_some()),
             "invalid serve options hung: {options:?}"
         );
         let status = child.0.wait().unwrap();
@@ -919,7 +919,7 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
         );
         assert!(!tmp.path().join("rejected.sock").exists());
         assert!(!tmp.path().join("public/rejected.sock").exists());
-        assert!(support::runtime_socket(tmp.path()).is_none());
+        assert!(lh_testkit::runtime_socket(tmp.path()).is_none());
     }
     server.alive();
     assert_log(&log, "authorized private backend prompt");
@@ -932,13 +932,13 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
         eprintln!("skipping terminal/private-phone shell acceptance: /bin/sh is missing");
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(3);
     configure(tmp.path(), &provider.peer.url);
     let config_path = tmp.path().join("phone.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["profiles"]["fixture"]["environment"] = json!(["/bin/sh", "-c"]);
-    support::write(&config_path, config);
+    lh_testkit::write(&config_path, config);
 
     let session = tmp.path().join("state/lh/sessions/terminal-phone");
     assert!(session.is_absolute() && !session.exists());
@@ -958,8 +958,8 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     let shell = "printf x >> terminal-phone-approved";
     let mut first_reply = provider.arrived_while(0, || terminal.read());
     first_reply
-        .write_all(&support::response(&support::chat(Some(json!([
-            support::call(0, call_id, shell),
+        .write_all(&lh_testkit::response(&lh_testkit::chat(Some(json!([
+            lh_testkit::call(0, call_id, shell),
         ])))))
         .unwrap();
     drop(first_reply);
@@ -1015,12 +1015,12 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     terminal.until("resolution is visible");
     terminal.send(b"\x15");
     let final_answer = "terminal turn completed after private phone approval";
-    let final_stream = support::events(&[json!({"choices":[{
+    let final_stream = lh_testkit::events(&[json!({"choices":[{
         "index": 0, "delta": {"content": final_answer}, "finish_reason": "stop",
     }]})])
         + "data: [DONE]\n\n";
     continuation
-        .write_all(&support::response(&final_stream))
+        .write_all(&lh_testkit::response(&final_stream))
         .unwrap();
     drop(continuation);
     terminal.until(final_answer);
@@ -1028,7 +1028,7 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     events.done();
     let old_log = log_path(tmp.path(), page);
     assert_log(&old_log, terminal_prompt);
-    let records = support::records(&old_log);
+    let records = lh_testkit::records(&old_log);
     let policies: Vec<_> = records
         .iter()
         .filter(|record| record["type"] == "policy")
@@ -1059,7 +1059,7 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
     let fresh = navigate(&server, page, "/new fresh phone work after terminal exit");
     assert_ne!(fresh, page);
     assert!(
-        support::runtime_socket(tmp.path()).is_none(),
+        lh_testkit::runtime_socket(tmp.path()).is_none(),
         "navigation eagerly started a runtime"
     );
     let mut fresh_events = server.events(&fresh);

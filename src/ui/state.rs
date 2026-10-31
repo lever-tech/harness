@@ -7,29 +7,32 @@ mod transcript;
 use super::line::Line;
 #[cfg(test)]
 use super::line::{Style, safe};
-#[cfg(test)]
-use super::width::columns;
 use super::{
-    command::{Command, parse},
     input::{Code, Input, Key, Mouse},
     line::{Row, plural},
-    pick::{Item, Kind, Pick},
-    prompt::INPUT_LIMIT,
     snippet::{self, Found},
 };
+#[cfg(test)]
+use crate::error::Fact;
 #[cfg(test)]
 use crate::turn::Request;
 use crate::{
     clock::Clock,
     error::{Error, Result},
-    keys::Bound,
     session::{History, Outcome, Record},
     turn::Event,
 };
+use lh_core::keys::Bound;
 #[cfg(test)]
-use crate::{
+use lh_core::width::columns;
+use lh_core::{
+    command::{Command, parse},
+    pick::{Item, Kind, Pick},
+    prompt::INPUT_LIMIT,
+};
+#[cfg(test)]
+use lh_core::{
     conversation::{self, Message, Role},
-    error::Fact,
     usage::Rate,
 };
 use std::{
@@ -46,9 +49,6 @@ pub use lh_core::meta::Meta;
 pub use lh_core::state::{Action, Click, Core, Frame, Local, Pinned, Program, Selection};
 #[cfg(test)]
 use lh_core::state::{COMPACTING, Call, GUARD, ModelActivity, duration};
-// Kept so `state::Confirm` keeps naming the core's type for callers.
-#[allow(unused_imports)]
-pub use lh_core::command::Confirm;
 
 /// The session's facts on this host: where its commands run, what `$name`
 /// completes to, and how a notification goes out. A browser keeps only
@@ -754,13 +754,12 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::{executor::ShellCall, session::Attempt};
+    use lh_core::prompt::INPUT_LIMIT;
+    use lh_core::{
+        command::{entries, usages},
         conversation::{Call as ToolCall, Function, ToolResult},
-        executor::ShellCall,
         keys::Bindings,
-        session::Attempt,
-        ui::command::{entries, usages},
-        ui::prompt::INPUT_LIMIT,
         usage::{Speed, Usage},
     };
     /// The rule an approval in these tests names.
@@ -1285,7 +1284,7 @@ mod tests {
         // Asked before the guard began, so the first click answers it.
         let asked = ui.clock.now();
         ui.ask_display(
-            crate::runtime::Question {
+            lh_core::authority::Question {
                 id: 1,
                 run: 2,
                 tool_call_id: "call".into(),
@@ -1308,7 +1307,7 @@ mod tests {
             })
         );
         ui.ask_display(
-            crate::runtime::Question {
+            lh_core::authority::Question {
                 id: 2,
                 run: 3,
                 tool_call_id: "call".into(),
@@ -1348,7 +1347,7 @@ mod tests {
             tool_call_id: Some("c1".into()),
             result: Some(ToolResult {
                 elapsed_ms: Some(1_200),
-                ..ToolResult::new(crate::conversation::Status::Exited)
+                ..ToolResult::new(lh_core::conversation::Status::Exited)
             }),
             ..Message::text(Role::Tool, "output".into())
         };
@@ -1778,7 +1777,7 @@ mod tests {
 
     #[test]
     fn tab_on_a_snippet_word_replaces_it_and_leaves_other_tabs_alone() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         std::fs::write(tmp.path().join("review.md"), "review it\n").unwrap();
         std::fs::write(tmp.path().join("review.txt"), "text").unwrap();
         let mut ui = state();
@@ -1964,7 +1963,7 @@ mod tests {
         let result = ToolResult {
             exit_code: Some(0),
             artifact: Some("tool-3.bin".into()),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         let text = "exit 0\n\na\nb\nc\nd\n".into();
         say(&mut ui, Message::tool("one".into(), result, text));
@@ -1993,7 +1992,7 @@ mod tests {
         say(&mut ui, call);
         let failed = ToolResult {
             exit_code: Some(1),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         ui.local.width = 30;
         say(
@@ -2057,7 +2056,7 @@ mod tests {
             &mut ui,
             Message::tool(
                 "one".into(),
-                ToolResult::new(crate::conversation::Status::Exited),
+                ToolResult::new(lh_core::conversation::Status::Exited),
                 String::new(),
             ),
         );
@@ -2092,7 +2091,7 @@ mod tests {
             &mut ui,
             Message::tool(
                 "two".into(),
-                ToolResult::new(crate::conversation::Status::Exited),
+                ToolResult::new(lh_core::conversation::Status::Exited),
                 String::new(),
             ),
         );
@@ -2242,7 +2241,7 @@ mod tests {
             &mut ui,
             Message::tool(
                 "one".into(),
-                ToolResult::new(crate::conversation::Status::Exited),
+                ToolResult::new(lh_core::conversation::Status::Exited),
                 String::new(),
             ),
         );
@@ -2306,7 +2305,7 @@ mod tests {
         let result = || ToolResult {
             exit_code: Some(0),
             elapsed_ms: Some(600),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         let messages = [
             Message::text(Role::User, "go".into()),
@@ -2359,7 +2358,7 @@ mod tests {
         let result = || ToolResult {
             exit_code: Some(0),
             elapsed_ms: Some(600),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         let messages = [
             Message::text(Role::User, "go".into()),
@@ -2415,7 +2414,7 @@ mod tests {
         let result = || ToolResult {
             exit_code: Some(0),
             elapsed_ms: Some(600),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         for id in ["one", "two"] {
             say(&mut ui, Message::tool(id.into(), result(), "exit 0".into()));
@@ -2467,7 +2466,7 @@ mod tests {
         let result = ToolResult {
             exit_code: Some(0),
             elapsed_ms: Some(100),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         say(
             &mut ui,
@@ -2519,7 +2518,7 @@ mod tests {
         );
         let result = ToolResult {
             exit_code: Some(0),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         say(
             &mut ui,
@@ -2554,7 +2553,7 @@ mod tests {
                 for prefix in ["⢄ ", "$ "] {
                     let line = ui.call(&ui.calls[0], None, prefix);
                     assert_eq!(line.text(), format!("{prefix}{}", safe(text)));
-                    assert!(!line.text().contains(crate::text::moves));
+                    assert!(!line.text().contains(lh_core::text::moves));
                 }
             }
         }
@@ -2583,7 +2582,7 @@ mod tests {
         let result = ToolResult {
             exit_code: Some(0),
             artifact: Some("tool-1.bin".into()),
-            ..ToolResult::new(crate::conversation::Status::Exited)
+            ..ToolResult::new(lh_core::conversation::Status::Exited)
         };
         say(
             &mut ui,
@@ -2632,7 +2631,7 @@ mod tests {
                 let result = ToolResult {
                     exit_code: Some(0),
                     elapsed_ms: Some(100),
-                    ..ToolResult::new(crate::conversation::Status::Exited)
+                    ..ToolResult::new(lh_core::conversation::Status::Exited)
                 };
                 ui.result(&call, &Message::tool("one".into(), result, String::new()));
                 let label = if tool == "shell" {
@@ -3155,7 +3154,7 @@ mod tests {
     /// carry, and no row runs past the edge.
     #[test]
     fn every_row_fits_the_width_it_is_drawn_at() {
-        use crate::usage::Usage;
+        use lh_core::usage::Usage;
         let long = "a prompt long enough to wrap several times at forty columns, \
                     ending in one word that is far too long for any of them: \
                     supercalifragilisticexpialidocious-supercalifragilisticexpialidocious";
@@ -3467,7 +3466,7 @@ mod tests {
     #[test]
     fn an_alias_runs_the_command_it_names_and_shows_in_the_palette() {
         let aliases = || {
-            crate::ui::command::Aliases::new(&std::collections::BTreeMap::from([(
+            lh_core::command::Aliases::new(&std::collections::BTreeMap::from([(
                 "s".to_owned(),
                 "session".to_owned(),
             )]))
@@ -3572,7 +3571,7 @@ mod tests {
         ui.local.pick = Some(Pick::new(Kind::Command, "/he", items(&["/help"], ""), "he"));
         ui.local.confirm(
             "run it?".into(),
-            parse("help", &crate::ui::command::Aliases::default()).unwrap(),
+            parse("help", &lh_core::command::Aliases::default()).unwrap(),
         );
         ui.prompt.remember("a prompt of the old session");
         ui.prompt.set("a draft".into());

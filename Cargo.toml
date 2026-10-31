@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lh-core", "crates/lh-fields", "crates/lh-wasm"]
+members = ["crates/lh-core", "crates/lh-fields", "crates/lh-testkit", "crates/lh-wasm"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -13,8 +13,8 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 description = "Lever Harness: a small native agent — streaming inference, rule-checked shell commands, and private conversation logs"
-# The test targets are the two below: `tests/worker.rs` and `tests/support`
-# are modules of them, not targets of their own.
+# The test targets are the two below: `tests/worker.rs` is a module of
+# `spawn`, not a target of its own.
 autotests = false
 
 # No doc-tests and no test harness for `main.rs`: neither has a test, and
@@ -64,6 +64,9 @@ termion = "4"
 unicode-width = { workspace = true }
 lh-core = { path = "crates/lh-core" }
 lh-fields = { path = "crates/lh-fields" }
+
+[dev-dependencies]
+lh-testkit = { path = "crates/lh-testkit" }
 
 # Tests run TLS handshakes and digests on every connection: crypto stays
 # optimized in dev builds. A cold build pays for it once.

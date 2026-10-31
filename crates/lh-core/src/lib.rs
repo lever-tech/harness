@@ -3,6 +3,7 @@
 pub mod argv;
 pub mod authority;
 pub mod base64;
+pub mod color;
 pub mod command;
 pub mod conversation;
 pub mod env;

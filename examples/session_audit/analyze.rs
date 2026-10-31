@@ -3,9 +3,9 @@ use crate::{
     Error, RECORD_BYTES, RECORDS, ROWS, Result, hash,
     snapshot::{self, Frozen, Manifest},
 };
-use lh::{
+use lh::session::{Attempt, Record, Warm};
+use lh_core::{
     conversation::{Message, Prompt, Role, Status},
-    session::{Attempt, Record, Warm},
     usage::Cost,
 };
 use serde::Serialize;
@@ -443,7 +443,7 @@ impl Scan {
                 false,
             )?;
         }
-        if m.tool_calls.len() > lh::conversation::CALL_LIMIT {
+        if m.tool_calls.len() > lh_core::conversation::CALL_LIMIT {
             return Err(Error::new("ToolLimit"));
         }
         for call in m.tool_calls {
@@ -457,7 +457,7 @@ impl Scan {
                 "mcp" => "mcp",
                 _ => "other",
             };
-            let args = lh::json::value(call.function.arguments.as_bytes())
+            let args = lh_core::json::value(call.function.arguments.as_bytes())
                 .map_err(|_| Error::new("InvalidToolArguments"))?;
             if !args.is_object() {
                 return Err(Error::new("InvalidToolArguments"));
@@ -781,7 +781,7 @@ pub fn scan(bytes: &[u8], frozen: &Frozen) -> Result<LogReport> {
             if record.last() != Some(&b'\n') {
                 return Err(Error::new("IncompletePrefix"));
             }
-            lh::json::value(&record).map_err(|_| Error::new("InvalidJson"))
+            lh_core::json::value(&record).map_err(|_| Error::new("InvalidJson"))
         };
         let value = parse().map_err(|e| e.at(frozen.id, count))?;
         if count == 1 {
@@ -1200,7 +1200,7 @@ mod warming_tests {
                 attempt: 1,
                 error: Some("EmptyResponse".into()),
                 usage: Some(
-                    lh::usage::Usage::parse(&json!({
+                    lh_core::usage::Usage::parse(&json!({
                         "prompt_tokens": 10, "completion_tokens": 1, "cost": 0.25
                     }))
                     .unwrap(),

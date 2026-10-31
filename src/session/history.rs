@@ -2,20 +2,22 @@
 //! record is checked against the history before it, so a log either loads
 //! whole or not at all.
 use super::Header;
-use crate::conversation::{artifact, artifact_index};
 use crate::{
     config::endpoint_url,
+    error::{Error, Result},
+    policy, wire,
+};
+use lh_core::conversation::{artifact, artifact_index};
+use lh_core::record::valid_failure;
+use lh_core::{
     conversation::{
         self, AgentAction, CAPTURE_FAILED, CLEANUP_FAILED, Call, McpArguments, Message,
         PROMPT_LIMIT, REASON_LIMIT, Role, SERVER_FAILED, SPAWN_FAILED, Skip, Status, Tool,
         ToolResult, Transcript,
     },
-    error::{Error, Result},
-    policy, text,
+    text,
     usage::UsageTotal,
-    wire,
 };
-use lh_core::record::valid_failure;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// The records a log holds: the portable core's, re-exported so a reader, a
@@ -503,10 +505,8 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        usage::{Rate, Speed, Usage},
-        wire::Wire,
-    };
+    use crate::wire::Wire;
+    use lh_core::usage::{Rate, Speed, Usage};
     fn warming_history() -> History {
         let mut history = History::new(Header {
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),

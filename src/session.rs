@@ -28,12 +28,11 @@ pub use trace::{Build, Origin, Trace};
 
 use crate::{
     cancel::{self, Flag},
-    conversation::Message,
     error::{Error, Fact, PathLabel, Result},
     executor::Argv,
     file::{self, Directory, Open},
-    json,
 };
+use lh_core::{conversation::Message, json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -531,8 +530,8 @@ pub fn children(path: &Path) -> Vec<(String, PathBuf)> {
 }
 /// What the children of the session at `path` spent, and theirs, priced as
 /// they were; one that cannot be read has no price.
-pub fn spent(path: &Path, flag: &Flag) -> crate::usage::UsageTotal {
-    let mut total = crate::usage::UsageTotal::default();
+pub fn spent(path: &Path, flag: &Flag) -> lh_core::usage::UsageTotal {
+    let mut total = lh_core::usage::UsageTotal::default();
     for (_, child) in children(path) {
         match history(&child, flag) {
             Ok(history) => {
@@ -638,9 +637,9 @@ fn save(dir: &Directory, log: &mut File) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Call, Role, artifact, artifact_index};
-    use crate::test_support::{Rng, fuzz, tempdir};
     use crate::wire::Wire;
+    use lh_core::conversation::{Call, Role, artifact, artifact_index};
+    use lh_testkit::{Rng, fuzz, tempdir};
     use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool};
 
@@ -681,7 +680,7 @@ mod tests {
                 attempt: 1,
                 http_status: 200,
                 usage: Some(
-                    crate::usage::Usage::parse(&json!({
+                    lh_core::usage::Usage::parse(&json!({
                         "prompt_tokens": 20, "completion_tokens": 1, "cost": 0.125
                     }))
                     .unwrap(),
@@ -760,7 +759,7 @@ mod tests {
             assert_eq!(tail.bytes(), end);
             assert_eq!(history.warm_requests, 2);
             assert_eq!(history.warming.prompt, 40);
-            assert_eq!(history.usage, crate::usage::UsageTotal::default());
+            assert_eq!(history.usage, lh_core::usage::UsageTotal::default());
             assert_eq!(history.tail.len(), 3);
             assert_eq!(history.turns, 0);
             assert!(!history.open);
@@ -890,7 +889,7 @@ mod tests {
 
     #[test]
     fn exclusive_writer_and_readers_and_empty_directories() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         assert_eq!(Session::open(&path).err().unwrap().name(), "SessionBusy");
@@ -923,7 +922,7 @@ mod tests {
 
     #[test]
     fn followers_read_whole_lines_as_they_come() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut follow = Follow::new(&path, 0);
         assert!(follow.read().unwrap().unwrap().is_empty());
@@ -963,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_follower_reads_a_vanished_log_whole_and_refuses_a_damaged_line() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -984,7 +983,7 @@ mod tests {
 
     #[test]
     fn a_forked_copy_of_the_log_does_not_keep_the_lock() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let session = start(&path);
         // A child forked before the session drops holds a copy of the
@@ -997,7 +996,7 @@ mod tests {
 
     #[test]
     fn repeated_turns_preserve_prefix() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -1027,7 +1026,7 @@ mod tests {
     #[test]
     fn recorded_whitespace_responses_still_load_without_conversion() {
         for content in [" ", " \t\n"] {
-            let tmp = crate::test_support::tempdir();
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("session");
             let (mut session, _) = Session::open(&path).unwrap();
             let mut frame = frame();
@@ -1035,7 +1034,7 @@ mod tests {
             session.start(header(), frame.clone()).unwrap();
             text(&mut session, Role::User, "one");
             let mut assistant = Message::text(Role::Assistant, content.into());
-            let mut replay = crate::conversation::Replay::new(
+            let mut replay = lh_core::conversation::Replay::new(
                 Wire::OpenaiResponses,
                 vec![json!({"type":"message","id":"m","role":"assistant",
                     "status":"completed","content":[{"type":"output_text","text":content}]})],
@@ -1068,7 +1067,7 @@ mod tests {
 
     #[test]
     fn failed_append_poisons_the_session() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         session.log = session.dir.file(LOG, Open::Read).unwrap();
@@ -1081,7 +1080,7 @@ mod tests {
 
     #[test]
     fn a_torn_last_line_is_ignored_then_saved_and_dropped_by_the_next_write() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         text(&mut session, Role::User, "one");
@@ -1161,7 +1160,7 @@ mod tests {
             (json!({"status":"skipped","reason":"invalid"}), false),
             (json!({"status":"exited"}), false),
         ] {
-            let tmp = crate::test_support::tempdir();
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("session");
             let mut session = start(&path);
             text(&mut session, Role::User, "one");
@@ -1181,7 +1180,7 @@ mod tests {
 
     #[test]
     fn a_recorded_approval_cannot_override_a_deny() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         text(&mut session, Role::User, "one");
@@ -1203,7 +1202,7 @@ mod tests {
             ("mcp", other, false),
             ("command", command, false),
         ] {
-            let tmp = crate::test_support::tempdir();
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("session");
             let mut session = start(&path);
             text(&mut session, Role::User, "one");
@@ -1228,7 +1227,7 @@ mod tests {
 
     #[test]
     fn a_name_is_the_newest_output_of_a_call_that_gave_it() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         text(&mut session, Role::User, "one");
@@ -1258,7 +1257,7 @@ mod tests {
     }
     #[test]
     fn an_edit_that_drops_later_prompts_keeps_artifact_numbers() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let interrupted = |session: &mut Session, artifact: &str| {
             called(session, "call");
@@ -1295,7 +1294,7 @@ mod tests {
 
     #[test]
     fn edits_keep_numbered_messages_and_check_new_ones() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -1417,7 +1416,7 @@ mod tests {
             json!({"type":"done","outcome":"completed","error":null,"ms":0}),
             session_header.clone(),
         ] {
-            let tmp = crate::test_support::tempdir();
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("session");
             let mut session = start(&path);
             turn(&mut session, "one");
@@ -1430,7 +1429,7 @@ mod tests {
             assert_eq!(fs::read(path.join(LOG)).unwrap(), original);
         }
         // An answer needs a question.
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         let answer =
@@ -1442,7 +1441,7 @@ mod tests {
 
     #[test]
     fn older_formats_are_rejected_not_migrated() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         drop(start(&path));
         let mut old = serde_json::to_value(header()).unwrap();
@@ -1460,7 +1459,7 @@ mod tests {
 
     #[test]
     fn a_recorded_launcher_is_bounded_and_never_empty() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -1529,7 +1528,7 @@ mod tests {
 
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let (mut session, _) = Session::open(&tmp.path().join("invalid")).unwrap();
         let mut invalid = header();
         invalid.environment.program = OsString::from_vec(b"/bad/\xff".to_vec()).into();
@@ -1548,7 +1547,7 @@ mod tests {
         value["type"] = "session".into();
         value["version"] = VERSION.into();
         let overhead = serde_json::to_vec(&value).unwrap().len() + 1;
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         for bytes in [HEADER_LIMIT - 1, HEADER_LIMIT, HEADER_LIMIT + 1] {
             let mut saved = saved.clone();
             saved.environment.args[0] = "a".repeat(bytes - overhead);
@@ -1567,7 +1566,7 @@ mod tests {
 
     #[test]
     fn a_frame_comes_first_and_the_newest_one_makes_the_system_message() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         let lines: Vec<Vec<u8>> = (fs::read(path.join(LOG)).unwrap())
@@ -1597,7 +1596,7 @@ mod tests {
 
     #[test]
     fn scanning_appending_and_history_are_bounded_and_cancellable() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, &"x".repeat(2048));
@@ -1914,7 +1913,7 @@ mod tests {
 
     #[test]
     fn turns_are_counted_and_their_attempts_and_end_belong_to_one() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         let Record::Settings(fixture) = settings("fixture") else {
@@ -1933,7 +1932,7 @@ mod tests {
                 ..Attempt::default()
             })
         };
-        let usage = crate::usage::Usage {
+        let usage = lh_core::usage::Usage {
             prompt_tokens: 10,
             completion_tokens: 21,
             cached_tokens: None,
@@ -1981,7 +1980,7 @@ mod tests {
 
     #[test]
     fn trace_metadata_is_strict_bounded_and_does_not_change_the_conversation() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         let trace: Trace = serde_json::from_value(json!({
@@ -2009,7 +2008,7 @@ mod tests {
         assert_eq!(session.bytes(), bytes, "invalid metadata changes nothing");
         let mut invalid = trace.clone();
         let above = invalid.cost.as_mut().unwrap().above.as_mut().unwrap();
-        above.tokens = crate::json::Int(0);
+        above.tokens = lh_core::json::Int(0);
         assert!(session.append(Record::Trace(invalid)).is_err());
         assert_eq!(session.bytes(), bytes, "invalid tier changes nothing");
         assert_eq!(fs::read(path.join(LOG)).unwrap(), source);
@@ -2077,7 +2076,7 @@ mod tests {
 
     #[test]
     fn a_child_keeps_the_profile_it_began_with() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         let child = |name: &str, profile: &str| Record::Child {
@@ -2116,7 +2115,7 @@ mod tests {
 
     #[test]
     fn empty_logs_start_over_and_interrupted_headers_are_not_continuable() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let (session, _) = Session::open(&path).unwrap();
         drop(session);
@@ -2131,7 +2130,7 @@ mod tests {
     #[test]
     fn reopening_never_follows_links_or_relaxes_permissions() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut session = start(&path);
         turn(&mut session, "one");
@@ -2156,7 +2155,7 @@ mod tests {
     #[test]
     fn header_only_read_and_bounded_inventory_are_newest_first() {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         for (name, prompt, modified) in [("older", "one", 100), ("newer", "two", 200)] {
             let path = tmp.path().join(name);
             let mut session = start(&path);
@@ -2472,8 +2471,8 @@ mod tests {
 
     #[test]
     fn every_whole_line_prefix_loads_and_a_torn_tail_is_dropped() {
-        fuzz(50, |rng| {
-            let tmp = crate::test_support::tempdir();
+        fuzz!(50, |rng| {
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("session");
             let snapshots = conversation(rng, &path);
             let log = fs::read(path.join(LOG)).unwrap();
@@ -2526,8 +2525,8 @@ mod tests {
 
     #[test]
     fn damaged_logs_load_or_fail_by_name_and_never_panic() {
-        fuzz(100, |rng| {
-            let tmp = crate::test_support::tempdir();
+        fuzz!(100, |rng| {
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("session");
             conversation(rng, &path);
             let damaged = rng.mutate(&fs::read(path.join(LOG)).unwrap());

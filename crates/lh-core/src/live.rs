@@ -4,6 +4,17 @@
 use crate::record::Failure;
 use serde::{Deserialize, Serialize};
 
+/// The name of the live file of run `run` of the runtime `incarnation`, in
+/// the session's directory beside its log: the one spelling every writer and
+/// reader uses.
+pub fn file_name(incarnation: &str, run: u64) -> String {
+    format!("live-{incarnation}-{run}.jsonl")
+}
+/// `name` names a live file of some run.
+pub fn is_file_name(name: &str) -> bool {
+    name.starts_with("live-") && name.ends_with(".jsonl")
+}
+
 /// What the turn reported before it said anything. It replaces the log's
 /// `requested`, `generating`, `dropped`, `compacting` and `compacted`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

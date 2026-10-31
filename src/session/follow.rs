@@ -5,8 +5,8 @@ use super::{Frame, HEADER_LIMIT, LOG, RECORD_LIMIT, Record, Settings};
 use crate::{
     error::{Error, Result},
     file::{self, Directory, Open},
-    json,
 };
+use lh_core::json;
 use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     ops::Range,
@@ -137,14 +137,6 @@ impl Appended {
             frame,
         }
     }
-    /// The records alone, in order, and what the newest of them recorded.
-    pub fn into_parts(self) -> (Vec<Record>, Option<Settings>, Option<Frame>) {
-        let records = (self.records)
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect();
-        (records, self.settings, self.frame)
-    }
 }
 
 /// One view of a log another process writes: the bytes it has read, and what
@@ -193,10 +185,8 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        session::{Outcome, VERSION},
-        test_support::tempdir,
-    };
+    use crate::session::{Outcome, VERSION};
+    use lh_testkit::tempdir;
     use std::{fs, io::Write};
     fn write_log(path: &Path, bytes: &[u8]) {
         let directory = Directory::open(path).unwrap();

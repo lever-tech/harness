@@ -2,14 +2,13 @@
 //! requires a new login, not a retry. Endpoints are fixed outside unit tests.
 use super::token;
 use crate::{
-    base64,
     cancel::{self, Flag},
     clock::Clock,
     error::{Error, Result},
     file::Store,
     http::{Client, Request, Response, Unsent},
-    json,
 };
+use lh_core::{base64, json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -243,7 +242,7 @@ fn login_at(
     let deadline = client.clock().now() + Duration::from_secs(900);
     let (code, verifier) = device(client, out, flag, deadline, issuer)?;
     let redirect = format!("{issuer}/deviceauth/callback");
-    let body = crate::http::form(&[
+    let body = lh_core::url::form(&[
         ("grant_type", "authorization_code"),
         ("client_id", CLIENT_ID),
         ("code", &code),
@@ -376,7 +375,7 @@ mod tests {
     }
     #[test]
     fn private_atomic_store_and_uncertain_refresh() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag, &Clock::test(None)).unwrap();
@@ -400,7 +399,7 @@ mod tests {
     }
     #[test]
     fn a_wait_for_the_store_lock_ends_on_cancel() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("auth");
         let held = Store::open(&path, true, &Flag::new(false), &Clock::test(None)).unwrap();
         let flag = std::sync::Arc::new(Flag::new(false));
@@ -421,7 +420,7 @@ mod tests {
             fs,
             os::unix::fs::{PermissionsExt, symlink},
         };
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("auth");
         let flag = Flag::new(false);
         let store = Store::open(&path, true, &flag, &Clock::test(None)).unwrap();
@@ -455,9 +454,9 @@ mod tests {
 
     #[test]
     fn rotation_marks_uncertainty_before_network_and_never_retries() {
-        use crate::test_support::{Peer, response};
+        use lh_testkit::{Peer, response};
         for mode in ["success", "disconnected", "revoked", "changed-account"] {
-            let tmp = crate::test_support::tempdir();
+            let tmp = lh_testkit::tempdir();
             let path = tmp.path().join("auth");
             expired_store(&path);
             let reply = match mode {
@@ -507,7 +506,7 @@ mod tests {
 
     #[test]
     fn a_refresh_that_never_connects_can_be_tried_again() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("auth");
         expired_store(&path);
         // A port nothing listens on: the request never leaves.
@@ -526,8 +525,8 @@ mod tests {
 
     #[test]
     fn concurrent_refresh_owners_reload_the_winner() {
-        use crate::test_support::{Peer, response};
-        let tmp = crate::test_support::tempdir();
+        use lh_testkit::{Peer, response};
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("auth");
         expired_store(&path);
         let peer = Peer::start(vec![response(
@@ -550,7 +549,7 @@ mod tests {
     #[test]
     fn refresh_marker_precedes_request_and_save_failure_stays_uncertain() {
         use std::{fs, io::Write, net::TcpListener, os::unix::fs::PermissionsExt, time::Duration};
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("auth");
         expired_store(&path);
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -562,7 +561,7 @@ mod tests {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                crate::test_support::read_request(&mut stream);
+                lh_testkit::read_request(&mut stream);
                 let record: Record =
                     json::parse(&fs::read(path.join("credentials.json")).unwrap()).unwrap();
                 assert!(
@@ -570,7 +569,7 @@ mod tests {
                     "marker must be visible before spending refresh token"
                 );
                 fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
-                let response = crate::test_support::response(
+                let response = lh_testkit::response(
                     std::str::from_utf8(&grant("fixture", 9_999_999_999, "new-refresh")).unwrap(),
                 );
                 stream.write_all(&response).unwrap();
@@ -587,7 +586,7 @@ mod tests {
 
     #[test]
     fn synthetic_device_login_polls_exchanges_and_saves_without_exporting_tokens() {
-        use crate::test_support::{Peer, response};
+        use lh_testkit::{Peer, response};
         let verifier = "v".repeat(43);
         let claims = json!({"exp":9_999_999_999u64,"https://api.openai.com/auth":{"chatgpt_account_id":"fixture"}});
         let token = format!(
@@ -604,7 +603,7 @@ mod tests {
             response(&proof.to_string()),
             response(&grant.to_string()),
         ]);
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let mut out = Vec::new();
         login_at(
             &Client::new(None, false, Clock::test(None)).unwrap(),

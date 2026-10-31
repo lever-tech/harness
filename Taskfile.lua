@@ -40,7 +40,8 @@ task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--a
 -- One step per test target, so an overrun names its target. The windows sum
 -- to 40 s. `tests/worker.rs` is the spawn tests' child program, a module of
 -- their binary; the examples' tests run in `test-audit` and
--- `test-compaction-eval`.
+-- `test-compaction-eval`. `lh-testkit` has no test target: the tests that
+-- use it are its tests.
 task("test", seq(
   tests(10, "-p", "lh", "--lib"),
   tests(16, "-p", "lh", "--test", "binary"),

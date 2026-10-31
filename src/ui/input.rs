@@ -356,7 +356,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Rng, fuzz};
+    use lh_testkit::{Rng, fuzz};
 
     fn decode(bytes: &[u8]) -> Vec<Input> {
         let mut decoder = Decoder::default();
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn random_inputs_in_any_pieces_decode_back() {
-        fuzz(2000, |rng| {
+        fuzz!(2000, |rng| {
             let (mut inputs, mut bytes) = (Vec::new(), Vec::new());
             for _ in 0..rng.below(8) {
                 let (input, encoded) = input(rng);
@@ -744,7 +744,7 @@ mod tests {
     }
     #[test]
     fn random_bytes_never_panic_and_stay_bounded() {
-        fuzz(2000, |rng| {
+        fuzz!(2000, |rng| {
             let mut bytes = rng.bytes(200);
             if rng.chance(30) {
                 let at = rng.below(bytes.len() + 1);

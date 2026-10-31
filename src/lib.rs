@@ -15,9 +15,6 @@ pub const NAME: &str = concat!("🭊🭊 lever harness v", env!("CARGO_PKG_VERSI
 
 // ======== Primitives
 
-// Text checks and escaping.
-pub mod text;
-
 // The manual as a page, for `man`.
 pub mod roff;
 
@@ -33,12 +30,6 @@ pub mod clock;
 // Prompts the user sends while a turn runs, taken at its next pause.
 pub mod queue;
 
-// URL-safe base64.
-pub mod base64;
-
-// Strict JSON parsing and bounded encoding.
-pub mod json;
-
 // Strict YAML for the files a user writes: the configuration and a policy.
 pub mod yaml;
 
@@ -48,19 +39,10 @@ pub mod file;
 // Image types and sizes, read from their structure.
 pub mod media;
 
-// Keys and what they do: parsed from config, decoded from the terminal.
-pub mod keys;
-
 // Stdout writes that stay cancelable.
 pub mod output;
 
 // ======== Data and transports
-
-// Messages, calls, results, and their order.
-pub mod conversation;
-
-// Token counts and cost estimates.
-pub mod usage;
 
 // Event stream framing.
 pub mod sse;
@@ -117,10 +99,3 @@ pub mod cli;
 pub use lh_core::record;
 // What the session authority says over its socket: the run a turn left.
 pub use lh_core::authority;
-
-#[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod test_support;
-// The support module names this crate `lh`, as the tests outside it do.
-#[cfg(test)]
-extern crate self as lh;

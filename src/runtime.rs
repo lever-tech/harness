@@ -80,7 +80,7 @@ pub(crate) fn question(
         }
         Request::Agent(call) => {
             let text = match &call.action {
-                crate::conversation::AgentAction::Send {
+                lh_core::conversation::AgentAction::Send {
                     name,
                     profile,
                     prompt,
@@ -95,7 +95,7 @@ pub(crate) fn question(
                             .unwrap_or_default()
                     )
                 }
-                action => crate::conversation::agent_text(action),
+                action => lh_core::conversation::agent_text(action),
             };
             (
                 text,
@@ -113,9 +113,10 @@ pub(crate) fn question(
 }
 
 pub(crate) use lh_core::authority::Diagnostic;
+use lh_core::authority::Question;
 /// The authority's values: the portable core's, re-exported so this process,
 /// the socket, and a view fold one vocabulary.
-pub use lh_core::authority::{Failure, Finished, Question, Receipt, Returned};
+pub use lh_core::authority::{Failure, Finished, Receipt, Returned};
 
 /// `error`'s local diagnostics: its pretty report, and the raw path a failed
 /// turn would reopen. Only the host can name a path's bytes.
@@ -130,7 +131,7 @@ pub(crate) fn diagnostic(error: &Error) -> Diagnostic {
         .filter(|bytes| bytes.len() <= DIAGNOSTIC_LIMIT)
         .map(Vec::from);
     Diagnostic {
-        report: crate::text::prefix(&error.report(false), DIAGNOSTIC_LIMIT).to_owned(),
+        report: lh_core::text::prefix(&error.report(false), DIAGNOSTIC_LIMIT).to_owned(),
         files,
     }
 }
@@ -262,7 +263,7 @@ impl Client {
         name: Option<&str>,
     ) -> Result<Admission> {
         owner::valid_task(&task)?;
-        if name.is_some_and(|name| !crate::text::valid_label(name)) {
+        if name.is_some_and(|name| !lh_core::text::valid_label(name)) {
             return Err(Error::new("InvalidSettings"));
         }
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
@@ -283,7 +284,7 @@ impl Client {
     }
     #[cfg(test)]
     pub fn submit(&self, text: &str, seen: Option<u64>) -> Result<Receipt> {
-        if !crate::text::valid(text, crate::conversation::PROMPT_LIMIT) {
+        if !lh_core::text::valid(text, lh_core::conversation::PROMPT_LIMIT) {
             return Err(Error::new("InvalidPrompt"));
         }
         self.admit(Task::Prompt(text.into()), seen, true)
@@ -300,7 +301,7 @@ impl Client {
         incarnation: &str,
         run: Option<u64>,
     ) -> Result<Receipt> {
-        if !crate::text::valid(text, crate::conversation::PROMPT_LIMIT) {
+        if !lh_core::text::valid(text, lh_core::conversation::PROMPT_LIMIT) {
             return Err(Error::new("InvalidPrompt"));
         }
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
@@ -568,8 +569,8 @@ impl Launch {
             !bytes.is_empty() && bytes.len() <= 4096 && !bytes.contains(&0) && bytes[0] == b'/'
         };
         if !path(&self.config)
-            || !crate::text::valid(&self.profile, 128)
-            || !crate::text::valid(&self.model, 256)
+            || !lh_core::text::valid(&self.profile, 128)
+            || !lh_core::text::valid(&self.model, 256)
             || self.variables.len() > 4096
         {
             return Err(Error::new("RuntimeEnvironmentLimit"));
@@ -582,7 +583,7 @@ impl Launch {
                 || key.contains(&0)
                 || key.contains(&b'=')
                 || value.contains(&0)
-                || bytes > crate::conversation::PROMPT_LIMIT
+                || bytes > lh_core::conversation::PROMPT_LIMIT
                 || !names.insert(key)
             {
                 return Err(Error::new("RuntimeEnvironmentLimit"));
@@ -705,11 +706,9 @@ enum Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        conversation::AgentAction,
-        executor::{Argv, Input, ShellCall},
-        test_support::{config, tempdir},
-    };
+    use crate::executor::{Argv, Input, ShellCall};
+    use lh_core::conversation::AgentAction;
+    use lh_testkit::{config, tempdir};
     use serde_json::json;
     use std::fs;
 
@@ -749,8 +748,8 @@ mod tests {
             log_end: Some(0),
             sequence: 1,
         };
-        let encoded = crate::json::encode(&finished, 64 * 1024).unwrap();
-        let actual: Finished = crate::json::parse(&encoded).unwrap();
+        let encoded = lh_core::json::encode(&finished, 64 * 1024).unwrap();
+        let actual: Finished = lh_core::json::parse(&encoded).unwrap();
         let diagnostic = actual.diagnostic.as_ref().unwrap();
         assert_eq!(diagnostic.report, error.report(false));
         assert!(diagnostic.report.contains("\n  in: field `model`"));
@@ -782,8 +781,8 @@ mod tests {
         let diagnostic = diagnostic(&error);
         assert!(diagnostic.report.len() <= DIAGNOSTIC_LIMIT);
         assert!(diagnostic.files.is_none());
-        let encoded = crate::json::encode(&diagnostic, 64 * 1024).unwrap();
-        let actual: Diagnostic = crate::json::parse(&encoded).unwrap();
+        let encoded = lh_core::json::encode(&diagnostic, 64 * 1024).unwrap();
+        let actual: Diagnostic = lh_core::json::parse(&encoded).unwrap();
         assert_eq!(actual.report, diagnostic.report);
     }
     #[test]
@@ -806,15 +805,15 @@ mod tests {
             OsString::from_vec(vec![b'V', 0xfe]),
         )]));
         let launch = Launch::capture(&cfg).unwrap();
-        let wire = crate::json::encode(&launch, 2 * 1024 * 1024).unwrap();
+        let wire = lh_core::json::encode(&launch, 2 * 1024 * 1024).unwrap();
         assert!(
-            crate::json::value(&wire)
+            lh_core::json::value(&wire)
                 .unwrap()
                 .get("instructions")
                 .is_none(),
             "instructions belong only to the config snapshot"
         );
-        let decoded: Launch = crate::json::parse(&wire).unwrap();
+        let decoded: Launch = lh_core::json::parse(&wire).unwrap();
         fs::remove_file(&cfg.path).unwrap(); // restore must not reread mutable config/prompt files
         let actual = decoded.load().unwrap();
         assert_eq!(actual.profile.model, cfg.profile.model);
@@ -843,7 +842,10 @@ mod tests {
         for variables in [
             vec![(b"A=B".to_vec(), vec![])],
             vec![(b"A".to_vec(), vec![0])],
-            vec![(b"A".to_vec(), vec![b'v'; crate::conversation::PROMPT_LIMIT])],
+            vec![(
+                b"A".to_vec(),
+                vec![b'v'; lh_core::conversation::PROMPT_LIMIT],
+            )],
             (0..4097)
                 .map(|n| (format!("K{n}").into_bytes(), vec![]))
                 .collect(),
@@ -886,8 +888,8 @@ mod tests {
             output: None,
         });
         let question = super::question(2, 7, &request, Some("child".into()), "why\nraw".into());
-        let bytes = crate::json::encode(&question, 4096).unwrap();
-        let decoded: Question = crate::json::parse(&bytes).unwrap();
+        let bytes = lh_core::json::encode(&question, 4096).unwrap();
+        let decoded: Question = lh_core::json::parse(&bytes).unwrap();
         assert_eq!(decoded.call, "printf '\u{1b}'\nsecond line");
         assert_eq!(decoded.description, "raw description");
         assert_eq!(decoded.why, "why\nraw");

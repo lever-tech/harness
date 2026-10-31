@@ -2,17 +2,20 @@
 use super::{Event, Failure, Turn};
 use crate::session::{Attempt, Frame, History, Record};
 use crate::{
-    auth, base64, cancel,
+    auth, cancel,
     config::Config,
-    conversation::{Message, Role},
     error::{Error, Fact, PathLabel, Result},
     file::{self, Directory, Open},
-    http::{Request, Response, Url},
-    json,
+    http::{Request, Response},
     media::{self, FILE_LIMIT, Urls},
-    text,
-    usage::{Speed, Usage},
     wire::{self, Decode, ModelResult, Native, Reasoning, Wire, anthropic, chat, responses},
+};
+use lh_core::{
+    base64,
+    conversation::{Message, Role},
+    json, text,
+    url::Url,
+    usage::{Speed, Usage},
 };
 use std::{
     io::{BufReader, Read},
@@ -626,14 +629,14 @@ mod tests {
         cancel::Flag,
         clock::Clock,
         executor::Variables,
+        http::tls_acceptor,
         mcp::Servers,
         queue::Queue,
         session::Outcome,
-        test_support::{
-            Captured, Peer, call, config, read_request, responses as stream, tempdir, tls_acceptor,
-            write,
-        },
         turn::{Sink, Task},
+    };
+    use lh_testkit::{
+        Captured, Peer, call, config, read_request, responses as stream, tempdir, write,
     };
     use serde_json::json;
     use std::{
@@ -856,7 +859,7 @@ mod tests {
             .find(|m| m.role == Role::Tool)
             .unwrap();
         let result = tool.result.as_ref().unwrap();
-        assert_eq!(result.status, crate::conversation::Status::Exited);
+        assert_eq!(result.status, lh_core::conversation::Status::Exited);
         assert_eq!(result.exit_code, Some(0));
         assert_eq!(
             result.output_bytes, 0,
@@ -877,7 +880,7 @@ mod tests {
             reply(200, None, &stream(None)),
         ]);
         let mut cfg = codex_config(tmp.path(), &peer);
-        cfg.profile.compact_threshold = Some(crate::json::Int(1));
+        cfg.profile.compact_threshold = Some(lh_core::json::Int(1));
         in_turn(&cfg, &tmp.path().join("session"), |turn| {
             let response = turn.respond().unwrap();
             turn.record(response.message).unwrap();
@@ -896,7 +899,7 @@ mod tests {
             turn.record(Message::text(Role::User, "more work".into()))
                 .unwrap();
             turn.session.history.usage.last = Some(
-                crate::usage::Usage::parse(&json!({
+                lh_core::usage::Usage::parse(&json!({
                     "prompt_tokens": 1, "completion_tokens": 0
                 }))
                 .unwrap(),
@@ -982,7 +985,7 @@ mod tests {
     #[test]
     fn codex_state_from_a_broken_stream_reaches_the_retry_unchanged() {
         let tmp = tempdir();
-        let broken = crate::test_support::events(&[json!({
+        let broken = lh_testkit::events(&[json!({
             "type": "response.created", "response": {"id": "broken"}
         })]);
         let peer = CodexPeer::start(vec![
@@ -1076,7 +1079,7 @@ mod tests {
                         turn.respond().unwrap();
                         let first = turn.codex_turn_state.clone().unwrap();
                         ready.send(()).unwrap();
-                        wait.recv_timeout(crate::test_support::HANG).unwrap();
+                        wait.recv_timeout(lh_testkit::HANG).unwrap();
                         for _ in 0..2 {
                             turn.respond().unwrap();
                             assert_eq!(turn.codex_turn_state.as_deref(), Some(first.as_str()));
@@ -1086,7 +1089,7 @@ mod tests {
             }
             // Both owners hold a token before either is allowed to reuse it.
             for _ in 0..2 {
-                received.recv_timeout(crate::test_support::HANG).unwrap();
+                received.recv_timeout(lh_testkit::HANG).unwrap();
             }
             for resume in release {
                 resume.send(()).unwrap();

@@ -9,17 +9,16 @@
 //! harness would take the worker's words for its own. [`harness`] runs
 //! [`TESTS`] as libtest does, each on a thread named after it, and prints the
 //! same result line.
-mod support;
 mod worker;
 
 use lh::{
     auth::command_key,
     cancel::Flag,
     clock::{self, Clock},
-    conversation::Status,
-    conversation::ToolResult,
     executor::{Argv, Input, ShellCall, Streams, execute, supervise},
 };
+use lh_core::{conversation::Status, conversation::ToolResult};
+use lh_testkit::tempdir;
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -35,8 +34,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::tempdir;
 use worker::WORKER;
+
+/// The `lh` binary this package built, run in `dir` on its test clock.
+fn lh(dir: &std::path::Path) -> std::process::Command {
+    lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -338,7 +341,7 @@ fn output_exit_timeout_and_limit() {
     }
     let pid: libc::pid_t = fs::read_to_string(&left).unwrap().parse().unwrap();
     // SAFETY: signal 0 only asks whether the process exists.
-    let gone = support::until(|| unsafe { libc::kill(pid, 0) } != 0);
+    let gone = lh_testkit::until(|| unsafe { libc::kill(pid, 0) } != 0);
     assert!(
         gone,
         "the process the command left, {pid}, outlived the call"
@@ -408,7 +411,7 @@ fn a_view_call_reads_a_large_file_and_its_stderr_at_once() {
         let _ = done.send((run.unwrap().status, file.len(), text.len()));
     });
     let captured = finished
-        .recv_timeout(support::HANG)
+        .recv_timeout(lh_testkit::HANG)
         .expect("the capture stalled");
     assert_eq!(captured, (Status::Exited, 8 << 20, 1 << 20));
 }
@@ -619,7 +622,7 @@ fn saved_output_tells_its_size_not_its_content() {
 /// too. Every descendant inherits these private directories, including the
 /// worker that execute/supervise starts with its scrubbed environment.
 fn fd_worker(dir: &Path) -> Command {
-    let fixture = support::lh(dir);
+    let fixture = crate::lh(dir);
     let mut command = Command::new(worker());
     command.arg(WORKER).current_dir(dir);
     for (name, value) in fixture.get_envs() {
@@ -660,7 +663,7 @@ fn fd_output(dir: &Path, command: &mut Command) -> Output {
         .stderr(Stdio::from(File::create(dir.join("stderr")).unwrap()));
     let mut child = FdChild(command.spawn().unwrap());
     assert!(
-        support::until(|| child.0.try_wait().unwrap().is_some()),
+        lh_testkit::until(|| child.0.try_wait().unwrap().is_some()),
         "FD fixture child timed out"
     );
     let status = child.0.wait().unwrap();
@@ -701,15 +704,15 @@ fn inherited_fd_case(mode: &str, probe: &str) {
         .arg(&socket)
         .arg(&manifest);
     let peer = if protected {
-        let peer = support::Peer::start(vec![
-            support::response(&support::chat(Some(serde_json::json!([support::call(
-                0, "fd-probe", "probe"
-            )])))),
-            support::response(&support::chat(None)),
+        let peer = lh_testkit::Peer::start(vec![
+            lh_testkit::response(&lh_testkit::chat(Some(serde_json::json!([
+                lh_testkit::call(0, "fd-probe", "probe")
+            ])))),
+            lh_testkit::response(&lh_testkit::chat(None)),
         ]);
-        support::write(
+        lh_testkit::write(
             &path.join("config"),
-            support::config(serde_json::json!({
+            lh_testkit::config(serde_json::json!({
                 "endpoint": peer.url,
                 "model": "fixture",
                 "wire": "chat_completions",
@@ -717,7 +720,7 @@ fn inherited_fd_case(mode: &str, probe: &str) {
                 "policy": {"shell": "allow"},
             })),
         );
-        let launcher = support::lh(path);
+        let launcher = crate::lh(path);
         command.arg(launcher.get_program()).args([
             "run",
             "--config",

@@ -271,7 +271,7 @@ fn pdf(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Rng, fuzz};
+    use lh_testkit::{Rng, fuzz};
 
     fn chunk(kind: &[u8], data: &[u8]) -> Vec<u8> {
         let length = (data.len() as u32).to_be_bytes();
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn whole_files_give_their_type_and_size() {
-        fuzz(300, |rng| {
+        fuzz!(300, |rng| {
             let (bytes, kind, (width, height)) = valid(rng);
             let media = detect(&bytes, &KINDS, "stdout").unwrap();
             assert_eq!(
@@ -473,7 +473,7 @@ mod tests {
     }
     #[test]
     fn every_cut_of_a_whole_file_is_refused() {
-        fuzz(30, |rng| {
+        fuzz!(30, |rng| {
             let (bytes, _, _) = valid(rng);
             for end in 0..bytes.len() {
                 assert!(
@@ -486,7 +486,7 @@ mod tests {
     }
     #[test]
     fn damaged_files_never_panic() {
-        fuzz(3000, |rng| {
+        fuzz!(3000, |rng| {
             let (bytes, _, _) = valid(rng);
             let damaged = rng.mutate(&bytes);
             if let Ok(media) = detect(&damaged, &KINDS, "stdout") {

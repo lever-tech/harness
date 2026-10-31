@@ -1,11 +1,13 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
 use super::{Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Wire, append, bounded};
 use crate::{
-    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     error::{Error, Result},
-    json::{self, field, present, text},
     media::{Media, Urls},
     sse,
+};
+use lh_core::{
+    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
+    json::{self, field, present, text},
     usage::Usage,
 };
 use serde_json::{Value, json};
@@ -270,7 +272,7 @@ impl Decoder {
 }
 fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     let id = text(value, key)?;
-    if !crate::text::valid(id, 256) {
+    if !lh_core::text::valid(id, 256) {
         return Err(Error::new("InvalidId"));
     }
     Ok(id)

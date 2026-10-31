@@ -5,8 +5,8 @@ use crate::{
     clock::Clock,
     error::{Error, Fact, Result},
     file::{self, Directory, Open},
-    json,
 };
+use lh_core::json;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -31,7 +31,6 @@ use std::{
     time::Duration,
 };
 
-const PROTOCOL: u32 = 5;
 const FRAME: usize = 8 * 1024 * 1024;
 const CLIENTS: usize = 64;
 #[cfg(test)]
@@ -101,7 +100,6 @@ impl Identity {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Greeting {
-    protocol: u32,
     executable: Identity,
     incarnation: String,
 }
@@ -138,9 +136,6 @@ fn refuse_client(mut stream: UnixStream) {
     }
 }
 fn matches(greeting: &Greeting, executable: &Identity) -> Result<()> {
-    if greeting.protocol != PROTOCOL {
-        return Err(Error::new("RuntimeProtocol"));
-    }
     // Paths remain provenance, not executable identity: a symlinked launch
     // of the same bytes must attach to the same authority.
     if greeting.executable.digest != executable.digest {
@@ -481,7 +476,6 @@ pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
                 &mut stream,
                 &json::encode(
                     &Greeting {
-                        protocol: PROTOCOL,
                         executable: identity.clone(),
                         incarnation: String::new(),
                     },
@@ -956,7 +950,6 @@ fn handle(
     let greeting: Greeting = read(&mut stream, &clock)?;
     let reply = match matches(&greeting, identity) {
         Ok(()) => GreetingReply::Ready(Greeting {
-            protocol: PROTOCOL,
             executable: identity.clone(),
             incarnation: incarnation.into(),
         }),
@@ -1036,7 +1029,7 @@ fn handle(
                     if view.is_some()
                         || name
                             .as_ref()
-                            .is_some_and(|name| !crate::text::valid_label(name))
+                            .is_some_and(|name| !lh_core::text::valid_label(name))
                     {
                         Err(Error::new("RuntimeProtocol"))
                     } else {
@@ -1282,13 +1275,8 @@ fn exact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::Config,
-        policy::Approval,
-        runtime::Client,
-        session::Outcome,
-        test_support::{self, HANG, Peer, call, chat, response, tempdir},
-    };
+    use crate::{config::Config, policy::Approval, runtime::Client, session::Outcome};
+    use lh_testkit::{HANG, Peer, call, chat, response, tempdir};
     use serde_json::json;
     use std::os::unix::fs::symlink;
 
@@ -1385,9 +1373,9 @@ mod tests {
             "printf never-executed"
         )]))))]);
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic", "command_descriptions": false,
             })),
         );
@@ -1433,7 +1421,7 @@ mod tests {
             "authority must be released only after cleanup"
         );
         file::unlock(&held);
-        let records = test_support::records(&path.join("conversation.jsonl"));
+        let records = lh_testkit::records(&path.join("conversation.jsonl"));
         assert!(
             records
                 .iter()
@@ -1495,13 +1483,12 @@ mod tests {
         );
     }
     #[test]
-    fn handshake_refuses_protocol_or_executable_mismatch_before_open() {
+    fn another_build_has_its_own_name_and_is_refused_before_open() {
         let executable = Identity {
             path: b"/synthetic/executable".to_vec(),
             digest: [1; 32],
         };
         let mut greeting = Greeting {
-            protocol: PROTOCOL,
             executable: executable.clone(),
             incarnation: String::new(),
         };
@@ -1512,13 +1499,12 @@ mod tests {
             greeting.executable.path, executable.path,
             "retain launch provenance"
         );
-        greeting.protocol += 1;
-        assert_eq!(
-            matches(&greeting, &executable).unwrap_err().name(),
-            "RuntimeProtocol"
-        );
-        greeting.protocol = PROTOCOL;
+        // Another build: its own socket and lock, and refused should it
+        // answer on this build's name. No protocol number separates builds.
         greeting.executable.digest[0] ^= 1;
+        let other = &greeting.executable;
+        assert_ne!(other.socket_name(), executable.socket_name());
+        assert_ne!(other.lock_name(), executable.lock_name());
         assert_eq!(
             matches(&greeting, &executable).unwrap_err().name(),
             "RuntimeIdentity"
@@ -1763,9 +1749,9 @@ mod tests {
             });
             receive.recv_timeout(HANG).unwrap();
             let config_path = tmp.path().join("config.json");
-            test_support::write(
+            lh_testkit::write(
                 &config_path,
-                test_support::config(json!({
+                lh_testkit::config(json!({
                     "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
                     "command_descriptions": false,
                 })),
@@ -1954,9 +1940,9 @@ mod tests {
         // Keep the config path UTF-8: this regression is specifically the
         // Open transport, not JSON configuration.
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
                 "command_descriptions": false,
             })),
@@ -2039,7 +2025,7 @@ mod tests {
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\n\r\n").unwrap();
                     }
                     arrived.send(index).unwrap();
-                    test_support::until_closed(stream, || {});
+                    lh_testkit::until_closed(stream, || {});
                 } else {
                     arrived.send(index).unwrap();
                     released.recv_timeout(HANG).unwrap();
@@ -2047,9 +2033,9 @@ mod tests {
                 }
             });
             let config_path = tmp.path().join("config.json");
-            test_support::write(
+            lh_testkit::write(
                 &config_path,
-                test_support::config(json!({
+                lh_testkit::config(json!({
                     "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
                     "command_descriptions":false,
                 })),
@@ -2170,9 +2156,9 @@ mod tests {
             response(&chat(None)),
         ]);
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(
+            lh_testkit::config(
                 json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","command_descriptions":false}),
             ),
         );
@@ -2267,9 +2253,9 @@ mod tests {
             response(&chat(None)),
         ]);
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(
+            lh_testkit::config(
                 json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic","command_descriptions":false}),
             ),
         );
@@ -2359,7 +2345,7 @@ mod tests {
                 .iter()
                 .any(|m| m["content"] == "queued\nfull multiline input")
         );
-        let log = test_support::records(&path.join("conversation.jsonl"));
+        let log = lh_testkit::records(&path.join("conversation.jsonl"));
         assert!(
             log.iter()
                 .any(|r| r["type"] == "policy" && r["approval"] == "deny")
@@ -2384,9 +2370,9 @@ mod tests {
                 .collect(),
         );
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
                 "command_descriptions": false,
             })),
@@ -2505,7 +2491,7 @@ mod tests {
         }
         join.join().unwrap().unwrap();
         assert_eq!(peer.finish().len(), 4);
-        let users: Vec<_> = test_support::records(&path.join("conversation.jsonl"))
+        let users: Vec<_> = lh_testkit::records(&path.join("conversation.jsonl"))
             .into_iter()
             .filter(|record| record["type"] == "message" && record["message"]["role"] == "user")
             .map(|record| record["message"]["content"].as_str().unwrap().to_owned())
@@ -2534,9 +2520,9 @@ mod tests {
             let _ = stream.write_all(&response(&body));
         });
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint":format!("{}/chat/completions",peer.url), "model":"synthetic",
                 "command_descriptions":false,
             })),
@@ -2674,9 +2660,9 @@ mod tests {
             let tmp = tempdir();
             let peer = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
             let config_path = tmp.path().join("config.json");
-            test_support::write(
+            lh_testkit::write(
                 &config_path,
-                test_support::config(json!({
+                lh_testkit::config(json!({
                     "endpoint": format!("{}/chat/completions", peer.url), "model": "synthetic",
                     "command_descriptions": false,
                 })),
@@ -2825,7 +2811,7 @@ mod tests {
                 2,
                 "receiving recovery must not replay effects"
             );
-            let users: Vec<_> = test_support::records(&path.join("conversation.jsonl"))
+            let users: Vec<_> = lh_testkit::records(&path.join("conversation.jsonl"))
                 .into_iter()
                 .filter(|record| record["type"] == "message" && record["message"]["role"] == "user")
                 .map(|record| record["message"]["content"].as_str().unwrap().to_owned())
@@ -2837,9 +2823,9 @@ mod tests {
     fn full_transport_cap_returns_explicit_refusal_without_disclosing_identity_or_evicting_views() {
         let tmp = tempdir();
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic",
                 "command_descriptions": false,
             })),

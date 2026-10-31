@@ -205,8 +205,12 @@
   failed operation changes nothing.
 - The fast gate is `mk check`. Release, fuzz, and hermetic `mk ci` run as the
   last step of a finished task, or when the user asks.
-- A seeded case owns its directory, peer and clock, so `fuzz_parallel` runs
-  them on threads; a case that shares state stays on `fuzz`. The hang bound
+- Test support is one crate, `lh-testkit`: std and `serde_json`, no lh
+  crate, so any crate's unit tests use it without a second copy of
+  themselves. A helper that needs a native dependency stays a `#[cfg(test)]`
+  item of the crate that has it.
+- A seeded case owns its directory, peer and clock, so `fuzz_parallel!` runs
+  them on threads; a case that shares state stays on `fuzz!`. The hang bound
   is seconds: a hung program fails the run, it does not hold it.
 - A test's child is a program the suite ships; a test that needs a shell names
   it, and skips with the reason when it is missing.

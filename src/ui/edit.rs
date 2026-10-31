@@ -7,13 +7,8 @@
 //! the stored file's `sha256`, or a new one's text is a path. Info is only
 //! for reading. Unchanged messages are kept exactly as they were, so the
 //! cached prefix stays.
-use crate::{
-    conversation::{Call, Message, Prompt, Role, Status, ToolResult},
-    executor::Argv,
-    media::Media,
-    session::Entry,
-    wire,
-};
+use crate::{executor::Argv, media::Media, session::Entry, wire};
+use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 
@@ -320,8 +315,8 @@ pub fn parse(
         Some(block) if block.kind == Kind::Prompt => blocks.pop().unwrap().text,
         _ => String::new(),
     };
-    if prompt.len() > super::prompt::INPUT_LIMIT {
-        let limit = super::prompt::INPUT_LIMIT / 1024;
+    if prompt.len() > lh_core::prompt::INPUT_LIMIT {
+        let limit = lh_core::prompt::INPUT_LIMIT / 1024;
         return Err(format!("the prompt is longer than {limit} KiB"));
     }
     if let Some(block) = blocks.iter().find(|b| b.kind == Kind::Prompt) {
@@ -755,11 +750,9 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        conversation::Replay,
-        test_support::{Rng, fuzz},
-        wire::Wire,
-    };
+    use crate::wire::Wire;
+    use lh_core::conversation::Replay;
+    use lh_testkit::{Rng, fuzz};
     use serde_json::json;
 
     fn conversation() -> Vec<Message> {
@@ -801,7 +794,7 @@ mod tests {
     fn mcp_calls_show_as_mcp_blocks_and_come_back() {
         let mut messages = conversation();
         let mcp = |id: &str, arguments: Value| Call {
-            function: crate::conversation::Function {
+            function: lh_core::conversation::Function {
                 name: "mcp".into(),
                 arguments: arguments.to_string(),
             },
@@ -1314,7 +1307,7 @@ mod tests {
 
     #[test]
     fn random_conversations_read_back_unchanged() {
-        fuzz(500, |rng| {
+        fuzz!(500, |rng| {
             let messages = random(rng);
             let prompt = text(rng).replace('\r', "");
             let edit = chat(&render(&messages, &prompt), &messages).unwrap();
@@ -1326,7 +1319,7 @@ mod tests {
     /// conversation or as a plain error, never a panic.
     #[test]
     fn edited_text_reads_back_valid_or_fails() {
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let messages = random(rng);
             let text = render(&messages, "");
             let fence = text.split(' ').next().unwrap();
@@ -1374,7 +1367,7 @@ mod tests {
                     Entry::New(message) => conversation.push(*message),
                 }
             }
-            let transcript = crate::conversation::Transcript::new(&conversation).unwrap();
+            let transcript = lh_core::conversation::Transcript::new(&conversation).unwrap();
             assert!(transcript.pending().is_empty());
         });
     }

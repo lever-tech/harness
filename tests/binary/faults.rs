@@ -2,12 +2,10 @@
 //! attempts, and end with the exit code that a model of the retry rules
 //! predicts. Its requests must extend one another, it must leak no key and
 //! record no provider message, and its session must continue.
-use crate::support;
+use crate::lh;
+use lh_testkit::{Captured, Peer, Rng, body, call, events, fuzz_parallel, named, response, stream};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::Mutex, time::Duration};
-use support::{
-    Captured, Peer, Rng, body, call, events, fuzz_parallel, lh, named, response, stream,
-};
 
 const KEY: &str = "synthetic-fault-key";
 /// The provider's own words: shown as a warning, never recorded.
@@ -306,7 +304,7 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
-    fuzz_parallel(40, |rng| {
+    fuzz_parallel!(40, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
         // Left to its default of 4 at times.
         let retry_max = rng.range(0..=4) as u64;
@@ -333,14 +331,14 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 .iter()
                 .map(|f| format!("{f:?}").split('(').next().unwrap().to_owned()),
         );
-        let tmp = support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let dir = tmp.path().to_path_buf();
         let peer = Peer::serve(plan.len(), move |n, stream| {
             let (fault, bytes) = &plan[n];
             let _ = stream.write_all(bytes);
             if let Stall = fault {
-                support::until_closed(stream, || {
-                    support::advance(&dir, Duration::from_millis(250))
+                lh_testkit::until_closed(stream, || {
+                    lh_testkit::advance(&dir, Duration::from_millis(250))
                 });
             }
         });
@@ -350,7 +348,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             "n=$(cat '{0}' 2>/dev/null || echo 0); echo $((n + 1)) > '{0}'; echo {KEY}-$n",
             counter.display()
         );
-        let mut config = support::config(json!({"endpoint":peer.url,"model":"fixture",
+        let mut config = lh_testkit::config(json!({"endpoint":peer.url,"model":"fixture",
             "wire":wire,"allow_http":true,"policy":{"shell":{"printf( .*)?":"allow"}},"idle_timeout_s":1,
             "api_key_command":command}));
         if wire == "anthropic_messages" {
@@ -359,7 +357,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         if retry_max != 4 || rng.chance(50) {
             config["retry_max"] = json!(retry_max);
         }
-        support::write(&tmp.path().join("config"), config);
+        lh_testkit::write(&tmp.path().join("config"), config);
         let run = |prompt: &str| {
             let mut command = lh(tmp.path());
             let args = [
@@ -371,7 +369,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 "--json",
             ];
             command.args(args).args(["--prompt", prompt]);
-            support::output(&mut command)
+            lh_testkit::output(&mut command)
         };
         let first = run("fault");
         let stdout = String::from_utf8_lossy(&first.stdout);
@@ -395,7 +393,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         );
         assert_eq!(lines.last().unwrap()["type"], "done", "{context}");
         let again = run("again");
-        support::succeeded(&again);
+        lh_testkit::succeeded(&again);
         let requests = peer.stop();
         assert_eq!(requests.len(), count + 1, "{context}");
         extends(wire, &requests);
@@ -481,7 +479,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
         assert_eq!(warnings, said, "{context}");
         // The session log holds the same attempts, and never a key, the
         // provider's words, or text from a reply that failed for good.
-        let log = support::records(&tmp.path().join("session/conversation.jsonl"));
+        let log = lh_testkit::records(&tmp.path().join("session/conversation.jsonl"));
         let logged: Vec<_> = log
             .iter()
             .filter(|r| r["type"] == "attempt")

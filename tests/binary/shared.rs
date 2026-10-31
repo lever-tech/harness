@@ -64,7 +64,7 @@ impl Provider {
     pub(super) fn arrived(&self, expected: usize, views: &mut [&mut Pty]) {
         let started = Instant::now();
         let mut reached = Err(mpsc::TryRecvError::Empty);
-        support::until(|| {
+        lh_testkit::until(|| {
             for view in views.iter_mut() {
                 view.read();
             }
@@ -136,9 +136,9 @@ impl Provider {
             .borrow_mut()
             .remove(&self.current.get().unwrap())
             .unwrap();
-        support::until_closed(&mut stream, || {});
+        lh_testkit::until_closed(&mut stream, || {});
     }
-    pub(super) fn finish(mut self) -> Vec<support::Captured> {
+    pub(super) fn finish(mut self) -> Vec<lh_testkit::Captured> {
         self.held.get_mut().clear();
         self.peer.take().unwrap().stop()
     }
@@ -186,7 +186,7 @@ impl EditorView {
         self.lent = true;
         self.tui.send(b"\x07");
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 self.tui.read();
                 self.root.join("editor-entered").is_file()
             }),
@@ -203,7 +203,7 @@ impl EditorView {
     }
     fn resume(&mut self) {
         self.release.write_all(b"resume\n").unwrap();
-        assert!(support::until(|| {
+        assert!(lh_testkit::until(|| {
             self.tui.read();
             self.root.join("editor-done").is_file()
         }));
@@ -218,7 +218,7 @@ impl Drop for EditorView {
             // Keep the pipe and view alive until the editor can consume the
             // release. The PTY's own Drop then reaps the view, not an orphaned
             // shell still waiting on its pipe.
-            let _ = support::until(|| {
+            let _ = lh_testkit::until(|| {
                 self.tui.read();
                 self.root.join("editor-done").is_file()
                     || matches!(self.tui.child.try_wait(), Ok(Some(_)))
@@ -227,7 +227,7 @@ impl Drop for EditorView {
     }
 }
 
-fn messages(request: &support::Captured) -> Vec<Value> {
+fn messages(request: &lh_testkit::Captured) -> Vec<Value> {
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     body["messages"].as_array().unwrap().clone()
 }
@@ -256,7 +256,7 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let command = "printf x >> shared-approved";
     let provider = Provider::start(vec![
         batch(&[("first", command)]),
@@ -278,7 +278,7 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     let approval = "\x1b]777;notify;lh;approval waiting (";
     b.until(approval);
     b.until("? printf x >> shared-approved");
-    support::advance(tmp.path(), Duration::from_secs(1));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     b.send(b"y");
     provider.arrived(1, &mut [&mut a.tui, &mut b]);
     assert!(!tmp.path().join("editor-done").exists());
@@ -303,7 +303,7 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     b.until("? printf x >> shared-approved");
     assert_eq!(fs::read(tmp.path().join("shared-approved")).unwrap(), b"x");
     assert!(!session.join("tool-1.bin").exists());
-    support::advance(tmp.path(), Duration::from_secs(1));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     b.send(b"n");
     provider.arrived(2, &mut [&mut a.tui, &mut b]);
     provider.reply();
@@ -339,7 +339,7 @@ fn another_view_queues_multiline_input_once_in_the_running_turn() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![
         chat(None, "first shared response"),
         chat(None, "queued shared response"),
@@ -385,7 +385,7 @@ fn accepted_work_finishes_with_no_views_and_a_new_view_reads_the_result() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![chat(None, "finished without any views")]);
     configure(tmp.path(), &provider.url());
     let mut a = Pty::start(tmp.path(), &[]);
@@ -397,7 +397,7 @@ fn accepted_work_finishes_with_no_views_and_a_new_view_reads_the_result() {
     a.quit();
     provider.reply();
     assert!(
-        support::until(|| {
+        lh_testkit::until(|| {
             fs::read_to_string(session.join("conversation.jsonl"))
                 .unwrap()
                 .lines()
@@ -425,7 +425,7 @@ fn another_view_explicitly_cancels_the_same_provider_request() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![chat(None, "must not complete")]);
     configure(tmp.path(), &provider.url());
     let mut a = Pty::start(tmp.path(), &[]);
@@ -466,7 +466,7 @@ fn an_idle_turn_uses_the_submitting_views_path_marker_and_environment() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![
         chat(None, "A established the runtime"),
         batch(&[("environment", "printf 'B tool ran'")]),
@@ -563,7 +563,7 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![
         chat(None, "first session completed without restarting"),
         chat(None, "second session completed without cancelling"),
@@ -670,7 +670,7 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
 /// its counted seconds on the way back, and `ctrl-c` still cancels it there.
 #[test]
 fn switching_away_and_back_shows_the_turn_that_kept_running() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![
         chat(None, "first session completed"),
         chat(None, "second session completed"),
@@ -707,7 +707,7 @@ fn switching_away_and_back_shows_the_turn_that_kept_running() {
     // moving the clock on moves the phase on with it.
     a.until("s \u{2500}");
     let before = seconds(&a.shown());
-    support::advance(tmp.path(), Duration::from_secs(3));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(3));
     a.until(&format!("{}s", before + 3));
     // The key the rule names still stops it.
     a.send(b"\x03");
@@ -720,7 +720,7 @@ fn switching_away_and_back_shows_the_turn_that_kept_running() {
 /// A session another view runs is marked in `/session`, spinner and word both.
 #[test]
 fn a_running_session_is_marked_in_the_session_list() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = Provider::start(vec![chat(None, "the reply the other view waits for")]);
     configure(tmp.path(), &provider.url());
     let mut busy = Pty::start(tmp.path(), &["--name", "busy-one"]);
@@ -784,7 +784,7 @@ impl Drop for CancelOnPanic {
         for (terminal, _) in &mut self.views {
             let _ = terminal.write_all(b"\x03");
         }
-        let _ = support::until(|| {
+        let _ = lh_testkit::until(|| {
             self.views.iter().all(|(_, path)| {
                 let text = fs::read_to_string(path.join("conversation.jsonl")).unwrap_or_default();
                 let records: Vec<Value> = text
@@ -841,7 +841,7 @@ fn team(root: &Path, lead: &Provider, worker: &Provider, worker_policy: Value) {
     write(&path, config);
 }
 
-fn tool_text(request: &support::Captured, id: &str) -> String {
+fn tool_text(request: &lh_testkit::Captured, id: &str) -> String {
     let result = messages(request)
         .into_iter()
         .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
@@ -854,7 +854,7 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let lead = Provider::start(vec![
         delegate("approve one child command"),
         chat(None, "parent observed child approval resolution"),
@@ -884,7 +884,7 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     b.until("? printf x >> shared-child-approved");
     b.until("y runs it once");
     assert!(!tmp.path().join("shared-child-approved").exists());
-    support::advance(tmp.path(), Duration::from_secs(1));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     b.send(b"y");
     worker.arrived(1, &mut [&mut a, &mut b]);
     assert_eq!(
@@ -959,7 +959,7 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let lead = Provider::start(vec![
         delegate("initial delegated child prompt"),
         chat(None, "parent waited for the user intervention"),
@@ -1039,7 +1039,7 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     if !shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let lead = Provider::start(vec![
         delegate("linked child assignment"),
         chat(None, "cancelled parent must not receive this answer"),
@@ -1176,7 +1176,7 @@ fn mcp_lifetime_server() {
         let _ = lifetime.read(&mut [0]);
         std::process::exit(0);
     });
-    support::mcp_server();
+    lh_testkit::mcp_server();
 }
 
 #[test]
@@ -1196,15 +1196,15 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         )
     };
     for cancel in [false, true] {
-        let tmp = support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let socket = tmp.path().join("mcp-lifetime.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let received = tmp.path().join("mcp-received.jsonl");
-        let command = support::mcp_command(
+        let command = lh_testkit::mcp_command(
             "tui::shared::mcp_lifetime_server",
             &received,
-            &support::clock(tmp.path()),
+            &lh_testkit::clock(tmp.path()),
             "2025-06-18",
         );
         let lead = Provider::start(vec![
@@ -1243,7 +1243,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         // The post-tool request proves echo really ran. Capture the lifetime
         // connection of that executable, not an Arc or a UI ownership proxy.
         let mut accepted = None;
-        assert!(support::until(|| match listener.accept() {
+        assert!(lh_testkit::until(|| match listener.accept() {
             Ok((stream, _)) => {
                 accepted = Some(stream);
                 true
@@ -1252,7 +1252,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
             Err(error) => panic!("MCP lifetime accept: {error}"),
         }));
         let mut lifetime = accepted.unwrap();
-        lifetime.set_read_timeout(Some(support::HANG)).unwrap();
+        lifetime.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
         let mut pid = [0; 4];
         lifetime.read_exact(&mut pid).unwrap();
         let pid = u32::from_be_bytes(pid);
@@ -1284,7 +1284,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         worker.reply();
         worker.arrived(3, &mut [&mut a, &mut b]);
         assert_alive(&mut lifetime);
-        let rpc = support::records(&received);
+        let rpc = lh_testkit::records(&received);
         assert_eq!(
             rpc.iter().filter(|r| r["method"] == "initialize").count(),
             1
@@ -1331,7 +1331,7 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         // on exiting every view or shutting down the whole runtime. The worker
         // never closes this socket itself while serving MCP; EOF means exit.
         assert!(
-            support::until(|| match lifetime.read(&mut [0]) {
+            lh_testkit::until(|| match lifetime.read(&mut [0]) {
                 Ok(0) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
                 other => panic!("MCP process {pid} lifetime: {other:?}"),

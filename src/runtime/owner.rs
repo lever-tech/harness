@@ -3,7 +3,7 @@
 #[cfg(test)]
 use super::Update;
 use super::{
-    Admission, Failure, Finished, Launch, Question, Receipt, Returned, Status,
+    Admission, Failure, Finished, Launch, Receipt, Returned, Status,
     reaper::Reaper,
     registry::{Charge, Link, Parent, QuestionBudget, Registry},
 };
@@ -11,16 +11,19 @@ use crate::{
     clock::Clock,
     config::Config,
     control::{self, Notice},
-    conversation::{PROMPT_LIMIT, Role},
     error::{Error, Result},
     executor::{Argv, Variables},
-    json,
     mcp::Servers,
     policy::Approval,
     queue::Queue,
     session::{self, Outcome, Record, Settings},
     turn::{self, ChildStart, Event, Sink, Task, Work},
     wire::Effort,
+};
+use lh_core::{
+    authority::Question,
+    conversation::{PROMPT_LIMIT, Role},
+    json,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -104,11 +107,11 @@ struct SettingsChange {
 }
 impl SettingsChange {
     fn new(base: Option<&Settings>, now: &Settings, effort: Option<Effort>) -> Result<Self> {
-        if !crate::text::valid_label(&now.profile)
+        if !lh_core::text::valid_label(&now.profile)
             || now
                 .name
                 .as_deref()
-                .is_some_and(|name| !crate::text::valid_label(name))
+                .is_some_and(|name| !lh_core::text::valid_label(name))
         {
             return Err(Error::new("InvalidSettings"));
         }
@@ -325,7 +328,7 @@ impl Session {
     pub fn child(self: &Arc<Self>, start: ChildStart, parent: Option<Parent>) -> Result<Work> {
         valid_task(&start.task)?;
         start.cfg.validate()?;
-        if !crate::text::valid_label(&start.label) {
+        if !lh_core::text::valid_label(&start.label) {
             return Err(Error::new("InvalidSettings"));
         }
         let mut machine = lock(&self.machine);
@@ -389,7 +392,7 @@ impl Session {
     pub fn attach(&self, client: &str, name: Option<String>) -> Result<()> {
         if name
             .as_deref()
-            .is_some_and(|name| !crate::text::valid_label(name))
+            .is_some_and(|name| !lh_core::text::valid_label(name))
         {
             return Err(Error::new("InvalidSettings"));
         }
@@ -770,7 +773,7 @@ impl Session {
         valid_task(&task)?;
         if name
             .as_deref()
-            .is_some_and(|name| !crate::text::valid_label(name))
+            .is_some_and(|name| !lh_core::text::valid_label(name))
         {
             return Err(Error::new("InvalidSettings"));
         }
@@ -1591,7 +1594,7 @@ fn recorded_done(path: &Path, start: Option<u64>, end: Option<u64>, record: &Rec
 pub(super) fn valid_task(task: &Task) -> Result<()> {
     match task {
         Task::Prompt(text) | Task::Compact(Some(text))
-            if !crate::text::valid(text, PROMPT_LIMIT) =>
+            if !lh_core::text::valid(text, PROMPT_LIMIT) =>
         {
             Err(Error::new("InvalidPrompt"))
         }
@@ -1602,10 +1605,8 @@ pub(super) fn valid_task(task: &Task) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        conversation::Message,
-        test_support::{self, HANG, Peer, chat, response, tempdir},
-    };
+    use lh_core::conversation::Message;
+    use lh_testkit::{HANG, Peer, chat, response, tempdir};
     use serde_json::json;
     use std::{fs, sync::atomic::AtomicBool, thread, time::Instant};
 
@@ -1692,9 +1693,9 @@ mod tests {
     }
     fn config_at(path: &std::path::Path, endpoint: &str) -> Config {
         let config_path = path.join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint": endpoint, "model": "synthetic", "command_descriptions": false,
             })),
         );
@@ -1852,7 +1853,7 @@ mod tests {
     fn tree_config(path: &std::path::Path, root: &str, child: &str, grand: &str) -> Config {
         let config = path.join("config.json");
         crate::file::create_dir(&path.join("sessions")).unwrap();
-        test_support::write(
+        lh_testkit::write(
             &config,
             json!({
                 "default":"root", "proxy_env":false, "command_descriptions":false,
@@ -2540,7 +2541,7 @@ mod tests {
     fn opened_child_and_grandchild_share_actual_work_and_one_routed_approval() {
         let tmp = tempdir();
         let grand_peer = Peer::start(vec![
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "asked",
                 "printf never-executed"
@@ -2581,7 +2582,7 @@ mod tests {
             "question is published in its own session, not the parent"
         );
         assert!(
-            test_support::records(&grand.path.join(LOG))
+            lh_testkit::records(&grand.path.join(LOG))
                 .iter()
                 .any(|record| record["type"] == "message" && record["message"]["role"] == "user")
         );
@@ -2644,7 +2645,7 @@ mod tests {
             2,
             "opening descendants must not duplicate inference"
         );
-        let records = test_support::records(&grand.path.join(LOG));
+        let records = lh_testkit::records(&grand.path.join(LOG));
         assert_eq!(
             records
                 .iter()
@@ -2679,7 +2680,7 @@ mod tests {
     #[test]
     fn scripted_tree_never_publishes_questions_and_independent_child_reactivation_is_interactive() {
         let tmp = tempdir();
-        let grand_peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+        let grand_peer = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
             0,
             "grand-scripted",
             "printf never-executed"
@@ -2687,7 +2688,7 @@ mod tests {
         let child_peer = Peer::start(vec![
             delegate("g", "grand"),
             response(&chat(None)),
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "child-independent",
                 "printf never-executed"
@@ -2696,7 +2697,7 @@ mod tests {
         ]);
         let root_peer = Peer::start(vec![
             delegate("c", "child"),
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "root-scripted",
                 "printf never-executed"
@@ -2738,7 +2739,7 @@ mod tests {
             thread::yield_now();
         }
         for session in [&root, &child, &grand] {
-            let records = test_support::records(&session.path.join(LOG));
+            let records = lh_testkit::records(&session.path.join(LOG));
             assert!(
                 records
                     .iter()
@@ -2802,7 +2803,7 @@ mod tests {
         for parent_first in [false, true] {
             let tmp = tempdir();
             let peer = Peer::start(vec![
-                response(&chat(Some(json!([test_support::call(
+                response(&chat(Some(json!([lh_testkit::call(
                     0,
                     "asked",
                     "printf never-executed"
@@ -2916,7 +2917,7 @@ mod tests {
             if let Some(work) = work {
                 assert_eq!(work.outcome().unwrap().unwrap(), Outcome::Completed);
             }
-            let records = test_support::records(&child.path.join(LOG));
+            let records = lh_testkit::records(&child.path.join(LOG));
             for (text, count) in [
                 ("parent prompt", usize::from(parent_first)),
                 ("independent prompt", usize::from(!parent_first)),
@@ -2989,7 +2990,7 @@ mod tests {
     #[test]
     fn parent_cancel_advances_no_view_children_without_joining_a_waiting_parent() {
         let tmp = tempdir();
-        let child_peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+        let child_peer = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
             0,
             "asked",
             "printf never-executed"
@@ -3070,7 +3071,7 @@ mod tests {
         let tmp = tempdir();
         let peer = Peer::start(vec![
             response(&chat(None)),
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "independent",
                 "printf never-executed"
@@ -3228,7 +3229,7 @@ mod tests {
         lock(&session.machine).variables = Some(old_variables.clone());
         let servers = lock(&session.machine).servers.as_ref().unwrap().clone();
         let received = tmp.path().join("mcp-received");
-        let command = test_support::mcp_command(
+        let command = lh_testkit::mcp_command(
             "mcp::tests::server",
             &received,
             &tmp.path().join("clock"),
@@ -3299,7 +3300,7 @@ mod tests {
             .unwrap();
         assert_eq!(answer["content"][0]["text"], "{}");
         assert_eq!(
-            test_support::records(&received)
+            lh_testkit::records(&received)
                 .iter()
                 .filter(|message| message["method"] == "initialize")
                 .count(),
@@ -3313,7 +3314,7 @@ mod tests {
     #[test]
     fn headless_child_ask_uses_the_common_owner_without_socket_or_approver() {
         let tmp = tempdir();
-        let child_peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+        let child_peer = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
             0,
             "asked",
             "printf never-executed"
@@ -3352,7 +3353,7 @@ mod tests {
         assert_eq!(outcome, Outcome::ApprovalRequired);
         assert!(!crate::runtime::socket_path(tmp.path()).unwrap().exists());
         assert!(
-            test_support::records(&path.join("agents/c/conversation.jsonl"))
+            lh_testkit::records(&path.join("agents/c/conversation.jsonl"))
                 .iter()
                 .any(|record| record["type"] == "done" && record["outcome"] == "approval_required")
         );
@@ -3387,7 +3388,7 @@ mod tests {
         assert!(completed.finished[0].recorded);
         assert_eq!(completed.finished[0].outcome, Some(Outcome::Completed));
         assert!(
-            test_support::records(&session.path.join(LOG))
+            lh_testkit::records(&session.path.join(LOG))
                 .iter()
                 .any(|record| record["type"] == "done")
         );
@@ -4318,7 +4319,7 @@ mod tests {
     fn attachment_name_initializes_only_new_work_and_busy_rename_survives_detach() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "asked",
                 "printf never-executed"
@@ -4387,7 +4388,7 @@ mod tests {
             "the published cutoff is the log's own end"
         );
         assert!(
-            test_support::records(&session.path.join(LOG))
+            lh_testkit::records(&session.path.join(LOG))
                 .iter()
                 .any(|record| record["type"] == "settings")
         );
@@ -4739,7 +4740,7 @@ mod tests {
         );
         frame.effort = Some(Effort::High);
         assert_eq!(history.frame, Some(frame));
-        let records = test_support::records(&session.path.join(LOG));
+        let records = lh_testkit::records(&session.path.join(LOG));
         let edits: Vec<_> = records.iter().rev().take(2).rev().collect();
         assert_eq!(edits.len(), 2);
         assert_eq!(edits[0]["type"], json!("settings"));
@@ -4852,7 +4853,7 @@ mod tests {
             ..State::default()
         };
         let mut compact = Message::text(Role::User, "same".into());
-        compact.prompt = Some(crate::conversation::Prompt::Compact);
+        compact.prompt = Some(lh_core::conversation::Prompt::Compact);
         state
             .event(
                 Event::Record(Record::Message { message: compact }),
@@ -4940,7 +4941,7 @@ mod tests {
             ..State::default()
         };
         let mut compact = Message::text(Role::User, "same text".into());
-        compact.prompt = Some(crate::conversation::Prompt::Resume);
+        compact.prompt = Some(lh_core::conversation::Prompt::Resume);
         fs::write(tmp.path().join(LOG), b"resume record\n").unwrap();
         state
             .event(
@@ -4984,7 +4985,7 @@ mod tests {
     #[test]
     fn worker_unwind_reports_one_failure_and_notifies_its_linked_parent_once() {
         let tmp = tempdir();
-        let peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+        let peer = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
             0,
             "unwind",
             "printf never-executed"
@@ -5181,9 +5182,9 @@ mod tests {
         let tmp = tempdir();
         let peer = Peer::start(vec![response(&chat(None))]);
         let config_path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &config_path,
-            test_support::config(
+            lh_testkit::config(
                 json!({"endpoint":format!("{}/chat/completions",peer.url),"model":"synthetic"}),
             ),
         );
@@ -5251,7 +5252,7 @@ mod tests {
         let peer = Peer::serve(1, move |_, stream| {
             arrived.send(()).unwrap();
             released.recv_timeout(HANG).unwrap();
-            let _ = stream.write_all(&response(&chat(Some(json!([test_support::call(
+            let _ = stream.write_all(&response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "followup-scripted",
                 "printf never-executed"
@@ -5449,7 +5450,7 @@ mod tests {
     fn a_view_that_never_polled_learns_the_pending_approval_from_status() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "asked",
                 "printf never-executed"
@@ -5526,7 +5527,7 @@ mod tests {
     fn unanswered_approval_survives_losing_every_view_and_can_be_answered_after_reattach() {
         let tmp = tempdir();
         let peer = Peer::start(vec![
-            response(&chat(Some(json!([test_support::call(
+            response(&chat(Some(json!([lh_testkit::call(
                 0,
                 "asked",
                 "printf never-executed"
@@ -5581,7 +5582,7 @@ mod tests {
     #[test]
     fn question_budget_failure_finishes_the_owner_without_permission() {
         let tmp = tempdir();
-        let peer = Peer::start(vec![response(&chat(Some(json!([test_support::call(
+        let peer = Peer::start(vec![response(&chat(Some(json!([lh_testkit::call(
             0,
             "asked",
             "printf never-executed"
@@ -5617,7 +5618,7 @@ mod tests {
         );
         assert_eq!(update.finished[0].run, accepted.run);
         assert!(
-            test_support::records(&session.path.join(LOG))
+            lh_testkit::records(&session.path.join(LOG))
                 .iter()
                 .any(|record| record["type"] == "policy" && record["approval"] == "cancelled")
         );

@@ -3,10 +3,6 @@
 use super::{AgentCall, Event, McpCall, Request, Turn};
 use crate::{
     cancel::{self, Flag},
-    conversation::{
-        AgentAction, AgentArguments, CAPTURE_FAILED, Call, Message, OUTPUT_LIMIT, SERVER_FAILED,
-        Skip, Status, Tool, ToolResult,
-    },
     error::{Error, Result},
     executor::{self, Input, Run, ShellCall, Variables},
     file::Open,
@@ -14,6 +10,10 @@ use crate::{
     media::{self, Media, Store},
     policy::{self, Action, Approval, Rules, Verdict},
     session::{McpRecord, PolicyRecord, Record},
+};
+use lh_core::conversation::{
+    AgentAction, AgentArguments, CAPTURE_FAILED, Call, Message, OUTPUT_LIMIT, SERVER_FAILED, Skip,
+    Status, Tool, ToolResult,
 };
 use serde_json::{Value, json};
 use std::{
@@ -412,7 +412,7 @@ impl Turn<'_, '_> {
     fn serve(&mut self, call: &McpCall, checking: Duration) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let number = self.session.history.tool_index;
-        let artifact = crate::conversation::artifact(number);
+        let artifact = lh_core::conversation::artifact(number);
         let clock = self.client.clock().clone();
         let started = clock.now();
         let limit = Duration::from_secs(call.timeout.into());
@@ -492,7 +492,7 @@ impl Turn<'_, '_> {
     /// artifact if the file was made. Returns why the batch stops.
     fn execute(&mut self, call: &ShellCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
-        let artifact = crate::conversation::artifact(self.session.history.tool_index);
+        let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
         let variables = &self.variables();
         let (dir, flag) = (&self.session.dir, self.flag);
         let clock = self.client.clock();
@@ -561,7 +561,7 @@ impl Turn<'_, '_> {
     }
     /// The next artifact's name if its file exists.
     pub(super) fn claim_artifact(&self) -> Option<String> {
-        let artifact = crate::conversation::artifact(self.session.history.tool_index);
+        let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
         self.session.dir.file(&artifact, Open::Read).ok()?;
         Some(artifact)
     }
@@ -683,7 +683,7 @@ mod tests {
     /// The shipped MCP fixture, run only by this test's absolute launcher.
     #[test]
     fn environment_server() {
-        crate::test_support::mcp_server();
+        lh_testkit::mcp_server();
     }
 
     #[test]
@@ -692,9 +692,9 @@ mod tests {
             clock::Clock,
             config::Config,
             mcp::Servers,
-            test_support::{config, mcp_command, tempdir, write},
             turn::{Sink, Task},
         };
+        use lh_testkit::{config, mcp_command, tempdir, write};
         use std::path::Path;
 
         if !Path::new("/bin/sh").is_file() {
@@ -845,9 +845,9 @@ mod tests {
             clock::Clock,
             config::Config,
             mcp::Servers,
-            test_support::{Peer, call, chat, config, records, response, tempdir, write},
             turn::{self, Sink, Task},
         };
+        use lh_testkit::{Peer, call, chat, config, records, response, tempdir, write};
         use serde_json::json;
         use std::sync::atomic::Ordering;
         let mcp = json!({"index": 0, "id": "mcp", "type": "function",

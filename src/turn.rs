@@ -14,7 +14,6 @@ use crate::{
     cancel::{self, Flag},
     clock::Clock,
     config::Config,
-    conversation::{self, AgentAction, Message, Role, Status, ToolResult},
     error::{Error, Fact, PathLabel, Result},
     executor::{Argv, ShellCall},
     file,
@@ -26,8 +25,11 @@ use crate::{
         Chunk, Disposition, Frame, Header, History, Kind, Level, Live, Origin, Outcome, Phase,
         Record, Session, Settings,
     },
-    usage::Cost,
     wire::Effort,
+};
+use lh_core::{
+    conversation::{self, AgentAction, Message, Role, Status, ToolResult},
+    usage::Cost,
 };
 pub use model::unsent;
 use serde_json::{Map, Value};
@@ -585,7 +587,7 @@ fn project(
             let rate = rates
                 .cache_write_usd_per_million
                 .unwrap_or(rates.input_usd_per_million);
-            let price = crate::usage::dollars(n as f64 * rate / 1e6);
+            let price = lh_core::usage::dollars(n as f64 * rate / 1e6);
             format!("{verb} ~{n} tokens, {price}")
         }
     };
@@ -1037,10 +1039,8 @@ impl Turn<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        executor::Variables,
-        test_support::{Peer, chat, config, response, tempdir, write},
-    };
+    use crate::executor::Variables;
+    use lh_testkit::{Peer, chat, config, response, tempdir, write};
     use serde_json::json;
 
     fn fixture(path: &Path) -> Config {
@@ -1247,7 +1247,7 @@ mod tests {
         let tmp = tempdir();
         // Text arrives, then the stream ends without a finish: the reply
         // fails for good, and the log keeps none of it.
-        let body = response(&crate::test_support::events(&[json!({
+        let body = response(&lh_testkit::events(&[json!({
             "choices": [{"index": 0, "delta": {"content": "never kept"},
                 "finish_reason": null}]
         })]));
@@ -1362,7 +1362,7 @@ mod tests {
             let tmp = tempdir();
             let mut cfg = fixture(&tmp.path().join("config.json"));
             cfg.variables = Arc::new(Variables::new(Vec::new()));
-            cfg.profile.compact_threshold = Some(crate::json::Int(1));
+            cfg.profile.compact_threshold = Some(lh_core::json::Int(1));
             let clock = Clock::test(None);
             let servers = Servers::new(clock.clone());
             let queue = Queue::default();
@@ -1402,7 +1402,7 @@ mod tests {
             turn.record(Message::text(Role::User, "older input".into()))
                 .unwrap();
             turn.session.history.usage.last = Some(
-                crate::usage::Usage::parse(&json!({
+                lh_core::usage::Usage::parse(&json!({
                     "prompt_tokens": u64::from(full), "completion_tokens": 0,
                 }))
                 .unwrap(),

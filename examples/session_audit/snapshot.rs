@@ -558,7 +558,7 @@ pub(super) fn verify(frozen: &Frozen, enforce_identity: bool) -> Result<()> {
 }
 pub fn load(path: &Path) -> Result<Manifest> {
     let bytes = fs::read(&mut fs::open_file(path)?, MANIFEST_BYTES)?;
-    let manifest = lh::json::parse(&bytes).map_err(|_| Error::new("InvalidManifest"))?;
+    let manifest = lh_core::json::parse(&bytes).map_err(|_| Error::new("InvalidManifest"))?;
     validate(&manifest)?;
     Ok(manifest)
 }

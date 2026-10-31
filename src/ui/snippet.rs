@@ -144,7 +144,7 @@ pub fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::tempdir;
+    use lh_testkit::tempdir;
     use std::os::unix::fs::PermissionsExt;
 
     fn meta(dir: &Path) -> Host {

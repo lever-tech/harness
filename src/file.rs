@@ -1,11 +1,11 @@
 //! Unix file primitives: bounded reads, paths, and private files that never
 //! follow links. Auth and session stores keep distinct guarantees.
 use crate::{
-    base64,
     cancel::{self, Flag},
     clock::Clock,
     error::{Error, Fact, PathLabel, Result},
 };
+use lh_core::base64;
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},

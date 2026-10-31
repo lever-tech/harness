@@ -1,8 +1,8 @@
 //! Proxies from the environment, when `proxy_env` allows them: plain HTTP
 //! proxies only, without credentials. HTTPS goes through a `CONNECT` tunnel,
 //! so the proxy sees the host but not the request.
-use super::url::Url;
 use crate::error::{Error, Result};
+use lh_core::url::Url;
 use std::ffi::OsString;
 
 #[derive(Debug, Default)]
