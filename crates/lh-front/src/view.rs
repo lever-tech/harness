@@ -219,7 +219,9 @@ impl View {
                 warnings,
                 queued: _,
                 returned,
+                log_failed,
             } => {
+                self.core.log_failed = log_failed;
                 self.core.warming = warming;
                 self.core.warming_usage = warming_usage;
                 self.core.warm_requests = warm_requests;
@@ -453,6 +455,7 @@ impl View {
                 agent: None,
                 decision: policy.decision,
                 rule: None,
+                why: policy.why,
                 approval: policy.approval,
             }),
             // The rewritten messages never cross: the fold marks the rewrite,
@@ -1130,6 +1133,7 @@ mod tests {
             warnings: Vec::new(),
             queued: Vec::new(),
             returned: Vec::new(),
+            log_failed: false,
         };
         for _ in 0..2 {
             view.apply(status());
@@ -1153,6 +1157,34 @@ mod tests {
     }
 
     #[test]
+    fn a_faulted_log_keeps_its_token_until_a_status_clears_it() {
+        let mut view = view();
+        let status = |log_failed| AuthorityEvent::Status {
+            run: None,
+            busy: false,
+            warming: lh_core::warming::Status::default(),
+            warming_usage: lh_core::usage::UsageTotal::default(),
+            warm_requests: 0,
+            failure: None,
+            warnings: Vec::new(),
+            queued: Vec::new(),
+            returned: Vec::new(),
+            log_failed,
+        };
+        let shown = |view: &View| {
+            (view.core.status_tokens(false).iter())
+                .any(|token| token.text == lh_core::authority::LOG_FAILED)
+        };
+        assert!(!shown(&view));
+        for _ in 0..2 {
+            view.apply(status(true));
+            assert!(shown(&view), "sticky across statuses");
+        }
+        view.apply(status(false));
+        assert!(!shown(&view));
+    }
+
+    #[test]
     fn a_warning_shows_once_and_only_when_it_is_newer() {
         let mut view = view();
         let status = |seq: u64, text: &str| AuthorityEvent::Status {
@@ -1169,6 +1201,7 @@ mod tests {
             }],
             queued: Vec::new(),
             returned: Vec::new(),
+            log_failed: false,
         };
         view.apply(status(4, "lost the stream"));
         assert_eq!(view.core.message, "lost the stream");
@@ -1290,6 +1323,7 @@ mod tests {
             warnings: Vec::new(),
             queued: Vec::new(),
             returned: vec![entry.clone()],
+            log_failed: false,
         };
         view.apply(status());
         assert_eq!(view.core.prompt.text, "not sent");

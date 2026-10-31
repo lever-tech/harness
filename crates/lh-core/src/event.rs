@@ -198,6 +198,9 @@ pub enum AuthorityEvent {
         warnings: Vec<authority::Notice>,
         queued: Vec<authority::Receipt>,
         returned: Vec<authority::Returned>,
+        /// The session's log is faulted until a run reopens it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        log_failed: bool,
     },
     /// One ephemeral line, which no file holds and a reset clears.
     Notice(authority::Notice),
@@ -328,6 +331,7 @@ mod authority_events {
                 text: "unsent".into(),
                 sequence: 5,
             }],
+            log_failed: true,
         }
     }
 

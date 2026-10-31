@@ -309,8 +309,7 @@ impl Directory {
         remove().map_err(|error| self.named(name, error))
     }
     pub fn sync(&self) -> Result<()> {
-        let synced = self.file.sync_all();
-        synced.map_err(|error| Error::from(error).path(&self.path))
+        sync_entries(&self.file).map_err(|error| Error::from(error).path(&self.path))
     }
     /// The names this directory holds, one component each. A name that is not
     /// UTF-8 is left out: this program writes no such name.
@@ -324,6 +323,22 @@ impl Directory {
         }
         Ok(names)
     }
+}
+/// Makes the entries of an open directory durable. A directory needs the
+/// kernel's `fsync`, not the drive-cache flush (`F_FULLFSYNC` on macOS) that
+/// `sync_all` asks for and that queues behind every writer on the device.
+fn sync_entries(dir: &File) -> std::io::Result<()> {
+    // SAFETY: a held descriptor; fsync reads no memory of ours.
+    if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+/// Makes the entries of the directory at `path` durable; it may be any
+/// directory the user names, private or not.
+pub fn sync_directory(path: &Path) -> Result<()> {
+    (File::open(path).and_then(|dir| sync_entries(&dir)))
+        .map_err(|error| Error::from(error).path(path))
 }
 fn name_c(name: &str) -> Result<CString> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {

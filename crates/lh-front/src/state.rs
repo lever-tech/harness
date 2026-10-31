@@ -265,6 +265,9 @@ pub struct Core {
     pub warm_requests: usize,
     /// The authority's current refresh policy decision.
     pub warming: warming::Status,
+    /// The session's log is faulted: the status line says
+    /// `log failed · reopen` until a run reopens it.
+    pub log_failed: bool,
     /// What the session's children spent, and theirs, as last read.
     pub children: UsageTotal,
     /// Live/idle descendants of the selected session, not historical parents.
@@ -644,6 +647,8 @@ pub struct Call {
     pub tool: &'static str,
     /// When it was asked for, on the session's clock.
     pub since: Moment,
+    /// The policy rule that asked or denied, as the record says it.
+    pub why: Option<String>,
 }
 
 /// One child agent of the session, as the strip above the prompt shows it:
@@ -1866,6 +1871,7 @@ impl Core {
                         view: false,
                         tool: "shell",
                         since: now,
+                        why: None,
                     };
                     match call.tool(true, true, true) {
                         Ok(Tool::Shell(a)) => {
@@ -1901,6 +1907,7 @@ impl Core {
                     view: false,
                     tool: "shell",
                     since: now,
+                    why: None,
                 });
                 self.result(&call, message);
             }
@@ -1937,6 +1944,9 @@ impl Core {
                 .iter()
                 .map(|file| (Style::Secondary, safe(&file.label()))),
         );
+        // The rule that asked or denied.
+        note.extend((call.why.as_deref()).map(|why| (Style::Secondary, safe(why))));
+
         if let Some(why) = result
             .and_then(|r| r.error.as_deref())
             .filter(|_| fine && exited)
@@ -2113,6 +2123,12 @@ impl Core {
                     self.unfollowed();
                 }
             }
+            Record::Policy(policy) if policy.decision != Some(lh_core::policy::Action::Allow) => {
+                let call = (self.calls.iter_mut()).find(|call| call.id == policy.tool_call_id);
+                if let Some(call) = call {
+                    call.why = policy.why;
+                }
+            }
             Record::Edit { .. }
             | Record::Policy(_)
             | Record::Settings(_)
@@ -2241,6 +2257,7 @@ impl Core {
         self.warming = warming::Status::default();
         self.warming_usage = UsageTotal::default();
         self.warm_requests = 0;
+        self.log_failed = false;
         local.selection = None;
         self.update(Event::Reset, now);
         self.activity = None;
@@ -2497,6 +2514,14 @@ impl Core {
             action: None,
             rank: 2,
         }));
+        if self.log_failed {
+            parts.push(Token {
+                text: lh_core::authority::LOG_FAILED.into(),
+                style: Style::Accent,
+                action: None,
+                rank: 1,
+            });
+        }
         if self.meta.http {
             parts.push(Token {
                 text: "HTTP allowed".into(),

@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 /// writer, and the fold over them share one shape.
 pub use lh_core::record::{
     Attempt, Child, Entry, Frame, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record, Settings,
-    Warm,
+    WHY_LIMIT, Warm,
 };
 
 /// The conversation a log holds: its records applied in order.
@@ -339,6 +339,8 @@ impl History {
         if policy
             .rule
             .is_some_and(|rule| !rules.contains(&rule) || policy.decision.is_none())
+            || (policy.why.as_deref())
+                .is_some_and(|why| !text::valid(why, WHY_LIMIT) || policy.decision.is_none())
         {
             return Err(invalid());
         }

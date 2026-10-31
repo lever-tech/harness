@@ -52,16 +52,24 @@ pub struct Launch<'a> {
     pub program: &'a Path,
     pub args: &'a [String],
     pub environment: Vec<(OsString, OsString)>,
+    /// Where it runs: the submitting `lh` process's directory, else lh's.
+    pub directory: Option<&'a Path>,
     pub logs: Option<&'a Directory>,
 }
 /// What a running server was started with: other settings start it again.
-type Settings = (PathBuf, Vec<String>, Vec<(OsString, OsString)>);
+type Settings = (
+    PathBuf,
+    Vec<String>,
+    Vec<(OsString, OsString)>,
+    Option<PathBuf>,
+);
 impl Launch<'_> {
     fn settings(&self) -> Settings {
         (
             self.program.into(),
             self.args.into(),
             self.environment.clone(),
+            self.directory.map(Path::to_path_buf),
         )
     }
 }
@@ -229,6 +237,9 @@ impl Server {
                 None => Stdio::inherit(),
             })
             .process_group(0);
+        if let Some(directory) = launch.directory {
+            command.current_dir(directory);
+        }
         let mut child = command.spawn().map_err(|error| {
             Failure::Failed(format!(
                 "{} did not start: {error}",
@@ -740,6 +751,7 @@ mod tests {
                 program: Path::new(&self.command[0]),
                 args: &self.command[1..],
                 environment: std::env::vars_os().collect(),
+                directory: None,
                 logs: Some(&self.logs),
             }
         }
@@ -1131,6 +1143,31 @@ mod tests {
         started(&[("LH_TEST_ONE", "1")]);
         let vars = started(&[("LH_TEST_TWO", "2")]);
         assert!(vars.contains_key("LH_TEST_TWO") && !vars.contains_key("LH_TEST_ONE"));
+        let methods = fake.methods();
+        assert_eq!(methods.iter().filter(|m| *m == "initialize").count(), 2);
+    }
+
+    #[test]
+    fn a_server_started_in_one_directory_serves_no_other() {
+        let fake = fixture("2025-06-18");
+        let (a, b) = (fake.dir.path().join("a"), fake.dir.path().join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let flag = Flag::new(false);
+        let called = |directory: &Path| {
+            let launch = Launch {
+                directory: Some(directory),
+                ..fake.launch()
+            };
+            let (arguments, until) = (Map::new(), (fake.until(), &flag));
+            (fake.servers)
+                .call("fake", &launch, ("echo", &arguments), until)
+                .unwrap();
+        };
+        // The same directory keeps the server; another starts it again.
+        called(&a);
+        called(&a);
+        called(&b);
         let methods = fake.methods();
         assert_eq!(methods.iter().filter(|m| *m == "initialize").count(), 2);
     }

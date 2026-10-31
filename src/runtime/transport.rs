@@ -1732,7 +1732,8 @@ mod tests {
             let lifecycle = Clock::test(None);
             let reaper = super::super::reaper::Reaper::new(Clock::test(None)).unwrap();
             let registry =
-                Registry::with_reaper(Some(sessions.clone()), model.clone(), true, reaper.clone());
+                Registry::with_reaper(Some(sessions.clone()), model.clone(), true, reaper.clone())
+                    .unwrap();
             let (entered, release) = reaper.pause();
             reaper
                 .try_retire(&Arc::new(crate::mcp::Servers::new(model.clone())))

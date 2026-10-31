@@ -23,6 +23,8 @@ use serde_json::{Map, Value};
 pub const REPLAY_LIMIT: usize = 64;
 /// A failure's facts in one line, cut to this many bytes.
 const DETAIL_LIMIT: usize = 4096;
+/// The most bytes of a policy record's `why`.
+pub const WHY_LIMIT: usize = 8192;
 
 /// How a completed invocation ended, as recorded in the session log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -121,6 +123,10 @@ pub struct PolicyRecord {
     /// The number from 1 of the policy rule that decided, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<u32>,
+    /// Which rule decided and how, as `policy::describe` says it, with a
+    /// program's reason for an ask; none when no rule was consulted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     pub approval: Option<Approval>,
 }
 /// What an `mcp` call asks of which server: a list without a tool, a
@@ -239,13 +245,10 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 impl Attempt {
-    /// Validate canonical attempt metadata, as session readers and writers do.
+    /// Validate canonical attempt metadata, as session readers and writers
+    /// do. A failed attempt may carry usage: a reply decoded whole and then
+    /// refused, or cancelled late, was still billed.
     pub fn valid(&self) -> bool {
-        self.metadata_valid()
-            && (self.error.is_none() || (self.usage.is_none() && self.timings.is_none()))
-    }
-    /// Checks shared exchange facts without assuming an answer was usable.
-    fn metadata_valid(&self) -> bool {
         let span = |span: Option<[u64; 2]>| span.is_none_or(|[first, last]| first <= last);
         let server = |rate: Option<Rate>| rate.is_none_or(|rate| !rate.measured);
         let timings = self
@@ -291,10 +294,11 @@ impl Attempt {
         let [answer, _] = self.answer_ms?;
         answer.checked_sub(output).filter(|ms| *ms >= 1_000)
     }
-    /// What it adds to `total`: a reply's tokens and speed; or, for one that
-    /// failed after output began, tokens spent but never counted.
+    /// What it adds to `total`: the tokens and speed of a reply, or of one
+    /// that failed after its usage arrived; or, for one that failed after
+    /// output began without it, tokens spent but never counted.
     pub fn count(&self, total: &mut UsageTotal) {
-        if self.error.is_none() {
+        if self.error.is_none() || self.usage.is_some() {
             total.add(self.usage, self.cost_usd_estimate);
             total.timed(self.speed());
         } else if self.output_ms.is_some() {
@@ -316,7 +320,7 @@ pub struct Warm {
 impl Warm {
     /// An unusable answer can still have trustworthy provider metering.
     pub fn valid(&self) -> bool {
-        self.exchange.metadata_valid()
+        self.exchange.valid()
     }
     /// Count the exchange even when its discarded answer was empty, capped,
     /// or failed. Missing metering remains unknown, never a free refresh.
@@ -406,10 +410,15 @@ mod warming_tests {
     }
 
     #[test]
-    fn failed_warming_keeps_metering_without_relaxing_inference_attempts() {
+    fn failed_exchanges_keep_their_metering() {
         let mut warm = warm();
         assert!(warm.valid());
-        assert!(!warm.exchange.valid());
+        // A model attempt that failed after its usage arrived keeps it too.
+        assert!(warm.exchange.valid());
+        let mut attempt = UsageTotal::default();
+        warm.exchange.count(&mut attempt);
+        assert_eq!((attempt.prompt, attempt.completion), (100, 1));
+        assert_eq!(attempt.cost_usd, 0.25);
         let mut total = UsageTotal::default();
         warm.count(&mut total);
         assert_eq!((total.prompt, total.completion), (100, 1));

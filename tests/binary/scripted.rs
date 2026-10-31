@@ -21,8 +21,19 @@ struct Script {
 }
 impl Script {
     fn start(root: &Path, session: &Path, prompt: &str, name: &str, tag: &str) -> Self {
+        Self::start_in(root, root, session, (prompt, name), tag)
+    }
+    /// `start`, with `lh run` started in `dir`.
+    fn start_in(
+        root: &Path,
+        dir: &Path,
+        session: &Path,
+        (prompt, name): (&str, &str),
+        tag: &str,
+    ) -> Self {
         let stderr = root.join(format!("{tag}.stderr"));
         let mut child = crate::lh(root)
+            .current_dir(dir)
             .args(["run", "--json", "--session"])
             .arg(session)
             .args(["--prompt", prompt, "--name", name])
@@ -143,6 +154,51 @@ fn idle(root: &Path) {
     assert!(
         lh_testkit::until(|| lh_testkit::runtime_socket(root).is_none()),
         "scripted root retained an idle runtime"
+    );
+}
+
+#[test]
+fn a_scripted_run_from_another_directory_runs_its_commands_there() {
+    let tmp = lh_testkit::tempdir();
+    let root = tmp.path();
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let provider = shared::Provider::start(vec![chat(Some("pwd"), ""), chat(None, "printed")]);
+    configure(root, &provider.url());
+    let session = root.join("state/lh/sessions/directories");
+    // The view in the root starts the authority every later `lh` shares.
+    let mut terminal = Pty::start(root, &["--session", session.to_str().unwrap()]);
+    terminal.until(&ready());
+    let mut script = Script::start_in(
+        root,
+        &elsewhere,
+        &session,
+        ("print it", "elsewhere"),
+        "elsewhere",
+    );
+    provider.arrived(0, &mut [&mut terminal]);
+    provider.reply();
+    provider.arrived(1, &mut [&mut terminal]);
+    provider.reply();
+    assert_eq!(script.wait(&mut [&mut terminal]).code(), Some(0));
+    terminal.quit();
+    drop(terminal);
+    idle(root);
+    let requests = provider.finish();
+    let body = lh_testkit::body(&requests[1]);
+    let result = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let here = fs::canonicalize(&elsewhere).unwrap();
+    assert!(
+        result.lines().any(|line| line == here.to_str().unwrap()),
+        "{result:?} is not {here:?}"
     );
 }
 

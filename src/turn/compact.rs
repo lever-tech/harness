@@ -188,6 +188,7 @@ mod tests {
             Ok(())
         };
         let mut sink = Sink {
+            faulted: false,
             warming: None,
             origin: None,
             spawn: host.spawn(),
@@ -261,6 +262,7 @@ mod tests {
             }
         };
         let mut sink = Sink {
+            faulted: false,
             warming: None,
             origin: None,
             spawn: host.spawn(),

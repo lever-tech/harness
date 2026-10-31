@@ -8,8 +8,8 @@
   action changes it, never a profile or config edit: `/environment` for one
   session, `/profile` for the profile's. A launcher is a program and its
   arguments, with the command appended last, and lh learns no directory syntax:
-  a place is a word in the launcher, and a profile is a place. lh spawns with no
-  working directory, so a command inherits lh's own.
+  a place is a word in the launcher, and a profile is a place. A command runs
+  in the directory of the `lh` process that submitted it.
 - One workflow over overlapping options. Minimal API; no implicit state
   beyond the shared runtime and documented config/session state.
 - User-facing times are in seconds. A setting nobody tunes is a constant.

@@ -954,16 +954,18 @@ exit 0
                 "policy":{"shell":{"(?s).*":["./judge"]}}}),
         )
     };
-    let turn = |session| {
+    // `--json` last: text mode leaves it off.
+    let turn = |session, json: bool| {
+        let args = turn("config", session, "fixture");
         lh_testkit::output(
             lh(tmp.path())
                 .env("FIXTURE_API_KEY", "synthetic-named")
                 .env("KEY_HOLDER", "synthetic-held")
-                .args(turn("config", session, "fixture")),
+                .args(&args[..args.len() - usize::from(!json)]),
         )
     };
     setup(&peer.url);
-    let output = turn("./session");
+    let output = turn("./session", true);
     lh_testkit::succeeded(&output);
     let requests = peer.finish();
     assert!(tool_result(&requests[1], "one").starts_with("exit 0\n"));
@@ -988,10 +990,23 @@ exit 0
         "touch ran"
     )]))))]);
     setup(&peer.url);
-    let output = turn("./again");
+    // Text mode, as a script runs it: what the caller must act on is stderr.
+    let output = turn("./again", false);
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     peer.finish();
     assert!(!tmp.path().join("ran").exists());
+    // stderr names the rule that asked, as `lh policy check` does.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let asked: Vec<Value> = (stderr.lines())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "policy")
+        .collect();
+    assert_eq!(asked.len(), 1, "{stderr}");
+    let why = asked[0]["why"].as_str().unwrap();
+    assert!(
+        why.starts_with(r#"shell rule 1 "(?s).*": program"#),
+        "{why}"
+    );
     let last = (lh_testkit::records(&tmp.path().join("again/conversation.jsonl")))
         .into_iter()
         .filter(|record| record["type"] == "policy")
@@ -2525,11 +2540,18 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
                 "sh -c 'printf x >> counter'"
             )])))),
             response(&chat(None)),
-            response(&chat(Some(json!([call(
-                0,
-                if collision { "new" } else { "old" },
-                "sh -c 'printf x >> counter'"
-            )])))),
+            // Billed, then refused: the attempt keeps what it cost.
+            response(
+                &(events(&[
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[call(
+                        0,
+                        if collision { "new" } else { "old" },
+                        "sh -c 'printf x >> counter'"
+                    )]},"finish_reason":"tool_calls"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,
+                        "total_tokens":12}}),
+                ]) + "data: [DONE]\n\n"),
+            ),
         ]);
         configure(
             tmp.path(),
@@ -2554,6 +2576,11 @@ fn duplicate_call_ids_and_artifact_collisions_never_repeat_or_overwrite() {
         assert_eq!(fs::read(tmp.path().join("counter")).unwrap(), b"x");
         if collision {
             assert_eq!(fs::read_to_string(next).unwrap(), "do not overwrite");
+        } else {
+            let log = records(&tmp.path().join("session/conversation.jsonl"));
+            let attempt = log.iter().rfind(|r| r["type"] == "attempt").unwrap();
+            assert_eq!(attempt["error"], "DuplicateToolCall");
+            assert_eq!(attempt["usage"]["prompt_tokens"], 10);
         }
         peer.finish();
     }

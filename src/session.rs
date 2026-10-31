@@ -104,9 +104,15 @@ impl Session {
             Err(error) => return Err(error),
         };
         let session = Self::lock(dir, created)?;
-        // Under the lock, no turn is writing: the live files left here are
-        // ones no reader will see finish.
-        live::sweep(&session.dir);
+        // A new session's log, its directory and the parent's entry for it
+        // reach the disk before any record names it.
+        if created {
+            session.dir.sync()?;
+            file::sync_directory(match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            })?;
+        }
         // A crash between making the log and writing its first line leaves
         // it empty: under the lock, that is still a new session.
         let empty = session.log.metadata()?.len() == 0;
@@ -147,6 +153,10 @@ impl Session {
         (self.history, self.bytes, self.records) = (scan.history, scan.bytes, scan.records);
         // The exclusive lock covers both scanning and appending.
         self.log.seek(SeekFrom::Start(self.bytes as u64))?;
+        // Only a log this build reads is one whose directory it tidies. Under
+        // the lock, no turn is writing: the live files left here are ones no
+        // reader will see finish.
+        live::sweep(&self.dir);
         Ok(())
     }
     /// The length of the log as loaded and written so far.
@@ -220,8 +230,28 @@ impl Session {
         self.write(line)?;
         // Idle refresh billing has no later Done to make it durable.
         // Both reach the disk before anyone acts on their publication.
-        if warm || done {
-            self.log.sync_data()?;
+        match (warm, done) {
+            (true, _) => self.sync("warm"),
+            (_, true) => self.sync("done"),
+            _ => Ok(()),
+        }
+    }
+    /// Makes the decisions appended so far durable: a call's policy record
+    /// reaches the disk before the call has any effect.
+    pub fn sync_decisions(&mut self) -> Result<()> {
+        self.sync("policy")
+    }
+    /// A failed sync faults the log as a failed write does: what it holds
+    /// past the last sync may be lost, so the session takes no more.
+    fn sync(&mut self, _kind: &'static str) -> Result<()> {
+        #[cfg(test)]
+        if fault::take(self.dir.path(), _kind) {
+            self.failed = true;
+            return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+        }
+        if let Err(error) = self.log.sync_data() {
+            self.failed = true;
+            return Err(error.into());
         }
         Ok(())
     }
@@ -273,6 +303,40 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         file::unlock(&self.log);
+    }
+}
+
+/// Planted sync failures, for tests that drive a session through a turn or
+/// the runtime: the next sync of that kind in that session directory fails.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+    static PLANTED: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+    /// A directory not made yet is named through its parent's real path.
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path)
+            .or_else(|_| {
+                let parent = std::fs::canonicalize(path.parent().unwrap_or(path))?;
+                Ok::<_, std::io::Error>(parent.join(path.file_name().unwrap_or_default()))
+            })
+            .unwrap_or_else(|_| path.to_owned())
+    }
+    /// The next `kind` sync (`done`, `warm` or `policy`) under `dir` fails.
+    pub(crate) fn plant(dir: &Path, kind: &'static str) {
+        let mut planted = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
+        planted.push((canonical(dir), kind));
+    }
+    pub(super) fn take(dir: &Path, kind: &str) -> bool {
+        let mut planted = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
+        if planted.is_empty() {
+            return false;
+        }
+        let dir = canonical(dir);
+        let found = planted.iter().position(|(at, k)| *at == dir && *k == kind);
+        found.map(|at| planted.remove(at)).is_some()
     }
 }
 
@@ -427,13 +491,25 @@ pub fn fresh(sessions: &Path) -> Result<PathBuf> {
 pub const REMOVED: &str = ".removed";
 
 /// Mark `path` removed, and its children with it: nothing is deleted, so a
-/// session's files stay readable by their id.
+/// session's files stay readable by their id. A log this build does not read
+/// is refused before anything is written.
 pub fn removed_by(path: &Path) -> Result<()> {
+    recognized(path)?;
     std::fs::write(path.join(REMOVED), "").map_err(|error| Error::from(error).path(path))?;
     for (_, child) in children(path) {
-        removed_by(&child)?;
+        // A child whose log this build cannot read keeps its directory as is.
+        if recognized(&child).is_ok() {
+            removed_by(&child)?;
+        }
     }
     Ok(())
+}
+/// A session directory this build may mark: its log reads, or it has none.
+fn recognized(path: &Path) -> Result<()> {
+    match recorded(path) {
+        Err(error) if error.name() == "FileNotFound" => Ok(()),
+        result => result.map(drop),
+    }
 }
 
 /// Whether `path` is marked removed.
@@ -1193,6 +1269,38 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_says_which_rule_decided_in_bounded_text() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        let mut session = start(&path);
+        text(&mut session, Role::User, "one");
+        called(&mut session, "call");
+        let policy = |why: Value, decision: Value| {
+            json!({"type":"policy","tool_call_id":"call","command":"printf unsafe >> counter",
+                "decision":decision,"why":why,"approval":null})
+        };
+        let long = "x".repeat(lh_core::record::WHY_LIMIT + 1);
+        for (why, decision) in [
+            ("", "deny"),
+            (long.as_str(), "deny"),
+            ("shell rule 1: deny", ""),
+        ] {
+            let decision = if decision.is_empty() {
+                Value::Null
+            } else {
+                json!(decision)
+            };
+            let refused = policy(json!(why), decision);
+            let taken = serde_json::from_value(refused).is_ok_and(|r| session.append(r).is_ok());
+            assert!(!taken, "{why:?}");
+        }
+        assert!(write(
+            &mut session,
+            policy(json!("shell rule 1 \"printf.*\": deny"), json!("deny"))
+        ));
+    }
+
+    #[test]
     fn an_mcp_policy_names_the_server_tool_and_arguments() {
         let mcp = json!({"server":"fake","tool":"echo","arguments":{"text":"hi"}});
         let command = json!("printf unsafe >> counter");
@@ -1455,6 +1563,70 @@ mod tests {
             let expected = Fact::Detail("expected", VERSION.to_string());
             assert_eq!(error.facts(), [found, expected]);
         }
+    }
+
+    /// Every file under `path`, with its bytes.
+    fn tree(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(path).unwrap().flatten() {
+            let entry = entry.path();
+            match entry.is_dir() {
+                true => files.extend(tree(&entry)),
+                false => files.push((entry.clone(), fs::read(&entry).unwrap())),
+            }
+        }
+        files.sort();
+        files
+    }
+    /// A live file whose turn never closed it.
+    fn dead(path: &Path) -> String {
+        let live = Live::create(&Directory::open(path).unwrap(), "c3", 9).unwrap();
+        live.name().to_owned()
+    }
+
+    #[test]
+    fn a_log_this_build_does_not_read_changes_no_byte_file_or_marker() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        drop(start(&path));
+        Directory::create(&path.join("agents")).unwrap();
+        let child = path.join("agents/w");
+        drop(start(&child));
+        dead(&child);
+        let mut old = serde_json::to_value(header()).unwrap();
+        old["type"] = "session".into();
+        for version in [12, VERSION + 1] {
+            old["version"] = version.into();
+            fs::write(child.join(LOG), format!("{old}\n")).unwrap();
+            let before = tree(&child);
+            assert_eq!(load_error(&child).name(), "UnsupportedVersion");
+            let mut existing = Session::existing(&child).unwrap();
+            assert_eq!(
+                existing.load(&flag()).unwrap_err().name(),
+                "UnsupportedVersion"
+            );
+            drop(existing);
+            checked(&child);
+            assert_eq!(removed_by(&child).unwrap_err().name(), "UnsupportedVersion");
+            assert_eq!(tree(&child), before, "version {version}");
+        }
+        // Removing the parent this build reads leaves that child as it is.
+        let before = tree(&child);
+        removed_by(&path).unwrap();
+        assert!(path.join(REMOVED).exists());
+        assert_eq!(tree(&child), before);
+    }
+
+    #[test]
+    fn loading_an_existing_session_sweeps_the_live_files_of_dead_turns() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("session");
+        drop(start(&path));
+        let name = dead(&path);
+        let mut session = Session::existing(&path).unwrap();
+        assert!(path.join(&name).exists(), "opening alone tidies nothing");
+        session.load(&flag()).unwrap();
+        assert!(!path.join(&name).exists());
     }
 
     #[test]
@@ -1947,12 +2119,10 @@ mod tests {
         assert!(session.append(attempt(None, Some(usage))).is_err());
         assert!(session.append(completed()).is_err());
         session.append(started()).unwrap();
-        // A failed attempt counts no tokens.
-        assert!(
-            session
-                .append(attempt(Some("Broken"), Some(usage)))
-                .is_err()
-        );
+        // A failed attempt keeps the usage that arrived before it failed.
+        session
+            .append(attempt(Some("Cancelled"), Some(usage)))
+            .unwrap();
         session.append(attempt(None, Some(usage))).unwrap();
         session.append(completed()).unwrap();
         assert!(session.append(completed()).is_err());
@@ -1967,12 +2137,12 @@ mod tests {
         assert_eq!(history.settings.as_ref(), Some(&fixture));
         // The usage folds as it did live: tokens, cost, and the speed.
         let usage = &history.usage;
-        assert_eq!((usage.prompt, usage.completion), (10, 21));
+        assert_eq!((usage.prompt, usage.completion), (20, 42));
         assert!(
             !usage.complete,
             "a failure after output leaves counts unknown"
         );
-        assert_eq!(usage.decode.tokens, 20);
+        assert_eq!(usage.decode.tokens, 40);
         session.append(started()).unwrap();
         session.append(done(Err(Error::new("Cancelled")))).unwrap();
         assert!(!session.history.open);

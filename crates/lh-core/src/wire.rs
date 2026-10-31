@@ -285,8 +285,9 @@ impl From<&Message> for RecordedMessage {
 }
 
 /// A policy decision as the wire carries it: the call it decided, what the
-/// call asked (bounded as the record bounds it), and the answer. The rule that
-/// decided and the profile of a child it names stay in the log.
+/// call asked (bounded as the record bounds it), which rule decided, and the
+/// answer. The rule's number and the profile of a child it names stay in the
+/// log.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedPolicy {
@@ -298,6 +299,8 @@ pub struct RecordedPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRecord>,
     pub decision: Option<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     pub approval: Option<Approval>,
 }
 impl From<&PolicyRecord> for RecordedPolicy {
@@ -307,6 +310,7 @@ impl From<&PolicyRecord> for RecordedPolicy {
             command: policy.command.clone(),
             mcp: policy.mcp.clone(),
             decision: policy.decision,
+            why: policy.why.clone(),
             approval: policy.approval,
         }
     }
@@ -741,6 +745,7 @@ mod recorded_tests {
                 agent: None,
                 decision: Some(Action::Allow),
                 rule: Some(1),
+                why: None,
                 approval: None,
             }),
             Record::Edit {
@@ -937,6 +942,7 @@ mod recorded_tests {
             agent: Some("kid".into()),
             decision: Some(Action::Ask),
             rule: Some(7),
+            why: None,
             approval: Some(Approval::AllowOnce),
         };
         assert_eq!(
@@ -1132,6 +1138,7 @@ mod recorded_tests {
                     agent: None,
                     decision: None,
                     rule: None,
+                    why: None,
                     approval: None,
                 })),
                 "policy",

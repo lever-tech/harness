@@ -15,6 +15,7 @@ use lh_core::conversation::{
     AgentAction, AgentArguments, CAPTURE_FAILED, Call, Message, OUTPUT_LIMIT, SERVER_FAILED, Skip,
     Status, Tool, ToolResult,
 };
+use lh_core::{record::WHY_LIMIT, text};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -175,6 +176,7 @@ impl Turn<'_, '_> {
             rule,
             approval,
             why,
+            reason,
             mut stop,
         } = match live {
             true => self.decide(request),
@@ -200,6 +202,7 @@ impl Turn<'_, '_> {
             agent,
             decision,
             rule,
+            why,
             approval,
         });
         // Persist the exact per-call decision before any process can start.
@@ -211,12 +214,18 @@ impl Turn<'_, '_> {
                 stop = Some(shown.err().unwrap_or(Error::new("ApprovalRequired")));
                 skipped(id, Skip::ApprovalRequired, None)
             }
-            Some(reason) => {
+            Some(skip) => {
                 stop = stop.or(shown.err());
                 // A program's reason for a deny goes to the user and the model.
-                skipped(id, reason, why)
+                skipped(id, skip, reason)
             }
             None => {
+                // Every decision before this effect is durable before it runs.
+                if let Err(error) = self.session.sync_decisions() {
+                    self.fault(&error);
+                    return Err(error);
+                }
+
                 let (message, error) = match request {
                     Request::Shell(call) => self.execute(call),
                     Request::Mcp(call) => self.serve(call, checking),
@@ -341,7 +350,8 @@ impl Turn<'_, '_> {
             decision: Some(decision),
             rule,
             approval: None,
-            why: reason.filter(|_| decision == Action::Deny),
+            why: Some(text::prefix(&why, WHY_LIMIT).into()),
+            reason: reason.filter(|_| decision == Action::Deny),
             stop: None,
         };
         let approve = self.sink.approve.as_mut();
@@ -360,7 +370,7 @@ impl Turn<'_, '_> {
             ..decided
         }
     }
-    /// How server `call.server` starts: in lh's own directory, with the
+    /// How server `call.server` starts: in the commands' directory, with the
     /// commands' environment, less lh's own variables, plus the ones it
     /// names.
     fn launch<'c>(&'c self, call: &'c McpCall) -> Launch<'c> {
@@ -368,6 +378,7 @@ impl Turn<'_, '_> {
             program: &call.program,
             args: &call.args,
             environment: scrub(&self.cfg.variables, &call.env, self.key.as_deref()),
+            directory: self.cfg.variables.directory(),
             logs: Some(&self.session.dir),
         }
     }
@@ -493,7 +504,7 @@ impl Turn<'_, '_> {
     fn execute(&mut self, call: &ShellCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let artifact = lh_core::conversation::artifact(self.session.history.tool_index);
-        let variables = &self.variables();
+        let variables = (&self.variables()[..], self.cfg.variables.directory());
         let (dir, flag) = (&self.session.dir, self.flag);
         let clock = self.client.clock();
         let mut stdout = Vec::new();
@@ -592,7 +603,10 @@ struct Decided {
     decision: Option<Action>,
     rule: Option<u32>,
     approval: Option<Approval>,
+    /// Which rule decided, for the record.
     why: Option<String>,
+    /// A program's reason for a deny, for the result.
+    reason: Option<String>,
     stop: Option<Error>,
 }
 /// A call that did not run, for `reason`: what the model reads says why, and
@@ -756,6 +770,7 @@ mod tests {
             let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
             let mut emit = |_| Ok(());
             let mut sink = Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: host.spawn(),
@@ -874,6 +889,7 @@ mod tests {
             let (clock, servers) = (Clock::test(None), Servers::new(Clock::test(None)));
             let host = crate::runtime::Host::new(Some(tmp.path()), clock.clone()).unwrap();
             let sink = &mut Sink {
+                faulted: false,
                 warming: None,
                 origin: None,
                 spawn: host.spawn(),
