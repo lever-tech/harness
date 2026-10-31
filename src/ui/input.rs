@@ -3,6 +3,7 @@
 //! bracketed paste. Other keys decode as `Other`; unknown sequences are
 //! dropped.
 use lh_core::error::{Error, Result};
+use lh_host::clock::Wake;
 use std::time::Duration;
 
 /// A longer paste is dropped whole.
@@ -109,6 +110,14 @@ pub struct Keys {
 impl Keys {
     /// The next input, waiting at most about `wait`.
     pub fn read(&mut self, wait: Duration) -> Result<Option<Input>> {
+        self.next(None, Some(wait))
+    }
+    /// The next input, or `None` once `wake` is poked or `wait` passes
+    /// (never, with no `wait`).
+    pub fn wait(&mut self, wake: &Wake, wait: Option<Duration>) -> Result<Option<Input>> {
+        self.next(Some(wake), wait)
+    }
+    fn next(&mut self, wake: Option<&Wake>, wait: Option<Duration>) -> Result<Option<Input>> {
         loop {
             if let Some(input) = self.decoder.next(false) {
                 if self.resume {
@@ -123,7 +132,14 @@ impl Keys {
                 return Ok(Some(input));
             }
             let waiting = self.decoder.waiting();
-            if !ready(if waiting { SEQUENCE_WAIT } else { wait })? {
+            // The rest of a key sequence is waited for alone: a poke must
+            // not end it early.
+            let ready = match (wake, waiting) {
+                (Some(wake), false) => wake.wait(Some(0), wait),
+                (_, true) => ready(SEQUENCE_WAIT)?,
+                (None, false) => ready(wait.unwrap_or_default())?,
+            };
+            if !ready {
                 return Ok(self.decoder.next(waiting));
             }
             let mut bytes = [0; 4096];

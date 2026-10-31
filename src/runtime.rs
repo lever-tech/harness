@@ -195,12 +195,38 @@ pub const START: lh_host::client::Start = |root, clock| {
 /// Hidden CLI entry, dispatched before the ordinary command grammar.
 pub fn main(root: &Path) -> Result<()> {
     let _signals = lh_host::cancel::Signals::install()?;
+    note_panics(root)?;
     match transport::serve_signalled(root, Clock::from_env(), &lh_host::cancel::CANCELLED) {
         Err(error) if error.name() == Error::RUNTIME_INTERRUPTED => {
             Err(Error::new(Error::CANCELLED))
         }
         result => result,
     }
+}
+
+/// A panic on any of the runtime's threads leaves one line in a private
+/// file beside its socket: where it happened, never what it held.
+fn note_panics(root: &Path) -> Result<()> {
+    let name = lh_host::client::Identity::current()?.panic_name();
+    let root = root.to_owned();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let line = panic_line(std::thread::current().name(), info.location());
+        let _ = note_panic(&root, &name, &line);
+        previous(info);
+    }));
+    Ok(())
+}
+fn panic_line(thread: Option<&str>, location: Option<&std::panic::Location<'_>>) -> String {
+    let place = location.map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));
+    format!("InternalFailure in {}{place}", thread.unwrap_or("unnamed"))
+}
+fn note_panic(root: &Path, name: &str, line: &str) -> Result<()> {
+    lh_host::file::replace(
+        &lh_host::file::Directory::open(root)?,
+        name,
+        line.as_bytes(),
+    )
 }
 
 #[cfg(test)]
@@ -228,6 +254,27 @@ mod tests {
         let mut cfg = Config::load(&config_path, None).unwrap();
         cfg.variables = Arc::new(Variables::new(vec![("SYNTHETIC".into(), "only".into())]));
         cfg
+    }
+    #[test]
+    fn a_runtime_panic_leaves_where_it_happened_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir();
+        let location = std::panic::Location::caller();
+        let line = panic_line(Some("runtime-owner"), Some(location));
+        assert_eq!(
+            line,
+            format!(
+                "InternalFailure in runtime-owner at {}:{}",
+                location.file(),
+                location.line()
+            )
+        );
+        assert_eq!(panic_line(None, None), "InternalFailure in unnamed");
+        note_panic(tmp.path(), "runtime-0123456789ab.panic", &line).unwrap();
+        let path = tmp.path().join("runtime-0123456789ab.panic");
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{line}\n"));
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
     #[test]
     fn private_finished_diagnostic_roundtrips_pretty_fields_raw_first_files_path_and_original_at() {

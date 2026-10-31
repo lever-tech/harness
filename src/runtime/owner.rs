@@ -91,6 +91,11 @@ impl Signal {
     pub fn version(&self) -> u64 {
         *lock(&self.version)
     }
+    /// Every waiter looks at its `stop` again; nothing changed.
+    pub fn nudge(&self) {
+        let _version = lock(&self.version);
+        self.changed.notify_all();
+    }
     /// Pass changes on to `parent` too, or to nobody.
     pub fn follow(&self, parent: Option<&Arc<Signal>>) {
         *lock(&self.parent) = parent.map(Arc::downgrade);
@@ -1570,16 +1575,17 @@ impl Session {
         claim: bool,
         children: &dyn Fn(u64) -> Vec<Question>,
     ) -> Result<(u64, Status)> {
-        let (inputs, ended) = {
+        let inputs = {
             let mut state = lock(&self.state);
             if returned > state.return_sequence || warnings > state.sequence {
                 return Err(Error::new("RuntimeCursor"));
             }
-            let inputs = state.recover(client, returned, claim)?;
-            let ended = state.views.get(client).and_then(|view| view.ended.clone());
-            (inputs, ended)
+            state.recover(client, returned, claim)?
         };
         let (version, mut status) = self.shared(children);
+        // A run's end and its idle state are published together: read after
+        // the shared part, the end is never older than the busy it shows.
+        let ended = (lock(&self.state).views.get(client)).and_then(|view| view.ended.clone());
         status.returned = inputs;
         status.ended = ended;
         status.warnings.retain(|(sequence, _)| *sequence > warnings);

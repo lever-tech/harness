@@ -193,6 +193,10 @@
 - Bound every buffer, request, tool call, retry sequence and transport wait;
   test each limit. Pending approval is a user-input boundary, never permission
   to run a call without an answer.
+- No wakeups without a cause. A loop sleeps on what it serves (a socket, a
+  wake pipe, a runtime watch) until it has input or its next due moment; it
+  never wakes on an interval to look again. A view's watch is answered by a
+  change, by its own wake, or unchanged after `WATCH`.
 - Losing views does not cancel accepted work. Continue until a final answer,
   user-input boundary, terminal failure or explicit cancellation. Do not invent
   whole-task time or attempt caps. A view cancels only what its own runtime

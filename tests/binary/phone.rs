@@ -244,52 +244,9 @@ pub(super) fn stop(root: &Path) {
     }
 }
 pub(super) fn stop_runtime(path: &Path, signal: libc::c_int) {
-    let Ok(stream) = connect(path) else {
-        return;
-    };
-    #[cfg(target_os = "linux")]
-    let pid = {
-        // SAFETY: ucred is a plain C structure and zero is valid storage.
-        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut length = std::mem::size_of_val(&credentials) as libc::socklen_t;
-        // SAFETY: a connected owned socket and correctly sized output storage.
-        let result = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut credentials as *mut libc::ucred).cast(),
-                &mut length,
-            )
-        };
-        if result != 0 || length as usize != std::mem::size_of_val(&credentials) {
-            return;
-        }
-        credentials.pid
-    };
-    #[cfg(target_os = "macos")]
-    let pid = {
-        let mut pid: libc::pid_t = 0;
-        let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
-        // SAFETY: a connected owned socket and correctly sized PID storage.
-        let result = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                (&mut pid as *mut libc::pid_t).cast(),
-                &mut length,
-            )
-        };
-        if result != 0 || length as usize != std::mem::size_of_val(&pid) {
-            return;
-        }
-        pid
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if pid > 1 {
-        // SAFETY: this PID is the peer of our still-open private runtime
-        // socket, not a PID read from an untrusted/stale file.
+    if let Some(pid) = lh_testkit::runtime_pid(path) {
+        // SAFETY: this PID is the peer of a private runtime socket we just
+        // connected to, not a PID read from an untrusted/stale file.
         let _ = unsafe { libc::kill(pid, signal) };
     }
 }

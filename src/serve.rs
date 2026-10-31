@@ -13,7 +13,12 @@ use crate::{
 };
 use lh_core::error::{Error, Result};
 use lh_host::client::{Admit, Client, Stop};
-use lh_host::{cancel, clock::Clock, config::Config, file, session};
+use lh_host::{
+    cancel,
+    clock::{Clock, Wake},
+    config::Config,
+    file, session,
+};
 
 use http::Stream;
 use lh_core::authority::Question;
@@ -34,9 +39,12 @@ use std::{
     collections::BTreeMap,
     io::Write,
     net::SocketAddr,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// The port `serve` listens on without `--port`.
@@ -49,12 +57,6 @@ const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 const NOTE_COUNT: usize = 64;
 /// Warnings one view keeps: the authority's own memory, bounded the same way.
 const WARNING_COUNT: usize = 256;
-/// How long a stream waits before it looks at the session's files again. The
-/// live file has no one to tell a reader that a line was written.
-const STREAM_WAIT: Duration = Duration::from_millis(40);
-/// How many such waits pass with nothing to say before the stream says it is
-/// there, so nothing in between takes it for gone.
-const STREAM_PING: usize = 25;
 /// `/`: the capability hop. It carries only the session id, and the script
 /// moves the fragment capability to the session page, which strips it there.
 const BOOT: &str = r#"<!doctype html>
@@ -397,6 +399,10 @@ impl Serve {
             let Ok(mut state) = view.try_lock() else {
                 continue;
             };
+            // A stream keeps its view current from the runtime's watch.
+            if state.streams > 0 {
+                continue;
+            }
             state.applied();
             state.follow();
             if !state.busy && Arc::strong_count(&view) == 2 {
@@ -704,6 +710,11 @@ impl View {
         if let Some(tail) = &mut self.tail {
             tail.wrote(range);
         }
+        // The runtime did not make this change: every view of the session
+        // is told.
+        if let Some(client) = &self.client {
+            let _ = client.wake();
+        }
     }
     /// Take the settings another view of the session recorded. A client
     /// reads the records themselves; what no file says is here.
@@ -871,13 +882,18 @@ impl View {
         self.busy = true;
         Ok(())
     }
-    /// Poll the common authority without retaining an execution owner. Its
+    /// Ask the common authority without retaining an execution owner. Its
     /// callbacks never wait on HTTP clients; SSE keeps this view's replay.
     fn applied(&mut self) {
         let Some(client) = self.client.as_ref() else {
             return;
         };
-        let status = match client.status(self.streams > 0) {
+        let status = client.status(self.streams > 0);
+        self.apply(status);
+    }
+    /// Take what the authority answered, or that it went away.
+    fn apply(&mut self, status: Result<lh_host::client::Status>) {
+        let status = match status {
             Ok(status) => status,
             Err(_) => {
                 self.note("RuntimeDisconnected; accepted work may still be running");
@@ -1513,19 +1529,25 @@ fn route(
                 let asked: Asked = body(&request)?;
                 let command = asked.command(&server.cfg.ui.commands)?;
                 let view = server.view(id)?;
-                prompt(server, &view, asked, command, &mut stream)
+                let answered = prompt(server, &view, asked, command, &mut stream);
+                woken(&view);
+                answered
             }
             ("POST", "answer") => {
                 let answer: Answer = body(&request)?;
                 answer.validate()?;
                 let view = server.view(id)?;
-                answer_request(&view, answer, &mut stream)
+                let answered = answer_request(&view, answer, &mut stream);
+                woken(&view);
+                answered
             }
             ("POST", "cancel") => {
                 let target: Target = body(&request)?;
                 target.validate()?;
                 let view = server.view(id)?;
-                cancel(&view, target, &mut stream)
+                let answered = cancel(&view, target, &mut stream);
+                woken(&view);
+                answered
             }
             (_, "" | "app.html" | "view" | "sessions") if method != "GET" => {
                 Err(Error::new("MethodNotAllowed"))
@@ -2423,47 +2445,151 @@ fn watch(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream)
             .header("last-event-id")
             .or_else(|| request.query("from")),
     )?);
+    // While the stream is open the view keeps its attachment: the listener
+    // detaches only views nothing holds.
     let _pinned = Pinned::hold(serve);
-    http::view_events(stream)?;
-    // A stream waits on real time, not on the session's clock: nothing tells
-    // it that a line was written.
-    let polling = Clock::default();
-    let mut idle = 0;
+    // A browser sends nothing more on its stream, so input there means it
+    // went away: that closes the watch this stream waits on, its own.
+    let watcher = Watcher::default();
+    let done = Wake::new()?;
+    let fd = stream.as_raw_fd();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !watcher.ended.load(Ordering::Acquire) {
+                if done.wait(Some(fd), None) {
+                    watcher.end();
+                }
+            }
+        });
+        let streamed = stream_view(serve, &watcher, &mut reading, stream);
+        watcher.end();
+        done.poke();
+        streamed
+    })
+}
+/// The watch one stream waits on, and whether the stream has ended.
+#[derive(Default)]
+struct Watcher {
+    client: Mutex<Option<Client>>,
+    ended: AtomicBool,
+}
+impl Watcher {
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        if let Some(client) = &*self.client.lock().unwrap_or_else(|e| e.into_inner()) {
+            client.close_watch();
+        }
+    }
+    /// The watch for the view's `client`: the same one while the view keeps
+    /// it, a new one when it changed, none once the stream ended.
+    fn follow(&self, client: &Client) -> Option<(Client, bool)> {
+        let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = !slot.as_ref().is_some_and(|watching| watching.same(client));
+        if fresh {
+            if let Some(old) = slot.take() {
+                old.close_watch();
+            }
+            *slot = Some(client.watcher());
+        }
+        let watching = slot.clone()?;
+        drop(slot);
+        (!self.ended.load(Ordering::Acquire)).then_some((watching, fresh))
+    }
+}
+/// What one stream reads, written as the session changes, until it closes.
+fn stream_view(
+    serve: &Arc<Mutex<View>>,
+    watcher: &Watcher,
+    reading: &mut Reading,
+    stream: &mut Stream,
+) -> Result<()> {
+    // The session's version this stream has read through, on the view it
+    // read it from.
+    let mut since = 0;
+    let mut open = false;
     while cancel::check(&cancel::CANCELLED).is_ok() {
         // A client that went away holds no connection and has seen nothing
         // of what comes next.
-        if http::gone(stream) {
+        if watcher.ended.load(Ordering::Acquire) || http::gone(stream) {
             break;
         }
-        let frames = {
+        let client = {
             let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
             view.connected()?;
-            view.frames(&mut reading)?
+            (view.client.clone()).ok_or(Error::new(Error::RUNTIME_DISCONNECTED))?
         };
-        if frames.is_empty() {
-            // Nothing to say, and nothing said for a while: the client must
-            // know lh is there.
-            idle += 1;
-            if idle >= STREAM_PING {
-                idle = 0;
-                stream.write_all(b": ping\n\n")?;
-            }
-            if polling.sleep(&cancel::CANCELLED, STREAM_WAIT).is_err() {
+        let Some((client, fresh)) = watcher.follow(&client) else {
+            break;
+        };
+        // A new watch joins, and is answered at once, before the client
+        // hears the stream is open: what it does next reaches this watch.
+        if fresh {
+            since = 0;
+            let answer = client.watch(since, true);
+            if watcher.ended.load(Ordering::Acquire) {
                 break;
             }
-            continue;
+            take(serve, answer, &mut since);
         }
-        idle = 0;
-        for frame in frames {
-            stream.write_all(&frame)?;
+        if !std::mem::replace(&mut open, true) {
+            http::view_events(stream)?;
         }
-        // Written, so a client that reads its stream has read the log that
-        // far, and the inputs it was sent are delivered; one that never
-        // reads it has done neither.
-        stream.flush()?;
-        reading.written();
+        let frames = (serve.lock().unwrap_or_else(|e| e.into_inner())).frames(reading)?;
+        if !frames.is_empty() {
+            for frame in frames {
+                stream.write_all(&frame)?;
+            }
+            // Written, so a client that reads its stream has read the log
+            // that far, and the inputs it was sent are delivered; one that
+            // never reads it has done neither.
+            stream.flush()?;
+            reading.written();
+        }
+        // Wait, outside the view's lock, until the session changes or a
+        // request of this server wakes the watch.
+        let answer = client.watch(since, true);
+        if watcher.ended.load(Ordering::Acquire) {
+            break;
+        }
+        if take(serve, answer, &mut since) {
+            // Nothing new for a while: the client must know lh is there.
+            stream.write_all(b": ping\n\n")?;
+        }
     }
     Ok(())
+}
+/// Apply a watch's answer to the view; true when nothing changed since the
+/// version the stream had read.
+fn take(
+    serve: &Arc<Mutex<View>>,
+    answer: Result<(u64, lh_host::client::Status)>,
+    since: &mut u64,
+) -> bool {
+    let mut view = serve.lock().unwrap_or_else(|e| e.into_inner());
+    match answer {
+        Ok((version, status)) => {
+            let unchanged = version == *since;
+            *since = version;
+            view.apply(Ok(status));
+            view.follow();
+            unchanged
+        }
+        Err(error) => {
+            *since = 0;
+            view.apply(Err(error));
+            false
+        }
+    }
+}
+/// A request changed what this server holds: a stream that waits on the
+/// runtime reads it now.
+fn woken(view: &Arc<Mutex<View>>) {
+    let view = view.lock().unwrap_or_else(|e| e.into_inner());
+    if view.streams > 0
+        && let Some(client) = &view.client
+    {
+        let _ = client.wake();
+    }
 }
 
 /// `GET /commands`: the `/` grammar, for the client's palette.
@@ -4393,9 +4519,17 @@ mod tests {
         loop {
             let update = terminal.poll().unwrap();
             let settings = session::list::recorded(&path).unwrap().1.unwrap();
+            // The settings and the frame they start are two appends: the
+            // frame may land just after.
+            let framed = records(&path.join("conversation.jsonl"))
+                .iter()
+                .rev()
+                .find(|record| record["type"] == "frame")
+                .is_some_and(|frame| frame["effort"] == "low");
             if update.busy.is_none()
                 && settings.name.as_deref() == Some("survives the HTTP adapter")
                 && settings.effort == Some(Effort::Low)
+                && framed
             {
                 break;
             }
@@ -4405,14 +4539,6 @@ mod tests {
             );
             thread::yield_now();
         }
-        let log = records(&path.join("conversation.jsonl"));
-        assert_eq!(
-            log.iter()
-                .rev()
-                .find(|record| record["type"] == "frame")
-                .unwrap()["effort"],
-            "low"
-        );
         assert!(!tmp.path().join("never").exists());
         assert_eq!(peer.finish().len(), 2);
     }
@@ -5596,6 +5722,7 @@ mod tests {
             |events| {
                 events.iter().any(|event| event["type"] == "done")
                     && events.iter().any(|event| event["type"] == "resolved")
+                    && idle(events).is_some()
             },
         );
         assert!(
@@ -5988,9 +6115,19 @@ mod tests {
     }
     /// Whether the stream saw a turn end and the authority run nothing after.
     fn ended(events: &[Value]) -> bool {
-        events.iter().any(|event| event["type"] == "done")
-            && (events.last())
-                .is_some_and(|event| event["type"] == "control" && event["run"].is_null())
+        events.iter().any(|event| event["type"] == "done") && idle(events).is_some()
+    }
+    /// The last target the stream named, when it names no run and no status
+    /// after it says one runs: the frame a change comes in may end with
+    /// either.
+    fn idle(events: &[Value]) -> Option<&Value> {
+        let at = events
+            .iter()
+            .rposition(|event| event["type"] == "control")?;
+        let control = &events[at];
+        let quiet = (events[at + 1..].iter())
+            .all(|event| event["type"] != "status" || event["busy"] == false);
+        (control["run"].is_null() && quiet).then_some(control)
     }
     /// How many events of `kind` the stream sent.
     /// The authority's events in the vocabulary the older serve tests use.
@@ -6076,6 +6213,8 @@ mod tests {
             || {
                 view.append(said("from the terminal")).unwrap();
                 view.append(named("shared")).unwrap();
+                // A view that writes the log itself tells the runtime.
+                server.other_view().wake().unwrap();
             },
             |_| {},
             |events| {
@@ -6273,8 +6412,7 @@ mod tests {
                     && event["message"]["role"] == "user" && event["message"]["content"] == "again");
                 targeted.zip(prompt).is_some_and(|(targeted, prompt)| targeted < prompt
                     && live[prompt + 1..].iter().any(|event| event["type"] == "done")
-                    && live.last().is_some_and(|event| event["type"] == "control"
-                        && event["incarnation"] == accepted["incarnation"] && event["run"].is_null()))
+                    && idle(live).is_some_and(|control| control["incarnation"] == accepted["incarnation"]))
             },
         );
         assert_eq!(count(&second, "reset"), 0, "{second:?}");

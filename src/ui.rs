@@ -23,7 +23,7 @@ use lh_core::{
 use lh_host::{
     cancel,
     client::Stop,
-    clock::Clock,
+    clock::{Clock, Wake},
     config::{Config, Paths},
     error::PathLabel,
     executor,
@@ -50,8 +50,8 @@ use state::{Action, Host, Meta, State};
 use std::{
     io::{self},
     path::{Path, PathBuf},
-    sync::mpsc::TryRecvError,
-    time::Duration,
+    sync::{Arc, mpsc::TryRecvError},
+    time::{Duration, Instant},
 };
 use terminal::{Temp, Terminal, program, restore};
 use worker::{Message, Worker};
@@ -64,6 +64,11 @@ static PANICKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 const SESSION_LIMIT: usize = 64;
 /// The log bytes one read back covers.
 const BACKFILL: u64 = 2 * 1024 * 1024;
+/// How often a view looks whether another process still holds the turn it
+/// follows: nothing tells it.
+const FOLLOW: Duration = Duration::from_millis(250);
+/// How often a view whose runtime went away tries a new one.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// The rows the log's `[begin, end)` slice builds, and the offset they began
 /// at, or `None` when the slice holds no message and shows nothing.
@@ -177,6 +182,12 @@ struct Ui<'a> {
     taken: usize,
     state: State,
     worker: Option<Worker>,
+    /// What the loop sleeps on beside its keys: the worker pokes it once it
+    /// posted what changed, and a resize pokes it too.
+    wake: Arc<Wake>,
+    /// The log length this view showed when its runtime went away, and when
+    /// it next tries a new one.
+    detached: Option<(u64, Instant)>,
     /// The first `open` is the startup line on stdout; later ones are notes.
     opened: bool,
     clock: Clock,
@@ -201,7 +212,7 @@ pub fn run(
         Some(path) => lh_host::file::absolute(path)?,
         None => session::fresh(&paths.sessions)?,
     };
-    let mut ui = Ui::new(cfg.clone(), config_path, &paths.sessions, clock);
+    let mut ui = Ui::new(cfg.clone(), config_path, &paths.sessions, clock)?;
     // Check the session and prompts before raw mode, even before the first
     // prompt.
     ui.open(cfg, path, name)?;
@@ -293,10 +304,10 @@ fn noted(note: String, cache: Option<String>) -> String {
 }
 
 impl<'a> Ui<'a> {
-    fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Self {
+    fn new(cfg: Config, config_path: &'a Path, sessions: &'a Path, clock: Clock) -> Result<Self> {
         let mut state = State::new(Meta::default(), Host::default(), clock.clone());
         Self::bound(&mut state, &cfg);
-        Ui {
+        Ok(Ui {
             env: palette::Env::from_env(),
             cfg,
             config_path,
@@ -312,9 +323,11 @@ impl<'a> Ui<'a> {
             taken: 0,
             state,
             worker: None,
+            wake: Wake::new()?,
+            detached: None,
             opened: false,
             clock,
-        }
+        })
     }
     /// Make `cfg` the config, with the keys it binds.
     fn use_config(&mut self, mut cfg: Config) {
@@ -384,6 +397,7 @@ impl<'a> Ui<'a> {
     }
     fn terminal(&mut self, prompt: Option<String>) -> Result<()> {
         let mut term = Terminal::enter(self.colors())?;
+        let _resize = cancel::Resize::install(self.wake.fd())?;
         let sent = prompt.map_or(Ok(false), |text| self.act(Action::Send(text), &mut term));
         let result = sent.and_then(|_| self.interact(&mut term));
         // Transfer deferred settings while the view still has its connection;
@@ -457,8 +471,11 @@ impl<'a> Ui<'a> {
                     dirty = true;
                 }
             }
-            let wait = if self.working() { 16 } else { 100 };
-            let Some(input) = term.keys.read(Duration::from_millis(wait))? else {
+            if self.reconnect() {
+                dirty = true;
+                continue;
+            }
+            let Some(input) = term.keys.wait(&self.wake, self.sleep())? else {
                 continue;
             };
             dirty = true;
@@ -702,7 +719,12 @@ impl<'a> Ui<'a> {
         // lines this batch carried are applied, so a note they hold is not
         // lost to the replay.
         let mut reload = false;
-        for _ in 0..64 {
+        for taken in 0.. {
+            if taken == 64 {
+                // The rest waits for the next pass, which does not sleep.
+                self.wake.poke();
+                break;
+            }
             let message = match self.worker.as_mut().map(Worker::next) {
                 None => break,
                 Some(Err(TryRecvError::Empty)) => break,
@@ -877,6 +899,11 @@ impl<'a> Ui<'a> {
                     self.state.log_failed = failed;
                 }
                 Message::Failed(error) => return Err(error),
+                Message::Lost(error) => {
+                    self.lost(&error);
+                    changed = true;
+                    break;
+                }
             }
             changed = true;
         }
@@ -1169,6 +1196,64 @@ impl<'a> Ui<'a> {
     }
     /// A turn another view started, whose writer died: no `Done` comes, so
     /// the log's own lock says it ended. True if that changed anything.
+    /// The runtime went away: what it ran is its own, and the turn on
+    /// screen ends here. The draft and the returned input stay; a new
+    /// runtime follows.
+    fn lost(&mut self, error: &Error) {
+        let seen = self.worker.take().map_or(0, |worker| worker.seen());
+        self.state
+            .note(&format!("the runtime went away ({})", error.name()));
+        self.state.activity = None;
+        self.state.since = None;
+        self.state.message = "runtime lost \u{b7} reconnecting".into();
+        self.detached = Some((seen, Clock::default().now()));
+    }
+    /// Attach to a new runtime once a lost one is due another try: now,
+    /// then once a second while none answers. True once attached.
+    fn reconnect(&mut self) -> bool {
+        let Some((seen, due)) = self.detached else {
+            return false;
+        };
+        let real = Clock::default();
+        if real.now() < due {
+            return false;
+        }
+        let connected = Worker::connect(
+            &self.cfg,
+            &self.path,
+            self.sessions,
+            Some(seen),
+            None,
+            self.clock.clone(),
+            self.wake.clone(),
+        );
+        match connected {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                self.detached = None;
+                self.state.message = "runtime reconnected".into();
+                self.settle();
+                true
+            }
+            Err(_) => {
+                self.detached = Some((seen, real.now() + RETRY));
+                false
+            }
+        }
+    }
+    /// How long the loop sleeps when no key, worker or resize wakes it:
+    /// until the spinner's next step while a turn shows its time, a little
+    /// while another process's turn is followed or a lost runtime is due
+    /// another try, and otherwise until something happens.
+    fn sleep(&self) -> Option<Duration> {
+        let spin = (self.state.agents.iter().any(|agent| agent.busy))
+            .then_some(lh_front::state::SPIN)
+            .or_else(|| self.state.step());
+        let follow = self.state.following.then_some(FOLLOW);
+        let retry =
+            (self.detached).map(|(_, due)| due.saturating_duration_since(Clock::default().now()));
+        [spin, follow, retry].into_iter().flatten().min()
+    }
     fn released(&mut self) -> bool {
         if self.state.following && !session::locked(&self.path) {
             self.state.unfollowed();
@@ -1179,12 +1264,15 @@ impl<'a> Ui<'a> {
     /// This view wrote `range` of the log itself, with nothing unread before
     /// it: what it showed now ends there, and a prompt is checked against it.
     fn wrote(&mut self, range: std::ops::Range<u64>) {
-        if let Some(worker) = &self.worker
-            && worker.seen() == range.start
-            && range.end > range.start
-        {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        if worker.seen() == range.start && range.end > range.start {
             worker.rendered(Some(range.end));
         }
+        // The runtime did not make this change: every view of the session
+        // is told.
+        worker.wake();
     }
     /// Read the log whole again: it no longer goes on from what was read, or
     /// it began elsewhere. One that cannot be read is noted once, and the
@@ -1402,7 +1490,9 @@ impl<'a> Ui<'a> {
             Some(opened.seen),
             opened.name.as_deref(),
             self.clock.clone(),
+            self.wake.clone(),
         )?;
+        self.detached = None;
         self.worker = Some(worker);
         self.adopt(opened);
         self.settle();
@@ -2023,11 +2113,37 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:1", json!({}));
         let cfg = Config::load(&config, None).unwrap();
-        let mut ui = Ui::new(cfg, &config, &sessions, lh_host::clock::Clock::test(None));
+        let mut ui = Ui::new(cfg, &config, &sessions, lh_host::clock::Clock::test(None)).unwrap();
         ui.cfg.auto = true;
         let (meta, _) = ui.meta();
         assert_eq!(meta.head, "fixture high", "auto is a token of its own");
         assert!(meta.auto);
+    }
+    #[test]
+    fn a_quiet_view_sleeps_until_something_wakes_it() {
+        let tmp = lh_testkit::tempdir();
+        let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:1", json!({}));
+        let cfg = Config::load(&config, None).unwrap();
+        let clock = Clock::test(None);
+        let mut ui = Ui::new(cfg, &config, &sessions, clock.clone()).unwrap();
+        assert_eq!(
+            ui.sleep(),
+            None,
+            "nothing due: only a key or a change wakes it"
+        );
+        ui.state.since = Some(clock.moment());
+        clock.advance(Duration::from_millis(30));
+        assert_eq!(
+            ui.sleep(),
+            Some(lh_front::state::SPIN - Duration::from_millis(30)),
+            "a turn's time wakes it at the spinner's next step"
+        );
+        ui.state.since = None;
+        ui.state.following = true;
+        assert_eq!(ui.sleep(), Some(FOLLOW));
+        ui.state.following = false;
+        ui.detached = Some((0, Clock::default().now() + RETRY));
+        assert!(ui.sleep().is_some_and(|wait| wait <= RETRY));
     }
     fn body(request: &Captured) -> String {
         String::from_utf8_lossy(&request.body).into_owned()
@@ -2051,7 +2167,7 @@ mod tests {
             name: Option<&str>,
         ) -> Self {
             let cfg = Config::load(config, None).unwrap();
-            let mut ui = Ui::new(cfg.clone(), config, sessions, Clock::test(None));
+            let mut ui = Ui::new(cfg.clone(), config, sessions, Clock::test(None)).unwrap();
             ui.state.local.width = 1000;
             let path = path.map_or_else(|| session::fresh(sessions).unwrap(), Path::to_owned);
             ui.open(cfg, path, name.map(str::to_owned)).unwrap();
@@ -2756,7 +2872,7 @@ mod tests {
         let before = fs::read(path.join("conversation.jsonl")).unwrap();
         let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
         assert_eq!(cfg.name, "fixture");
-        let mut b = Ui::new(cfg.clone(), &config, &sessions, Clock::test(None));
+        let mut b = Ui::new(cfg.clone(), &config, &sessions, Clock::test(None)).unwrap();
         b.open(cfg, path.clone(), None).unwrap();
         // Nothing is written, and the note says how to go on.
         assert_eq!(fs::read(path.join("conversation.jsonl")).unwrap(), before);

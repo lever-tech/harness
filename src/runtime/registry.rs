@@ -4,7 +4,7 @@ use super::{owner::Session, reaper::Reaper};
 use crate::turn::{ChildStart, Spawn};
 use lh_core::error::{Error, Result};
 use lh_core::policy::Approval;
-use lh_host::client::{Status, Stop, WATCH};
+use lh_host::client::{Status, Stop};
 use lh_host::{
     cancel::Flag,
     clock::{Clock, Wake},
@@ -346,22 +346,6 @@ impl Registry {
             }
             questions
         })
-    }
-    /// The status once the session's version passes `since`, `stop` says
-    /// so, or [`WATCH`] passes unchanged.
-    #[allow(clippy::too_many_arguments)]
-    pub fn watch(
-        &self,
-        session: &Session,
-        client: &str,
-        since: u64,
-        returned: u64,
-        warnings: u64,
-        claim: bool,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<(u64, Status)> {
-        session.signal.wait(since, WATCH, stop);
-        self.status(session, client, returned, warnings, claim)
     }
     fn target(&self, session: &Arc<Session>, run: u64) -> Option<Arc<Session>> {
         let current = session.busy()?;

@@ -16,7 +16,7 @@ use lh_host::{
     auth,
     cancel::{self, Signals},
     client::Admit,
-    clock::Clock,
+    clock::{Clock, Wake},
     config::{self, Config, Paths},
     file,
     http::Client,
@@ -684,7 +684,6 @@ fn follow_scripted(
     let mut bootstrap = admission.log_end.unwrap_or(0) == 0;
     let run = admission.receipt.run;
     let clock = Clock::default();
-    let waiting = cancel::Flag::new(false);
     let mut stopping = None;
     let mut own_returned = None;
     // Lines the answer's log length did not cover yet, in file order.
@@ -693,6 +692,9 @@ fn follow_scripted(
     // the one this connection greeted.
     let live_name = lh_core::live::file_name(&client.incarnation, run);
     let mut live = None;
+    let _nudge = Nudge::start(client)?;
+    // The session's version this caller has read through.
+    let mut since = 0;
     let result = (|| loop {
         if cancel::check(&cancel::CANCELLED).is_err() {
             if !cancel::requested() {
@@ -707,8 +709,10 @@ fn follow_scripted(
             }
         }
         // What no file holds, whole: the run, the end it reported, the
-        // warnings, and the input sent back to this one-shot caller.
-        let status = client.status(false)?;
+        // warnings, and the input sent back to this one-shot caller, once
+        // the session changes.
+        let status;
+        (since, status) = client.watch(since, false)?;
         for (_, content) in status.warnings {
             emit(Event::Warning { content })?;
         }
@@ -753,7 +757,7 @@ fn follow_scripted(
                 &client.incarnation,
                 run,
                 &clock,
-                &waiting,
+                &mut since,
                 emit,
             )?;
             return Ok((finished, own_returned));
@@ -767,7 +771,6 @@ fn follow_scripted(
         if let Some(end) = status.seen {
             scripted_records(&mut tail, end, &mut bootstrap, emit)?;
         }
-        clock.sleep(&waiting, Duration::from_millis(16))?;
     })();
     if result.is_err() && cancel::requested() {
         // Output backpressure can notice the signal before the loop does.
@@ -776,9 +779,9 @@ fn follow_scripted(
         let _ = client.stop(run);
         let end = clock.now() + Duration::from_secs(5);
         while clock.now() < end {
-            match client.status(false) {
-                Ok(status) if status.ended.as_ref().is_some_and(|end| end.run == run) => break,
-                Ok(_) => clock.sleep(&waiting, Duration::from_millis(16))?,
+            match client.watch(since, false) {
+                Ok((_, status)) if status.ended.as_ref().is_some_and(|end| end.run == run) => break,
+                Ok((version, _)) => since = version,
                 Err(_) => break,
             }
         }
@@ -875,13 +878,14 @@ fn flush_scripted(
     incarnation: &str,
     run: u64,
     clock: &Clock,
-    waiting: &cancel::Flag,
+    since: &mut u64,
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<()> {
     let end = clock.now() + Duration::from_secs(5);
+    // What stands now first; then each change, until nothing waits.
+    let mut status = client.status(false)?;
     loop {
-        let status = client.status(false)?;
-        for (_, content) in status.warnings {
+        for (_, content) in std::mem::take(&mut status.warnings) {
             emit(Event::Warning { content })?;
         }
         let cutoff = status.seen.unwrap_or_else(|| tail.bytes());
@@ -908,7 +912,50 @@ fn flush_scripted(
         if clock.now() >= end {
             return Err(Error::new("RuntimeResultLost"));
         }
-        clock.sleep(waiting, Duration::from_millis(16))?;
+        (*since, status) = client.watch(*since, false)?;
+    }
+}
+/// While a one-shot caller follows its run, a caught signal answers its
+/// watch at once, and again each second while the stop takes effect, so the
+/// caller's own deadlines are kept.
+struct Nudge {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<Wake>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Nudge {
+    fn start(client: &lh_host::client::Client) -> Result<Self> {
+        let wake = Wake::new()?;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (client, waker, ended) = (client.clone(), wake.clone(), done.clone());
+        let thread = std::thread::Builder::new()
+            .name("follow-signal".into())
+            .spawn(move || {
+                let over = || ended.load(std::sync::atomic::Ordering::Acquire);
+                while !over() {
+                    let stopping = cancel::check(&cancel::CANCELLED).is_err();
+                    if stopping {
+                        let _ = client.wake();
+                    }
+                    waker.wait(None, stopping.then_some(Duration::from_secs(1)));
+                }
+            })?;
+        cancel::wake_on_signal(wake.fd());
+        Ok(Self {
+            done,
+            wake,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for Nudge {
+    fn drop(&mut self) {
+        cancel::wake_on_signal(-1);
+        (self.done).store(true, std::sync::atomic::Ordering::Release);
+        self.wake.poke();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 fn scripted_records(

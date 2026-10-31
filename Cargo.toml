@@ -51,6 +51,10 @@ test = false
 name = "compaction-eval"
 test = true
 
+# `mk perf`: the performance budgets, on the release build.
+[[example]]
+name = "perf"
+
 # The tests that run the built binary, as one crate.
 [[test]]
 name = "binary"

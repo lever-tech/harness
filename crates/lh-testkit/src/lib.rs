@@ -259,6 +259,47 @@ pub fn runtime_socket(root: &Path) -> Option<PathBuf> {
                 .is_some_and(|name| name.starts_with("runtime") && name.ends_with(".sock"))
         })
 }
+/// The process that serves the runtime socket at `socket`: the peer of a
+/// connection to it, never a PID read from a file.
+pub fn runtime_pid(socket: &Path) -> Option<libc::pid_t> {
+    use std::os::fd::AsRawFd;
+    let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    #[cfg(target_os = "linux")]
+    let pid = {
+        // SAFETY: ucred is a plain C structure and zero is valid storage.
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of_val(&credentials) as libc::socklen_t;
+        // SAFETY: a connected owned socket and correctly sized output storage.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        };
+        (result == 0 && length as usize == std::mem::size_of_val(&credentials))
+            .then_some(credentials.pid)
+    };
+    #[cfg(target_os = "macos")]
+    let pid = {
+        let mut pid: libc::pid_t = 0;
+        let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
+        // SAFETY: a connected owned socket and correctly sized PID storage.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut length,
+            )
+        };
+        (result == 0 && length as usize == std::mem::size_of_val(&pid)).then_some(pid)
+    };
+    pid.filter(|pid| *pid > 1)
+}
 /// The `lh` binary run in `dir`, with `HOME` and the XDG directories in it,
 /// on the test clock that [`advance`] moves: `built`, the test's own build,
 /// unless `LH_BIN` names another, such as the release one.

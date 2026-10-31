@@ -101,6 +101,14 @@ task("test-audit", cargo("test", "--offline", "--locked", "-p", "lh-host", "--ex
 task("eval-compaction", cargo("run", "--offline", "--locked", "--example", "compaction-eval", "--", args()))
 task("test-compaction-eval", cargo("test", "--offline", "--locked", "--example", "compaction-eval"))
 task("measure-tracing", cargo("test", "--offline", "--locked", "-p", "lh-host", "--lib", "session::trace::tests::capture_overhead", "--", "--ignored", "--nocapture"))
+-- The performance budgets that exist (key to frame, idle CPU), measured on
+-- the release build in a temporary HOME with a loopback provider. A missed
+-- budget is a finding printed on its row, not a failure.
+local release = target .. "/release/lh"
+task("perf", seq(
+  cargo("build", "--offline", "--locked", "--release", "--bin", "lh", "--example", "perf"),
+  cargo("run", "--offline", "--locked", "--release", "--example", "perf", "--", release)
+))
 -- `mk run` opens the TUI; `mk run -- auth login` (or `-- --config FILE`) passes
 -- arguments through to lh.
 task("run", cargo("run", "--offline", "--locked", "--", args()))
