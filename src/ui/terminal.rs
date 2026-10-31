@@ -3,7 +3,7 @@
 use super::{
     canvas::Canvas,
     input::Keys,
-    line::{Line, safe},
+    line::safe,
     palette::Drawn,
     state::{Selection, State},
 };
@@ -12,7 +12,6 @@ use crate::{
     error::{Error, Result},
     executor,
 };
-use lh_front::state::Frame;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -21,7 +20,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use termion::screen::{ToAlternateScreen, ToMainScreen};
 
 const HIDE: &str = "\x1b[?25l";
 const SHOW: &str = "\x1b[?25h";
@@ -31,12 +29,15 @@ const SHOW: &str = "\x1b[?25h";
 const MARK: &str = "\x1b(B";
 const TITLE: &str = "\x1b]2;";
 const RESET: &str = "\x1b[0m";
-/// Bracketed paste, unambiguous keys (the kitty protocol) so Shift-Enter is
-/// not Enter, and the mouse: the wheel, the clicks, and the drags. A drag on
-/// a row no click acts on selects its text in the frame, so the terminal's
-/// own selection is only needed from the keyboard.
-const ENTER: &str = "\x1b[?2004h\x1b[>1u\x1b[?1002h\x1b[?1006h";
-const LEAVE: &str = "\x1b[?2004l\x1b[<1u\x1b[?1002l\x1b[?1006l";
+/// The alternate screen, then bracketed paste, unambiguous keys (the kitty
+/// protocol) so Shift-Enter is not Enter, and the mouse: the wheel, the
+/// clicks, and the drags. A drag on a row no click acts on selects its text
+/// in the frame, so the terminal's own selection is only needed from the
+/// keyboard. A terminal keeps one key-flag stack per screen, so the flags are
+/// pushed after the alternate screen is taken and popped before it is left:
+/// the shell's screen never keeps them.
+const ENTER: &str = "\x1b[?1049h\x1b[?2004h\x1b[>1u\x1b[?1002h\x1b[?1006h";
+const LEAVE: &str = "\x1b[?2004l\x1b[<1u\x1b[?1002l\x1b[?1006l\x1b[?1049l";
 /// Save the window title on the terminal's stack, and take it back.
 const PUSH_TITLE: &str = "\x1b[22;0t";
 const POP_TITLE: &str = "\x1b[23;0t";
@@ -70,17 +71,6 @@ pub(super) struct Terminal {
     lost: Option<Error>,
     /// The size at the last draw.
     size: (u16, u16),
-    /// What the last frame showed of the transcript: the row it started at,
-    /// counted back from the newest, and how many rows it had. A click in the
-    /// transcript is resolved through them.
-    shown: (usize, usize),
-    /// The row the frame pinned to the top of the transcript, when it had
-    /// one: it takes the first of the rows `shown` counts.
-    pinned: Option<usize>,
-    /// How many of the rows `shown` counts are the banner's, and how many are
-    /// the transcript's: a click resolves through both.
-    head_rows: usize,
-    body_rows: usize,
     /// The window title at the last draw; written only when it changes.
     title: String,
     /// The cells of the last frame, one character a cell and `None` for the
@@ -94,7 +84,6 @@ impl Terminal {
     pub(super) fn enter(colors: Drawn) -> Result<Self> {
         let size = size().unwrap_or((0, 0));
         raw()?;
-        write!(io::stdout(), "{}", ToAlternateScreen)?;
         // Hidden until the first frame places it, and hidden on every return to
         // this screen, which leaves the cursor wherever the program stopped.
         show(HIDE)?;
@@ -102,10 +91,6 @@ impl Terminal {
             wants: false,
             lost: None,
             size,
-            shown: (0, 0),
-            pinned: None,
-            head_rows: 0,
-            body_rows: 0,
             title: String::new(),
             drawn: Vec::new(),
             colors,
@@ -151,10 +136,6 @@ impl Terminal {
         // The frame is assembled from the core's window and the portable
         // scene; the terminal knows only cells, selection, and ANSI.
         let frame = state.frame(width.into(), height.into());
-        self.shown = frame.shown;
-        self.pinned = frame.sticky;
-        self.head_rows = frame.head_rows;
-        self.body_rows = frame.body_rows;
         self.wants = frame.wants;
         let scene = frame.scene();
         if !bell.is_empty() {
@@ -211,15 +192,6 @@ impl Terminal {
             let _ = tmux_copy(text);
         }
         Ok(())
-    }
-    /// The text of the drawn row `row` of the screen, counted from the top,
-    /// when a click landed in the transcript.
-    pub(super) fn transcript_row(&self, rows: &[Line], row: usize) -> Option<String> {
-        // The index is one of the rows the view keeps: the banner's rows and
-        // the live tail have none, and answer nothing.
-        let index = Frame::index_at(self.shown, self.pinned, self.head_rows, self.body_rows, row)?;
-        let line = rows.get(index)?;
-        Some((line.0.iter()).map(|(_, text)| text.as_str()).collect())
     }
     /// Give the screen back, before anything is printed on it.
     pub(super) fn close(&mut self) {
@@ -278,7 +250,6 @@ impl Terminal {
     /// Take the screen again, every row of it drawn again.
     fn reenter(&mut self) -> Result<()> {
         raw()?;
-        write!(io::stdout(), "{}", ToAlternateScreen)?;
         show(HIDE)?;
         // A new frame begins here: a test or reader waiting for the previous
         // frame's cursor must not take it for this screen's.
@@ -355,7 +326,6 @@ pub(super) fn restore() {
     let saved = TITLE_SAVED.swap(false, Ordering::Relaxed);
     let pop = if saved { POP_TITLE } else { "" };
     let _ = show(&format!("{RESET}{LEAVE}{pop}{SHOW}"));
-    let _ = write!(io::stdout(), "{}", ToMainScreen);
     if let Some(cooked) = COOKED.get() {
         // SAFETY: the settings came from tcgetattr.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, cooked) };
@@ -424,6 +394,7 @@ fn selected_text(cells: &[Vec<Option<char>>], selection: &Selection) -> Option<S
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::ui::line::Line;
 
     /// A terminal never drawn on, for tests of what commands do. Its viewport
     /// is fixed, so no size is asked of the test runner's stdout, and it is
@@ -433,10 +404,6 @@ pub(super) mod tests {
             wants: false,
             lost: None,
             size: (80, 24),
-            shown: (0, 0),
-            pinned: None,
-            head_rows: 0,
-            body_rows: 0,
             title: String::new(),
             drawn: Vec::new(),
             colors: Drawn::default(),

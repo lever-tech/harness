@@ -182,6 +182,7 @@ export async function start(options = {}) {
       lastLive = -1;
     }
     transcript.update(doc.rows, doc.window_first);
+    transcript.setEarlier(doc.earlier);
     if (doc.live && doc.live_gen !== lastLive) {
       lastLive = doc.live_gen;
       transcript.setLive(doc.live);

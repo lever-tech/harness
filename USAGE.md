@@ -384,7 +384,7 @@ cancellation.
 In a list, typing filters it, Up and Down move, Enter picks, Tab fills the
 choice into the prompt, and Esc closes it. Text that matches one choice acts
 at once. In the palette Enter runs the command it names and leaves the draft
-as it is, and Tab fills it in instead, for a draft the user is still writing. A profile switch that re-reads the conversation shows its cost and
+as it was before the palette opened, and Tab fills it in instead, for a draft the user is still writing. A profile switch that re-reads the conversation shows its cost and
 waits for **y**.
 
 In the editor each message is a `::: kind` block; change, delete, or add
@@ -395,8 +395,10 @@ when `"command_descriptions": true`, and the rule that asked, wrapped to the
 terminal with its own lines kept. An approval, and the end of a turn, ring the
 bell and post a desktop notification naming the session; approvals queued
 behind the one shown do not ring again (`"notify": false` turns both off).
-**y** runs the call once, **n** declines it, Esc cancels the turn. Nothing is
-remembered. The shared execution owner can hold at most 65 pending approvals
+**y** runs the call once, **n** declines it, Esc cancels the turn, and **v**
+shows the whole call in `$PAGER`; a call taller than its strip ends with a row
+that counts the rows it hides. Other keys work as they would with no question
+waiting. Nothing is remembered. The shared execution owner can hold at most 65 pending approvals
 runtime-wide, including descendants; further approval requests fail with
 `ApprovalLimit`, never imply permission.
 

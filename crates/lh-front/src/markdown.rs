@@ -47,6 +47,10 @@ pub struct Blocks {
 }
 
 impl Blocks {
+    /// A fence is open: every row until its close is code.
+    pub fn fenced(&self) -> bool {
+        matches!(self.block, Block::Fence(_))
+    }
     /// The rows `text` adds to the transcript: none while a fence or a table
     /// is open, one for most rows, and one per table row when the table ends.
     /// The last text row stays pending, so an underline can turn it into a
@@ -54,17 +58,15 @@ impl Blocks {
     /// transcript numbers them as it appends them.
     pub fn push(&mut self, text: &str, style: Style) -> Vec<Row> {
         let mut rows = Vec::new();
-        if text.trim().is_empty() {
-            // A blank row ends a table and a paragraph, and never a fence.
-            if !matches!(self.block, Block::Fence(_)) {
-                rows.extend(self.close());
-            }
+        if text.trim().is_empty() && !self.fenced() {
+            // A blank row ends a table and a paragraph.
+            rows.extend(self.close());
             self.blank = true;
             return rows;
         }
         // Inside a fence every row is code, in the foreground color and
-        // shown as written, until the row that closes it: its tag is the
-        // fence's own and shows once.
+        // shown as written, blank rows and their spaces too, until the row
+        // that closes it: its tag is the fence's own and shows once.
         if let Block::Fence(_) = self.block {
             self.blank = false;
             let (kind, line) = match fence(text) {
@@ -688,6 +690,27 @@ mod tests {
     /// The spans of one row, as (style, text) pairs.
     fn spans(text: &str) -> Vec<(Style, String)> {
         rendered(text).0
+    }
+
+    #[test]
+    fn blank_lines_inside_a_fence_are_kept_as_written() {
+        let mut blocks = Blocks::default();
+        let mut rows = Vec::new();
+        for line in "```\na\n\n\nb\n```".split('\n') {
+            rows.extend(blocks.push(line, Style::Plain));
+        }
+        rows.extend(blocks.flush());
+        let body = |row: &Row| matches!(row.kind, RowKind::FenceBody);
+        assert_eq!(
+            rows.len(),
+            6,
+            "{:?}",
+            texts(&crate::grid::rows(&rows, WIDE))
+        );
+        assert!(matches!(rows[0].kind, RowKind::FenceOpen { .. }));
+        assert!(rows[1..5].iter().all(body), "a, two blanks and b");
+        assert_eq!(rows[2].text(), "");
+        assert!(matches!(rows[5].kind, RowKind::FenceClose));
     }
 
     #[test]

@@ -99,6 +99,8 @@ pub const WINDOW_BYTES: usize = 16 * 1024 * 1024;
 /// last: a session's whole history needs no row here, the transcript shows
 /// only what the view holds.
 const OUTPUTS: usize = 512;
+/// The approval strip's own key for the whole call it could not show.
+const SHOW_CALL: &str = "v shows the whole call";
 /// The rows one block of calls keeps before it folds on its own: a turn's
 /// calls are a few hundred rows at most, and the block is held twice, once in
 /// the transcript and once for the row it folds into.
@@ -276,9 +278,6 @@ pub struct Core {
     pub turn: UsageTotal,
     /// Prompts sent while the turn runs, waiting for its next pause.
     pub pending: Vec<String>,
-    /// Each finished call's row, as the transcript shows it, and the file its
-    /// output went to: a click on the row opens that file.
-    pub outputs: BTreeMap<String, String>,
     /// The block of calls since the last row the user can read, while it is
     /// open: what a row arriving now folds into one row.
     group: Option<Group>,
@@ -286,9 +285,9 @@ pub struct Core {
     opened: BTreeSet<String>,
     /// The blocks that folded, by their key.
     groups: BTreeMap<String, Group>,
-    /// The row each block folds into, by its text, either way it reads: a
-    /// click on it folds the block again.
-    folds: BTreeMap<String, String>,
+    /// The block each header row folds or opens, by the header's row id: a
+    /// click on the row turns it over. A row is never found by its text.
+    folds: BTreeMap<u64, String>,
     /// The transcript this view keeps, oldest first, with no width in it.
     pub body: Vec<Row>,
     /// The bytes `body` holds, so trimming it is not a scan.
@@ -327,7 +326,7 @@ pub struct Core {
     /// The spacing of the last row, kept as rows print, so a call block and
     /// the reply text around it never touch.
     pub last: Option<Spacing>,
-    /// The reply text streamed since its message record began, as shown. The
+    /// The reply text streamed since its message record began, as sent. The
     /// record completes it when the stream lost its end: a line that never
     /// landed, a reader that joined as the turn closed.
     pub streamed_text: String,
@@ -401,6 +400,9 @@ pub enum Action {
     /// Show the file a finished call wrote: `View` names it as the session
     /// stored it.
     View(String),
+    /// Show this text in the pager: the whole call a question waits on,
+    /// when the strip had no room for all of it.
+    Page(String),
     /// Show the transcript again: a block of calls the reader folded or
     /// opened no longer reads the way the log alone would.
     Relay,
@@ -490,45 +492,13 @@ pub struct Frame {
     blocks: Vec<Block>,
     hits: Vec<Vec<Hit>>,
     pub cursor: Option<(usize, usize)>,
+    /// The first screen row of the transcript this frame drew, counted from
+    /// the banner's first, and how many rows the viewport holds under the
+    /// pinned row.
     pub shown: (usize, usize),
-    /// How many of the rows above the transcript are the banner's.
-    pub head_rows: usize,
-    /// How many of the transcript's own rows this frame drew.
-    pub body_rows: usize,
-    pub sticky: Option<usize>,
     pub wants: bool,
 }
 impl Frame {
-    /// The transcript row a click on screen row `row` lands on: the index into
-    /// the rows the view keeps, never one of the banner's, and never one of
-    /// the live rows, which have no id of their own.
-    pub fn body_index(&self, row: usize) -> Option<usize> {
-        Frame::index_at(self.shown, self.sticky, self.head_rows, self.body_rows, row)
-    }
-    /// `body_index` for a host that kept only what the last frame said.
-    pub fn index_at(
-        shown: (usize, usize),
-        sticky: Option<usize>,
-        head_rows: usize,
-        body_rows: usize,
-        row: usize,
-    ) -> Option<usize> {
-        let (from, viewport) = shown;
-        if row >= viewport {
-            return None;
-        }
-        // The pinned row is the first of the transcript's, and the row it was
-        // taken from is not drawn again below it.
-        let absolute = match sticky {
-            Some(pinned) => match row {
-                0 => pinned,
-                row => from + row - 1,
-            },
-            None => from + row,
-        };
-        let index = absolute.checked_sub(head_rows)?;
-        (index < body_rows).then_some(index)
-    }
     /// The portable frame both renderers consume. Strings are owned here, so
     /// the scene outlives the wrapped rows it was assembled from.
     pub fn scene(&self) -> Scene<'static> {
@@ -723,11 +693,6 @@ impl Core {
     pub fn pending(&mut self, texts: Vec<String>) {
         self.pending = texts;
     }
-    /// The file `text`, a row of the transcript, names: the output of the
-    /// call that row shows, when it is one.
-    pub fn call_output(&self, text: &str) -> Option<&str> {
-        self.outputs.get(text).map(String::as_str)
-    }
     /// The prompt as an editor left it, with the one newline an editor adds
     /// dropped.
     pub fn edited(&mut self, text: String) {
@@ -754,6 +719,46 @@ impl Core {
             })
             .collect();
         local.pick = Some(Pick::new(Kind::Palette, &head, items, ""));
+    }
+    /// The word the open list filters by, or `None` once the prompt left it:
+    /// the text before it changed, the cursor went before it, or it holds
+    /// what its kind cannot.
+    pub fn word<'a>(&'a self, local: &Local) -> Option<&'a str> {
+        let pick = local.pick.as_ref()?;
+        let (text, cursor) = (&self.prompt.text, self.prompt.cursor);
+        if !text.starts_with(&pick.head) || cursor < pick.start {
+            return None;
+        }
+        let word = text.get(pick.start..cursor)?;
+        let spaces = pick.kind == Kind::Argument;
+        let bad = |ch: char| ch == '\n' || (!spaces && ch.is_whitespace());
+        (!word.contains(bad)).then_some(word)
+    }
+    /// Filter the open list by the prompt's word, or close it: a list whose
+    /// word is gone, or a command list nothing matches.
+    pub fn refilter(&self, local: &mut Local) {
+        let word = self.word(local).map(str::to_owned);
+        match (word, local.pick.as_mut()) {
+            (Some(word), Some(pick)) => pick.filter(&word),
+            _ => local.pick = None,
+        }
+        if (local.pick.as_ref()).is_some_and(|pick| {
+            matches!(pick.kind, Kind::Command | Kind::Palette) && pick.matches().is_empty()
+        }) {
+            local.pick = None;
+        }
+    }
+    /// Close the open list. The palette takes the letters that filtered it
+    /// along: they were typed to find a command, never for the draft.
+    pub fn close_pick(&mut self, local: &mut Local) {
+        let typed = self.word(local).map(str::len);
+        let Some(pick) = local.pick.take() else {
+            return;
+        };
+        if let (Kind::Palette, Some(typed)) = (pick.kind, typed) {
+            // Erasing never grows the prompt, so it cannot fail its limit.
+            let _ = self.prompt.splice(pick.start, pick.start + typed, "");
+        }
     }
     /// A `/` command, or an alias of one, that takes an argument gets its
     /// space.
@@ -962,16 +967,47 @@ impl Core {
             None => None,
         }
     }
-    /// The question rows cut to `room`, keeping the answer keys on the last
-    /// row whatever the call needs.
+    /// The question rows cut to `room`, keeping the call's first row and the
+    /// answer keys on the last row whatever the call needs. A cut is never
+    /// silent: the row above the keys counts what it hides and names the key
+    /// that shows the whole call, and a strip with no row to spare ends the
+    /// row it keeps with it.
     pub fn approval(&self, width: usize, room: usize, confirm: Option<&Confirm>) -> Vec<Line> {
         let mut rows = self.question_rows(width, confirm);
-        if rows.len() > room.max(1) {
-            let keys = rows.pop().unwrap();
-            rows.truncate(room.saturating_sub(1).max(1));
-            rows.push(keys);
+        if rows.len() <= room.max(1) {
+            return rows;
         }
+        let mut keys = rows.pop().unwrap();
+        let kept = room.saturating_sub(2).max(1);
+        let hidden = rows.len() + usize::from(room < 2) - kept;
+        rows.truncate(kept);
+        let more = format!("\u{2026} {} \u{b7} ", plural(hidden, "more row"));
+        let marker = Line::raw(Style::Secondary, more).and(Style::Accent, SHOW_CALL.into());
+        let beside = |line: Line| {
+            let cols = width.saturating_sub(columns(&marker.text()) + 2);
+            let mut line = line.clip(cols);
+            line.0.push((Style::Secondary, "  ".into()));
+            line.0.extend(marker.0.iter().cloned());
+            line.clip(width)
+        };
+        match room {
+            0 | 1 => {
+                keys = beside(keys);
+                rows.clear();
+            }
+            2 => {
+                let first = rows.pop().unwrap();
+                rows.push(beside(first));
+            }
+            _ => rows.push(marker.clip(width)),
+        }
+        rows.push(keys);
         rows
+    }
+    /// The whole call a question waits on, as the pager shows it.
+    pub fn approval_text(&self) -> String {
+        let lines: Vec<String> = self.approval_lines().iter().map(Line::text).collect();
+        lines.join("\n")
     }
     /// What `input`, read at `now`, does to the call waiting: y or n answer
     /// it, Esc and Ctrl-C cancel the turn, Ctrl-D quits. Any other input,
@@ -1007,6 +1043,12 @@ impl Core {
                 Code::Char('d') if control && !open => return Action::Quit,
                 Code::Char('c') if control && !open => return Action::Cancel,
                 Code::Esc if !open => return Action::Cancel,
+                // The whole call, however tall: it answers nothing, and the
+                // guard starts again for the keys that do.
+                Code::Char('v') if !control && !key.alt && !open => {
+                    ask.ready = now.after(GUARD);
+                    return Action::Page(self.approval_text());
+                }
                 Code::Char('y') if ready => choice = Some(Approval::AllowOnce),
                 Code::Char('n') if ready => choice = Some(Approval::Deny),
                 _ => {}
@@ -1039,6 +1081,7 @@ impl Core {
         self.body_bytes = 0;
         self.head = 0;
         self.window_first = self.next_row;
+        self.dropped = 0;
         self.user_row = None;
         self.printed = false;
         self.last = None;
@@ -1316,10 +1359,6 @@ impl Core {
             self.groups.clear();
             self.folds.clear();
         }
-        for opened in [false, true] {
-            let line = self.header(&group, opened);
-            self.folds.insert(line.text(), key.clone());
-        }
         let kind = RowKind::Call {
             tool: CallTool::Shell,
             status: match group.attention {
@@ -1331,6 +1370,9 @@ impl Core {
         let opened = self.opened.contains(&key);
         self.last = last;
         self.block_row(Spacing::Call, kind, header);
+        if let Some(row) = self.body.last() {
+            self.folds.insert(row.id, key.clone());
+        }
         if opened {
             for row in &group.rows {
                 self.append(row.kind.clone(), row.line.clone());
@@ -1372,39 +1414,51 @@ impl Core {
         }
         line
     }
-    /// A click on a row of the transcript: the file a finished call wrote, or
-    /// a block of calls the row folds or opens. `Relay` reads the transcript
-    /// again, which is how a folded block comes back and an open one folds.
-    pub fn row_click(&mut self, text: &str) -> Action {
-        if let Some(output) = self.call_output(text) {
-            return Action::View(output.to_owned());
-        }
-        let Some(key) = self.folds.get(text).cloned() else {
+    /// A click on the transcript row `id`: the file a finished call wrote, or
+    /// the block of calls a header row folds or opens. `Relay` says the rows
+    /// changed under the reader, which is how a folded block comes back and an
+    /// open one folds.
+    pub fn row_click(&mut self, id: u64) -> Action {
+        let Some(row) = self.body.iter().find(|row| row.id == id) else {
             return Action::None;
         };
-        if !self.opened.remove(&key) {
+        if let RowKind::Call {
+            artifact: Some(artifact),
+            ..
+        } = &row.kind
+        {
+            return Action::View(artifact.clone());
+        }
+        let Some(key) = self.folds.get(&id).cloned() else {
+            return Action::None;
+        };
+        let was = self.opened.remove(&key);
+        if !was {
             if self.opened.len() >= OUTPUTS {
                 self.opened.clear();
             }
             self.opened.insert(key.clone());
         }
-        self.relay(&key);
+        self.relay(id, &key, was);
         Action::Relay
     }
-    /// Replace one block's header with the rows it folds or opens.
-    fn relay(&mut self, key: &str) {
+    /// Replace the header row `id`, and the rows an open block showed under
+    /// it, with the header and the rows the block shows now. The rows from
+    /// there on take new ids, in order, and a header among them keeps its
+    /// block.
+    fn relay(&mut self, id: u64, key: &str, was: bool) {
         let Some(group) = self.groups.get(key).cloned() else {
             return;
         };
-        let Some(index) = self
-            .body
-            .iter()
-            .position(|row| self.folds.get(&row.line.text()) == Some(&key.to_owned()))
-        else {
+        let Some(index) = self.body.iter().position(|row| row.id == id) else {
             return;
         };
         let opened = self.opened.contains(key);
-        self.body.remove(index);
+        let shown = match was {
+            true => 1 + group.rows.len(),
+            false => 1,
+        };
+        let end = (index + shown).min(self.body.len());
         let mut rows = vec![Row::new(
             0,
             RowKind::Call {
@@ -1420,11 +1474,27 @@ impl Core {
         if opened {
             rows.extend(group.rows.iter().cloned());
         }
-        self.body.splice(index..index, rows);
-        for row in &mut self.body[index..] {
-            row.id = self.next_row;
+        let added = rows.len();
+        self.folds.remove(&id);
+        self.body.splice(index..end, rows);
+        let mut moved = BTreeMap::new();
+        for (offset, row) in self.body[index..].iter_mut().enumerate() {
+            let fresh = self.next_row;
             self.next_row = self.next_row.wrapping_add(1);
+            if offset >= added
+                && let Some(key) = self.folds.remove(&row.id)
+            {
+                moved.insert(fresh, key);
+            }
+            row.id = fresh;
         }
+        moved.insert(self.body[index].id, key.to_owned());
+        self.folds.extend(moved);
+        // The newest user message's first row moves with the rows after it.
+        self.user_row = self.user_row.map(|row| match row > index {
+            true => (row + added).saturating_sub(end - index),
+            false => row,
+        });
         self.body_bytes = (self.body.iter()).map(Row::bytes).sum();
         self.body_gen = self.body_gen.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
@@ -1559,8 +1629,9 @@ impl Core {
         }
     }
     /// Keep only what the window budget holds: the oldest rows leave, and the
-    /// row the top pins moves up with them. When rows leave, one note says
-    /// how many did, so a reader knows the transcript is not the whole log.
+    /// row the top pins moves up with them. How many left is `earlier`'s one
+    /// note, never a row of the window: a note that went through the window
+    /// would trim itself.
     fn trim(&mut self) {
         let mut drop = 0;
         let mut bytes = self.body_bytes;
@@ -1580,28 +1651,18 @@ impl Core {
             Some(row) => row.id.max(self.window_first),
             None => self.next_row,
         };
-        self.user_row = match self.user_row {
-            Some(0) | None => None,
-            Some(index) => Some(index.saturating_sub(drop)),
-        };
-        // One note says how many rows went. It is written here, not through
-        // `append`: a note that went through the window again would trim
-        // itself, and a budget smaller than one note would never settle.
-        let text = format!("{} left this view", plural(drop, "earlier row"));
-        let id = self.next_row;
-        self.next_row = self.next_row.wrapping_add(1);
-        self.body_bytes += text.len();
-        self.body.push(Row {
-            id,
-            kind: RowKind::Note {
-                level: Level::Detail,
-            },
-            line: Line::new(Style::Secondary, &text),
-            links: Vec::new(),
-            space: Spacing::Text,
-        });
-        self.last = None;
+        self.user_row = self.user_row.and_then(|index| index.checked_sub(drop));
         self.live_gen = self.live_gen.wrapping_add(1);
+    }
+    /// The one note at the top of the window that says how many rows the
+    /// budget dropped, so a reader knows the transcript is not the whole log.
+    /// Rows read back from before the window stand in its place.
+    pub fn earlier(&self) -> Option<Line> {
+        (self.dropped > 0 && self.head == 0).then(|| {
+            let rows = usize::try_from(self.dropped).unwrap_or(usize::MAX);
+            let text = format!("{} left this view", plural(rows, "earlier row"));
+            Line::raw(Style::Secondary, text)
+        })
     }
     /// A failure: its name on the status line and, when facts locate its
     /// cause, the whole of it in a note.
@@ -1631,19 +1692,21 @@ impl Core {
             self.flush();
             self.stream_style = style;
         }
+        // The record completes the text as it was sent, newlines and all,
+        // so what streamed is kept as it came, not as it shows.
+        self.streamed_text.push_str(text);
         for (index, part) in text.split('\n').enumerate() {
             if index > 0 {
                 let line = std::mem::take(&mut self.stream);
                 self.line(line);
             }
-            let part = safe(part);
-            self.streamed_text.push_str(&part);
-            self.stream.push_str(&part);
+            self.stream.push_str(&safe(part));
         }
         self.live_gen = self.live_gen.wrapping_add(1);
     }
     pub fn line(&mut self, text: String) {
-        let blank = text.trim().is_empty();
+        // A blank row inside a fence is the code's own, not a paragraph break.
+        let blank = text.trim().is_empty() && !self.blocks.fenced();
         let rows = self.blocks.push(&text, self.stream_style);
         for row in rows {
             self.text_row(row);
@@ -1962,15 +2025,9 @@ impl Core {
             line.0.extend(Line::parts(note).0);
             line
         });
+        // The row a click opens this call's output from: its kind names the
+        // file, and the row keeps no other mark of it.
         let line = self.call(call, note, "$ ");
-        // The row a click opens this call's output from: the file is named on
-        // the row, and the row keeps no other mark of it.
-        if let Some(output) = &call.output {
-            if self.outputs.len() >= OUTPUTS {
-                self.outputs.clear();
-            }
-            self.outputs.insert(line.text(), output.clone());
-        }
         let elapsed = result.and_then(|r| r.elapsed_ms);
         self.call_row(call, line, elapsed, !fine);
     }
@@ -2522,6 +2579,16 @@ impl Core {
                 rank: 1,
             });
         }
+        // Every call is allowed: the line names it as long as it shows
+        // anything, in the accent, never inside the profile's words.
+        if self.meta.auto {
+            parts.push(Token {
+                text: "auto".into(),
+                style: Style::Accent,
+                action: None,
+                rank: 1,
+            });
+        }
         if self.meta.http {
             parts.push(Token {
                 text: "HTTP allowed".into(),
@@ -2634,7 +2701,8 @@ impl Core {
         text.extend(cells[at + span..].iter());
         Line::raw(Style::Accent, text)
     }
-    /// The row under the input: the session's name, or its id, at the end.
+    /// The row under the input: the session's name, or its id, at the end,
+    /// never wider than the screen.
     pub fn bottom_rule(&self, width: usize) -> Line {
         let name = self.meta.name.as_deref().unwrap_or(&self.meta.id);
         let badge = format!(" {} ", safe(name));
@@ -2643,6 +2711,7 @@ impl Core {
         Line::raw(Style::Accent, "─".repeat(rules))
             .and(Style::Name, badge)
             .and(Style::Accent, "─".repeat(3))
+            .clip(width)
     }
     /// The bottom rule, with the prompt's rows out of sight under the input
     /// counted on the middle of the row: the count is centred on the whole
@@ -2666,11 +2735,16 @@ impl Core {
         let room = width.saturating_sub(at + span + 4);
         let badge = clip(&format!(" {} ", safe(name)), room);
         let rules = width.saturating_sub(columns(&badge) + 3);
+        // A row too narrow for the count beside the closing rule cells keeps
+        // the plain rule: nothing is drawn wider than the screen.
+        let Some(after) = rules.checked_sub(at + span) else {
+            return line;
+        };
         let text = format!(
             "{}{}{}",
             "\u{2500}".repeat(at),
             label,
-            "\u{2500}".repeat(rules - at - span)
+            "\u{2500}".repeat(after)
         );
         Line::raw(Style::Accent, text)
             .and(Style::Name, badge)
@@ -2898,7 +2972,8 @@ impl Core {
     /// session and its launcher beside it when the screen has room, inset two
     /// cells at each side and set off by a blank row over and under it; else
     /// the same facts on one row after the name's own glyphs, with the one
-    /// blank row that sets the transcript apart.
+    /// blank row that sets the transcript apart. The note that says how many
+    /// rows left the window follows it, once.
     pub fn banner(&self, local: &mut Local, program: &Program) {
         local.head = match self.big_banner(local, program) {
             Some(rows) => {
@@ -2909,6 +2984,7 @@ impl Core {
             None => vec![self.small_banner(program)],
         };
         local.head.push(Line(Vec::new()));
+        local.head.extend(self.earlier());
     }
     /// The facts the banner shows, one to a row: the program and its version,
     /// the session's name and id, and the launcher its commands run through.
@@ -3001,13 +3077,20 @@ impl Core {
         let mut body: Vec<&Line> = local.head_rows.iter().chain(local.rows.iter()).collect();
         body.extend(tail.iter());
         let total = body.len();
+        // A reader scrolled back keeps the rows being read: what the turn
+        // added under them since the last frame moves the offset with it.
+        // A new width or a window that moved its rows reflows everything,
+        // and nothing is carried over it.
+        let layout = (self.body_gen, local.wrap_width);
+        if local.scroll > 0 && local.seen.1 == layout {
+            local.scroll = (local.scroll + total).saturating_sub(local.seen.0);
+        }
+        local.seen = (total, layout);
         let mut viewport = height.saturating_sub(pinned_len);
         let mut scroll = local.scroll.min(total.saturating_sub(viewport));
         let mut sticky = sticky_at(local.user_screen, total, viewport, scroll);
-        let mut head_rows = 0;
         if sticky.is_some() {
             viewport -= 1;
-            head_rows = 1;
             scroll = scroll.min(total.saturating_sub(viewport));
             sticky = sticky_at(local.user_screen, total, viewport, scroll);
         }
@@ -3015,6 +3098,8 @@ impl Core {
         local.scroll = scroll;
         let wants = scroll > 0 && scroll + viewport >= total;
         let from = total.saturating_sub(viewport + scroll);
+        local.shown = (from, viewport);
+        local.sticky = sticky;
         let width = usize::from(width as u16).max(1);
         let height = usize::from(height as u16).max(1);
         let mut rows = Vec::with_capacity(height);
@@ -3034,11 +3119,9 @@ impl Core {
                 .unwrap_or_else(|| Line(Vec::new()));
             push!(line, Block::User, Vec::new());
         }
-        for (offset, line) in (body.iter())
-            .skip(from)
-            .take(viewport.saturating_sub(head_rows))
-            .enumerate()
-        {
+        // The pinned row takes the viewport's spare row: the rows under it
+        // are the viewport's own, from `from` to the newest.
+        for (offset, line) in body.iter().skip(from).take(viewport).enumerate() {
             let block = if from + offset < head_len && sticky.is_none() {
                 Block::Banner
             } else if line.0.iter().any(|(style, _)| *style == Style::User) {
@@ -3075,9 +3158,6 @@ impl Core {
             hits,
             cursor,
             shown: (from, viewport),
-            head_rows: head_len,
-            body_rows: local.rows.len(),
-            sticky,
             wants,
         }
     }
@@ -3101,6 +3181,9 @@ pub struct Local {
     /// it: a push wraps only what it adds, and a table is boxed as one run.
     pub rows: Vec<Line>,
     pub starts: Vec<usize>,
+    /// The id of each body row `starts` covers, as it was when wrapped: a
+    /// click resolves to the row the reader saw, whatever moved since.
+    pub ids: Vec<u64>,
     /// How many of the core's body rows `rows` covers, at what width, and how
     /// many the window had already dropped when it began.
     pub wrapped: usize,
@@ -3126,6 +3209,13 @@ pub struct Local {
     /// How far `scroll` can go before the newest row fills the screen: the
     /// terminal's own count, kept so a wheel notch cannot pass the oldest row.
     pub scroll_max: usize,
+    /// The rows the last frame counted, and the layout it counted them in:
+    /// what a scrolled-back reader's offset grows by when rows are added.
+    pub seen: (usize, (u64, usize)),
+    /// Where the last frame's transcript began and how many rows it drew,
+    /// and the row it pinned at its top: a click resolves through them.
+    pub shown: (usize, usize),
+    pub sticky: Option<usize>,
     /// The next draw replaces the screen: the transcript was replayed after
     /// an edit or a session switch, so rows it dropped must leave the screen.
     pub repaint: bool,
@@ -3140,12 +3230,14 @@ impl Local {
         if width != self.wrap_width || self.wrap_base != core.body_gen {
             self.head_rows.clear();
             self.starts.clear();
+            self.ids.clear();
             self.rows.clear();
             self.wrapped = 0;
             self.user_screen = None;
         }
         if self.wrapped > core.body.len() {
             self.starts.clear();
+            self.ids.clear();
             self.rows.clear();
             self.wrapped = 0;
             self.user_screen = None;
@@ -3173,14 +3265,16 @@ impl Local {
                     end += 1;
                 }
                 self.rows.extend(grid::table(&body[from..end], width));
-                for _ in from..end {
+                for row in &body[from..end] {
                     self.starts.push(start);
+                    self.ids.push(row.id);
                 }
                 from = end;
                 continue;
             }
             self.rows.extend(grid::row(&body[from], width));
             self.starts.push(start);
+            self.ids.push(body[from].id);
             from += 1;
         }
         self.wrapped = body.len();
@@ -3196,12 +3290,36 @@ impl Local {
         if from >= self.starts.len() {
             self.rows.clear();
             self.starts.clear();
+            self.ids.clear();
             return;
         }
         self.rows.truncate(self.starts[from]);
         self.starts.truncate(from);
+        self.ids.truncate(from);
         self.wrapped = from;
         self.user_screen = None;
+    }
+    /// The id of the transcript row a click on screen row `row` lands on, as
+    /// the last frame drew it: a wrapped row's own body row, never its text.
+    /// The banner, the live rows and the pinned block have none.
+    pub fn row_id(&self, row: usize) -> Option<u64> {
+        let (from, viewport) = self.shown;
+        if row >= viewport + usize::from(self.sticky.is_some()) {
+            return None;
+        }
+        // The pinned row is the first of the transcript's, and the rows under
+        // it go on from `from`.
+        let absolute = match (self.sticky, row) {
+            (Some(pinned), 0) => pinned,
+            (Some(_), row) => from + row - 1,
+            (None, row) => from + row,
+        };
+        let index = absolute.checked_sub(self.head_rows.len())?;
+        if index >= self.rows.len() {
+            return None;
+        }
+        let body = self.starts.partition_point(|start| *start <= index);
+        self.ids.get(body.checked_sub(1)?).copied()
     }
     /// The cells a transcript row may fill: one short of the screen, so a
     /// wrap never depends on the last column.
@@ -3265,9 +3383,12 @@ impl Local {
             selection.end = (mouse.row, mouse.column);
         }
     }
-    /// The cells a drag held, once the button is let go of.
+    /// The cells a drag held, once the button is let go of. A click that
+    /// never moved holds nothing: it focuses or places, and copies nothing.
     pub fn released(&mut self) -> Option<Selection> {
-        self.selection.take()
+        self.selection
+            .take()
+            .filter(|selection| selection.start != selection.end)
     }
     /// A prompt waiting for the turn's next pause: the `»` of the input's
     /// frame in the accent, its place in the queue when several wait, and its
@@ -3444,29 +3565,35 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_holds_too_much_drops_its_oldest_rows_and_says_so() {
+    fn a_full_window_says_once_at_its_top_how_many_rows_left() {
         let mut core = Core {
-            window: 40,
+            window: 1024,
             ..Core::default()
         };
-        for n in 0..20 {
-            core.row(Line::raw(Style::Plain, format!("row {n}")));
+        for n in 0..200 {
+            core.row(Line::raw(
+                Style::Plain,
+                format!("{n:03} {}", "x".repeat(46)),
+            ));
         }
         assert!(core.dropped > 0, "the budget pushed rows out");
-        assert!(core.body_bytes <= 40 + 64, "the window stayed bounded");
-        let first = core.body.first().unwrap().id;
+        assert!(core.body_bytes <= 1024, "the window stayed bounded");
         assert_eq!(
-            core.window_first, first,
+            core.window_first,
+            core.body.first().unwrap().id,
             "the window starts at what it holds"
         );
-        assert!(
-            core.body
-                .iter()
-                .any(|row| row.text().ends_with("left this view")),
-            "one note says rows went"
+        let notes = (core.body.iter())
+            .filter(|row| row.text().ends_with("left this view"))
+            .count();
+        assert_eq!(notes, 0, "no row of the window says it");
+        let note = core.earlier().expect("one note at the window's top").text();
+        assert_eq!(
+            note,
+            format!("{} earlier rows left this view", core.dropped)
         );
         assert!(
-            !core.body.iter().any(|row| row.text() == "row 0"),
+            !core.body.iter().any(|row| row.text().starts_with("000 ")),
             "the oldest row left"
         );
     }
@@ -3537,81 +3664,31 @@ mod tests {
     }
 
     #[test]
-    fn a_click_names_the_transcript_row_it_landed_on() {
-        // Two banner rows, three transcript rows, one live row, drawn from the
-        // first transcript row: `shown` counts every one of them.
-        let frame = Frame {
-            size: Size {
-                width: 20,
-                height: 8,
-            },
-            rows: Vec::new(),
-            blocks: Vec::new(),
-            hits: Vec::new(),
-            cursor: None,
+    fn a_click_resolves_to_the_body_row_the_frame_drew() {
+        // Two banner rows, then body rows 10, 11 (two screen rows) and 12,
+        // and one live row under them.
+        let blank = || Line(Vec::new());
+        let mut local = Local {
+            head_rows: vec![blank(); 2],
+            rows: vec![blank(); 4],
+            starts: vec![0, 1, 3],
+            ids: vec![10, 11, 12],
             shown: (2, 6),
-            head_rows: 2,
-            body_rows: 3,
-            sticky: None,
-            wants: false,
+            ..Local::default()
         };
-        assert_eq!(frame.body_index(0), Some(0), "the first transcript row");
-        assert_eq!(frame.body_index(2), Some(2), "the last one it keeps");
-        assert_eq!(frame.body_index(3), None, "a live row has no id");
-        assert_eq!(frame.body_index(6), None, "nothing is drawn there");
-        // A sticky row is the transcript's own row, and not drawn again.
-        let pinned = Frame {
-            size: Size {
-                width: 20,
-                height: 8,
-            },
-            rows: Vec::new(),
-            blocks: Vec::new(),
-            hits: Vec::new(),
-            cursor: None,
-            shown: (1, 6),
-            head_rows: 2,
-            body_rows: 3,
-            sticky: Some(3),
-            wants: false,
-        };
-        assert_eq!(
-            pinned.body_index(0),
-            Some(1),
-            "the pinned row, counted past the banner"
-        );
-        assert_eq!(
-            pinned.body_index(1),
-            None,
-            "the row below it is still the banner's"
-        );
-        assert_eq!(
-            pinned.body_index(2),
-            Some(0),
-            "and then the transcript begins"
-        );
-        // A frame that starts in the banner answers nothing for those rows.
-        let banner = Frame {
-            size: Size {
-                width: 20,
-                height: 8,
-            },
-            rows: Vec::new(),
-            blocks: Vec::new(),
-            hits: Vec::new(),
-            cursor: None,
-            shown: (0, 6),
-            head_rows: 2,
-            body_rows: 3,
-            sticky: None,
-            wants: false,
-        };
-        assert_eq!(banner.body_index(1), None, "the second banner row");
-        assert_eq!(
-            banner.body_index(2),
-            Some(0),
-            "the first transcript row it drew"
-        );
+        assert_eq!(local.row_id(0), Some(10), "the first transcript row");
+        assert_eq!(local.row_id(1), Some(11));
+        assert_eq!(local.row_id(2), Some(11), "a wrapped row is its body row's");
+        assert_eq!(local.row_id(3), Some(12));
+        assert_eq!(local.row_id(4), None, "a live row has no id");
+        assert_eq!(local.row_id(6), None, "nothing is drawn there");
+        // A pinned row is the transcript's own, drawn above the rest.
+        local.shown = (1, 5);
+        local.sticky = Some(4);
+        assert_eq!(local.row_id(0), Some(11), "the pinned row");
+        assert_eq!(local.row_id(1), None, "the banner's second row");
+        assert_eq!(local.row_id(2), Some(10), "and then the transcript");
+        assert_eq!(local.row_id(6), None, "past the rows drawn");
     }
 
     #[test]
@@ -3624,12 +3701,102 @@ mod tests {
         assert_eq!(core.pending, ["third"]);
     }
 
+    fn program() -> Program {
+        Program {
+            name: "lh",
+            title: "",
+            version: "",
+        }
+    }
+
     #[test]
-    fn a_core_names_the_output_of_a_finished_call() {
+    fn a_pinned_user_row_leaves_the_newest_row_on_screen() {
         let mut core = Core::default();
-        core.outputs.insert("$ ls".into(), "out.txt".into());
-        assert_eq!(core.call_output("$ ls"), Some("out.txt"));
-        assert_eq!(core.call_output("$ cat"), None);
+        core.user("mine");
+        for n in 0..30 {
+            core.row(Line::raw(Style::Plain, format!("row {n}")));
+        }
+        let mut local = Local {
+            width: 40,
+            height: 12,
+            ..Local::default()
+        };
+        let frame = core.frame(&mut local, Moment::default(), &program());
+        let texts: Vec<String> = frame.rows.iter().map(Line::text).collect();
+        assert!(local.sticky.is_some(), "the user row is pinned: {texts:?}");
+        assert_eq!(texts[0], "mine");
+        assert!(texts.iter().any(|text| text == "row 29"), "{texts:?}");
+    }
+
+    #[test]
+    fn scrolled_back_rows_stay_put_while_rows_are_added() {
+        let mut core = Core::default();
+        for n in 0..30 {
+            core.row(Line::raw(Style::Plain, format!("row {n}")));
+        }
+        let mut local = Local {
+            width: 40,
+            height: 12,
+            scroll: 6,
+            ..Local::default()
+        };
+        let first = core.frame(&mut local, Moment::default(), &program());
+        for n in 30..35 {
+            core.row(Line::raw(Style::Plain, format!("row {n}")));
+        }
+        let second = core.frame(&mut local, Moment::default(), &program());
+        assert_eq!(second.shown.0, first.shown.0, "the rows read stay put");
+        assert_eq!(second.rows[0].text(), first.rows[0].text());
+        assert_eq!(local.scroll, 11);
+    }
+
+    #[test]
+    fn a_narrow_rule_is_as_wide_as_the_screen() {
+        let core = Core::default();
+        for width in 1..12 {
+            let rule = core.bottom_rule_counted(width, 5, false).text();
+            assert_eq!(crate::width::columns(&rule), width, "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_status_line_keeps_auto() {
+        let mut core = Core::default();
+        // The profile's words do not fit beside it: they go, and it stays.
+        core.meta.head = "provider/a-long-model-name high".into();
+        core.meta.auto = true;
+        let status = core.status(30, false).text();
+        assert!(status.contains("auto"), "{status:?}");
+    }
+
+    #[test]
+    fn a_cut_off_reply_is_completed_from_its_record_across_lines() {
+        let mut core = Core::default();
+        core.update(
+            Event::Text {
+                content: "a\nb".into(),
+            },
+            Moment::default(),
+        );
+        let record = Message::text(Role::Assistant, "a\nb\nc".into());
+        core.message(&record, Moment::default());
+        let texts: Vec<String> = core.body.iter().map(Row::text).collect();
+        assert_eq!(texts, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_click_without_a_drag_selects_nothing() {
+        let mut local = Local::default();
+        let at = |column, code| Mouse {
+            code,
+            column,
+            row: 3,
+        };
+        local.hold(&at(4, lh_core::keys::Code::Click));
+        assert!(local.released().is_none(), "a click copies nothing");
+        local.hold(&at(4, lh_core::keys::Code::Click));
+        local.drag(&at(9, lh_core::keys::Code::Drag));
+        assert!(local.released().is_some(), "a drag still copies");
     }
 
     #[test]

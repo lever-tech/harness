@@ -280,7 +280,7 @@ impl State {
         let command = self.prompt.text.starts_with('/') && !self.prompt.text.contains('\n');
         let action = match bound {
             Bound::ListClose if listed => {
-                self.local.pick = None;
+                self.core.close_pick(&mut self.local);
                 Action::None
             }
             Bound::ListUp | Bound::ListDown if listed => {
@@ -323,11 +323,11 @@ impl State {
             }
             Bound::AppQuit if !typed => Action::Quit,
             Bound::TurnCancel if self.activity.is_some() => {
-                self.local.pick = None;
+                self.core.close_pick(&mut self.local);
                 Action::Cancel
             }
             Bound::EditorOpen => {
-                self.local.pick = None;
+                self.core.close_pick(&mut self.local);
                 Action::Edit
             }
             // Every command over what is typed: the palette fills the prompt
@@ -412,47 +412,33 @@ impl State {
         }
         Action::None
     }
-    /// The word the open list filters by, or `None` once the prompt left it:
-    /// the text before it changed, the cursor went before it, or it holds
-    /// what its kind cannot.
-    fn word(&self) -> Option<&str> {
-        let pick = self.local.pick.as_ref()?;
-        let (text, cursor) = (&self.prompt.text, self.prompt.cursor);
-        if !text.starts_with(&pick.head) || cursor < pick.start {
-            return None;
-        }
-        let word = &text[pick.start..cursor];
-        let spaces = pick.kind == Kind::Argument;
-        let bad = |ch: char| ch == '\n' || (!spaces && ch.is_whitespace());
-        (!word.contains(bad)).then_some(word)
-    }
     /// Filter the open list by the prompt's word, or close it.
     fn refilter(&mut self) {
-        match self.word().map(str::to_owned) {
-            Some(word) => self.local.pick.as_mut().unwrap().filter(&word),
-            None => self.local.pick = None,
-        }
-        if (self.local.pick.as_ref()).is_some_and(|pick| {
-            matches!(pick.kind, Kind::Command | Kind::Palette) && pick.matches().is_empty()
-        }) {
-            self.local.pick = None;
-        }
+        self.core.refilter(&mut self.local);
     }
     /// Close the list and put its choice in place of the word. `run` sends
     /// the line, or expands the snippet; else a command that takes an
     /// argument gets its space.
     fn take_pick(&mut self, run: bool) -> Action {
-        let Some(pick) = self.local.pick.take() else {
+        // A list whose word the prompt no longer holds closes, taking nothing.
+        if self.core.word(&self.local).is_none() {
+            self.local.pick = None;
             return Action::None;
-        };
-        let Some(item) = pick.chosen().cloned() else {
+        }
+        let Some(item) = (self.local.pick.as_ref()).and_then(|pick| pick.chosen().cloned()) else {
+            self.local.pick = None;
             return Action::None;
         };
         // Enter on the palette runs the command it names, leaving the draft
-        // as it is: a draft in hand is not lost to a command.
-        if pick.kind == Kind::Palette && run {
+        // as it was before the palette opened: a draft in hand is not lost to
+        // a command, and the letters that found it leave with the list.
+        if (self.local.pick.as_ref()).is_some_and(|pick| pick.kind == Kind::Palette) && run {
+            self.core.close_pick(&mut self.local);
             return self.run_choice(&item.value);
         }
+        let Some(pick) = self.local.pick.take() else {
+            return Action::None;
+        };
         let cursor = self.prompt.cursor;
         if let Err(error) = self.prompt.splice(pick.start, cursor, &item.value) {
             self.fail(&error);
@@ -665,6 +651,25 @@ impl State {
         self.core
             .input(&self.local, self.clock.moment(), self.turn_time(), height)
     }
+    /// What a key or a paste does. A question that waits takes it first, and
+    /// what the question does not take is read as if none waited: the reader
+    /// can still scroll, close a list, and write the next prompt.
+    pub fn press(&mut self, input: &Input, now: Instant) -> Action {
+        if self.asking() {
+            let action = self.answer(input, now);
+            if action != Action::None {
+                return action;
+            }
+        }
+        match input {
+            Input::Key(key) => self.key(*key),
+            Input::Paste(text) => {
+                self.paste(text.as_deref());
+                Action::None
+            }
+            Input::Mouse(_) => Action::None,
+        }
+    }
     /// What `input`, read at `now`, does to the call waiting: the core's own
     /// answer, with this view's clock mark and the lists it has open.
     pub fn answer(&mut self, input: &Input, now: Instant) -> Action {
@@ -672,11 +677,14 @@ impl State {
         let open = self.local.confirm.is_some() || self.local.pick.is_some();
         self.core.answer(input, moment, open)
     }
-    /// A click on a row of the transcript: the file a finished call wrote, or
-    /// a block of calls the row folds or opens. `Relay` reads the transcript
-    /// again, which is how a folded block comes back and an open one folds.
-    pub fn row_click(&mut self, text: &str) -> Action {
-        self.core.row_click(text)
+    /// A click on screen row `row` of the transcript, as the last frame drew
+    /// it: the file a finished call wrote, or a block of calls the row folds
+    /// or opens. A row that has neither does nothing.
+    pub fn row_click(&mut self, row: usize) -> Action {
+        match self.local.row_id(row) {
+            Some(id) => self.core.row_click(id),
+            None => Action::None,
+        }
     }
     /// What a click at `column` of `row`, counted from the screen's top,
     /// does: the pinned rows' own answer.
@@ -734,6 +742,7 @@ impl State {
             }
             Click::Jump(start) => {
                 self.prompt.leap(start);
+                self.refilter();
                 None
             }
             Click::Cancel => (self.activity.is_some()).then_some(Action::Cancel),
@@ -807,6 +816,17 @@ mod tests {
             control: true,
             ..Key::new(Code::Char(ch))
         })
+    }
+    /// A click on the `nth` screen row, counted from the first, that starts
+    /// with `text`, as a frame `width` columns wide drew it.
+    fn click_row(ui: &mut State, width: usize, text: &str, nth: usize) -> Action {
+        let frame = ui.frame(width, 30);
+        let row = (frame.rows.iter().enumerate())
+            .filter(|(_, line)| line.text().starts_with(text))
+            .map(|(row, _)| row)
+            .next()
+            .unwrap_or_else(|| panic!("no row starts with {text:?}"));
+        ui.row_click(row + nth)
     }
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
@@ -1356,8 +1376,36 @@ mod tests {
         let row = texts(&ui.take()).remove(0);
         assert!(row.starts_with("$ pwd"), "{row:?}");
         // The row a click lands on opens the file, never the output's text.
-        assert_eq!(ui.call_output(&row), Some("c1.out"));
-        assert_eq!(ui.call_output("$ pwd"), None, "the note is part of the row");
+        assert_eq!(
+            click_row(&mut ui, 80, "$ pwd", 0),
+            Action::View("c1.out".into())
+        );
+    }
+
+    #[test]
+    fn a_wrapped_calls_second_row_opens_its_file() {
+        let mut ui = state();
+        let call = Call {
+            id: "c1".into(),
+            description: String::new(),
+            command: format!("echo {}", "x".repeat(115)),
+            input: None,
+            output: Some("c1.out".into()),
+            view: false,
+            tool: "shell",
+            since: ui.clock.moment(),
+            why: None,
+        };
+        let message = Message {
+            tool_call_id: Some("c1".into()),
+            result: Some(ToolResult::new(lh_core::conversation::Status::Exited)),
+            ..Message::text(Role::Tool, "output".into())
+        };
+        ui.result(&call, &message);
+        assert_eq!(
+            click_row(&mut ui, 40, "$ echo", 1),
+            Action::View("c1.out".into())
+        );
     }
 
     #[test]
@@ -2415,21 +2463,52 @@ mod tests {
         );
         // The row a click lands on opens the block again: the rows it showed
         // come back under it, and its arrow turns over.
-        assert_eq!(ui.row_click(folded), Action::Relay);
+        assert_eq!(click_row(&mut ui, 80, folded, 0), Action::Relay);
         let opened = "▾ 2 calls · 1.2s · run";
         assert_eq!(
             row_texts(&ui.fold(&records)),
             ["go", "", opened, "$ run  0.6s", "$ run  0.6s", "", "done"],
             "opening it shows the rows it folded"
         );
-        // The opened row folds it again, and a row that folds nothing does
-        // what a row of the transcript does.
-        assert_eq!(ui.row_click(opened), Action::Relay);
+        // A row that folds nothing does what a row of the transcript does,
+        // and the opened row folds it again.
+        assert_eq!(click_row(&mut ui, 80, "$ run", 0), Action::None);
+        assert_eq!(click_row(&mut ui, 80, opened, 0), Action::Relay);
         assert_eq!(
             row_texts(&ui.fold(&records)),
             ["go", "", folded, "", "done"]
         );
-        assert_eq!(ui.row_click("$ run"), Action::None);
+    }
+
+    #[test]
+    fn a_wrapped_fold_header_opens_on_a_click() {
+        let mut ui = state();
+        let label = "l".repeat(60);
+        let mut reply = Message::text(Role::Assistant, String::new());
+        for id in ["one", "two"] {
+            reply.tool_calls.push(ToolCall::shell(
+                id.into(),
+                format!(r#"{{"command":"true","description":"{label}"}}"#),
+            ));
+        }
+        let result = || ToolResult::new(lh_core::conversation::Status::Exited);
+        let messages = [
+            Message::text(Role::User, "go".into()),
+            reply,
+            Message::tool("one".into(), result(), "exit 0".into()),
+            Message::tool("two".into(), result(), "exit 0".into()),
+            Message::text(Role::Assistant, "done".into()),
+        ];
+        replay(&mut ui, &messages);
+        assert_eq!(click_row(&mut ui, 40, "▸ 2 calls", 1), Action::Relay);
+        let frame = ui.frame(40, 30);
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|line| line.text().starts_with("▾ 2 calls")),
+            "the block opened"
+        );
     }
 
     #[test]
@@ -2689,6 +2768,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn shell(command: &str) -> Request {
+        Request::Shell(ShellCall {
+            tool_call_id: "one".into(),
+            command: command.into(),
+            description: String::new(),
+            environment: environment(&["/bin/sh", "-c"]),
+            timeout: 1,
+            input: None,
+            output: None,
+            view: false,
+        })
+    }
+
+    #[test]
+    fn input_a_question_does_not_take_works_as_it_would_without_one() {
+        let mut ui = state();
+        let now = ui.clock.now();
+        ui.ask(&shell("true"), None, WHY, now);
+        let key = |code| Input::Key(Key::new(code));
+        let ctrl_p = Input::Key(Key {
+            control: true,
+            ..Key::new(Code::Char('p'))
+        });
+        assert_eq!(ui.press(&ctrl_p, now), Action::None);
+        assert!(
+            ui.local.pick.is_some(),
+            "the palette opens over the question"
+        );
+        assert_eq!(ui.press(&key(Code::Esc), now), Action::None);
+        assert!(ui.local.pick.is_none(), "esc closes the list first");
+        assert!(ui.asking(), "and leaves the question waiting");
+        ui.local.scroll_max = 40;
+        assert_eq!(ui.press(&key(Code::PageUp), now), Action::None);
+        assert!(ui.local.scroll > 0, "page up scrolls the transcript");
+        assert_eq!(ui.press(&key(Code::Esc), now), Action::Cancel);
+    }
+
+    #[test]
+    fn a_tall_call_says_what_its_question_hides_and_v_shows_it() {
+        let mut ui = state();
+        let now = ui.clock.now();
+        let command: Vec<String> = (0..30).map(|n| format!("echo {n}")).collect();
+        ui.ask(&shell(&command.join("\n")), None, WHY, now);
+        let rows = texts(&ui.core.approval(80, 5, None));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(
+            rows[3].contains("more rows") && rows[3].ends_with("v shows the whole call"),
+            "{rows:?}"
+        );
+        match ui.press(&Input::Key(Key::new(Code::Char('v'))), now) {
+            Action::Page(text) => assert!(text.contains("echo 29"), "{text}"),
+            other => panic!("v pages the call: {other:?}"),
+        }
+        assert!(ui.asking(), "paging answers nothing");
     }
 
     #[test]
@@ -3108,8 +3243,12 @@ mod tests {
         let (live, row, _) = ui.input(6);
         let shown = texts(&live);
         // The command, then the keys: the details between them are what a
-        // screen this short gives up.
-        assert_eq!(shown[0], "? cat", "{shown:?}");
+        // screen this short gives up, and the command's row says so.
+        assert!(shown[0].starts_with("? cat"), "{shown:?}");
+        assert!(
+            shown[0].ends_with("2 more rows · v shows the whole call"),
+            "{shown:?}"
+        );
         assert_eq!(
             shown[1], "y runs it once · n declines · esc cancels the turn",
             "{shown:?}"
@@ -3484,11 +3623,11 @@ mod tests {
         assert_eq!(ui.key(Key::new(Code::Tab)), Action::None);
         assert_eq!(ui.prompt.text, "look at /help");
         assert!(ui.local.pick.is_none());
-        // Enter runs the command it names and leaves the draft as it was.
+        // Enter runs the command it names; the letters that filtered the
+        // list leave with it.
         ui.prompt.set("look at ".into());
         control(&mut ui, 'p');
         ui.key(Key::new(Code::Char('h')));
-        let draft = ui.prompt.text.clone();
         assert_eq!(
             ui.key(Key::new(Code::Enter)),
             Action::Run(Command {
@@ -3496,7 +3635,10 @@ mod tests {
                 arg: None
             })
         );
-        assert_eq!(ui.prompt.text, draft, "the draft is still there");
+        assert_eq!(
+            ui.prompt.text, "look at ",
+            "the draft is as it was before the palette opened"
+        );
     }
 
     #[test]

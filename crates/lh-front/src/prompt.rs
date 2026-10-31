@@ -78,8 +78,15 @@ impl Prompt {
         let _ = self.edit(start, end, "");
     }
     /// Replace `start..end` with `text`; the cursor goes after it. Fails
-    /// past the prompt's limit, having changed nothing.
+    /// past the prompt's limit, or for a range the text does not hold whole
+    /// (reversed, past its end, or inside a character), having changed
+    /// nothing: a range kept from an older text is refused, never applied.
     fn edit(&mut self, start: usize, end: usize, text: &str) -> Result<()> {
+        let held =
+            start <= end && self.text.is_char_boundary(start) && self.text.is_char_boundary(end);
+        if !held {
+            return Err(Error::new("InvalidEdit"));
+        }
         if text.is_empty() && start == end {
             return Ok(());
         }

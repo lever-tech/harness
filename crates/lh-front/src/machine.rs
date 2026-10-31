@@ -266,12 +266,9 @@ impl View {
                 self.local.scroll = 0;
                 None
             }
-            HitKind::JumpStart => {
-                self.core.prompt.leap(true);
-                None
-            }
-            HitKind::JumpEnd => {
-                self.core.prompt.leap(false);
+            HitKind::JumpStart | HitKind::JumpEnd => {
+                self.core.prompt.leap(kind == HitKind::JumpStart);
+                self.refilter();
                 None
             }
             HitKind::Session => Some(self.session_command(None)),
@@ -375,7 +372,7 @@ impl View {
             }
             Action::Cancel => self.cancel(out),
             // A page keeps no process to exit and no queue of its own to send.
-            Action::Quit | Action::SendNow | Action::Relay | Action::Step(_) => {}
+            Action::Quit | Action::SendNow | Action::Relay | Action::Step(_) | Action::Page(_) => {}
             Action::None
             | Action::Send(_)
             | Action::Run(_)
@@ -439,17 +436,8 @@ impl View {
     /// The prompt is the one thing it edits, and it sends nothing by itself.
     fn edit(&mut self, edit: TextEdit) {
         self.core.message.clear();
-        let text = &self.core.prompt.text;
-        let fits = edit.start <= edit.end
-            && edit.end <= text.len()
-            && text.is_char_boundary(edit.start)
-            && text.is_char_boundary(edit.end);
-        if !fits {
-            // The prompt moved on, or the page counts bytes another way: the
-            // change is refused, never applied to a range it does not name.
-            self.core.fail(&Error::new("InvalidEdit"));
-            return;
-        }
+        // The prompt moved on, or the page counts bytes another way: the
+        // prompt refuses a range it does not hold, never applying it.
         match self.core.prompt.splice(edit.start, edit.end, &edit.text) {
             Ok(()) if self.local.pick.is_some() => self.refilter(),
             Ok(()) => self.open_commands(),
@@ -515,7 +503,7 @@ impl View {
 
     /// Esc closes the list or the question this view opened, and nothing else.
     fn close(&mut self) {
-        self.local.pick = None;
+        self.core.close_pick(&mut self.local);
         self.local.confirm = None;
     }
 
@@ -655,54 +643,39 @@ impl View {
         self.core.commands(&mut self.local);
     }
 
-    /// The word the open list filters by, or `None` once the prompt left it:
-    /// the text before it changed, the cursor went before it, or it holds what
-    /// its kind cannot.
-    fn word(&self) -> Option<&str> {
-        let pick = self.local.pick.as_ref()?;
-        let (text, cursor) = (&self.core.prompt.text, self.core.prompt.cursor);
-        if !text.starts_with(&pick.head) || cursor < pick.start {
-            return None;
-        }
-        let word = &text[pick.start..cursor];
-        let spaces = pick.kind == Kind::Argument;
-        let bad = |ch: char| ch == '\n' || (!spaces && ch.is_whitespace());
-        (!word.contains(bad)).then_some(word)
-    }
-
     /// Filter the open list by the prompt's word, or close it.
     fn refilter(&mut self) {
-        let word = self.word().map(str::to_owned);
-        match word {
-            Some(word) => {
-                if let Some(pick) = self.local.pick.as_mut() {
-                    pick.filter(&word);
-                }
-            }
-            None => self.local.pick = None,
-        }
-        let empty = self.local.pick.as_ref().is_some_and(|pick| {
-            matches!(pick.kind, Kind::Command | Kind::Palette) && pick.matches().is_empty()
-        });
-        if empty {
-            self.local.pick = None;
-        }
+        self.core.refilter(&mut self.local);
     }
 
     /// Close the list and put its choice in place of the word. `run` sends the
     /// line, or expands the snippet it names.
     fn take(&mut self, run: bool, out: &mut Vec<Cmd>) {
-        let Some(pick) = self.local.pick.take() else {
+        // A list whose word the prompt no longer holds closes, taking nothing.
+        if self.core.word(&self.local).is_none() {
+            self.local.pick = None;
             return;
-        };
-        let Some(item) = pick.chosen().cloned() else {
+        }
+        let Some(item) = (self.local.pick.as_ref()).and_then(|pick| pick.chosen().cloned()) else {
+            self.local.pick = None;
             return;
         };
         // Enter on the palette runs the command it names, leaving the draft
-        // as it is: a draft in hand is not lost to a command.
-        if pick.kind == Kind::Palette && run {
+        // as it was before the palette opened: a draft in hand is not lost to
+        // a command, and the letters that found it leave with the list.
+        if self
+            .local
+            .pick
+            .as_ref()
+            .is_some_and(|pick| pick.kind == Kind::Palette)
+            && run
+        {
+            self.core.close_pick(&mut self.local);
             return self.run_choice(&item.value, out);
         }
+        let Some(pick) = self.local.pick.take() else {
+            return;
+        };
         let cursor = self.core.prompt.cursor;
         if let Err(error) = self.core.prompt.splice(pick.start, cursor, &item.value) {
             self.core.fail(&error);
@@ -1062,7 +1035,8 @@ mod tests {
         let mut view = a_view();
         view.core.prompt.set("look at ".into());
         view.core.palette(&mut view.local);
-        // Typing after the key filters the list, and stays in the draft.
+        // Typing after the key filters the list: the letters find a command,
+        // and leave the draft with the list.
         type_text(&mut view, "he");
         assert_eq!(
             view.dispatch(key(Code::Enter)),
@@ -1078,10 +1052,36 @@ mod tests {
             }]
         );
         assert_eq!(
-            view.core.prompt.text, "look at he",
-            "the draft the user wrote is still there"
+            view.core.prompt.text, "look at ",
+            "the draft is as it was before the palette opened"
         );
         assert!(view.local.pick.is_none(), "the list closed");
+    }
+
+    #[test]
+    fn a_list_whose_word_the_cursor_left_takes_nothing() {
+        for jump in [HitKind::JumpStart, HitKind::JumpEnd] {
+            let mut view = a_view();
+            let draft = "a long draft that the palette must leave alone";
+            view.core.prompt.set(draft.into());
+            view.dispatch(press(Key {
+                control: true,
+                ..Key::new(Code::Char('p'))
+            }));
+            assert!(view.local.pick.is_some(), "ctrl-p opens the palette");
+            let hit = Msg::Hit {
+                kind: jump,
+                value: String::new(),
+            };
+            assert_eq!(view.dispatch(hit), Vec::new());
+            let commands = view.dispatch(key(Code::Tab));
+            assert!(commands.is_empty(), "{commands:?}");
+            assert!(
+                view.core.prompt.text.contains(draft),
+                "the draft survives: {:?}",
+                view.core.prompt.text
+            );
+        }
     }
 
     #[test]
@@ -1560,7 +1560,7 @@ mod tests {
         assert!(view.local.scroll > before, "the wheel reads further back");
         view.local.selection = Some(Selection {
             start: (0, 0),
-            end: (0, 0),
+            end: (0, 5),
         });
         assert!(view.local.released().is_some(), "a release takes the drag");
     }
