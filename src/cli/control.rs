@@ -1,14 +1,10 @@
 //! One-shot local controls, not a second execution or recovery protocol.
 use super::{Invocation, config_path, missing, prompt, session};
-use crate::{
-    clock::Clock,
-    config::Paths,
-    error::{Error, Fact, Result},
-    output,
-    runtime::Client,
-    turn,
-};
+use crate::turn;
+use lh_core::error::{Error, Fact, Result};
 use lh_core::{base64, error::Class, json};
+use lh_host::client::Client;
+use lh_host::{clock::Clock, config::Paths, output};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -102,6 +98,7 @@ fn open(path: &Path, invocation: &Invocation<'_>) -> Result<Client> {
         None,
         None,
         Clock::from_env(),
+        crate::runtime::START,
     )
 }
 

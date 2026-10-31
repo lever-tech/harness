@@ -1,11 +1,9 @@
 //! A minimal HTTP/1.1 server: one request per connection, no TLS, no
 //! keep-alive, no compression. The request head and every body read are
 //! bounded, and a connection that stops talking is dropped.
-use crate::{
-    error::{Error, Result},
-    file,
-};
+use lh_core::error::{Error, Result};
 use lh_core::text;
+use lh_host::file;
 use serde::Serialize;
 use std::{
     io::{self, BufReader, Read, Write},
@@ -85,7 +83,7 @@ impl Stream {
                 stream.set_write_timeout(Some(TIMEOUT))?;
             }
             Self::Unix(stream) => {
-                super::socket::peer(stream)?;
+                lh_host::socket::peer(stream)?;
                 stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(TIMEOUT))?;
                 stream.set_write_timeout(Some(TIMEOUT))?;

@@ -11,13 +11,14 @@
 //! same result line.
 mod worker;
 
-use lh::{
+use lh_core::argv::Argv;
+use lh_core::{conversation::Status, conversation::ToolResult};
+use lh_host::{
     auth::command_key,
     cancel::Flag,
     clock::{self, Clock},
-    executor::{Argv, Input, ShellCall, Streams, execute, supervise},
+    executor::{Input, ShellCall, Streams, execute, supervise},
 };
-use lh_core::{conversation::Status, conversation::ToolResult};
 use lh_testkit::tempdir;
 use std::{
     ffi::OsString,

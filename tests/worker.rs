@@ -25,7 +25,7 @@
 //!   supply inheritable files and a connected socket, then exec PROGRAM.
 //! - `fd-probe=open|closed|marked`: check the bootstrap descriptors in `fd-manifest`.
 //! - `fd-stdio`: check startup protection preserves every stdio flag pattern.
-use lh::clock::VARIABLE;
+use lh_host::clock::VARIABLE;
 use std::{
     fs::{self, File},
     io::{Read as _, Write as _},
@@ -376,7 +376,7 @@ fn fd_probe(mode: &str) {
         for &(fd, _) in &entries {
             assert_eq!(fd_flags(fd) & libc::FD_CLOEXEC, 0);
         }
-        lh::executor::protect_inherited_fds().unwrap();
+        lh_host::executor::inherited::protect_inherited_fds().unwrap();
     }
     let mut failures = Vec::new();
     for (index, &(fd, _)) in entries.iter().enumerate() {
@@ -443,7 +443,7 @@ fn fd_stdio() {
             fd_set_flags(fd, flags);
         }
         let before = [fd_flags(0), fd_flags(1), fd_flags(2)];
-        lh::executor::protect_inherited_fds().unwrap();
+        lh_host::executor::inherited::protect_inherited_fds().unwrap();
         assert_eq!([fd_flags(0), fd_flags(1), fd_flags(2)], before);
     }
     for (fd, flags) in original.into_iter().enumerate() {

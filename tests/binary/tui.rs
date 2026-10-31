@@ -711,11 +711,11 @@ fn running(row: &str) -> bool {
 }
 /// The program and its version, taken from the crate so the tests follow the
 /// one value the startup line, the window title, and `--version` share.
-const NAME: &str = lh::NAME;
+const NAME: &str = lh_host::NAME;
 /// A fresh TUI is ready once the banner that opens it is out: the program's
 /// name and version, on its own or beside the big logo.
 fn ready() -> String {
-    format!("{} v{}", lh::TITLE, lh::VERSION)
+    format!("{} v{}", lh_host::TITLE, lh_host::VERSION)
 }
 
 #[test]

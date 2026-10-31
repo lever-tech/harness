@@ -2,16 +2,11 @@
 //! snapshot or its safety horizon; refreshes never enter conversation history.
 pub mod request;
 
-use crate::{
-    cancel::Flag,
-    clock::Clock,
-    config::Config,
-    error::{Error, Result},
-    http::Client,
-    record::Warm,
-};
+use crate::record::Warm;
+use lh_core::error::{Error, Result};
 use lh_core::usage::Usage;
 use lh_core::warming::{self, Action, Mode, Phase, State, Status};
+use lh_host::{cancel::Flag, clock::Clock, config::Config, http::Client};
 use request::Prepared;
 use std::sync::{
     Arc, Mutex, MutexGuard,

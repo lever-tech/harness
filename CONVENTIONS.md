@@ -214,8 +214,9 @@
 - `cargo fmt`, Clippy clean, direct control flow.
 - Crate edges point down; Cargo enforces them. `lh-core` holds values,
   formats and rules; `lh-config` the settings parsed from text, on
-  `lh-core`; `lh-front` the portable front end, on `lh-core`; the native root
-  and `lh-wasm` sit above them. A crate names another's items by
+  `lh-core`; `lh-front` the portable front end, on `lh-core`; `lh-host` the
+  native host effects, on `lh-core` and `lh-config`; the native root and
+  `lh-wasm` sit above them. A crate names another's items by
   their module paths; only a crate root re-exports, each line under
   `#[allow(clippy::useless_attribute, clippy::pub_use)]`.
 - The fences are compiled, never a line scan: Cargo's dependencies; the

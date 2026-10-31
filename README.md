@@ -13,6 +13,6 @@ Experimental. See [tested platforms and deployment limits](USAGE.md#deployment).
 
 - [Usage, setup and safety](USAGE.md)
 - [Default configuration](crates/lh-config/src/config.yaml)
-- [Offline session audits and tracing](examples/session_audit/README.md)
+- [Offline session audits and tracing](crates/lh-host/examples/session_audit/README.md)
 - [Dependencies](DEPENDENCIES.md)
 - [Engineering conventions](CONVENTIONS.md) and [agent guide](AGENTS.md)

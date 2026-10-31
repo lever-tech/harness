@@ -14,16 +14,21 @@ pub use palette::Env as ColorEnv;
 pub use state::Meta as MetaFacts;
 pub use terminal::require_terminal;
 
-use crate::{
+use crate::turn::{self, Task};
+use lh_core::{
+    argv::Argv,
+    error::{Error, Result},
+    media::Media,
+};
+use lh_host::{
     cancel,
     clock::Clock,
     config::{Config, Paths},
-    error::{Error, PathLabel, Result},
-    executor::{self, Argv},
+    error::PathLabel,
+    executor,
     file::{self, Directory},
-    media::{self, Media, Store},
+    media::{self, Store},
     session,
-    turn::{self, Task},
 };
 
 use input::{Code, Input, Key};
@@ -121,7 +126,7 @@ impl Reframe {
     fn frame(&self, cfg: &Config, history: &History) -> Frame {
         let mut frame = match (&history.frame, self.whole) {
             (Some(frame), false) => frame.clone(),
-            _ => turn::frame(cfg, &history.messages),
+            _ => lh_host::config::frame(cfg, &history.messages),
         };
         if let Some(effort) = self.effort {
             frame.effort = Some(effort);
@@ -192,7 +197,7 @@ pub fn run(
     clock: Clock,
 ) -> Result<()> {
     let path = match selected {
-        Some(path) => crate::file::absolute(path)?,
+        Some(path) => lh_host::file::absolute(path)?,
         None => session::fresh(&paths.sessions)?,
     };
     let mut ui = Ui::new(cfg.clone(), config_path, &paths.sessions, clock);
@@ -229,7 +234,7 @@ pub fn run(
     // Nothing sent means nothing saved: name only a session that exists.
     let summary = if ui.path.exists() {
         let command = ui.resume_command(&paths.config);
-        crate::output::text(&mut io::stdout(), &format!("Resume: {command}\n"))
+        lh_host::output::text(&mut io::stdout(), &format!("Resume: {command}\n"))
     } else {
         Ok(())
     };
@@ -242,16 +247,17 @@ pub fn run(
 fn attach(
     path: &str,
     cwd: &Path,
-    kinds: &[media::Kind],
+    kinds: &[lh_core::media::Kind],
     session: &Path,
 ) -> std::result::Result<Media, String> {
     if kinds.is_empty() {
         return Err("this profile takes no files: its `media` is empty".into());
     }
     let full = cwd.join(path);
-    let bytes = file::read_bytes(&full, media::FILE_LIMIT);
+    let bytes = file::read_bytes(&full, lh_core::media::FILE_LIMIT);
     let bytes = bytes.map_err(|error| format!("{path}: {}", error.name()))?;
-    let name = (full.file_name().and_then(|name| name.to_str())).filter(|name| media::name(name));
+    let name =
+        (full.file_name().and_then(|name| name.to_str())).filter(|name| lh_core::media::name(name));
     let name = name.ok_or_else(|| format!("{path}: its name cannot be shown"))?;
     let mut media = media::detect(&bytes, kinds, path)?;
     media.name = Some(name.into());
@@ -340,7 +346,7 @@ impl<'a> Ui<'a> {
             http: self.cfg.file.allow_http,
             cost: self.cfg.profile.cost.is_some(),
             notify: self.cfg.ui.notify,
-            id: session::id(self.sessions, &self.path),
+            id: session::id::id(self.sessions, &self.path),
             environment: launcher_line(&self.launcher_in_effect()),
             auto: self.cfg.auto,
             // The terminal keeps the colours it draws; a page reads the meta.
@@ -365,7 +371,7 @@ impl<'a> Ui<'a> {
             let config = self.config_path.to_string_lossy();
             words.push(format!("--config {}", lh_core::text::shell_word(&config)));
         }
-        let session = session::argument(Some(self.sessions), &self.path);
+        let session = session::id::argument(Some(self.sessions), &self.path);
         words.push(format!("--session {}", lh_core::text::shell_word(&session)));
         words.join(" ")
     }
@@ -608,7 +614,7 @@ impl<'a> Ui<'a> {
     fn output(&mut self, path: &Path, limit: usize, term: &mut Terminal) -> Result<Vec<u8>> {
         let mut command = std::process::Command::new(path);
         command.env_clear();
-        command.envs(turn::scrub(&self.cfg.variables, &[], None));
+        command.envs(lh_host::executor::scrub(&self.cfg.variables, &[], None));
         let timeout = Duration::from_secs(self.cfg.file.command_timeout_s.0.into());
         let (flag, clock) = (&cancel::Flag::new(false), self.clock.clone());
         self.state.message = "running the snippet; Ctrl-C stops it".into();
@@ -813,7 +819,7 @@ impl<'a> Ui<'a> {
                     self.settle();
                     // A turn that ends here is one the reader has seen.
                     if self.path.exists() {
-                        session::checked(&self.path);
+                        session::list::checked(&self.path);
                     }
                 }
                 Message::Spending(snapshot) => {
@@ -821,13 +827,13 @@ impl<'a> Ui<'a> {
                         .agents
                         .into_iter()
                         .map(|agent| {
-                            let id = session::argument(Some(self.sessions), &agent.path);
+                            let id = session::id::argument(Some(self.sessions), &agent.path);
                             let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
                             // A running child says what it is doing, as the
                             // turn's own rule names it; an idle one says
                             // nothing and keeps no strip row.
                             let (activity, since) = match agent.busy {
-                                true => session::working(&agent.path).ok().flatten(),
+                                true => session::list::working(&agent.path).ok().flatten(),
                                 false => None,
                             }
                             .map_or(
@@ -1468,7 +1474,7 @@ impl<'a> Ui<'a> {
             worker.rendered(Some(seen));
         }
         if existing {
-            session::checked(&self.path);
+            session::list::checked(&self.path);
         }
         // The first open already printed this on stdout as the startup
         // line; a later one is a note, since the UI owns the screen by then.
@@ -1476,7 +1482,7 @@ impl<'a> Ui<'a> {
             let new = if existing { "" } else { "new " };
             (self.state).note(&format!(
                 "{new}session {}",
-                session::id(self.sessions, &self.path)
+                session::id::id(self.sessions, &self.path)
             ));
         }
     }
@@ -1507,13 +1513,13 @@ impl<'a> Ui<'a> {
                 .note("nothing to remove: this session has no log");
             return Ok(());
         }
-        if !session::under_root(self.sessions, &self.path) {
+        if !session::id::under_root(self.sessions, &self.path) {
             self.state
                 .note("not removed: this session is outside the sessions root");
             return Ok(());
         }
         let path = self.path.clone();
-        let id = session::id(self.sessions, &path);
+        let id = session::id::id(self.sessions, &path);
         if !confirmed {
             let question = match session::children(&path).len() {
                 0 => format!("remove session {id} from the list: its files stay"),
@@ -1541,8 +1547,9 @@ impl<'a> Ui<'a> {
     /// The newest sessions: each its name, else its id, then its id, the day
     /// it began, where, and its profile.
     fn sessions(&self) -> Result<Vec<Item>> {
-        let inventory = crate::file::missing(session::inventory(self.sessions, SESSION_LIMIT))?
-            .ok_or(Error::new("NoSessions"))?;
+        let inventory =
+            lh_host::file::missing(session::list::inventory(self.sessions, SESSION_LIMIT))?
+                .ok_or(Error::new("NoSessions"))?;
         if inventory.entries.is_empty() {
             return Err(Error::new("NoSessions"));
         }
@@ -1602,7 +1609,7 @@ impl<'a> Ui<'a> {
     }
     /// Open the session with id `arg`, as typed in any case.
     fn resume(&mut self, arg: &str) -> Result<()> {
-        let path = session::locate(self.sessions, arg)?;
+        let path = session::id::locate(self.sessions, arg)?;
         let cfg = turn::resume(self.config_path, &path, None, false)?;
         let cfg = cfg.ok_or_else(|| Error::new(Error::UNKNOWN_SESSION).path(&path))?;
         self.open(cfg, path, None)
@@ -1796,7 +1803,7 @@ impl<'a> Ui<'a> {
         let file = Temp::new(text)?;
         let editor = program(&["VISUAL", "EDITOR"], "vi");
         self.lend(term, &editor, &file.0, "EditorFailed")?;
-        crate::file::read(&file.0, limit)
+        lh_host::file::read(&file.0, limit)
     }
     /// `/environment`: edit the launcher this session's commands run through
     /// in `$EDITOR`, one word per line, the program first. Text that reads
@@ -1839,7 +1846,7 @@ impl<'a> Ui<'a> {
             }
         };
         self.launcher = Some(next.clone());
-        if session::recorded(&self.path).is_err() {
+        if session::list::recorded(&self.path).is_err() {
             // No header yet, so no record to append to: the runtime holds the
             // launcher until the header the first turn writes takes it.
             self.cfg.profile.environment.clone_from(&next);
@@ -1867,7 +1874,7 @@ impl<'a> Ui<'a> {
         if let Some(launcher) = &self.launcher {
             return launcher.clone();
         }
-        let header = session::recorded(&self.path).map(|(header, _)| header.environment);
+        let header = session::list::recorded(&self.path).map(|(header, _)| header.environment);
         header.unwrap_or_else(|_| self.cfg.profile.environment.clone())
     }
 }
@@ -1908,13 +1915,13 @@ mod tests {
     }
     #[test]
     fn an_added_file_is_read_from_the_working_directory_and_stored() {
-        use crate::media::{KINDS, Kind};
+        use lh_core::media::{KINDS, Kind};
         use std::fs;
         let png = png();
         let tmp = lh_testkit::tempdir();
         let (cwd, session) = (tmp.path().join("work"), tmp.path().join("session"));
         for dir in [&cwd, &session] {
-            crate::file::create_dir(dir).unwrap();
+            lh_host::file::create_dir(dir).unwrap();
         }
         fs::write(cwd.join("shot.png"), &png).unwrap();
         let media = super::attach("shot.png", &cwd, &KINDS, &session).unwrap();
@@ -2012,7 +2019,7 @@ mod tests {
         let tmp = lh_testkit::tempdir();
         let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:1", json!({}));
         let cfg = Config::load(&config, None).unwrap();
-        let mut ui = Ui::new(cfg, &config, &sessions, crate::clock::Clock::test(None));
+        let mut ui = Ui::new(cfg, &config, &sessions, lh_host::clock::Clock::test(None));
         ui.cfg.auto = true;
         let (meta, _) = ui.meta();
         assert_eq!(meta.head, "fixture high", "auto is a token of its own");
@@ -2449,10 +2456,10 @@ mod tests {
         let third = ui.path.clone();
         assert_eq!(settings(&third)["name"], "planning");
         // The list, newest first, reads no history.
-        let date = line::date(crate::clock::TEST_START_MS);
+        let date = line::date(lh_host::clock::TEST_START_MS);
         let (a, c) = (
-            session::id(&sessions, &third),
-            session::id(&sessions, &first),
+            session::id::id(&sessions, &third),
+            session::id::id(&sessions, &first),
         );
         assert_eq!(
             ui.list("/session"),
@@ -2540,7 +2547,7 @@ mod tests {
         let peer = Peer::start(vec![text("one"), text("two")]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         // A session note no longer names a directory: no OS gives one.
-        crate::file::create_dir(&sessions).unwrap();
+        lh_host::file::create_dir(&sessions).unwrap();
         let (padded, three) = (sessions.join("01"), sessions.join("3"));
         Ui::test(&config, &sessions, Some(&padded), None).enter("one");
         let mut ui = Ui::test(&config, &sessions, Some(&three), None);
@@ -2564,7 +2571,7 @@ mod tests {
         let tmp = tempdir();
         let peer = Peer::start(vec![text("a")]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
-        crate::file::create_dir(&sessions).unwrap();
+        lh_host::file::create_dir(&sessions).unwrap();
         let path = sessions.join("k7m2x9qd");
         let mut ui = Ui::test(&config, &sessions, Some(&path), None);
         // Another lh writes the id's log before this view's first turn.
@@ -2700,7 +2707,7 @@ mod tests {
             }),
         );
         let mut ui = Ui::test(&config, &sessions, None, None);
-        let expected_shell = turn::frame(&ui.cfg, &[]).tools[0]["description"].clone();
+        let expected_shell = lh_host::config::frame(&ui.cfg, &[]).tools[0]["description"].clone();
         fs::remove_file(&config).unwrap();
         fs::remove_file(&prompt).unwrap();
         let shown = ui.enter("one");
@@ -3118,11 +3125,11 @@ mod tests {
         ui.enter("one");
         ui.enter("/name plan");
         let old = ui.path.clone();
-        let id = session::id(&sessions, &old);
+        let id = session::id::id(&sessions, &old);
         assert!(old.join("conversation.jsonl").is_file());
         // A child session goes with it, and the question counts them.
         let child = old.join("agents").join("review");
-        crate::file::create_dir(&child).unwrap();
+        lh_host::file::create_dir(&child).unwrap();
         // Nothing goes until the question is answered, and no keeps it.
         let question =
             format!("remove session {id} and 1 child session from the list: their files stay");
@@ -3132,7 +3139,7 @@ mod tests {
         assert!(!old.join(session::REMOVED).exists());
         let shown = ui.confirmed("/remove");
         let new = ui.path.clone();
-        let new_id = session::id(&sessions, &new);
+        let new_id = session::id::id(&sessions, &new);
         assert_ne!(new, old);
         // Marked, never deleted: the session, its log and its child stay.
         assert!(old.join("conversation.jsonl").is_file());
@@ -3364,7 +3371,7 @@ mod tests {
         let messages = sent["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 5);
         assert_eq!(messages[2]["content"], "summary");
-        assert_eq!(messages[3]["content"], include_str!("prompts/resume.md"));
+        assert_eq!(messages[3]["content"], lh_host::config::RESUME);
         assert_eq!(messages[4]["content"], "queued work\nsecond line");
         let records = log(&ui.path);
         let edit = records.iter().position(|r| r["type"] == "edit").unwrap();
@@ -3828,8 +3835,8 @@ mod tests {
     }
     #[test]
     fn a_backfilled_row_equals_the_row_a_replay_builds() {
-        use crate::clock::Clock;
         use lh_core::conversation::{Message, Role};
+        use lh_host::clock::Clock;
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = session_log(&path);
@@ -3876,8 +3883,8 @@ mod tests {
     }
     #[test]
     fn a_session_longer_than_the_row_budget_scrolls_to_its_first_prompt() {
-        use crate::clock::Clock;
         use lh_core::conversation::{Message, Role};
+        use lh_host::clock::Clock;
         let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = session_log(&path);

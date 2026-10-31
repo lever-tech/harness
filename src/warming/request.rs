@@ -1,12 +1,7 @@
 //! Replay of one real request, with only its output cap changed. Snapshots
 //! contain credentials and conversation bytes: they are transient, never Debug
 //! or serialized, and generated output is drained only for accounting.
-use crate::{
-    cancel::{self, Flag},
-    config::Config,
-    error::{Error, Fact, Result},
-    http::{Client, Request},
-};
+use lh_core::error::{Error, Fact, Result};
 use lh_core::{json, usage::Cost};
 use lh_core::{
     record::Frame,
@@ -15,6 +10,11 @@ use lh_core::{
 use lh_core::{
     record::{Attempt, Failure, Warm},
     warming::Phase,
+};
+use lh_host::{
+    cancel::{self, Flag},
+    config::Config,
+    http::{Client, Request},
 };
 use serde_json::Value;
 use std::{
@@ -117,7 +117,7 @@ pub fn prepare(
     }
     body[cap] = 1.into();
     let body = json::encode(&body, REQUEST_LIMIT).map_err(|_| Error::new("WarmRequestLimit"))?;
-    let digest = crate::file::sha256(&body);
+    let digest = lh_host::file::sha256(&body);
     let sha256 = lh_core::digest::hex(&digest[..8]);
     // A routing token belongs to Started..Done, not to background traffic.
     // All auth and session/cache-affinity headers otherwise remain verbatim.
@@ -239,12 +239,10 @@ fn send<D: Decode + Default>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        clock::{Clock, TEST_START_MS},
-        media::Urls,
-    };
     use lh_core::conversation::{Message, Role};
+    use lh_core::media::Urls;
     use lh_core::wire::{Effort, Target};
+    use lh_host::clock::{Clock, TEST_START_MS};
     use lh_testkit::{Peer, TempDir, config, events, tempdir, write};
     use serde_json::json;
 
@@ -295,7 +293,7 @@ mod tests {
                     Message::text(Role::User, "frozen user input".into()),
                 ],
                 &mut Urls::default(),
-                crate::file::sha256,
+                lh_host::file::sha256,
             )
             .unwrap()
             .body;
@@ -321,7 +319,7 @@ mod tests {
         prepare(
             cfg,
             frame,
-            &json::encode(body, crate::http::BODY_LIMIT).unwrap(),
+            &json::encode(body, lh_host::http::BODY_LIMIT).unwrap(),
             headers(),
             77,
         )

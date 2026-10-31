@@ -1,16 +1,19 @@
 //! Program rules, run: a rule may name a program that decides about a call.
 //! The rules themselves are `lh_core::policy`'s.
-use crate::{
-    cancel::Flag,
-    clock::Clock,
+use lh_core::{
+    argv::Argv,
     error::{Error, Result},
-    executor::{self, Argv, Streams},
-    file::{self, Directory, Open},
 };
 use lh_core::{
     conversation::{REASON_LIMIT, Status},
     policy::Action,
     text,
+};
+use lh_host::{
+    cancel::Flag,
+    clock::Clock,
+    executor::{self, Streams},
+    file::{self, Directory, Open},
 };
 use serde_json::Value;
 use std::{

@@ -7,11 +7,8 @@ use super::{
     palette::Drawn,
     state::{Selection, State},
 };
-use crate::{
-    cancel,
-    error::{Error, Result},
-    executor,
-};
+use lh_core::error::{Error, Result};
+use lh_host::{cancel, executor};
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -114,8 +111,8 @@ impl Terminal {
         // alone. Written only when it changes, so no redraw the terminal does
         // not need.
         let title = match state.meta.name.as_deref() {
-            Some(name) => format!("{} \u{b7} {name}", crate::NAME),
-            None => crate::NAME.into(),
+            Some(name) => format!("{} \u{b7} {name}", lh_host::NAME),
+            None => lh_host::NAME.into(),
         };
         if title != self.title {
             show(&format!("{TITLE}{}\x07", safe(&title)))?;
@@ -343,10 +340,10 @@ pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
     pub(super) fn new(text: &str) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let dir = std::env::temp_dir().join(format!("lh-{}", crate::file::random()?));
+        let dir = std::env::temp_dir().join(format!("lh-{}", lh_host::file::random()?));
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let temp = Self(dir.join("conversation.md"));
-        crate::file::create_file(&temp.0, text.as_bytes())?;
+        lh_host::file::create_file(&temp.0, text.as_bytes())?;
         Ok(temp)
     }
 }
@@ -569,9 +566,10 @@ pub(super) mod tests {
 
     #[test]
     fn finished_tool_logs_leave_wrapping_to_the_view() {
-        use crate::{clock::Clock, turn::Event};
+        use crate::turn::Event;
         use lh_core::conversation::{Call as ToolCall, Message, Role, Status, ToolResult};
         use lh_core::record::Record;
+        use lh_host::clock::Clock;
         let description = "Check phase-event transport compatibility, tool-output detection, cancellation handling, and existing model test support.";
         for width in [1, 20, 70, 120] {
             let mut state = State::new(Default::default(), Default::default(), Clock::test(None));

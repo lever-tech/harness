@@ -1,25 +1,26 @@
 //! Small explicit grammar; help and validation share the same command table.
 mod control;
 use crate::{
-    auth,
-    cancel::{self, Signals},
-    clock::Clock,
-    config::{self, Config, Paths},
-    error::{Error, Fact, Result},
-    file,
-    http::Client,
-    mcp::{Failure as McpFailure, Launch, Servers},
-    output,
     record::Failure,
-    session,
     turn::{self, Event, Task},
     ui,
 };
 use lh_config::roff;
+use lh_core::error::{Error, Fact, Result};
 use lh_core::{conversation::Role, error::Class, text};
 use lh_core::{
     policy::Action, policy::Rules, policy::Verdict, record::Attempt, record::Outcome,
     record::PolicyRecord, record::Record, wire::Effort,
+};
+use lh_host::{
+    auth,
+    cancel::{self, Signals},
+    clock::Clock,
+    config::{self, Config, Paths},
+    file,
+    http::Client,
+    mcp::{Failure as McpFailure, Launch, Servers},
+    output, session,
 };
 use serde_json::json;
 use std::{
@@ -188,7 +189,7 @@ impl<'a> Invocation<'a> {
             && (self.has("socket") == self.has("origin"))
             && !(self.has("socket") && (self.has("bind") || self.has("port")))
             // A session that is not a path is an id under the sessions root.
-            && (self.get("session")).is_none_or(|s| is_path(s) || session::valid_id(s))
+            && (self.get("session")).is_none_or(|s| is_path(s) || session::id::valid_id(s))
             // The UI's stdin is its keyboard.
             && !(self.spec.0.is_empty() && self.get("prompt-file") == Some("-"))
             // A name is a label shown as written, like a profile name; an
@@ -514,7 +515,7 @@ pub fn main() -> u8 {
             [arg] if arg == "--help" => help(&mut out).map(|()| 0),
             [arg] if arg == "--man" => man_page(&mut out).map(|()| 0),
             [arg] if arg == "--version" => {
-                writeln!(out, "{}", crate::NAME)?;
+                writeln!(out, "{}", lh_host::NAME)?;
                 Ok(0)
             }
             _ => {
@@ -613,8 +614,15 @@ fn turn_once(
         Err(error) if error.name() == Error::FILE_NOT_FOUND => 0,
         Err(error) => return Err(error),
     };
-    let client =
-        crate::runtime::Client::open(&cfg, &path, &sessions, Some(seen), None, Clock::from_env())?;
+    let client = lh_host::client::Client::open(
+        &cfg,
+        &path,
+        &sessions,
+        Some(seen),
+        None,
+        Clock::from_env(),
+        crate::runtime::START,
+    )?;
     let admission =
         match client.start_scripted(Task::Prompt(prompt), Some(seen), invocation.get("name")) {
             Ok(admission) => {
@@ -662,12 +670,12 @@ fn turn_once(
 /// Only transient events from this admission's run are replayed. A closed
 /// output detaches; an explicit INT/TERM requests this exact run's cancel.
 fn follow_scripted(
-    client: &crate::runtime::Client,
+    client: &lh_host::client::Client,
     path: &Path,
-    admission: &crate::runtime::Admission,
+    admission: &lh_host::client::Admission,
     emit: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<(crate::runtime::Failure, Option<u64>)> {
-    let mut tail = session::Tail::scripted(path, admission.log_end.unwrap_or(0));
+    let mut tail = session::follow::Tail::scripted(path, admission.log_end.unwrap_or(0));
     let mut bootstrap = admission.log_end.unwrap_or(0) == 0;
     let run = admission.receipt.run;
     let clock = Clock::default();
@@ -795,13 +803,13 @@ fn failure_done(failure: &crate::runtime::Failure) -> Option<Record> {
 /// Returns true when the file says the turn ended.
 #[allow(clippy::too_many_arguments)]
 fn scripted_live(
-    live: &mut Option<session::Reader>,
+    live: &mut Option<session::live::Reader>,
     path: &Path,
     name: &str,
-    tail: &mut session::Tail,
+    tail: &mut session::follow::Tail,
     bootstrap: &mut bool,
     cutoff: Option<u64>,
-    held: &mut std::collections::VecDeque<session::Line>,
+    held: &mut std::collections::VecDeque<session::live::Line>,
     incarnation: &str,
     run: u64,
     emit: &mut dyn FnMut(Event) -> Result<()>,
@@ -812,7 +820,7 @@ fn scripted_live(
         let Some(dir) = file::missing(file::Directory::open(path))? else {
             return Ok(false);
         };
-        *live = session::Reader::open(&dir, name)?;
+        *live = session::live::Reader::open(&dir, name)?;
     }
     let Some(reader) = live.as_mut() else {
         return Ok(false);
@@ -851,13 +859,13 @@ fn scripted_live(
 /// the reader keeps asking until nothing waits.
 #[allow(clippy::too_many_arguments)]
 fn flush_scripted(
-    client: &crate::runtime::Client,
+    client: &lh_host::client::Client,
     path: &Path,
     name: &str,
-    live: &mut Option<session::Reader>,
-    tail: &mut session::Tail,
+    live: &mut Option<session::live::Reader>,
+    tail: &mut session::follow::Tail,
     bootstrap: &mut bool,
-    held: &mut std::collections::VecDeque<session::Line>,
+    held: &mut std::collections::VecDeque<session::live::Line>,
     incarnation: &str,
     run: u64,
     clock: &Clock,
@@ -898,7 +906,7 @@ fn flush_scripted(
     }
 }
 fn scripted_records(
-    tail: &mut session::Tail,
+    tail: &mut session::follow::Tail,
     end: u64,
     bootstrap: &mut bool,
     emit: &mut dyn FnMut(Event) -> Result<()>,
@@ -951,8 +959,15 @@ fn applied(cfg: Config, session: &Path, invocation: &Invocation<'_>) -> Result<C
         // An incompatible authority must refuse before this client appends
         // an explicit frame change, not only when the turn is submitted.
         let sessions = Paths::discover()?.sessions;
-        let _authority =
-            crate::runtime::Client::open(&cfg, session, &sessions, None, None, Clock::from_env())?;
+        let _authority = lh_host::client::Client::open(
+            &cfg,
+            session,
+            &sessions,
+            None,
+            None,
+            Clock::from_env(),
+            crate::runtime::START,
+        )?;
         if let Some(note) = turn::apply(&cfg, session, &cancel::CANCELLED)? {
             let _ = writeln!(std::io::stderr(), "lh: profile {}: {note}", cfg.name);
         }
@@ -988,7 +1003,7 @@ fn missing<T>(loaded: Result<T>, path: &Path, invocation: &Invocation<'_>) -> Re
 /// The UI's configuration for a new session. The newest readable session's
 /// effort fills in when none is given and the profile offers it.
 fn start(path: &Path, paths: &Paths, invocation: &Invocation<'_>) -> Result<Config> {
-    let newest = session::inventory(&paths.sessions, 16).ok();
+    let newest = session::list::inventory(&paths.sessions, 16).ok();
     let last = newest.and_then(|list| list.entries.into_iter().find_map(|e| e.settings));
     let cfg = Config::load(path, invocation.get("profile"));
     let mut cfg = apply(missing(cfg, path, invocation), invocation)?;
@@ -1112,7 +1127,7 @@ fn session(invocation: &Invocation<'_>) -> Result<Option<PathBuf>> {
         true => PathBuf::new(),
         false => Paths::discover()?.sessions,
     };
-    session::locate(&sessions, argument).map(Some)
+    session::id::locate(&sessions, argument).map(Some)
 }
 /// Whether a `--session` value is a directory: it starts with `/`, `./`,
 /// `../` or `~/`. Anything else, even `PARENT/NAME`, is an id.
@@ -1359,7 +1374,7 @@ fn tools(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     for (name, server) in servers {
         let cfg = offering(name).expect("offered");
         let env: Vec<String> = server.env.iter().map(|name| name.to_string()).collect();
-        let mut environment = turn::scrub(&cfg.variables, &env, None);
+        let mut environment = lh_host::executor::scrub(&cfg.variables, &env, None);
         environment.retain(|(_, value)| !keys.iter().any(|key| *value == **key));
         let launch = Launch {
             program: &server.command.program,
@@ -1768,7 +1783,7 @@ mod tests {
         }
         // `PARENT/NAME` is a child's id.
         for id in ["s1", "a/b", "k7m2x9qd/review", ".s", "~s", "..s"] {
-            assert!(!is_path(id) && session::valid_id(id), "{id}");
+            assert!(!is_path(id) && session::id::valid_id(id), "{id}");
         }
     }
 }

@@ -100,11 +100,10 @@ dependencies = [
  "lh-core",
  "lh-fields",
  "lh-front",
+ "lh-host",
  "lh-testkit",
  "libc",
- "ring",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "termion",
@@ -149,6 +148,22 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-width",
+]
+
+[[package]]
+name = "lh-host"
+version = "0.0.0"
+dependencies = [
+ "httparse",
+ "lh-config",
+ "lh-core",
+ "lh-testkit",
+ "libc",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,29 +1,28 @@
 //! Length-prefixed JSON over a private Unix socket. Connections are commands,
 //! not event push queues: slow views never participate in engine callbacks.
-use super::{Action, Command, Reply, owner::Session, registry::Registry};
-use crate::{
-    clock::Clock,
-    error::{Error, Fact, Result},
-    file::{self, Directory, Open},
-};
+use super::{owner::Session, registry::Registry};
+use lh_core::error::{Error, Result};
 use lh_core::json;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use lh_host::{
+    client::{
+        Action, Command, FRAME, Greeting, GreetingReply, Identity, KEY, POLL, Reply, WAIT,
+        canonical, incoming, matches, read, socket, write,
+    },
+    clock::Clock,
+    file::{self, Directory},
+    socket::PrivateSocket,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::OsString,
-    fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
-        },
+        fd::AsRawFd,
+        unix::{ffi::OsStringExt, net::UnixStream},
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -31,104 +30,12 @@ use std::{
     time::Duration,
 };
 
-const FRAME: usize = 8 * 1024 * 1024;
 const CLIENTS: usize = 64;
 #[cfg(test)]
 const SESSIONS: usize = 32;
 const RECEIPTS: usize = 128;
-/// A command's own name for itself: 16 random bytes that a retry reuses, so
-/// the authority answers the command once even across a reconnect.
-const KEY: usize = 16;
-const WAIT: Duration = Duration::from_secs(3);
-const STARTS: usize = 3;
-const POLL: Duration = Duration::from_millis(20);
-/// How often a starting view looks for the authority it launched: often, as a
-/// failed look costs one refused connect. `STARTUP_LOOKS` of them bound the
-/// start at 5 s.
-const STARTUP_POLL: Duration = Duration::from_millis(2);
-const STARTUP_LOOKS: usize = 2500;
 const SHUTDOWN: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Identity {
-    path: Vec<u8>,
-    digest: [u8; 32],
-}
-impl Identity {
-    fn current() -> Result<Self> {
-        static CURRENT: OnceLock<Identity> = OnceLock::new();
-        if let Some(identity) = CURRENT.get() {
-            return Ok(identity.clone());
-        }
-        let path = std::env::current_exe()?;
-        let mut executable = File::open(&path)?;
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut total = 0usize;
-        let mut bytes = [0; 64 * 1024];
-        loop {
-            let count = executable.read(&mut bytes)?;
-            if count == 0 {
-                break;
-            }
-            total += count;
-            if total > 128 * 1024 * 1024 {
-                return Err(Error::new("RuntimeExecutableLimit"));
-            }
-            hash.update(&bytes[..count]);
-        }
-        let identity = Self {
-            path: path.as_os_str().as_bytes().into(),
-            digest: hash.finish().as_ref().try_into().expect("SHA256"),
-        };
-        let _ = CURRENT.set(identity.clone());
-        Ok(identity)
-    }
-    /// One runtime name per build. A newer build therefore starts beside an
-    /// older one that still holds views, instead of being refused by it.
-    fn tag(&self) -> String {
-        self.digest[..6]
-            .iter()
-            .fold(String::new(), |mut tag, byte| {
-                tag.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex"));
-                tag.push(char::from_digit(u32::from(byte & 0xf), 16).expect("hex"));
-                tag
-            })
-    }
-    fn socket_name(&self) -> String {
-        format!("runtime-{}.sock", self.tag())
-    }
-    fn lock_name(&self) -> String {
-        format!("runtime-{}.lock", self.tag())
-    }
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Greeting {
-    executable: Identity,
-    incarnation: String,
-}
-/// Capacity is reported before the client sends its greeting. This lets an
-/// overflow connection receive its refusal even if the server closes at once,
-/// without consuming unverified input or exposing executable provenance.
-#[derive(Serialize, Deserialize)]
-#[serde(
-    tag = "status",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum GreetingReply {
-    Continue,
-    Ready(Greeting),
-    Refused(String),
-}
-fn greeting_reply(stream: &mut UnixStream) -> Result<GreetingReply> {
-    match read(stream, &Clock::default())? {
-        GreetingReply::Refused(name) => Err(remote_error(name)),
-        reply => Ok(reply),
-    }
-}
 /// One small nonblocking write, no worker, wait, peer read or identity data.
 /// New streams have an empty send buffer; any write failure simply closes.
 fn refuse_client(mut stream: UnixStream) {
@@ -140,493 +47,6 @@ fn refuse_client(mut stream: UnixStream) {
         let _ = stream.write(&frame);
     }
 }
-fn matches(greeting: &Greeting, executable: &Identity) -> Result<()> {
-    // Paths remain provenance, not executable identity: a symlinked launch
-    // of the same bytes must attach to the same authority.
-    if greeting.executable.digest != executable.digest {
-        return Err(Error::new(Error::RUNTIME_IDENTITY));
-    }
-    Ok(())
-}
-
-pub(super) struct Connection {
-    stream: UnixStream,
-    pub incarnation: String,
-    id: u64,
-    broken: bool,
-    pub run: Option<u64>,
-    // Applied delivery cursor, never advanced by a snapshot.
-    pub returned: u64,
-    pub offered: u64,
-    /// The last warning taken from this authority's memory.
-    pub warnings: u64,
-    /// The last completion this connection reported, advanced by the test
-    /// shim that stands in for a view reading `Done` from the log.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub finished: u64,
-    pub claim: bool,
-}
-impl Connection {
-    /// Break the connection as a lost reply does.
-    #[cfg(test)]
-    pub(crate) fn sever(&mut self) {
-        self.broken = true;
-    }
-    pub fn call(&mut self, action: Action) -> Result<Reply> {
-        let mut key = [0u8; KEY];
-        file::fill(&mut key)?;
-        self.call_keyed(key, action)
-    }
-    /// Send `action` under `key`, the command's own name for itself. A caller
-    /// that lost the reply to a broken connection sends the same key again and
-    /// reads the receipt it was owed; a fresh key asks the session again.
-    pub fn call_keyed(&mut self, key: [u8; KEY], action: Action) -> Result<Reply> {
-        if self.broken {
-            return Err(Error::new(Error::RUNTIME_DISCONNECTED));
-        }
-        let id = self
-            .id
-            .checked_add(1)
-            .ok_or(Error::new("RuntimeReceiptLimit"))?;
-        let bytes = json::encode(
-            &Command {
-                incarnation: self.incarnation.clone(),
-                id,
-                key: key.to_vec(),
-                action,
-            },
-            FRAME,
-        )?;
-        self.id = id;
-        // From the first attempted write onwards, failure says nothing about
-        // whether the command was admitted. Never reconnect/resubmit here.
-        let mut exchange = || -> Result<Reply> {
-            write(&mut self.stream, &bytes)?;
-            read(&mut self.stream, &Clock::default())
-        };
-        let reply = match exchange() {
-            Ok(reply) => reply,
-            Err(_) => {
-                self.broken = true;
-                return Err(Error::new(Error::RUNTIME_AMBIGUOUS));
-            }
-        };
-        match reply {
-            Reply::Failed(name) => Err(remote_error(name)),
-            reply => Ok(reply),
-        }
-    }
-}
-fn remote_error(name: String) -> Error {
-    // Static engine names stay static; unknown future names are data, not
-    // leaked strings masquerading as &'static str.
-    let known = match name.as_str() {
-        "InvalidPrompt" => Some("InvalidPrompt"),
-        "QueueFull" => Some("QueueFull"),
-        "SessionBusy" => Some("SessionBusy"),
-        "SessionChanged" => Some("SessionChanged"),
-        "RuntimeChanged" => Some("RuntimeChanged"),
-        "RuntimeStopping" => Some("RuntimeStopping"),
-        "RuntimeReturnedPending" => Some("RuntimeReturnedPending"),
-        "RuntimeResourceLimit" => Some("RuntimeResourceLimit"),
-        "RuntimeSessionLimit" => Some("RuntimeSessionLimit"),
-        "RuntimeClientLimit" => Some("RuntimeClientLimit"),
-        "RuntimeIdentity" => Some("RuntimeIdentity"),
-        "RuntimeProtocol" => Some("RuntimeProtocol"),
-        "RuntimeQuestionLimit" => Some("RuntimeQuestionLimit"),
-        "RuntimeCursor" => Some("RuntimeCursor"),
-        "RuntimeEnvironmentLimit" => Some("RuntimeEnvironmentLimit"),
-        "RuntimeIncarnation" => Some("RuntimeIncarnation"),
-        "RuntimeReceiptExpired" => Some("RuntimeReceiptExpired"),
-        "RuntimeReceiptConflict" => Some("RuntimeReceiptConflict"),
-        "RuntimeInterrupted" => Some("RuntimeInterrupted"),
-        "InvalidSettings" => Some("InvalidSettings"),
-        _ => None,
-    };
-    if let Some(name) = known {
-        return Error::new(name);
-    }
-    if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        Error::new("RuntimeRejected").with(Fact::Reason(name))
-    } else {
-        Error::new(Error::RUNTIME_PROTOCOL)
-    }
-}
-
-pub fn sessions(path: &Path) -> Result<PathBuf> {
-    file::create_dir(path)?;
-    let path = fs::canonicalize(path)?;
-    Directory::open(&path)?;
-    Ok(path)
-}
-/// Resolve all existing ancestors, including symlink aliases, without
-/// creating a session or taking its log lock while a view is idle.
-pub fn canonical(path: &Path) -> Result<PathBuf> {
-    let absolute = file::absolute(path)?;
-    let mut ancestor = absolute.as_path();
-    let mut rest = Vec::new();
-    loop {
-        match fs::canonicalize(ancestor) {
-            Ok(mut path) => {
-                for part in rest.iter().rev() {
-                    path.push(part);
-                }
-                return Ok(path);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                rest.push(
-                    ancestor
-                        .file_name()
-                        .ok_or(Error::new("InvalidPath"))?
-                        .to_owned(),
-                );
-                ancestor = ancestor.parent().ok_or(Error::new("InvalidPath"))?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-fn socket(root: &Path, identity: &Identity) -> Result<PathBuf> {
-    let path = root.join(identity.socket_name());
-    // sockaddr_un.sun_path has 104 bytes on macOS, including its terminator.
-    // Reject explicitly, rather than letting bind truncate/alias a pathname.
-    if path.as_os_str().as_bytes().len() >= 104 {
-        return Err(Error::new("RuntimeSocketPathLimit"));
-    }
-    Ok(path)
-}
-/// The socket this build uses under `root`, for tests that assert leftovers.
-#[cfg(test)]
-pub(crate) fn socket_path(root: &Path) -> Result<PathBuf> {
-    socket(root, &Identity::current()?)
-}
-#[cfg(test)]
-fn lock_name() -> String {
-    Identity::current().expect("identity").lock_name()
-}
-fn check_socket(path: &Path) -> Result<fs::Metadata> {
-    let meta = fs::symlink_metadata(path)?;
-    // SAFETY: geteuid has no parameters or memory effects.
-    let uid = unsafe { libc::geteuid() };
-    if !meta.file_type().is_socket() || meta.uid() != uid {
-        return Err(Error::new("UnsafePermissions"));
-    }
-    if meta.mode() & 0o7777 != 0o600 {
-        // bind creates the reserved owned name before the authority chmods
-        // it. The private parent protects that short window; do not connect
-        // until600, and retry discovery under the existing lock/attempt bound.
-        return Err(Error::new("RuntimeStarting"));
-    }
-    Ok(meta)
-}
-fn stale_socket(path: &Path) -> Result<fs::Metadata> {
-    let meta = fs::symlink_metadata(path)?;
-    // The held private root and flock make this reserved name ours to
-    // recover. A crash between bind and chmod can leave an owned socket with
-    // its creation mode; never remove a link, regular file or another UID's.
-    // SAFETY: geteuid has no parameters or memory effects.
-    let uid = unsafe { libc::geteuid() };
-    if !meta.file_type().is_socket() || meta.uid() != uid {
-        return Err(Error::new("UnsafePermissions"));
-    }
-    Ok(meta)
-}
-fn peer(stream: &UnixStream) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let uid = {
-        // SAFETY: ucred is a plain C integer structure; zero is valid.
-        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
-        // SAFETY: valid socket, writable correctly sized credentials/length.
-        let status = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut credentials as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        };
-        if status != 0 || len as usize != std::mem::size_of_val(&credentials) {
-            return Err(Error::new("RuntimePeer"));
-        }
-        credentials.uid
-    };
-    #[cfg(target_os = "macos")]
-    let uid = {
-        let (mut uid, mut gid) = (0, 0);
-        // SAFETY: valid socket and writable uid/gid values.
-        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-            return Err(Error::new("RuntimePeer"));
-        }
-        uid
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return Err(Error::new("RuntimePeerUnsupported"));
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        // SAFETY: geteuid has no parameters or memory effects.
-        if uid != unsafe { libc::geteuid() } {
-            return Err(Error::new("RuntimePeer"));
-        }
-        Ok(())
-    }
-}
-
-// Local connect also has a deadline: a full Unix-listener backlog must not
-// leave an attaching view stuck in a blocking connect syscall indefinitely.
-fn connect_socket(path: &Path) -> Result<UnixStream> {
-    #[cfg(target_os = "linux")]
-    let flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = libc::SOCK_STREAM;
-    // SAFETY: socket returns a fresh descriptor and takes no pointers.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: socket succeeded; this is its sole owning Rust wrapper.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    // SAFETY: fcntl changes only this valid socket's descriptor flags.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    stream.set_nonblocking(true)?;
-    // SAFETY: sockaddr_un is a plain C address structure; all-zero is valid
-    // initialization before setting the family, path and platform length.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
-        return Err(Error::new("RuntimeSocketPathLimit"));
-    }
-    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
-        *to = *from as libc::c_char;
-    }
-    let length =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    #[cfg(target_os = "macos")]
-    {
-        address.sun_len = length as u8;
-    }
-    // SAFETY: correctly initialized AF_UNIX address and exact in-bounds size.
-    let status =
-        unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length) };
-    if status != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(error.into());
-        }
-        let clock = Clock::default();
-        let end = clock.now() + WAIT;
-        loop {
-            let remaining = end.saturating_duration_since(clock.now());
-            if remaining.is_zero() {
-                return Err(Error::new("Timeout"));
-            }
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: one initialized writable pollfd, bounded millisecond wait.
-            let status =
-                unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as libc::c_int) };
-            if status < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            if status == 0 {
-                return Err(Error::new("Timeout"));
-            }
-            let mut error: libc::c_int = 0;
-            let mut length = std::mem::size_of_val(&error) as libc::socklen_t;
-            // SAFETY: valid socket and correctly sized writable integer/length.
-            if unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut error as *mut libc::c_int).cast(),
-                    &mut length,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-            if error != 0 {
-                return Err(io::Error::from_raw_os_error(error).into());
-            }
-            break;
-        }
-    }
-    stream.set_nonblocking(false)?;
-    Ok(stream)
-}
-
-pub fn connect(root: &Path, clock: &Clock) -> Result<Connection> {
-    Directory::open(root)?;
-    let identity = Identity::current()?;
-    let path = socket(root, &identity)?;
-    let mut launched: Option<Arc<AtomicBool>> = None;
-    let mut attempts = 0;
-    for _ in 0..STARTUP_LOOKS {
-        let connected = (|| -> Result<Connection> {
-            check_socket(&path)?;
-            let mut stream = connect_socket(&path)?;
-            stream.set_nonblocking(false)?;
-            peer(&stream)?;
-            if !matches!(greeting_reply(&mut stream)?, GreetingReply::Continue) {
-                return Err(Error::new(Error::RUNTIME_PROTOCOL));
-            }
-            write(
-                &mut stream,
-                &json::encode(
-                    &Greeting {
-                        executable: identity.clone(),
-                        incarnation: String::new(),
-                    },
-                    4096,
-                )?,
-            )?;
-            let GreetingReply::Ready(greeting) = greeting_reply(&mut stream)? else {
-                return Err(Error::new(Error::RUNTIME_PROTOCOL));
-            };
-            matches(&greeting, &identity)?;
-            if !valid_incarnation(&greeting.incarnation) {
-                return Err(Error::new(Error::RUNTIME_PROTOCOL));
-            }
-            Ok(Connection {
-                warnings: 0,
-                finished: 0,
-                stream,
-                incarnation: greeting.incarnation,
-                id: 0,
-                broken: false,
-                run: None,
-                returned: 0,
-                offered: 0,
-                claim: true,
-            })
-        })();
-        match connected {
-            Ok(connection) => return Ok(connection),
-            // Discovery/handshake precedes every command. Retry an exiting
-            // authority, never an action with an uncertain acceptance result.
-            Err(error) if retry_startup(&error) => {
-                if startup_available(root, &identity, launched.as_deref(), attempts)? {
-                    launched = Some(spawn(root, clock.clone())?);
-                    attempts += 1;
-                }
-            }
-            Err(error) => return Err(startup_error(error)),
-        }
-        thread::park_timeout(STARTUP_POLL);
-    }
-    Err(Error::new("RuntimeStartup"))
-}
-fn startup_error(error: Error) -> Error {
-    if matches!(
-        error.name(),
-        Error::RUNTIME_PROTOCOL | Error::RUNTIME_IDENTITY
-    ) {
-        error.with(Fact::Detail("next", "the runtime named for this build answers as another executable; finish or cancel its work and close its views, or wait for it to exit, then retry; do not delete sockets or locks".into()))
-    } else {
-        error
-    }
-}
-fn retry_startup(error: &Error) -> bool {
-    matches!(
-        error.name(),
-        "FileNotFound" | "RuntimeEof" | "BrokenPipe" | "RuntimeStarting"
-    ) || [libc::ECONNREFUSED, libc::ECONNRESET]
-        .iter()
-        .any(|code| error.facts().contains(&Fact::Os(*code)))
-}
-fn startup_available(
-    root: &Path,
-    identity: &Identity,
-    previous: Option<&AtomicBool>,
-    attempts: usize,
-) -> Result<bool> {
-    if attempts >= STARTS || previous.is_some_and(|exited| !exited.load(Ordering::Acquire)) {
-        return Ok(false);
-    }
-    // A previous local child must have exited AND no authority may still
-    // hold the lock. A competing starter can still win after this probe;
-    // the existing flock arbitration makes that harmless.
-    let directory = Directory::open(root)?;
-    let held = directory.file(&identity.lock_name(), Open::Either)?;
-    let free = file::lock(&held)?;
-    if free {
-        file::unlock(&held);
-    }
-    Ok(free)
-}
-/// Only async-signal-safe setsid runs between fork and exec. Setting only
-/// a process group would still leave the runtime in the terminal's session.
-fn detached(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: the child closure calls only POSIX setsid and constructs a raw
-    // OS error on failure; it takes no locks and accesses no shared Rust state.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-#[cfg(not(test))]
-fn spawn(root: &Path, _clock: Clock) -> Result<Arc<AtomicBool>> {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg("__runtime")
-        .arg("--root")
-        .arg(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    detached(&mut command);
-    let mut child = command.spawn()?;
-    let exited = Arc::new(AtomicBool::new(false));
-    let done = exited.clone();
-    // Reap our child when it exits, without tying authority lifetime to a
-    // view. Startup losers also get reaped; there is no service supervisor.
-    thread::Builder::new()
-        .name("runtime-child".into())
-        .spawn(move || {
-            if child.wait().is_ok() {
-                done.store(true, Ordering::Release);
-            }
-        })?;
-    Ok(exited)
-}
-#[cfg(test)]
-fn spawn(root: &Path, clock: Clock) -> Result<Arc<AtomicBool>> {
-    let root = root.to_owned();
-    let exited = Arc::new(AtomicBool::new(false));
-    let done = exited.clone();
-    thread::Builder::new()
-        .name("runtime-test".into())
-        .spawn(move || {
-            let _ = serve(&root, None, clock);
-            done.store(true, Ordering::Release);
-        })?;
-    Ok(exited)
-}
-fn valid_incarnation(value: &str) -> bool {
-    value.len() == 43
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 struct Shared {
     root: PathBuf,
     registry: Arc<Registry>,
@@ -727,38 +147,14 @@ impl Shared {
         })
     }
 }
-struct SocketGuard {
-    directory: Directory,
-    held: File,
-    name: String,
-    dev: u64,
-    ino: u64,
-}
-impl SocketGuard {
-    fn remove_socket(&self) {
-        let path = self.directory.path().join(&self.name);
-        if fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino)
-        {
-            let _ = self.directory.remove(&self.name);
-        }
-    }
-}
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        self.remove_socket();
-        file::unlock(&self.held);
-    }
-}
-
 #[cfg(test)]
 pub(super) fn serve(root: &Path, ready: Option<mpsc::SyncSender<()>>, clock: Clock) -> Result<()> {
-    serve_until(root, ready, clock, &crate::cancel::Flag::new(false))
+    serve_until(root, ready, clock, &lh_host::cancel::Flag::new(false))
 }
 pub(super) fn serve_signalled(
     root: &Path,
     clock: Clock,
-    interrupted: &crate::cancel::Flag,
+    interrupted: &lh_host::cancel::Flag,
 ) -> Result<()> {
     serve_until(root, None, clock, interrupted)
 }
@@ -766,7 +162,7 @@ fn serve_until(
     root: &Path,
     ready: Option<mpsc::SyncSender<()>>,
     clock: Clock,
-    interrupted: &crate::cancel::Flag,
+    interrupted: &lh_host::cancel::Flag,
 ) -> Result<()> {
     let root = canonical(root)?;
     let registry = Registry::new(Some(root.join("sessions")), clock, true)?;
@@ -775,35 +171,22 @@ fn serve_until(
 fn serve_with_registry(
     root: &Path,
     ready: Option<mpsc::SyncSender<()>>,
-    interrupted: &crate::cancel::Flag,
+    interrupted: &lh_host::cancel::Flag,
     lifecycle: Clock,
     registry: Arc<Registry>,
 ) -> Result<()> {
     let root = canonical(root)?;
-    let directory = Directory::open(&root)?;
     let identity = Identity::current()?;
-    let name = identity.socket_name();
-    let path = socket(&root, &identity)?;
-    let held = directory.file(&identity.lock_name(), Open::Either)?;
-    if !file::lock(&held)? {
-        return Ok(());
-    }
-    match stale_socket(&path) {
-        Ok(_) => directory.remove(&name)?,
-        Err(error) if error.name() == Error::FILE_NOT_FOUND => {}
-        Err(error) => return Err(error),
-    }
-    let listener = UnixListener::bind(&path)?;
-    let meta = stale_socket(&path)?;
-    let guard = SocketGuard {
-        directory,
-        held,
-        name,
-        dev: meta.dev(),
-        ino: meta.ino(),
+    // The name is checked against the platform's bound before binding.
+    socket(&root, &identity)?;
+    let directory = Directory::open(&root)?;
+    // Another authority of this build holds the lock: it serves this root.
+    let guard = match PrivateSocket::bind(directory, &identity.socket_name(), &identity.lock_name())
+    {
+        Err(error) if error.name() == "SocketInUse" => return Ok(()),
+        bound => bound?,
     };
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    check_socket(&path)?;
+    let listener = &guard.listener;
     listener.set_nonblocking(true)?;
     let incarnation = registry.incarnation().to_owned();
     let shared = Arc::new(Shared {
@@ -885,7 +268,7 @@ fn serve_with_registry(
             }
             if startup.now() >= end {
                 shared.close_connections();
-                guard.remove_socket();
+                guard.remove();
                 // No timed join can force uninterruptible trusted host code
                 // to return. Do not release authority while it still runs:
                 // the real runtime exits with its lock held until process
@@ -911,7 +294,7 @@ fn serve_with_registry(
             return Ok(());
         }
         // The next look comes with a connection, or after the poll interval.
-        crate::clock::readable(listener.as_raw_fd(), POLL);
+        lh_host::clock::readable(listener.as_raw_fd(), POLL);
     }
 }
 struct Saved {
@@ -958,7 +341,7 @@ fn handle(
     shared: &Arc<Shared>,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
-    peer(&stream)?;
+    lh_host::socket::peer(&stream)?;
     let clock = Clock::default();
     write(&mut stream, &json::encode(&GreetingReply::Continue, 128)?)?;
     let greeting: Greeting = read(&mut stream, &clock)?;
@@ -1153,34 +536,6 @@ fn handle(
         write(&mut stream, &bytes)?;
     }
 }
-fn write(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > FRAME {
-        return Err(Error::new("RuntimeFrameLimit"));
-    }
-    let clock = Clock::default();
-    let end = clock.now() + WAIT;
-    let length = (bytes.len() as u32).to_be_bytes();
-    for mut part in [&length[..], bytes] {
-        while !part.is_empty() {
-            let left = end.saturating_duration_since(clock.now());
-            if left.is_zero() {
-                return Err(Error::new("Timeout"));
-            }
-            stream.set_write_timeout(Some(left))?;
-            match stream.write(part) {
-                Ok(0) => return Err(Error::new(Error::RUNTIME_EOF)),
-                Ok(count) => part = &part[count..],
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    Ok(())
-}
-fn read<T: DeserializeOwned>(stream: &mut UnixStream, clock: &Clock) -> Result<T> {
-    let bytes = incoming(stream, clock)?.ok_or(Error::new(Error::RUNTIME_EOF))?;
-    json::parse(&bytes)
-}
 /// Only an authenticated, opened view gets an unbounded idle interval.
 /// Peek without consuming: the bounded frame reader starts its one deadline
 /// once the first length byte is available, never while an editor is open.
@@ -1227,73 +582,26 @@ fn read_command(
     }
     incoming(stream, clock)
 }
-fn incoming(stream: &mut UnixStream, clock: &Clock) -> Result<Option<Vec<u8>>> {
-    let end = clock.now() + WAIT;
-    let mut head = [0; 4];
-    match exact(stream, &mut head[..1], clock, end) {
-        Err(error) if error.name() == Error::RUNTIME_EOF => return Ok(None),
-        result => result?,
-    }
-    exact(stream, &mut head[1..], clock, end)?;
-    let len = u32::from_be_bytes(head) as usize;
-    if len == 0 || len > FRAME {
-        return Err(Error::new("RuntimeFrameLimit"));
-    }
-    let mut bytes = vec![0; len];
-    exact(stream, &mut bytes, clock, end)?;
-    Ok(Some(bytes))
-}
-fn exact(
-    stream: &mut UnixStream,
-    mut bytes: &mut [u8],
-    clock: &Clock,
-    end: std::time::Instant,
-) -> Result<()> {
-    let running = crate::cancel::Flag::new(false);
-    while !bytes.is_empty() {
-        let left = end.saturating_duration_since(clock.now());
-        if left.is_zero() {
-            return Err(Error::new("Timeout"));
-        }
-        // SAFETY: bytes is the remaining writable output slice and the
-        // descriptor is live. Per-call nonblocking I/O keeps test-clock and
-        // real-clock waits on the same absolute frame deadline.
-        let count = unsafe {
-            libc::recv(
-                stream.as_raw_fd(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if count == 0 {
-            return Err(Error::new(Error::RUNTIME_EOF));
-        }
-        if count > 0 {
-            bytes = &mut bytes[count as usize..];
-            continue;
-        }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => {
-                clock.readable(&running, stream.as_raw_fd(), left.min(POLL))?;
-                thread::yield_now();
-            }
-            _ => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Config, runtime::Client};
+    use lh_core::error::Fact;
     use lh_core::{policy::Approval, record::Outcome};
+    use lh_host::client::Client;
+    use lh_host::client::{
+        STARTS, check_socket, connect, detached, lock_name, remote_error, retry_startup,
+        socket_path, startup_available, startup_error,
+    };
+    use lh_host::config::Config;
+    use lh_host::file::Open;
+    use lh_host::socket::peer;
     use lh_testkit::{HANG, Peer, call, chat, response, tempdir};
     use serde_json::json;
     use std::os::unix::fs::symlink;
+    use std::{
+        fs,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixListener},
+    };
 
     fn identity() -> Identity {
         Identity::current().unwrap()
@@ -1395,8 +703,8 @@ mod tests {
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
-        let interrupted = Arc::new(crate::cancel::Flag::new(false));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
+        let interrupted = Arc::new(lh_host::cancel::Flag::new(false));
         let flag = interrupted.clone();
         let root = tmp.path().to_owned();
         let (ready, receive) = mpsc::sync_channel(1);
@@ -1407,8 +715,16 @@ mod tests {
         receive.recv_timeout(HANG).unwrap();
         let sessions = tmp.path().join("sessions");
         let path = sessions.join("one");
-        let client =
-            Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+        let client = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         client.submit("initial", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
@@ -1635,7 +951,8 @@ mod tests {
         receive.recv_timeout(HANG).unwrap();
         let sessions = tmp.path().join("sessions");
         file::create_dir(&sessions).unwrap();
-        let mut connection = connect(tmp.path(), &Clock::test(None)).unwrap();
+        let mut connection =
+            connect(tmp.path(), &Clock::test(None), crate::runtime::START).unwrap();
         assert!(matches!(
             connection
                 .call(Action::Open {
@@ -1751,10 +1068,10 @@ mod tests {
                     .unwrap();
             let (entered, release) = reaper.pause();
             reaper
-                .try_retire(&Arc::new(crate::mcp::Servers::new(model.clone())))
+                .try_retire(&Arc::new(lh_host::mcp::Servers::new(model.clone())))
                 .unwrap();
             entered.recv_timeout(HANG).unwrap();
-            let interrupted = Arc::new(crate::cancel::Flag::new(false));
+            let interrupted = Arc::new(lh_host::cancel::Flag::new(false));
             let root = tmp.path().to_owned();
             let serving = registry.clone();
             let stopping = interrupted.clone();
@@ -1772,7 +1089,7 @@ mod tests {
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
-            cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+            cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
             let client = Client::open(
                 &cfg,
                 &sessions.join("idle"),
@@ -1780,6 +1097,7 @@ mod tests {
                 Some(0),
                 None,
                 Clock::test(None),
+                crate::runtime::START,
             )
             .unwrap();
             assert!(client.poll().unwrap().busy.is_none());
@@ -1854,7 +1172,7 @@ mod tests {
             reaper.drain();
             assert_eq!(
                 model.wall_ms(),
-                crate::clock::TEST_START_MS,
+                lh_host::clock::TEST_START_MS,
                 "lifecycle time must not move model time"
             );
             assert!(!socket_path(tmp.path()).unwrap().exists());
@@ -1886,7 +1204,8 @@ mod tests {
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
         receive.recv_timeout(HANG).unwrap();
-        let mut connection = connect(tmp.path(), &Clock::test(None)).unwrap();
+        let mut connection =
+            connect(tmp.path(), &Clock::test(None), crate::runtime::START).unwrap();
         let sessions = tmp.path().join("sessions");
         file::create_dir(&sessions).unwrap();
         assert!(matches!(
@@ -1962,14 +1281,31 @@ mod tests {
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
         let serving_root = root.clone();
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&serving_root, Some(ready), Clock::test(None)));
         receive.recv_timeout(HANG).unwrap();
-        let first = Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
-        let second =
-            Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+        let first = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
+        let second = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         assert_eq!(first.session, path);
         assert_eq!(second.session, path);
         assert_eq!(first.incarnation, second.incarnation);
@@ -1982,7 +1318,7 @@ mod tests {
 
         // Raw bytes still reach the same canonical path validation. A bad
         // field is refused before attachment, not replaced or decoded lossily.
-        let mut connection = connect(&root, &Clock::test(None)).unwrap();
+        let mut connection = connect(&root, &Clock::test(None), crate::runtime::START).unwrap();
         for bad in [Vec::new(), b"invalid\0path".to_vec()] {
             for bad_sessions in [false, true] {
                 let error = connection
@@ -2054,7 +1390,7 @@ mod tests {
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
-            cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+            cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
             let sessions = tmp.path().join("sessions");
             file::create_dir(&sessions).unwrap();
             let path = sessions.join("one");
@@ -2062,8 +1398,16 @@ mod tests {
             let (ready, receive) = mpsc::sync_channel(1);
             let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
             receive.recv_timeout(HANG).unwrap();
-            let mut client =
-                Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+            let mut client = Client::open(
+                &cfg,
+                &path,
+                &sessions,
+                Some(0),
+                None,
+                Clock::test(None),
+                crate::runtime::START,
+            )
+            .unwrap();
             assert!(!client.send_now(0).unwrap());
             let first = client.submit("initial", Some(0)).unwrap();
             assert_eq!(arrival.recv_timeout(HANG).unwrap(), 0);
@@ -2176,7 +1520,7 @@ mod tests {
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
         let sessions = tmp.path().join("sessions");
         file::create_dir(&sessions).unwrap();
         let path = sessions.join("one");
@@ -2184,8 +1528,26 @@ mod tests {
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
         receive.recv_timeout(HANG).unwrap();
-        let view = Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
-        let other = Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
+        let view = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
+        let other = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            None,
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         let receipt = view.submit("initial", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
@@ -2206,7 +1568,7 @@ mod tests {
         };
         let key = [5u8; KEY];
         {
-            let mut connection = view.connection.lock().unwrap_or_else(|e| e.into_inner());
+            let mut connection = view.connection().lock().unwrap_or_else(|e| e.into_inner());
             assert!(
                 matches!(
                     connection.call_keyed(key, answer()).unwrap(),
@@ -2223,7 +1585,7 @@ mod tests {
             );
         }
         {
-            let mut connection = other.connection.lock().unwrap_or_else(|e| e.into_inner());
+            let mut connection = other.connection().lock().unwrap_or_else(|e| e.into_inner());
             assert!(
                 matches!(
                     connection.call_keyed(key, answer()).unwrap(),
@@ -2273,7 +1635,7 @@ mod tests {
             ),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
         let sessions = tmp.path().join("sessions");
         file::create_dir(&sessions).unwrap();
         let path = sessions.join("one");
@@ -2281,7 +1643,16 @@ mod tests {
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
         receive.recv_timeout(HANG).unwrap();
-        let first = Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+        let first = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         let receipt = first.submit("initial", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
@@ -2293,17 +1664,25 @@ mod tests {
             assert!(clock.now() < end, "question was not published");
             thread::yield_now();
         };
-        let mut second =
-            Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
+        let mut second = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            None,
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         assert_eq!(first.incarnation, second.incarnation);
         assert_eq!(second.current_run(), Some(receipt.run));
-        let old_launch = first.launch.clone();
-        cfg.variables = Arc::new(crate::executor::Variables::new(vec![(
+        let old_launch = first.launch().clone();
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(vec![(
             "NEXT_IDLE_ONLY".into(),
             "changed".into(),
         )]));
         second.configure(&cfg).unwrap();
-        assert_ne!(second.launch.variables, old_launch.variables);
+        assert_ne!(second.launch().variables, old_launch.variables);
         let queued = second.submit("queued\nfull multiline input", None).unwrap();
         assert!(queued.queued);
         assert_eq!(queued.run, receipt.run);
@@ -2390,7 +1769,7 @@ mod tests {
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
         let sessions = tmp.path().join("sessions");
         file::create_dir(&sessions).unwrap();
         let path = sessions.join("one");
@@ -2398,9 +1777,26 @@ mod tests {
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
         receive.recv_timeout(HANG).unwrap();
-        let first = Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
-        let second =
-            Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+        let first = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
+        let second = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         let observed_idle = second.current_run();
         assert_eq!(observed_idle, None);
         let incarnation = second.incarnation.clone();
@@ -2429,7 +1825,7 @@ mod tests {
             };
             second.poll().unwrap(); // refreshes the Client cache, not the caller's target
             assert_eq!(second.current_run(), Some(accepted.run));
-            let before = second.connection.lock().unwrap().id;
+            let before = second.connection().lock().unwrap().id;
             assert_eq!(
                 second
                     .submit_target(
@@ -2443,7 +1839,7 @@ mod tests {
                 "RuntimeIncarnation"
             );
             assert_eq!(
-                second.connection.lock().unwrap().id,
+                second.connection().lock().unwrap().id,
                 before,
                 "incarnation refusal must not send a command"
             );
@@ -2539,7 +1935,7 @@ mod tests {
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
         let sessions = tmp.path().join("sessions");
         file::create_dir(&sessions).unwrap();
         let path = sessions.join("one");
@@ -2547,10 +1943,26 @@ mod tests {
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
         receive.recv_timeout(HANG).unwrap();
-        let watcher =
-            Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
-        let script =
-            Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+        let watcher = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
+        let script = Client::open(
+            &cfg,
+            &path,
+            &sessions,
+            Some(0),
+            None,
+            Clock::test(None),
+            crate::runtime::START,
+        )
+        .unwrap();
         let previous = watcher.submit("previous run", Some(0)).unwrap();
         let clock = Clock::default();
         let end = clock.now() + HANG;
@@ -2585,7 +1997,7 @@ mod tests {
                 .name(),
             "SessionBusy"
         );
-        assert!(!script.connection.lock().unwrap().claim);
+        assert!(!script.connection().lock().unwrap().claim);
         assert_eq!(
             watcher
                 .submit("stale idle input", before)
@@ -2621,7 +2033,8 @@ mod tests {
         assert_eq!(own.outcome, Some(Outcome::ApprovalRequired));
         assert!(own.recorded);
         assert!(own.done.is_none(), "durable Done comes only from the log");
-        let mut tail = crate::session::Tail::scripted(&path, admission.log_end.unwrap_or(0));
+        let mut tail =
+            lh_host::session::follow::Tail::scripted(&path, admission.log_end.unwrap_or(0));
         let durable = tail.read_through(own.log_end.unwrap()).unwrap().unwrap();
         assert_eq!(tail.bytes(), own.log_end.unwrap());
         assert!(durable.records.iter().any(|(_, record)| {
@@ -2630,7 +2043,7 @@ mod tests {
         assert!(!durable.records.iter().any(|(_, record)| {
             matches!(record, lh_core::record::Record::Message { message } if message.content.as_deref() == Some("previous run"))
         }));
-        let history = crate::session::history(&path, &crate::cancel::Flag::new(false)).unwrap();
+        let history = lh_host::session::history(&path, &lh_host::cancel::Flag::new(false)).unwrap();
         assert_eq!(
             history.settings.unwrap().name.as_deref(),
             Some("admitted name")
@@ -2678,7 +2091,7 @@ mod tests {
                 })),
             );
             let mut cfg = Config::load(&config_path, None).unwrap();
-            cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+            cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
             let sessions = tmp.path().join("sessions");
             file::create_dir(&sessions).unwrap();
             let path = sessions.join("one");
@@ -2686,10 +2099,18 @@ mod tests {
             let (ready, receive) = mpsc::sync_channel(1);
             let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
             receive.recv_timeout(HANG).unwrap();
-            let first =
-                Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+            let first = Client::open(
+                &cfg,
+                &path,
+                &sessions,
+                Some(0),
+                None,
+                Clock::test(None),
+                crate::runtime::START,
+            )
+            .unwrap();
             // A held writer refuses before header, prompt, or Done writes.
-            let (writer, _) = crate::session::Session::open(&path).unwrap();
+            let (writer, _) = lh_host::session::Session::open(&path).unwrap();
             let text = "receive only\nwhole recovered text\n";
             let receipt = first.submit(text, Some(0)).unwrap();
             let clock = Clock::default();
@@ -2718,7 +2139,7 @@ mod tests {
                 "offers are locally deduplicated"
             );
             assert_eq!(
-                first.connection.lock().unwrap().returned,
+                first.connection().lock().unwrap().returned,
                 0,
                 "receive is not application"
             );
@@ -2730,8 +2151,16 @@ mod tests {
                 "RuntimeCursor"
             );
             drop(writer);
-            let second =
-                Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap();
+            let second = Client::open(
+                &cfg,
+                &path,
+                &sessions,
+                Some(0),
+                None,
+                Clock::test(None),
+                crate::runtime::START,
+            )
+            .unwrap();
             // The unacknowledged holder must not block independent work that
             // fits alongside its still-reserved full recovery text.
             second
@@ -2741,7 +2170,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(!second.connection.lock().unwrap().claim);
+            assert!(!second.connection().lock().unwrap().claim);
             loop {
                 let update = second.poll().unwrap();
                 assert!(
@@ -2761,8 +2190,16 @@ mod tests {
             }
             drop(first); // no delivery acknowledgment, despite two receives
             assert!(second.status(false).unwrap().returned.is_empty());
-            let receiver =
-                Client::open(&cfg, &path, &sessions, None, None, Clock::test(None)).unwrap();
+            let receiver = Client::open(
+                &cfg,
+                &path,
+                &sessions,
+                None,
+                None,
+                Clock::test(None),
+                crate::runtime::START,
+            )
+            .unwrap();
             let recovered = loop {
                 assert!(
                     second.poll().unwrap().returned.is_empty(),
@@ -2782,7 +2219,7 @@ mod tests {
             // Represent actual UI apply/browser write, not a background poll.
             receiver.acknowledge(through).unwrap();
             receiver.acknowledge(through).unwrap(); // frees once
-            assert_eq!(receiver.connection.lock().unwrap().returned, through);
+            assert_eq!(receiver.connection().lock().unwrap().returned, through);
             let accepted = if targeted {
                 receiver.submit_target(
                     "after actual delivery",
@@ -2840,7 +2277,7 @@ mod tests {
             })),
         );
         let mut cfg = Config::load(&config_path, None).unwrap();
-        cfg.variables = Arc::new(crate::executor::Variables::new(Vec::new()));
+        cfg.variables = Arc::new(lh_host::executor::Variables::new(Vec::new()));
         let root = tmp.path().to_owned();
         let (ready, receive) = mpsc::sync_channel(1);
         let join = thread::spawn(move || serve(&root, Some(ready), Clock::test(None)));
@@ -2849,11 +2286,24 @@ mod tests {
         let path = sessions.join("one");
         let clients: Vec<_> = (0..CLIENTS)
             .map(|_| {
-                Client::open(&cfg, &path, &sessions, Some(0), None, Clock::test(None)).unwrap()
+                Client::open(
+                    &cfg,
+                    &path,
+                    &sessions,
+                    Some(0),
+                    None,
+                    Clock::test(None),
+                    crate::runtime::START,
+                )
+                .unwrap()
             })
             .collect();
         // No greeting or executable identity has been sent by this peer.
-        let mut stream = connect_socket(&socket(tmp.path(), &identity()).unwrap()).unwrap();
+        let mut stream = lh_host::socket::connect(
+            &socket(tmp.path(), &identity()).unwrap(),
+            lh_host::client::WAIT,
+        )
+        .unwrap();
         let refusal: serde_json::Value = read(&mut stream, &Clock::default()).unwrap();
         assert_eq!(
             refusal,
@@ -2869,6 +2319,7 @@ mod tests {
             Some(0),
             None,
             Clock::test(None),
+            crate::runtime::START,
         )
         .err()
         .unwrap();

@@ -1,9 +1,7 @@
 //! Per-listener loopback capability. Other OS users can reach TCP, but only
 //! this user's private startup file carries its random authorization secret.
-use crate::{
-    error::Result,
-    file::{self, Directory, Open},
-};
+use lh_core::error::Result;
+use lh_host::file::{self, Directory, Open};
 use std::{
     fs, io,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
@@ -168,7 +166,7 @@ impl Capability {
         let original = Directory::open(&root)?;
         let root = fs::canonicalize(original.path())?;
         let directory = Directory::open(&root)?;
-        super::socket::safe_ancestors(&root)?;
+        lh_host::socket::safe_ancestors(&root)?;
         let name = format!("serve-127.0.0.1-{port}.html");
         // Atomic replacement is confined to an owned private regular file.
         // Never follow or replace a symlink, device, or foreign file.

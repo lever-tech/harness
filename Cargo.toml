@@ -3,6 +3,7 @@ members = [
     "crates/lh-config",
     "crates/lh-core",
     "crates/lh-fields",
+    "crates/lh-host",
     "crates/lh-front",
     "crates/lh-testkit",
     "crates/lh-wasm",
@@ -45,12 +46,7 @@ name = "lh"
 path = "src/main.rs"
 test = false
 
-# The examples' tests run in `mk test-audit` and `mk test-compaction-eval`,
-# not in the fast gate.
-[[example]]
-name = "session-audit"
-test = true
-
+# The example's tests run in `mk test-compaction-eval`, not in the fast gate.
 [[example]]
 name = "compaction-eval"
 test = true
@@ -71,9 +67,6 @@ harness = false
 [dependencies]
 httparse = { version = "1.10.1", default-features = false, features = ["std"] }
 libc = "0.2"
-ring = { version = "0.17", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 termion = "4"
@@ -81,9 +74,12 @@ lh-config = { path = "crates/lh-config" }
 lh-core = { path = "crates/lh-core" }
 lh-fields = { path = "crates/lh-fields" }
 lh-front = { path = "crates/lh-front" }
+lh-host = { path = "crates/lh-host" }
 
 [dev-dependencies]
+lh-host = { path = "crates/lh-host", features = ["testing"] }
 lh-testkit = { path = "crates/lh-testkit" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # Tests run TLS handshakes and digests on every connection: crypto stays
 # optimized in dev builds. A cold build pays for it once.
