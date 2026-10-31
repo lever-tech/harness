@@ -557,18 +557,24 @@ impl<'a> Capture<'a> {
             moved |= stream.tick()?;
         }
         if !moved {
-            let mut fds: Vec<_> = (self.streams())
-                .filter(|s| !s.eof)
-                .map(|s| libc::pollfd {
-                    fd: s.input.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                })
-                .collect();
+            let mut fds = self.waiting();
             // SAFETY: `fds` is a live array of `fds.len()` entries for the call.
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 5) };
         }
         Ok(())
+    }
+    /// The pipes a quiet tick waits on: those not yet ended. An ended pipe is
+    /// always readable, so waiting on it would return at once and spin until
+    /// the command exits.
+    fn waiting(&mut self) -> Vec<libc::pollfd> {
+        (self.streams())
+            .filter(|s| !s.eof)
+            .map(|s| libc::pollfd {
+                fd: s.input.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect()
     }
     /// Reads output until the leader exits, the capture fails, the flag is
     /// set, or the deadline passes. Returns the end that says which.
@@ -766,6 +772,41 @@ fn failed(error: &Error) -> End {
 mod tests {
     use super::*;
     use crate::test_support::{Rng, fuzz};
+
+    /// A command may close its pipes and run on: the ended pipe is news once,
+    /// then moves nothing and is not waited on, so the capture waits on the
+    /// open one, or on its 5 ms tick, instead of spinning.
+    #[test]
+    fn an_ended_pipe_is_neither_moved_nor_waited_on() {
+        let (open, _writer) = UnixStream::pair().unwrap();
+        let (ended, closed) = UnixStream::pair().unwrap();
+        drop(closed);
+        for pipe in [&open, &ended] {
+            pipe.set_nonblocking(true).unwrap();
+        }
+        let open_fd = open.as_raw_fd();
+        let (mut text, mut file) = (Vec::new(), Vec::new());
+        let clock = Clock::test(None);
+        let mut capture = Capture {
+            text: Stream::new(open, &mut text, Output::new(64, 64), "OutputLimit"),
+            file: Some(Stream::new(
+                ended,
+                &mut file,
+                Output::new(64, 64),
+                "FileLimit",
+            )),
+            clock: &clock,
+        };
+        let ended = capture.file.as_mut().unwrap();
+        assert!(ended.tick().unwrap(), "its end is news once");
+        assert!(!ended.tick().unwrap(), "then it moves nothing");
+        assert!(
+            !capture.text.tick().unwrap(),
+            "the open pipe has nothing yet"
+        );
+        let waiting: Vec<_> = capture.waiting().iter().map(|fd| fd.fd).collect();
+        assert_eq!(waiting, [open_fd]);
+    }
 
     #[test]
     fn remembered_keys_are_held_exact_values_deduplicated_and_bounded() {

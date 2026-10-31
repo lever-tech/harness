@@ -695,7 +695,7 @@ pub fn describe(tool: &Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{HANG, TempDir, mcp_command, mcp_server, tempdir};
+    use crate::test_support::{TempDir, joined, mcp_command, mcp_server, tempdir, until};
     use std::{
         fs,
         io::Cursor,
@@ -856,14 +856,12 @@ mod tests {
         );
         // Its stderr reaches the log once the pipe drains.
         let log = fake.dir.path().join("mcp-fake.log");
-        let deadline = Instant::now() + HANG;
-        while !fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("crashing on purpose")
-        {
-            assert!(Instant::now() < deadline, "no stderr in the log");
-            thread::sleep(Duration::from_millis(5));
-        }
+        let logged = || {
+            fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("crashing on purpose")
+        };
+        assert!(until(logged), "no stderr in the log");
         assert_eq!(fake.call("echo").unwrap().0, r#"{"a":[1]}"#);
         let methods = fake.methods();
         assert_eq!(methods.iter().filter(|m| *m == "initialize").count(), 2);
@@ -904,11 +902,7 @@ mod tests {
         let running = fake.servers.running.lock().unwrap();
         let pid = running["fake"].child.as_ref().unwrap().id() as libc::pid_t;
         drop(running);
-        let deadline = Instant::now() + HANG;
-        while !executor::exited(pid).unwrap() {
-            assert!(Instant::now() < deadline, "it did not exit");
-            thread::sleep(Duration::from_millis(5));
-        }
+        assert!(until(|| executor::exited(pid).unwrap()), "it did not exit");
         assert_eq!(fake.call("echo").unwrap().0, r#"{"a":[1]}"#);
         let methods = fake.methods();
         assert_eq!(methods.iter().filter(|m| *m == "initialize").count(), 2);
@@ -1081,21 +1075,15 @@ mod tests {
         let source = Endless(Arc::clone(&read_lines));
         let reader = thread::spawn(move || read(source, &sender));
         // It fills the queue, holds one more line, and waits for lh.
-        let deadline = Instant::now() + HANG;
         for taken in 0..4 {
             let most = taken + QUEUE + 1;
-            while read_lines.load(Ordering::SeqCst) < most {
-                assert!(Instant::now() < deadline, "the reader stopped");
-                thread::sleep(Duration::from_millis(1));
-            }
+            let held = || read_lines.load(Ordering::SeqCst) >= most;
+            assert!(until(held), "the reader stopped");
             assert_eq!(read_lines.load(Ordering::SeqCst), most);
             assert!(matches!(receiver.recv(), Ok(Incoming::Messages { .. })));
         }
         drop(receiver);
-        while !reader.is_finished() {
-            assert!(Instant::now() < deadline, "the reader goes on");
-            thread::sleep(Duration::from_millis(5));
-        }
+        joined(reader);
     }
 
     #[test]
@@ -1165,18 +1153,14 @@ mod tests {
         assert_eq!(calls(), 1);
         // One cancelled while it waits, in time for the hour, is.
         let flag = Flag::new(false);
-        let until = (fake.clock.now() + Duration::from_secs(7200), &flag);
+        let bound = (fake.clock.now() + Duration::from_secs(7200), &flag);
         thread::scope(|scope| {
             scope.spawn(|| {
-                let deadline = Instant::now() + HANG;
-                while calls() < 2 {
-                    assert!(Instant::now() < deadline, "no second call");
-                    thread::sleep(Duration::from_millis(5));
-                }
+                assert!(until(|| calls() >= 2), "no second call");
                 flag.store(true, Ordering::Relaxed);
             });
             let arguments = Map::new();
-            let call = (fake.servers).call("fake", &fake.launch(), ("slow", &arguments), until);
+            let call = (fake.servers).call("fake", &fake.launch(), ("slow", &arguments), bound);
             assert_eq!(call.err(), Some(Failure::Cancelled));
         });
         let cancelled = || {
@@ -1193,11 +1177,7 @@ mod tests {
         // The server reads one line at a time: once it read the second
         // notice, it moved the clock for the second `slow`, and the next
         // call's deadline comes after that.
-        let deadline = Instant::now() + HANG;
-        while cancelled().len() < 2 {
-            assert!(Instant::now() < deadline, "no second notice");
-            thread::sleep(Duration::from_millis(5));
-        }
+        assert!(until(|| cancelled().len() >= 2), "no second notice");
         // The server goes on.
         assert_eq!(fake.call("echo").unwrap().0, r#"{"a":[1]}"#);
         assert_eq!(

@@ -948,12 +948,17 @@ mod tests {
         );
         queue.push("typed during the wait").unwrap();
         // Without the early end, this wait runs until the child ends. The
-        // watchdog ends the child then, so a regression fails instead of hanging.
+        // watchdog ends the child after the hang bound, so a regression fails
+        // instead of hanging.
+        let (stop, stopped) = mpsc::channel::<()>();
         let dog = {
             let work = work.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(10));
-                work.finish(Ok(Outcome::Completed));
+                if stopped.recv_timeout(crate::test_support::HANG)
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    work.finish(Ok(Outcome::Completed));
+                }
             })
         };
         let (text, failed) = turn.wait(&["child".into()], None).unwrap();
@@ -966,7 +971,8 @@ mod tests {
             "the prompt is still waiting for the turn's next pause"
         );
         work.finish(Ok(Outcome::Completed));
-        drop(dog);
+        drop(stop);
+        crate::test_support::joined(dog);
     }
 
     #[test]

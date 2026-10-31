@@ -7,8 +7,7 @@ use std::{
     os::unix::{ffi::OsStringExt, fs::PermissionsExt, process::CommandExt},
     path::Path,
     process::{Child, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use support::{HANG, Peer, events, response, write};
 
@@ -20,6 +19,9 @@ pub(super) struct Pty {
     child: Child,
     before: libc::termios,
     output: String,
+    /// The bytes of a character the last read cut in two, kept for the next:
+    /// the output holds whole characters, as the terminal shows them.
+    cut: Vec<u8>,
     /// What that output left on the screen: the rows an assertion reads when
     /// the child writes cell by cell rather than as one run of text.
     screen: Screen,
@@ -116,6 +118,7 @@ impl Pty {
             child,
             before,
             output: String::new(),
+            cut: Vec::new(),
             screen: Screen::default(),
             mark: 0,
             seen: 0,
@@ -130,9 +133,15 @@ impl Pty {
             match self.master.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(n) => {
+                    self.cut.extend_from_slice(&bytes[..n]);
+                    let whole = self.cut.len() - incomplete(&self.cut);
+                    let text = String::from_utf8_lossy(&self.cut[..whole]).into_owned();
+                    self.cut.drain(..whole);
+                    // The screen reads the text the output holds, so its
+                    // offsets are the output's.
                     let base = self.output.len();
-                    self.output.push_str(&String::from_utf8_lossy(&bytes[..n]));
-                    self.screen.feed(&bytes[..n], base);
+                    self.output.push_str(&text);
+                    self.screen.feed(text.as_bytes(), base);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 // Linux reports EIO once the child closed the terminal.
@@ -158,13 +167,12 @@ impl Pty {
     /// a cell at a time, so a phrase it draws is not one run of bytes: an
     /// assertion about what is shown reads `shown` instead.
     pub(super) fn until(&mut self, text: &str) {
-        let deadline = Instant::now() + support::HANG;
-        loop {
+        let found = support::until(|| {
             self.read();
             if let Some(end) = find(&self.output[self.mark..], text) {
                 self.mark += end;
                 self.seen = self.mark;
-                return;
+                return true;
             }
             // What the child drew a cell at a time is on one row whole, as
             // long as the row was written after the last match, which is the
@@ -172,90 +180,61 @@ impl Pty {
             // as the match, after the matched text, is a new one.
             if self.screen.text_since(self.seen).contains(text) {
                 self.seen = self.output.len();
-                return;
+                return true;
             }
-            assert!(
-                Instant::now() < deadline,
-                "missing {text:?}: {:?}",
-                &self.output[self.mark..]
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+            false
+        });
+        assert!(found, "missing {text:?}: {:?}", &self.output[self.mark..]);
     }
 
     /// Wait until the top rule shows a phase: this view's own request, or a
     /// turn it follows. The spinner turns and the seconds move, so the row
     /// that carries the word is what a test names.
     pub(super) fn until_running(&mut self) {
-        let deadline = Instant::now() + support::HANG;
-        loop {
+        let running = support::until(|| {
             self.read();
-            let shown = self.screen.text();
-            if shown.lines().any(phase) {
-                self.mark = self.output.len();
-                self.seen = self.mark;
-                return;
-            }
-            assert!(Instant::now() < deadline, "no phase: {shown:?}");
-            thread::sleep(Duration::from_millis(10));
-        }
+            self.screen.text().lines().any(phase)
+        });
+        assert!(running, "no phase: {:?}", self.screen.text());
+        self.mark = self.output.len();
+        self.seen = self.mark;
     }
 
-    /// Wait until the view draws nothing for longer than its idle poll. A
-    /// turn ends for it at the reader's word, which comes a frame or two after
-    /// the phase row leaves: a key that reads that word waits here first.
-    pub(super) fn quiet(&mut self) {
-        let deadline = Instant::now() + support::HANG;
-        let mut seen = self.output.len();
-        let mut last = Instant::now();
-        loop {
+    /// Wait until the view has learned that `turns` of its turns ended: the
+    /// phase row leaves as the turn's records are read, and the reader's word
+    /// that no turn runs, which a command that changes the session needs,
+    /// comes a poll later. With `notify` on, the view says so as it learns.
+    pub(super) fn ended(&mut self, turns: usize) {
+        let learned = support::until(|| {
             self.read();
-            if self.output.len() != seen {
-                seen = self.output.len();
-                last = Instant::now();
-            }
-            if last.elapsed() >= Duration::from_millis(200) {
-                self.mark = self.output.len();
-                self.seen = self.mark;
-                return;
-            }
-            assert!(Instant::now() < deadline, "it never went quiet");
-            thread::sleep(Duration::from_millis(10));
-        }
+            self.output.matches(TURN_ENDED).count() >= turns
+        });
+        assert!(learned, "the view never learned {turns} turns ended");
+        self.mark = self.output.len();
+        self.seen = self.mark;
     }
     /// Wait until the whole screen holds no `text`: not that no frame wrote
     /// it, but that no row shows it any more, so a blanked row counts.
     pub(super) fn absent(&mut self, text: &str) {
-        let deadline = Instant::now() + support::HANG;
-        loop {
+        let gone = support::until(|| {
             self.read();
-            let shown = self.screen.text();
-            if !shown.contains(text) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "still shows {text:?}: {shown:?}");
-            thread::sleep(Duration::from_millis(10));
-        }
+            !self.screen.text().contains(text)
+        });
+        assert!(gone, "still shows {text:?}: {:?}", self.screen.text());
     }
 
     /// Wait until no turn of this view runs: no phase in the top rule and no
     /// call waiting for its result. A child's own row keeps its spinner, and
     /// a picker's flag says a session runs, without either.
     pub(super) fn idle(&mut self) {
-        let deadline = Instant::now() + support::HANG;
-        loop {
+        let idle = support::until(|| {
             self.read();
             let frame = self.output.rsplit("\x1b(B").next().unwrap_or("");
-            let shown = self.screen.text();
-            let busy = shown.lines().any(running);
-            if frame.contains("\x1b[?25h") && !busy {
-                self.mark = self.output.len();
-                self.seen = self.mark;
-                return;
-            }
-            assert!(Instant::now() < deadline, "still busy: {shown:?}");
-            thread::sleep(Duration::from_millis(10));
-        }
+            frame.contains("\x1b[?25h") && !self.screen.text().lines().any(running)
+        });
+        assert!(idle, "still busy: {:?}", self.screen.text());
+        self.mark = self.output.len();
+        self.seen = self.mark;
     }
     /// Send a prompt from Insert mode and wait for the turn to end on `reply`.
     /// The reply streams before the turn's last records and the phase row
@@ -307,16 +286,15 @@ impl Pty {
     /// Wait for exit and return the code. Terminal restoration is not implied:
     /// a failure before raw mode never changed it.
     fn wait_code(&mut self) -> i32 {
-        let deadline = Instant::now() + support::HANG;
-        loop {
+        let mut status = None;
+        let exited = support::until(|| {
             self.read();
-            if let Some(status) = self.child.try_wait().unwrap() {
-                self.read();
-                return status.code().unwrap_or(-1);
-            }
-            assert!(Instant::now() < deadline, "TUI did not exit");
-            thread::sleep(Duration::from_millis(10));
-        }
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        assert!(exited, "TUI did not exit");
+        self.read();
+        status.unwrap().code().unwrap_or(-1)
     }
 }
 /// What the child left on the alternate screen: rows of cells, as many as
@@ -547,16 +525,32 @@ impl Drop for Pty {
         if std::thread::panicking() {
             // A failed fixture must not orphan an authority paused for an
             // approval. Normal quit/detach deliberately does not stop it.
-            super::phone::stop_runtime(&self.root.join("state/lh/runtime.sock"), libc::SIGTERM);
+            super::phone::stop(&self.root);
         }
         let _ = self.child.kill();
         // A process exits only once its terminal output is read.
-        let deadline = Instant::now() + support::HANG;
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        support::until(|| {
             self.read();
-            thread::sleep(Duration::from_millis(10));
-        }
+            !matches!(self.child.try_wait(), Ok(None))
+        });
     }
+}
+/// How many bytes at the end of `bytes` begin a character they do not finish.
+fn incomplete(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xc0 == 0x80 {
+            continue;
+        }
+        let length = match byte {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => 1,
+        };
+        return if length > back { back } else { 0 };
+    }
+    0
 }
 fn termios(file: &File) -> libc::termios {
     // SAFETY: tcgetattr initializes valid termios storage using the owned tty fd.
@@ -591,6 +585,16 @@ fn configure(root: &Path, endpoint: &str) {
 /// arguments, or one `sh -c` script in quotes.
 const ALLOW: &str = r"(mkdir|touch|printf|cat|sleep|pwd|true)( [^;&|<>$`()\n]*)?|sh -c '[^']*'";
 /// Replaces the policy of the config `configure` wrote.
+/// What the view says as it learns a turn of its own ended, with `notify`.
+const TURN_ENDED: &str = ";notify;lh;turn ended (";
+/// Turns on `notify` in the config `configure` wrote: the view then says when
+/// it learns a turn ended.
+fn notify(root: &Path) {
+    let path = root.join("config/lh/config.yaml");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["notify"] = json!(true);
+    write(&path, config);
+}
 fn rules(root: &Path, policy: Value) {
     let path = root.join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1268,6 +1272,7 @@ fn ctrl_g_edits_the_whole_conversation() {
         chat(None, "gamma reply"),
     ]);
     configure(tmp.path(), &format!("{}/model", peer.url));
+    notify(tmp.path());
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.turn("alpha", "alpha reply");
@@ -1276,14 +1281,14 @@ fn ctrl_g_edits_the_whole_conversation() {
     // Text without blocks is discarded, even when the editor repeats it.
     fs::write(&editor, "printf 'nothing\\n' > \"$1\"\n").unwrap();
     // ctrl-g edits the whole conversation only once the view holds no turn:
-    // the reader's word on that comes a frame after the phase row leaves.
-    tui.quiet();
+    // the reader's word on that comes a poll after the phase row leaves.
+    tui.ended(2);
     tui.send(b"\x07");
     tui.until("edit discarded");
     // A mistake reopens the text with the problem on top; the same text
     // again gives up.
     fs::write(&editor, "printf '::: user 1\\n' > \"$1\"\n").unwrap();
-    tui.quiet();
+    tui.idle();
     tui.send(b"\x07");
     tui.until("edit discarded");
     let session = session_path(tmp.path());
@@ -1295,7 +1300,7 @@ fn ctrl_g_edits_the_whole_conversation() {
          mv \"$1.new\" \"$1\"\nprintf 'gamma\\n' >> \"$1\"\n",
     )
     .unwrap();
-    tui.quiet();
+    tui.idle();
     tui.send(b"\x07");
     // The instructions are the session's frame: an edit records a new one.
     tui.until("edited: 3 changed; re-reads");
@@ -1763,7 +1768,8 @@ fn a_frame_never_hides_the_cursor_the_input_shows() {
     // Keys the input takes, each on a frame of its own that moves the cursor.
     tui.send(b"typing");
     tui.until("typing");
-    tui.quiet();
+    // The frame that drew it is whole: it ends at the cursor it shows.
+    tui.idle();
     let frames: Vec<&str> = tui.output.split("\x1b(B").skip(1).collect();
     assert!(frames.len() > 1, "the view drew {} frames", frames.len());
     for (index, frame) in frames.iter().enumerate() {
@@ -1870,6 +1876,8 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     config["default"] = json!("fixture");
     config["profiles"]["there"] = json!({"endpoint": format!("{}/model", peer.url),
         "model": "fixture", "environment": [there.clone(), "-c"]});
+    // The view says when it learns a turn ended, which a switch waits for.
+    config["notify"] = json!(true);
     write(&path, config);
     // What the editor was shown, and what it leaves: one word per line.
     let shown = tmp.path().join("shown");
@@ -1924,8 +1932,8 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     // A switch is the user's too, and replaces the edit with its own profile's
     // launcher: the record says so and the next call runs through it. A
     // command that changes the session needs a view that holds no turn, and
-    // the view learns that from its next poll: it says nothing until then.
-    tui.quiet();
+    // the view learns that from its next poll, then says so.
+    tui.ended(2);
     tui.send(b"/profile there\r");
     tui.until("profile there");
     tui.idle();

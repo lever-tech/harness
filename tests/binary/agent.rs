@@ -1792,7 +1792,7 @@ fn observed_cancellation_stops_batch_and_records_remaining_calls() {
     assert_eq!(signaled, 0);
     // Startup and the competing-writer probe must not consume the cleanup budget.
     let code = exited(&mut child);
-    reader.join().unwrap();
+    support::joined(reader);
     assert!(ready, "fixture command never started");
     assert_eq!(code, Some(130));
     assert!(!tmp.path().join("marker").exists());
@@ -3089,12 +3089,13 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
     // SAFETY: only this exact, unreaped fixture child is signaled.
     let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(sent, 0);
-    lines.for_each(drop);
-    assert_eq!(child.wait().unwrap().code(), Some(130));
+    let rest = thread::spawn(move || lines.for_each(drop));
+    assert_eq!(exited(&mut child), Some(130));
+    support::joined(rest);
     let output = run_in(tmp.path());
     support::succeeded(&output);
     let request = next.recv_timeout(support::HANG).unwrap();
-    serving.join().unwrap();
+    support::joined(serving);
     let body = body(&request);
     let roles: Vec<_> = body["messages"]
         .as_array()
@@ -4260,7 +4261,7 @@ fn a_burst_of_output_is_not_a_measured_decode_rate() {
     );
     let output = run_in(tmp.path());
     support::succeeded(&output);
-    serving.join().unwrap();
+    support::joined(serving);
     let attempt = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -4369,15 +4370,8 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
 
 /// Whether process `pid` is gone, waiting up to the hang bound for it.
 fn gone(pid: libc::pid_t) -> bool {
-    let deadline = std::time::Instant::now() + support::HANG;
-    while std::time::Instant::now() < deadline {
-        // SAFETY: signal 0 only checks that the process exists.
-        if unsafe { libc::kill(pid, 0) } != 0 {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    false
+    // SAFETY: signal 0 only checks that the process exists.
+    support::until(|| unsafe { libc::kill(pid, 0) } != 0)
 }
 
 /// Write `dir/config`: profile `lead`, the default, may start `worker`
@@ -4873,8 +4867,8 @@ fn a_run_that_needs_an_approval_lets_its_children_finish() {
             (log.lines()).any(|line| line.contains(r#""type":"policy""#) && line.contains("pwd"))
         })
     });
-    // The lead stopped for its approval, but waits for the child.
-    std::thread::sleep(Duration::from_millis(200));
+    // The lead stopped for its approval, but waits for the child, which
+    // finishes once let go: its `completed` below is the proof.
     assert_eq!(parent.try_wait().unwrap(), None);
     fs::write(tmp.path().join("go"), "").unwrap();
     assert_eq!(exited(&mut parent), Some(4));
@@ -4910,18 +4904,14 @@ fn stopped_by(signal: libc::c_int) {
         child: spawned(tmp.path(), "delegate"),
         root: tmp.path().into(),
     };
-    let deadline = std::time::Instant::now() + support::HANG;
-    let pid = loop {
+    let mut pid = None;
+    let started = support::until(|| {
         let text = fs::read_to_string(tmp.path().join("grandchild")).unwrap_or_default();
-        if let Ok(pid) = text.parse::<libc::pid_t>() {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the grandchild never started"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        pid = text.parse::<libc::pid_t>().ok();
+        pid.is_some()
+    });
+    assert!(started, "the grandchild never started");
+    let pid = pid.unwrap();
     // A closed terminal or killed tmux pane hangs up; Ctrl-C interrupts.
     // SAFETY: the test owns this exact unreaped child PID.
     let sent = unsafe { libc::kill(parent.child.id() as libc::pid_t, signal) };

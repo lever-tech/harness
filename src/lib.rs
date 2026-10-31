@@ -121,3 +121,6 @@ pub use lh_core::authority;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
+// The support module names this crate `lh`, as the tests outside it do.
+#[cfg(test)]
+extern crate self as lh;

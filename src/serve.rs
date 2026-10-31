@@ -3506,6 +3506,9 @@ mod tests {
         let endpoint = Local::bind(tmp.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let address = endpoint.bound.ipv4.local_addr().unwrap();
         assert_ne!(address.port(), 0);
+        // The endpoint holds its port: another bind is refused.
+        let taken = TcpListener::bind(address).unwrap_err();
+        assert_eq!(taken.raw_os_error(), Some(libc::EADDRINUSE));
         let path = endpoint.link.path();
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
         let html = std::fs::read_to_string(&path).unwrap();
@@ -3521,7 +3524,10 @@ mod tests {
         assert!(!stderr.contains("http://"));
         drop(endpoint);
         assert!(!path.exists());
-        let _released = TcpListener::bind(address).unwrap();
+        // Dropped, it listens no more. Binding the port again would race any
+        // test that binds port 0 meanwhile; a connection asks the port itself.
+        let refused = std::net::TcpStream::connect(address).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
     #[test]
@@ -3542,27 +3548,32 @@ mod tests {
             !state.exists(),
             "no private file or root before both binds succeed"
         );
-        let _released = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        // The IPv4 half it bound first is closed again: nothing listens there.
+        let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
     #[test]
     fn restart_rotates_origin_and_all_routes_reject_old_or_alias_authorities() {
         let tmp = tempdir();
+        // A restart binds a port of its own: binding the released one again
+        // would race any test that binds port 0 meanwhile. The name is what
+        // rotates, whatever the port.
+        let name = |host: &str| {
+            let host = host.strip_prefix("lh-").unwrap();
+            host.split_once(".localhost:").unwrap().0.to_owned()
+        };
         let previous = Local::bind(tmp.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = previous.bound.ipv4.local_addr().unwrap().port();
-        let old_host = previous.host.clone();
+        let old_name = name(&previous.host);
         let old_key = previous.capability.header();
         drop(previous);
-        let current = Local::bind(tmp.path(), ([127, 0, 0, 1], port).into()).unwrap();
-        assert_ne!(current.host, old_host);
+        let current = Local::bind(tmp.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = current.bound.ipv4.local_addr().unwrap().port();
+        // The old name, at the port that listens now.
+        let old_host = format!("lh-{old_name}.localhost:{port}");
+        let name = name(&current.host);
+        assert_ne!(name, old_name);
         assert!(!current.capability.accepts(Some(&old_key)));
-        let name = current
-            .host
-            .strip_prefix("lh-")
-            .unwrap()
-            .split_once(".localhost:")
-            .unwrap()
-            .0;
         assert_eq!(name.len(), 40);
         assert!(
             name.bytes()

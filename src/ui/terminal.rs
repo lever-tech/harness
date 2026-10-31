@@ -428,7 +428,7 @@ pub(super) mod tests {
     /// A terminal never drawn on, for tests of what commands do. Its viewport
     /// is fixed, so no size is asked of the test runner's stdout, and it is
     /// never dropped, so it never restores the test runner's terminal.
-    pub(in crate::ui) fn quiet() -> std::mem::ManuallyDrop<Terminal> {
+    pub(in crate::ui) fn undrawn() -> std::mem::ManuallyDrop<Terminal> {
         std::mem::ManuallyDrop::new(Terminal {
             wants: false,
             lost: None,
