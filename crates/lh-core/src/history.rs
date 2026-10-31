@@ -1,15 +1,9 @@
 //! The conversation a log holds, and the records that change it. Every
 //! record is checked against the history before it, so a log either loads
 //! whole or not at all.
-use super::Header;
+use crate::conversation::{artifact, artifact_index};
+use crate::record::valid_failure;
 use crate::{
-    config::endpoint_url,
-    error::{Error, Result},
-    policy, wire,
-};
-use lh_core::conversation::{artifact, artifact_index};
-use lh_core::record::valid_failure;
-use lh_core::{
     conversation::{
         self, AgentAction, CAPTURE_FAILED, CLEANUP_FAILED, Call, McpArguments, Message,
         PROMPT_LIMIT, REASON_LIMIT, Role, SERVER_FAILED, SPAWN_FAILED, Skip, Status, Tool,
@@ -18,19 +12,23 @@ use lh_core::{
     text,
     usage::UsageTotal,
 };
+use crate::{
+    error::{Error, Result},
+    policy,
+    url::Url,
+    wire,
+};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-/// The records a log holds: the portable core's, re-exported so a reader, a
-/// writer, and the fold over them share one shape.
-pub use lh_core::record::{
-    Attempt, Child, Entry, Frame, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record, Settings,
-    WHY_LIMIT, Warm,
+use crate::record::{
+    Child, Entry, Frame, Header, McpRecord, Outcome, PolicyRecord, REPLAY_LIMIT, Record, Settings,
+    WHY_LIMIT,
 };
 
 /// The conversation a log holds: its records applied in order.
 #[derive(Default)]
 pub struct History {
-    pub(super) header: Option<Header>,
+    header: Option<Header>,
     pub messages: Vec<Message>,
     /// Pending calls mean the process stopped mid-batch; the next turn
     /// records them as interrupted.
@@ -69,7 +67,8 @@ pub struct History {
     /// Even an idle session retains at most REPLAY_LIMIT warm exchanges in its
     /// display tail. Lifetime accounting above always folds every record.
     tail_warms: usize,
-    pub(super) keep: bool,
+    /// Whether `tail` keeps a copy of each record applied.
+    pub keep: bool,
     /// Messages the tail keeps; `None` is `REPLAY_LIMIT`, `Some(usize::MAX)`
     /// keeps every message. Warm exchange metadata is capped separately.
     tail_limit: Option<usize>,
@@ -85,24 +84,24 @@ enum Expected {
 impl History {
     /// A history whose tail keeps `limit` messages, `None` for the web
     /// replay limit.
-    pub(super) fn keeping(limit: Option<usize>) -> Self {
+    pub fn keeping(limit: Option<usize>) -> Self {
         Self {
             tail_limit: limit,
             ..Self::default()
         }
     }
     /// The messages this tail keeps, as the scan that made it set.
-    pub(super) fn limit(&self) -> Option<usize> {
+    pub fn limit(&self) -> Option<usize> {
         self.tail_limit
     }
     /// Keep `limit` messages: the first line of a log makes a new history,
     /// which must keep the scan's setting.
-    pub(super) fn set_limit(&mut self, limit: Option<usize>) {
+    pub fn set_limit(&mut self, limit: Option<usize>) {
         self.tail_limit = limit;
     }
     /// A history of `header` alone: its first frame makes the system
     /// message.
-    pub(super) fn new(header: Header) -> Self {
+    pub fn new(header: Header) -> Self {
         Self {
             header: Some(header),
             ..Self::default()
@@ -134,7 +133,7 @@ impl History {
         self.header.as_ref()
     }
     /// Applies one record, or fails and changes nothing.
-    pub(super) fn apply(&mut self, record: Record) -> Result<()> {
+    pub fn apply(&mut self, record: Record) -> Result<()> {
         if self.header.is_none() {
             return Err(Error::new("InvalidSession"));
         }
@@ -444,7 +443,7 @@ fn check(message: &Message) -> Result<()> {
     };
     // A state says where it came from, as a frame does.
     let origin = (message.provider_state.as_ref()).is_none_or(|state| {
-        endpoint_url(&state.endpoint).is_ok() && text::valid(&state.model, 256)
+        Url::endpoint(&state.endpoint).is_ok() && text::valid(&state.model, 256)
     });
     if valid && origin {
         Ok(())
@@ -507,8 +506,9 @@ fn validate_result(result: &ToolResult, expected: Option<Expected>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::{Attempt, Warm};
+    use crate::usage::{Rate, Speed, Usage};
     use crate::wire::Wire;
-    use lh_core::usage::{Rate, Speed, Usage};
     fn warming_history() -> History {
         let mut history = History::new(Header {
             environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
@@ -531,7 +531,7 @@ mod tests {
         history
     }
 
-    fn warm(phase: lh_core::warming::Phase) -> Warm {
+    fn warm(phase: crate::warming::Phase) -> Warm {
         Warm {
             at_ms: 5,
             phase,
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn warming_is_metadata_inside_and_outside_a_turn_and_survives_edits() {
-        use lh_core::warming::Phase;
+        use crate::warming::Phase;
         let mut history = warming_history();
         let messages = history.messages.clone();
         let frame = history.frame.clone();
@@ -607,7 +607,7 @@ mod tests {
     fn warming_requires_a_frame_and_valid_metadata_without_mutating_on_failure() {
         let mut history = warming_history();
         let frame = history.frame.take().unwrap();
-        let record = warm(lh_core::warming::Phase::Idle);
+        let record = warm(crate::warming::Phase::Idle);
         assert!(history.apply(Record::Warm(record.clone())).is_err());
         history.frame = Some(frame);
         let mut invalid = record;
@@ -627,7 +627,7 @@ mod tests {
             })
             .unwrap();
         for at_ms in 0..(REPLAY_LIMIT as u64 + 3) {
-            let mut warm = warm(lh_core::warming::Phase::Idle);
+            let mut warm = warm(crate::warming::Phase::Idle);
             warm.at_ms = at_ms;
             history.apply(Record::Warm(warm)).unwrap();
         }

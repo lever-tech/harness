@@ -3,11 +3,9 @@
 //! the summary. Automatic mid-turn compaction sends the resume prompt; an
 //! explicit compaction stops unless the user submitted more work.
 use super::{Event, Failure, Turn};
-use crate::{
-    error::{Error, Result},
-    session::{Entry, Record},
-};
+use crate::error::{Error, Result};
 use lh_core::conversation::{Message, Prompt, Role};
+use lh_core::{record::Entry, record::Record};
 
 impl Turn<'_, '_> {
     /// Compacts once the last response reached `compact_threshold`. `resume`
@@ -98,7 +96,7 @@ impl Turn<'_, '_> {
         };
         let mut own = !self.session.failed
             && match error.name() {
-                "Cancelled" => false,
+                Error::CANCELLED => false,
                 "EmptySummary" | "SummaryToolCall" => true,
                 _ => self.request_failed,
             };

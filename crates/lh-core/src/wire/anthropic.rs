@@ -1,18 +1,19 @@
 //! Claude's Messages API. A reply's content blocks are its state: they go
 //! back verbatim, thinking only while the history before it is unchanged.
 use super::{
-    CacheTtl, Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Wire, append,
-    bounded, thinking,
+    CacheTtl, Decode, Effort, ModelResult, Prefix, REPLAY_LIMIT, Replaced, Request, Target, Wire,
+    append, bounded, thinking,
 };
 use crate::{
-    error::{Error, Result},
-    media::{Media, Urls},
-    sse,
-};
-use lh_core::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     json::{self, field, text},
     usage::Usage,
+};
+use crate::{
+    digest::{Digest, hex},
+    error::{Error, Result},
+    media::{Media, Urls},
+    sse,
 };
 use serde_json::{Map, Value, json};
 
@@ -346,7 +347,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
             "tool_use" => {
                 let input = field(block, "input")?;
                 let id = text(block, "id")?;
-                if !input.is_object() || !lh_core::text::valid(id, 256) {
+                if !input.is_object() || !crate::text::valid(id, 256) {
                     // The same request can ask again, so it is retried.
                     return Err(Error::new("InvalidToolCall"));
                 }
@@ -372,7 +373,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
         .is_some_and(|c| c.trim().is_empty())
         && message.tool_calls.is_empty()
     {
-        return Err(Error::new("EmptyResponse"));
+        return Err(Error::new(Error::EMPTY_RESPONSE));
     }
     super::sealed(
         message,
@@ -400,14 +401,19 @@ pub fn check_warming(body: &Value) -> Result<()> {
 /// The request body without `extra_body`, which the caller merges, the hash
 /// of all it sends, and how many replies' thinking it leaves out.
 pub fn request(
-    model: &str,
+    to: &Target,
     tools: Vec<Value>,
     messages: &[Message],
     urls: &mut Urls,
-    max_tokens: Option<u32>,
-    effort: Option<Effort>,
-    ttl: CacheTtl,
+    digest: Digest,
 ) -> Result<Request> {
+    let &Target {
+        model,
+        max_tokens,
+        effort,
+        cache_ttl: ttl,
+        ..
+    } = to;
     let max_tokens = max_tokens.ok_or(Error::new("InvalidConfig").field("max_tokens"))?;
     // The system message, always first, is the request's `system`.
     let (system, messages) = match messages {
@@ -428,7 +434,7 @@ pub fn request(
         .collect();
     let tools = Value::from(tools);
     // The markers stay out of the hash: they do not void thinking.
-    let mut prefix = Prefix::new(&tools);
+    let mut prefix = Prefix::new(&tools, digest);
     prefix.add(&system.into());
     let mut wired = Vec::new();
     let mut unsent = 0;
@@ -444,9 +450,9 @@ pub fn request(
                 let files = message.files.iter().map(|file| (String::new(), file));
                 Some(json!({"role":"user","content":blocks(text, files, urls)}))
             }
-            Role::Assistant => assistant(message, &prefix, &mut unsent)?,
+            Role::Assistant => assistant(message, &prefix, &mut unsent, digest)?,
             Role::Tool => {
-                let id = tool_id(message.tool_call_id.as_deref().unwrap_or_default());
+                let id = tool_id(message.tool_call_id.as_deref().unwrap_or_default(), digest);
                 let mut result = json!({"type":"tool_result","tool_use_id":id});
                 if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
                     result["content"] = content.into();
@@ -494,7 +500,12 @@ pub fn request(
 /// A reply as sent after `prefix`: its own blocks, or its text and calls
 /// after the thinking an edit kept. Thinking goes only after the prefix it
 /// came after; once that changed, the API would refuse it.
-fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<Option<Value>> {
+fn assistant(
+    message: &Message,
+    prefix: &Prefix,
+    unsent: &mut usize,
+    digest: Digest,
+) -> Result<Option<Value>> {
     let state = message.provider_state.as_ref();
     let holds = state.is_some_and(|replay| prefix.holds(replay));
     let thought = state.is_some_and(|replay| replay.output.iter().any(thinking));
@@ -513,7 +524,7 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<O
     // Stored call IDs go through tool_id, as the results' IDs do.
     for block in &mut blocks {
         if block["type"] == "tool_use" {
-            let id = tool_id(block["id"].as_str().unwrap_or_default());
+            let id = tool_id(block["id"].as_str().unwrap_or_default(), digest);
             block["id"] = id.into();
         }
     }
@@ -524,7 +535,7 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<O
         for call in &message.tool_calls {
             let input = json::strict(call.function.arguments.as_bytes())
                 .map_err(|_| Error::new("InvalidToolCall"))?;
-            let id = tool_id(&call.id);
+            let id = tool_id(&call.id, digest);
             blocks.push(json!({"type":"tool_use","id":id,"name":call.function.name,"input":input}));
         }
     }
@@ -537,14 +548,12 @@ fn assistant(message: &Message, prefix: &Prefix, unsent: &mut usize) -> Result<O
 /// goes unchanged, unless it starts with `lh_`, the prefix of hashed IDs, so
 /// no two IDs go out as one. Any other goes as `lh_` and 16 hex digits of its
 /// SHA-256, the same in every request.
-fn tool_id(id: &str) -> String {
+fn tool_id(id: &str, digest: Digest) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
     if (1..=64).contains(&id.len()) && id.chars().all(plain) && !id.starts_with("lh_") {
         return id.into();
     }
-    let digest = crate::file::sha256(id.as_bytes());
-    let hex: String = (digest[..8].iter()).map(|b| format!("{b:02x}")).collect();
-    format!("lh_{hex}")
+    format!("lh_{}", hex(&digest(id.as_bytes())[..8]))
 }
 /// Content blocks: `text`, then each file's label after its prefix, and the
 /// file.
@@ -601,7 +610,7 @@ mod tests {
     use lh_testkit::fuzz;
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
-            include_str!("../prompts/shell.md"),
+            include_str!("../../../../src/prompts/shell.md"),
             60,
             &[],
         )]
@@ -695,13 +704,17 @@ mod tests {
     fn send(messages: &[Message], ttl: CacheTtl) -> Result<Request> {
         let effort = Some(Effort::High);
         request(
-            "claude",
+            &Target {
+                model: "claude",
+                max_tokens: Some(64),
+                effort,
+                cache_ttl: ttl,
+                ..Target::default()
+            },
             tool(),
             messages,
             &mut Urls::default(),
-            Some(64),
-            effort,
-            ttl,
+            lh_testkit::sha256,
         )
     }
 
@@ -837,13 +850,17 @@ mod tests {
                 .is_none()
         );
         let none = request(
-            "claude",
+            &Target {
+                model: "claude",
+                max_tokens: None,
+                effort: None,
+                cache_ttl: CacheTtl::OneHour,
+                ..Target::default()
+            },
             tool(),
             &messages,
             &mut Urls::default(),
-            None,
-            None,
-            CacheTtl::OneHour,
+            lh_testkit::sha256,
         );
         let error = none.unwrap_err();
         assert_eq!(
@@ -1062,13 +1079,17 @@ mod tests {
             Message::tool("c2".into(), result, String::new()),
         ];
         let body = request(
-            "m",
+            &Target {
+                model: "m",
+                max_tokens: Some(8),
+                effort: None,
+                cache_ttl: CacheTtl::OneHour,
+                ..Target::default()
+            },
             tool(),
             &messages,
             &mut urls,
-            Some(8),
-            None,
-            CacheTtl::OneHour,
+            lh_testkit::sha256,
         )
         .unwrap()
         .body;
@@ -1187,13 +1208,17 @@ mod tests {
         let mut urls = Urls::default();
         urls.insert(file.sha256, "data:image/png;base64,AAAA".into());
         let sent = request(
-            "m",
+            &Target {
+                model: "m",
+                max_tokens: Some(8),
+                effort: None,
+                cache_ttl: CacheTtl::OneHour,
+                ..Target::default()
+            },
             tool(),
             &messages,
             &mut urls,
-            Some(8),
-            None,
-            CacheTtl::OneHour,
+            lh_testkit::sha256,
         )
         .unwrap();
         let (uses, results) = sent_ids(&sent.body);

@@ -8,7 +8,7 @@ use crate::{
     runtime::Client,
     turn,
 };
-use lh_core::{base64, json};
+use lh_core::{base64, error::Class, json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -94,7 +94,7 @@ fn open(path: &Path, invocation: &Invocation<'_>) -> Result<Client> {
         &config,
         invocation,
     )?
-    .ok_or(Error::new("UnknownSession"))?;
+    .ok_or(Error::new(Error::UNKNOWN_SESSION))?;
     Client::open(
         &cfg,
         &path,
@@ -140,8 +140,8 @@ fn uncertain(error: Error) -> Error {
     ))
 }
 fn mutation<T>(result: Result<T>) -> Result<T> {
-    result.map_err(|error| match error.name() {
-        "RuntimeAmbiguous" | "RuntimeProtocol" | "RuntimeDisconnected" => uncertain(error),
+    result.map_err(|error| match error.class() {
+        Class::Uncertain => uncertain(error),
         _ => error,
     })
 }

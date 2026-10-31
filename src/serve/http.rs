@@ -313,7 +313,7 @@ fn one(mut stream: Stream, handle: &Handler, gate: &Gate) -> Result<()> {
         Err(error) => {
             let _ = json(
                 &mut stream,
-                status(&error),
+                error.class().http_status(),
                 &serde_json::json!({"error": error.name()}),
             );
             return Err(error);
@@ -526,36 +526,6 @@ fn stream_head(stream: &mut Stream, wire: Option<&str>) -> Result<()> {
     stream.flush()?;
     Ok(())
 }
-/// The status a failure is answered with: what the caller did wrong, else
-/// that lh could not do it.
-pub fn status(error: &Error) -> u16 {
-    match error.name() {
-        "NotFound" | "FileNotFound" | "UnknownSession" | "NotRegularFile" => 404,
-        "MethodNotAllowed" => 405,
-        "Unauthorized" => 401,
-        "InvalidHost" | "InvalidOrigin" => 403,
-        "Busy" | "SessionBusy" | "QueueFull" | "SessionChanged" | "RuntimeChanged"
-        | "RuntimeIncarnation" | "RuntimeStopping" => 409,
-        "ViewLimit" | "RuntimeSessionLimit" | "TooManyConnections" => 503,
-        "BodyTooLong" | "RequestTooLong" | "PromptLimit" | "InputLimit" | "RecordLimit" => 413,
-        "UnknownCommand"
-        | "InvalidArgument"
-        | "InvalidRequest"
-        | "InvalidPrompt"
-        | "InvalidJson"
-        | "InvalidUtf8"
-        | "InvalidName"
-        | "InvalidEffort"
-        | "UnknownProfile"
-        | "InvalidContentType"
-        | "UnsupportedCommand"
-        | "EditorUnavailable"
-        | "NothingToRewind"
-        | "InvalidSession"
-        | "SessionProfileMismatch" => 400,
-        _ => 500,
-    }
-}
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -647,7 +617,7 @@ mod tests {
             });
             assert_eq!(denied.err().unwrap().name(), "Unauthorized");
         }
-        assert_eq!(status(&Error::new("Unauthorized")), 401);
+        assert_eq!(Error::new("Unauthorized").class().http_status(), 401);
     }
 
     #[test]
@@ -690,14 +660,6 @@ mod tests {
             peer.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
         }
-    }
-
-    #[test]
-    fn stale_history_is_a_conflict_not_a_malformed_request() {
-        assert_eq!(status(&Error::new("SessionChanged")), 409);
-        assert_eq!(status(&Error::new("RuntimeChanged")), 409);
-        assert_eq!(status(&Error::new("InvalidArgument")), 400);
-        assert_eq!(status(&Error::new("NothingToRewind")), 400);
     }
 
     #[test]

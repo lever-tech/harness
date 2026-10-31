@@ -640,7 +640,7 @@ impl ToolResult {
     /// timeout included, goes back to the model.
     pub fn stop(&self) -> Option<Error> {
         match (self.status, self.error.as_deref()) {
-            (Status::Cancelled, _) => Some(Error::new("Cancelled")),
+            (Status::Cancelled, _) => Some(Error::new(Error::CANCELLED)),
             (Status::Failed, Some(CAPTURE_FAILED)) => Some(Error::new(CAPTURE_FAILED)),
             (Status::Failed, Some(CLEANUP_FAILED)) => Some(Error::new(CLEANUP_FAILED)),
             _ => None,

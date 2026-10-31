@@ -212,7 +212,7 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
     // No store is no login yet.
     let store =
         Store::open(path, false, flag, client.clock()).map_err(|error| match error.name() {
-            "FileNotFound" => Error::new("LoginRequired").path(path),
+            Error::FILE_NOT_FOUND => Error::new("LoginRequired").path(path),
             _ => error,
         })?;
     let mut old = load(&store)?;
@@ -239,7 +239,7 @@ fn credential_at(client: &Client, path: &Path, flag: &Flag, issuer: &str) -> Res
             _ => reply.body(),
         })
         .map_err(|e| match e.name() {
-            "Cancelled" | "ReauthenticationRequired" => e,
+            Error::CANCELLED | "ReauthenticationRequired" => e,
             _ => Error::new("AuthRefreshUncertain"),
         })?;
     keep(&store, &bytes, Some(&old), client.clock())

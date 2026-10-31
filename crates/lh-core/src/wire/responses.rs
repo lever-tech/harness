@@ -1,14 +1,14 @@
 //! Responses owns its opaque continuation; it is never converted to another wire.
 use super::{Decode, Effort, ModelResult, REPLAY_LIMIT, Replaced, Wire, append, bounded};
 use crate::{
-    error::{Error, Result},
-    media::{Media, Urls},
-    sse,
-};
-use lh_core::{
     conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     json::{self, field, present, text},
     usage::Usage,
+};
+use crate::{
+    error::{Error, Result},
+    media::{Media, Urls},
+    sse,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -112,7 +112,7 @@ impl Decode for Decoder {
             .is_some_and(|text| text.trim().is_empty())
             && message.tool_calls.is_empty()
         {
-            return Err(Error::new("EmptyResponse"));
+            return Err(Error::new(Error::EMPTY_RESPONSE));
         }
         Ok(ModelResult {
             message,
@@ -252,10 +252,10 @@ impl Decoder {
     /// by call ID, and why.
     fn items(&self) -> Result<(Vec<Value>, Replaced)> {
         if self.slots.is_empty() {
-            return Err(Error::new("EmptyResponse"));
+            return Err(Error::new(Error::EMPTY_RESPONSE));
         }
         let mut items: Vec<Value> = (self.slots.iter())
-            .map(|s| s.item.clone().ok_or(Error::new("EmptyResponse")))
+            .map(|s| s.item.clone().ok_or(Error::new(Error::EMPTY_RESPONSE)))
             .collect::<Result<_>>()?;
         let mut replaced = Vec::new();
         for item in items
@@ -272,7 +272,7 @@ impl Decoder {
 }
 fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     let id = text(value, key)?;
-    if !lh_core::text::valid(id, 256) {
+    if !crate::text::valid(id, 256) {
         return Err(Error::new("InvalidId"));
     }
     Ok(id)
@@ -332,7 +332,7 @@ fn assemble(items: &[Value]) -> Result<Message> {
     }
     conversation::validate_calls(&message.tool_calls)?;
     if message.content.as_deref() == Some("") && message.tool_calls.is_empty() {
-        return Err(Error::new("EmptyResponse"));
+        return Err(Error::new(Error::EMPTY_RESPONSE));
     }
     super::sealed(message, Replay::new(Wire::OpenaiResponses, items.to_vec()))
 }
@@ -461,7 +461,7 @@ mod tests {
     use crate::wire::feed;
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
-            include_str!("../prompts/shell.md"),
+            include_str!("../../../../src/prompts/shell.md"),
             60,
             &[],
         )]

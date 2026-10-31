@@ -1,6 +1,5 @@
 //! The model call: the request, its attempts, and what a broken stream keeps.
 use super::{Event, Failure, Turn};
-use crate::session::{Attempt, Frame, History, Record};
 use crate::{
     auth, cancel,
     config::Config,
@@ -8,14 +7,19 @@ use crate::{
     file::{self, Directory, Open},
     http::{Request, Response},
     media::{self, FILE_LIMIT, Urls},
-    wire::{self, Decode, ModelResult, Native, Reasoning, Wire, anthropic, chat, responses},
 };
 use lh_core::{
     base64,
     conversation::{Message, Role},
+    digest::hex,
     json, text,
     url::Url,
     usage::{Speed, Usage},
+};
+use lh_core::{
+    history::History,
+    record::{Attempt, Frame, Record},
+    wire::{self, Decode, ModelResult, Reasoning, Wire, anthropic, chat, responses},
 };
 use std::{
     io::{BufReader, Read},
@@ -162,10 +166,10 @@ impl Turn<'_, '_> {
             // correctly, or a cancellation mid-stream. A semantic finish
             // keeps nothing: it carries no reply.
             // The next attempt then sends the conversation with that text.
-            let cancelled = error.name() == "Cancelled";
+            let cancelled = error.name() == Error::CANCELLED;
             // A completed empty answer is retried unchanged, even if it
             // streamed thinking. Only a broken stream/cancel keeps a prefix.
-            let empty = error.name() == "EmptyResponse";
+            let empty = error.name() == Error::EMPTY_RESPONSE;
             let dropped = (empty && (!content.is_empty() || !reasoning.is_empty()))
                 || (self.frame().wire == Wire::AnthropicMessages
                     && !cancelled
@@ -177,7 +181,7 @@ impl Turn<'_, '_> {
                 body = self.body().inspect_err(|_| self.request_failed = true)?;
             }
             let Some(delay) = delay else {
-                self.request_failed = error.name() != "Cancelled";
+                self.request_failed = error.name() != Error::CANCELLED;
                 return Err(error);
             };
             if dropped {
@@ -489,7 +493,9 @@ fn body(frame: &Frame, messages: &[Message], urls: &mut Urls, session: &Path) ->
         cache_ttl: ttl,
         reasoning: reasoning(&frame.endpoint),
     };
-    let mut request = frame.wire.request(&to, tools, messages, urls)?;
+    let mut request = frame
+        .wire
+        .request(&to, tools, messages, urls, file::sha256)?;
     if let (Some(extra), Some(body)) = (&frame.extra_body, request.body.as_object_mut()) {
         body.extend(extra.clone());
     }
@@ -536,9 +542,7 @@ pub fn dropped(
 /// reversible, so a prefix that broke the cache is visible and no request
 /// text is ever recorded.
 fn fingerprint(body: &[u8]) -> String {
-    let digest = crate::file::sha256(body);
-    let hex = |byte: u8| format!("{byte:02x}");
-    (digest[..8].iter()).map(|byte| hex(*byte)).collect()
+    hex(&file::sha256(body)[..8])
 }
 
 /// A per-session ID for prompt caches: a hash of the session path, stable
@@ -596,9 +600,16 @@ fn backend_host(endpoint: &str) -> Option<String> {
 /// same bytes.
 fn retryable(error: &Error, status: u16) -> bool {
     match error.name() {
-        "LookupFailed" | "ConnectFailed" | "TransportFailed" | "RequestTimeout"
-        | "IncompleteStream" | "EmptyResponse" | "ProviderError" | "InvalidToolCall"
-        | "DuplicateToolCall" | "ToolLimit" => true,
+        "LookupFailed"
+        | "ConnectFailed"
+        | "TransportFailed"
+        | "RequestTimeout"
+        | "IncompleteStream"
+        | Error::EMPTY_RESPONSE
+        | "ProviderError"
+        | "InvalidToolCall"
+        | "DuplicateToolCall"
+        | "ToolLimit" => true,
         // Request timeout, too-early, rate limit, or any server error.
         "HttpStatus" => matches!(status, 408 | 425 | 429 | 500..=599),
         _ => false,
@@ -647,9 +658,9 @@ mod tests {
         http::tls_acceptor,
         mcp::Servers,
         queue::Queue,
-        session::Outcome,
         turn::{Sink, Task},
     };
+    use lh_core::record::Outcome;
     use lh_testkit::{
         Captured, Peer, call, config, read_request, responses as stream, tempdir, write,
     };

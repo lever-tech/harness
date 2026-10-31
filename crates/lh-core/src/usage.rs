@@ -224,7 +224,8 @@ impl Speed {
     }
 }
 /// Recorded token totals, not a bill. A missing usage record makes cost unknown.
-#[derive(Clone, Debug, PartialEq)]
+/// A status carries it whole, so a bounded replay restores all accounting.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct UsageTotal {
     pub prompt: u64,
     pub completion: u64,

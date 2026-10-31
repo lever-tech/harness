@@ -3,9 +3,9 @@ use crate::{
     Error, RECORD_BYTES, RECORDS, ROWS, Result, hash,
     snapshot::{self, Frozen, Manifest},
 };
-use lh::session::{Attempt, Record, Warm};
 use lh_core::{
     conversation::{Message, Prompt, Role, Status},
+    record::{Attempt, Record, Warm},
     usage::Cost,
 };
 use serde::Serialize;
@@ -227,7 +227,7 @@ pub struct Frame {
     pub id: usize,
     pub group: usize,
     pub model_group: usize,
-    pub effort: Option<lh::wire::Effort>,
+    pub effort: Option<lh_core::wire::Effort>,
     pub evidence: Evidence,
     pub metrics: Metrics,
 }
@@ -612,8 +612,8 @@ impl Scan {
                 t.recorded_seconds = Some(ms as f64 / 1000.0);
                 t.done_at_ms = at_ms;
                 t.outcome = Some(match outcome {
-                    Some(lh::session::Outcome::Completed) => "completed",
-                    Some(lh::session::Outcome::ApprovalRequired) => "approval_required",
+                    Some(lh_core::record::Outcome::Completed) => "completed",
+                    Some(lh_core::record::Outcome::ApprovalRequired) => "approval_required",
                     None => "error",
                 });
                 self.request = None;

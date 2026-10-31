@@ -1,7 +1,9 @@
-//! lh's portable values, formats and rules: records, messages, errors, usage
-//! and cost, time as a value, URLs, strict JSON, base64, argv, the authority
-//! protocol, key, alias and colour values, the live-file name, provider wire
-//! values, policy decisions and warming economics. No host I/O, no clock, no
+//! lh's portable values, formats and rules: records, messages, errors with
+//! their class, usage and cost, time as a value, URLs, strict JSON, base64,
+//! argv, the authority protocol, key, alias and colour values, the live-file
+//! name, the provider wires (request bodies, stream decoding, the prefix hash
+//! over a host-supplied digest), SSE framing, the log fold `History`, policy
+//! rules and decisions, and warming economics. No host I/O, no clock, no
 //! paths: every crate above it builds on these.
 #![deny(unreachable_pub, clippy::pub_use)]
 pub mod argv;
@@ -10,8 +12,10 @@ pub mod base64;
 pub mod color;
 pub mod command;
 pub mod conversation;
+pub mod digest;
 pub mod error;
 pub mod event;
+pub mod history;
 pub mod json;
 pub mod keys;
 pub mod live;
@@ -19,6 +23,7 @@ pub mod media;
 pub mod meta;
 pub mod policy;
 pub mod record;
+pub mod sse;
 pub mod text;
 pub mod time;
 pub mod trace;

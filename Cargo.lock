@@ -101,7 +101,6 @@ dependencies = [
  "lh-front",
  "lh-testkit",
  "libc",
- "regex-lite",
  "ring",
  "rustls",
  "rustls-native-certs",
@@ -116,6 +115,7 @@ name = "lh-core"
 version = "0.0.0"
 dependencies = [
  "lh-testkit",
+ "regex-lite",
  "serde",
  "serde_json",
 ]

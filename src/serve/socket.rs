@@ -56,7 +56,7 @@ impl Bound {
         // Invalid existing names fail before even creating our lock file.
         match owned_socket(&path) {
             Ok(_) => {}
-            Err(error) if error.name() == "FileNotFound" => {}
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => {}
             Err(error) => return Err(error),
         }
         let held = directory.file(&format!("{name}.lock"), Open::Either)?;
@@ -77,7 +77,7 @@ impl Bound {
                 }
                 directory.remove(&name)?;
             }
-            Err(error) if error.name() == "FileNotFound" => {}
+            Err(error) if error.name() == Error::FILE_NOT_FOUND => {}
             Err(error) => return Err(error),
         }
         let listener = UnixListener::bind(&path)?;

@@ -44,9 +44,6 @@ pub mod output;
 
 // ======== Data and transports
 
-// Event stream framing.
-pub mod sse;
-
 // Supervised shell commands.
 pub mod executor;
 
@@ -56,10 +53,7 @@ pub mod mcp;
 // One HTTPS exchange.
 pub mod http;
 
-// Provider protocols: requests out, replies in.
-pub mod wire;
-
-// Command rules.
+// Program rules, run.
 pub mod policy;
 
 // The configuration file and its profiles.

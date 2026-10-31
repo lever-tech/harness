@@ -6,10 +6,12 @@ use crate::{
     config::Config,
     error::{Error, Fact, Result},
     http::{Client, Request},
-    session::Frame,
-    wire::{self, CacheTtl, Decode, Wire, anthropic, chat, responses},
 };
 use lh_core::{json, usage::Cost};
+use lh_core::{
+    record::Frame,
+    wire::{self, CacheTtl, Decode, Wire, anthropic, chat, responses},
+};
 use lh_core::{
     record::{Attempt, Failure, Warm},
     warming::Phase,
@@ -116,10 +118,7 @@ pub fn prepare(
     body[cap] = 1.into();
     let body = json::encode(&body, REQUEST_LIMIT).map_err(|_| Error::new("WarmRequestLimit"))?;
     let digest = crate::file::sha256(&body);
-    let sha256 = digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let sha256 = lh_core::digest::hex(&digest[..8]);
     // A routing token belongs to Started..Done, not to background traffic.
     // All auth and session/cache-affinity headers otherwise remain verbatim.
     headers.retain(|(name, _)| !name.eq_ignore_ascii_case("x-codex-turn-state"));
@@ -243,9 +242,9 @@ mod tests {
     use crate::{
         clock::{Clock, TEST_START_MS},
         media::Urls,
-        wire::{Effort, Native, Target},
     };
     use lh_core::conversation::{Message, Role};
+    use lh_core::wire::{Effort, Target};
     use lh_testkit::{Peer, TempDir, config, events, tempdir, write};
     use serde_json::json;
 
@@ -296,6 +295,7 @@ mod tests {
                     Message::text(Role::User, "frozen user input".into()),
                 ],
                 &mut Urls::default(),
+                crate::file::sha256,
             )
             .unwrap()
             .body;
@@ -556,9 +556,13 @@ mod tests {
         (result, decoder.usage().unwrap())
     }
 
-    fn strict<D: Decode + Default>(stream: &str) -> Result<crate::wire::ModelResult> {
+    fn strict<D: Decode + Default>(stream: &str) -> Result<lh_core::wire::ModelResult> {
         let mut decoder = D::default();
-        wire::feed(&mut decoder, stream.as_bytes(), 7)?;
+        wire::decode(
+            &mut decoder,
+            std::io::BufReader::with_capacity(7, stream.as_bytes()),
+            &mut |_| Ok(()),
+        )?;
         decoder.result()
     }
 

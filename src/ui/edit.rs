@@ -7,8 +7,9 @@
 //! the stored file's `sha256`, or a new one's text is a path. Info is only
 //! for reading. Unchanged messages are kept exactly as they were, so the
 //! cached prefix stays.
-use crate::{executor::Argv, media::Media, session::Entry, wire};
+use crate::{executor::Argv, media::Media};
 use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
+use lh_core::{record::Entry, wire};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 
@@ -750,8 +751,8 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Wire;
     use lh_core::conversation::Replay;
+    use lh_core::wire::Wire;
     use lh_testkit::{Rng, fuzz};
     use serde_json::json;
 

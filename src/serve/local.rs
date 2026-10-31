@@ -5,7 +5,6 @@ use crate::{
     file::{self, Directory, Open},
 };
 use std::{
-    fmt::Write,
     fs, io,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
     os::{
@@ -133,11 +132,10 @@ fn bind(ipv6: bool, port: u16) -> io::Result<TcpListener> {
 pub fn host(port: u16) -> Result<String> {
     let mut bytes = [0u8; 20];
     file::fill(&mut bytes)?;
-    let mut nonce = String::with_capacity(40);
-    for byte in bytes {
-        write!(nonce, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    Ok(format!("lh-{nonce}.localhost:{port}"))
+    Ok(format!(
+        "lh-{}.localhost:{port}",
+        lh_core::digest::hex(&bytes)
+    ))
 }
 
 pub struct Capability {

@@ -19,17 +19,17 @@ use crate::{
     file,
     http::Client,
     mcp::Servers,
-    policy::Approval,
     queue::Queue,
-    session::{
-        Chunk, Disposition, Frame, Header, History, Kind, Level, Live, Origin, Outcome, Phase,
-        Record, Session, Settings,
-    },
-    wire::Effort,
+    session::{Chunk, Disposition, Kind, Level, Live, Origin, Phase, Session},
 };
+
 use lh_core::{
     conversation::{self, AgentAction, Message, Role, Status, ToolResult},
     usage::Cost,
+};
+use lh_core::{
+    history::History, policy::Approval, record::Frame, record::Header, record::Outcome,
+    record::Record, record::Settings, wire::Effort,
 };
 pub use model::unsent;
 use serde_json::{Map, Value};
@@ -280,7 +280,7 @@ impl Sink<'_> {
 fn disposition(result: &Result<Outcome>) -> Disposition {
     match result {
         Ok(_) => Disposition::Done,
-        Err(error) if error.name() == "Cancelled" => Disposition::Aborted,
+        Err(error) if error.name() == Error::CANCELLED => Disposition::Aborted,
         Err(_) => Disposition::Failed,
     }
 }
@@ -650,7 +650,7 @@ pub fn resume(
     strict: bool,
 ) -> Result<Option<Config>> {
     let (_, settings) = match crate::session::recorded(session) {
-        Err(error) if error.name() == "FileNotFound" => return Ok(None),
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => return Ok(None),
         recorded => recorded?,
     };
     let last = settings.as_ref().map(|settings| settings.profile.as_str());
@@ -690,7 +690,7 @@ pub(crate) fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -
         |error| {
             let exit = Fact::Detail("exit", auth::RELOGIN.to_string());
             match error.name() {
-                "Cancelled" => error,
+                Error::CANCELLED => error,
                 "ApiKeyCommandFailed" if auth::login(command) && error.facts().contains(&exit) => {
                     key_failure(cfg, Error::new("LoginRequired"), true)
                 }
@@ -764,7 +764,7 @@ impl<'a, 'b> Turn<'a, 'b> {
             // A view that read a log never starts one where it was.
             Task::Prompt(_) if seen.unwrap_or(0) == 0 => Session::open(&path)?,
             _ => match Session::existing(&path) {
-                Err(error) if error.name() == "FileNotFound" => {
+                Err(error) if error.name() == Error::FILE_NOT_FOUND => {
                     return Err(Error::new(match task {
                         Task::Prompt(_) => "SessionChanged",
                         Task::Compact(_) => "NothingToCompact",
@@ -1729,20 +1729,20 @@ mod tests {
             Record::Message {
                 message: Message::text(Role::Assistant, "reply".into()),
             },
-            Record::Policy(crate::session::PolicyRecord {
+            Record::Policy(lh_core::record::PolicyRecord {
                 tool_call_id: "call".into(),
                 command: Some("pwd".into()),
                 mcp: None,
                 agent: None,
-                decision: Some(crate::policy::Action::Allow),
+                decision: Some(lh_core::policy::Action::Allow),
                 rule: Some(1),
                 why: None,
                 approval: None,
             }),
             Record::Edit {
                 messages: vec![
-                    crate::session::Entry::Keep(0),
-                    crate::session::Entry::New(Box::new(Message::text(
+                    lh_core::record::Entry::Keep(0),
+                    lh_core::record::Entry::New(Box::new(Message::text(
                         Role::User,
                         "edited".into(),
                     ))),
@@ -1756,11 +1756,11 @@ mod tests {
                 environment: None,
             }),
             Record::Started { at_ms: 42 },
-            Record::Attempt(crate::session::Attempt {
+            Record::Attempt(lh_core::record::Attempt {
                 attempt: 1,
                 http_status: 200,
                 body_sha256: "0123456789abcdef".into(),
-                ..crate::session::Attempt::default()
+                ..lh_core::record::Attempt::default()
             }),
             Record::Trace(crate::session::turn(&cfg, None, None)),
             Record::Child {

@@ -20,10 +20,7 @@ impl Store for Media {
 
 /// The lowercase hex SHA-256 of `bytes`.
 pub fn sha256(bytes: &[u8]) -> String {
-    file::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    lh_core::digest::hex(&file::sha256(bytes))
 }
 
 /// What `bytes` is, if it is a whole file of an `allowed` type; else why

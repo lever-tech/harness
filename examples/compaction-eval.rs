@@ -11,14 +11,23 @@ use lh::{
     file::{self, Directory, Open},
     mcp::Servers,
     media::{Kind, Media, Store},
-    policy::Action,
-    session::{self, Attempt, Frame, Header, Outcome, PolicyRecord, Record, Session, Settings},
+    session::{self, Session},
     turn::{self, Event, Sink, Task},
-    wire::{Effort, Wire},
 };
 use lh_core::{
     conversation::{Call, Message, Role, Status, ToolResult},
     json::Int,
+};
+use lh_core::{
+    policy::Action,
+    record::Attempt,
+    record::Frame,
+    record::Header,
+    record::Outcome,
+    record::PolicyRecord,
+    record::Record,
+    record::Settings,
+    wire::{Effort, Wire},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -362,7 +371,7 @@ fn log(path: &Path) -> Result<Vec<u8>> {
         1024 * 1024,
     )
 }
-fn replay(cfg: &Config, path: &Path, flag: &Flag, case: Case) -> Result<session::History> {
+fn replay(cfg: &Config, path: &Path, flag: &Flag, case: Case) -> Result<lh_core::history::History> {
     let history = session::history(path, flag)?;
     let frame = turn::frame(cfg, &history.messages);
     authorize(&frame, &cfg.prompts.compact)?;
@@ -521,7 +530,7 @@ struct Phase {
     name: &'static str,
     attempts: Vec<Attempt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    warming: Vec<lh::session::Warm>,
+    warming: Vec<lh_core::record::Warm>,
     compacting: usize,
     removed: usize,
     error: Option<String>,
@@ -1387,7 +1396,7 @@ printf 'synthetic-eval-key\n'
         let mut phase = Phase::default();
         phase
             .emit(
-                Event::Record(Record::Warm(lh::session::Warm {
+                Event::Record(Record::Warm(lh_core::record::Warm {
                     at_ms: 1,
                     phase: lh_core::warming::Phase::Streaming,
                     source: 10,

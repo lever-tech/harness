@@ -3,9 +3,9 @@
 use crate::{
     cancel::{self, Flag},
     error::{Error, Result},
-    policy,
     turn::Request,
 };
+use lh_core::policy::Approval;
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -61,7 +61,7 @@ struct Waiting {
     entries: BTreeMap<u64, Pending>,
 }
 struct Pending {
-    result: SyncSender<Result<policy::Approval>>,
+    result: SyncSender<Result<Approval>>,
     publication: Arc<Publication>,
 }
 struct Publication {
@@ -74,7 +74,7 @@ struct Publication {
 struct ApprovalWait {
     handle: Handle,
     publication: Arc<Publication>,
-    result: Receiver<Result<policy::Approval>>,
+    result: Receiver<Result<Approval>>,
 }
 impl Handle {
     pub(crate) fn new(output: &Arc<Output>) -> Self {
@@ -99,7 +99,7 @@ impl Handle {
     }
 
     /// First answer wins unless the run has already been cancelled.
-    pub fn answer(&self, id: u64, choice: policy::Approval) -> bool {
+    pub fn answer(&self, id: u64, choice: Approval) -> bool {
         let (pending, accepted) = {
             let mut waiting = self.lock();
             let Some(pending) = waiting.entries.remove(&id) else {
@@ -110,7 +110,7 @@ impl Handle {
         pending.finish(if accepted {
             Ok(choice)
         } else {
-            Err(Error::new("Cancelled"))
+            Err(Error::new(Error::CANCELLED))
         });
         accepted
     }
@@ -122,7 +122,7 @@ impl Handle {
         child: Option<&str>,
         why: &str,
         flag: &Flag,
-    ) -> Result<policy::Approval> {
+    ) -> Result<Approval> {
         cancel::check(flag)?;
         let wait = self.register()?;
         let posted = output(Notice::Approval {
@@ -144,7 +144,7 @@ impl Handle {
                     return result;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(Error::new("Cancelled")),
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::new(Error::CANCELLED)),
             }
         }
     }
@@ -153,7 +153,7 @@ impl Handle {
         let mut waiting = self.lock();
         cancel::check(&self.0.flag)?;
         if waiting.closed {
-            return Err(Error::new("Cancelled"));
+            return Err(Error::new(Error::CANCELLED));
         }
         if waiting.entries.len() == PENDING {
             return Err(Error::new("ApprovalLimit"));
@@ -182,7 +182,7 @@ impl Handle {
     fn remove(&self, id: u64) {
         let pending = self.lock().entries.remove(&id);
         if let Some(pending) = pending {
-            pending.finish(Err(Error::new("Cancelled")));
+            pending.finish(Err(Error::new(Error::CANCELLED)));
         }
     }
 
@@ -193,7 +193,7 @@ impl Handle {
             std::mem::take(&mut waiting.entries)
         };
         for (_, pending) in pending {
-            pending.finish(Err(Error::new("Cancelled")));
+            pending.finish(Err(Error::new(Error::CANCELLED)));
         }
     }
 
@@ -211,7 +211,7 @@ fn allocate(next: &AtomicU64) -> Result<u64> {
         .map_err(|_| Error::new("ApprovalIdLimit"))
 }
 impl Pending {
-    fn finish(self, result: Result<policy::Approval>) {
+    fn finish(self, result: Result<Approval>) {
         // Do not let a woken worker finish and release its output before the
         // adapter has been told that this request is no longer pending.
         self.publication.mark(2);
@@ -241,8 +241,9 @@ impl Drop for ApprovalWait {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{policy::Approval, turn};
+    use crate::turn;
     use lh_core::conversation::AgentAction;
+    use lh_core::policy::Approval;
     use lh_testkit::HANG;
     use std::{sync::mpsc::TryRecvError, thread};
 

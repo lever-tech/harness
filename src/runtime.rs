@@ -13,11 +13,10 @@ use crate::{
     config::Config,
     error::{Error, Result},
     executor::Variables,
-    policy::Approval,
-    session::Settings,
     turn::{Request, Task},
-    wire::Effort,
 };
+
+use lh_core::{policy::Approval, record::Settings, wire::Effort};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -226,7 +225,7 @@ impl Client {
             name: name.map(str::to_owned),
         })?;
         let Reply::Opened { busy } = reply else {
-            return Err(Error::new("RuntimeProtocol"));
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
         connection.run = busy;
         Ok(Self {
@@ -277,7 +276,7 @@ impl Client {
             launch: (*self.launch).clone(),
         })?;
         let Reply::Admitted(admission) = reply else {
-            return Err(Error::new("RuntimeProtocol"));
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
         connection.run = Some(admission.receipt.run);
         // Completions older than this admission are another view's to report.
@@ -327,7 +326,7 @@ impl Client {
             launch: (*self.launch).clone(),
         })?;
         let Reply::Accepted(receipt) = reply else {
-            return Err(Error::new("RuntimeProtocol"));
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
         connection.run = Some(receipt.run);
         connection.finished = receipt.run;
@@ -347,7 +346,7 @@ impl Client {
             launch: (*self.launch).clone(),
         })?;
         let Reply::Accepted(receipt) = reply else {
-            return Err(Error::new("RuntimeProtocol"));
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
         connection.run = Some(receipt.run);
         connection.finished = receipt.run;
@@ -403,7 +402,7 @@ impl Client {
             claim: claim && connection.claim,
         };
         let Reply::Status(mut status) = connection.call(action)? else {
-            return Err(Error::new("RuntimeProtocol"));
+            return Err(Error::new(Error::RUNTIME_PROTOCOL));
         };
         status
             .returned
@@ -433,7 +432,7 @@ impl Client {
                 }
                 Ok(())
             }
-            _ => Err(Error::new("RuntimeProtocol")),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
     /// Accept changed settings without waiting for a running turn's log lock.
@@ -455,14 +454,14 @@ impl Client {
             effort,
         })? {
             Reply::Changed(_) => Ok(()),
-            _ => Err(Error::new("RuntimeProtocol")),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
     pub fn answer(&self, run: u64, id: u64, approval: Approval) -> Result<bool> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         match connection.call(Action::Answer { run, id, approval })? {
             Reply::Changed(changed) => Ok(changed),
-            _ => Err(Error::new("RuntimeProtocol")),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
     /// Interrupt exactly this run and restart with all waiting input, FIFO.
@@ -471,14 +470,14 @@ impl Client {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         match connection.call(Action::SendNow { run })? {
             Reply::Changed(changed) => Ok(changed),
-            _ => Err(Error::new("RuntimeProtocol")),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
     pub fn stop(&self, run: u64) -> Result<bool> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         match connection.call(Action::Stop { run })? {
             Reply::Changed(changed) => Ok(changed),
-            _ => Err(Error::new("RuntimeProtocol")),
+            _ => Err(Error::new(Error::RUNTIME_PROTOCOL)),
         }
     }
 }
@@ -534,7 +533,9 @@ impl Drop for Host {
 pub fn main(root: &Path) -> Result<()> {
     let _signals = crate::cancel::Signals::install()?;
     match transport::serve_signalled(root, Clock::from_env(), &crate::cancel::CANCELLED) {
-        Err(error) if error.name() == "RuntimeInterrupted" => Err(Error::new("Cancelled")),
+        Err(error) if error.name() == Error::RUNTIME_INTERRUPTED => {
+            Err(Error::new(Error::CANCELLED))
+        }
         result => result,
     }
 }
@@ -752,7 +753,7 @@ mod tests {
             .with(Fact::Detail("while", "loading synthetic profile".into()))
             .with(Fact::Files(PathBuf::from(OsString::from_vec(raw.clone()))))
             .with(Fact::Files("/synthetic/not-the-first".into()));
-        let done = crate::session::Record::done(&Err(error.clone()), 13);
+        let done = lh_core::record::Record::done(&Err(error.clone()), 13);
         let expected_done = serde_json::to_value(&done).unwrap();
         let finished = Finished {
             run: 7,

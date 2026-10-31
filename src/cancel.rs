@@ -8,7 +8,7 @@ static RECEIVED: AtomicU8 = AtomicU8::new(0);
 
 pub fn check(flag: &Flag) -> Result<()> {
     if flag.load(Ordering::Relaxed) {
-        Err(Error::new("Cancelled"))
+        Err(Error::new(Error::CANCELLED))
     } else {
         Ok(())
     }

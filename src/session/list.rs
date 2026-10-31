@@ -1,8 +1,9 @@
 //! Reading sessions without taking them: the first record, the newest
 //! settings, and the newest sessions for the picker.
-use super::{HEADER_LIMIT, HISTORY_LIMIT, Header, LOG, Record, Settings, parse_header, reader};
+use super::{HEADER_LIMIT, HISTORY_LIMIT, LOG, parse_header, reader};
 use crate::error::{Error, Result};
 use lh_core::json;
+use lh_core::record::{Header, Record, Settings};
 use std::{
     fs::File,
     io::{BufReader, Read},
@@ -256,19 +257,19 @@ mod tests {
         assert!(!unchecked(path));
         append(Record::Started { at_ms: 1 });
         assert!(!unchecked(path));
-        append(Record::done(&Ok(super::super::Outcome::Completed), 1));
+        append(Record::done(&Ok(lh_core::record::Outcome::Completed), 1));
         assert!(unchecked(path));
         checked(path);
         assert!(!unchecked(path));
         let first = std::fs::read_to_string(path.join(SEEN)).unwrap();
-        append(Record::Warm(super::super::Warm {
+        append(Record::Warm(lh_core::record::Warm {
             at_ms: 2,
             phase: lh_core::warming::Phase::Idle,
             source: first.parse().unwrap(),
-            exchange: super::super::Attempt {
+            exchange: lh_core::record::Attempt {
                 attempt: 1,
                 body_sha256: "0123456789abcdef".into(),
-                ..super::super::Attempt::default()
+                ..lh_core::record::Attempt::default()
             },
         }));
         assert!(!unchecked(path), "warm billing is not newly finished work");
@@ -277,7 +278,7 @@ mod tests {
         append(Record::Started { at_ms: 3 });
         assert!(!unchecked(path));
         let done =
-            serde_json::to_vec(&Record::done(&Ok(super::super::Outcome::Completed), 2)).unwrap();
+            serde_json::to_vec(&Record::done(&Ok(lh_core::record::Outcome::Completed), 2)).unwrap();
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         file.write_all(&done).unwrap();
         assert!(!unchecked(path), "a torn Done has not completed a turn");

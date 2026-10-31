@@ -8,12 +8,15 @@ use crate::{
     file::Open,
     mcp::{self, Failure, Launch},
     media::{self, Media, Store},
-    policy::{self, Action, Approval, Rules, Verdict},
-    session::{McpRecord, PolicyRecord, Record},
+    policy,
 };
 use lh_core::conversation::{
     AgentAction, AgentArguments, CAPTURE_FAILED, Call, Message, OUTPUT_LIMIT, SERVER_FAILED, Skip,
     Status, Tool, ToolResult,
+};
+use lh_core::{
+    policy::Action, policy::Approval, policy::Rules, policy::Verdict, record::McpRecord,
+    record::PolicyRecord, record::Record,
 };
 use lh_core::{record::WHY_LIMIT, text};
 use serde_json::{Value, json};
@@ -62,7 +65,7 @@ impl Turn<'_, '_> {
         }
         match halt {
             None => Ok(false),
-            Some(error) if error.name() == "ApprovalRequired" => Ok(true),
+            Some(error) if error.name() == Error::APPROVAL_REQUIRED => Ok(true),
             Some(error) => Err(error),
         }
     }
@@ -180,7 +183,7 @@ impl Turn<'_, '_> {
             true => self.decide(request),
             false => Decided::default(),
         };
-        let skip = policy::skip_reason(decision, approval)?;
+        let skip = lh_core::policy::skip_reason(decision, approval)?;
         let (command, mcp, agent) = match request {
             Request::Shell(call) => (Some(call.command.clone()), None, None),
             Request::Mcp(call) => {
@@ -209,7 +212,7 @@ impl Turn<'_, '_> {
         let id = request.tool_call_id().to_owned();
         let message = match skip {
             Some(Skip::ApprovalRequired) => {
-                stop = Some(shown.err().unwrap_or(Error::new("ApprovalRequired")));
+                stop = Some(shown.err().unwrap_or(Error::new(Error::APPROVAL_REQUIRED)));
                 skipped(id, Skip::ApprovalRequired, None)
             }
             Some(skip) => {
@@ -316,7 +319,7 @@ impl Turn<'_, '_> {
         };
         let decided = rules.decide(&text);
         let rule = decided.map(|(number, _)| number as u32);
-        let mut why = policy::describe(tool, decided);
+        let mut why = lh_core::policy::describe(tool, decided);
         let (decision, reason) = match Rules::verdict(decided) {
             Verdict::Action(action) => (*action, None),
             Verdict::Program(program) => {
@@ -356,12 +359,13 @@ impl Turn<'_, '_> {
         let Some(approve) = approve.filter(|_| decision == Action::Ask) else {
             return decided;
         };
-        let (approval, stop) =
-            match approve(request, &why).and_then(|c| cancel::check(flag).map(|()| c)) {
-                Ok(Approval::Cancelled) => (Approval::Cancelled, Some(Error::new("Cancelled"))),
-                Ok(choice) => (choice, None),
-                Err(error) => (Approval::Cancelled, Some(error)),
-            };
+        let (approval, stop) = match approve(request, &why)
+            .and_then(|c| cancel::check(flag).map(|()| c))
+        {
+            Ok(Approval::Cancelled) => (Approval::Cancelled, Some(Error::new(Error::CANCELLED))),
+            Ok(choice) => (choice, None),
+            Err(error) => (Approval::Cancelled, Some(error)),
+        };
         Decided {
             approval: Some(approval),
             stop,

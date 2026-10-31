@@ -121,7 +121,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// `None` where the file does not exist.
 pub fn missing<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
-        Err(error) if error.name() == "FileNotFound" => Ok(None),
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(None),
         result => result.map(Some),
     }
 }

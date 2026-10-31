@@ -207,6 +207,119 @@ impl Error {
     }
 }
 
+/// The names code compares an error against, so a misspelt one fails to
+/// compile instead of never matching.
+impl Error {
+    pub const APPROVAL_REQUIRED: &'static str = "ApprovalRequired";
+    pub const CANCELLED: &'static str = "Cancelled";
+    pub const EMPTY_RESPONSE: &'static str = "EmptyResponse";
+    pub const FILE_NOT_FOUND: &'static str = "FileNotFound";
+    pub const INCOMPLETE_RECORD: &'static str = "IncompleteRecord";
+    pub const INVALID_INVOCATION: &'static str = "InvalidInvocation";
+    pub const PATH_ALREADY_EXISTS: &'static str = "PathAlreadyExists";
+    pub const RUNTIME_AMBIGUOUS: &'static str = "RuntimeAmbiguous";
+    pub const RUNTIME_DISCONNECTED: &'static str = "RuntimeDisconnected";
+    pub const RUNTIME_EOF: &'static str = "RuntimeEof";
+    pub const RUNTIME_IDENTITY: &'static str = "RuntimeIdentity";
+    pub const RUNTIME_INTERRUPTED: &'static str = "RuntimeInterrupted";
+    pub const RUNTIME_PROTOCOL: &'static str = "RuntimeProtocol";
+    pub const RUNTIME_QUESTION_LIMIT: &'static str = "RuntimeQuestionLimit";
+    pub const UNKNOWN_SESSION: &'static str = "UnknownSession";
+
+    /// What kind of failure this is, for an HTTP status or an exit code.
+    pub fn class(&self) -> Class {
+        Class::of(self.name)
+    }
+}
+
+/// What kind of failure a name is: the one table HTTP statuses and exit codes
+/// come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The request or its arguments were wrong.
+    Invalid,
+    /// The command line was wrong.
+    Invocation,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    /// The session or runtime is busy or moved on.
+    Conflict,
+    TooLarge,
+    /// A limit on views, sessions or connections is reached.
+    Unavailable,
+    Cancelled,
+    /// A command went out and its answer did not come back: it may have acted.
+    Uncertain,
+    /// Anything else: lh could not do it.
+    Failed,
+}
+impl Class {
+    /// The class of the failure named `name`.
+    pub fn of(name: &str) -> Self {
+        match name {
+            "NotFound" | Error::FILE_NOT_FOUND | Error::UNKNOWN_SESSION | "NotRegularFile" => {
+                Self::NotFound
+            }
+            "MethodNotAllowed" => Self::MethodNotAllowed,
+            "Unauthorized" => Self::Unauthorized,
+            "InvalidHost" | "InvalidOrigin" => Self::Forbidden,
+            "Busy" | "SessionBusy" | "QueueFull" | "SessionChanged" | "RuntimeChanged"
+            | "RuntimeIncarnation" | "RuntimeStopping" => Self::Conflict,
+            "ViewLimit" | "RuntimeSessionLimit" | "TooManyConnections" => Self::Unavailable,
+            "BodyTooLong" | "RequestTooLong" | "PromptLimit" | "InputLimit" | "RecordLimit" => {
+                Self::TooLarge
+            }
+            "UnknownCommand"
+            | "InvalidArgument"
+            | "InvalidRequest"
+            | "InvalidPrompt"
+            | "InvalidJson"
+            | "InvalidUtf8"
+            | "InvalidName"
+            | "InvalidEffort"
+            | "UnknownProfile"
+            | "InvalidContentType"
+            | "UnsupportedCommand"
+            | "EditorUnavailable"
+            | "NothingToRewind"
+            | "InvalidSession"
+            | "SessionProfileMismatch" => Self::Invalid,
+            Error::INVALID_INVOCATION => Self::Invocation,
+            Error::CANCELLED => Self::Cancelled,
+            Error::RUNTIME_AMBIGUOUS | Error::RUNTIME_DISCONNECTED | Error::RUNTIME_PROTOCOL => {
+                Self::Uncertain
+            }
+            _ => Self::Failed,
+        }
+    }
+    /// The HTTP status a failure is answered with: what the caller did wrong,
+    /// else that lh could not do it.
+    pub fn http_status(self) -> u16 {
+        match self {
+            Self::Invalid | Self::Invocation => 400,
+            Self::Unauthorized => 401,
+            Self::Forbidden => 403,
+            Self::NotFound => 404,
+            Self::MethodNotAllowed => 405,
+            Self::Conflict => 409,
+            Self::TooLarge => 413,
+            Self::Unavailable => 503,
+            Self::Cancelled | Self::Uncertain | Self::Failed => 500,
+        }
+    }
+    /// The exit code `lh` ends with: 2 for a wrong command line, 130 when
+    /// cancelled, else 1.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Invocation => 2,
+            Self::Cancelled => 130,
+            _ => 1,
+        }
+    }
+}
+
 /// Characters of a quoted line.
 const QUOTE: usize = 200;
 
@@ -254,8 +367,8 @@ impl From<io::Error> for Error {
             return *inner.expect("checked").expect("checked");
         }
         let named = Self::new(match error.kind() {
-            io::ErrorKind::NotFound => "FileNotFound",
-            io::ErrorKind::AlreadyExists => "PathAlreadyExists",
+            io::ErrorKind::NotFound => Self::FILE_NOT_FOUND,
+            io::ErrorKind::AlreadyExists => Self::PATH_ALREADY_EXISTS,
             io::ErrorKind::PermissionDenied => "AccessDenied",
             io::ErrorKind::BrokenPipe => "BrokenPipe",
             io::ErrorKind::TimedOut => "Timeout",
@@ -286,6 +399,41 @@ impl From<serde_json::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_gives_one_status_and_one_exit_code() {
+        for (name, class, status, exit) in [
+            ("FileNotFound", Class::NotFound, 404, 1),
+            ("UnknownSession", Class::NotFound, 404, 1),
+            ("MethodNotAllowed", Class::MethodNotAllowed, 405, 1),
+            ("Unauthorized", Class::Unauthorized, 401, 1),
+            ("InvalidOrigin", Class::Forbidden, 403, 1),
+            ("SessionBusy", Class::Conflict, 409, 1),
+            ("RuntimeStopping", Class::Conflict, 409, 1),
+            // Stale history is a conflict, not a malformed request.
+            ("SessionChanged", Class::Conflict, 409, 1),
+            ("RuntimeChanged", Class::Conflict, 409, 1),
+            ("InvalidArgument", Class::Invalid, 400, 1),
+            ("NothingToRewind", Class::Invalid, 400, 1),
+            ("ViewLimit", Class::Unavailable, 503, 1),
+            ("PromptLimit", Class::TooLarge, 413, 1),
+            ("InvalidPrompt", Class::Invalid, 400, 1),
+            ("InvalidInvocation", Class::Invocation, 400, 2),
+            ("Cancelled", Class::Cancelled, 500, 130),
+            ("RuntimeAmbiguous", Class::Uncertain, 500, 1),
+            ("RuntimeDisconnected", Class::Uncertain, 500, 1),
+            ("RuntimeProtocol", Class::Uncertain, 500, 1),
+            ("ConnectFailed", Class::Failed, 500, 1),
+        ] {
+            let error = Error::new(name);
+            assert_eq!(error.class(), class, "{name}");
+            assert_eq!(
+                (class.http_status(), class.exit_code()),
+                (status, exit),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn an_error_stays_small_and_a_bare_one_allocates_nothing() {
