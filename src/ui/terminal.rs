@@ -12,7 +12,7 @@ use crate::{
     error::{Error, Result},
     executor,
 };
-use lh_core::state::Frame;
+use lh_front::state::Frame;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -486,8 +486,8 @@ pub(super) mod tests {
 
     #[test]
     fn the_newest_user_messages_first_row_is_the_one_the_top_pins() {
-        use lh_core::line::Style;
-        use lh_core::{Core, Local, RowKind, Spacing};
+        use lh_front::line::Style;
+        use lh_front::{Core, Local, RowKind, Spacing};
         let row = |text: &str| Line::raw(Style::Plain, text.into());
         let ask = |text: &str| Line::raw(Style::User, text.into());
         let mut core = Core::default();
@@ -507,12 +507,12 @@ pub(super) mod tests {
         assert_eq!(core.user_row, Some(2));
         assert_eq!(local.user_screen, Some(2));
         // Nothing to pin while the row is in sight.
-        assert_eq!(lh_core::state::sticky_at(Some(2), 5, 5, 0), None);
-        assert_eq!(lh_core::state::sticky_at(Some(2), 5, 3, 0), None);
+        assert_eq!(lh_front::state::sticky_at(Some(2), 5, 5, 0), None);
+        assert_eq!(lh_front::state::sticky_at(Some(2), 5, 3, 0), None);
         // Once it is above the viewport, the frame pins it.
-        assert_eq!(lh_core::state::sticky_at(Some(2), 5, 2, 0), Some(2));
+        assert_eq!(lh_front::state::sticky_at(Some(2), 5, 2, 0), Some(2));
         // A view of one row has no room to pin anything over it.
-        assert_eq!(lh_core::state::sticky_at(Some(2), 5, 1, 0), None);
+        assert_eq!(lh_front::state::sticky_at(Some(2), 5, 1, 0), None);
         // A later message takes its place, and a new one after it again.
         core.row(Line(Vec::new()));
         core.block_row(Spacing::User, RowKind::User, ask("two"));
@@ -544,8 +544,8 @@ pub(super) mod tests {
 
     #[test]
     fn a_changed_banner_replaces_the_rows_the_view_opens_with() {
-        use lh_core::line::Style;
-        use lh_core::{Core, Local, RowKind, Spacing};
+        use lh_front::line::Style;
+        use lh_front::{Core, Local, RowKind, Spacing};
         let row = |text: &str| Line::new(Style::Plain, text);
         let texts = |rows: &[Line]| -> Vec<String> { rows.iter().map(Line::text).collect() };
         let mut core = Core::default();
@@ -574,8 +574,8 @@ pub(super) mod tests {
 
     #[test]
     fn two_chunks_meet_with_one_blank_row() {
-        use lh_core::line::{Row, Style};
-        use lh_core::{Core, RowKind, Spacing};
+        use lh_front::line::{Row, Style};
+        use lh_front::{Core, RowKind, Spacing};
         let row = |text: &str| Line::raw(Style::Plain, text.into());
         let body = |text: &str| Row::new(0, RowKind::Paragraph, row(text));
         let texts = |core: &Core| -> Vec<String> { (core.body.iter()).map(Row::text).collect() };

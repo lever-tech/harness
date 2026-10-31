@@ -460,7 +460,7 @@ of the 16 connection slots; these limits are not a safe public-ingress boundary.
 
 The page is a WebAssembly client at `/s/ID/` and `/s/ID/app.html`. It loads
 one copy of `/lh.wasm` from the origin root, folds `/view` events in the
-portable `lh-core`, and renders the transcript as a **document**, not a grid:
+portable `lh-front`, and renders the transcript as a **document**, not a grid:
 paragraphs, headings, lists, fences, tables, calls, notes and queued prompts
 are real elements the browser lays out, so they reflow, copy, link and read
 on a phone. Every word comes from the core.
@@ -539,7 +539,7 @@ current approvals. A call's output is at `/artifact/tool-N.bin`.
 
 ## Embedding the core
 
-`lh-core` is a plain Rust library. `lh-wasm` is a small C ABI over one `View` per
+`lh-front` (on `lh-core`) is a plain Rust library. `lh-wasm` is a small C ABI over one `View` per
 instance: `lh_new`, `lh_dispatch`, `lh_poll`, `lh_alloc`, `lh_dealloc`,
 `lh_dispose`, and `lh_abi_version`. Messages and commands are JSON; poll kind 0
 returns the packed `LHS1` frame, kind 1 the commands from the last dispatch,

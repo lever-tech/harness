@@ -2,8 +2,8 @@
 //! width is known.
 use super::width::char_columns;
 use super::width::columns;
-use crate::live::Level;
-use crate::text;
+use lh_core::live::Level;
+use lh_core::text;
 
 /// What a span is, which picks its color: the text to read, the user's own
 /// words, with a secondary background through their last character, what

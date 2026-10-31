@@ -5,19 +5,21 @@
 //! the host's own machinery does next.
 use crate::{
     Size,
+    input::{Input, Mouse},
+    pick::Kind,
+    prompt::INPUT_LIMIT,
+    scene::{HitKind, Scene},
+    state::Action,
+    view::View,
+};
+use lh_core::{
     authority::Receipt,
     command,
     error::Error,
     event::AuthorityEvent,
-    input::{Input, Mouse},
     keys::{Code, Key},
-    pick::Kind,
     policy::Approval,
-    prompt::INPUT_LIMIT,
-    scene::{HitKind, Scene},
-    state::Action,
     time::Moment,
-    view::View,
     wire::Recorded,
 };
 use serde::{Deserialize, Serialize};
@@ -850,7 +852,7 @@ impl View {
     /// A host's own failure, by the name it made. It names itself on the
     /// status line, which is one row, and the prompt is untouched.
     fn host_failed(&mut self, error: &str) {
-        let name = crate::text::escape(error, &[]);
+        let name = lh_core::text::escape(error, &[]);
         let name: String = name.chars().take(FAILED).collect();
         self.core.message = name;
     }
@@ -871,11 +873,8 @@ fn snippet_word(text: &str, cursor: usize) -> Option<(usize, &str)> {
 mod tests {
     use super::*;
     use crate::Env;
-    use crate::{
-        event::Snapshot,
-        meta::Meta,
-        state::{GUARD, Program, Selection},
-    };
+    use crate::state::{GUARD, Program, Selection};
+    use lh_core::{event::Snapshot, meta::Meta};
 
     /// The three words an approval's own buttons send, as the page spells
     /// them: PascalCase, the scene's own names.
@@ -910,7 +909,7 @@ mod tests {
             run: Some(3),
             seen: 1,
             busy: true,
-            cursor: crate::event::Cursor { log: 0, live: 0 },
+            cursor: lh_core::event::Cursor { log: 0, live: 0 },
         }));
         view.apply(AuthorityEvent::Approval {
             incarnation: "inc-1".into(),
@@ -1116,7 +1115,7 @@ mod tests {
         .unwrap();
         view.core.palette(&mut view.local);
         let items = (view.local.pick.as_ref().unwrap().matches()).len();
-        assert_eq!(items, command::items(&view.core.aliases).len());
+        assert_eq!(items, crate::pick::commands(&view.core.aliases).len());
     }
 
     #[test]
@@ -1535,8 +1534,8 @@ mod tests {
                 event: AuthorityEvent::Recorded {
                     at: 20 + index,
                     record: Recorded::Message {
-                        message: crate::wire::RecordedMessage {
-                            role: crate::conversation::Role::User,
+                        message: lh_core::wire::RecordedMessage {
+                            role: lh_core::conversation::Role::User,
                             content: Some(format!("row {index}")),
                             tool_calls: Vec::new(),
                             tool_call_id: None,

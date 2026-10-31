@@ -1,6 +1,6 @@
 //! Terminal lines: the portable core's types and layout, plus the one native
 //! fact the core cannot read: a session's local date.
-pub use lh_core::line::*;
+pub use lh_front::line::*;
 
 /// The day a session began, `2026-10-04`, in the local time zone, the one
 /// the user reads dates in; `?` for a session from before its record existed,

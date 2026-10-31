@@ -512,7 +512,7 @@ fn finalization_cancels_and_meters_once_without_entering_inference_state() {
     assert!(!lock(&lane.inner).real_busy);
     assert!(lock(&lane.inner).job.is_none());
     assert!(lane.retained(), "billing remains leased until persisted");
-    let mut core = lh_core::Core::default();
+    let mut core = lh_front::Core::default();
     core.usage.add(Some(usage(123)), None);
     core.turn = core.usage.clone();
     let inference = core.usage.clone();

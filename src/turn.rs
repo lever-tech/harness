@@ -46,7 +46,7 @@ use crate::record::Failure;
 
 /// What a turn reports and what a run does: the portable core's, re-exported
 /// so the worker, `--json`, and both front ends read one vocabulary.
-pub use lh_core::authority::{Event, Task};
+pub use lh_core::event::{Event, Task};
 
 /// A call the user may be asked about.
 #[derive(Clone)]

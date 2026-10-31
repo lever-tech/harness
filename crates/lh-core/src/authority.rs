@@ -60,8 +60,7 @@ impl Question {
     }
 }
 
-/// The live-line payload a view folds, and how loudly a note shows.
-pub use crate::live::{Kind as Live, Level};
+use crate::live::Level;
 
 /// Identity is (client, id), stable across accepted follow-up runs. `run`
 /// names the admission run, not a target for controlling a later follow-up.
@@ -190,6 +189,3 @@ impl std::fmt::Debug for Failure {
             .finish()
     }
 }
-
-/// What a turn reports and what a run does, as the authority publishes them.
-pub use crate::event::{Event, Task};

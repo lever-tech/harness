@@ -99,36 +99,6 @@ impl Aliases {
     }
 }
 
-/// Every `/` command as a pick item: the name a `value` holds, the usage a
-/// label shows, and the one line that says what it does. An alias follows the
-/// command it runs and says whose name it is.
-pub fn items(aliases: &Aliases) -> Vec<crate::pick::Item> {
-    let item = |name: &str, usage: String, detail: String| crate::pick::Item {
-        value: name.into(),
-        label: usage,
-        detail,
-        ..crate::pick::Item::default()
-    };
-    let mut items: Vec<crate::pick::Item> = (entries())
-        .map(|(name, usage, what)| item(name, usage.into(), what.into()))
-        .collect();
-    for (alias, command, argument) in aliases.rows() {
-        let what = (entries())
-            .find(|(name, _, _)| *name == command)
-            .map(|(_, _, what)| what);
-        let usage = match argument {
-            Some(argument) => format!("{alias} {argument}"),
-            None => alias.to_owned(),
-        };
-        items.push(item(
-            alias,
-            usage,
-            format!("/{command}: {}", what.unwrap_or_default()),
-        ));
-    }
-    items
-}
-
 /// Each name a line may be typed with, and whether it takes an argument: the
 /// commands, then the aliases of the ones that do.
 pub fn names(aliases: &Aliases) -> Vec<(String, bool)> {
@@ -323,17 +293,6 @@ mod tests {
             parse("undo", &aliases()).unwrap_err().name(),
             "UnknownCommand"
         );
-        // The list shows each alias after the commands, with the usage its
-        // command takes and whose name it is.
-        let listed = items(&aliases());
-        assert_eq!(listed.len(), entries().count() + 2);
-        let an_alias = |name: &str| (listed.iter()).find(|item| item.value == name).unwrap();
-        assert_eq!(an_alias("s").label, "s [TEXT]");
-        assert_eq!(
-            an_alias("s").detail,
-            "/session: open a session by id, name, or profile, or pick one"
-        );
-        assert_eq!(an_alias("delete").label, "delete");
         // Completing offers both names, and says which take an argument.
         let names = names(&aliases());
         assert!(names.contains(&("session".to_owned(), true)));

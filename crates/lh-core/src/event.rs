@@ -139,7 +139,7 @@ pub enum AuthorityEvent {
     Recorded { at: u64, record: wire::Recorded },
     /// One live line of the run writing it, at its offset. Reasoning text
     /// never arrives: `wire::redact` keeps the presence, not the payload.
-    Live { at: u64, live: authority::Live },
+    Live { at: u64, live: crate::Live },
     /// What `/name`, `/profile`, or `/effort` now say. A change is also a
     /// logged record; this one tells a view without reading the log again.
     Settings(wire::RecordedSettings),
@@ -227,21 +227,21 @@ mod usage_total {
 
     #[derive(Deserialize, Serialize)]
     #[serde(remote = "UsageTotal")]
-    pub struct Total {
-        pub prompt: u64,
-        pub completion: u64,
-        pub cached: u64,
-        pub cache_write: u64,
-        pub cache_write_1h: u64,
-        pub reasoning: u64,
-        pub last: Option<Usage>,
-        pub complete: bool,
-        pub cost_usd: f64,
-        pub priced: bool,
-        pub estimated: bool,
-        pub unpriced: bool,
-        pub encode: Rate,
-        pub decode: Rate,
+    pub(super) struct Total {
+        prompt: u64,
+        completion: u64,
+        cached: u64,
+        cache_write: u64,
+        cache_write_1h: u64,
+        reasoning: u64,
+        last: Option<Usage>,
+        complete: bool,
+        cost_usd: f64,
+        priced: bool,
+        estimated: bool,
+        unpriced: bool,
+        encode: Rate,
+        decode: Rate,
     }
 }
 
@@ -251,8 +251,8 @@ mod usage_total {
 mod authority_events {
     use super::*;
     use crate::{
-        authority::{Level, Notice, Receipt, Returned as AuthorityReturned},
-        live::Phase,
+        authority::{Notice, Receipt, Returned as AuthorityReturned},
+        live::{Level, Phase},
         wire::{Failed, Recorded, RecordedSettings},
     };
     use serde_json::json;
@@ -345,7 +345,7 @@ mod authority_events {
             (
                 AuthorityEvent::Live {
                     at: 2,
-                    live: authority::Live::State {
+                    live: crate::Live::State {
                         name: Phase::Requested,
                     },
                 },

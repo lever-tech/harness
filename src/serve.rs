@@ -1062,7 +1062,7 @@ fn cache(serve: &mut View, _: Option<String>) -> Result<bool> {
         Err(error) if error.name() == "FileNotFound" => session::History::default(),
         Err(error) => return Err(error),
     };
-    serve.note(&lh_core::state::cache_diagnostic(
+    serve.note(&lh_front::state::cache_diagnostic(
         &serve.warming,
         &history.warming,
         history.warm_requests,
@@ -1658,7 +1658,7 @@ enum Body {
     /// One ephemeral line, which no file holds and a reset clears.
     Notice {
         seq: u64,
-        level: crate::authority::Level,
+        level: lh_core::Level,
         text: String,
     },
 }
@@ -1986,7 +1986,7 @@ impl View {
             warnings: (self.warnings.iter())
                 .map(|(seq, text)| crate::authority::Notice {
                     seq: *seq,
-                    level: crate::authority::Level::Warning,
+                    level: lh_core::Level::Warning,
                     text: text.clone(),
                 })
                 .collect(),
@@ -2069,7 +2069,7 @@ impl View {
                     resume: None,
                     body: Body::Notice {
                         seq: *sequence,
-                        level: crate::authority::Level::Warning,
+                        level: lh_core::Level::Warning,
                         text: content.clone(),
                     },
                 });
@@ -2082,7 +2082,7 @@ impl View {
                     resume: None,
                     body: Body::Notice {
                         seq: *sequence,
-                        level: crate::authority::Level::Detail,
+                        level: lh_core::Level::Detail,
                         text: content.clone(),
                     },
                 });
@@ -2290,7 +2290,7 @@ impl View {
                 resume: None,
                 body: Body::Notice {
                     seq: 0,
-                    level: crate::authority::Level::Detail,
+                    level: lh_core::Level::Detail,
                     text: format!("{} earlier messages are not shown", self.skipped),
                 },
             });
@@ -2448,7 +2448,7 @@ fn watch(serve: &Arc<Mutex<View>>, request: &http::Request, stream: &mut Stream)
 fn commands(aliases: &Aliases, stream: &mut Stream) -> Result<()> {
     // Each command the help lists, then the other names the config gives
     // them, so a script reads what it may type.
-    let list: Vec<Value> = (command::items(aliases).into_iter())
+    let list: Vec<Value> = (lh_front::pick::commands(aliases).into_iter())
         .map(|item| json!({"name": item.value, "usage": item.label, "what": item.detail}))
         .collect();
     http::json(stream, 200, &list)
@@ -2691,7 +2691,7 @@ mod tests {
             if warming == serve.warming)
         );
         assert!(serve.frames(&mut reading).unwrap().is_empty());
-        let expected = lh_core::state::cache_diagnostic(
+        let expected = lh_front::state::cache_diagnostic(
             &serve.warming,
             &lh_core::usage::UsageTotal::default(),
             0,
@@ -2759,10 +2759,10 @@ mod tests {
         reading.account(&pieces);
         assert_eq!(reading.warm_requests, REPLAY_LIMIT + 3);
         assert_eq!(reading.warming_usage, expected);
-        let mut browser = lh_core::View::new(
-            lh_core::Env::default(),
-            lh_core::state::Program::default(),
-            lh_core::Size {
+        let mut browser = lh_front::View::new(
+            lh_front::Env::default(),
+            lh_front::state::Program::default(),
+            lh_front::Size {
                 width: 80,
                 height: 24,
             },

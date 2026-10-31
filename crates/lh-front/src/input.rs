@@ -2,7 +2,7 @@
 //! what a browser sends, so a front end acts on either. Decoding bytes is the
 //! host's.
 
-pub use crate::keys::{Code, Key};
+use lh_core::keys::{Code, Key};
 use serde::{Deserialize, Serialize};
 
 /// One thing that happened at the input: a key, a paste, or the pointer.

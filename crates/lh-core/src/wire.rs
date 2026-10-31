@@ -9,9 +9,10 @@
 //! text, the frame's instructions and tools, the trace, a failure's own
 //! detail and place, and the rule number that decided a call.
 use crate::{
-    authority::{Failure as AuthorityFailure, Live},
+    authority::Failure as AuthorityFailure,
     conversation::{Call, Message, Prompt, Replay, Role, ToolResult},
     live::Chunk,
+    live::Kind as Live,
     media::Media,
     policy::{Action, Approval},
     record::{Attempt, McpRecord, Outcome, PolicyRecord, Record, Settings, Warm},
@@ -631,10 +632,11 @@ mod tests {
 mod recorded_tests {
     use super::*;
     use crate::{
-        authority::{Diagnostic, Level},
+        authority::Diagnostic,
         conversation::{Skip, Status, ToolResult},
         event::AuthorityEvent,
         json::Int,
+        live::Level,
         live::{Disposition, Phase},
         media::Kind as MediaKind,
         record::{Entry, Failure, Frame},

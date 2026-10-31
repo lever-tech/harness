@@ -3,30 +3,32 @@
 //! this view reads it on and how far back it has scrolled.
 
 use crate::{
+    grid,
+    input::{Input, Mouse},
+    line::{
+        CallStatus, Line, Row, RowKind, Spacing, Style, Tool as CallTool, clip, layout, plural,
+        safe, tokens,
+    },
+    markdown::Blocks,
+    pick::{Kind, Pick},
+    prompt::{INPUT_LIMIT, Prompt, clean},
+    scene::{Block, Cursor, Fill, HitKind, Scene, Size, Span},
+    width::columns,
+};
+use lh_core::{
     authority::Question,
     command::{Command, Confirm, usages},
     conversation::{self, Message, Role, Tool},
     error::{Error, Fact, Result},
     event::Event,
-    grid,
-    input::{Input, Mouse},
     keys::{Bindings, Bound, Code, Key},
-    line::{
-        CallStatus, Line, Row, RowKind, Spacing, Style, Tool as CallTool, clip, layout, plural,
-        safe, tokens,
-    },
     live::Level,
-    markdown::Blocks,
     meta::Meta,
-    pick::{Kind, Pick},
     policy::Approval,
-    prompt::{INPUT_LIMIT, Prompt, clean},
     record::{Outcome, Record},
-    scene::{Block, Cursor, Fill, HitKind, Scene, Size, Span},
     time::Moment,
     usage::{Rate, UsageTotal},
     warming,
-    width::columns,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -256,7 +258,7 @@ pub struct Core {
     /// What each key does, from config.
     pub keys: Bindings,
     /// The names a config gives the `/` commands.
-    pub aliases: crate::command::Aliases,
+    pub aliases: lh_core::command::Aliases,
     pub usage: UsageTotal,
     /// Cache refreshes are billed separately from inference context and speed.
     pub warming_usage: UsageTotal,
@@ -734,13 +736,13 @@ impl Core {
     pub fn palette(&mut self, local: &mut Local) {
         if self.prompt.text.is_empty() {
             self.prompt.set("/".into());
-            let items = crate::command::items(&self.aliases);
+            let items = crate::pick::commands(&self.aliases);
             local.pick = Some(Pick::new(Kind::Command, "/", items, ""));
             return;
         }
         let at = self.prompt.cursor.min(self.prompt.text.len());
         let head = self.prompt.text[..at].to_owned();
-        let items = (crate::command::items(&self.aliases).into_iter())
+        let items = (crate::pick::commands(&self.aliases).into_iter())
             .map(|item| crate::pick::Item {
                 value: format!("/{}", item.value),
                 ..item
@@ -773,7 +775,7 @@ impl Core {
         let Some(word) = word.filter(|word| !word.contains(char::is_whitespace)) else {
             return;
         };
-        let items = crate::command::items(&self.aliases);
+        let items = crate::pick::commands(&self.aliases);
         let pick = Pick::new(Kind::Command, "/", items, word);
         if !pick.matches().is_empty() {
             local.pick = Some(pick);
@@ -792,7 +794,7 @@ impl Core {
         }
         // A name typed whole completes to itself, even when it starts
         // another: `/s` is the alias, never the start of `/session`.
-        let names = crate::command::names(&self.aliases);
+        let names = lh_core::command::names(&self.aliases);
         let exact: Vec<(String, bool)> = (names.iter())
             .filter(|(known, _)| known == name)
             .cloned()
@@ -811,7 +813,7 @@ impl Core {
             }
             _ => {
                 let start = line.len() - text.len();
-                let items = crate::command::items(&self.aliases);
+                let items = crate::pick::commands(&self.aliases);
                 local.pick = Some(Pick::new(Kind::Command, &line[..start], items, name));
             }
         }
@@ -1431,7 +1433,7 @@ impl Core {
     /// from, and a description breaks at a space, never inside a word.
     pub fn help(&mut self, width: usize) {
         let room = width.saturating_sub(1).max(2);
-        let mut headings = crate::command::headings();
+        let mut headings = lh_core::command::headings();
         let named = |rows: Vec<(&'static str, &'static str)>| -> Vec<(String, &'static str)> {
             (rows.into_iter())
                 .map(|(name, what)| (format!("/{name}"), what))
@@ -1445,12 +1447,12 @@ impl Core {
         for (heading, rows) in [
             (
                 headings.next().unwrap_or("keys"),
-                listed(crate::command::keys().collect()),
+                listed(lh_core::command::keys().collect()),
             ),
             (
                 headings.next().unwrap_or("commands"),
                 named(
-                    (crate::command::entries())
+                    (lh_core::command::entries())
                         .map(|(_, usage, what)| (usage, what))
                         .collect(),
                 ),
@@ -1716,7 +1718,7 @@ impl Core {
             text.push_str(&self.prompt.text);
         }
         let cut = text.len() > INPUT_LIMIT;
-        let text = crate::text::suffix(&text, INPUT_LIMIT).to_owned();
+        let text = lh_core::text::suffix(&text, INPUT_LIMIT).to_owned();
         self.prompt.set(text);
         if initial {
             self.note("the prompt is back");
@@ -2262,7 +2264,7 @@ impl Core {
             .as_deref()
             .map_or(String::new(), |child| format!("child {} · ", safe(child)));
         question.details = format!("{label}{}", question.details);
-        question.why = crate::text::escape(&question.why, &[]);
+        question.why = lh_core::text::escape(&question.why, &[]);
         let ready = now.after(GUARD);
         self.asking.push_back(Ask {
             question,
@@ -3263,16 +3265,16 @@ impl Local {
 mod tests {
     use super::*;
 
-    fn warm() -> crate::record::Warm {
-        crate::record::Warm {
+    fn warm() -> lh_core::record::Warm {
+        lh_core::record::Warm {
             at_ms: 20,
             phase: warming::Phase::Idle,
             source: 10,
-            exchange: crate::record::Attempt {
+            exchange: lh_core::record::Attempt {
                 attempt: 1,
                 http_status: 200,
                 usage: Some(
-                    crate::usage::Usage::parse(&serde_json::json!({
+                    lh_core::usage::Usage::parse(&serde_json::json!({
                         "prompt_tokens": 100_000,
                         "completion_tokens": 1,
                         "prompt_tokens_details": {"cached_tokens": 100_000},
@@ -3282,7 +3284,7 @@ mod tests {
                 ),
                 cost_usd_estimate: Some(0.5),
                 body_sha256: "0123456789abcdef".into(),
-                ..crate::record::Attempt::default()
+                ..lh_core::record::Attempt::default()
             },
         }
     }
@@ -3293,7 +3295,7 @@ mod tests {
         core.meta.cost = true;
         core.usage.add(
             Some(
-                crate::usage::Usage::parse(&serde_json::json!({
+                lh_core::usage::Usage::parse(&serde_json::json!({
                     "prompt_tokens": 100, "completion_tokens": 3, "cost": 0.5,
                 }))
                 .unwrap(),

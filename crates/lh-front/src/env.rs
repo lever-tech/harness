@@ -1,8 +1,8 @@
 //! What a host tells a view about itself before it folds anything: the
 //! session's portable facts and the window's budget. A browser sets a small
 //! one; a terminal keeps the native default.
-use crate::meta::Meta;
 use crate::state::WINDOW_BYTES;
+use lh_core::meta::Meta;
 use serde::Deserialize;
 
 /// The facts a view is made with. `window` is how many bytes of transcript

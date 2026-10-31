@@ -3,16 +3,18 @@
 //! this way; nothing here reads a clock, writes a byte, or holds a host's path.
 use crate::{
     Env, Size,
+    line::{Line, Row, RowKind},
+    pick::Pick,
+    scene::Scene,
+    state::{Core, Local, Program},
+};
+use lh_core::{
     authority::Question,
     conversation::Message,
     error::{Error, Result},
     event::{AuthorityEvent, Event, Snapshot},
-    line::{Line, Row, RowKind},
     live::{Chunk, Kind as Live, Level, Phase},
-    pick::Pick,
     record::{Attempt, Entry, Outcome, PolicyRecord, Record, Settings},
-    scene::Scene,
-    state::{Core, Local, Program},
     time::Moment,
     wire::{self, Recorded, RecordedMessage},
 };
@@ -802,8 +804,8 @@ pub fn style_name(style: crate::line::Style) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::Meta;
-    use crate::wire::{Done, RecordedSettings};
+    use lh_core::meta::Meta;
+    use lh_core::wire::{Done, RecordedSettings};
 
     fn program() -> Program {
         Program {
@@ -844,7 +846,7 @@ mod tests {
         text(
             Recorded::Message {
                 message: RecordedMessage {
-                    role: crate::conversation::Role::User,
+                    role: lh_core::conversation::Role::User,
                     content: Some(content.into()),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -860,7 +862,7 @@ mod tests {
         text(
             Recorded::Message {
                 message: RecordedMessage {
-                    role: crate::conversation::Role::Assistant,
+                    role: lh_core::conversation::Role::Assistant,
                     content: Some(content.into()),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -1083,7 +1085,7 @@ mod tests {
 
     #[test]
     fn idle_status_restores_authoritative_warming_totals_after_a_partial_replay() {
-        use crate::{
+        use lh_core::{
             record::Warm,
             usage::{Usage, UsageTotal},
             warming,
@@ -1156,11 +1158,11 @@ mod tests {
         let status = |seq: u64, text: &str| AuthorityEvent::Status {
             run: None,
             busy: false,
-            warming: crate::warming::Status::default(),
-            warming_usage: crate::usage::UsageTotal::default(),
+            warming: lh_core::warming::Status::default(),
+            warming_usage: lh_core::usage::UsageTotal::default(),
             warm_requests: 0,
             failure: None,
-            warnings: vec![crate::authority::Notice {
+            warnings: vec![lh_core::authority::Notice {
                 seq,
                 level: Level::Warning,
                 text: text.into(),
@@ -1203,7 +1205,9 @@ mod tests {
         // A key is news again.
         view.dispatch(crate::machine::Msg::Input {
             at_ms: 2,
-            input: crate::input::Input::Key(crate::input::Key::new(crate::input::Code::Char('a'))),
+            input: crate::input::Input::Key(lh_core::keys::Key::new(lh_core::keys::Code::Char(
+                'a',
+            ))),
         });
         let typed = view.state();
         assert_eq!(typed["prompt"]["changed"], true);
@@ -1266,8 +1270,8 @@ mod tests {
     #[test]
     fn returned_text_comes_back_once_however_often_a_status_says_it() {
         let mut view = view();
-        let entry = crate::authority::Returned {
-            receipt: crate::authority::Receipt {
+        let entry = lh_core::authority::Returned {
+            receipt: lh_core::authority::Receipt {
                 client: "browser".into(),
                 id: 1,
                 run: 2,
@@ -1279,8 +1283,8 @@ mod tests {
         let status = || AuthorityEvent::Status {
             run: Some(2),
             busy: true,
-            warming: crate::warming::Status::default(),
-            warming_usage: crate::usage::UsageTotal::default(),
+            warming: lh_core::warming::Status::default(),
+            warming_usage: lh_core::usage::UsageTotal::default(),
             warm_requests: 0,
             failure: None,
             warnings: Vec::new(),
