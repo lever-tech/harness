@@ -241,7 +241,9 @@ impl Drop for ApprovalWait {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{conversation::AgentAction, policy::Approval, test_support::HANG, turn};
+    use crate::{policy::Approval, turn};
+    use lh_core::conversation::AgentAction;
+    use lh_testkit::HANG;
     use std::{sync::mpsc::TryRecvError, thread};
 
     fn request(id: &str) -> Request {

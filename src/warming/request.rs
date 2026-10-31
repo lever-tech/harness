@@ -6,11 +6,10 @@ use crate::{
     config::Config,
     error::{Error, Fact, Result},
     http::{Client, Request},
-    json,
     session::Frame,
-    usage::Cost,
     wire::{self, CacheTtl, Decode, Wire, anthropic, chat, responses},
 };
+use lh_core::{json, usage::Cost};
 use lh_core::{
     record::{Attempt, Failure, Warm},
     warming::Phase,
@@ -243,11 +242,11 @@ mod tests {
     use super::*;
     use crate::{
         clock::{Clock, TEST_START_MS},
-        conversation::{Message, Role},
         media::Urls,
-        test_support::{Peer, TempDir, config, events, tempdir, write},
         wire::{Effort, Native, Target},
     };
+    use lh_core::conversation::{Message, Role};
+    use lh_testkit::{Peer, TempDir, config, events, tempdir, write};
     use serde_json::json;
 
     fn fixture(wire: Wire, endpoint: &str) -> (TempDir, Config, Frame, Value) {
@@ -549,7 +548,7 @@ mod tests {
     fn metered<D: Decode + Default>(
         stream: &str,
         width: usize,
-    ) -> (Result<()>, Option<crate::usage::Usage>) {
+    ) -> (Result<()>, Option<lh_core::usage::Usage>) {
         let mut decoder = D::default();
         let input = BufReader::with_capacity(width, stream.as_bytes());
         let result = wire::account(&mut decoder, input);
@@ -604,9 +603,7 @@ mod tests {
                 let dir = tempdir();
                 let marker = dir.path().join("tool-must-not-run");
                 let command = format!("touch {}", marker.display());
-                let peer = Peer::start(vec![crate::test_support::response(&stream(
-                    wire, kind, &command,
-                ))]);
+                let peer = Peer::start(vec![lh_testkit::response(&stream(wire, kind, &command))]);
                 let (_cfg_dir, cfg, frame, body) = fixture(wire, &peer.url);
                 let snapshot = prepared(&cfg, &frame, &body);
                 let client = Client::new(None, false, Clock::test(None)).unwrap();
@@ -678,7 +675,7 @@ mod tests {
 
     #[test]
     fn missing_usage_never_confirms_and_cancellation_sends_nothing() {
-        let peer = Peer::start(vec![crate::test_support::response(
+        let peer = Peer::start(vec![lh_testkit::response(
             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
         )]);
         let (_dir, cfg, frame, body) = fixture(Wire::ChatCompletions, &peer.url);
@@ -726,7 +723,7 @@ mod tests {
                 complete[..last].to_owned(),
                 complete.clone() + "not whitespace",
             ] {
-                let peer = Peer::start(vec![crate::test_support::response(&broken)]);
+                let peer = Peer::start(vec![lh_testkit::response(&broken)]);
                 let (_dir, cfg, frame, body) = fixture(wire, &peer.url);
                 let snapshot = prepared(&cfg, &frame, &body);
                 let client = Client::new(None, false, Clock::test(None)).unwrap();

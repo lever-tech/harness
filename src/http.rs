@@ -5,9 +5,6 @@
 mod body;
 mod proxy;
 mod stream;
-mod url;
-
-pub use url::{Url, form};
 
 use crate::{
     cancel::{self, Flag},
@@ -15,6 +12,7 @@ use crate::{
     error::{Error, Fact, Result},
 };
 use body::{Body, Head, token};
+use lh_core::url::Url;
 use proxy::Proxies;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
@@ -323,10 +321,31 @@ impl Read for Response<'_> {
     }
 }
 
+/// A synthetic TLS server using a fixture chain from `http/testdata` and the
+/// public test key. The caller must explicitly trust that chain; no system
+/// trust is changed.
+#[cfg(test)]
+pub(crate) fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
+    let fixtures = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata"));
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
+    let certs = CertificateDer::pem_file_iter(fixtures.join(certificate))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    Arc::new(tls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Peer, read_request, response, until_closed};
+    use lh_testkit::{Peer, read_request, response, until_closed};
     use std::{io::Write, net::TcpListener, sync::atomic::Ordering, thread};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata");
@@ -465,7 +484,7 @@ mod tests {
         for refuse in [false, true] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let tls = crate::test_support::tls_acceptor("server.pem");
+            let tls = super::tls_acceptor("server.pem");
             let proxy = thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -564,7 +583,7 @@ mod tests {
             // `::1`, whose port another program can hold.
             let listener = TcpListener::bind((host, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let tls = crate::test_support::tls_acceptor("server.pem");
+            let tls = super::tls_acceptor("server.pem");
             let peer = thread::spawn(move || {
                 let (socket, _) = listener.accept().unwrap();
                 socket

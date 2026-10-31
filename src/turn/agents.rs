@@ -6,15 +6,15 @@
 use super::{AgentCall, ChildStart, Task, Turn, Work};
 use crate::{
     cancel::{self, Flag},
-    conversation::{
-        AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message,
-        OUTPUT_LIMIT, PROMPT_LIMIT, Role, Status, Tool,
-    },
     error::{Error, Fact, PathLabel, Result},
     executor::Run,
     file::Open,
     queue::Queue,
     session::{self, History, Outcome, Record},
+};
+use lh_core::conversation::{
+    AgentAction, AgentArguments, CAPTURE_FAILED, Call, CallKind, Function, Message, OUTPUT_LIMIT,
+    PROMPT_LIMIT, Role, Status, Tool,
 };
 use std::{
     collections::HashMap,
@@ -292,7 +292,7 @@ impl Turn<'_, '_> {
             return Err(format!("input {input:?} is not text"));
         }
         let prompt = format!("{prompt}\n\n{text}");
-        if !crate::text::valid(&prompt, PROMPT_LIMIT) {
+        if !lh_core::text::valid(&prompt, PROMPT_LIMIT) {
             return Err(over());
         }
         Ok(send(Some(profile), &prompt))
@@ -302,7 +302,7 @@ impl Turn<'_, '_> {
     pub(super) fn agent(&mut self, call: &AgentCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let number = self.session.history.tool_index;
-        let artifact = crate::conversation::artifact(number);
+        let artifact = lh_core::conversation::artifact(number);
         let clock = self.client.clock().clone();
         let started = clock.moment();
         let file =
@@ -509,7 +509,7 @@ impl Turn<'_, '_> {
             Err(error) => return Ok(format!("{head}: unreadable: {error}")),
         };
         let busy = here || session::busy(&path);
-        let reopen = crate::text::shell_word(&session::argument(self.sink.sessions, &path));
+        let reopen = lh_core::text::shell_word(&session::argument(self.sink.sessions, &path));
         let state = match (&history.ended, self.agents.failed.get(name)) {
             _ if here => "running".into(),
             _ if busy => "running in another window".into(),
@@ -528,7 +528,7 @@ impl Turn<'_, '_> {
         cost.spent(&session::spent(&path, &Flag::new(false)));
         parts.extend(cost.cost());
         if busy && let Some(command) = current(&history) {
-            parts.push(format!("now: {}", crate::text::prefix(&command, 200)));
+            parts.push(format!("now: {}", lh_core::text::prefix(&command, 200)));
         }
         if let Some(running) = self.agents.running.get(name)
             && let Some(since) = running.work.parent_end()
@@ -625,8 +625,8 @@ fn current(history: &History) -> Option<String> {
     let call = message.tool_calls.iter().find(|call| call.id == *id)?;
     Some(match call.tool(true, true, true) {
         Ok(Tool::Shell(args)) => args.command,
-        Ok(Tool::Mcp(args)) => crate::conversation::mcp_text(&args),
-        Ok(Tool::Agent(args)) => crate::conversation::agent_text(&args.action),
+        Ok(Tool::Mcp(args)) => lh_core::conversation::mcp_text(&args),
+        Ok(Tool::Agent(args)) => lh_core::conversation::agent_text(&args.action),
         Err(_) => call.function.name.clone(),
     })
 }
@@ -652,7 +652,7 @@ fn typed_since(path: &Path, since: u64) -> Result<u64> {
         if !line.ends_with(b"\n") {
             break;
         }
-        if let Record::Message { message } = crate::json::parse(line)?
+        if let Record::Message { message } = lh_core::json::parse(line)?
             && message.role == Role::User
             && message.prompt.is_none()
         {
@@ -670,8 +670,8 @@ mod tests {
         config::Config,
         executor::{Argv, Variables},
         session::{Header, Session, Settings},
-        test_support::{tempdir, write},
     };
+    use lh_testkit::{tempdir, write};
     use serde_json::json;
 
     #[test]
@@ -701,8 +701,8 @@ mod tests {
             );
         }
         for prompt in [
-            crate::conversation::Prompt::Compact,
-            crate::conversation::Prompt::Resume,
+            lh_core::conversation::Prompt::Compact,
+            lh_core::conversation::Prompt::Resume,
         ] {
             let mut message = Message::text(Role::User, "not typed input".into());
             message.prompt = Some(prompt);
@@ -734,9 +734,9 @@ mod tests {
     fn parent_and_child_fetches_are_scrubbed_from_both_tools_after_child_reload() {
         use crate::{
             mcp::Servers,
-            test_support::{Peer, call, chat, mcp_command, response},
             turn::{Event, Sink},
         };
+        use lh_testkit::{Peer, call, chat, mcp_command, response};
         use std::ffi::OsStr;
 
         if !Path::new("/bin/sh").is_file() {
@@ -898,7 +898,7 @@ mod tests {
         let path = tmp.path().join("config.json");
         write(
             &path,
-            crate::test_support::config(json!({
+            lh_testkit::config(json!({
                 "endpoint": "http://127.0.0.1:1/model", "model": "fixture"
             })),
         );
@@ -954,9 +954,7 @@ mod tests {
         let dog = {
             let work = work.clone();
             std::thread::spawn(move || {
-                if stopped.recv_timeout(crate::test_support::HANG)
-                    == Err(mpsc::RecvTimeoutError::Timeout)
-                {
+                if stopped.recv_timeout(lh_testkit::HANG) == Err(mpsc::RecvTimeoutError::Timeout) {
                     work.finish(Ok(Outcome::Completed));
                 }
             })
@@ -972,7 +970,7 @@ mod tests {
         );
         work.finish(Ok(Outcome::Completed));
         drop(stop);
-        crate::test_support::joined(dog);
+        lh_testkit::joined(dog);
     }
 
     #[test]

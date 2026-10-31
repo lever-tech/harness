@@ -1,0 +1,21 @@
+[package]
+name = "lh-testkit"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Test support for lh: loopback peers, provider streams, temporary roots, seeded cases"
+
+# A dev-dependency only, with no tests of its own: the tests that use it
+# are its tests.
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+serde_json = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

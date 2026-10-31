@@ -18,12 +18,14 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 | `termion` | The alternate screen and the raw-mode handover around `lh`'s own frame writer |
 
 The workspace has three layers: portable `lh-core` (`serde`, `serde_json`,
-`unicode-width`), a `lh-wasm` cdylib around it, and the native root package.
-`lh-core` owns values, the `Core`/`Local` fold, `View`, `Msg`/`Cmd`, text
-layout, columns, base64, and the semantic `Scene`. It has no clock, path,
+`unicode-width`), a `lh-wasm` cdylib around it, and the native root package;
+`lh-testkit` is a dev-dependency only. `lh-core` owns values, the
+`Core`/`Local` fold, `View`, `Msg`/`Cmd`, text layout, columns, base64, key
+and colour values, the live-file name, and the semantic `Scene`. It has no clock, path,
 socket, process, or file access; `scripts/core-lint.mjs` enforces that and
 `cargo check -p lh-core --target wasm32-unknown-unknown` is the permanent
-fence. The native root re-exports portable modules and keeps `ring`, `rustls`,
+fence. The native root names portable modules by their `lh_core` paths, with
+no re-export files of its own, and keeps `ring`, `rustls`,
 `httparse`, `libc`, `regex-lite`, and `serde_yaml`, plus every host action a
 `Cmd` names.
 
@@ -61,8 +63,9 @@ Written here instead:
   proxies.
 - Terminal (`src/ui/terminal.rs`, `src/ui/canvas.rs`, `src/ui/input.rs`): raw
   mode on `libc` `termios`, the frame's own cells and ANSI, and key decoding.
-- URL-safe base64 (`src/base64.rs`).
-- Test temporary directories (`tests/support`).
+- URL-safe base64 (`crates/lh-core/src/base64.rs`).
+- Test support (`crates/lh-testkit`, std and `serde_json` only): temporary
+  directories, a loopback provider, seeded cases.
 - ChatGPT login (`src/auth/chatgpt.rs`), following OpenAI Codex
   [`f45115a`](https://github.com/openai/codex/tree/f45115a13746bca56274551136cb9bc6dbcbf203/codex-rs).
 

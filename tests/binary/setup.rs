@@ -1,7 +1,7 @@
-use crate::support;
+use crate::lh;
+use lh_testkit::{Peer, output, write};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
-use support::{Peer, lh, output, write};
 
 const KEY: &str = "sk-or-synthetic-secret";
 
@@ -21,7 +21,7 @@ fn run(dir: &Path) -> Command {
     command
 }
 fn finished() -> Vec<Vec<u8>> {
-    vec![support::response(&support::chat(None))]
+    vec![lh_testkit::response(&lh_testkit::chat(None))]
 }
 fn sent(peer: Peer) -> Value {
     serde_json::from_slice(&peer.finish()[0].body).unwrap()
@@ -29,7 +29,7 @@ fn sent(peer: Peer) -> Value {
 
 #[test]
 fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let dir = tmp.path().join("config/lh");
     let config = dir.join("config.yaml");
     let init = |force: bool| {
@@ -41,7 +41,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
         output(&mut command)
     };
     let first = init(false);
-    support::succeeded(&first);
+    lh_testkit::succeeded(&first);
     let stdout = String::from_utf8_lossy(&first.stdout);
     assert!(stdout.contains("api_key_command"), "{stdout}");
     let written = fs::read(&config).unwrap();
@@ -77,7 +77,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     assert!(String::from_utf8_lossy(&agent.stdout).contains(r#""decision":"allow""#));
     // Each field, and where it comes from.
     let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
-    support::succeeded(&show);
+    lh_testkit::succeeded(&show);
     let shown = String::from_utf8_lossy(&show.stdout);
     assert!(
         shown.starts_with("// profile \"openrouter\" of "),
@@ -94,7 +94,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
 
     // Again, nothing changes; a changed file stays unless forced.
     let again = init(false);
-    support::succeeded(&again);
+    lh_testkit::succeeded(&again);
     assert!(String::from_utf8_lossy(&again.stdout).contains("is the default already"));
     fs::write(&config, "{}").unwrap();
     let second = init(false);
@@ -102,7 +102,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     assert!(String::from_utf8_lossy(&second.stderr).contains("PathAlreadyExists"));
     assert_eq!(fs::read(&config).unwrap(), b"{}");
     // Forced, the old file is kept beside it, once.
-    support::succeeded(&init(true));
+    lh_testkit::succeeded(&init(true));
     assert_eq!(fs::read(&config).unwrap(), written);
     assert_eq!(fs::read(dir.join("config.yaml.old")).unwrap(), b"{}");
     fs::write(&config, "{ }").unwrap();
@@ -114,7 +114,7 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
 
 #[test]
 fn auth_finds_its_login_and_config_without_paths() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     // A saved login where `auth login` puts it without `--auth-dir`.
     let dir = tmp.path().join("state/lh/chatgpt");
     fs::create_dir_all(&dir).unwrap();
@@ -132,7 +132,7 @@ fn auth_finds_its_login_and_config_without_paths() {
     // No config yet: a token still needs no CA or proxy. With no HOME or XDG
     // variables at all, `--auth-dir` alone is enough.
     let token = output(lh(tmp.path()).args(["auth", "token"]));
-    support::succeeded(&token);
+    lh_testkit::succeeded(&token);
     assert_eq!(token.stdout, b"synthetic-access\n");
     let token = output(
         lh(tmp.path())
@@ -140,7 +140,7 @@ fn auth_finds_its_login_and_config_without_paths() {
             .args(["auth", "token", "--auth-dir"])
             .arg(&dir),
     );
-    support::succeeded(&token);
+    lh_testkit::succeeded(&token);
     assert_eq!(token.stdout, b"synthetic-access\n");
     // The default config's CA applies without `--config`: one that is not a
     // certificate stops the login before any request. The login directory is
@@ -165,7 +165,7 @@ fn auth_finds_its_login_and_config_without_paths() {
 
 #[test]
 fn run_sends_the_key_the_command_prints() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(finished());
     let profile = json!({"endpoint":peer.url,"model":"test-model","api_key_command":"printenv SYNTHETIC_KEY"});
     configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
@@ -188,7 +188,7 @@ fn run_sends_the_key_the_command_prints() {
 
 #[test]
 fn run_merges_extra_body_into_the_request() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(finished());
     let extra = json!({
         "provider":{"only":["inference-net"],"allow_fallbacks":false},
@@ -196,7 +196,7 @@ fn run_merges_extra_body_into_the_request() {
     });
     let profile = json!({"endpoint":peer.url,"model":"test-model","extra_body":extra});
     configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
-    support::succeeded(&output(run(tmp.path()).args(["--prompt", "Say finished."])));
+    lh_testkit::succeeded(&output(run(tmp.path()).args(["--prompt", "Say finished."])));
     let sent = sent(peer);
     assert_eq!(sent["model"], "test-model");
     assert_eq!(sent["provider"]["only"][0], "inference-net");
@@ -206,7 +206,7 @@ fn run_merges_extra_body_into_the_request() {
 
 #[test]
 fn run_with_a_failing_key_command_fails_before_the_session_or_network() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let profile = json!({"endpoint":"http://127.0.0.1:9/chat/completions","model":"test-model","api_key_command":"exit 1"});
     configure(tmp.path(), json!({"profiles":{"fixture":profile}}));
     let output = output(run(tmp.path()).args(["--prompt", "Hello."]));
@@ -218,7 +218,7 @@ fn run_with_a_failing_key_command_fails_before_the_session_or_network() {
 
 #[test]
 fn profile_selection_is_explicit_and_unknown_profiles_fail() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(finished());
     configure(
         tmp.path(),
@@ -228,7 +228,7 @@ fn profile_selection_is_explicit_and_unknown_profiles_fail() {
         }}),
     );
     let second = output(run(tmp.path()).args(["--profile", "second", "--prompt", "Say finished."]));
-    support::succeeded(&second);
+    lh_testkit::succeeded(&second);
     assert_eq!(sent(peer)["model"], "model-second");
 
     let missing = output(run(tmp.path()).args(["--profile", "absent", "--prompt", "Hello."]));

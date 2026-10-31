@@ -182,7 +182,7 @@ impl Capability {
             .and_then(|(_, rest)| rest.split_once("</script>"))
             .expect("the startup file has one script")
             .0;
-        let hash = crate::base64::standard(&file::sha256(script.as_bytes()));
+        let hash = lh_core::base64::standard(&file::sha256(script.as_bytes()));
         let html = html.replace("{{HASH}}", &hash);
         file::replace_with(&directory, &name, &[html.as_bytes()])?;
         let held = directory.file(&name, Open::Read)?;
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn private_link_replacement_and_identity_preserving_cleanup() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let host = "lh-fixture.localhost:8790";
         let one = Capability::new().unwrap();
         let first = one.link(tmp.path(), 8790, host).unwrap();
@@ -319,7 +319,7 @@ mod tests {
             .split_once("</script>")
             .unwrap()
             .0;
-        let hash = crate::base64::standard(&file::sha256(script.as_bytes()));
+        let hash = lh_core::base64::standard(&file::sha256(script.as_bytes()));
         assert!(html.contains(&format!("script-src 'sha256-{hash}'")));
         assert!(!path.to_string_lossy().contains(&one.secret));
         let two = Capability::new().unwrap();
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn cleanup_keeps_a_symlink_replacement_and_nonprivate_roots_are_not_repaired() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let cap = Capability::new().unwrap();
         let host = "lh-fixture.localhost:8790";
         let link = cap.link(tmp.path(), 8790, host).unwrap();
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn linked_files_parents_and_unsafe_ancestors_are_refused_without_repair() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("private");
         Directory::create(&root).unwrap();
         let cap = Capability::new().unwrap();

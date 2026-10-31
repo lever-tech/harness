@@ -447,7 +447,7 @@ fn inode(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::tempdir;
+    use lh_testkit::tempdir;
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
         reaper
             .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
             .unwrap();
-        entered.recv_timeout(crate::test_support::HANG).unwrap();
+        entered.recv_timeout(lh_testkit::HANG).unwrap();
         for _ in 1..32 {
             reaper
                 .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
@@ -615,13 +615,13 @@ mod tests {
         reaper
             .try_retire(&Arc::new(crate::mcp::Servers::new(Clock::test(None))))
             .unwrap();
-        entered.recv_timeout(crate::test_support::HANG).unwrap();
+        entered.recv_timeout(lh_testkit::HANG).unwrap();
         let (done, returned) = std::sync::mpsc::sync_channel(1);
         let dropping = std::thread::spawn(move || {
             drop(registry);
             done.send(()).unwrap();
         });
-        returned.recv_timeout(crate::test_support::HANG).unwrap();
+        returned.recv_timeout(lh_testkit::HANG).unwrap();
         dropping.join().unwrap();
         assert!(
             weak.upgrade().is_some(),

@@ -7,6 +7,7 @@ description = "The lh front end as a WebAssembly module with a C ABI"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+doctest = false
 
 [dependencies]
 lh-core = { path = "../lh-core" }

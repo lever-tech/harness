@@ -6,17 +6,19 @@ use lh::{
     cancel::Flag,
     clock::Clock,
     config::{self, Config},
-    conversation::{Call, Message, Role, Status, ToolResult},
     error::{Error, Result},
     executor::Argv,
     file::{self, Directory, Open},
-    json::Int,
     mcp::Servers,
     media::{Kind, Media, Store},
     policy::Action,
     session::{self, Attempt, Frame, Header, Outcome, PolicyRecord, Record, Session, Settings},
     turn::{self, Event, Sink, Task},
     wire::{Effort, Wire},
+};
+use lh_core::{
+    conversation::{Call, Message, Role, Status, ToolResult},
+    json::Int,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -980,7 +982,7 @@ mod tests {
         }
         usage
     }
-    // Same added/done/completed shapes as tests/support/mod.rs; use the real decoder.
+    // Same added/done/completed shapes as lh-testkit's `responses`; use the real decoder.
     fn reply(id: &str, text: Option<&str>, command: Option<&str>, usage: Value) -> Vec<u8> {
         let mut items = vec![json!({"type":"reasoning", "id":format!("reasoning-{id}"),
             "encrypted_content":"opaque-synthetic", "summary":[{"type":"summary_text","text":"fixture reasoning"}]})];
@@ -1156,7 +1158,7 @@ printf 'synthetic-eval-key\n'
         };
         let root = PathBuf::from(root);
         let config = Config::load(&root.join("config.yaml"), Some("luna")).unwrap();
-        let url = lh::http::Url::parse(&config.profile.endpoint).unwrap();
+        let url = lh_core::url::Url::parse(&config.profile.endpoint).unwrap();
         assert_eq!(url.scheme, "http");
         assert_eq!(url.host, "127.0.0.1");
         assert_eq!(
@@ -1393,7 +1395,7 @@ printf 'synthetic-eval-key\n'
                         error: Some("EmptyResponse".into()),
                         detail: Some("synthetic-private-detail".into()),
                         at: Some("synthetic-private-place".into()),
-                        usage: Some(lh::usage::Usage::parse(&usage(1, true)).unwrap()),
+                        usage: Some(lh_core::usage::Usage::parse(&usage(1, true)).unwrap()),
                         body_sha256: "0123456789abcdef".into(),
                         ..Attempt::default()
                     },
@@ -1420,7 +1422,7 @@ printf 'synthetic-eval-key\n'
             let mut phase = Phase::default();
             let attempt = Attempt {
                 http_status: 200,
-                usage: Some(lh::usage::Usage::parse(&usage(count, false)).unwrap()),
+                usage: Some(lh_core::usage::Usage::parse(&usage(count, false)).unwrap()),
                 ..Attempt::default()
             };
             let result = phase.emit(Event::Record(Record::Attempt(attempt)), false, Case::Legacy);
@@ -2065,7 +2067,7 @@ printf 'synthetic-eval-key\n'
                 .count(),
             3
         );
-        let mut shell = lh::conversation::shell_schema(config::SHELL, 60, true, &[Kind::Png]);
+        let mut shell = lh_core::conversation::shell_schema(config::SHELL, 60, true, &[Kind::Png]);
         shell["type"] = "function".into();
         shell["strict"] = false.into();
         for (i, body) in run.requests.iter().enumerate() {

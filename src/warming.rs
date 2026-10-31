@@ -9,8 +9,8 @@ use crate::{
     error::{Error, Result},
     http::Client,
     record::Warm,
-    usage::Usage,
 };
+use lh_core::usage::Usage;
 use lh_core::warming::{self, Action, Mode, Phase, State, Status};
 use request::Prepared;
 use std::sync::{

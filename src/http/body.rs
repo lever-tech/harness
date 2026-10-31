@@ -228,7 +228,7 @@ fn failed() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Pieces, Rng, fuzz};
+    use lh_testkit::{Pieces, Rng, fuzz};
     use std::io::BufReader;
 
     fn body(framing: Framing, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn random_bodies_come_back_whole_or_fail_when_cut() {
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let content = rng.bytes(300);
             let (framing, mut wire) = match rng.below(3) {
                 0 => (Framing::Length(content.len() as u64), content.clone()),
@@ -492,7 +492,7 @@ mod tests {
     }
     #[test]
     fn random_heads_are_read_back() {
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let mut wire = Vec::new();
             for _ in 0..rng.below(3) {
                 wire.extend(b"HTTP/1.1 100 Continue");
@@ -520,7 +520,7 @@ mod tests {
     }
     #[test]
     fn damaged_replies_fail_by_name_and_never_panic() {
-        fuzz(2000, |rng| {
+        fuzz!(2000, |rng| {
             let content = rng.bytes(100);
             let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
             wire.extend(chunked(rng, &content));

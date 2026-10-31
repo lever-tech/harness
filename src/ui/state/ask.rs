@@ -20,7 +20,7 @@ impl State {
     }
     /// Show the checked presentation and retain its exact authority target.
     /// Closing this view cannot approve or cancel that question.
-    pub fn ask_display(&mut self, question: crate::runtime::Question, now: Instant) {
+    pub fn ask_display(&mut self, question: lh_core::authority::Question, now: Instant) {
         let moment = self.clock.moment_at(now);
         self.core.ask_display(&self.local, question, moment)
     }
@@ -49,7 +49,7 @@ mod tests {
         let mut state = State::new(Meta::default(), Host::default(), clock);
         for (run, id, child) in [(7, 1, None), (8, 1, Some("child"))] {
             state.ask_display(
-                crate::runtime::Question {
+                lh_core::authority::Question {
                     id,
                     run,
                     tool_call_id: "call".into(),

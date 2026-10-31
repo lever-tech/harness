@@ -5,11 +5,13 @@ use super::{
     bounded, thinking,
 };
 use crate::{
-    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
     error::{Error, Result},
-    json::{self, field, text},
     media::{Media, Urls},
     sse,
+};
+use lh_core::{
+    conversation::{self, Call, CallKind, Function, Message, Replay, Role},
+    json::{self, field, text},
     usage::Usage,
 };
 use serde_json::{Map, Value, json};
@@ -344,7 +346,7 @@ fn assemble(blocks: &[Value]) -> Result<Message> {
             "tool_use" => {
                 let input = field(block, "input")?;
                 let id = text(block, "id")?;
-                if !input.is_object() || !crate::text::valid(id, 256) {
+                if !input.is_object() || !lh_core::text::valid(id, 256) {
                     // The same request can ask again, so it is retried.
                     return Err(Error::new("InvalidToolCall"));
                 }
@@ -595,7 +597,8 @@ pub fn summary(replay: &Replay) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{test_support::fuzz, wire::feed};
+    use crate::wire::feed;
+    use lh_testkit::fuzz;
     fn tool() -> Vec<Value> {
         vec![conversation::shell_schema(
             include_str!("../prompts/shell.md"),
@@ -1136,7 +1139,7 @@ mod tests {
             "\t",
         ];
         let seen = std::cell::RefCell::new(std::collections::HashMap::new());
-        fuzz(300, |rng| {
+        fuzz!(300, |rng| {
             let mut ids: Vec<String> = Vec::new();
             for _ in 0..rng.range(1..=4) {
                 // Plain IDs on both sides of 64 bytes, or any the log takes.

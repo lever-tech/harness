@@ -7,8 +7,10 @@ pub use inherited::protect_inherited_fds;
 use crate::{
     cancel::{self, Flag},
     clock::Clock,
-    conversation::{self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
+};
+use lh_core::conversation::{
+    self, CAPTURE_FAILED, CLEANUP_FAILED, SPAWN_FAILED, Status, ToolResult,
 };
 use std::{
     borrow::Cow,
@@ -390,7 +392,7 @@ impl Run {
             signal: self.exit.and_then(|e| e.signal()),
             output_bytes: self.total,
             elapsed_ms: Some(self.elapsed_ms),
-            artifact: Some(crate::conversation::artifact(number)),
+            artifact: Some(lh_core::conversation::artifact(number)),
             error: self.error.map(Into::into),
             ..ToolResult::new(self.status)
         };
@@ -771,7 +773,7 @@ fn failed(error: &Error) -> End {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Rng, fuzz};
+    use lh_testkit::{Rng, fuzz};
 
     /// A command may close its pipes and run on: the ended pipe is news once,
     /// then moves nothing and is not waited on, so the capture waits on the
@@ -939,7 +941,7 @@ mod tests {
 
     #[test]
     fn output_keeps_its_start_and_end_and_stops_at_the_limit() {
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let damaged = rng.chance(30);
             let bytes = output(rng, damaged);
             let keep = keep(rng);
@@ -1019,7 +1021,7 @@ mod tests {
             input: None,
             output: None,
         };
-        fuzz(1000, |rng| {
+        fuzz!(1000, |rng| {
             let damaged = rng.chance(30);
             let bytes = output(rng, damaged);
             let keep = keep(rng);

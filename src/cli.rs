@@ -5,7 +5,6 @@ use crate::{
     cancel::{self, Signals},
     clock::Clock,
     config::{self, Config, Paths},
-    conversation::Role,
     error::{Error, Fact, Result},
     file,
     http::Client,
@@ -15,11 +14,11 @@ use crate::{
     record::Failure,
     roff,
     session::{self, Attempt, Outcome, PolicyRecord, Record},
-    text,
     turn::{self, Event, Task},
     ui,
     wire::Effort,
 };
+use lh_core::{conversation::Role, text};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -514,7 +513,7 @@ pub fn main() -> u8 {
 }
 /// The prompt from `--prompt` or `--prompt-file`, where `-` is stdin, if any.
 fn prompt(invocation: &Invocation<'_>) -> Result<Option<String>> {
-    let limit = crate::conversation::PROMPT_LIMIT;
+    let limit = lh_core::conversation::PROMPT_LIMIT;
     let bytes = match (invocation.get("prompt"), invocation.get("prompt-file")) {
         (Some(prompt), _) => prompt.as_bytes().to_vec(),
         (_, Some("-")) => file::read_all(std::io::stdin().lock(), limit)?,
@@ -664,7 +663,7 @@ fn follow_scripted(
     let mut held = std::collections::VecDeque::new();
     // The run's live file is named for the authority that writes it, which is
     // the one this connection greeted.
-    let live_name = format!("live-{}-{}.jsonl", client.incarnation, run);
+    let live_name = lh_core::live::file_name(&client.incarnation, run);
     let mut live = None;
     let result = (|| loop {
         if cancel::check(&cancel::CANCELLED).is_err() {

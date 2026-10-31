@@ -1,14 +1,14 @@
 //! One-shot local controls, not a second execution or recovery protocol.
 use super::{Invocation, config_path, missing, prompt, session};
 use crate::{
-    base64,
     clock::Clock,
     config::Paths,
     error::{Error, Fact, Result},
-    json, output,
+    output,
     runtime::Client,
     turn,
 };
+use lh_core::{base64, json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -40,7 +40,7 @@ impl Target {
                 .directory()
                 .components()
                 .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-            && crate::text::valid(&self.incarnation, 128)
+            && lh_core::text::valid(&self.incarnation, 128)
             && self.run != 0
     }
     fn directory(&self) -> PathBuf {

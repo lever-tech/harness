@@ -279,10 +279,8 @@ mod tests {
         let (peer, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(TICK)).unwrap();
         socket.set_write_timeout(Some(TICK)).unwrap();
-        peer.set_read_timeout(Some(crate::test_support::HANG))
-            .unwrap();
-        peer.set_write_timeout(Some(crate::test_support::HANG))
-            .unwrap();
+        peer.set_read_timeout(Some(lh_testkit::HANG)).unwrap();
+        peer.set_write_timeout(Some(lh_testkit::HANG)).unwrap();
         let limits = Limits {
             flag,
             clock,

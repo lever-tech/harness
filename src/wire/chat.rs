@@ -3,11 +3,13 @@ use super::{
     append, bounded,
 };
 use crate::{
-    conversation::{self, Call, Function, Message, Replay, Role},
     error::{Error, Result},
-    json::{self, field, optional, present},
     media::{Media, Urls},
     sse,
+};
+use lh_core::{
+    conversation::{self, Call, Function, Message, Replay, Role},
+    json::{self, field, optional, present},
     usage::{Speed, Usage},
 };
 use serde_json::{Map, Value, json};

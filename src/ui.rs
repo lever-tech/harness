@@ -1,18 +1,13 @@
 //! The terminal UI, on the alternate screen: the transcript from the top down,
 //! and the input with the status line under its last row.
 mod canvas;
-pub mod command;
 mod edit;
 mod input;
 mod line;
-pub mod markdown;
 mod palette;
-mod pick;
-mod prompt;
 mod snippet;
 mod state;
 mod terminal;
-mod width;
 mod worker;
 
 pub use lh_core::meta::Colors;
@@ -32,12 +27,12 @@ use crate::{
     turn::{self, Task},
     wire::{Effort, Wire},
 };
-use command::Command;
 use input::{Code, Input, Key};
+use lh_core::command::Command;
+use lh_core::pick::{Item, Kind, Pick};
 use lh_core::state::Child;
 use line::{Line, Row, RowKind, plural};
 use palette::Drawn;
-use pick::{Item, Kind, Pick};
 use state::{Action, Host, Meta, State};
 use std::{
     io::{self},
@@ -97,7 +92,7 @@ const CTRL_C: Key = Key {
 /// next.
 fn launcher_line(argv: &Argv) -> String {
     (argv.words().iter())
-        .map(|word| crate::text::shell_word(word))
+        .map(|word| lh_core::text::shell_word(word))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -370,10 +365,10 @@ impl<'a> Ui<'a> {
         let mut words = vec!["lh".to_owned()];
         if self.config_path != default_config {
             let config = self.config_path.to_string_lossy();
-            words.push(format!("--config {}", crate::text::shell_word(&config)));
+            words.push(format!("--config {}", lh_core::text::shell_word(&config)));
         }
         let session = session::argument(Some(self.sessions), &self.path);
-        words.push(format!("--session {}", crate::text::shell_word(&session)));
+        words.push(format!("--session {}", lh_core::text::shell_word(&session)));
         words.join(" ")
     }
     /// The config's colors as this terminal draws them, with this session's
@@ -1065,7 +1060,7 @@ impl<'a> Ui<'a> {
     /// conversation. Before the session exists it waits for the first turn.
     fn set_name(&mut self, name: Option<&str>) -> Result<()> {
         if let Some(name) = name
-            && !crate::text::valid_label(name)
+            && !lh_core::text::valid_label(name)
         {
             return Err(Error::new("InvalidName"));
         }
@@ -1455,9 +1450,9 @@ impl<'a> Ui<'a> {
                  until `/profile NAME` applies one"
             ));
         }
-        self.state.children = crate::usage::UsageTotal {
+        self.state.children = lh_core::usage::UsageTotal {
             unpriced: !history.children.is_empty(),
-            ..crate::usage::UsageTotal::default()
+            ..lh_core::usage::UsageTotal::default()
         };
         // What the replay showed is read: the reader goes on from here, and
         // nothing this view has shown counts as unseen.
@@ -1484,7 +1479,7 @@ impl<'a> Ui<'a> {
     fn new_session(&mut self, name: Option<String>) -> Result<()> {
         if name
             .as_deref()
-            .is_some_and(|name| !crate::text::valid_label(name))
+            .is_some_and(|name| !lh_core::text::valid_label(name))
         {
             return Err(Error::new("InvalidName"));
         }
@@ -1610,7 +1605,8 @@ impl<'a> Ui<'a> {
     fn edit(&mut self, term: &mut Terminal) {
         let result = if self.working() {
             let text = self.state.prompt.text.clone();
-            (self.edit_text(term, &text, prompt::INPUT_LIMIT)).map(|text| self.state.edited(text))
+            (self.edit_text(term, &text, lh_core::prompt::INPUT_LIMIT))
+                .map(|text| self.state.edited(text))
         } else {
             self.edit_conversation(term)
         };
@@ -1659,8 +1655,8 @@ impl<'a> Ui<'a> {
         };
         let fresh = history.messages.is_empty();
         if fresh {
-            let system = crate::conversation::Message::text(
-                crate::conversation::Role::System,
+            let system = lh_core::conversation::Message::text(
+                lh_core::conversation::Role::System,
                 self.cfg.prompts.instructions.clone(),
             );
             history.messages.push(system);
@@ -1897,7 +1893,7 @@ mod tests {
         use crate::media::{KINDS, Kind};
         use std::fs;
         let png = png();
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let (cwd, session) = (tmp.path().join("work"), tmp.path().join("session"));
         for dir in [&cwd, &session] {
             crate::file::create_dir(dir).unwrap();
@@ -1927,9 +1923,7 @@ mod tests {
     // What commands and turns do to the session, without a terminal: keys go
     // through `State` and `act` as they do on screen.
     use super::*;
-    use crate::test_support::{
-        Captured, HANG, Peer, call, events, records, response, tempdir, until,
-    };
+    use lh_testkit::{Captured, HANG, Peer, call, events, records, response, tempdir, until};
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -1992,12 +1986,12 @@ mod tests {
                 _ => file[field] = value.clone(),
             }
         }
-        crate::test_support::write(&root.join("config.json"), file);
+        lh_testkit::write(&root.join("config.json"), file);
         (root.join("config.json"), root.join("sessions"))
     }
     #[test]
     fn the_status_line_names_auto() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:1", json!({}));
         let cfg = Config::load(&config, None).unwrap();
         let mut ui = Ui::new(cfg, &config, &sessions, crate::clock::Clock::test(None));
@@ -2241,7 +2235,7 @@ mod tests {
         let (config, sessions) = setup(tmp.path(), "http://127.0.0.1:9", json!({}));
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["other"]["hidden"] = json!(true);
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         let mut ui = Ui::test(&config, &sessions, None, None);
         // Before the first turn a switch keeps or re-reads nothing.
         assert_eq!(
@@ -2265,12 +2259,12 @@ mod tests {
     #[test]
     fn effort_is_checked_against_the_wire_that_sends_it() {
         let tmp = tempdir();
-        let peer = Peer::start(vec![response(&crate::test_support::anthropic(None))]);
+        let peer = Peer::start(vec![response(&lh_testkit::anthropic(None))]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["claude"] = json!({"endpoint": format!("{}/claude", peer.url),
             "wire": "anthropic_messages", "model": "claude", "max_tokens": 64});
-        crate::test_support::write(&config, file.clone());
+        lh_testkit::write(&config, file.clone());
         let mut a = Ui::test(&config, &sessions, None, None);
         assert_eq!(
             a.enter("/profile claude"),
@@ -2282,7 +2276,7 @@ mod tests {
         // The config now runs chat, which takes `none`; the session still
         // sends to Claude, which does not.
         file["default"] = json!("other");
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         let mut b = Ui::test(&config, &sessions, Some(&path), None);
         // The wire the session sends with is in its frame, and the reader
         // applies it on a poll: what `/effort` answers is checked after that.
@@ -2307,13 +2301,13 @@ mod tests {
         let choice = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"stop"}]});
         let usage = json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100}});
         let thought = response(&(events(&[choice, usage]) + "data: [DONE]\n\n"));
-        let claude = response(&crate::test_support::anthropic(None));
+        let claude = response(&lh_testkit::anthropic(None));
         let peer = Peer::start(vec![thought, claude.clone(), claude]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({}));
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["claude"] = json!({"endpoint": format!("{}/claude", peer.url),
             "wire": "anthropic_messages", "model": "claude", "max_tokens": 64});
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         let mut a = Ui::test(&config, &sessions, None, None);
         a.enter("one");
         let path = a.path.clone();
@@ -2727,7 +2721,7 @@ mod tests {
         drop(a);
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"].as_object_mut().unwrap().remove("other");
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         let before = fs::read(path.join("conversation.jsonl")).unwrap();
         let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
         assert_eq!(cfg.name, "fixture");
@@ -2768,14 +2762,14 @@ mod tests {
         // The session's last profile is hidden: it still continues there.
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["other"]["hidden"] = json!(true);
-        crate::test_support::write(&config, file.clone());
+        lh_testkit::write(&config, file.clone());
         let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
         assert_eq!(cfg.name, "other");
         // Gone, with no default: the own pick is the first by name not hidden.
         file["profiles"].as_object_mut().unwrap().remove("other");
         file.as_object_mut().unwrap().remove("default");
         file["profiles"]["far"]["hidden"] = json!(true);
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         let cfg = turn::resume(&config, &path, None, false).unwrap().unwrap();
         assert_eq!(cfg.name, "fixture");
         peer.finish();
@@ -2789,7 +2783,7 @@ mod tests {
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["other"]["cost"]["above"] =
             json!({"tokens": 999, "input_usd_per_million": 4.0, "output_usd_per_million": 20.0});
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.enter("one");
         // The last prompt, 1000 tokens, is past the tier: both the re-read
@@ -2824,7 +2818,7 @@ mod tests {
         // the price of the model the request goes to.
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["other"]["model"] = json!("renamed");
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         ui.enter("two");
         ui.confirmed("/profile other");
         ui.enter("three");
@@ -2897,7 +2891,7 @@ mod tests {
             arrived.send(n).unwrap();
             if n == 0 {
                 // No reply or timer releases this request: only cancellation.
-                crate::test_support::until_closed(stream, || {});
+                lh_testkit::until_closed(stream, || {});
             } else {
                 std::io::Write::write_all(stream, &text("done")).unwrap();
             }
@@ -2965,7 +2959,7 @@ mod tests {
 
     #[test]
     fn empty_enter_cancels_a_running_command_before_sending_the_queue() {
-        let Some(shell) = crate::test_support::bash() else {
+        let Some(shell) = lh_testkit::bash() else {
             eprintln!("skip: bash is unavailable for the command-cancellation fixture");
             return;
         };
@@ -3217,7 +3211,7 @@ mod tests {
             if n == 1 {
                 arrived.send(()).unwrap();
                 // The startup summary never ends naturally.
-                crate::test_support::until_closed(stream, || {});
+                lh_testkit::until_closed(stream, || {});
             } else {
                 std::io::Write::write_all(
                     stream,
@@ -3372,7 +3366,7 @@ mod tests {
         let peer = Peer::serve(3, move |n, stream| {
             if n == 1 {
                 arrived.send(()).unwrap();
-                crate::test_support::until_closed(stream, || {});
+                lh_testkit::until_closed(stream, || {});
             } else {
                 let _ = std::io::Write::write_all(stream, &text("answer"));
             }
@@ -3697,13 +3691,13 @@ mod tests {
 
     #[test]
     fn profile_previews_check_target_media_without_writes_or_requests() {
-        use crate::conversation::{Message, Role};
+        use lh_core::conversation::{Message, Role};
         let tmp = tempdir();
         let peer = Peer::start(vec![text("one")]);
         let (config, sessions) = setup(tmp.path(), &peer.url, json!({"media":["image/png"]}));
         let mut file: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         file["profiles"]["other"]["media"] = json!(["image/jpeg"]);
-        crate::test_support::write(&config, file);
+        lh_testkit::write(&config, file);
         fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut ui = Ui::test(&config, &sessions, None, None);
         ui.state.host.cwd = tmp.path().to_owned();
@@ -3754,7 +3748,7 @@ mod tests {
 
     #[test]
     fn a_file_the_user_attached_is_input_by_its_name() {
-        use crate::conversation::{Message, Role};
+        use lh_core::conversation::{Message, Role};
         let tmp = tempdir();
         let arguments = json!({
             "command": format!("cmp - {}/shot.png && echo same", tmp.path().display()),
@@ -3814,11 +3808,9 @@ mod tests {
     }
     #[test]
     fn a_backfilled_row_equals_the_row_a_replay_builds() {
-        use crate::{
-            clock::Clock,
-            conversation::{Message, Role},
-        };
-        let tmp = crate::test_support::tempdir();
+        use crate::clock::Clock;
+        use lh_core::conversation::{Message, Role};
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = session_log(&path);
         for n in 0..12 {
@@ -3871,11 +3863,9 @@ mod tests {
     }
     #[test]
     fn a_session_longer_than_the_row_budget_scrolls_to_its_first_prompt() {
-        use crate::{
-            clock::Clock,
-            conversation::{Message, Role},
-        };
-        let tmp = crate::test_support::tempdir();
+        use crate::clock::Clock;
+        use lh_core::conversation::{Message, Role};
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("session");
         let mut log = session_log(&path);
         for n in 0..60 {

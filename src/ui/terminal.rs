@@ -202,7 +202,7 @@ impl Terminal {
     pub(super) fn copy(&self, text: &str, tmux: bool) -> Result<()> {
         show(&format!(
             "\x1b]52;c;{}\x1b\\",
-            crate::base64::standard(text.as_bytes())
+            lh_core::base64::standard(text.as_bytes())
         ))?;
         io::stdout().flush()?;
         if tmux {
@@ -602,12 +602,8 @@ pub(super) mod tests {
 
     #[test]
     fn finished_tool_logs_leave_wrapping_to_the_view() {
-        use crate::{
-            clock::Clock,
-            conversation::{Call as ToolCall, Message, Role, Status, ToolResult},
-            session::Record,
-            turn::Event,
-        };
+        use crate::{clock::Clock, session::Record, turn::Event};
+        use lh_core::conversation::{Call as ToolCall, Message, Role, Status, ToolResult};
         let description = "Check phase-event transport compatibility, tool-output detection, cancellation handling, and existing model test support.";
         for width in [1, 20, 70, 120] {
             let mut state = State::new(Default::default(), Default::default(), Clock::test(None));

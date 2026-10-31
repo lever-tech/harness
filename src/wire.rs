@@ -5,10 +5,12 @@ pub mod chat;
 pub mod responses;
 
 use crate::{
-    conversation::{Message, Replay, Role},
     error::{Error, Result},
     media::Urls,
     sse::{Event, Events},
+};
+use lh_core::{
+    conversation::{Message, Replay, Role},
     usage::{Speed, Usage},
 };
 use serde_json::{Value, json};
@@ -26,7 +28,7 @@ const REPLAY_LIMIT: usize = 2 * 1024 * 1024;
 const ITEM_LIMIT: usize = 64;
 /// Whether a reply's provider state is within both limits.
 fn bounded(items: &[Value]) -> bool {
-    items.len() <= ITEM_LIMIT && crate::json::encode(&items, REPLAY_LIMIT).is_ok()
+    items.len() <= ITEM_LIMIT && lh_core::json::encode(&items, REPLAY_LIMIT).is_ok()
 }
 /// Append provider text within `limit` bytes.
 fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
@@ -38,7 +40,7 @@ fn append(out: &mut String, text: &str, limit: usize) -> Result<()> {
 }
 /// The item index a stream event names under `key`, within the item limit.
 fn index(value: &Value, key: &str) -> Result<usize> {
-    crate::json::field(value, key)?
+    lh_core::json::field(value, key)?
         .as_u64()
         .filter(|&i| i < ITEM_LIMIT as u64)
         .map(|i| i as usize)
@@ -47,7 +49,7 @@ fn index(value: &Value, key: &str) -> Result<usize> {
 /// A reply with its provider state, and the readable reasoning in it.
 fn sealed(mut message: Message, replay: Replay) -> Result<Message> {
     message.reasoning = summary(&replay).filter(|text| !text.is_empty());
-    let long = |text: &String| text.len() > crate::conversation::TEXT_LIMIT;
+    let long = |text: &String| text.len() > lh_core::conversation::TEXT_LIMIT;
     if message.reasoning.as_ref().is_some_and(long) {
         return Err(Error::new("ResponseLimit"));
     }
@@ -374,9 +376,9 @@ pub fn feed<D: Decode>(decoder: &mut D, input: &[u8], width: usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::{Call, CallKind, Function, Status, ToolResult};
     use crate::error::Error;
-    use crate::test_support::{Pieces, Rng, fuzz};
+    use lh_core::conversation::{Call, CallKind, Function, Status, ToolResult};
+    use lh_testkit::{Pieces, Rng, fuzz};
     use std::io::BufReader;
 
     #[test]
@@ -1079,7 +1081,7 @@ mod tests {
     }
     #[test]
     fn a_reply_goes_back_as_it_came_while_its_reasoning_says_the_same() {
-        fuzz(300, |rng| {
+        fuzz!(300, |rng| {
             let reply = reply(rng);
             let reasoning = reply.reasoning.concat();
             for wire in [
@@ -1180,7 +1182,7 @@ mod tests {
     }
     #[test]
     fn tool_history_with_viewed_media_projects_across_all_wires() {
-        fuzz(50, |rng| {
+        fuzz!(50, |rng| {
             let mut reply = reply(rng);
             if reply.calls.is_empty() {
                 reply
@@ -1367,7 +1369,7 @@ mod tests {
 
     #[test]
     fn random_chat_replies_decode_whole_from_any_pieces() {
-        fuzz(500, |rng| {
+        fuzz!(500, |rng| {
             let reply = reply(rng);
             let stream = chat(rng, &reply);
             check::<chat::Decoder>(rng, &reply, &stream);
@@ -1375,7 +1377,7 @@ mod tests {
     }
     #[test]
     fn random_responses_replies_decode_whole_from_any_pieces() {
-        fuzz(500, |rng| {
+        fuzz!(500, |rng| {
             let reply = reply(rng);
             let stream = responses(rng, &reply);
             check::<responses::Decoder>(rng, &reply, &stream);
@@ -1383,7 +1385,7 @@ mod tests {
     }
     #[test]
     fn random_anthropic_replies_decode_whole_from_any_pieces() {
-        fuzz(500, |rng| {
+        fuzz!(500, |rng| {
             let reply = reply(rng);
             let stream = anthropic(rng, &reply);
             check::<anthropic::Decoder>(rng, &reply, &stream);

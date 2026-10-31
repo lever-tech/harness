@@ -1,4 +1,10 @@
-#![allow(dead_code)]
+//! Test support for every lh crate: temporary roots, a loopback provider,
+//! the streams each wire sends, the `lh` binary on a test clock, a fake MCP
+//! server, and seeded cases that print the command replaying a failure.
+//! It depends on no lh crate, so a crate's unit tests can use it without
+//! a second copy of the crate under test.
+#![cfg(unix)]
+#![deny(unreachable_pub, clippy::pub_use)]
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -171,17 +177,15 @@ pub fn accept(listener: &TcpListener) -> TcpStream {
     stream
 }
 /// Whether `done` came true within the hang bound. Every wait of a test is
-/// this one, on the thing itself: between looks it rests in the system
-/// clock's sleep, the one place real time passes, and never waits for time
-/// as such.
+/// this one, on the thing itself: between looks it rests 5 ms, the one place
+/// a test lets real time pass, and it never waits for time as such.
 pub fn until(mut done: impl FnMut() -> bool) -> bool {
-    let (clock, flag) = (lh::clock::Clock::default(), lh::cancel::Flag::new(false));
     let deadline = Instant::now() + HANG;
     while !done() {
         if Instant::now() >= deadline {
             return false;
         }
-        let _ = clock.sleep(&flag, Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     true
 }
@@ -239,26 +243,6 @@ pub fn read_request(stream: &mut impl Read) -> Captured {
     stream.read_exact(&mut body).unwrap();
     Captured { head, body }
 }
-/// A synthetic TLS server using a fixture chain and the public test key.
-/// The caller must explicitly trust that chain; no system trust is changed.
-pub fn tls_acceptor(certificate: &str) -> Arc<rustls::ServerConfig> {
-    use rustls::pki_types::pem::PemObject;
-    let fixtures = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/http/testdata"));
-    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
-    let certs = rustls::pki_types::CertificateDer::pem_file_iter(fixtures.join(certificate))
-        .unwrap()
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
-    Arc::new(tls)
-}
-
 pub fn response(body: &str) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
 }
@@ -276,17 +260,10 @@ pub fn runtime_socket(root: &Path) -> Option<PathBuf> {
         })
 }
 /// The `lh` binary run in `dir`, with `HOME` and the XDG directories in it,
-/// on the test clock that [`advance`] moves. `LH_BIN` names another build to
-/// test, such as the release one.
-// Unit tests share this module but have no binary.
-#[allow(clippy::option_env_unwrap)]
-pub fn lh(dir: &Path) -> Command {
-    let binary = match std::env::var_os("LH_BIN") {
-        Some(binary) => binary,
-        None => option_env!("CARGO_BIN_EXE_lh")
-            .expect("an integration test")
-            .into(),
-    };
+/// on the test clock that [`advance`] moves: `built`, the test's own build,
+/// unless `LH_BIN` names another, such as the release one.
+pub fn lh(built: &str, dir: &Path) -> Command {
+    let binary = std::env::var_os("LH_BIN").unwrap_or_else(|| built.into());
     let mut command = Command::new(binary);
     command
         .current_dir(dir)
@@ -315,8 +292,8 @@ pub fn advance(dir: &Path, by: Duration) {
     fs::write(&next, (moved + by.as_millis() as u64).to_string()).unwrap();
     fs::rename(next, file).unwrap();
 }
-pub fn write(path: &Path, value: impl serde::Serialize) {
-    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+pub fn write(path: &Path, value: impl std::borrow::Borrow<Value>) {
+    fs::write(path, serde_json::to_vec(value.borrow()).unwrap()).unwrap();
 }
 /// The JSON lines of a file.
 pub fn records(path: &Path) -> Vec<Value> {
@@ -488,6 +465,8 @@ impl Rng {
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
+    /// The next number: never ends, so it is no `Iterator`.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -599,56 +578,90 @@ fn seeds(runs: u64) -> Vec<u64> {
         (None, None) => (0..runs).collect(),
     }
 }
-/// The name a replay line quotes: the test, whichever thread runs the case.
-fn case_name() -> String {
-    thread::current().name().unwrap_or("").to_owned()
+/// The test target a seeded case runs in, for the line that replays it:
+/// [`fuzz!`] and [`fuzz_parallel!`] fill it in where they are called.
+pub struct Caller {
+    pub package: &'static str,
+    pub krate: &'static str,
 }
-/// The whole command that runs the failing case again: its package, its test
-/// target, and the test's exact name.
-fn replay(seed: u64, name: &str) {
-    let target = match env!("CARGO_CRATE_NAME") {
-        "lh" => "--lib".to_owned(),
-        test => format!("--test {test}"),
+impl Caller {
+    /// Prints the whole command that runs the failing case again: its
+    /// package, its test target, and the test's exact name, whichever thread
+    /// runs the case.
+    fn replay(&self, seed: u64, name: &str) {
+        let target = match self.krate == self.package.replace('-', "_") {
+            true => "--lib".to_owned(),
+            false => format!("--test {}", self.krate),
+        };
+        let package = self.package;
+        eprintln!("replay: LH_SEED={seed} cargo test -p {package} {target} -- --exact {name}");
+    }
+}
+/// Runs a seeded case once per seed, in this thread: seeds `0..runs` by
+/// default, so every run tries the same cases. `LH_SEED=n` replays one seed;
+/// `LH_RUNS=n` tries `n` times `runs` new ones. A failing case prints the
+/// command that replays it.
+#[macro_export]
+macro_rules! fuzz {
+    ($runs:expr, $case:expr $(,)?) => {
+        $crate::fuzz_in(
+            $crate::Caller {
+                package: env!("CARGO_PKG_NAME"),
+                krate: env!("CARGO_CRATE_NAME"),
+            },
+            $runs,
+            $case,
+        )
     };
-    let package = env!("CARGO_PKG_NAME");
-    eprintln!("replay: LH_SEED={seed} cargo test -p {package} {target} -- --exact {name}");
 }
-/// Runs `case` once per seed, in this thread: seeds `0..runs` by default, so
-/// every run tries the same cases. `LH_SEED=n` replays one seed; `LH_RUNS=n`
-/// tries `n` times `runs` new ones. A failing case names its seed.
-pub fn fuzz(runs: u64, case: impl Fn(&mut Rng)) {
-    let name = case_name();
+/// [`fuzz!`], with the seeds spread over separate threads. Only for a case
+/// that shares nothing with the others: each owns its directory, its peer
+/// and its clock. A failure is reported once, with the seed that replays it,
+/// after the cases already running finish.
+#[macro_export]
+macro_rules! fuzz_parallel {
+    ($runs:expr, $case:expr $(,)?) => {
+        $crate::fuzz_parallel_in(
+            $crate::Caller {
+                package: env!("CARGO_PKG_NAME"),
+                krate: env!("CARGO_CRATE_NAME"),
+            },
+            $runs,
+            $case,
+        )
+    };
+}
+/// [`fuzz!`] for `caller`.
+pub fn fuzz_in(caller: Caller, runs: u64, case: impl Fn(&mut Rng)) {
+    let name = thread::current().name().unwrap_or("").to_owned();
     for seed in seeds(runs) {
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(&mut Rng::new(seed))));
         if let Err(panic) = result {
-            replay(seed, &name);
+            caller.replay(seed, &name);
             std::panic::resume_unwind(panic);
         }
     }
 }
-/// [`fuzz`], with the seeds spread over separate threads. Only for a case that
-/// shares nothing with the others: each owns its directory, its peer and its
-/// clock. A failure is reported once, with the seed that replays it, after the
-/// cases already running finish.
-pub fn fuzz_parallel(runs: u64, case: impl Fn(&mut Rng) + Sync) {
+/// [`fuzz_parallel!`] for `caller`.
+pub fn fuzz_parallel_in(caller: Caller, runs: u64, case: impl Fn(&mut Rng) + Sync) {
     let seeds = seeds(runs);
     // The runner is already busy with other tests, and every case starts real
     // processes, so leave threads for them.
     let most = thread::available_parallelism().map_or(1, |count| count.get());
     let workers = seeds.len().min(most).min(8);
-    let name = case_name();
+    let name = thread::current().name().unwrap_or("").to_owned();
     let failed = Mutex::new(None);
     thread::scope(|scope| {
         for worker in 0..workers {
-            let (case, seeds, name, failed) = (&case, &seeds, &name, &failed);
+            let (case, seeds, name, failed, caller) = (&case, &seeds, &name, &failed, &caller);
             scope.spawn(move || {
                 for seed in seeds.iter().skip(worker).step_by(workers) {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         case(&mut Rng::new(*seed))
                     }));
                     if let Err(panic) = result {
-                        replay(*seed, name);
+                        caller.replay(*seed, name);
                         failed.lock().unwrap().get_or_insert(panic);
                     }
                 }
@@ -878,8 +891,13 @@ pub fn mcp_server() {
                         continue;
                     }
                     "stubborn" => {
+                        // `signal(2)` from the C library std links; `SIGTERM`
+                        // is 15 and `SIG_IGN` is 1 on Linux and macOS alike.
+                        unsafe extern "C" {
+                            fn signal(signal: i32, handler: usize) -> usize;
+                        }
                         // SAFETY: ignoring a signal changes no memory.
-                        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+                        unsafe { signal(15, 1) };
                         stubborn = true;
                         text("stubborn".into())
                     }

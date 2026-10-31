@@ -1,10 +1,8 @@
 //! Reading sessions without taking them: the first record, the newest
 //! settings, and the newest sessions for the picker.
 use super::{HEADER_LIMIT, HISTORY_LIMIT, Header, LOG, Record, Settings, parse_header, reader};
-use crate::{
-    error::{Error, Result},
-    json,
-};
+use crate::error::{Error, Result};
+use lh_core::json;
 use std::{
     fs::File,
     io::{BufReader, Read},
@@ -241,7 +239,7 @@ mod tests {
     #[test]
     fn only_a_new_complete_done_marks_a_session_unseen() {
         use std::io::Write;
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path();
         let log = path.join(LOG);
         crate::file::create_file(&log, b"{}\n").unwrap();
@@ -286,7 +284,7 @@ mod tests {
 
     #[test]
     fn settings_are_found_wherever_a_read_cuts_them() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("log");
         let record = Record::Settings(Settings {
             name: None,

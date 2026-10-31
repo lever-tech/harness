@@ -98,6 +98,7 @@ dependencies = [
  "httparse",
  "lh-core",
  "lh-fields",
+ "lh-testkit",
  "libc",
  "regex-lite",
  "ring",
@@ -114,6 +115,7 @@ dependencies = [
 name = "lh-core"
 version = "0.0.0"
 dependencies = [
+ "lh-testkit",
  "serde",
  "serde_json",
  "unicode-width",
@@ -126,6 +128,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "lh-testkit"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

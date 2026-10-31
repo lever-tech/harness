@@ -6,9 +6,11 @@ use crate::{
     NAME,
     cancel::{self, Flag},
     clock::Clock,
-    conversation::{OUTPUT_LIMIT, tool_named},
     executor,
     file::{self, Directory, Open},
+};
+use lh_core::{
+    conversation::{OUTPUT_LIMIT, tool_named},
     text,
 };
 use serde_json::{Map, Value, json};
@@ -695,7 +697,7 @@ pub fn describe(tool: &Tool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TempDir, joined, mcp_command, mcp_server, tempdir, until};
+    use lh_testkit::{TempDir, joined, mcp_command, mcp_server, tempdir, until};
     use std::{
         fs,
         io::Cursor,

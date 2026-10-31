@@ -125,7 +125,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     #[test]
     fn navigation_and_cli_arguments_share_path_and_nested_id_rules() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let child = tmp.path().join("parent/agents/review");
         std::fs::create_dir_all(&child).unwrap();
         assert_eq!(locate(tmp.path(), "parent/review").unwrap(), child);
@@ -202,7 +202,7 @@ mod tests {
     }
     #[test]
     fn ids_are_found_exact_then_folded() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let old = "a0cov4qv772CJn9K6RvxzA_ZATnaVtF-trHaYsTU_dY";
         for dir in [
             "k7m2x9qd/agents/Review/agents/Deep",
@@ -249,7 +249,7 @@ mod tests {
     fn runtime_and_offline_auditor_share_lookup_cases() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/session-lookup.json")).unwrap();
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         for directory in fixture["directories"].as_array().unwrap() {
             std::fs::create_dir_all(tmp.path().join(directory.as_str().unwrap())).unwrap();
         }
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_link_is_never_followed_inside_an_id() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let (sessions, elsewhere) = (tmp.path().join("sessions"), tmp.path().join("elsewhere"));
         std::fs::create_dir_all(elsewhere.join("child")).unwrap();
         std::fs::create_dir_all(sessions.join("k7m2x9qd")).unwrap();

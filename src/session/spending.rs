@@ -3,12 +3,10 @@
 use super::{HISTORY_LIMIT, Record, Tail};
 use crate::{
     cancel::{self, Flag},
-    conversation,
     error::{Error, Result},
     file::Directory,
-    text,
-    usage::UsageTotal,
 };
+use lh_core::{conversation, text, usage::UsageTotal};
 use std::{
     collections::HashSet,
     fs::{self, File, Metadata},
@@ -407,9 +405,9 @@ mod tests {
     use crate::{
         file,
         session::{Attempt, Frame, Header, LOG, Outcome, Session},
-        usage::Usage,
         wire::Wire,
     };
+    use lh_core::usage::Usage;
     use std::{
         io::Write,
         os::unix::fs::{PermissionsExt, symlink},
@@ -509,7 +507,7 @@ mod tests {
 
     #[test]
     fn live_usage_precedes_done_and_busy_is_the_actual_lock() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = live(&root, 900, Some(90.0), None);
         let path = child(&mut parent, "worker");
@@ -552,7 +550,7 @@ mod tests {
 
     #[test]
     fn nested_totals_count_each_attempt_once_and_keep_estimates_and_missing_rates() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "a");
@@ -593,7 +591,7 @@ mod tests {
 
     #[test]
     fn descendant_warming_is_counted_once_on_initial_and_incremental_reads() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -638,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_failed_attempt_with_output_preserves_partial_usage_semantics() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -663,7 +661,7 @@ mod tests {
 
     #[test]
     fn a_missing_root_and_recorded_children_can_appear_later() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut spending = Spending::new(&root);
         let snapshot = spending.update(&Flag::new(false));
@@ -691,7 +689,7 @@ mod tests {
 
     #[test]
     fn historical_directories_are_walked_once_then_root_records_discover_new_children() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let _old = live(&root.join("agents/old"), 10, Some(0.25), None);
@@ -715,7 +713,7 @@ mod tests {
 
     #[test]
     fn scripted_appends_and_initial_and_later_torn_tails_are_incremental() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -749,7 +747,7 @@ mod tests {
 
     #[test]
     fn missing_and_unreadable_logs_preserve_known_usage_as_a_floor_then_recover() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -774,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_missing_parent_log_does_not_hide_readable_historical_grandchildren() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "missing");
@@ -791,7 +789,7 @@ mod tests {
 
     #[test]
     fn replacement_and_truncation_replace_the_fold_instead_of_adding_it() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -825,7 +823,7 @@ mod tests {
 
     #[test]
     fn same_length_edits_and_a_regrown_checkpoint_gap_force_a_rescan() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -858,7 +856,7 @@ mod tests {
 
     #[test]
     fn an_invalid_tail_batch_cannot_advance_past_unfolded_usage() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");
@@ -889,7 +887,7 @@ mod tests {
 
     #[test]
     fn directory_aliases_and_cycles_never_count_a_log_twice() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = live(&root, 900, Some(90.0), None);
         let mut container = start(&tmp.path().join("container"));
@@ -931,7 +929,7 @@ mod tests {
 
     #[test]
     fn node_depth_and_directory_entry_bounds_are_explicit_and_incomplete() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("wide");
         let mut parent = start(&root);
         for index in 0..NODE_LIMIT {
@@ -972,7 +970,7 @@ mod tests {
 
     #[test]
     fn overlong_logs_are_not_read_and_aggregate_overflow_is_not_complete() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let root = tmp.path().join("root");
         let mut parent = start(&root);
         let path = child(&mut parent, "worker");

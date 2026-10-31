@@ -76,7 +76,7 @@ pub fn json(out: &mut dyn Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn text(out: &mut dyn Write, text: &str) -> Result<()> {
-    out.write_all(crate::text::escape(text, &['\n', '\t']).as_bytes())?;
+    out.write_all(lh_core::text::escape(text, &['\n', '\t']).as_bytes())?;
     out.flush()?;
     Ok(())
 }

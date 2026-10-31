@@ -1,7 +1,6 @@
 //! Scripted roots are another real view of the same authority as a terminal.
 //! Nested under tui.rs solely to reuse its PTY and gated offline provider.
 use super::{Pty, chat, configure, gate, ready, rules, shared};
-use crate::support;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -23,7 +22,7 @@ struct Script {
 impl Script {
     fn start(root: &Path, session: &Path, prompt: &str, name: &str, tag: &str) -> Self {
         let stderr = root.join(format!("{tag}.stderr"));
-        let mut child = support::lh(root)
+        let mut child = crate::lh(root)
             .args(["run", "--json", "--session"])
             .arg(session)
             .args(["--prompt", prompt, "--name", name])
@@ -75,7 +74,7 @@ impl Script {
     }
     fn until_text(&mut self, text: &str, views: &mut [&mut Pty]) {
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 self.drain();
                 for view in views.iter_mut() {
                     view.read();
@@ -90,7 +89,7 @@ impl Script {
     fn wait(&mut self, views: &mut [&mut Pty]) -> ExitStatus {
         let mut status = None;
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 self.drain();
                 for view in views.iter_mut() {
                     view.read();
@@ -122,14 +121,14 @@ impl Drop for Script {
         let _ = self.child.wait();
     }
 }
-fn assert_requests(requests: &[support::Captured], prompt: &str, expected: usize) {
+fn assert_requests(requests: &[lh_testkit::Captured], prompt: &str, expected: usize) {
     assert_eq!(
         requests.len(),
         expected,
         "scripted root duplicated inference or queued rejected work"
     );
     for request in requests {
-        let body = support::body(request);
+        let body = lh_testkit::body(request);
         let users: Vec<_> = body["messages"]
             .as_array()
             .unwrap()
@@ -142,14 +141,14 @@ fn assert_requests(requests: &[support::Captured], prompt: &str, expected: usize
 }
 fn idle(root: &Path) {
     assert!(
-        support::until(|| support::runtime_socket(root).is_none()),
+        lh_testkit::until(|| lh_testkit::runtime_socket(root).is_none()),
         "scripted root retained an idle runtime"
     );
 }
 
 #[test]
 fn a_terminal_cancels_the_actual_scripted_root_and_busy_scripts_never_queue_or_rename() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = shared::Provider::start(vec![chat(None, "must not complete")]);
     configure(tmp.path(), &provider.url());
     let session = tmp.path().join("state/lh/sessions/scripted-root");
@@ -218,7 +217,7 @@ fn a_terminal_cancels_the_actual_scripted_root_and_busy_scripts_never_queue_or_r
     terminal.quit();
     drop(terminal);
     idle(tmp.path());
-    let records = support::records(&log);
+    let records = lh_testkit::records(&log);
     assert_eq!(records.iter().filter(|r| r["type"] == "started").count(), 1);
     let done: Vec<_> = records.iter().filter(|r| r["type"] == "done").collect();
     assert_eq!(done.len(), 1);
@@ -237,7 +236,7 @@ fn a_terminal_cancels_the_actual_scripted_root_and_busy_scripts_never_queue_or_r
 #[test]
 fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view() {
     for (signal, tag) in [(libc::SIGINT, "interrupt"), (libc::SIGTERM, "terminate")] {
-        let tmp = support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let provider = shared::Provider::start(vec![chat(None, "must not complete")]);
         configure(tmp.path(), &provider.url());
         let session = tmp.path().join("state/lh/sessions/scripted-signal");
@@ -259,7 +258,7 @@ fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view()
             .collect();
         assert_eq!(done.len(), 1, "{tag}");
         assert_eq!(done[0]["error"], "Cancelled", "{tag}");
-        let records = support::records(&session.join("conversation.jsonl"));
+        let records = lh_testkit::records(&session.join("conversation.jsonl"));
         assert_eq!(
             records
                 .iter()
@@ -285,12 +284,12 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
         return;
     }
     for loss in ["stdout", "hangup"] {
-        let tmp = support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let command = "exec 3< gate; printf started > scripted-call-started; \
             IFS= read -r token <&3; printf x >> scripted-detached-effect; \
             printf finished > scripted-call-finished";
         let provider = shared::Provider::start(vec![
-            support::response(&support::chat(Some(json!([support::call(
+            lh_testkit::response(&lh_testkit::chat(Some(json!([lh_testkit::call(
                 0,
                 "scripted-detach-call",
                 command
@@ -312,9 +311,9 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             fn drop(&mut self) {
                 if self.dispatched {
                     let _ = self.pipe.write_all(b"cleanup\n");
-                    let _ = support::until(|| {
+                    let _ = lh_testkit::until(|| {
                         self.root.join("scripted-call-finished").is_file()
-                            || support::runtime_socket(&self.root).is_none()
+                            || lh_testkit::runtime_socket(&self.root).is_none()
                     });
                 }
             }
@@ -341,7 +340,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
         release.dispatched = true;
         provider.reply();
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 script.drain();
                 tmp.path().join("scripted-call-started").is_file()
             }),
@@ -362,13 +361,13 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             "work finished before the output-loss barrier: {loss}"
         );
         let log = session.join("conversation.jsonl");
-        let waiting = support::records(&log);
+        let waiting = lh_testkit::records(&log);
         assert!(
             !waiting.iter().any(|record| record["type"] == "done"),
             "view loss cancelled accepted work: {loss}, {status:?}"
         );
         release.pipe.write_all(b"finish\n").unwrap();
-        assert!(support::until(|| tmp
+        assert!(lh_testkit::until(|| tmp
             .path()
             .join("scripted-call-finished")
             .is_file()));
@@ -376,7 +375,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
         provider.arrived(1, &mut []);
         provider.reply();
         assert!(
-            support::until(|| fs::read_to_string(&log).is_ok_and(|text| text
+            lh_testkit::until(|| fs::read_to_string(&log).is_ok_and(|text| text
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .any(|record| record["type"] == "done" && record["outcome"] == "completed"))),
@@ -387,7 +386,7 @@ fn scripted_stdout_loss_or_hangup_detaches_while_accepted_work_finishes_without_
             fs::read(tmp.path().join("scripted-detached-effect")).unwrap(),
             b"x"
         );
-        let records = support::records(&log);
+        let records = lh_testkit::records(&log);
         assert_eq!(
             records
                 .iter()
@@ -414,7 +413,7 @@ fn definite_scripted_preflight_failure_releases_its_own_input_and_runtime_then_c
     if !shared::shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider =
         shared::Provider::start(vec![chat(None, "seeded"), chat(None, "after helper fixed")]);
     configure(tmp.path(), &provider.url());
@@ -429,10 +428,10 @@ fn definite_scripted_preflight_failure_releases_its_own_input_and_runtime_then_c
     let config_path = tmp.path().join("config/lh/config.yaml");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     cfg["profiles"]["fixture"]["api_key_command"] = "exit 7".into();
-    support::write(&config_path, &cfg);
+    lh_testkit::write(&config_path, &cfg);
     for attempt in 0..3 {
-        let output = support::output(
-            support::lh(tmp.path())
+        let output = lh_testkit::output(
+            crate::lh(tmp.path())
                 .args(["run", "--json", "--session"])
                 .arg(&session)
                 .args(["--prompt", "known rejected scripted input"]),
@@ -457,7 +456,7 @@ fn definite_scripted_preflight_failure_releases_its_own_input_and_runtime_then_c
         idle(tmp.path());
     }
     cfg["profiles"]["fixture"]["api_key_command"] = "printf synthetic-key".into();
-    support::write(&config_path, &cfg);
+    lh_testkit::write(&config_path, &cfg);
     let mut retry = Script::start(tmp.path(), &session, "after fix", "seed", "retry");
     provider.arrived(1, &mut []);
     provider.reply();

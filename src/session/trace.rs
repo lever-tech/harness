@@ -1,6 +1,7 @@
 //! Allowlisted local provenance. The record is the portable core's; the host
 //! knows its own build and the config a turn runs with.
-use crate::{config::Config, usage::Cost};
+use crate::config::Config;
+use lh_core::usage::Cost;
 
 pub use lh_core::trace::{Build, Origin, Trace};
 
@@ -35,7 +36,7 @@ mod tests {
     #[test]
     #[ignore = "run mk measure-tracing to measure capture and encoding overhead"]
     fn capture_overhead() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.json");
         std::fs::write(
             &path,
@@ -55,7 +56,7 @@ mod tests {
             let trace = turn(std::hint::black_box(&cfg), cfg.profile.cost, None);
             assert!(trace.valid());
             let record = super::super::Record::Trace(trace);
-            bytes += std::hint::black_box(crate::json::encode(&record, 4095).unwrap()).len() + 1;
+            bytes += std::hint::black_box(lh_core::json::encode(&record, 4095).unwrap()).len() + 1;
         }
         println!(
             "tracing capture+validation+encoding: {:.3} us/turn, {} bytes/turn; {} turns; excludes existing log I/O",

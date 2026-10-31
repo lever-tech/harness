@@ -2,8 +2,9 @@
 //! frame, so nothing depends on what the last frame left where.
 #[cfg(test)]
 use super::line::Line;
-use super::{line::Style, palette::Drawn, width::char_columns};
-use crate::config::Color;
+use super::{line::Style, palette::Drawn};
+use lh_core::color::Color;
+use lh_core::width::char_columns;
 
 /// How one cell is painted. `Color::Default` is the terminal's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

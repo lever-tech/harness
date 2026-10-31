@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    record::{Attempt, Record},
-    test_support::{config, tempdir, write},
-};
+use crate::record::{Attempt, Record};
+use lh_testkit::{config, tempdir, write};
 use serde_json::json;
 use std::{sync::mpsc::SyncSender, time::Duration};
 

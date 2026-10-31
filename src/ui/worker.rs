@@ -13,10 +13,11 @@ use crate::{
     error::{Error, Result},
     file,
     policy::Approval,
-    runtime::{self, Client, Question},
+    runtime::{self, Client},
     session,
     turn::{Event, Task},
 };
+use lh_core::authority::Question;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -507,7 +508,7 @@ impl Files {
                 // The session may not exist yet: an admitted turn creates it.
                 && let Some(dir) = file::missing(file::Directory::open(&self.path))?
                 && let Some(reader) =
-                    session::Reader::open(&dir, &format!("live-{incarnation}-{run}.jsonl"))?
+                    session::Reader::open(&dir, &lh_core::live::file_name(incarnation, run))?
             {
                 self.live = Some(Live { run, reader });
             }
@@ -788,7 +789,7 @@ mod tests {
         state.ask_display(question, now);
         assert!(matches!(
             state.answer(
-                &Input::Key(crate::keys::Key::new(Code::Char('y'))),
+                &Input::Key(lh_core::keys::Key::new(Code::Char('y'))),
                 now + Duration::from_secs(1)
             ),
             super::super::state::Action::Answer { run: 2, id: 1, .. }
@@ -806,10 +807,10 @@ mod tests {
     #[test]
     fn a_delayed_answer_rearms_the_next_question_after_the_authority_call() {
         use super::super::{Ui, state::Action, terminal};
-        use crate::test_support::{self, config, tempdir};
+        use lh_testkit::{self, config, tempdir};
         let tmp = tempdir();
         let path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &path,
             config(serde_json::json!({
                 "endpoint": "http://127.0.0.1:1", "model": "fixture",
@@ -848,7 +849,7 @@ mod tests {
             );
         }
         clock.advance(Duration::from_millis(400));
-        let yes = Input::Key(crate::keys::Key::new(Code::Char('y')));
+        let yes = Input::Key(lh_core::keys::Key::new(Code::Char('y')));
         let action = ui.state.answer(&yes, clock.now());
         assert!(matches!(action, Action::Answer { run: 1, id: 1, .. }));
         let client = Arc::clone(&ui.worker.as_ref().unwrap().client);
@@ -886,9 +887,9 @@ mod tests {
 
     #[test]
     fn an_approval_input_flood_never_implies_cancellation() {
-        let mut input = (0..65).map(|_| Input::Key(crate::keys::Key::new(Code::Char('y'))));
+        let mut input = (0..65).map(|_| Input::Key(lh_core::keys::Key::new(Code::Char('y'))));
         assert!(discard(|| Ok(input.next())).unwrap());
-        let mut input = [Input::Key(crate::keys::Key::new(Code::Esc))].into_iter();
+        let mut input = [Input::Key(lh_core::keys::Key::new(Code::Esc))].into_iter();
         assert!(
             !discard(|| Ok(input.next())).unwrap(),
             "even a buffered Esc belongs to the old display"
@@ -897,7 +898,7 @@ mod tests {
 
     #[test]
     fn a_poll_before_foreground_application_cannot_cancel_or_submit_to_a_successor() {
-        use crate::test_support::{self, HANG, Peer, call, chat, config, response, tempdir};
+        use lh_testkit::{self, HANG, Peer, call, chat, config, response, tempdir};
         let tmp = tempdir();
         let peer = Peer::start(vec![
             response(&chat(Some(serde_json::json!([call(0, "first", "true")])))),
@@ -909,7 +910,7 @@ mod tests {
             )])))),
         ]);
         let path = tmp.path().join("config.json");
-        test_support::write(
+        lh_testkit::write(
             &path,
             config(serde_json::json!({
                 "endpoint": peer.url, "model": "fixture", "policy": {},

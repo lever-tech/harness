@@ -188,7 +188,7 @@ fn run(shared: Arc<Shared>, clock: Clock) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::HANG;
+    use lh_testkit::HANG;
 
     #[test]
     fn capacity_counts_inflight_and_queued_sets_and_refuses_without_touching_owner() {

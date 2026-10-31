@@ -1,6 +1,6 @@
 //! Real loopback CLI entry: the private startup file, not TCP reachability,
 //! grants browser control. No proxy, TLS, or external provider is involved.
-use crate::support::{self, Captured, Peer};
+use lh_testkit::{Captured, Peer};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -26,7 +26,7 @@ impl Local {
     }
     fn start_port(root: &Path, session: &Path, port: u16) -> Self {
         let stderr = root.join("local.stderr");
-        let mut command = support::lh(root);
+        let mut command = crate::lh(root);
         command
             .args([
                 "serve",
@@ -60,7 +60,7 @@ impl Local {
         };
         let mut link = None;
         assert!(
-            support::until(|| {
+            lh_testkit::until(|| {
                 let text = fs::read_to_string(&stderr).unwrap();
                 assert!(
                     local.child.try_wait().unwrap().is_none(),
@@ -163,8 +163,8 @@ impl Local {
         host: &str,
         origin: Option<&str>,
     ) -> (Captured, TcpStream) {
-        let end = Instant::now() + support::HANG;
-        let stream = TcpStream::connect_timeout(&self.address, support::HANG).unwrap();
+        let end = Instant::now() + lh_testkit::HANG;
+        let stream = TcpStream::connect_timeout(&self.address, lh_testkit::HANG).unwrap();
         stream.set_nonblocking(true).unwrap();
         let mut connection = Connection { stream, end };
         let body = body.map_or_else(Vec::new, |body| serde_json::to_vec(&body).unwrap());
@@ -184,7 +184,7 @@ impl Local {
         connection.send(&body);
         // Reuse the fixture's bounded header/content-length reader. SSE has
         // no length: its returned socket can pin the view until explicitly dropped.
-        let response = support::read_request(&mut connection);
+        let response = lh_testkit::read_request(&mut connection);
         (response, connection.stream)
     }
     fn authorized(&self, method: &str, path: &str, body: Option<Value>) -> (Captured, TcpStream) {
@@ -192,7 +192,7 @@ impl Local {
     }
     fn idle(&mut self) {
         assert!(
-            support::until(|| support::runtime_socket(&self.root).is_none()),
+            lh_testkit::until(|| lh_testkit::runtime_socket(&self.root).is_none()),
             "local adapters retained an unused runtime"
         );
         assert!(self.child.try_wait().unwrap().is_none());
@@ -387,7 +387,7 @@ fn unauthorized(local: &Local, page: &str, unchanged: Option<(&Path, &[u8])>) {
             let (response, _) = local.request(method, &target, &fields, None);
             assert_eq!(decoded(response, 401)["error"], "Unauthorized");
             assert!(
-                support::runtime_socket(&local.root).is_none(),
+                lh_testkit::runtime_socket(&local.root).is_none(),
                 "unauthorized {method} {path} attached an authority"
             );
             if let Some((log, bytes)) = unchanged {
@@ -423,13 +423,13 @@ fn unauthorized(local: &Local, page: &str, unchanged: Option<(&Path, &[u8])>) {
 
 #[test]
 fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutation() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::serve(2, |_, stream| {
-        let _ = stream.write_all(&support::response(&support::chat(None)));
+        let _ = stream.write_all(&lh_testkit::response(&lh_testkit::chat(None)));
     });
-    support::write(
+    lh_testkit::write(
         &tmp.path().join("local.json"),
-        support::config(json!({
+        lh_testkit::config(json!({
             "endpoint": peer.url, "model": "local-fixture", "wire": "chat_completions",
             "allow_http": true, "policy": {},
         })),
@@ -481,7 +481,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
         .join(id)
         .join("conversation.jsonl");
     assert!(
-        support::until(|| fs::read_to_string(&log).is_ok_and(|text| text
+        lh_testkit::until(|| fs::read_to_string(&log).is_ok_and(|text| text
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .any(|record| record["type"] == "done"))),
@@ -489,7 +489,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
     );
     drop(stream);
     local.idle();
-    let records = support::records(&log);
+    let records = lh_testkit::records(&log);
     assert_eq!(records.iter().filter(|r| r["type"] == "started").count(), 1);
     let done: Vec<_> = records.iter().filter(|r| r["type"] == "done").collect();
     assert_eq!(done.len(), 1);
@@ -500,7 +500,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
     unauthorized(&local, fresh, Some((&log, &before)));
     // A listener collision must be diagnosed before --model can append a
     // frame to the completed session. Reuse the held, actual ephemeral port.
-    let rejected = support::output(support::lh(tmp.path()).args([
+    let rejected = lh_testkit::output(crate::lh(tmp.path()).args([
         "serve",
         "--config",
         "local.json",
@@ -535,7 +535,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
     let startup = fs::read(&link).unwrap();
     match std::net::TcpListener::bind(("::1", port)) {
         Ok(squatter) => {
-            let refused = support::output(support::lh(tmp.path()).args([
+            let refused = lh_testkit::output(crate::lh(tmp.path()).args([
                 "serve",
                 "--config",
                 "local.json",
@@ -593,7 +593,7 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
         1,
         "local navigation/authentication duplicated inference"
     );
-    let body = support::body(&requests[0]);
+    let body = lh_testkit::body(&requests[0]);
     let users: Vec<_> = body["messages"]
         .as_array()
         .unwrap()

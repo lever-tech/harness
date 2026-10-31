@@ -74,9 +74,9 @@ byte-identical copy to reattach. Do not delete runtime sockets or locks: a
 live runtime's name must stay bound. Forced termination can leave uncertain
 effects or provider billing; inspect session logs before retrying work. A
 runtime killed rather than exited leaves its socket name behind, which that
-build reclaims when it next starts. `RuntimeIdentity`, or `RuntimeProtocol`
-when the protocol differs, now means the socket named for this build answers
-as another executable, never that an older build is running.
+build reclaims when it next starts. `RuntimeIdentity` means the socket named
+for this build answers as another executable, never that an older build is
+running: each build's socket name and executable hash keep it apart.
 
 Copy the new executable to a new filename in the destination directory, set its
 executable permissions, then rename it over `lh`. Do not overwrite or truncate

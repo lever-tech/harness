@@ -1,7 +1,6 @@
 //! One-shot controls exercise the real CLI and the terminal's shared authority.
 //! Nested under tui.rs only to reuse its PTY and gated offline provider.
 use super::{Pty, chat, configure, ready, session_path, shared};
-use crate::support;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -23,7 +22,7 @@ fn invoke_to(
     views: &mut [&mut Pty],
     stdout: Stdio,
 ) -> Output {
-    let mut child = support::lh(root)
+    let mut child = crate::lh(root)
         .args(args)
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_RUNTIME_DIR", root)
@@ -35,7 +34,7 @@ fn invoke_to(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let exited = support::until(|| {
+    let exited = lh_testkit::until(|| {
         for view in views.iter_mut() {
             view.read();
         }
@@ -50,7 +49,7 @@ fn invoke_to(
 }
 
 fn success(output: Output) -> Value {
-    support::succeeded(&output);
+    lh_testkit::succeeded(&output);
     assert!(output.stderr.is_empty(), "{output:?}");
     assert!(output.stdout.ends_with(b"\n"), "{output:?}");
     assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), 1);
@@ -83,7 +82,7 @@ fn busy_status_is_read_only_and_file_or_stdin_send_survives_its_caller() {
         return;
     }
     for from_stdin in [false, true] {
-        let tmp = support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let provider = shared::Provider::start(vec![
             chat(None, "initial control reply"),
             chat(None, "detached sender input consumed"),
@@ -176,13 +175,13 @@ fn busy_status_is_read_only_and_file_or_stdin_send_survives_its_caller() {
         assert_eq!(later["receipt"]["queued"], true);
 
         // Both senders and the last receiving view leave before work finishes.
-        assert!(support::runtime_socket(tmp.path()).is_some());
+        assert!(lh_testkit::runtime_socket(tmp.path()).is_some());
         terminal.quit();
         provider.reply();
         provider.arrived(2, &mut []);
         provider.reply();
         assert!(
-            support::until(|| support::runtime_socket(tmp.path()).is_none()),
+            lh_testkit::until(|| lh_testkit::runtime_socket(tmp.path()).is_none()),
             "accepted work did not finish and release its runtime"
         );
         if !from_stdin {
@@ -205,7 +204,7 @@ fn busy_status_is_read_only_and_file_or_stdin_send_survives_its_caller() {
             json!({"version":1,"type":"status","busy":null,
                 "seen":idle["seen"],"queued":0,"questions":0,"target":null})
         );
-        let records = support::records(&log);
+        let records = lh_testkit::records(&log);
         let users: Vec<_> = records
             .iter()
             .filter(|record| record["message"]["role"] == "user")
@@ -218,7 +217,7 @@ fn busy_status_is_read_only_and_file_or_stdin_send_survives_its_caller() {
         assert_eq!(done[0]["outcome"], "completed");
         let requests = provider.finish();
         assert_eq!(requests.len(), 3, "sender disconnect duplicated inference");
-        let body = support::body(&requests[2]);
+        let body = lh_testkit::body(&requests[2]);
         let users: Vec<_> = body["messages"]
             .as_array()
             .unwrap()
@@ -235,7 +234,7 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
     if !shared::shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = shared::Provider::start(vec![chat(None, "cancelled work must not complete")]);
     configure(tmp.path(), &provider.url());
     let mut terminal = Pty::start(tmp.path(), &[]);
@@ -283,7 +282,7 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
         json!({"version":1,"type":"cancel","run":observed["busy"],"requested":true})
     );
     provider.expect_closed();
-    assert!(support::until(|| {
+    assert!(lh_testkit::until(|| {
         let snapshot = status(tmp.path(), session.to_str().unwrap(), &mut []);
         if snapshot["busy"].is_null() {
             assert_eq!(snapshot["queued"], 0);
@@ -295,7 +294,7 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
         }
     }));
     assert!(
-        support::runtime_socket(tmp.path()).is_some(),
+        lh_testkit::runtime_socket(tmp.path()).is_some(),
         "orphan was discarded"
     );
 
@@ -308,10 +307,10 @@ fn lost_receipt_output_preserves_one_orphan_for_a_real_receiving_view() {
     // so Ctrl-D (quit only with nothing typed) then exits.
     recovered.send(b"\x03");
     recovered.quit();
-    assert!(support::until(
-        || support::runtime_socket(tmp.path()).is_none()
+    assert!(lh_testkit::until(
+        || lh_testkit::runtime_socket(tmp.path()).is_none()
     ));
-    let records = support::records(&log);
+    let records = lh_testkit::records(&log);
     let users: Vec<_> = records
         .iter()
         .filter(|record| record["message"]["role"] == "user")
@@ -337,7 +336,7 @@ fn stale_targets_refuse_live_successors_and_exact_cancel_spares_a_sibling() {
     if !shared::shell_available() {
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = shared::Provider::start(vec![
         chat(None, "first run completed"),
         chat(None, "cancelled successor must not complete"),
@@ -348,7 +347,7 @@ fn stale_targets_refuse_live_successors_and_exact_cancel_spares_a_sibling() {
     let config_path = tmp.path().join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
     config["profiles"]["fixture"]["endpoint"] = json!(sibling_provider.url());
-    support::write(&sibling_config, config);
+    lh_testkit::write(&sibling_config, config);
 
     let mut terminal = Pty::start(tmp.path(), &[]);
     terminal.until(&ready());
@@ -429,12 +428,12 @@ fn stale_targets_refuse_live_successors_and_exact_cancel_spares_a_sibling() {
     sibling.idle();
     terminal.quit();
     sibling.quit();
-    let records = support::records(&log);
+    let records = lh_testkit::records(&log);
     let done: Vec<_> = records.iter().filter(|r| r["type"] == "done").collect();
     assert_eq!(done.len(), 2);
     assert_eq!(done[0]["outcome"], "completed");
     assert_eq!(done[1]["error"], "Cancelled");
-    let sibling_records = support::records(&sibling_log);
+    let sibling_records = lh_testkit::records(&sibling_log);
     let done: Vec<_> = sibling_records
         .iter()
         .filter(|r| r["type"] == "done")
@@ -448,7 +447,7 @@ fn stale_targets_refuse_live_successors_and_exact_cancel_spares_a_sibling() {
 
 #[test]
 fn status_refuses_unknown_ids_paths_and_empty_directories_without_creating_sessions() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let unknown = tmp.path().join("must-not-exist");
     let empty = tmp.path().join("empty-directory");
@@ -482,7 +481,7 @@ fn status_refuses_unknown_ids_paths_and_empty_directories_without_creating_sessi
 
 #[test]
 fn control_options_and_malformed_tokens_use_the_usual_cli_errors() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let invalid: &[&[&str]] = &[
         &["status"],

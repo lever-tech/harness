@@ -1,4 +1,4 @@
-use crate::support;
+use lh_testkit::{HANG, Peer, events, response, write};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -9,7 +9,6 @@ use std::{
     process::{Child, Stdio},
     time::Duration,
 };
-use support::{HANG, Peer, events, response, write};
 
 pub(super) struct Pty {
     root: std::path::PathBuf,
@@ -83,7 +82,7 @@ impl Pty {
             fs::write(&editor, "printf 'from editor\\n' >> \"$1\"\n").unwrap();
         }
         let before = termios(&master);
-        let mut command = support::lh(root);
+        let mut command = crate::lh(root);
         command
             .args(args)
             .envs(env.iter().copied())
@@ -167,7 +166,7 @@ impl Pty {
     /// a cell at a time, so a phrase it draws is not one run of bytes: an
     /// assertion about what is shown reads `shown` instead.
     pub(super) fn until(&mut self, text: &str) {
-        let found = support::until(|| {
+        let found = lh_testkit::until(|| {
             self.read();
             if let Some(end) = find(&self.output[self.mark..], text) {
                 self.mark += end;
@@ -191,7 +190,7 @@ impl Pty {
     /// turn it follows. The spinner turns and the seconds move, so the row
     /// that carries the word is what a test names.
     pub(super) fn until_running(&mut self) {
-        let running = support::until(|| {
+        let running = lh_testkit::until(|| {
             self.read();
             self.screen.text().lines().any(phase)
         });
@@ -205,7 +204,7 @@ impl Pty {
     /// that no turn runs, which a command that changes the session needs,
     /// comes a poll later. With `notify` on, the view says so as it learns.
     pub(super) fn ended(&mut self, turns: usize) {
-        let learned = support::until(|| {
+        let learned = lh_testkit::until(|| {
             self.read();
             self.output.matches(TURN_ENDED).count() >= turns
         });
@@ -216,7 +215,7 @@ impl Pty {
     /// Wait until the whole screen holds no `text`: not that no frame wrote
     /// it, but that no row shows it any more, so a blanked row counts.
     pub(super) fn absent(&mut self, text: &str) {
-        let gone = support::until(|| {
+        let gone = lh_testkit::until(|| {
             self.read();
             !self.screen.text().contains(text)
         });
@@ -227,7 +226,7 @@ impl Pty {
     /// call waiting for its result. A child's own row keeps its spinner, and
     /// a picker's flag says a session runs, without either.
     pub(super) fn idle(&mut self) {
-        let idle = support::until(|| {
+        let idle = lh_testkit::until(|| {
             self.read();
             let frame = self.output.rsplit("\x1b(B").next().unwrap_or("");
             frame.contains("\x1b[?25h") && !self.screen.text().lines().any(running)
@@ -287,7 +286,7 @@ impl Pty {
     /// a failure before raw mode never changed it.
     fn wait_code(&mut self) -> i32 {
         let mut status = None;
-        let exited = support::until(|| {
+        let exited = lh_testkit::until(|| {
             self.read();
             status = self.child.try_wait().unwrap();
             status.is_some()
@@ -529,7 +528,7 @@ impl Drop for Pty {
         }
         let _ = self.child.kill();
         // A process exits only once its terminal output is read.
-        support::until(|| {
+        lh_testkit::until(|| {
             self.read();
             !matches!(self.child.try_wait(), Ok(None))
         });
@@ -565,7 +564,7 @@ fn configure(root: &Path, endpoint: &str) {
     fs::create_dir_all(&dir).unwrap();
     write(
         &dir.join("config.yaml"),
-        support::config(
+        lh_testkit::config(
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,
                    // Commands run through the POSIX shell, as in agent.rs:
                    // only a test that says so needs bash.
@@ -642,7 +641,7 @@ fn session_path(root: &Path) -> std::path::PathBuf {
         .path()
 }
 fn log(path: &Path) -> Vec<Value> {
-    support::records(&path.join("conversation.jsonl"))
+    lh_testkit::records(&path.join("conversation.jsonl"))
 }
 /// Each tool result's status and skip reason.
 fn statuses(records: &[Value]) -> Vec<(Option<&str>, Option<&str>)> {
@@ -716,7 +715,7 @@ fn ready() -> String {
 
 #[test]
 fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![
         batch(&[
             ("one", "mkdir once"),
@@ -742,7 +741,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     assert!(!log(&path).iter().any(|v| v["type"] == "policy"));
     // A key counts once the question has stood a moment; the unit tests show
     // that typing and pastes before then do not.
-    support::advance(tmp.path(), Duration::from_secs(1));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"y");
     // Queued calls already show `$ mkdir once` beside the first question.
     // Only a new notification distinguishes the second identical approval
@@ -759,11 +758,11 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
         log(&path).iter().filter(|v| v["type"] == "policy").count(),
         1
     );
-    support::advance(tmp.path(), Duration::from_secs(1));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"n");
     tui.until("$ mkdir once  not run: the user declined");
     tui.until("? touch never");
-    support::advance(tmp.path(), Duration::from_secs(1));
+    lh_testkit::advance(tmp.path(), Duration::from_secs(1));
     tui.send(b"n");
     tui.until("approval completed");
     tui.idle();
@@ -803,7 +802,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
 #[test]
 fn explicit_cancel_closes_approval_batch_but_view_loss_requires_reattach_and_cancel() {
     for action in ["ctrl-c", "esc", "exit", "terminate", "hangup"] {
-        let tmp = support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let peer = Peer::start(vec![batch(&[
             ("one", "touch never"),
             ("two", "touch later"),
@@ -886,7 +885,7 @@ fn explicit_cancel_closes_approval_batch_but_view_loss_requires_reattach_and_can
 
 #[test]
 fn a_click_acts_on_the_row_it_lands_on() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[]);
     tui.until("session parser \u{b7} ");
@@ -905,7 +904,7 @@ fn a_click_acts_on_the_row_it_lands_on() {
 
 #[test]
 fn a_drag_over_the_text_a_click_cannot_act_on_copies_it() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[]);
     tui.until("session parser \u{b7} ");
@@ -927,7 +926,7 @@ fn a_drag_over_the_text_a_click_cannot_act_on_copies_it() {
 
 #[test]
 fn reply_text_arrives_while_the_turn_runs_not_after_it() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     // The provider stops after its first delta until the test has seen it on
     // the screen: a reply that only arrives whole never shows the first half
     // with the turn still running.
@@ -976,7 +975,7 @@ fn reply_text_arrives_while_the_turn_runs_not_after_it() {
 
 #[test]
 fn a_prompt_given_at_start_is_sent_as_if_typed() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "answered at once")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     fs::write(tmp.path().join("task.md"), "the task\nin two lines").unwrap();
@@ -995,7 +994,7 @@ fn a_prompt_given_at_start_is_sent_as_if_typed() {
 
 #[test]
 fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let command = "sh -c 'for w in top b c d; do echo $w-row; done'";
     let peer = Peer::start(vec![
         chat(Some(command), "Checking."),
@@ -1077,7 +1076,7 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
 
 #[test]
 fn a_block_of_calls_folds_into_one_row_a_click_opens() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![
         chat(Some("printf one"), "Running it."),
         chat(None, "all done"),
@@ -1125,7 +1124,7 @@ fn a_turn_goes_on_while_the_editor_has_the_terminal() {
         eprintln!("skipping editor concurrency fixture: /bin/sh is missing");
         return;
     }
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let many: Vec<_> = (0..12).map(|n| (format!("c{n}"), "true")).collect();
     let many: Vec<_> = many.iter().map(|(id, c)| (id.as_str(), *c)).collect();
     // A newline releases a known running command; no EOF or pending-row
@@ -1171,7 +1170,7 @@ printf waited > "$1"
     );
     tui.send(b"first\r");
     assert!(
-        support::until(|| {
+        lh_testkit::until(|| {
             tui.read();
             tmp.path().join("tool-entered").is_file()
         }),
@@ -1180,7 +1179,7 @@ printf waited > "$1"
     let session = session_path(tmp.path());
     tui.send(b"\x07");
     assert!(
-        support::until(|| {
+        lh_testkit::until(|| {
             tui.read();
             tmp.path().join("editor-entered").is_file()
         }),
@@ -1190,7 +1189,7 @@ printf waited > "$1"
     // the view's bounded display channel. Only the durable final reply is
     // the completion barrier, not an elapsed-time sleep or recursive grep.
     assert!(
-        support::until(|| {
+        lh_testkit::until(|| {
             tui.read();
             fs::read_to_string(session.join("conversation.jsonl"))
                 .is_ok_and(|log| log.contains("final words"))
@@ -1220,7 +1219,7 @@ fn script(path: &Path, body: &str) {
 #[test]
 fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
     const KEY: &str = "sk-fixture-synthetic-snippet";
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "seen")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let snips = tmp.path().join("snips");
@@ -1265,7 +1264,7 @@ fn an_executable_snippet_inserts_what_it_prints_and_ctrl_c_stops_it() {
 
 #[test]
 fn ctrl_g_edits_the_whole_conversation() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![
         chat(None, "alpha reply"),
         chat(None, "beta reply"),
@@ -1335,7 +1334,7 @@ fn ctrl_g_edits_the_whole_conversation() {
 
 #[test]
 fn a_chat_with_no_messages_opens_in_the_editor_with_its_system_message() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "first reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let shown = tmp.path().join("shown");
@@ -1390,7 +1389,7 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     let command = "exec 3< gate; printf started > call-started; \
         IFS= read -r token <&3; printf live > call-live; \
         IFS= read -r token <&3; printf finished > call-finished";
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let provider = shared::Provider::start(vec![
         batch(&[("one", command)]),
         chat(None, "renamed work finished after quitting"),
@@ -1409,7 +1408,7 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
                 let _ = self.pipe.write_all(b"cleanup\ncleanup\n");
                 // Keep the writer alive until a dispatched shell can open its
                 // reader and consume both tokens, including on an early panic.
-                let _ = support::until(|| self.root.join("call-finished").is_file());
+                let _ = lh_testkit::until(|| self.root.join("call-finished").is_file());
             }
         }
     }
@@ -1429,7 +1428,10 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     provider.arrived(0, &mut [&mut tui]);
     release.dispatched = true;
     provider.reply();
-    assert!(support::until(|| tmp.path().join("call-started").is_file()));
+    assert!(lh_testkit::until(|| tmp
+        .path()
+        .join("call-started")
+        .is_file()));
     let session = session_path(tmp.path());
     tui.send(b"/name during\r");
     tui.until(&format!("\x1b]2;{NAME} · during\x07"));
@@ -1438,13 +1440,13 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     // A positive handshake after the only view exited proves the shell still
     // runs; absence of a Done record alone would not establish liveness.
     release.pipe.write_all(b"probe\n").unwrap();
-    assert!(support::until(|| tmp.path().join("call-live").is_file()));
+    assert!(lh_testkit::until(|| tmp.path().join("call-live").is_file()));
     assert!(!tmp.path().join("call-finished").exists());
     let active = log(&session);
     assert_eq!(active.iter().filter(|r| r["type"] == "started").count(), 1);
     assert!(!active.iter().any(|r| r["type"] == "done"));
     release.pipe.write_all(b"finish\n").unwrap();
-    assert!(support::until(|| tmp
+    assert!(lh_testkit::until(|| tmp
         .path()
         .join("call-finished")
         .is_file()));
@@ -1452,7 +1454,7 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
     provider.arrived(1, &mut []);
     provider.reply();
     assert!(
-        support::until(|| {
+        lh_testkit::until(|| {
             let text = fs::read_to_string(session.join("conversation.jsonl")).unwrap();
             let records: Vec<Value> = text
                 .lines()
@@ -1495,7 +1497,7 @@ fn a_name_given_while_a_call_runs_survives_quitting_then() {
 /// dropped are not left on the screen (native scrollback stays).
 #[test]
 fn rewind_repaints_the_visible_transcript_without_the_dropped_prompt() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "first reply"), chat(None, "second reply")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -1519,13 +1521,13 @@ fn rewind_repaints_the_visible_transcript_without_the_dropped_prompt() {
 /// NO_COLOR turns every color the terminal's own: no row sets one.
 #[test]
 fn no_color_leaves_every_row_in_the_terminal_colors() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(tmp.path(), &["--name", "parser"], &[("NO_COLOR", "1")]);
     tui.until(&ready());
     // The banner opens the transcript, so its row can follow the ready rows.
     assert!(
-        support::until(|| tui.shown().contains("parser")),
+        lh_testkit::until(|| tui.shown().contains("parser")),
         "the banner shows the name: {:?}",
         tui.shown()
     );
@@ -1540,7 +1542,7 @@ fn no_color_leaves_every_row_in_the_terminal_colors() {
 /// The default background still gives the session name an accent badge.
 #[test]
 fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let path = tmp.path().join("config/lh/config.yaml");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1563,7 +1565,7 @@ fn the_name_has_an_accent_badge_with_the_terminal_default_background() {
 /// the message's background to the screen's last column.
 #[test]
 fn a_prompt_fills_the_row_to_the_screen_edge() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "done")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -1596,7 +1598,7 @@ fn a_prompt_fills_the_row_to_the_screen_edge() {
 /// so it is not filled.
 #[test]
 fn the_blank_row_between_a_prompt_and_its_reply_is_not_filled() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "done")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -1626,7 +1628,7 @@ fn the_blank_row_between_a_prompt_and_its_reply_is_not_filled() {
 /// aligned, and the row that spells the alignment is consumed.
 #[test]
 fn a_table_reaches_the_screen_aligned() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(
         None,
         "before\n\n| a | bbbb |\n|---|:---:|\n| cc | d |\n\nafter",
@@ -1657,7 +1659,7 @@ fn a_table_reaches_the_screen_aligned() {
 /// The row that opens a session, the window title, and the name's badge.
 #[test]
 fn the_banner_the_title_and_the_badge_show_the_session() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     // Nothing is sent, so no request reaches this endpoint.
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::with_env(
@@ -1720,7 +1722,7 @@ fn the_banner_the_title_and_the_badge_show_the_session() {
 /// transcript holds: a short one leaves blank rows above them.
 #[test]
 fn the_input_sits_on_the_last_rows_of_the_screen() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![chat(None, "an answer")]);
     configure(tmp.path(), &format!("{}/model", peer.url));
     let mut tui = Pty::start(tmp.path(), &[]);
@@ -1761,7 +1763,7 @@ fn the_input_sits_on_the_last_rows_of_the_screen() {
 /// render, and a running turn repaints forty times a second, so it blinks.
 #[test]
 fn a_frame_never_hides_the_cursor_the_input_shows() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     configure(tmp.path(), "http://127.0.0.1:1/model");
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
@@ -1791,7 +1793,7 @@ fn a_frame_never_hides_the_cursor_the_input_shows() {
 /// returns to the newest row, and the old row leaves the screen with it.
 #[test]
 fn paging_up_shows_older_rows_and_keeps_the_input_live() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let replies = (0..3)
         .map(|n| chat(None, &format!("reply {n}\n\none\n\ntwo\n\nthree")))
         .collect();
@@ -1857,7 +1859,7 @@ fn launcher(dir: &Path, name: &str, tag: &str) -> String {
 /// it, and a `/profile` writes that profile's launcher to the record instead.
 #[test]
 fn environment_edits_the_launcher_this_sessions_commands_run_through() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let peer = Peer::start(vec![
         chat(None, "first reply"),
         batch(&[("one", "printf done")]),
@@ -1925,7 +1927,7 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     );
     // The record holds the launcher in effect, as it does after any change.
     assert!(
-        support::until(|| settings(&session)["environment"] == json!([edited, "-c"])),
+        lh_testkit::until(|| settings(&session)["environment"] == json!([edited, "-c"])),
         "{:?}",
         log(&session)
     );
@@ -1938,7 +1940,7 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     tui.until("profile there");
     tui.idle();
     assert!(
-        support::until(|| settings(&session)["environment"] == json!([there, "-c"])),
+        lh_testkit::until(|| settings(&session)["environment"] == json!([there, "-c"])),
         "the switch records the profile's launcher: {:?}",
         log(&session)
     );
@@ -1957,7 +1959,7 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
 /// edit is the next turn's.
 #[test]
 fn a_running_call_keeps_the_launcher_the_turn_froze() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let go = tmp.path().join("go");
     let hold = format!(
         "sh -c 'until [ -e {} ]; do sleep 0.05; done; printf held'",
@@ -1995,8 +1997,8 @@ fn a_running_call_keeps_the_launcher_the_turn_froze() {
 
 #[test]
 fn failures_before_the_screen_is_taken_leave_the_terminal_alone() {
-    let tmp = support::tempdir();
-    let output = support::lh(tmp.path()).output().unwrap();
+    let tmp = lh_testkit::tempdir();
+    let output = crate::lh(tmp.path()).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("TuiRequiresTerminal"));
     // No config, then an unknown session id: neither touches the network,
@@ -2018,7 +2020,7 @@ fn failures_before_the_screen_is_taken_leave_the_terminal_alone() {
 /// start, unless the config names a default or a flag says otherwise.
 #[test]
 fn the_effort_used_last_returns_on_the_next_start() {
-    let tmp = support::tempdir();
+    let tmp = lh_testkit::tempdir();
     let root = tmp.path();
     let sessions = root.join("state/lh/sessions");
     fs::create_dir(root.join("sub")).unwrap();
@@ -2048,7 +2050,7 @@ fn the_effort_used_last_returns_on_the_next_start() {
             "--prompt",
             "hi",
         ];
-        let mut command = support::lh(root);
+        let mut command = crate::lh(root);
         command.current_dir(root.join("sub")).args(args);
         command.args([
             "--session",
@@ -2058,7 +2060,7 @@ fn the_effort_used_last_returns_on_the_next_start() {
             "--effort",
             effort,
         ]);
-        support::succeeded(&support::output(&mut command));
+        lh_testkit::succeeded(&lh_testkit::output(&mut command));
         session
     };
     run("second", "high");

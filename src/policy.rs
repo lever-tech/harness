@@ -4,10 +4,12 @@
 use crate::{
     cancel::Flag,
     clock::Clock,
-    conversation::{REASON_LIMIT, Status},
     error::{Error, Fact, Result},
     executor::{self, Argv, Streams},
     file::{self, Directory, Open},
+};
+use lh_core::{
+    conversation::{REASON_LIMIT, Status},
     text,
 };
 use regex_lite::{Regex, RegexBuilder};
@@ -355,10 +357,8 @@ pub fn consult(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        cancel::Flag,
-        test_support::{fuzz, tempdir},
-    };
+    use crate::cancel::Flag;
+    use lh_testkit::{fuzz, tempdir};
     /// The policy in `text`, read as a config reads it.
     fn policy(text: &str) -> Result<Policy> {
         crate::yaml::document(text.as_bytes())
@@ -521,7 +521,7 @@ mod tests {
     /// none panics. Linear time is regex-lite's own guarantee, not this test's.
     #[test]
     fn regexes_never_panic_on_any_pattern_or_text() {
-        fuzz(300, |rng| {
+        fuzz!(300, |rng| {
             let parts = [
                 "a", ".", "*", "+", "?", "(", ")", "|", "[", "]", "\\", "{2}", "^", "$", "(?s)",
                 "\n",

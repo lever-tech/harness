@@ -1,9 +1,9 @@
 //! Prompts the user sends while a turn runs. The UI writes them; the turn
 //! takes them at its next pause. Bounded, so a turn that never pauses cannot
 //! grow the queue without limit, and what waits still fits a prompt.
-use crate::{
+use crate::error::{Error, Result};
+use lh_core::{
     conversation::PROMPT_LIMIT,
-    error::{Error, Result},
     text::{self, Texts},
 };
 use std::sync::{Mutex, MutexGuard};

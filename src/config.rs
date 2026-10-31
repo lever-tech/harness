@@ -1,27 +1,26 @@
 //! One configuration file: shared settings plus named profiles, over the
 //! default built into lh. Exactly one profile is selected per invocation.
 use crate::{
-    conversation::{PROMPT_LIMIT, server_named, tool_named},
     error::{Error, Fact, PathLabel, Result},
     executor::{Argv, Variables},
     file::{self, absolute, read, resolve},
-    http::Url,
-    json::{self, Int},
-    keys::Bindings,
     media::Kind,
     policy::Policy,
-    text,
-    ui::command::Aliases,
-    usage::Cost,
     wire::{CacheTtl, Effort, Native, Wire},
     yaml,
 };
-use lh_core::warming;
-use lh_fields::Fields;
-use serde::{
-    Deserialize, Serialize,
-    de::{self, Unexpected, Visitor},
+use lh_core::{color::Colors, warming};
+use lh_core::{
+    command::Aliases,
+    conversation::{PROMPT_LIMIT, server_named, tool_named},
+    json::{self, Int},
+    keys::Bindings,
+    text,
+    url::Url,
+    usage::Cost,
 };
+use lh_fields::Fields;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
@@ -46,125 +45,6 @@ pub const RESUME: &str = include_str!("prompts/resume.md");
 pub const SHELL: &str = include_str!("prompts/shell.md");
 pub const MCP: &str = include_str!("prompts/mcp.md");
 pub const AGENT: &str = include_str!("prompts/agent.md");
-
-/// A terminal color: `"default"`, the terminal's own; a palette index 0–255,
-/// which follows the terminal's theme; or `"#rrggbb"`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Color {
-    Default,
-    Index(u8),
-    Rgb(u8, u8, u8),
-}
-impl<'de> Deserialize<'de> for Color {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        decoder.deserialize_any(Color::Default)
-    }
-}
-impl Visitor<'_> for Color {
-    type Value = Self;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("\"default\", a palette index 0..=255, or \"#rrggbb\"")
-    }
-    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self, E> {
-        let index = u8::try_from(n).map_err(|_| E::invalid_value(Unexpected::Unsigned(n), &self));
-        index.map(Self::Index)
-    }
-    fn visit_str<E: de::Error>(self, text: &str) -> std::result::Result<Self, E> {
-        let hex = (text.strip_prefix('#'))
-            .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        match (text, hex) {
-            ("default", _) => Ok(Self::Default),
-            (_, Some(hex)) => {
-                let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
-                Ok(Self::Rgb(byte(0), byte(2), byte(4)))
-            }
-            _ => Err(E::invalid_value(Unexpected::Str(text), &self)),
-        }
-    }
-}
-
-/// The UI's only colors. By default it uses the terminal's own background and
-/// text colors, palette 8 for secondary, and one of the six bright entries of
-/// the reader's own theme for accent.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Colors {
-    pub background: Color,
-    /// Replies, prompts, and commands.
-    pub foreground: Color,
-    /// Everything around them: output, notes, status.
-    pub secondary: Color,
-    /// Markers, and whatever needs attention.
-    pub accent: Accent,
-}
-impl Default for Colors {
-    fn default() -> Self {
-        Self {
-            background: Color::Default,
-            foreground: Color::Default,
-            secondary: Color::Index(8),
-            accent: Accent(ACCENTS.to_vec()),
-        }
-    }
-}
-
-/// The default accent pool: the bright entries of the reader's own theme,
-/// which a theme keeps apart, never the dim ones it may show as grey.
-pub const ACCENTS: [Color; 6] = [
-    Color::Index(9),
-    Color::Index(10),
-    Color::Index(11),
-    Color::Index(12),
-    Color::Index(13),
-    Color::Index(14),
-];
-
-/// A session's accent: one color, or a pool of them, from which the session's
-/// id picks one, so a session wears the same color in every view and every
-/// run, and two sessions side by side read as two.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Accent(Vec<Color>);
-impl Accent {
-    /// The colors a session may pick from, as the file wrote them.
-    pub fn pool(&self) -> &[Color] {
-        &self.0
-    }
-    /// The color `seed` picks: a stable hash of its bytes, so the choice
-    /// outlives the process and the view.
-    pub fn pick(&self, seed: &str) -> Color {
-        // FNV-1a: a hash a pool of a few colors needs, and one that does not
-        // change between builds or runs.
-        let hash = (seed.as_bytes())
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-            });
-        match self.0.len() {
-            0 => Color::Default,
-            len => self.0[(hash % len as u64) as usize],
-        }
-    }
-}
-impl From<Color> for Accent {
-    fn from(color: Color) -> Self {
-        Self(vec![color])
-    }
-}
-impl<'de> Deserialize<'de> for Accent {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        /// A color, or a pool of them.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum OneOrMany {
-            One(Color),
-            Many(Vec<Color>),
-        }
-        Ok(match OneOrMany::deserialize(decoder)? {
-            OneOrMany::One(color) => color.into(),
-            OneOrMany::Many(colors) => Accent(colors),
-        })
-    }
-}
 
 /// One layer of settings as a file writes it: the built-in default, the file,
 /// or one of its profiles. Each field it sets replaces the whole field of the
@@ -284,7 +164,7 @@ pub struct Layer {
     /// environment; off by default.
     pub proxy_env: Option<bool>,
     /// The default time limit for a shell call, in seconds; default 60.
-    pub command_timeout_s: Option<Int<1, { crate::conversation::TIMEOUT_LIMIT }>>,
+    pub command_timeout_s: Option<Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>>,
     /// Each call shows the model's one-sentence description of it; off shows
     /// the command itself and drops the field from the tool schema.
     pub command_descriptions: Option<bool>,
@@ -572,7 +452,7 @@ pub struct File {
     pub allow_http: bool,
     pub proxy_env: bool,
     pub idle_timeout_s: Int<1, 600>,
-    pub command_timeout_s: Int<1, { crate::conversation::TIMEOUT_LIMIT }>,
+    pub command_timeout_s: Int<1, { lh_core::conversation::TIMEOUT_LIMIT }>,
     pub command_descriptions: bool,
     pub notify: bool,
     pub tracing: bool,
@@ -1602,6 +1482,7 @@ pub fn endpoint_url(endpoint: &str) -> Result<Url> {
 mod tests {
     use super::*;
     use crate::policy::{Action, Rules, Verdict};
+    use lh_core::color::Color;
     use serde_json::json;
 
     /// A config from `source` as the loader reads it, holding no include.
@@ -1754,7 +1635,7 @@ mod tests {
 
     #[test]
     fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         std::fs::write(tmp.path().join("a.md"), "one\n").unwrap();
         std::fs::write(tmp.path().join("b.md"), "two").unwrap();
@@ -1803,7 +1684,7 @@ mod tests {
 
     #[test]
     fn rules_are_a_profiles_own_and_never_the_files() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         std::fs::write(tmp.path().join("own.md"), "own\n").unwrap();
         let body = "\x20 a:\n\
@@ -1824,7 +1705,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_uses_the_validated_source_and_all_resolved_prompts_without_reopening_files() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         let prompt = tmp.path().join("prompt.txt");
         std::fs::write(&prompt, "original custom prompt\n").unwrap();
@@ -1898,7 +1779,7 @@ mod tests {
 
     #[test]
     fn show_names_where_each_field_comes_from() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         let mut file = profile(json!({"policy": {"shell": {"ls": "allow"}}, "retry_max": null}));
         file["policy"] = json!({"shell": "deny"});
@@ -1937,7 +1818,7 @@ mod tests {
 
     #[test]
     fn the_default_is_a_config_and_init_writes_it_alone() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("lh/config.yaml");
         assert!(init(&path, false).unwrap());
         let written: Vec<_> = std::fs::read_dir(tmp.path().join("lh")).unwrap().collect();
@@ -1970,7 +1851,7 @@ mod tests {
     #[test]
     fn a_forced_init_that_fails_keeps_the_old_config_and_a_retry_saves_it() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let (dir, path) = (tmp.path().join("lh"), tmp.path().join("lh/config.yaml"));
         init(&path, false).unwrap();
         std::fs::write(&path, "{\"default\": \"mine\"}\n").unwrap();
@@ -2051,7 +1932,7 @@ mod tests {
 
     #[test]
     fn only_a_profile_is_hidden() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         let mut file = profile(json!({"hidden": true}));
         std::fs::write(&path, file.to_string()).unwrap();
@@ -2230,7 +2111,7 @@ mod tests {
 
     #[test]
     fn cache_warming_file_reads_and_show_report_the_global_default_and_overrides() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         for mode in [None, Some(warming::Mode::Off), Some(warming::Mode::Idle)] {
             let mut file = profile(json!({}));
@@ -2430,7 +2311,7 @@ mod tests {
 
     #[test]
     fn warming_config_and_metadata_never_change_generated_frames_or_history() {
-        use crate::conversation::{Message, Role};
+        use lh_core::conversation::{Message, Role};
         let messages = vec![Message::text(Role::User, "unchanged history".into())];
         let before = messages.clone();
         for wire in Wire::ALL {
@@ -2782,7 +2663,7 @@ mod tests {
 
     #[test]
     fn tracing_defaults_off_and_shows_the_winning_layer() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         for (file_value, profile_value, expected, source) in [
             (None, None, false, "default"),
@@ -2821,7 +2702,7 @@ mod tests {
 
     #[test]
     fn tracing_null_inherits_the_file_or_the_builtin_default() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         for file_value in [Value::Null, json!(false), json!(true)] {
             let mut file = profile(json!({"tracing": null}));
@@ -2843,7 +2724,7 @@ mod tests {
 
     #[test]
     fn tracing_rejects_nonboolean_values_in_the_file_and_profiles() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         for value in [
             json!("true"),
@@ -2922,7 +2803,7 @@ profiles:
 
     #[test]
     fn an_included_file_applies_beneath_the_one_that_names_it() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         std::fs::write(
             tmp.path().join("shared.yaml"),
             "retry_max: 7\nidle_timeout_s: 30\n",
@@ -2955,7 +2836,7 @@ profiles:
 
     #[test]
     fn transport_needs_no_profile() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         std::fs::write(
             &path,
@@ -3014,7 +2895,7 @@ profiles:
             failed.report(false).contains("field `environment`"),
             "{failed}"
         );
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         std::fs::write(&path, file.to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
@@ -3042,7 +2923,7 @@ profiles:
             .unwrap_or_default();
         assert!(line.ends_with("// profile"), "{shown}");
         // A field lh no longer reads fails as unknown, naming it.
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         std::fs::write(&path, profile(json!({"shell": "/bin/sh"})).to_string()).unwrap();
         let error = Config::load(&path, None).err().unwrap();
@@ -3069,7 +2950,7 @@ profiles:
     #[test]
     fn the_default_keys_are_the_built_in_table() {
         let keys = builtin().keys.unwrap_or_default();
-        let table: BTreeMap<String, Vec<String>> = crate::keys::DEFAULTS
+        let table: BTreeMap<String, Vec<String>> = lh_core::keys::DEFAULTS
             .iter()
             .map(|(key, actions)| {
                 let actions = actions.iter().map(|name| (*name).to_owned()).collect();
@@ -3117,14 +2998,14 @@ profiles:
         let mut file = profile(json!({}));
         file["keys"] = json!({"ctrl+g": [], "ctrl+e": "editor.open", "esc": ["turn.cancel"]});
         let keys = config(file).unwrap().file.keys;
-        let chain = |key: &str| keys.chain(crate::keys::Key::parse(key).unwrap()).to_vec();
-        let once = |bound| crate::keys::Entry {
+        let chain = |key: &str| keys.chain(lh_core::keys::Key::parse(key).unwrap()).to_vec();
+        let once = |bound| lh_core::keys::Entry {
             bound,
             twice: false,
         };
         assert!(chain("ctrl+g").is_empty());
-        assert_eq!(chain("ctrl+e"), [once(crate::keys::Bound::EditorOpen)]);
-        assert_eq!(chain("esc"), [once(crate::keys::Bound::TurnCancel)]);
+        assert_eq!(chain("ctrl+e"), [once(lh_core::keys::Bound::EditorOpen)]);
+        assert_eq!(chain("esc"), [once(lh_core::keys::Bound::TurnCancel)]);
         assert_eq!(chain("tab").len(), 2, "tab keeps its built-in actions");
     }
 
@@ -3193,7 +3074,7 @@ profiles:
 
     #[test]
     fn a_mistake_names_the_file_and_quotes_its_line() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         let shown = crate::error::home(&path);
         for (body, reason, line) in [
@@ -3225,7 +3106,7 @@ profiles:
 
     #[test]
     fn mcp_servers_are_checked_as_the_file_loads() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         let load = |servers: Value, mcp: Value| {
             let mut file = profile(json!({"mcp": mcp}));
@@ -3367,7 +3248,7 @@ profiles:
 
     #[test]
     fn a_bad_rule_or_missing_file_names_where() {
-        let tmp = crate::test_support::tempdir();
+        let tmp = lh_testkit::tempdir();
         let path = tmp.path().join("config.yaml");
         let shown = crate::error::home(&path);
         let mut file = profile(json!({}));
@@ -3470,7 +3351,7 @@ profiles:
         );
         values.extend((warming::Mode::ALL.iter()).map(|mode| name(json!(mode))));
         values.extend((crate::media::KINDS.iter()).map(|kind| name(json!(kind))));
-        values.extend((crate::keys::NAMES.iter()).map(|(action, _)| (*action).to_owned()));
+        values.extend((lh_core::keys::NAMES.iter()).map(|(action, _)| (*action).to_owned()));
         for value in values {
             let quoted = format!("`{value}`");
             assert!(manual.contains(&quoted), "{quoted} is not in the manual");
