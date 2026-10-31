@@ -43,7 +43,11 @@ export class Guest {
     }
     if (guest.id === 0) throw new Error("lh_new refused the environment");
     guest.out = exports.lh_alloc(4);
-    if (guest.out === 0) throw new Error("lh_alloc refused the frame length");
+    if (guest.out === 0) {
+      // The instance exists: a guest that cannot poll it gives it back.
+      guest.dispose();
+      throw new Error("lh_alloc refused the frame length");
+    }
     return guest;
   }
 

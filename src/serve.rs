@@ -1208,7 +1208,9 @@ fn public_page(request: &http::Request) -> bool {
 }
 /// The colours a page starts from: only RGB crosses, since a palette index
 /// belongs to the terminal that draws it. `NO_COLOR` takes them all away.
-fn page_colors(cfg: &Config) -> Option<crate::ui::Colors> {
+/// The accent is the one the session's id picks, as in the terminal, so
+/// every view of one session wears the same.
+fn page_colors(cfg: &Config, session: &str) -> Option<crate::ui::Colors> {
     if crate::ui::ColorEnv::from_env().plain() {
         return None;
     }
@@ -1217,9 +1219,8 @@ fn page_colors(cfg: &Config) -> Option<crate::ui::Colors> {
         lh_core::color::Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
         _ => None,
     };
-    let seed = cfg.name.clone();
     let colors = crate::ui::Colors {
-        accent: rgb(colors.accent.pick(&seed)),
+        accent: rgb(colors.accent.pick(session)),
         foreground: rgb(colors.foreground),
         secondary: rgb(colors.secondary),
         background: rgb(colors.background),
@@ -1763,6 +1764,9 @@ struct Reading {
     warm_requests: usize,
     /// The last complete status sent, so idle policy changes are news too.
     status: Option<AuthorityEvent>,
+    /// The session's facts as this connection was last told them: a change
+    /// that no snapshot follows, a browser's `/effort` among them, is news.
+    facts: Option<AuthorityEvent>,
 }
 impl Reading {
     fn new(cursor: Cursor) -> Self {
@@ -1784,6 +1788,7 @@ impl Reading {
             warming_usage: lh_core::usage::UsageTotal::default(),
             warm_requests: 0,
             status: None,
+            facts: None,
         }
     }
     /// Add only records beyond the authoritative whole-log checkpoint. The
@@ -1833,6 +1838,7 @@ impl View {
                     .join(" ")
             })
             .unwrap_or_default();
+        let id = session::id(&self.sessions, &self.path);
         AuthorityEvent::Meta {
             facts: crate::ui::MetaFacts {
                 name: self.name.clone(),
@@ -1842,10 +1848,10 @@ impl View {
                 described: self.cfg.file.command_descriptions,
                 cost: self.cfg.profile.cost.is_some(),
                 notify: self.cfg.file.notify,
-                id: session::id(&self.sessions, &self.path),
+                id: id.clone(),
                 environment,
                 auto: self.cfg.auto,
-                colors: page_colors(&self.cfg),
+                colors: page_colors(&self.cfg, &id),
             },
             auto: self.cfg.auto,
         }
@@ -1870,6 +1876,18 @@ impl View {
         reading.account(&pieces);
         let status = self.status(reading);
         let mut out = self.encode(&pieces)?;
+        // `encode` sends the facts right after a snapshot; between snapshots
+        // they go out when they changed.
+        let facts = self.facts();
+        if pieces
+            .iter()
+            .any(|piece| matches!(piece.body, Body::Start { .. }))
+        {
+            reading.facts = Some(facts);
+        } else if reading.facts.is_some() && reading.facts.as_ref() != Some(&facts) {
+            out.push(frame(None, &facts)?);
+            reading.facts = Some(facts);
+        }
         if !out.is_empty() || reading.status.as_ref() != Some(&status) {
             out.push(frame(None, &status)?);
             reading.status = Some(status);
@@ -3282,14 +3300,18 @@ mod tests {
     /// Everything a browser that just opened the stream reads, writing each
     /// batch as a real one does.
     fn catch_up(state: &mut View) -> Vec<Value> {
-        let mut reading = fresh();
+        drain(state, &mut fresh()).iter().flat_map(legacy).collect()
+    }
+    /// The events `reading` reads, as sent, until the server has nothing
+    /// more to say.
+    fn drain(state: &mut View, reading: &mut Reading) -> Vec<Value> {
         let mut out = Vec::new();
         loop {
-            let batch = read(state, &mut reading);
+            let batch = read(state, reading);
             if batch.is_empty() {
                 return out;
             }
-            out.extend(batch.iter().flat_map(legacy));
+            out.extend(batch);
             reading.written();
         }
     }
@@ -4527,6 +4549,14 @@ mod tests {
         let peer = Peer::start(Vec::new());
         remade(tmp.path(), &peer.url, json!({}), "fixture");
         let config_path = tmp.path().join("config.json");
+        // An accent pool of RGB colours, so the page is told which one.
+        let mut file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let pool = [
+            "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#00ffff", "#ff00ff",
+        ];
+        file["colors"] = json!({ "accent": pool });
+        write(&config_path, file);
         let cfg = Config::load(&config_path, None).unwrap();
         let path = tmp.path().join("sessions/one");
         file::create_dir(path.parent().unwrap()).unwrap();
@@ -4559,8 +4589,22 @@ mod tests {
             Clock::test(None),
         )
         .unwrap();
-        // Attaching settles nothing over the saved launcher.
-        current(&mut serve);
+        // Attaching settles nothing over the saved launcher. The page's
+        // accent is the one the session's id picks, as the terminal's is.
+        let accent = |seed: &str| match serve.cfg.file.colors.accent.pick(seed) {
+            lh_core::color::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            other => panic!("{other:?}"),
+        };
+        let (by_id, by_profile) = (accent("one"), accent(&serve.cfg.name));
+        assert_ne!(by_id, by_profile, "the seeds pick apart");
+        serve.connected().unwrap();
+        let mut reading = fresh();
+        let opened = drain(&mut serve, &mut reading);
+        let meta = |events: &[Value]| events.iter().find(|e| e["type"] == "meta").cloned();
+        let facts = meta(&opened).expect("the facts follow the snapshot");
+        if !crate::ui::ColorEnv::from_env().plain() {
+            assert_eq!(facts["facts"]["colors"]["accent"], json!(by_id));
+        }
         let saved = || session::recorded(&path).unwrap().1.unwrap();
         assert_eq!(saved().environment, Some(launcher.clone()));
         // The config now names another model: the effort alone changes.
@@ -4568,6 +4612,14 @@ mod tests {
         let mut next = Config::load(&config_path, None).unwrap();
         next.set_effort(Effort::Low).unwrap();
         serve.adopt(next).unwrap();
+        // The banner hears of the effort without a new snapshot.
+        let told = meta(&drain(&mut serve, &mut reading)).expect("changed facts are news");
+        assert_eq!(told["facts"]["head"], "fixture low");
+        assert_eq!(
+            meta(&drain(&mut serve, &mut reading)),
+            None,
+            "and said once"
+        );
         let log = records(&path.join("conversation.jsonl"));
         let frame = log.iter().rev().find(|r| r["type"] == "frame").unwrap();
         assert_eq!(frame["model"], "fixture");

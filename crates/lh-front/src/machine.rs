@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 /// Rows one notch of the wheel moves, as the terminal reads it.
 const WHEEL: usize = 3;
+/// What a click on an approval that is no longer the one waiting says.
+const STALE_ANSWER: &str = "that call is no longer the one waiting";
 /// Characters kept of a failure the host names: a status line is one row.
 const FAILED: usize = 200;
 
@@ -254,8 +256,8 @@ impl View {
     /// landed on and no other.
     pub fn hit(&mut self, kind: HitKind, value: &str) -> Option<Cmd> {
         match kind {
-            HitKind::AnswerYes => self.answer_click(Approval::AllowOnce),
-            HitKind::AnswerNo => self.answer_click(Approval::Deny),
+            HitKind::AnswerYes => self.answer_click(Approval::AllowOnce, value),
+            HitKind::AnswerNo => self.answer_click(Approval::Deny, value),
             HitKind::Cancel => self.cancel_cmd(),
             HitKind::Pick => {
                 let index = value.parse().ok()?;
@@ -574,12 +576,19 @@ impl View {
         })
     }
 
-    /// The answer a click on the question's own hint carries: the question it
-    /// landed on, and no other.
-    fn answer_click(&mut self, choice: Approval) -> Option<Cmd> {
+    /// The answer a click on the question's own hint carries: the question
+    /// `presented`, the id the page drew it for, and no other. A click drawn
+    /// for a question that is gone, a held Enter on its button among them,
+    /// answers nothing.
+    fn answer_click(&mut self, choice: Approval, presented: &str) -> Option<Cmd> {
         // A list or a question of this view's is open on top: the hints are
         // not what the pointer is on.
         if self.local.pick.is_some() || self.local.confirm.is_some() {
+            return None;
+        }
+        let waiting = self.core.asking.front()?.question.id;
+        if presented.parse() != Ok(waiting) {
+            self.core.message = STALE_ANSWER.into();
             return None;
         }
         let ask = self.core.asking.pop_front()?;
@@ -1300,10 +1309,77 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_drawn_for_a_question_that_is_gone_answers_nothing() {
+        let mut view = asking();
+        view.dispatch(Msg::Authority {
+            event: AuthorityEvent::Approval {
+                incarnation: "inc-7".into(),
+                run: 4,
+                id: 10,
+                tool_call_id: "call-2".into(),
+                call: "rm -rf /".into(),
+                why: "no shell rule matches: ask".into(),
+                child: None,
+            },
+        });
+        let allow = |id: &str| Msg::Hit {
+            kind: HitKind::AnswerYes,
+            value: id.into(),
+        };
+        let answered = view.dispatch(allow("9"));
+        assert!(
+            matches!(answered[..], [Cmd::Answer { question: 9, .. }]),
+            "{answered:?}"
+        );
+        // A held Enter on the first question's button: the second is drawn
+        // now, and the answer still names the first.
+        assert_eq!(
+            view.dispatch(allow("9")),
+            Vec::new(),
+            "a stale id is refused"
+        );
+        assert_eq!(view.dispatch(allow("")), Vec::new(), "so is none");
+        assert_eq!(view.core.message, STALE_ANSWER);
+        assert_eq!(
+            view.core.asking.front().map(|ask| ask.question.id),
+            Some(10)
+        );
+        let answered = view.dispatch(allow("10"));
+        assert!(
+            matches!(answered[..], [Cmd::Answer { question: 10, .. }]),
+            "{answered:?}"
+        );
+    }
+
+    #[test]
+    fn the_phase_token_cancels_the_turn() {
+        let mut view = a_view();
+        view.dispatch(Msg::Authority { event: running() });
+        let state = view.state();
+        let phase = &state["status"][0];
+        assert_eq!(phase["action"], "cancel", "{state}");
+        assert_eq!(phase["rank"], 0);
+        assert!(phase["text"].as_str().unwrap().starts_with("working "));
+        let commands = view.dispatch(Msg::Hit {
+            kind: HitKind::Cancel,
+            value: String::new(),
+        });
+        assert!(
+            matches!(commands[..], [Cmd::Cancel { run: 4, .. }]),
+            "{commands:?}"
+        );
+        // Idle, nothing is there to cancel, and no token offers it.
+        let idle = a_view().state();
+        let offered =
+            (idle["status"].as_array().unwrap().iter()).any(|token| token["action"] == "cancel");
+        assert!(!offered, "{idle}");
+    }
+
+    #[test]
     fn a_hit_answers_the_question_it_landed_on() {
         let mut view = asking();
         assert_eq!(
-            view.hit(HitKind::AnswerNo, ""),
+            view.hit(HitKind::AnswerNo, "9"),
             Some(Cmd::Answer {
                 id: 1,
                 incarnation: "inc-7".into(),
@@ -1312,7 +1388,7 @@ mod tests {
                 choice: Approval::Deny,
             })
         );
-        assert_eq!(view.hit(HitKind::AnswerYes, ""), None, "answered once");
+        assert_eq!(view.hit(HitKind::AnswerYes, "9"), None, "answered once");
         assert_eq!(view.hit(HitKind::Cancel, ""), None, "no run, no cancel");
         assert_eq!(view.hit(HitKind::Latest, ""), None, "a scroll asks nothing");
         assert_eq!(view.hit(HitKind::JumpStart, ""), None);

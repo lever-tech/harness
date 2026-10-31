@@ -18,7 +18,7 @@ use lh_core::{
     time::Moment,
     wire::{self, Recorded, RecordedMessage},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 /// The bytes of the streaming row a document poll carries. Queued prompts and
 /// calls are boundary events and are never cut here.
@@ -63,8 +63,11 @@ pub struct View {
     /// when it changed.
     prompt_held: Option<String>,
     /// The highest warning sequence this view has shown: a status carries the
-    /// bounded list again, and only what is newer than this is news.
+    /// bounded list again, and only what is newer than this is news. The
+    /// owner numbers warnings and the server numbers its own notes, so each
+    /// count has its own.
     warning_seq: u64,
+    note_seq: u64,
 }
 
 impl View {
@@ -100,6 +103,7 @@ impl View {
             doc_live: None,
             prompt_held: None,
             warning_seq: 0,
+            note_seq: 0,
         };
         view.rebuild();
         view
@@ -233,7 +237,7 @@ impl View {
                 for warning in warnings {
                     // A warning is news, not history: it shows once, in the
                     // status line, and only when it is newer than the last.
-                    if self.warned(warning.seq) {
+                    if self.warned(Level::Warning, warning.seq) {
                         self.core.message.clone_from(&warning.text);
                         self.core.alert(&warning.text);
                     }
@@ -249,7 +253,7 @@ impl View {
                 }
             }
             AuthorityEvent::Notice(notice) => {
-                if self.warned(notice.seq) {
+                if self.warned(notice.level, notice.seq) {
                     match notice.level {
                         Level::Warning => self.core.alert(&notice.text),
                         Level::Detail => self.core.note(&notice.text),
@@ -366,6 +370,8 @@ impl View {
             .since
             .map(|since| self.now.since(since))
             .unwrap_or(0);
+        let phase = self.core.phase_token(Duration::from_millis(elapsed));
+        let tokens = self.core.status_tokens(self.local.pick.is_some());
         serde_json::json!({
             "schema": SCHEMA,
             "gen": self.core.generation,
@@ -378,10 +384,9 @@ impl View {
             "session": session,
             "turn": {
                 "busy": self.busy,
-                "phase": self.core.phase_word(),
                 "elapsed_ms": elapsed,
             },
-            "status": self.core.status_tokens(self.local.pick.is_some()).iter().map(|token| {
+            "status": phase.iter().chain(&tokens).map(|token| {
                 serde_json::json!({
                     "text": token.text,
                     "style": style_name(token.style),
@@ -417,13 +422,21 @@ impl View {
             None => self.program.name.into(),
         }
     }
-    /// Show a warning once: `true` when its sequence is newer than the newest
-    /// this view has shown, and the highest is kept either way.
-    fn warned(&mut self, seq: u64) -> bool {
-        if seq <= self.warning_seq {
+    /// Show a warning or a note once: `true` when its sequence is newer than
+    /// the newest of its kind this view has shown, and the highest is kept
+    /// either way. Sequence 0 is a snapshot's own line, sent once with it.
+    fn warned(&mut self, level: Level, seq: u64) -> bool {
+        let last = match level {
+            Level::Warning => &mut self.warning_seq,
+            Level::Detail => &mut self.note_seq,
+        };
+        if seq == 0 {
+            return true;
+        }
+        if seq <= *last {
             return false;
         }
-        self.warning_seq = seq;
+        *last = seq;
         true
     }
     /// The authority this view hears from now. A new one counts its returned
@@ -434,6 +447,7 @@ impl View {
             self.incarnation = incarnation.to_owned();
             self.returned.clear();
             self.warning_seq = 0;
+            self.note_seq = 0;
         }
     }
     /// A bounded snapshot, or a reset's: discard what was shown and start from
@@ -1372,6 +1386,34 @@ mod tests {
         assert_eq!(view.core.prompt.text, "not sent", "the new authority's");
         view.apply(warned(1));
         assert_eq!(view.core.message, "warning 1");
+    }
+
+    #[test]
+    fn warnings_and_notes_count_apart_and_a_snapshot_line_shows() {
+        let mut view = view();
+        let notice = |level, seq: u64| {
+            AuthorityEvent::Notice(lh_core::authority::Notice {
+                seq,
+                level,
+                text: format!("{level:?} {seq}"),
+            })
+        };
+        view.apply(notice(Level::Warning, 7));
+        assert_eq!(view.core.message, "", "a notice is a row, not the status");
+        view.apply(notice(Level::Detail, 1));
+        view.apply(notice(Level::Detail, 1));
+        view.apply(notice(Level::Detail, 0));
+        view.apply(notice(Level::Warning, 3));
+        let texts: Vec<String> = view.core.body.iter().map(Row::text).collect();
+        let shown = |text: &str| texts.iter().filter(|row| row.contains(text)).count();
+        assert_eq!(shown("Warning 7"), 1);
+        assert_eq!(
+            shown("Detail 1"),
+            1,
+            "a note under the last warning shows, once"
+        );
+        assert_eq!(shown("Detail 0"), 1, "a snapshot's own line shows");
+        assert_eq!(shown("Warning 3"), 0, "an older warning is not news");
     }
 
     #[test]
