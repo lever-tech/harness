@@ -1,14 +1,14 @@
 //! The prompt: one text buffer, a cursor, and the prompts sent before. Real
 //! editing is `$EDITOR`'s job. Positions are byte offsets on character
 //! boundaries.
-use crate::keys::{Code, Key};
-use crate::{
+use lh_core::keys::{Code, Key};
+use lh_core::{
     error::{Error, Result},
     text::Texts,
 };
 
 /// The prompt is sent whole, so it is bounded like a sent one.
-pub const INPUT_LIMIT: usize = crate::conversation::PROMPT_LIMIT;
+pub const INPUT_LIMIT: usize = lh_core::conversation::PROMPT_LIMIT;
 const HISTORY_LIMIT: usize = 1024 * 1024;
 
 /// Keep multiline text, never terminal escape sequences.
@@ -409,7 +409,7 @@ mod tests {
 #[cfg(test)]
 mod model {
     use super::*;
-    use crate::keys::{Code, Key};
+    use lh_core::keys::{Code, Key};
     use lh_testkit::{Rng, fuzz};
 
     /// The text and cursor as characters: what the plain keys must do.

@@ -4,7 +4,7 @@
 use super::line::Line;
 use super::{line::Style, palette::Drawn};
 use lh_core::color::Color;
-use lh_core::width::char_columns;
+use lh_front::width::char_columns;
 
 /// How one cell is painted. `Color::Default` is the terminal's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +118,7 @@ impl Canvas {
     }
 
     /// Paint a portable scene: every row, its fill, and its cursor.
-    pub(super) fn scene(&mut self, scene: &lh_core::Scene<'_>, colors: &Drawn) {
+    pub(super) fn scene(&mut self, scene: &lh_front::Scene<'_>, colors: &Drawn) {
         for (row, line) in scene.rows.iter().enumerate() {
             self.core_row(row, line, colors);
         }
@@ -127,15 +127,15 @@ impl Canvas {
         }
     }
 
-    fn core_row(&mut self, row: usize, line: &lh_core::Row<'_>, colors: &Drawn) {
+    fn core_row(&mut self, row: usize, line: &lh_front::Row<'_>, colors: &Drawn) {
         if row >= self.height {
             return;
         }
-        let user = line.fill == lh_core::Fill::User
+        let user = line.fill == lh_front::Fill::User
             || line
                 .spans
                 .iter()
-                .any(|span| span.style == lh_core::scene::Style::User);
+                .any(|span| span.style == lh_front::scene::Style::User);
         let background = if user && colors.secondary != Color::Default {
             colors.secondary
         } else {
@@ -327,19 +327,19 @@ fn ink(style: Style, colors: &Drawn, background: Color) -> Ink {
     ink
 }
 
-fn core_ink(style: lh_core::scene::Style, colors: &Drawn, background: Color) -> Ink {
+fn core_ink(style: lh_front::scene::Style, colors: &Drawn, background: Color) -> Ink {
     let style = match style {
-        lh_core::scene::Style::Plain => Style::Plain,
-        lh_core::scene::Style::User => Style::User,
-        lh_core::scene::Style::Secondary => Style::Secondary,
-        lh_core::scene::Style::Accent => Style::Accent,
-        lh_core::scene::Style::Name => Style::Name,
-        lh_core::scene::Style::Bold => Style::Bold,
-        lh_core::scene::Style::Italic => Style::Italic,
-        lh_core::scene::Style::BoldItalic => Style::BoldItalic,
-        lh_core::scene::Style::Link => Style::Link,
-        lh_core::scene::Style::Code => Style::Code,
-        lh_core::scene::Style::Badge => Style::Badge,
+        lh_front::scene::Style::Plain => Style::Plain,
+        lh_front::scene::Style::User => Style::User,
+        lh_front::scene::Style::Secondary => Style::Secondary,
+        lh_front::scene::Style::Accent => Style::Accent,
+        lh_front::scene::Style::Name => Style::Name,
+        lh_front::scene::Style::Bold => Style::Bold,
+        lh_front::scene::Style::Italic => Style::Italic,
+        lh_front::scene::Style::BoldItalic => Style::BoldItalic,
+        lh_front::scene::Style::Link => Style::Link,
+        lh_front::scene::Style::Code => Style::Code,
+        lh_front::scene::Style::Badge => Style::Badge,
     };
     ink(style, colors, background)
 }
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_core_scene_paints_the_same_cells_as_a_line() {
-        let scene = lh_core::fixture(lh_core::Size {
+        let scene = lh_front::fixture(lh_front::Size {
             width: 20,
             height: 8,
         });

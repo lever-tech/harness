@@ -3,7 +3,7 @@ name = "lh-core"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Portable front-end values and scene for lh"
+description = "Portable values, formats and rules for lh"
 
 [lib]
 doctest = false
@@ -11,7 +11,9 @@ doctest = false
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-unicode-width = { workspace = true }
 
 [dev-dependencies]
 lh-testkit = { path = "../lh-testkit" }
+
+[lints]
+workspace = true

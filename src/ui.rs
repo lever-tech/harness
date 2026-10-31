@@ -29,8 +29,8 @@ use crate::{
 };
 use input::{Code, Input, Key};
 use lh_core::command::Command;
-use lh_core::pick::{Item, Kind, Pick};
-use lh_core::state::Child;
+use lh_front::pick::{Item, Kind, Pick};
+use lh_front::state::Child;
 use line::{Line, Row, RowKind, plural};
 use palette::Drawn;
 use state::{Action, Host, Meta, State};
@@ -896,7 +896,7 @@ impl<'a> Ui<'a> {
         match (command.name, command.arg) {
             ("help", _) => self.state.help(),
             ("cache", _) => {
-                let text = lh_core::state::cache_diagnostic(
+                let text = lh_front::state::cache_diagnostic(
                     &self.state.warming,
                     &self.state.warming_usage,
                     self.state.warm_requests,
@@ -1605,7 +1605,7 @@ impl<'a> Ui<'a> {
     fn edit(&mut self, term: &mut Terminal) {
         let result = if self.working() {
             let text = self.state.prompt.text.clone();
-            (self.edit_text(term, &text, lh_core::prompt::INPUT_LIMIT))
+            (self.edit_text(term, &text, lh_front::prompt::INPUT_LIMIT))
                 .map(|text| self.state.edited(text))
         } else {
             self.edit_conversation(term)

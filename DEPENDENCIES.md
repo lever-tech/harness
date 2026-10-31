@@ -17,15 +17,18 @@ its built-in test runner; it is not a runtime dependency of `lh`.
 | `unicode-width` (no default features) | Unicode 17 per-character terminal-column estimates |
 | `termion` | The alternate screen and the raw-mode handover around `lh`'s own frame writer |
 
-The workspace has three layers: portable `lh-core` (`serde`, `serde_json`,
-`unicode-width`), a `lh-wasm` cdylib around it, and the native root package;
-`lh-testkit` is a dev-dependency only. `lh-core` owns values, the
-`Core`/`Local` fold, `View`, `Msg`/`Cmd`, text layout, columns, base64, key
-and colour values, the live-file name, and the semantic `Scene`. It has no clock, path,
-socket, process, or file access; `scripts/core-lint.mjs` enforces that and
-`cargo check -p lh-core --target wasm32-unknown-unknown` is the permanent
-fence. The native root names portable modules by their `lh_core` paths, with
-no re-export files of its own, and keeps `ring`, `rustls`,
+The workspace's edges point down: portable `lh-core` (`serde`,
+`serde_json`), portable `lh-front` on it (plus `unicode-width`), a `lh-wasm`
+cdylib around `lh-front`, and the native root package above them all;
+`lh-testkit` is a dev-dependency only. `lh-core` owns values, records, the
+authority protocol, wire values, usage, warming economics, base64, key, alias
+and colour values, the `/` commands' grammar, and the live-file name.
+`lh-front` owns the `Core`/`Local` fold, `View`, `Msg`/`Cmd`, input values,
+the prompt, picks, Markdown, text layout, columns, and the semantic `Scene`.
+Neither has clock, path, socket, process, or file access: each crate's
+`clippy.toml` refuses those calls and `mk wasm-core` builds both for
+`wasm32-unknown-unknown`. The native root names portable modules by their
+`lh_core` and `lh_front` paths, with no re-export files of its own, and keeps `ring`, `rustls`,
 `httparse`, `libc`, `regex-lite`, and `serde_yaml`, plus every host action a
 `Cmd` names.
 

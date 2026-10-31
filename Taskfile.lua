@@ -45,21 +45,21 @@ task("clippy", warmed(45, "clippy", "--offline", "--locked", "--workspace", "--a
 task("test", seq(
   tests(10, "-p", "lh", "--lib"),
   tests(16, "-p", "lh", "--test", "binary"),
-  tests(8, "-p", "lh", "--test", "spawn"),
+  tests(5, "-p", "lh", "--test", "spawn"),
   tests(3, "-p", "lh-core"),
+  tests(3, "-p", "lh-front"),
   tests(3, "-p", "lh-wasm")
 ))
 -- The page's tests that need no WebAssembly build: `web/lh.test.mjs` needs
 -- one and runs in `wasm-test`.
 task("test-client-js", step(20, "node", "--test", "web/render.test.mjs", "web/app.test.mjs", "web/page.test.mjs"))
--- The portable core builds for the browser target.
-task("wasm-core", warmed(30, "check", "--offline", "--locked", "-p", "lh-core", "--target", "wasm32-unknown-unknown"))
--- The source guards, each after its own fixtures: the core makes no host
--- calls; the page parses no HTML, evaluates no string, keeps no command list
--- of its own, and its sheet's colours keep their contrast.
+-- The portable crates build for the browser target. With Cargo's edges and
+-- their `clippy.toml` lists of host calls, this is their fence.
+task("wasm-core", warmed(30, "check", "--offline", "--locked", "-p", "lh-core", "-p", "lh-front", "--target", "wasm32-unknown-unknown"))
+-- The page's guard, after its own fixtures: it parses no HTML, evaluates no
+-- string, keeps no command list of its own, and its sheet's colours keep
+-- their contrast.
 task("lint", seq(
-  step(5, "node", "scripts/core-lint.mjs", "--self-test"),
-  step(5, "node", "scripts/core-lint.mjs", "crates/lh-core/src"),
   step(5, "node", "scripts/web-lint.mjs", "--self-test"),
   step(5, "node", "scripts/web-lint.mjs", "web")
 ))

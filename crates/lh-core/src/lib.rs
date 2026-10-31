@@ -1,53 +1,48 @@
-//! The portable front end: values, text layout, and the frame both terminals
-//! and browsers render. No host I/O, no clock, no paths.
+//! lh's portable values, formats and rules: records, messages, errors, usage
+//! and cost, time as a value, URLs, strict JSON, base64, argv, the authority
+//! protocol, key, alias and colour values, the live-file name, provider wire
+//! values, policy decisions and warming economics. No host I/O, no clock, no
+//! paths: every crate above it builds on these.
+#![deny(unreachable_pub, clippy::pub_use)]
 pub mod argv;
 pub mod authority;
 pub mod base64;
 pub mod color;
 pub mod command;
 pub mod conversation;
-pub mod env;
 pub mod error;
 pub mod event;
-pub mod grid;
-pub mod input;
 pub mod json;
 pub mod keys;
-pub mod line;
 pub mod live;
-pub mod machine;
-pub mod markdown;
 pub mod media;
 pub mod meta;
-pub mod pick;
 pub mod policy;
-pub mod prompt;
 pub mod record;
-pub mod scene;
-pub mod state;
 pub mod text;
 pub mod time;
 pub mod trace;
 pub mod url;
 pub mod usage;
-pub mod view;
 pub mod warming;
-pub mod width;
 pub mod wire;
 
-pub use authority::{Level, Live, Notice};
-pub use env::Env;
+// The names every crate above uses most, at the root.
+#[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use authority::Notice;
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use error::{Error, Fact, Result};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use event::{AuthorityEvent, Event, Snapshot, Task};
-pub use line::{CallStatus, Line, Link, RowKind, Spacing, Style, Tool};
-pub use machine::{Cmd, Msg, Reply, TextEdit};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
+pub use live::{Kind as Live, Level};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use media::{KINDS, Kind, Media, Urls};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use meta::Meta;
-pub use scene::{
-    Block, Cursor, Fill, Hit, HitKind, Row, SCHEMA, Scene, Size, Span, fixture, scene_to_text,
-};
-pub use state::{Core, Local, Token};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use time::{Moment, Wall};
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use url::Url;
-pub use view::View;
+#[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use wire::{CacheTtl, Done, Effort, Failed, Reasoning, Recorded, Wire};

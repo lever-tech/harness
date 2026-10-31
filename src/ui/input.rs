@@ -13,7 +13,8 @@ const SEQUENCE_LIMIT: usize = 64;
 /// How long the rest of a started sequence may take, so a lone Esc is a key.
 const SEQUENCE_WAIT: Duration = Duration::from_millis(30);
 
-pub use lh_core::input::{Code, Input, Key, Mouse};
+pub use lh_core::keys::{Code, Key};
+pub use lh_front::input::{Input, Mouse};
 
 #[derive(Default)]
 pub struct Decoder {

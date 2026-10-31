@@ -315,8 +315,8 @@ pub fn parse(
         Some(block) if block.kind == Kind::Prompt => blocks.pop().unwrap().text,
         _ => String::new(),
     };
-    if prompt.len() > lh_core::prompt::INPUT_LIMIT {
-        let limit = lh_core::prompt::INPUT_LIMIT / 1024;
+    if prompt.len() > lh_front::prompt::INPUT_LIMIT {
+        let limit = lh_front::prompt::INPUT_LIMIT / 1024;
         return Err(format!("the prompt is longer than {limit} KiB"));
     }
     if let Some(block) = blocks.iter().find(|b| b.kind == Kind::Prompt) {

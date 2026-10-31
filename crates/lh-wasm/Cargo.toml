@@ -11,5 +11,9 @@ doctest = false
 
 [dependencies]
 lh-core = { path = "../lh-core" }
+lh-front = { path = "../lh-front" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

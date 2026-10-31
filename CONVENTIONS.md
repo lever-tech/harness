@@ -52,7 +52,7 @@
 - One log per session, read with `jq`; totals are folds over it.
 - Extra tracing is local, opt-in, metadata-only, and outside provider frames.
   Reuse recorded evidence before adding fields; never log secrets or bodies.
-- One portable front end state: `lh-core::Core` is the session, `Local` is the
+- One portable front end state: `lh_front::Core` is the session, `Local` is the
   screen, and `View` is one view of the pair. Both the terminal and the page
   fold the same `Event`/`AuthorityEvent`; a second renderer paints a `Scene` and
   never reimplements a row, a count, an approval, or a status line.
@@ -198,6 +198,20 @@
   dependencies by whole-system cost.
 - A data table names its source and rule.
 - `cargo fmt`, Clippy clean, direct control flow.
+- Crate edges point down; Cargo enforces them. `lh-core` holds values,
+  formats and rules; `lh-front` the portable front end, on `lh-core`; the
+  native root and `lh-wasm` sit above both. A crate names another's items by
+  their module paths; only a crate root re-exports, each line under
+  `#[allow(clippy::useless_attribute, clippy::pub_use)]`.
+- The fences are compiled, never a line scan: Cargo's dependencies; the
+  workspace's safety lints (`unsafe_op_in_unsafe_fn`,
+  `clippy::undocumented_unsafe_blocks`), which every crate inherits; each
+  library crate's `#![deny(unreachable_pub, clippy::pub_use)]` and `//!` doc;
+  each portable crate's `clippy.toml`, which refuses files, sockets,
+  processes, threads, the environment, clock reads and `libc` (`lh-front`
+  links `lh-core`'s); and `mk wasm-core`, which builds the portable crates
+  for `wasm32-unknown-unknown`. A new fence is proved by one planted
+  violation.
 - Tests are offline, seeded, with synthetic secrets, and never wait on real
   time: no `sleep`, no retry to pass, no polling a wall clock. Wait on the
   thing itself, bounded by the test clock. A gate step over its window is a

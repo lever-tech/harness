@@ -22,18 +22,18 @@ use crate::{
     session::{History, Outcome, Record},
     turn::Event,
 };
+use lh_core::command::{Command, parse};
 use lh_core::keys::Bound;
-#[cfg(test)]
-use lh_core::width::columns;
-use lh_core::{
-    command::{Command, parse},
-    pick::{Item, Kind, Pick},
-    prompt::INPUT_LIMIT,
-};
 #[cfg(test)]
 use lh_core::{
     conversation::{self, Message, Role},
     usage::Rate,
+};
+#[cfg(test)]
+use lh_front::width::columns;
+use lh_front::{
+    pick::{Item, Kind, Pick},
+    prompt::INPUT_LIMIT,
 };
 use std::{
     ops::{Deref, DerefMut},
@@ -46,9 +46,9 @@ use crate::policy::Approval;
 /// Profile facts shown; set from the configuration. The portable core owns
 /// them; the host's own sit beside them in [`Host`].
 pub use lh_core::meta::Meta;
-pub use lh_core::state::{Action, Click, Core, Frame, Local, Pinned, Program, Selection};
+pub use lh_front::state::{Action, Click, Core, Frame, Local, Pinned, Program, Selection};
 #[cfg(test)]
-use lh_core::state::{COMPACTING, Call, GUARD, ModelActivity, duration};
+use lh_front::state::{COMPACTING, Call, GUARD, ModelActivity, duration};
 
 /// The session's facts on this host: where its commands run, what `$name`
 /// completes to, and how a notification goes out. A browser keeps only
@@ -128,7 +128,7 @@ fn wrap(raw: &str) -> String {
 const TWICE: u64 = 1000;
 /// Rows one notch of the wheel moves the transcript.
 const WHEEL: usize = 3;
-use lh_core::state::SPIN;
+use lh_front::state::SPIN;
 
 /// What the program calls itself, taken from the crate's own constants: the
 /// name has the title and the version in it already, so none is written twice.
@@ -590,7 +590,7 @@ impl State {
         let now = self.clock.moment();
         let tail: Vec<Record> = history.tail.iter().cloned().collect();
         let followed = started(tail.iter()).map(|at_ms| self.clock.moment_of_wall(at_ms));
-        let replay = lh_core::state::Replay {
+        let replay = lh_front::state::Replay {
             messages: &history.messages,
             tail: &tail,
             skipped: history.skipped,
@@ -644,7 +644,7 @@ impl State {
     /// view's width.
     #[cfg(test)]
     pub fn tail(&self) -> Vec<Line> {
-        lh_core::grid::rows(&self.core.tail(self.clock.moment()), self.local.limit())
+        lh_front::grid::rows(&self.core.tail(self.clock.moment()), self.local.limit())
     }
 
     /// The row above the input, at this view's width and clock.
@@ -755,13 +755,13 @@ impl State {
 mod tests {
     use super::*;
     use crate::{executor::ShellCall, session::Attempt};
-    use lh_core::prompt::INPUT_LIMIT;
     use lh_core::{
         command::{entries, usages},
         conversation::{Call as ToolCall, Function, ToolResult},
         keys::Bindings,
         usage::{Speed, Usage},
     };
+    use lh_front::prompt::INPUT_LIMIT;
     /// The rule an approval in these tests names.
     const WHY: &str = "no shell rule matches: ask";
 
@@ -779,8 +779,8 @@ mod tests {
         )
     }
     /// A child agent of the session, as the strip shows it.
-    fn child(id: &str, busy: bool) -> lh_core::state::Child {
-        lh_core::state::Child {
+    fn child(id: &str, busy: bool) -> lh_front::state::Child {
+        lh_front::state::Child {
             id: id.into(),
             name: id.rsplit('/').next().unwrap_or(id).into(),
             busy,
@@ -880,10 +880,10 @@ mod tests {
         }
         let native = native.frame(30, 12).scene();
 
-        let mut view = lh_core::View::new(
-            lh_core::Env { meta, window: None },
+        let mut view = lh_front::View::new(
+            lh_front::Env { meta, window: None },
             PROGRAM,
-            lh_core::Size {
+            lh_front::Size {
                 width: 30,
                 height: 12,
             },
@@ -4296,7 +4296,7 @@ mod tests {
         let start = std::time::Instant::now();
         let rows = folded.fold(&records);
         let fold = start.elapsed();
-        let wrapped = lh_core::grid::rows(&rows, 160);
+        let wrapped = lh_front::grid::rows(&rows, 160);
         let mut view = state();
         view.local.width = 160;
         let start = std::time::Instant::now();

@@ -98,6 +98,7 @@ dependencies = [
  "httparse",
  "lh-core",
  "lh-fields",
+ "lh-front",
  "lh-testkit",
  "libc",
  "regex-lite",
@@ -108,7 +109,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "termion",
- "unicode-width",
 ]
 
 [[package]]
@@ -118,7 +118,6 @@ dependencies = [
  "lh-testkit",
  "serde",
  "serde_json",
- "unicode-width",
 ]
 
 [[package]]
@@ -128,6 +127,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "lh-front"
+version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "lh-testkit",
+ "serde",
+ "serde_json",
+ "unicode-width",
 ]
 
 [[package]]
@@ -142,6 +152,7 @@ name = "lh-wasm"
 version = "0.0.0"
 dependencies = [
  "lh-core",
+ "lh-front",
  "serde",
  "serde_json",
 ]

@@ -1,7 +1,8 @@
 //! The C ABI the browser loader speaks. One instance is one client's view of a
 //! session: it folds the authority's events and encodes the frame and the state
 //! the page draws. No I/O, no clock, and no secrets live here.
-use lh_core::{Env as CoreEnv, Meta, Msg, SCHEMA, Scene, Size, View, state::Program};
+use lh_core::Meta;
+use lh_front::{Env as CoreEnv, Msg, SCHEMA, Scene, Size, View, state::Program};
 use serde::Deserialize;
 use std::{
     alloc::{Layout, alloc, dealloc},
@@ -328,7 +329,7 @@ fn encode(scene: &Scene<'_>, epoch: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_core::fixture;
+    use lh_front::fixture;
 
     #[test]
     fn a_frame_round_trips_through_the_abi_layout() {
@@ -346,29 +347,21 @@ mod tests {
 
     #[test]
     fn allocation_and_disposal_are_idempotent() {
-        let id = unsafe { lh_new(std::ptr::null(), 0) };
+        let id = new(b"");
         assert_ne!(id, 0);
         lh_dispose(id);
         lh_dispose(id);
-        let mut len = 0;
-        assert!(unsafe { lh_poll(id, 0, &mut len) }.is_null());
+        assert_eq!(polled(id, 0), None);
     }
 
     #[test]
     fn a_view_folds_an_event_and_encodes_its_state() {
         let env = br#"{"width":40,"height":12,"meta":{"id":"abcd1234","name":"parser"}}"#;
-        let id = unsafe { lh_new(env.as_ptr(), env.len()) };
+        let id = new(env);
         assert_ne!(id, 0);
-        let message = br#"{"type":"authority","event":{"type":"snapshot","incarnation":"inc-7","run":null,"seen":0,"busy":false,"cursor":{"log":0,"live":0}}}"#;
-        assert_eq!(
-            unsafe { lh_dispatch(id, message.as_ptr(), message.len()) },
-            0
-        );
-        let mut len = 0;
-        let ptr = unsafe { lh_poll(id, 2, &mut len) };
-        let state: serde_json::Value =
-            serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
-                .unwrap();
+        let message = r#"{"type":"authority","event":{"type":"snapshot","incarnation":"inc-7","run":null,"seen":0,"busy":false,"cursor":{"log":0,"live":0}}}"#;
+        assert_eq!(send(id, message), 0);
+        let state = poll(id, 2);
         assert_eq!(state["identity"]["incarnation"], "inc-7");
         assert_eq!(state["title"], "lh · parser");
         lh_dispose(id);
@@ -376,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_document_poll_carries_the_window_and_then_only_what_follows() {
-        let id = unsafe { lh_new(std::ptr::null(), 0) };
+        let id = new(b"");
         assert_ne!(id, 0);
         let doc = poll(id, 3);
         assert_eq!(doc["schema"], 1);
@@ -412,17 +405,27 @@ mod tests {
         unsafe { lh_dispatch(id, message.as_ptr(), message.len()) }
     }
 
-    fn poll(id: u32, kind: u32) -> serde_json::Value {
+    fn new(env: &[u8]) -> u32 {
+        // SAFETY: the env is a live byte slice of its own length.
+        unsafe { lh_new(env.as_ptr(), env.len()) }
+    }
+
+    /// One poll's bytes, copied before the next poll frees them.
+    fn polled(id: u32, kind: u32) -> Option<Vec<u8>> {
         let mut len = 0;
-        // SAFETY: `len` is writable, and the pointer holds for the next poll.
+        // SAFETY: `len` is one writable `u32`.
         let ptr = unsafe { lh_poll(id, kind, &mut len) };
-        assert!(!ptr.is_null());
-        serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, len as usize) }).unwrap()
+        // SAFETY: a non-null poll holds `len` bytes until the next poll.
+        (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec())
+    }
+
+    fn poll(id: u32, kind: u32) -> serde_json::Value {
+        serde_json::from_slice(&polled(id, kind).unwrap()).unwrap()
     }
 
     #[test]
     fn a_sent_prompt_asks_for_one_command_and_keeps_it_until_the_next_message() {
-        let id = unsafe { lh_new(std::ptr::null(), 0) };
+        let id = new(b"");
         assert_ne!(id, 0);
         let snapshot = r#"{"type":"authority","event":{"type":"snapshot","incarnation":"inc-7","run":4,"seen":12,"busy":false,"cursor":{"log":0,"live":0}}}"#;
         assert_eq!(send(id, snapshot), 0);
@@ -456,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_wheel_notch_and_a_key_a_page_cannot_name_are_refused() {
-        let id = unsafe { lh_new(std::ptr::null(), 0) };
+        let id = new(b"");
         assert_eq!(
             send(
                 id,
@@ -477,11 +480,9 @@ mod tests {
 
     #[test]
     fn an_unknown_message_is_refused_and_the_instance_survives() {
-        let id = unsafe { lh_new(std::ptr::null(), 0) };
-        let bad = br#"{"type":"from_a_newer_loader"}"#;
-        assert_eq!(unsafe { lh_dispatch(id, bad.as_ptr(), bad.len()) }, 1);
-        let mut len = 0;
-        assert!(!unsafe { lh_poll(id, 0, &mut len) }.is_null());
+        let id = new(b"");
+        assert_eq!(send(id, r#"{"type":"from_a_newer_loader"}"#), 1);
+        assert!(polled(id, 0).is_some());
         lh_dispose(id);
     }
 }

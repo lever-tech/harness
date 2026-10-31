@@ -4,6 +4,7 @@ use crate::{
     line::{Line, Style, clip, safe},
     width::columns,
 };
+use lh_core::command::{Aliases, entries};
 
 /// Rows shown at most, the count above them aside.
 pub const ROWS: usize = 8;
@@ -216,6 +217,36 @@ impl Pick {
     }
 }
 
+/// Every `/` command as a pick item: the name a `value` holds, the usage a
+/// label shows, and the one line that says what it does. An alias follows the
+/// command it runs and says whose name it is.
+pub fn commands(aliases: &Aliases) -> Vec<Item> {
+    let item = |name: &str, usage: String, detail: String| Item {
+        value: name.into(),
+        label: usage,
+        detail,
+        ..Item::default()
+    };
+    let mut items: Vec<Item> = (entries())
+        .map(|(name, usage, what)| item(name, usage.into(), what.into()))
+        .collect();
+    for (alias, command, argument) in aliases.rows() {
+        let what = (entries())
+            .find(|(name, _, _)| *name == command)
+            .map(|(_, _, what)| what);
+        let usage = match argument {
+            Some(argument) => format!("{alias} {argument}"),
+            None => alias.to_owned(),
+        };
+        items.push(item(
+            alias,
+            usage,
+            format!("/{command}: {}", what.unwrap_or_default()),
+        ));
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +360,25 @@ mod tests {
                 .iter()
                 .all(|row| columns(&row.text()) <= 30)
         );
+    }
+
+    #[test]
+    fn the_command_list_shows_each_alias_after_the_commands() {
+        let aliases = lh_core::command::Aliases::new(&std::collections::BTreeMap::from([
+            ("s".to_owned(), "session".to_owned()),
+            ("delete".to_owned(), "remove".to_owned()),
+        ]))
+        .unwrap();
+        // Each alias follows the commands, with the usage its command takes
+        // and whose name it is.
+        let listed = commands(&aliases);
+        assert_eq!(listed.len(), lh_core::command::entries().count() + 2);
+        let an_alias = |name: &str| (listed.iter()).find(|item| item.value == name).unwrap();
+        assert_eq!(an_alias("s").label, "s [TEXT]");
+        assert_eq!(
+            an_alias("s").detail,
+            "/session: open a session by id, name, or profile, or pick one"
+        );
+        assert_eq!(an_alias("delete").label, "delete");
     }
 }

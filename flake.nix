@@ -102,16 +102,14 @@
             touch $out
           '';
           clippy = lint system "clippy" [] "cargo clippy --offline --locked --workspace --all-targets -- -D warnings";
-          # The portable fold must build for the browser target: the
-          # permanent wasm fence, as `mk wasm-core` runs it.
-          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core --target wasm32-unknown-unknown";
-          # The source guards, each after its own fixtures, as `mk lint`.
+          # The portable crates must build for the browser target, as
+          # `mk wasm-core` runs it.
+          wasm-core = lint system "wasm-core" [] "cargo check --offline --locked -p lh-core -p lh-front --target wasm32-unknown-unknown";
+          # The page's guard, after its own fixtures, as `mk lint`.
           lint = pkgs.runCommand "lh-lint-check" {
             nativeBuildInputs = [ pkgs.nodejs ];
           } ''
             cd ${./.}
-            node scripts/core-lint.mjs --self-test
-            node scripts/core-lint.mjs crates/lh-core/src
             node scripts/web-lint.mjs --self-test
             node scripts/web-lint.mjs web
             touch $out
