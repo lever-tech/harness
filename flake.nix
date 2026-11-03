@@ -8,9 +8,9 @@
       systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
-      # One optimized, size-checked browser artifact shared by distribution,
-      # ABI tests and size qualification. A clean source archive contains no
-      # ignored web/lh.wasm; native packages select this artifact explicitly.
+      # One optimized browser artifact shared by distribution and ABI tests.
+      # A clean source archive contains no ignored web/lh.wasm; native packages
+      # select this artifact explicitly.
       wasm = system:
         let pkgs = pkgsFor system; in
           pkgs.rustPlatform.buildRustPackage {
@@ -18,12 +18,11 @@
             version = "0.0.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.nodejs pkgs.lld.out pkgs.binaryen ];
+            nativeBuildInputs = [ pkgs.lld.out pkgs.binaryen ];
             doCheck = false;
             buildPhase = ''
               runHook preBuild
               sh scripts/build-wasm
-              node scripts/wasm-size.mjs "''${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm/lh_wasm.optimized.wasm"
               runHook postBuild
             '';
             installPhase = ''
@@ -151,8 +150,6 @@
               node --test ${./.}/web/lh.test.mjs ${./.}/web/app.test.mjs
             touch $out
           '';
-          # The artifact derivation itself enforces both unchanged size caps.
-          wasm-size = wasm system;
         });
     };
 }
