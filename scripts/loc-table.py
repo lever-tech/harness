@@ -452,6 +452,7 @@ def deps_rust(repo, manifest):
         by_key.setdefault((package["name"], package["version"]), []).append(package)
     records, roots, seen = [], [], set()
     for line in tree.splitlines():
+        if not line.strip(): continue  # cargo separates multiple root trees with a blank line
         match = re.match(r"^(\S+) v(\S+)(?:\s|$)", line)
         if not match:
             raise ValueError("Unrecognized cargo tree entry: " + line)
@@ -503,6 +504,10 @@ def deps_js(repo):
         for name, entry in lock["packages"].items():
             if "node_modules/" not in name or entry.get("dev") or entry.get("link"):
                 continue
+            # npm reifies its own layout: a recorded path can be absent, deduped at
+            # another path or an optional package for another os/cpu.
+            if not (repo / name).exists():
+                continue
             root = (repo / name).resolve(strict=True)
             package = json.loads((root / "package.json").read_text())
             if package.get("version") != entry.get("version"):
@@ -528,7 +533,8 @@ def deps_js(repo):
             package = json.loads((root / "package.json").read_text())
             if "node_modules" in root.relative_to(repo).parts:
                 roots.append(root)
-            for name in set(package.get("dependencies", {})) | set(package.get("optionalDependencies", {})):
+            optional = package.get("optionalDependencies", {})
+            for name in set(package.get("dependencies", {})) | set(optional):
                 base, found = root, None
                 while inside(base, repo):
                     candidate = base / "node_modules" / name
@@ -537,6 +543,7 @@ def deps_js(repo):
                         break
                     base = base.parent
                 if found is None:
+                    if name in optional: continue  # absent on this os/cpu, or never built
                     raise ValueError("Missing cached JS dependency {} from {}".format(name, root))
                 stack.append(found)
     selected, records = [], []
