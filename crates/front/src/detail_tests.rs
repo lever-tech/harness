@@ -148,3 +148,91 @@ fn fragmented_command_details_use_the_same_window_without_retained_copies() {
     // command and its expanded string allocation.
     assert!(std::mem::size_of::<Details>() < 128);
 }
+
+fn calls(count: usize) -> Vec<Record> {
+    let mut message = Message::text(Role::Assistant, String::new());
+    for index in 0..count {
+        let arguments = serde_json::json!({"command": format!("echo {index}")}).to_string();
+        message
+            .tool_calls
+            .push(ToolCall::shell(format!("c{index}"), arguments));
+    }
+    let results = (0..count).map(|index| Record::Message {
+        input: None,
+        message: Message::tool(
+            format!("c{index}"),
+            ToolResult {
+                exit_code: Some(0),
+                ..ToolResult::new(Status::Exited)
+            },
+            "out".into(),
+        ),
+    });
+    [Record::Message {
+        input: None,
+        message,
+    }]
+    .into_iter()
+    .chain(results)
+    .collect()
+}
+
+#[test]
+fn opening_a_block_keeps_its_header_where_the_reader_clicked_it() {
+    let mut records = vec![Record::Message {
+        input: None,
+        message: Message::text(Role::User, "go".into()),
+    }];
+    records.extend(calls(12));
+    for tail in ["answer", "tail one", "tail two"] {
+        records.push(Record::Message {
+            input: None,
+            message: Message::text(Role::Assistant, tail.into()),
+        });
+    }
+    let mut core = seeded(&records, WINDOW_BYTES);
+    let mut local = Local {
+        width: 40,
+        height: 12,
+        ..Local::default()
+    };
+    let first = core.frame(&mut local, Moment::default(), &Program::default());
+    let screen = (first.rows.iter())
+        .position(|line| line.text().starts_with(" ▸ 12 calls"))
+        .expect("the folded header is on screen");
+    let header = (core.folds.keys()).next().copied().unwrap();
+    let key = core.fold_key(header).unwrap();
+    assert_eq!(core.row_click(header), Action::Relay);
+    // The terminal holds the clicked row across the block's reshape.
+    local.hold = Some((key, screen));
+    refill(&mut core, &records);
+    let second = core.frame(&mut local, Moment::default(), &Program::default());
+    let at = (second.rows.iter())
+        .position(|line| line.text().starts_with(" ▾ 12 calls"))
+        .expect("the open header is on screen");
+    assert_eq!(at, screen, "the header stays under the reader's click");
+    assert!(
+        (second.rows.iter()).any(|line| line.text().contains("echo 0")),
+        "the opened block reaches the click: {:?}",
+        second.rows.iter().map(Line::text).collect::<Vec<_>>()
+    );
+    // And folding it again keeps the same place.
+    let opened = core.fold_key(header).or_else(|| {
+        (core.body.iter())
+            .find(|row| row.text().starts_with(" ▾ 12 calls"))
+            .and_then(|row| core.fold_key(row.id))
+    });
+    let opened = opened.unwrap();
+    let header = (core.body.iter())
+        .find(|row| row.text().starts_with(" ▾ 12 calls"))
+        .unwrap()
+        .id;
+    assert_eq!(core.row_click(header), Action::Relay);
+    local.hold = Some((opened, at));
+    refill(&mut core, &records);
+    let third = core.frame(&mut local, Moment::default(), &Program::default());
+    let folded = (third.rows.iter())
+        .position(|line| line.text().starts_with(" ▸ 12 calls"))
+        .expect("the folded header is on screen");
+    assert_eq!(folded, screen, "folding keeps the header in place too");
+}

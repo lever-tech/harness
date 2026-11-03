@@ -487,6 +487,7 @@ impl<'a> Ui<'a> {
             // continues where the oldest of them started.
             dirty |= self.drain(Some(term))?;
             dirty |= self.released();
+            dirty |= self.state.expired();
             // A change the turn deferred applies as soon as this view learns the turn
             // is over, whatever ended it.
             if !self.working() {
@@ -880,8 +881,8 @@ impl<'a> Ui<'a> {
                     self.state.stopping(children);
                 }
             }
-            Some(Ok(Some(Stop::AlreadyStopping))) => self.state.note("still stopping"),
-            Some(Ok(Some(Stop::Ended))) => self.state.note("that turn ended before this stop"),
+            Some(Ok(Some(Stop::AlreadyStopping))) => self.state.said("still stopping"),
+            Some(Ok(Some(Stop::Ended))) => self.state.said("that turn ended before this stop"),
             // A broken connection says nothing about the turn: show it.
             Some(Err(error)) => self.state.fail(&error),
             Some(Ok(None)) | None => self.state.cancel_refused(),
@@ -1243,7 +1244,7 @@ impl<'a> Ui<'a> {
         self.reframe.effort = Some(effort);
         self.settle();
         self.state
-            .note(&noted(format!("effort {}", effort.label()), cache));
+            .said(&noted(format!("effort {}", effort.label()), cache));
         Ok(())
     }
     /// Names the session. A name is a setting, so a rename changes no conversation, and before
@@ -1262,7 +1263,7 @@ impl<'a> Ui<'a> {
             Some(name) => format!("name {name}"),
             None => "name cleared".into(),
         };
-        self.state.note(&note);
+        self.state.said(&note);
         Ok(())
     }
     fn settings(&self) -> Settings {
@@ -1491,7 +1492,7 @@ impl<'a> Ui<'a> {
         );
         Self::bound(&mut self.state, &self.cfg);
         for note in notes {
-            self.state.note(&note);
+            self.state.said(&note);
         }
         (self.state.meta, self.state.host) = self.meta();
     }
@@ -1548,13 +1549,13 @@ impl<'a> Ui<'a> {
         if let Some(effort) = dropped {
             let label = effort.label();
             self.state
-                .note(&format!("effort {label} not offered by {}", next.name));
+                .said(&format!("effort {label} not offered by {}", next.name));
         }
         self.state
-            .note(&noted(format!("profile {}", next.name), cache));
+            .said(&noted(format!("profile {}", next.name), cache));
         if (self.instructions.as_ref()).is_some_and(|edited| *edited != next.prompts.instructions) {
             self.state
-                .note("the instructions edited with ctrl-g give way to the config's");
+                .said("the instructions edited with ctrl-g give way to the config's");
         }
         let whole = Reframe {
             whole: true,
@@ -1686,7 +1687,7 @@ impl<'a> Ui<'a> {
         // since the UI owns the screen by then.
         if std::mem::replace(&mut self.opened, true) {
             let new = if existing { "" } else { "new " };
-            (self.state).note(&format!(
+            (self.state).said(&format!(
                 "{new}session {}",
                 session::id::id(self.sessions, &self.path)
             ));
@@ -1720,12 +1721,12 @@ impl<'a> Ui<'a> {
         }
         if !self.path.exists() {
             self.state
-                .note("nothing to remove: this session has no log");
+                .said("nothing to remove: this session has no log");
             return Ok(());
         }
         if !session::id::under_root(self.sessions, &self.path) {
             self.state
-                .note("not removed: this session is outside the sessions root");
+                .said("not removed: this session is outside the sessions root");
             return Ok(());
         }
         let path = self.path.clone();
@@ -1751,7 +1752,7 @@ impl<'a> Ui<'a> {
         self.new_session(None)?;
         session::removed_by(&path)?;
         self.state
-            .note(&format!("removed session {id}: its files stay"));
+            .said(&format!("removed session {id}: its files stay"));
         Ok(())
     }
     /// Opens the session after this one, or before it, among those that run or finished unseen:
@@ -1765,13 +1766,13 @@ impl<'a> Ui<'a> {
             .collect();
         if open.is_empty() {
             self.state
-                .note("no other session runs or waits: nothing to step to");
+                .said("no other session runs or waits: nothing to step to");
             return Ok(());
         }
         let here = items.iter().position(|item| item.current);
         let Some(target) = stepped(&open, here, back) else {
             self.state
-                .note("that is the only session that runs or waits");
+                .said("that is the only session that runs or waits");
             return Ok(());
         };
         self.resume(&items[target].value)
@@ -1853,7 +1854,7 @@ impl<'a> Ui<'a> {
             Err(error) => return self.state.fail(&error),
         };
         if !path.is_file() {
-            return self.state.note("that call wrote no output");
+            return self.state.said("that call wrote no output");
         }
         let pager = program(&["PAGER"], "less");
         if let Err(error) = self.lend(term, &pager, &path, "PagerFailed") {
@@ -1923,7 +1924,7 @@ impl<'a> Ui<'a> {
             let back = self.edit_text(term, &text, edit::LIMIT)?;
             let body = edit::body(&back).map(str::to_owned);
             let Some(body) = body.filter(|body| previous.as_ref() != Some(body)) else {
-                self.state.note("edit discarded");
+                self.state.said("edit discarded");
                 return Ok(());
             };
             let (cwd, kinds) = (&self.state.host.cwd, &self.cfg.profile.media);
@@ -1985,7 +1986,7 @@ impl<'a> Ui<'a> {
                             Ok(change) => cache = change,
                             Err(error) => self.state.fail(&error),
                         }
-                        self.state.note(&noted(note, cache));
+                        self.state.said(&noted(note, cache));
                     }
                     self.state.edited(edit.prompt);
                     // Keys typed while the editor had the terminal belong to it, not to the screen
@@ -2067,7 +2068,7 @@ impl<'a> Ui<'a> {
             }
         }
         self.settle();
-        self.state.note(&format!("shell {}", next.line()));
+        self.state.said(&format!("shell {}", next.line()));
         Ok(())
     }
     /// Returns the shell this session's commands run through: the one recorded here or by another
@@ -2553,7 +2554,7 @@ mod tests {
         }
         assert_eq!(ui.settings(), before);
         // Before the first turn they wait, unwritten.
-        assert_eq!(ui.enter("/name parser"), "name parser\n");
+        assert_eq!(ui.enter("/name parser"), "name parser");
         assert_eq!(ui.enter("/name .hidden"), "InvalidName");
         assert_eq!(ui.state.meta.name.as_deref(), Some("parser"));
         // The banner names the shell the profile's command printed.
@@ -2583,14 +2584,14 @@ mod tests {
         // back to the provider's own; each change records a frame.
         let listed = ["    default", "    low", "› * high", "3/3"];
         assert_eq!(ui.list("/effort"), listed);
-        let low = "effort low; may re-read ~1000 tokens\n";
+        let low = "effort low; may re-read ~1000 tokens";
         assert_eq!(ui.enter("/effort low"), low);
         assert_eq!(ui.state.meta.head, "fixture low");
         assert_eq!(settings(&path)["effort"], "low");
         ui.enter("two");
         ui.enter("/effort default");
         ui.enter("three");
-        assert_eq!(ui.enter("/name"), "name cleared\n");
+        assert_eq!(ui.enter("/name"), "name cleared");
         assert_eq!(settings(&path)["name"], Value::Null);
         assert_eq!(count(&sessions), 1);
         assert_eq!(of(&path, "frame", "effort"), ["high", "low", "default"]);
@@ -2629,7 +2630,7 @@ mod tests {
         claude(&config, &peer.url);
         let mut a = Ui::test(&config, &sessions, None, None);
         let switched = a.enter("/profile claude");
-        assert_eq!(switched, "profile claude\n", "free before a turn");
+        assert_eq!(switched, "profile claude", "free before a turn");
         a.enter("one");
         let path = a.path.clone();
         // The config now runs chat, which takes `none`; the session still
@@ -2673,7 +2674,7 @@ mod tests {
         assert_eq!(a.list("/profile")[0], claude);
         assert_eq!(a.state.question(), None);
         let switched = a.confirmed("/profile claude");
-        assert_eq!(switched, format!("profile claude; {note}\n"));
+        assert_eq!(switched, format!("profile claude; {note}"));
         a.enter("two");
         // Another view follows the switch, and sends where it went.
         assert!(b.follow());
@@ -2759,14 +2760,14 @@ mod tests {
         assert_eq!(kept, (None, "fixture"));
         // Another model at the same endpoint continues the session.
         let shown = ui.confirmed("/profile other");
-        assert_eq!(shown, format!("profile other; {costs}\n"));
+        assert_eq!(shown, format!("profile other; {costs}"));
         assert_eq!(ui.path, first);
         ui.enter("two");
         // Each attempt is priced at the rates of the profile that made it.
         let estimates = of(&first, "attempt", "cost_usd_estimate");
         assert_eq!(estimates, [Value::Null, json!(0.003)]);
         // Another endpoint continues the session too.
-        let note = "profile far; changes endpoint, model; re-reads ~1000 tokens\n";
+        let note = "profile far; changes endpoint, model; re-reads ~1000 tokens";
         assert_eq!(ui.confirmed("/profile far"), note);
         ui.enter("three");
         assert_eq!(ui.path, first);
@@ -2800,7 +2801,7 @@ mod tests {
         ui.enter("/name stray");
         // Resuming brings back the recorded profile and name.
         ui.enter("/profile other");
-        let opened = format!("session {c}\n");
+        let opened = format!("session {c}");
         assert!(ui.enter(&format!("/session {c}")).ends_with(&opened));
         assert_eq!((ui.name.as_deref(), ui.cfg.name.as_str()), (None, "far"));
         // A unique match opens, and an id as typed in any case.
@@ -2823,11 +2824,14 @@ mod tests {
         // Applying the same profile preserves selection: MCP lifetime belongs to
         // the shared authority, not to an otherwise unused UI Arc.
         let selected = ui.path.clone();
-        assert_eq!(ui.enter("/profile far"), "profile far\n");
+        assert_eq!(ui.enter("/profile far"), "profile far");
         assert_eq!(ui.path, selected);
         let back = format!("/session {c}");
         for (command, says) in [("/new", "new session"), (back.as_str(), "session")] {
             assert!(ui.enter(command).contains(says));
+            if command == "/new" {
+                assert!(ui.state.take().is_empty(), "a new session adds no turn");
+            }
         }
         ui.enter("/session planning");
         assert_eq!((&ui.path, count(&sessions)), (&third, 2));
@@ -2877,7 +2881,7 @@ mod tests {
         // An id is the session of that name, digits or not.
         for (id, path) in [("01", &padded), ("3", &three)] {
             let shown = ui.enter(&format!("/session {id}"));
-            assert!(shown.ends_with(&format!("session {id}\n")), "{shown}");
+            assert!(shown.ends_with(&format!("session {id}")), "{shown}");
             assert_eq!(&ui.path, path);
         }
         // Anything that is not an id is refused as an argument.
@@ -2916,9 +2920,10 @@ mod tests {
         let warning = "config changed: `/profile fixture` applies it \
                        (changes instructions; re-reads ~1000 tokens)";
         assert!(ui.enter("two").contains(warning));
-        assert_eq!(ui.enter("/name kept"), "name kept\n");
+        assert_eq!(ui.enter("/name kept"), "name kept");
+        assert!(ui.state.take().is_empty(), "a name is no conversation");
         // The same profile again applies it, in the same session.
-        let note = "profile fixture; changes instructions; re-reads ~1000 tokens\n";
+        let note = "profile fixture; changes instructions; re-reads ~1000 tokens";
         assert_eq!(ui.confirmed("/profile fixture"), note);
         ui.enter("three");
         assert_eq!(ui.path, first);
@@ -2955,7 +2960,7 @@ mod tests {
         fs::write(&rules, "changed rules\n").unwrap();
         assert!(a.enter("two").contains("config changed"));
         let shown = a.enter("/effort low");
-        assert_eq!(shown, "effort low; may re-read ~1000 tokens\n");
+        assert_eq!(shown, "effort low; may re-read ~1000 tokens");
         assert_eq!(newest(), ["low", "original rules\n"]);
         // Instructions another view edited stay under a change here, made
         // before this view read them; once read, they are no config change.
@@ -3061,7 +3066,7 @@ mod tests {
         ui.enter("one");
         // The last prompt, 1000 tokens, is past the tier: both the re-read
         // and the next attempt use its rates.
-        let note = "profile other; changes model, effort; re-reads ~1000 tokens, $0.004\n";
+        let note = "profile other; changes model, effort; re-reads ~1000 tokens, $0.004";
         assert_eq!(ui.confirmed("/profile other"), note);
         ui.enter("two");
         let estimates = of(&ui.path, "attempt", "cost_usd_estimate");
@@ -3108,7 +3113,7 @@ mod tests {
         // Sent before a call: it goes in after the call, at the next request.
         ui.key("second");
         ui.key("/name during");
-        assert!(ui.shown().ends_with("name during\n"));
+        assert!(ui.shown().ends_with("name during"));
         go.send(()).unwrap();
         at(&mut ui, 1);
         // Sent before the reply that would end the turn: the turn goes on.
@@ -3252,7 +3257,7 @@ mod tests {
         ui.press(Code::Enter);
         let shown = ui.shown();
         assert!(
-            shown.ends_with("rewound 1 prompt; the model no longer sees them\n")
+            shown.ends_with("rewound 1 prompt; the model no longer sees them")
                 && !shown.contains("beta reply"),
             "{shown}"
         );
@@ -3287,7 +3292,7 @@ mod tests {
         let (tmp, config, sessions) = setup(&peer.url, json!({}));
         let mut ui = Ui::test(&config, &sessions, None, None);
         // Nothing was written, so there is nothing to delete.
-        let nothing = "nothing to remove: this session has no log\n";
+        let nothing = "nothing to remove: this session has no log";
         assert_eq!(ui.enter("/remove"), nothing);
         assert!(!ui.path.exists());
         ui.enter("one");
@@ -3316,7 +3321,7 @@ mod tests {
         assert_eq!(ui.name, None, "the name went with the session");
         assert_eq!(ui.state.meta.id, new_id);
         assert!(shown.contains(&format!("new session {new_id}")), "{shown}");
-        let removed = format!("removed session {id}: its files stay\n");
+        let removed = format!("removed session {id}: its files stay");
         assert!(shown.ends_with(&removed), "{shown}");
         // The next turn writes the new session, and the old one stays listed nowhere while its
         // files stay readable.
@@ -3335,7 +3340,7 @@ mod tests {
         fs::rename(&new, &outside).unwrap();
         let mut ui = Ui::test(&config, &sessions, Some(&outside), None);
         ui.shown();
-        let kept = "not removed: this session is outside the sessions root\n";
+        let kept = "not removed: this session is outside the sessions root";
         assert_eq!(ui.enter("/remove"), kept);
         assert!(outside.join(session::LOG).is_file());
         assert_eq!((ui.path, peer.finish().len()), (outside, 2));
@@ -3533,10 +3538,7 @@ mod tests {
         // Another view shows them as they come, and takes the settings.
         assert!(b.follow());
         let shown = b.shown();
-        assert!(
-            shown.contains("two\n\nsecond\n") && shown.contains("effort low\n"),
-            "{shown}"
-        );
+        assert!(shown.contains("two\n\nsecond\n"), "{shown}");
         assert_eq!(b.state.meta.head, "fixture low");
         assert!(!b.follow());
         // A prompt sent before the view read what changed answers nothing, and comes back once the
@@ -3556,7 +3558,7 @@ mod tests {
         (taken.name, taken.profile) = (Some("shared".into()), "gone".into());
         a.write(Record::Settings(taken));
         assert!(a.follow());
-        let noted = "name shared\nprofile gone not followed: UnknownProfile\n";
+        let noted = "name shared; profile gone not followed: UnknownProfile";
         assert_eq!(a.shown(), noted);
         assert_eq!(
             (a.name.as_deref(), a.cfg.name.as_str()),

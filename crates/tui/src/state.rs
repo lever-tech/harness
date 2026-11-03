@@ -65,6 +65,9 @@ pub(crate) struct State {
     /// The host's own facts, which the core never reads.
     pub(crate) host: Host,
     clock: Clock,
+    /// A command's own words on the status line, when they go, and where
+    /// they start in it: a line that also holds something else keeps it.
+    said: Option<(Instant, usize, String)>,
     #[cfg(test)]
     taken: Option<u64>,
     /// Physical Record requests during explicit paging, never descriptor reads.
@@ -105,6 +108,9 @@ fn wrap(raw: &str) -> String {
 const TWICE: u64 = 1000;
 /// Rows one notch of the wheel moves the transcript.
 const WHEEL: usize = 3;
+/// How long a command's own words stay on the status line: what a reader
+/// needs to see once, never a row the transcript keeps.
+const SAID: Duration = Duration::from_secs(4);
 use lh_front::state::SPIN;
 
 /// The program names itself from the crate's own constants: its name already holds the title
@@ -133,6 +139,7 @@ impl State {
             view,
             host,
             clock,
+            said: None,
             #[cfg(test)]
             taken: None,
             #[cfg(test)]
@@ -170,6 +177,48 @@ impl State {
             .top_rule(self.local.limit(), self.turn_time())
             .text()
     }
+    /// Say what a command did on the status line, and drop it soon.
+    pub(crate) fn said(&mut self, text: &str) {
+        // One command may say several things at once, and a failure already
+        // on the line is not the command's to wipe: the line lists them.
+        let mine = (self.said.as_ref())
+            .filter(|(_, prefix, said)| self.message.get(*prefix..) == Some(said.as_str()))
+            .map(|(_, prefix, _)| *prefix);
+        let prefix = match mine {
+            Some(prefix) => prefix,
+            None if self.message.ends_with(text) => return,
+            None if self.message.is_empty() => 0,
+            None => {
+                self.message.push_str("; ");
+                self.message.len()
+            }
+        };
+        if !self.message.ends_with(text) {
+            if mine.is_some() {
+                self.message.push_str("; ");
+            }
+            self.message.push_str(text);
+        }
+        let said = self.message[prefix..].to_owned();
+        self.said = Some((self.clock.now() + SAID, prefix, said));
+    }
+    /// Drop the command's words once their time is up and they are still the line's.
+    pub(crate) fn expired(&mut self) -> bool {
+        let Some((at, prefix, text)) = &self.said else {
+            return false;
+        };
+        if self.clock.now() < *at {
+            return false;
+        }
+        let (prefix, text) = (*prefix, text.clone());
+        self.said = None;
+        if self.message.get(prefix..) != Some(text.as_str()) {
+            return false;
+        }
+        let rest = if prefix == 0 { 0 } else { prefix - 2 };
+        self.message.truncate(rest);
+        true
+    }
     #[cfg(test)]
     pub(crate) fn phase(&self) -> Option<String> {
         self.view.core.phase(self.turn_time())
@@ -189,7 +238,7 @@ impl State {
         self.prompt.replace(prompt);
         self.usage.last = None;
         let prompts = plural(count, "prompt");
-        self.note(&format!("rewound {prompts}; the model no longer sees them"));
+        self.said(&format!("rewound {prompts}; the model no longer sees them"));
     }
     pub(crate) fn insert(&mut self, start: usize, text: Result<String>) {
         self.message.clear();
@@ -334,10 +383,15 @@ impl State {
             true => wrap(&raw),
         }
     }
-    /// How long until the spinner's next step, while a turn shows its time.
+    /// How long until the spinner's next step, while a turn shows its time,
+    /// or until a command's words go.
     pub(crate) fn step(&self) -> Option<Duration> {
-        let into = self.turn_time()?.as_millis() % SPIN.as_millis();
-        Some(SPIN - Duration::from_millis(into as u64))
+        let spin = self.turn_time().map(|elapsed| {
+            SPIN - Duration::from_millis((elapsed.as_millis() % SPIN.as_millis()) as u64)
+        });
+        let said =
+            (self.said.as_ref()).map(|(at, ..)| at.saturating_duration_since(self.clock.now()));
+        [spin, said].into_iter().flatten().min()
     }
     /// Returns what the redraw loop watches of a running turn, its whole seconds and the spinner's
     /// step; the screen is redrawn when either changes.
@@ -385,12 +439,20 @@ impl State {
         }
     }
     /// A click on transcript row `row`, as the last frame drew it: it opens the file a finished
-    /// call wrote, or folds or opens a block of calls.
+    /// call wrote, or folds or opens a block of calls. A fold keeps its header where clicked
+    /// while the block reshapes.
     pub(crate) fn row_click(&mut self, row: usize) -> Action {
-        match self.view.local.row_id(row) {
-            Some(id) => self.view.core.row_click(id),
-            None => Action::None,
+        let Some(id) = self.view.local.row_id(row) else {
+            return Action::None;
+        };
+        let key = self.view.core.fold_key(id);
+        let action = self.view.core.row_click(id);
+        if action == Action::Relay
+            && let Some(key) = key
+        {
+            self.view.local.hold = Some((key, row));
         }
+        action
     }
     pub(crate) fn hit(&self, column: usize, row: usize, height: usize) -> Option<Click> {
         self.pinned(height).hit(column, row, height)
@@ -2112,6 +2174,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn opening_a_block_keeps_the_header_on_the_row_it_was_clicked_on() {
+        let mut ui = wide(40);
+        say(&mut ui, text(Role::User, "go"));
+        for n in 0..5 {
+            say(&mut ui, text(Role::Assistant, &format!("line {n}")));
+        }
+        say(&mut ui, calls(&[("one", "run")]));
+        let screen = |frame: &Frame, arrow: &str| {
+            (frame.rows.iter())
+                .position(|line| line.text().starts_with(&format!(" {arrow} 1 call")))
+                .expect("the live header is on screen")
+        };
+        let at = screen(&ui.frame(40, 30), "▸");
+        assert_eq!(click_row(&mut ui, 40, " ▸ 1 call", 0), Action::Relay);
+        let after = ui.frame(40, 30);
+        assert_eq!(screen(&after, "▾"), at, "the header stays under the click");
+        assert!(
+            ui.core
+                .body
+                .iter()
+                .any(|row| row.text().starts_with(" ▾ 1 call")),
+            "the block opened"
+        );
+    }
+
+    #[test]
     fn a_folding_block_takes_back_the_rows_the_screen_shows_and_holds_thinking_between_calls() {
         let mut ui = wide(60);
         say(&mut ui, text(Role::User, "go"));
@@ -2951,6 +3039,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_commands_words_are_status_only_and_go_alone() {
+        let mut ui = state();
+        ui.said("name fixed");
+        assert_eq!(ui.message, "name fixed");
+        assert!(took(&mut ui).is_empty(), "the words are no history");
+        // Saying more adds to the same words, which then go together.
+        ui.said("and again");
+        assert_eq!(ui.message, "name fixed; and again");
+        ui.clock.advance(SAID);
+        assert!(ui.expired());
+        assert!(ui.message.is_empty());
+        // Words said after a failure leave it on the line when they go.
+        ui.fail(&Error::new("InputLimit"));
+        ui.said("name fixed");
+        assert_eq!(ui.message, "InputLimit; name fixed");
+        ui.clock.advance(SAID);
+        assert!(ui.expired());
+        assert_eq!(ui.message, "InputLimit");
+    }
+
+    #[test]
     fn a_switch_clears_the_old_views_status_and_list() {
         let mut ui = state();
         ui.message = "FileNotFound".into();
@@ -3240,7 +3349,8 @@ pub(crate) mod tests {
         ui.rewound(2, "earlier".into());
         assert_eq!(ui.prompt.text, "earlier");
         let note = "rewound 2 prompts; the model no longer sees them";
-        assert_eq!(took(&mut ui), [note]);
+        assert_eq!(ui.message, note);
+        assert!(took(&mut ui).is_empty(), "a command is no history row");
         ui.key(Key::new(Code::Up));
         assert_eq!(ui.prompt.text, "draft");
     }
