@@ -293,6 +293,9 @@ pub enum Reply {
     Child(Child),
     Preview(Preview),
     Prompts(Prompts),
+    /// Native views only. The browser never follows, and leaving this out
+    /// keeps the log's record decoder out of the Wasm module.
+    #[cfg(not(target_arch = "wasm32"))]
     Followed(Box<Followed>),
 }
 
