@@ -281,10 +281,13 @@ impl State {
     /// its prompts as history.
     /// Materialize only the captured edit-aware interval, one bounded owner
     /// fragment at a time, through the same portable fold as a browser.
+    /// `started_ms` times an open turn on the wall clock its record wrote;
+    /// without it the turn is timed from this opening.
     pub(crate) fn replay_owner(
         &mut self,
         client: &lh_host::client::Client,
         head: lh_core::Head,
+        started_ms: Option<u64>,
     ) -> Result<u64> {
         let (end, open) = (head.end, head.open);
         self.view.now = self.clock.moment();
@@ -294,6 +297,12 @@ impl State {
             .and_then(|()| self.drive(client));
         if reloaded.is_err() {
             self.view.seed = None;
+        } else if open {
+            // A turn this view did not start is timed from the record's own
+            // wall clock, which is not this view's clock. The seed times it
+            // from this view's opening instead: that resets a running clock.
+            self.view.core.since =
+                Some(started_ms.map_or(self.view.now, |at| self.clock.moment_of_wall(at)));
         }
         reloaded.map(|()| end)
     }
@@ -835,7 +844,10 @@ pub(crate) mod tests {
         let mut native = State::new(meta.clone(), Host::default(), Clock::test(None));
         (native.local.width, native.local.height) = (30, 12);
         native.core.window = window.unwrap_or(0);
-        assert_eq!(native.replay_owner(client, head.clone()).unwrap(), head.end);
+        assert_eq!(
+            native.replay_owner(client, head.clone(), None).unwrap(),
+            head.end
+        );
         let env = lh_front::Env {
             meta,
             window,
@@ -962,7 +974,10 @@ pub(crate) mod tests {
                     }
                 }
             }
-            assert_eq!(native.replay_owner(client, head.clone()).unwrap(), head.end);
+            assert_eq!(
+                native.replay_owner(client, head.clone(), None).unwrap(),
+                head.end
+            );
             assert!(
                 !native.core.detached,
                 "explicit Latest is a real replacement seed"

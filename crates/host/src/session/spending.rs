@@ -22,6 +22,7 @@ pub struct Agent {
     /// Unknown is never represented as idle.
     pub busy: Option<bool>,
     pub activity: Option<&'static str>,
+    /// When the newest turn began, as its record's wall clock timed it.
     pub started_ms: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq)]

@@ -55,6 +55,7 @@ pub struct Facts {
     pub warm_requests: usize,
     pub turns: u64,
     pub open: bool,
+    /// When the newest turn began, as its record's wall clock timed it.
     pub started_ms: Option<u64>,
     pub ended: Option<std::result::Result<crate::record::Outcome, String>>,
     pub children: u64,

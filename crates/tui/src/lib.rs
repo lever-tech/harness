@@ -1111,7 +1111,9 @@ impl<'a> Ui<'a> {
         }
         if self.working() && self.state.activity.is_none() {
             self.state.activity = Some("working");
-            self.state.since = Some(self.clock.moment());
+            if self.state.since.is_none() {
+                self.state.since = Some(self.clock.moment());
+            }
         }
         Ok(changed)
     }
@@ -1466,7 +1468,7 @@ impl<'a> Ui<'a> {
             let client = self.worker()?.owner();
             let lh_core::projection::Start { head, facts } = client.seed()?;
             let frame = client.frame(facts.revision)?;
-            let end = self.state.replay_owner(&client, head)?;
+            let end = self.state.replay_owner(&client, head, facts.started_ms)?;
             Ok((facts, frame, end))
         })();
         match loaded {
@@ -1634,7 +1636,7 @@ impl<'a> Ui<'a> {
         meta.cost = cfg.profile.cost.is_some();
         let mut staged = State::new(meta, Host::default(), self.clock.clone());
         staged.core.window = self.state.core.budget();
-        let seen = staged.replay_owner(&client, head)?;
+        let seen = staged.replay_owner(&client, head, facts.started_ms)?;
         let core = staged.view.core;
         Ok(Opened {
             cfg,
@@ -3667,6 +3669,34 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_a_running_session_keeps_its_turns_start() {
+        let (peer, arrived, go) = held(vec![text("one")], 0);
+        let (_tmp, config, sessions) = setup(&peer.url, json!({}));
+        let mut a = Ui::test(&config, &sessions, None, None);
+        a.key("one");
+        arrived.recv_timeout(HANG).unwrap();
+        let path = a.path.clone();
+        let started = last(&path, "started")["at_ms"].as_u64().unwrap();
+        // This view opens the session 75 s after the turn began.
+        let clock = Clock::test(None);
+        clock.advance(Duration::from_secs(75));
+        let cfg = Config::load(&config, None).unwrap();
+        let mut b = Ui::new(cfg.clone(), &config, &sessions, clock).unwrap();
+        b.state.local.width = 1000;
+        b.open(cfg, path, None).unwrap();
+        let expected = Duration::from_millis(lh_host::clock::TEST_START_MS + 75_000 - started);
+        assert_eq!(b.state.turn_time(), Some(expected), "opened mid-turn");
+        assert!(b.rule().contains("1m"), "{:?}", b.rule());
+        // Reading the log again keeps the start the record wrote.
+        assert!(b.reload());
+        assert_eq!(b.state.turn_time(), Some(expected), "reloaded mid-turn");
+        go.send(()).unwrap();
+        a.idle();
+        drop(b);
+        assert_eq!(peer.finish().len(), 1);
+    }
+
+    #[test]
     fn a_view_shows_and_cancels_another_views_work_not_its_idle_lifetime_lock() {
         let (peer, arrived, go) = held(vec![text("one"), text("two")], 1);
         let (_tmp, config, sessions) = setup(&peer.url, json!({}));
@@ -4151,7 +4181,7 @@ mod physical_acceptance {
             let mut state = State::new(Meta::default(), Host::default(), Clock::test(None));
             state.core.window = 256 * 1024;
             let head = client.seed().unwrap().head;
-            state.replay_owner(&client, head).unwrap();
+            state.replay_owner(&client, head, None).unwrap();
             let origin = |state: &State| state.core.origin().unwrap().position();
             let first = |state: &State| state.body.iter().any(|row| row.text() == "FIRST PROMPT");
             let latest = origin(&state);
@@ -4179,7 +4209,7 @@ mod physical_acceptance {
             );
             assert!(state.core.detached);
             let head = client.seed().unwrap().head;
-            state.replay_owner(&client, head).unwrap();
+            state.replay_owner(&client, head, None).unwrap();
             assert_eq!(origin(&state), latest);
             assert!(!state.core.detached);
         });

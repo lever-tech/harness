@@ -177,6 +177,21 @@ impl Launches {
     }
 }
 
+/// One child as the strip shows it: its session id, its name within the
+/// session, what it does, and when its run began, on this view's clock. The
+/// record times the start on the wall clock, which is not this clock's origin.
+fn agent_row(clock: &Clock, sessions: &Path, agent: session::spending::Agent) -> Child {
+    let id = session::id::argument(Some(sessions), &agent.path);
+    let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
+    Child {
+        id,
+        name,
+        busy: agent.busy == Some(true),
+        activity: agent.activity,
+        since: agent.started_ms.map(|at| clock.moment_of_wall(at)),
+    }
+}
+
 pub(crate) struct Worker {
     pub(crate) started: Instant,
     pub(crate) receiver: Option<Receiver<Vec<Message>>>,
@@ -259,13 +274,14 @@ impl Worker {
         );
         let replay = Replay::default();
         let requested = replay.requested.clone();
+        let reading_clock = clock.clone();
         let thread = thread::Builder::new()
             .name("session-view".into())
             .spawn(move || {
                 let mut outbox = Outbox::new(channel, wake);
                 // The foreground has already replayed what it shows; this
                 // reader follows on from there.
-                let mut files = Files::new(&session_path, &sessions, start);
+                let mut files = Files::new(&session_path, &sessions, start, reading_clock);
                 files.replay = Some(requested.clone());
                 let mut since = 0;
                 'read: while !stop.load(Ordering::Relaxed) {
@@ -720,6 +736,9 @@ impl Seen {
 /// the children's spending and activity, from their logs.
 struct Files {
     sessions: PathBuf,
+    /// The view's clock: a child's record times its start on the wall clock,
+    /// and its row shows it on this one.
+    clock: Clock,
     cursor: lh_core::projection::Follow,
     replay: Option<Arc<Mutex<Option<ReplayAt>>>>,
     spending: session::spending::Spending,
@@ -742,9 +761,10 @@ struct Files {
     joined: bool,
 }
 impl Files {
-    fn new(path: &Path, sessions: &Path, start: u64) -> Self {
+    fn new(path: &Path, sessions: &Path, start: u64, clock: Clock) -> Self {
         Self {
             sessions: sessions.to_owned(),
+            clock,
             cursor: lh_core::projection::Follow {
                 log: start,
                 ..Default::default()
@@ -881,17 +901,7 @@ impl Files {
         let mut agents: Vec<_> = snapshot
             .agents
             .into_iter()
-            .map(|agent| {
-                let id = session::id::argument(Some(&self.sessions), &agent.path);
-                let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
-                Child {
-                    id,
-                    name,
-                    busy: agent.busy == Some(true),
-                    activity: agent.activity,
-                    since: agent.started_ms.map(lh_core::Moment::from_millis),
-                }
-            })
+            .map(|agent| agent_row(&self.clock, &self.sessions, agent))
             .collect();
         agents.sort_by(|a, b| b.busy.cmp(&a.busy).then_with(|| a.name.cmp(&b.name)));
         let spent = (snapshot.total, agents);
@@ -1072,7 +1082,7 @@ mod tests {
             .accepted(&de!({"receipt": receipt, "run": run, "queued": queued, "log_end": null}));
     }
     fn files(end: u64) -> Files {
-        Files::new(Path::new("."), Path::new("."), end)
+        Files::new(Path::new("."), Path::new("."), end, Clock::test(None))
     }
     fn publish(files: &mut Files, sender: &mut Outbox, status: Status) {
         files.publish(sender, status, WatchAt::default()).unwrap();
@@ -1768,6 +1778,27 @@ mod tests {
         publish(&mut files, &mut sender, warned(8, "same warning é"));
         publish(&mut files, &mut sender, status(None, Vec::new()));
         assert_eq!(lone(&sent(&mut sender, &receiver)), Some("same warning é"));
+    }
+    #[test]
+    fn a_childs_start_is_timed_on_this_views_clock_not_on_the_wall_clock() {
+        let clock = Clock::test(None);
+        clock.advance(Duration::from_secs(90));
+        let agent = session::spending::Agent {
+            name: "parent/review".into(),
+            path: PathBuf::from("/sessions/parent/agents/review"),
+            busy: Some(true),
+            activity: Some("working"),
+            started_ms: Some(lh_host::clock::TEST_START_MS + 30_000),
+        };
+        let child = agent_row(&clock, Path::new("/sessions"), agent);
+        assert_eq!(child.id, "parent/review");
+        assert_eq!(child.name, "review");
+        assert!(child.busy);
+        assert_eq!(
+            child.since.map(|since| clock.elapsed(since)),
+            Some(Duration::from_secs(60)),
+            "the child has run a minute on this view's clock"
+        );
     }
     #[test]
     fn pending_snapshots_distinguish_identical_inputs_and_preserve_newer_admissions() {
