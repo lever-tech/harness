@@ -1,5 +1,5 @@
 //! Admission is a journal transaction on the engine's stack, also while an
-//! effect waits. The mailbox contains uncommitted commands, never accepted work.
+//! effect waits. The mailbox holds uncommitted commands, never accepted work.
 use crate::host::Host;
 use lh_core::{
     error::{Error, Result},
@@ -40,8 +40,8 @@ pub enum Prepared {
     Retry(u64),
     Fresh { input: u64, record: Box<Record> },
 }
-/// Shared by a normal run and its pre-creation credential wait. This makes no
-/// mutation and never publishes acceptance; the caller still guards, appends
+/// Shared by a normal run and its pre-creation credential wait. It mutates
+/// nothing and never publishes acceptance; the caller still guards, appends
 /// and synchronizes on the resident engine's thread.
 pub fn prepare(history: &History, command: &Command) -> Result<Prepared> {
     if let Some(known) = history.inputs.retry(
@@ -80,8 +80,6 @@ pub fn accept(host: &mut dyn Host, command: &Command, defer: bool) -> Result<u64
         }
     }
 }
-/// What every effect wait services on the engine's stack: acknowledgments,
-/// admissions, then reads.
 pub fn service(host: &mut dyn Host) {
     for command in host.acknowledgements() {
         let result = acknowledge(host, &command);

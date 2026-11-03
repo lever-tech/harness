@@ -41,10 +41,8 @@ use std::{
     time::Duration,
 };
 
-/// The first word that makes the spawn tests' binary this program.
 pub const WORKER: &str = "--worker";
 
-/// Does what `words` say, in order.
 pub fn run(words: &[String]) {
     let mut rest = words;
     while let Some((step, after)) = rest.split_first() {
@@ -139,18 +137,15 @@ pub fn run(words: &[String]) {
     }
 }
 
-/// This binary again, which `wrap` and `orphan` run as the worker.
 fn exe() -> PathBuf {
     std::env::current_exe().expect("this binary")
 }
 
-/// A number a step carries.
 fn number(text: &str) -> u64 {
     text.parse()
         .unwrap_or_else(|_| panic!("{text:?} is no number"))
 }
 
-/// Writes all of `bytes` to `fd`; false once the other end is gone.
 fn say(fd: i32, mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is a live slice for the call, and `fd` a descriptor
@@ -165,7 +160,6 @@ fn say(fd: i32, mut bytes: &[u8]) -> bool {
     true
 }
 
-/// Writes `count` zero bytes to `fd`, a chunk at a time.
 fn zeros(fd: i32, count: u64) {
     let chunk = [0u8; 65536];
     let mut left = count;
@@ -178,7 +172,6 @@ fn zeros(fd: i32, count: u64) {
     }
 }
 
-/// Copies stdin to stdout, at most `most` bytes.
 fn cat(most: u64) {
     let mut input = std::io::stdin().take(most);
     let mut output = std::io::stdout();
@@ -196,14 +189,12 @@ fn regular(fd: i32) -> bool {
     read == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
-/// Moves the test clock a program reads, in the file `LH_CLOCK` names.
 fn clock(ms: &str) {
     if let Some(path) = std::env::var_os(VARIABLE) {
         fs::write(path, ms).expect("the test clock");
     }
 }
 
-/// Closes `fd`, which a command's pipe may be.
 fn close(fd: i32) {
     // SAFETY: the descriptor is this process's own.
     unsafe { libc::close(fd) };
@@ -231,7 +222,6 @@ fn stop() {
     }
 }
 
-/// Writes `OUT:ERR` MiB of zeros to stdout and stderr at once.
 fn large(sizes: &str) {
     let (out, err) = sizes.split_once(':').expect("large=OUT:ERR");
     let (out, err) = (number(out) << 20, number(err) << 20);
@@ -431,7 +421,6 @@ fn fd_probe(mode: &str) {
             }
         }
     }
-    // Check every descriptor, including socket I/O, before reporting failure.
     assert!(
         failures.is_empty(),
         "inherited descriptor failures: {failures:?}"

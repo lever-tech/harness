@@ -36,7 +36,7 @@ pub struct Layer {
     /// one is offered. The file's own.
     pub default: Option<String>,
     /// Each profile is a provider and a model, and may set any field the
-    /// reference marks both or profile, never one it marks file. The file's
+    /// reference marks both or profile, never one marked file. The file's
     /// own; a profile holds no profiles.
     pub profiles: Option<BTreeMap<String, Layer>>,
     /// Files applied beneath this one, later over earlier, each path relative
@@ -49,9 +49,9 @@ pub struct Layer {
     pub cache_warming: Option<warming::Mode>,
     /// Left out of what lh lists and picks on its own; naming it still works.
     pub hidden: Option<bool>,
-    /// A URL: where requests go, required. Plain http is refused to any host
-    /// but a loopback one unless `allow_http`, as is anything a URL would have
-    /// to escape.
+    /// A URL: where requests go, required. Plain http reaches only a loopback
+    /// host unless `allow_http`, and a URL with a character to escape is
+    /// refused.
     pub endpoint: Option<String>,
     /// The model's id at the provider; required, 1 to 256 bytes.
     pub model: Option<String>,
@@ -61,8 +61,8 @@ pub struct Layer {
     /// per turn, in the config's directory, outside the session's shell.
     /// Left out for a server that wants no key.
     pub api_key_command: Option<String>,
-    /// Output cap; required on `anthropic_messages`. The provider is the
-    /// authority on its own smaller ceiling, and names it in a 400.
+    /// Output cap; required on `anthropic_messages`. The provider's own
+    /// ceiling may be smaller, and its 400 names it.
     pub max_tokens: Option<Int<1, { u32::MAX }>>,
     /// How long Claude keeps the cached prompt; default `1h`. Only on
     /// `anthropic_messages`, and refused on any other wire.
@@ -127,11 +127,11 @@ pub struct Layer {
     /// file's replaces the default's, which allows every `agent` call.
     pub policy: Option<Policy>,
     /// A shell command that prints the shell a new session's commands run
-    /// through, one word per line: the program, then its arguments, with
-    /// each command appended last. It runs once, in `/bin/sh` where the `lh`
-    /// that starts the session runs, at most 4096 bytes; the session keeps
-    /// what it printed, which `/shell` edits. By default, commands run in
-    /// `bash` where the session started; see Shell below.
+    /// through, one word per line: the program, then its arguments, each
+    /// command appended last. It runs once, in `/bin/sh` where the `lh` that
+    /// starts the session runs, at most 4096 bytes; the session keeps what it
+    /// printed, and `/shell` edits it. By default, commands run in `bash`
+    /// where the session started; see Shell below.
     pub shell: Option<String>,
     /// Allow plain HTTP to any host, keys included; a loopback host needs no
     /// setting.
@@ -146,7 +146,7 @@ pub struct Layer {
     /// Ring the bell and post a desktop notification: for an approval that
     /// waits, and for a turn that ends.
     pub notify: Option<bool>,
-    /// Record additional local execution metadata for later analysis; nothing
+    /// Record extra local execution metadata for later analysis; nothing
     /// is uploaded.
     pub tracing: Option<bool>,
     /// The UI's four colors; see Colors below.
@@ -234,7 +234,7 @@ impl Accepts for Vec<Kind> {
     }
 }
 /// A closed set's names, in the order given, spelled as the file writes them:
-/// the serde name each type already answers to.
+/// the serde name each type answers to.
 fn spelled<T: Serialize>(all: &[T]) -> Vec<String> {
     (all.iter())
         .filter_map(|value| match serde_json::to_value(value) {

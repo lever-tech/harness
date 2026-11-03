@@ -1,14 +1,12 @@
-//! The lines a running turn reports for the views that join it, held in this
-//! runtime's memory: a turn's durable record is written once, when it ends;
-//! until then its reply exists only here. Only the latest run's lines are
-//! kept, and they go when the next run begins.
+//! The lines a running turn reports live in this runtime's memory: a turn's durable
+//! record is written once, when it ends, and until then its reply exists only here.
+//! Only the latest run's lines are kept, and they go when the next run begins.
 //!
-//! Every line carries `at`, the log length when it was written, so a view
-//! reads these lines and the log's records as one stream, through one call
-//! to the runtime: [`Live::follow`]. The lines only grow while their run
-//! goes on: a reply the turn drops is a `dropping` line, never a rewrite.
-//! Each model step streams at most [`STEP_BYTES`] of text, and one run's
-//! lines take at most [`STREAM_LIMIT`] of memory.
+//! Every line carries `at`, the log length when it was written, so a view reads these
+//! lines and the log's records as one stream through one call to the runtime:
+//! [`Live::follow`]. The lines only grow while their run goes on: a reply the turn
+//! drops is a `dropping` line, never a rewrite. Each model step streams at most
+//! [`STEP_BYTES`] of text, and one run's lines take at most [`STREAM_LIMIT`] of memory.
 use lh_core::error::{Error, Result};
 use lh_core::live::{Kind, Level, Phase};
 use lh_core::lock;
@@ -20,21 +18,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The streamed text one model step keeps; past it the step's text stops
-/// and one note says so. The next step starts again.
+/// The streamed text one model step keeps. Past it the step's text stops and one note
+/// says so; the next step starts again.
 pub(crate) const STEP_BYTES: usize = 8 * 1024 * 1024;
-/// What a step whose text passed [`STEP_BYTES`], or a run whose lines passed
-/// [`STREAM_LIMIT`], says, once.
+/// What one note says, once, when a step's text passed [`STEP_BYTES`] or a run's lines
+/// passed [`STREAM_LIMIT`].
 pub(crate) const CAPPED: &str = "the reply is too long to show while it is written";
-/// What one line costs beyond its text, against the run's limit.
+/// The bytes one line costs beyond its text, against the run's limit.
 const LINE_COST: usize = 128;
-/// Adjacent text a read joins into one item, so a reply of many small
-/// chunks reaches a view as a few events, not one per token.
+/// Adjacent text a read joins into one item, so a reply of many small chunks reaches a
+/// view as a few events, not one per token.
 const JOIN_BYTES: usize = 64 * 1024;
-/// Told after each line: the views of the run read then.
+/// Called after each line, so the run's views read then.
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// One line: its payload and the log length it stands after.
+/// One line holds its payload and the log length it stands after.
 #[derive(Clone, Debug)]
 pub(crate) struct Line {
     pub(crate) at: u64,
@@ -47,20 +45,17 @@ struct Lines {
     /// The `at` of the next line, so `at` never goes backwards.
     at: u64,
     lines: Vec<Line>,
-    /// Text plus [`LINE_COST`] per line, against [`STREAM_LIMIT`].
+    /// The text plus [`LINE_COST`] per line, charged against [`STREAM_LIMIT`].
     bytes: usize,
-    /// The text this model step streamed, and whether it passed the cap.
     step: usize,
     capped: bool,
     full: bool,
-    /// The turn kept none of its reply: only views already on the run
-    /// read on.
+    /// The turn kept none of its reply, so only views already on the run read on.
     discarded: bool,
 }
 impl Lines {
-    /// The line at `index`, with the lines after it before `through` of the
-    /// same kind of text at the same log length joined in, and the index
-    /// after them.
+    /// Returns the line at `index`, joined with the text lines after it before `through` at
+    /// the same log length, and the index after them.
     fn joined(&self, index: usize, through: usize) -> Option<(usize, Line)> {
         let mut line = self.lines.get(index).filter(|_| index < through)?.clone();
         let mut next = index + 1;
@@ -92,8 +87,7 @@ impl Lines {
     }
 }
 
-/// The encoded size a line adds to a reply, at most: escaped text and its
-/// envelope.
+/// The most encoded size a line adds to a reply: its escaped text and its envelope.
 fn cost(line: &Line) -> u64 {
     let text = match &line.kind {
         Kind::Delta { content, .. } | Kind::Note { content, .. } => content.as_str(),
@@ -107,13 +101,13 @@ fn cost(line: &Line) -> u64 {
     escaped.sum::<u64>() + LINE_COST as u64
 }
 
-/// This runtime's lines of a session's latest run: written by its turn,
-/// read by its views. Cheap to clone; every clone is the same lines.
+/// This runtime's lines of a session's latest run, written by its turn and read by its
+/// views. A clone is cheap and sees the same lines.
 #[derive(Clone)]
 pub(crate) struct Live {
     lines: Arc<Mutex<Lines>>,
     wake: Option<Wake>,
-    /// [`STREAM_LIMIT`], but for tests.
+    /// The run's line limit, which is [`STREAM_LIMIT`] except in tests.
     limit: usize,
 }
 impl Default for Live {
@@ -129,7 +123,7 @@ impl Live {
             limit: STREAM_LIMIT,
         }
     }
-    /// Starts run `run`'s lines at log length `at`: the last run's go.
+    /// Starts run `run`'s lines at log length `at`, dropping the last run's lines.
     pub(crate) fn begin(&self, run: u64, at: u64) {
         *lock(&self.lines) = Lines {
             run,
@@ -137,15 +131,13 @@ impl Live {
             ..Lines::default()
         };
     }
-    /// Sets the log length the lines from here carry. A turn sets it after
-    /// every record it appends, so a line never claims to stand before a
-    /// record the log already holds.
+    /// Sets the log length the lines from here carry. A turn sets it after every record it
+    /// appends, so a line never claims to stand before a record the log already holds.
     pub(crate) fn mark(&self, at: u64) {
         let mut lines = lock(&self.lines);
         lines.at = lines.at.max(at);
     }
-    /// Adds one line at the marked length. A request starts a model step,
-    /// and its text cap again.
+    /// Adds one line at the marked length. A request starts a model step and its text cap again.
     pub(crate) fn append(&self, mut kind: Kind) {
         let capped = || Kind::Note {
             content: CAPPED.into(),
@@ -192,14 +184,14 @@ impl Live {
     pub(crate) fn lines(&self) -> Vec<Line> {
         lock(&self.lines).lines.clone()
     }
-    /// The turn kept none of its reply: a view that joins later reads none
-    /// of it, while one already following it reads on to its end.
+    /// The turn kept none of its reply, so a view that joins later reads none of it, while one
+    /// already following reads on to its end.
     pub(crate) fn discard(&self) {
         let mut lines = lock(&self.lines);
         (lines.full, lines.discarded) = (true, true);
     }
-    /// The joined line of run `run` at `index`, before `through`, with the
-    /// index after it: what a view's evicted live prefix reads again.
+    /// The joined line of run `run` at `index`, before `through`, with the index after it:
+    /// what a view's evicted live prefix reads again.
     pub(crate) fn line(&self, run: u64, index: u64, through: u64) -> Option<(u64, Line)> {
         let lines = lock(&self.lines);
         let through = usize::try_from(through).ok()?;
@@ -209,11 +201,10 @@ impl Live {
         let (next, line) = lines.joined(usize::try_from(index).ok()?, through)?;
         Some((next as u64, line))
     }
-    /// One bounded step of the session at `path` after `cursor`, through the
-    /// log length `end` this runtime applied: each live line comes after the
-    /// records up to the length it was written at. A line written before the
-    /// cursor's log length is what the records read already hold. `offset`
-    /// continues a record too large for one step.
+    /// Reads one bounded step of the session at `path` after `cursor`, through the log length
+    /// `end` this runtime applied. Each live line comes after the records up to the length it
+    /// was written at, and a line written before the cursor's log length is what the records
+    /// read already hold. `offset` continues a record too large for one step.
     pub(crate) fn follow(
         &self,
         path: &Path,
@@ -234,9 +225,8 @@ impl Live {
             out.part = Some(follow::part(path, cursor.log, offset, end)?);
             return Ok(out);
         }
-        // The lines this step may take, copied out so that no lock spans the
-        // log's I/O, and the first line it cannot take: the records after
-        // that line's length wait for it.
+        // These are the lines this step may take, copied out so no lock spans the log's I/O,
+        // and the first line it cannot take, so the records after that line's length wait for it.
         let (run, window, cut) = {
             let lines = lock(&self.lines);
             let mut window = Vec::new();
@@ -327,7 +317,6 @@ mod tests {
             shell: None,
         }))
     }
-    /// A log of a header and `names`, and each record's end.
     fn log(path: &Path, names: impl IntoIterator<Item = String>) -> Vec<u64> {
         let header = serde_json::json!({"type":"session",
             "version": lh_host::session::VERSION,
@@ -355,7 +344,6 @@ mod tests {
             level: Level::Detail,
         }
     }
-    /// What `item` shows: a record's name or a line's text.
     fn shown(item: &Item) -> String {
         match item {
             Item::Record {
@@ -416,7 +404,6 @@ mod tests {
                 .items
                 .is_empty()
         );
-        // A cursor past the applied end no longer goes on from it.
         let ahead = live.follow(tmp.path(), end - 1, at, 0);
         assert_eq!(ahead.err().unwrap().name(), "SessionChanged");
     }
@@ -471,7 +458,6 @@ mod tests {
         }
         live.mark(end);
         live.append(note("future"));
-        // A view of another run reads none of these lines.
         let other = live.follow(tmp.path(), end, cursor(start, 2), 0).unwrap();
         assert!(
             other
@@ -493,7 +479,6 @@ mod tests {
         let items: Vec<_> = covered.items.iter().map(shown).collect();
         assert_eq!(items, ["later", "future"]);
         assert!(!covered.more);
-        // A view that follows any run joins this one from its first line.
         let any = Follow {
             only: false,
             ..cursor(end, 0)
@@ -563,10 +548,8 @@ mod tests {
         let (next, joined) = live.line(1, 4, 6).unwrap();
         assert!(matches!(joined.kind, Kind::Delta { content, .. } if content == "afterlate"));
         assert_eq!(next, 6);
-        // A line is bounded by `through`, and only its run reads it.
         assert_eq!(live.line(1, 4, 5).unwrap().0, 5);
         assert!(live.line(2, 0, 6).is_none() && live.line(1, 0, 7).is_none());
-        // Joining stops at its bound: a reply of many chunks is a few events.
         live.begin(2, 0);
         let chunk = "x".repeat(JOIN_BYTES / 2);
         for _ in 0..5 {
@@ -620,7 +603,6 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert!(matches!(&lines[4].kind, Kind::Note { content, .. } if content == CAPPED));
         assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 5);
-        // The next run starts with the whole limit again.
         let tmp = lh_testkit::tempdir();
         let end = log(tmp.path(), [])[0];
         live.begin(2, end);
@@ -630,7 +612,6 @@ mod tests {
         live.append(delta("after"));
         assert_eq!(live.lines().len(), 1, "a discarded run takes no more");
         assert!(live.line(2, 0, 1).is_none());
-        // Its own view reads on to the end; a view joining later reads none.
         let own = live.follow(tmp.path(), end, cursor(end, 2), 0).unwrap();
         assert_eq!(own.items.iter().map(shown).collect::<Vec<_>>(), ["kept"]);
         let any = Follow {

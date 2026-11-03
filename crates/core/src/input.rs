@@ -211,7 +211,6 @@ mod tests {
     fn accepted(input: u64, client: u64, id: u64, text: &str) -> Value {
         json!({"type":"accepted", "input":input, "client":format!("{client:016x}"), "id":id, "text":text, "at_ms":0})
     }
-    /// The answer to a view's retry of its input `id` from client `client`.
     fn retry(history: &History, client: u64, id: u64, text: &str) -> Result<Option<u64>> {
         let client = format!("{client:016x}");
         let found = history

@@ -214,7 +214,6 @@ impl Drop for Server {
         stop(&self.root);
     }
 }
-/// Signal the private runtime a fixture left behind, if it is still running.
 pub(super) fn stop(root: &Path) {
     let Some(socket) = lh_testkit::runtime_socket(root) else {
         return;
@@ -528,8 +527,6 @@ fn navigate(server: &Server, page: &str, text: &str) -> String {
     assert!(page.starts_with("/s/") && page.ends_with('/'), "{response}");
     page
 }
-/// The first control a fresh page stream names: what the page posts against.
-/// An idle one names no run.
 fn current(server: &Server, page: &str) -> Value {
     let mut events = server.events(page);
     loop {
@@ -663,7 +660,6 @@ fn private_phone_entry_releases_idle_runtime_then_autostarts_new_work() {
     assert_log(&old_log, "accepted before closing browser");
 
     let next = navigate(&server, &first, "/new after idle");
-    // Navigation does not eagerly restart execution resources.
     assert!(lh_testkit::runtime_socket(tmp.path()).is_none());
     let new = prompt(
         &server,
@@ -752,7 +748,6 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
     assert_eq!(rejected.json(400)["error"], "InvalidContentType");
     assert!(!log.exists());
 
-    // Exact public headers do admit work, using the same private socket.
     let mut events = server.events(&page);
     prompt(&server, &page, "authorized private backend prompt");
     reply(provider.arrived(0));
@@ -806,7 +801,6 @@ fn private_phone_cli_enforces_headers_permissions_and_options_before_session_eff
         let stderr = fs::read_to_string(tmp.path().join("rejected.stderr")).unwrap();
         assert!(!status.success(), "accepted unsafe options: {options:?}");
         assert!(stderr.contains(expected), "{options:?}: {stderr}");
-        // Rejected options did not change the session.
         assert_eq!(fs::read(&log).unwrap(), before, "{options:?}");
         assert!(!tmp.path().join("rejected.sock").exists());
         assert!(!tmp.path().join("public/rejected.sock").exists());
@@ -932,7 +926,6 @@ fn private_phone_answers_a_terminal_turn_then_starts_fresh_work_after_runtime_ex
 
     let fresh = navigate(&server, page, "/new fresh phone work after terminal exit");
     assert_ne!(fresh, page);
-    // Navigation does not eagerly start a runtime.
     assert!(lh_testkit::runtime_socket(tmp.path()).is_none());
     let mut fresh_events = server.events(&fresh);
     let fresh_prompt = "fresh phone work with no old terminal or runtime";

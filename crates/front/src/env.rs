@@ -6,8 +6,8 @@ use lh_core::meta::Meta;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The facts a view is made with. `window` is how many bytes of transcript
-/// the view keeps before its oldest rows leave.
+/// `window` says how many bytes of transcript the view keeps before its oldest
+/// rows leave.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Env {
@@ -17,7 +17,6 @@ pub struct Env {
     pub window: Option<usize>,
 }
 impl Env {
-    /// The bytes this view's window keeps.
     pub fn budget(&self) -> usize {
         match self.window {
             Some(bytes) => bytes.max(1024),
@@ -46,7 +45,7 @@ mod tests {
     }
 }
 
-/// Only public UI choices cross to a page. Never serialize the host configuration.
+/// Only the public UI choices cross to a page; the host configuration never does.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UiSettings {

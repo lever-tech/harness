@@ -49,13 +49,14 @@ pub enum Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Blocks {
     block: Block,
-    /// Only the FIRST raw row waits for its possible delimiter. Every later
-    /// table row streams directly to the SAME window; no retained table copy.
+    /// Only the first raw row waits for its possible delimiter. Every later
+    /// table row streams directly into the same window, with no retained copy.
     table: Option<String>,
     /// The last text row, held until the next row says whether it was a
     /// heading's own row or the row under it is a rule.
     pending: Option<Pending>,
-    /// The row before this one was blank: an indented row after it is code.
+    /// This is set when the row before was blank, which makes an indented row
+    /// code.
     blank: bool,
 }
 
@@ -160,14 +161,13 @@ impl Blocks {
             blank: mark.blank,
         })
     }
-    /// A fence is open: every row until its close is code.
     pub fn fenced(&self) -> bool {
         matches!(self.block, Block::Fence)
     }
-    /// The rows `text` adds to the transcript: none while a fence or a table
-    /// is open, one for most rows, and one per table row when the table ends.
-    /// The last text row stays pending, so an underline can turn it into a
-    /// heading; `pending` and `flush` cover it. The rows carry no id: the
+    /// The rows `text` adds to the transcript: none while a fence or a table is
+    /// open, one for most rows, and one per table row when the table ends. The
+    /// last text row stays pending, so an underline can turn it into a heading,
+    /// and `pending` and `flush` cover it. The rows carry no id, because the
     /// transcript numbers them as it appends them.
     pub fn push(&mut self, raw: &str, style: Style) -> lh_core::error::Result<Vec<Row>> {
         if raw.len() > RAW_BYTES {
@@ -177,7 +177,6 @@ impl Blocks {
         let text = shown.as_ref();
         let mut rows = Vec::new();
         if text.trim().is_empty() && !self.fenced() {
-            // A blank row ends a table and a paragraph.
             rows.extend(self.close());
             self.blank = true;
             return Ok(rows);
@@ -197,7 +196,6 @@ impl Blocks {
             rows.push(row(kind, line));
             return Ok(rows);
         }
-        // A row that opens a fence, carrying the tag the model wrote.
         if let Some(tag) = fence(text) {
             rows.extend(self.close());
             rows.push(row(RowKind::FenceOpen { lang: tag }, fence_row(text)));
@@ -230,7 +228,6 @@ impl Blocks {
             self.blank = false;
             return Ok(rows);
         }
-        // An underline turns the row above it into a heading, and is consumed.
         if let Some(held) = self.pending.as_ref().filter(|_| underline(text)) {
             let held = held.row();
             let mut heading = row(
@@ -280,7 +277,8 @@ impl Blocks {
             self.blank = false;
             return Ok(rows);
         }
-        // Four spaces after a blank row, where no list item came before it.
+        // Four spaces after a blank row, with no list item before it, are an
+        // indented code row.
         if self.blank && !matches!(self.block, Block::List) && text.starts_with("    ") {
             rows.push(row(
                 RowKind::FenceBody,
@@ -324,8 +322,8 @@ impl Blocks {
         }
         Ok(rows)
     }
-    /// The last row the parser read, still waiting for the row that would
-    /// turn it into a heading.
+    /// The last row the parser read, still waiting for the row that would turn
+    /// it into a heading or make it a table's header.
     pub fn pending(&self) -> Option<Row> {
         self.pending
             .as_ref()
@@ -345,7 +343,6 @@ impl Blocks {
         self.blank = false;
         rows
     }
-    /// The rows a block's end adds: the table's, then the pending text row.
     fn close(&mut self) -> Vec<Row> {
         let mut rows = Vec::new();
         if let Some(first) = self.table.take() {
@@ -363,14 +360,12 @@ fn checkpoint_error() -> lh_core::error::Error {
     lh_core::error::Error::new("ProjectionChanged")
 }
 
-/// A row the parser built, before the transcript gives it an id.
 fn row(kind: RowKind, line: Line) -> Row {
     Row::new(0, kind, line)
 }
 
-/// A fence's own row: its backticks in the secondary color, so they read as
-/// the fence's frame, and the tag after them in the foreground color, as the
-/// content under it is.
+/// A fence's own row: its backticks in the secondary color read as the fence's
+/// frame, and the tag after them is foreground, as the content under it is.
 fn fence_row(text: &str) -> Line {
     let indent = text.len() - text.trim_start_matches(' ').len();
     let rest = &text[indent..];
@@ -398,21 +393,22 @@ fn fence(text: &str) -> Option<Range<usize>> {
     })
 }
 
-/// Whether a row is a table row: it opens and closes with a pipe.
+/// Answers whether a row is a table row: it opens and closes with a pipe.
 fn pipe(text: &str) -> bool {
     let text = text.trim();
     text.len() > 1 && text.starts_with('|') && text.ends_with('|')
 }
 
-/// Whether a row underlines the row above it: `=` or `-`, alone on the row.
+/// Answers whether a row underlines the row above it: `=` or `-`, alone on the
+/// row.
 fn underline(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
         && (text.bytes().all(|byte| byte == b'=') || text.bytes().all(|byte| byte == b'-'))
 }
 
-/// Whether a row is a rule: three or more of `-`, `*` or `_`, and nothing
-/// else on the row.
+/// Answers whether a row is a rule: three or more of `-`, `*` or `_`, and
+/// nothing else on the row.
 fn rule(text: &str) -> bool {
     let text = text.trim();
     text.len() >= 3
@@ -421,9 +417,9 @@ fn rule(text: &str) -> bool {
             .any(|mark| text.chars().all(|ch| ch == *mark))
 }
 
-/// The indent, marker and content of a list row: `-`, `*`, `+`, `N.` or `N)`
-/// after at most three spaces, with one space after it. `-3` is a number and
-/// `*` alone is not a list.
+/// Splits a list row into its indent, marker, and content: `-`, `*`, `+`, `N.`
+/// or `N)` after at most three spaces, with one space after it. `-3` is a
+/// number, and `*` alone is not a list.
 fn list(text: &str) -> Option<(usize, &str, &str)> {
     let indent = text.len() - text.trim_start_matches(' ').len();
     if indent > 3 {
@@ -445,7 +441,7 @@ fn list(text: &str) -> Option<(usize, &str, &str)> {
     Some((indent, &rest[..sized], content))
 }
 
-/// The content of a quote row: `>` and the one space after it go.
+/// Strips a quote row: the `>` and the one space after it go.
 fn quote(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('>')?;
     Some(rest.strip_prefix(' ').unwrap_or(rest))
@@ -453,8 +449,9 @@ fn quote(text: &str) -> Option<&str> {
 
 /// A table's rows as table rows: the delimiter row is consumed, the header
 /// row is bold, and each cell keeps its own inline styles. The grid boxes
-/// them; a page lays them out as a `<table>`. Narrow fallback uses these SAME
-/// cell spans, independent of storage fragmentation; no raw-line duplicate.
+/// them; a page lays them out as a `<table>`. The narrow fallback uses these
+/// same cell spans, independent of storage fragmentation, with no raw-line
+/// duplicate.
 fn table_row(raw: &str, header: bool) -> Row {
     let shown = safe_borrowed(raw);
     let style = if header { Style::Bold } else { Style::Plain };
@@ -488,8 +485,8 @@ fn cells(row: &str) -> impl Iterator<Item = &str> {
     row.split('|').map(str::trim)
 }
 
-/// Whether a cell is part of a table's delimiter row: dashes with colons for
-/// the alignment the rows do not show.
+/// Answers whether a cell belongs to a table's delimiter row: dashes with
+/// colons for the alignment the rows do not show.
 fn dashed(cell: &str) -> bool {
     let dashes = cell.trim_matches(':');
     !dashes.is_empty() && dashes.chars().all(|ch| ch == '-')
@@ -503,14 +500,13 @@ fn heading(text: &str) -> Option<&str> {
     ((1..=6).contains(&hashes) && rest.starts_with(' ')).then_some(rest)
 }
 
-/// `text` as spans: its markers removed, its escapes resolved, the styles
-/// those markers pick, and a link's URL after its text.
 fn spans(text: &str, style: Style) -> (Line, Vec<Link>) {
     spans_with(text, style)
 }
 
-/// `spans`, and the links it found: the byte ranges of the line's text that
-/// cover each label.
+/// `text` as spans, with its markers removed, its escapes resolved, and the
+/// styles those markers pick; the links hold the byte ranges of the line's text
+/// that cover each label, and a link's URL follows the text that names it.
 fn spans_with(text: &str, style: Style) -> (Line, Vec<Link>) {
     let output = InlineOutput::parse(text, style);
     (output.line, output.links)
@@ -524,7 +520,6 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
     let mut at = from;
     while at < to {
         let ch = chars[at];
-        // A backslash makes the punctuation after it text, and goes itself.
         if ch == '\\' {
             match chars.get(at + 1).filter(|next| next.is_ascii_punctuation()) {
                 Some(next) => {
@@ -554,7 +549,6 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             }
             continue;
         }
-        // Bold, italic, and the two together, nested and in any order.
         if ch == '*' || ch == '_' {
             let size = run(chars, at, ch, to);
             match quoted(chars, at, ch, size, to) {
@@ -576,7 +570,6 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             }
             continue;
         }
-        // `[text](url)` shows its text, then its URL, which is the link.
         if ch == '['
             && let Some((label, url, next)) = link(chars, at, to)
         {
@@ -596,7 +589,6 @@ fn inline(chars: &[char], from: usize, to: usize, style: Style, output: &mut Inl
             at = next;
             continue;
         }
-        // `<url>` is its own text and its own link.
         if ch == '<'
             && let Some((url, next)) = autolink(chars, at, to)
         {
@@ -748,7 +740,6 @@ fn autolink(chars: &[char], at: usize, to: usize) -> Option<(Range<usize>, usize
     usable.then(|| (at + 1..end, end + 1))
 }
 
-/// `chars` in `range` as a string.
 fn copied(chars: &[char], range: Range<usize>) -> String {
     chars[range].iter().collect()
 }
@@ -788,13 +779,12 @@ impl InlineOutput {
         }
         self.bytes
     }
-    /// Add the plain text collected so far, if any.
     fn take(&mut self, style: Style, plain: &mut String) {
         if !plain.is_empty() {
             self.push(style, std::mem::take(plain));
         }
     }
-    /// Merge adjacent equal styles without revisiting any preceding span.
+    /// Merges adjacent equal styles, and never revisits a preceding span.
     fn push(&mut self, style: Style, text: String) {
         self.bytes += text.len();
         #[cfg(test)]
@@ -818,7 +808,6 @@ mod tests {
     /// The width a block is laid out for here: a table's columns, and a rule.
     const WIDE: usize = 80;
 
-    /// Every block row the lines of `text` become, with the held row flushed.
     fn blocks_of(text: &str) -> Vec<Row> {
         let mut blocks = Blocks::default();
         let mut rows = Vec::new();
@@ -829,34 +818,28 @@ mod tests {
         rows
     }
 
-    /// Every row a text of several rows becomes, block state and all.
     fn all(text: &str) -> Vec<Line> {
         all_at(text, WIDE)
     }
 
-    /// `all`, for a screen `width` columns wide.
     fn all_at(text: &str, width: usize) -> Vec<Line> {
         crate::grid::rows(&blocks_of(text), width)
     }
 
-    /// The one row `text` becomes.
     fn rendered(text: &str) -> Line {
         let mut rows = all(text);
         assert_eq!(rows.len(), 1, "{text:?}");
         rows.pop().unwrap()
     }
 
-    /// The text of every row.
     fn texts(rows: &[Line]) -> Vec<String> {
         rows.iter().map(Line::text).collect()
     }
 
-    /// The spans of one row, as (style, text) pairs.
     fn spans(text: &str) -> Vec<(Style, String)> {
         rendered(text).0
     }
 
-    /// Owned spans from borrowed (style, text) pairs.
     fn owned(spans: &[(Style, &str)]) -> Vec<(Style, String)> {
         spans.iter().map(|(s, t)| (*s, t.to_string())).collect()
     }
@@ -886,7 +869,6 @@ mod tests {
     #[test]
     fn inline_markup_styles_its_text_and_drops_its_markers() {
         let cases: &[(&str, &[(Style, &str)])] = &[
-            // Markers go and their text takes the style they pick.
             (
                 "a **bold** *italic* `code` end",
                 &[
@@ -903,7 +885,6 @@ mod tests {
                 "__bold__ _italic_",
                 &[(S::Bold, "bold"), (S::Plain, " "), (S::Italic, "italic")],
             ),
-            // Emphasis nests, and bold and italic combine.
             ("***both***", &[(S::BoldItalic, "both")]),
             (
                 "**bold _italic_ inside**",
@@ -921,25 +902,18 @@ mod tests {
                     (S::Italic, " inside"),
                 ],
             ),
-            // The same marker twice over is still the style it names.
             ("**a __b__ c**", &[(S::Bold, "a b c")]),
-            // A backslash makes punctuation text, and before a letter is itself.
             ("\\*not italic\\*", &[(S::Plain, "*not italic*")]),
             ("a \\\\ b", &[(S::Plain, "a \\ b")]),
             ("\\`not code\\`", &[(S::Plain, "`not code`")]),
             ("\\d and \\n", &[(S::Plain, "\\d and \\n")]),
-            // A heading keeps its hashes; its own markup is parsed over the
-            // accent the row carries; a tag is text.
             ("## Notes", &[(S::Accent, "## Notes")]),
             ("## a **b**", &[(S::Accent, "## a "), (S::Bold, "b")]),
             ("#notes", &[(S::Plain, "#notes")]),
             ("####### seven", &[(S::Plain, "####### seven")]),
-            // Code spans match their own run of backticks; one space at each
-            // end goes, so the padding for nested ticks reads as the code does.
             ("``a `tick` inside``", &[(S::Code, "a `tick` inside")]),
             ("`` spaced ``", &[(S::Code, "spaced")]),
             ("`a`", &[(S::Code, "a")]),
-            // A link shows its text then its url, and marks the url a link.
             (
                 "[the spec](https://spec.commonmark.org)",
                 &[
@@ -951,13 +925,11 @@ mod tests {
                 "<https://commonmark.org>",
                 &[(S::Link, "https://commonmark.org")],
             ),
-            // A label keeps its own emphasis, and the row still reads as text.
             ("**[a](u)**", &[(S::Bold, "a"), (S::Link, " (u)")]),
         ];
         for (source, expected) in cases {
             assert_eq!(spans(source), owned(expected), "{source}");
         }
-        // Nothing left to show: no row appears.
         assert!(all("# ").is_empty());
     }
 
@@ -975,7 +947,6 @@ mod tests {
             ("[spec](https://x)", "spec (https://x)"),
             ("[a](u)", "a (u)"),
             ("plain", "plain"),
-            // An escaped closer does not close: the markers stay as they are.
             ("*a\\* b", "*a* b"),
         ] {
             assert_eq!(rendered(source).text(), copy, "{source}");
@@ -1070,7 +1041,6 @@ mod tests {
     #[test]
     fn a_fence_keeps_its_rows_and_its_tag_one_to_one() {
         let mut blocks = Blocks::default();
-        // The opening row keeps the tag the model wrote, frame apart.
         let open = blocks.push("```json", Style::Plain).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].kind, RowKind::FenceOpen { lang: 3..7 });
@@ -1078,7 +1048,6 @@ mod tests {
             open[0].line,
             Line::raw(Style::Secondary, "```".into()).and(Style::Plain, "json".into())
         );
-        // Its content is shown as written, unparsed.
         let body = blocks.push("let x = **raw**; `y`", Style::Plain).unwrap();
         assert_eq!(body[0].kind, RowKind::FenceBody);
         assert_eq!(
@@ -1088,7 +1057,6 @@ mod tests {
         let close = blocks.push("```", Style::Plain).unwrap();
         assert_eq!(close[0].kind, RowKind::FenceClose);
         assert_eq!(close[0].line, Line::raw(Style::Secondary, "```".into()));
-        // The fence holds nothing after its closing row.
         assert!(blocks.pending().is_none());
         assert_eq!(blocks.push("plain **text**", Style::Plain).unwrap(), []);
         let held = blocks.flush();
@@ -1105,7 +1073,6 @@ mod tests {
         blocks.push("```", Style::Plain).unwrap();
         blocks.push("still code", Style::Plain).unwrap();
         assert!(blocks.flush().is_empty(), "nothing is added for a fence");
-        // The next block starts as text, not code.
         let pushed = blocks.push("plain", Style::Plain).unwrap();
         assert_eq!(pushed, [], "text waits for the row that would head it");
         let held = blocks.flush();
@@ -1118,18 +1085,14 @@ mod tests {
         assert_eq!(line.text(), "- one two");
         assert_eq!(line.0[0], (Style::Accent, "-".into()));
         assert!(line.0.contains(&(Style::Bold, "two".into())));
-        // The nested span after the marker keeps its own style.
         assert_eq!(rendered("- `a`").0[2], (Style::Code, "a".into()));
-        // A quote is indented and secondary.
         let quote = rendered("> a").0;
         assert!(quote.iter().all(|(style, _)| *style == Style::Secondary));
         for (source, text) in [
-            // Two columns per level, and the marker sits after them.
             ("  - two", "  - two"),
             ("   - three", "  - three"),
             ("10. ten", "10. ten"),
             ("3) three", "3) three"),
-            // A number, or a marker with no space after it, is text.
             ("-3 below zero", "-3 below zero"),
             ("*", "*"),
             ("> quoted **bold**", "  quoted bold"),
@@ -1178,13 +1141,10 @@ mod tests {
             all("Title\n==="),
             [Line::raw(Style::Accent, "Title".into())]
         );
-        // Under a setext heading the row is consumed; alone, `---` is a rule.
         assert_eq!(texts(&all("Sub\n---")), ["Sub"]);
-        // The paragraph's own rows stay: only the row right above goes.
         assert_eq!(texts(&all("one\ntwo\n===")), ["one", "two"]);
     }
 
-    /// The cells of a laid-out table row, cut at the pipes it keeps.
     fn row_cells(row: &str) -> Vec<String> {
         row.trim_matches(PIPE)
             .split(PIPE)
@@ -1192,13 +1152,10 @@ mod tests {
             .collect()
     }
 
-    /// Whether `ch` is one of the box's own vertical marks, at a side or a
-    /// crossing.
     fn vertical(ch: char) -> bool {
         PIPE == ch || "┌┬┐├┼┤└┴┘".contains(ch)
     }
 
-    /// Whether `row` is one of the box's rules: only its marks and dashes.
     fn is_rule(row: &str) -> bool {
         row.chars().all(|ch| vertical(ch) || ch == DASH)
     }
@@ -1220,7 +1177,6 @@ mod tests {
     #[test]
     fn a_table_aligns_its_columns_and_consumes_the_delimiter_row() {
         let rows = all("| a | bbbb |\n|---|:---:|\n| cc | d |");
-        // The box, the bold header, the rule under it, then the body.
         let boxed = [
             "┌────┬──────┐",
             "│ a  │ bbbb │",
@@ -1229,13 +1185,10 @@ mod tests {
             "└────┴──────┘",
         ];
         assert_eq!(texts(&rows), boxed);
-        // The header is bold, and the box itself stays plain.
         assert_eq!(rows[0].0, [(Style::Plain, boxed[0].into())]);
         assert!(rows[1].0.contains(&(Style::Bold, "a".into())));
         assert_eq!(rows[2].0, [(Style::Plain, boxed[2].into())]);
         assert!(rows[3].0.contains(&(Style::Plain, "cc".into())));
-        // A block of pipes with no delimiter row is still laid out in the
-        // box, but its first row is no header: none of it is bold.
         let rows = all("| a | b |\n| c | d |");
         assert_eq!(
             texts(&rows),
@@ -1253,8 +1206,6 @@ mod tests {
 
     #[test]
     fn a_rule_sets_every_table_row_apart_from_the_next() {
-        // Three rows, so two rules inside the box: the header's, and the one
-        // between the two body rows.
         let rows = all("| a | b |\n|---|---|\n| c | d |\n| e | f |");
         let rule = "├───┼───┤";
         let boxed = [
@@ -1267,14 +1218,11 @@ mod tests {
             "└───┴───┘",
         ];
         assert_eq!(texts(&rows), boxed);
-        // The rule is plain and as wide as the rows it parts.
         assert_eq!(rows[4].0, [(Style::Plain, rule.into())]);
         // A row that wraps is parted from the next after its last row, not
         // between the rows it takes.
         let rows = all_at("| a | b |\n|---|---|\n| c | one two three |\n| d | e |", 14);
         let shown = texts(&rows);
-        // The top, the header, the rule under it, the three rows the wrapped
-        // row takes, the rule after them, the last row, and the bottom.
         assert_eq!(shown.len(), 9, "{shown:?}");
         let rules = shown.iter().filter(|row| is_rule(row)).count();
         assert_eq!(rules, 4, "{shown:?}");
@@ -1285,13 +1233,10 @@ mod tests {
     fn a_cell_wider_than_its_column_wraps_inside_it_and_keeps_every_word() {
         let rows = all_at("| a | b |\n|---|---|\n| c | one two three four |", 20);
         let shown = texts(&rows);
-        // Every row is the same width, with its pipes in the same columns.
         let same =
             |row: &String| columns(row) == columns(&shown[0]) && marks(row) == marks(&shown[0]);
         assert!(shown.iter().all(same), "{shown:?}");
         assert!(columns(&shown[0]) <= 20, "{shown:?}");
-        // The top, the header, the rule, the rows the one body row takes, and
-        // the bottom: the cell's words in order, none of them cut.
         assert_eq!(row_cells(&shown[1]), ["a", "b"]);
         assert!(is_rule(&shown[2]) && shown[2].contains('┼'), "{shown:?}");
         let body: Vec<String> = (shown[3..shown.len() - 1].iter())
@@ -1304,10 +1249,8 @@ mod tests {
 
     #[test]
     fn a_table_is_squeezed_to_the_width_it_is_given() {
-        // A table that fits as written is not squeezed at all.
         let rows = all_at("| a | b |\n|---|---|\n| cc | d |", 40);
         assert_eq!(texts(&rows)[1], "│ a  │ b │");
-        // A narrower screen keeps the rows inside it, wrapping the cells.
         let long = "y".repeat(200);
         let rows = all_at(&format!("| a | b |\n|-|-|\n| short | {long} |"), 40);
         let shown = texts(&rows);
@@ -1338,7 +1281,6 @@ mod tests {
         // After a list item the indented row still belongs to the item, so it
         // is parsed as text.
         assert_eq!(texts(&all("- item\n\n    **raw**")), ["- item", "    raw"]);
-        // And without a blank row before it, the four spaces are text.
         assert_eq!(texts(&all("text\n    more")), ["text", "    more"]);
     }
 
@@ -1378,8 +1320,6 @@ mod tests {
         assert_eq!(blocks.flush()[0].text(), "accepted");
     }
 
-    /// Pushes `held` lines of `source`, marks them, and restores a parser
-    /// that resumes at byte `resume`.
     fn restored(
         source: &str,
         held: &[(&str, Style)],

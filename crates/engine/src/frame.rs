@@ -20,8 +20,8 @@ pub fn changed(old: &Frame, new: &Frame) -> Vec<&'static str> {
         .map(|(name, _)| name)
         .collect()
 }
-/// Shared cache economics for an owner preview or the new combined editor
-/// record. An edit invalidates the previous size, rather than reusing it.
+/// Shared cache economics for an owner preview and the combined editor record.
+/// An edit invalidates the previous size rather than reusing it.
 pub fn change(
     old: &Frame,
     new: &Frame,
@@ -32,7 +32,7 @@ pub fn change(
     if old == new {
         return None;
     }
-    // The model reads the prefix anew, or the provider may: effort and
+    // The model re-reads the prefix, or the provider may: effort and
     // extra fields can be part of the cache key. Another endpoint or wire
     // has no cache of this conversation.
     let reread = old.endpoint != new.endpoint

@@ -132,7 +132,6 @@ impl Config {
         file.map_err(|error| error.path(&path))
     }
 
-    /// The names of the profiles in the file at `path`.
     pub fn names(path: &Path) -> Result<Vec<String>> {
         let path = absolute(path)?;
         let names = documents(&path).map(|documents| settings::Config::names(&documents));
@@ -158,7 +157,7 @@ impl Config {
 }
 
 /// A validated view's source and resolved prompts, not a second settings schema.
-/// Re-merging uses the same parser without reopening mutable prompt/config files.
+/// Re-merging uses the same parser, reopening no mutable prompt or config file.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -271,7 +270,7 @@ impl Paths {
 }
 
 /// Write the default configuration to `path`, and whether it did: one
-/// already there as written is kept. One that differs fails, or with
+/// there as written is kept. One that differs fails, or with
 /// `force` moves to `NAME.old`, which must not exist yet; it is replaced
 /// only once its old bytes are on disk there, and a failed write leaves it
 /// as it was.
@@ -334,13 +333,12 @@ fn sync(dir: &Path) -> Result<()> {
 fn parsed(path: PathBuf, source: String, recorded: bool) -> Result<Document> {
     Document::new(path.clone(), source, recorded).map_err(|error| error.path(&path))
 }
-/// The file at `path`, parsed.
 fn document(path: &Path) -> Result<Document> {
     parsed(path.to_owned(), read(path, LIMIT)?, false)
 }
 /// The files a configuration applies, the one named last: what it includes
-/// apply beneath it, a later file over an earlier one. Only the file named
-/// on the command line includes, so there is no cycle to find.
+/// apply beneath it, a later file over an earlier one. Only the command-line
+/// file includes, so there is no cycle to find.
 fn documents(path: &Path) -> Result<Vec<Document>> {
     let root = document(path)?;
     let mut out = Vec::new();

@@ -1,7 +1,6 @@
-//! Length-prefixed JSON over a private Unix socket: one thread per
-//! connection, blocking reads with deadlines. A view's command connection is
-//! answered command by command; its watch connection waits on the session's
-//! version. Slow views never participate in engine callbacks.
+//! Length-prefixed JSON over a private Unix socket, one thread per connection, blocking reads under
+//! deadlines. A view's command connection is answered command by command, and its watch connection
+//! waits on the session's version. Slow views never participate in engine callbacks.
 use super::{owner::Session, reaper::Reaper, registry::Registry};
 use lh_core::error::{Error, Result};
 use lh_core::json;
@@ -37,12 +36,12 @@ const CLIENTS: usize = 64;
 #[cfg(test)]
 const SESSIONS: usize = 32;
 const SHUTDOWN: Duration = Duration::from_secs(5);
-/// How long an idle authority outlives its last connection, so a view that
-/// lets go between requests and attaches again at once (serve's idle tick)
-/// finds the same authority rather than racing its exit.
+/// How long an idle authority outlives its last connection, so a view that lets go
+/// between requests and attaches again at once (serve's idle tick) finds the same
+/// authority rather than racing its exit.
 const LINGER: Duration = Duration::from_millis(250);
-/// Resource exhaustion leaves the listener readable. Back off only that
-/// source, not maintenance, socket lifecycle events or shutdown signals.
+/// Resource exhaustion leaves the listener readable. Only that source is backed off,
+/// never maintenance, socket lifecycle events or shutdown signals.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 fn accept_retry(error: &io::Error, now: Instant) -> Option<Instant> {
@@ -53,8 +52,8 @@ fn accept_retry(error: &io::Error, now: Instant) -> Option<Instant> {
     .then_some(now + ACCEPT_RETRY)
 }
 
-/// Whether the listener may participate, and the earliest concrete deadline.
-/// An expired retry never installs a periodic timer on the ordinary idle path.
+/// Whether the listener may participate, and the earliest concrete deadline. An expired
+/// retry never installs a periodic timer on the ordinary idle path.
 fn accept_wait(
     retry: Option<Instant>,
     now: Instant,
@@ -69,8 +68,8 @@ fn accept_wait(
     }
 }
 
-/// One small nonblocking write, no worker, wait, peer read or identity data.
-/// New streams have an empty send buffer; any write failure simply closes.
+/// One small nonblocking write, with no worker, wait, peer read or identity data. A new
+/// stream has an empty send buffer, and any write failure closes it.
 fn refuse_client(mut stream: UnixStream) {
     const BODY: &[u8] = br#"{"status":"refused","value":"RuntimeClientLimit"}"#;
     let mut frame = [0u8; 4 + BODY.len()];
@@ -86,7 +85,7 @@ struct Shared {
     transports: AtomicUsize,
     next_transport: AtomicU64,
     connections: Mutex<BTreeMap<u64, UnixStream>>,
-    /// Open views by the name a watch connection joins them with.
+    /// Open views, keyed by the name a watch connection joins them with.
     views: Mutex<BTreeMap<String, Weak<Session>>>,
     stopping: AtomicBool,
     attached: AtomicBool,
@@ -105,7 +104,7 @@ impl Drop for Transport {
     fn drop(&mut self) {
         lock(&self.shared.connections).remove(&self.id);
         self.shared.transports.fetch_sub(1, Ordering::AcqRel);
-        // The last connection gone may let the authority exit.
+        // Once the last connection is gone, the authority may exit.
         self.shared.registry.wake.poke();
     }
 }
@@ -118,7 +117,7 @@ impl Drop for View {
     fn drop(&mut self) {
         lock(&self.shared.views).remove(&self.client);
         self.session.detach(&self.client);
-        // Its watch, if one waits, ends rather than outliving the view.
+        // Its watch, if one waits, ends here rather than outliving the view.
         self.session.signal.nudge();
     }
 }
@@ -189,8 +188,8 @@ pub(super) fn serve(root: &Path, ready: Option<mpsc::SyncSender<()>>, clock: Clo
         Wake::new()?,
     )
 }
-/// The real socket/registry/owner loop, on another thread in the same process
-/// so a root-scoped physical observer includes workers as well as the view.
+/// Runs the real socket, registry and owner loop on another thread in the same process, so
+/// a root-scoped physical observer includes workers as well as the view.
 #[cfg(any(test, feature = "testing"))]
 pub(super) fn testing(root: &Path, action: impl FnOnce()) {
     testing_registry(root, |_| action())
@@ -224,7 +223,7 @@ pub(super) fn testing_registry(root: &Path, action: impl FnOnce(&Arc<Registry>))
                 serving,
             ));
         });
-        // Drop before scoped join even if the acceptance assertion unwinds.
+        // The guard drops before the scoped join, even if the acceptance assertion unwinds.
         let stop = Stop { flag, wake };
         receive
             .recv_timeout(std::time::Duration::from_secs(3))
@@ -247,8 +246,7 @@ pub(super) fn serve_signalled(
     lh_host::cancel::wake_on_signal(wake.fd());
     serve_until(root, None, clock, interrupted, wake)
 }
-/// Serve until idle or `interrupted`; whoever sets `interrupted` pokes
-/// `wake`.
+/// Serves until idle or `interrupted`; whoever sets `interrupted` pokes `wake`.
 fn serve_until(
     root: &Path,
     ready: Option<mpsc::SyncSender<()>>,
@@ -257,7 +255,7 @@ fn serve_until(
     wake: Arc<Wake>,
 ) -> Result<()> {
     let root = canonical(root)?;
-    // Lifecycle cleanup must not consume the model/test clock.
+    // Lifecycle cleanup must not consume the model or test clock.
     let reaper = Reaper::new(Clock::default(), Some(wake.clone()))?;
     let registry = Registry::with_reaper(Some(root.join("sessions")), clock, true, reaper, wake)?;
     serve_with_registry(&root, ready, interrupted, Clock::default(), registry)
@@ -271,7 +269,7 @@ fn serve_with_registry(
 ) -> Result<()> {
     let root = canonical(root)?;
     let identity = Identity::current()?;
-    // The name is checked against the platform's bound before binding.
+    // The socket name is checked against the platform's bound before the bind.
     socket(&root, &identity)?;
     let directory = Directory::open(&root)?;
     // Another authority of this build holds the lock: it serves this root.
@@ -323,8 +321,8 @@ fn serve_with_registry(
             let (stream, _) = match listener.accept() {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                // Keep authority over accepted work, but do not poll a
-                // readable listener again until resource retry is due.
+                // Authority over accepted work is kept, but a readable listener is not polled again
+                // until the resource retry is due.
                 Err(error) => {
                     accept_after = accept_retry(&error, startup.now());
                     break;
@@ -355,8 +353,8 @@ fn serve_with_registry(
                 }
                 if !cleanup_failed && shared.registry.reaper.idle() {
                     shared.close_connections();
-                    // Every owner and MCP set is reaped, even if a view still
-                    // retains its Session. No callback lock is held here.
+                    // Every owner and MCP set is reaped, even if a view still retains its Session,
+                    // and no callback lock is held here.
                     shared.registry.clear();
                     return Err(Error::new(Error::RUNTIME_INTERRUPTED));
                 }
@@ -364,14 +362,13 @@ fn serve_with_registry(
             if startup.now() >= end {
                 shared.close_connections();
                 guard.remove();
-                // No timed join can force uninterruptible trusted host code
-                // to return. Do not release authority while it still runs:
-                // the real runtime exits with its lock held until process
-                // death. No durable completion or queue-resume claim is made.
+                // No timed join can force uninterruptible trusted host code to return, so authority
+                // is not released while it still runs: the real runtime exits with its lock held
+                // until process death. No durable completion or queue-resume claim is made.
                 #[cfg(not(any(test, feature = "testing")))]
                 {
-                    // SAFETY: immediate process termination is intentional
-                    // after the bounded cooperative cleanup deadline.
+                    // SAFETY: immediate process termination is intentional after the bounded
+                    // cooperative cleanup deadline.
                     unsafe { libc::_exit(130) }
                 }
                 #[cfg(any(test, feature = "testing"))]
@@ -396,8 +393,8 @@ fn serve_with_registry(
         if idle && left.is_zero() {
             return Ok(());
         }
-        // Sleep until a connection, a change, or the next due moment: an
-        // owner's timer, or the end of an idle authority's wait.
+        // The loop sleeps until a connection, a change, or the next due moment: an owner's timer,
+        // or the end of an idle authority's wait.
         let mut due = shared.registry.due();
         if idle || !attached {
             due = Some(due.map_or(left, |due| due.min(left)));
@@ -412,9 +409,9 @@ fn begin_shutdown(shared: &Shared, wake: &Arc<Wake>) -> (Vec<thread::JoinHandle<
     let mut cleanup_failed = false;
     shared.registry.interrupt();
     let sessions = shared.registry.snapshot();
-    // Waiting for work to stop or reaping MCP can wait on trusted
-    // host/kernel code. Keep it off the bounded authority loop.
-    // At most SESSIONS cleanup workers exist, and authority stays held.
+    // Waiting for work to stop, or reaping MCP, can wait on trusted host or kernel code, so it
+    // stays off the bounded authority loop. At most SESSIONS cleanup workers exist, and authority
+    // stays held.
     for session in sessions {
         let done = wake.clone();
         match thread::Builder::new()
@@ -462,9 +459,8 @@ fn handle(
         watch_wake: None,
     };
     loop {
-        // An opened view may stay idle indefinitely, including while its
-        // editor is open; a stop closes the socket under it. A partial frame
-        // still has one absolute deadline.
+        // An opened view may stay idle indefinitely, even with its editor open, because a stop
+        // closes the socket under it. A partial frame still has one absolute deadline.
         let idle = connection.view.is_some() || connection.joined.is_some();
         let bytes = match incoming(&mut stream, (!idle).then_some(WAIT))? {
             Some(bytes) => bytes,
@@ -597,9 +593,9 @@ impl Connection<'_> {
                             && (lock(&self.shared.views)).contains_key(&client)
                         {
                             let left = end.saturating_duration_since(clock.now());
-                            // An incoming command interrupts a watch on this same
-                            // socket. Reply in FIFO order; never interpret input
-                            // here or retry an action. This also notices detach.
+                            // An incoming command interrupts a watch on this same socket, so
+                            // replies stay in FIFO order: this code never interprets input here and
+                            // never retries an action. The check also notices a detach.
                             if left.is_zero() || wake.wait(Some(stream.as_raw_fd()), Some(left)) {
                                 break;
                             }
@@ -611,8 +607,8 @@ impl Connection<'_> {
         }
     }
 }
-/// One connection owns at most16MiB of editor decoding scratch. No partial
-/// upload reaches the engine or survives a failed part/disconnected socket.
+/// One connection owns at most 16MiB of editor decoding scratch, and no partial upload
+/// reaches the engine or survives a failed part or a disconnected socket.
 fn write_part(
     session: &Arc<Session>,
     assembly: &mut lh_core::projection::Assembly,
@@ -669,7 +665,6 @@ fn write_part(
         }
     }
 }
-/// One command of an opened or joined view.
 fn command_reply(
     shared: &Arc<Shared>,
     session: &Arc<Session>,
@@ -720,11 +715,11 @@ fn command_reply(
                 .status(session, client, returned, warnings, claim)
                 .map(|(version, status)| Reply::Changed { version, status })
         }
-        // A change the runtime did not make, such as a view's own write to
-        // the log: every watch of the session reads it.
+        // A change the runtime did not make, such as a view's own write to the log, wakes every
+        // watch of the session.
         Action::Wake => {
-            // External idle writes become visible only after the sole owner
-            // validates and applies them; never authorize physical EOF.
+            // An external idle write becomes visible only after the sole owner validates and
+            // applies it, so physical EOF never authorizes anything.
             if session.busy().is_none() {
                 session.read(lh_core::projection::Read::Facts)?;
             }
@@ -784,11 +779,9 @@ mod tests {
     fn identity() -> Identity {
         Identity::current().unwrap()
     }
-    /// A client of the session at `path`, under `sessions`.
     fn open(cfg: &Config, path: &Path, sessions: &Path) -> Client {
         Client::open(cfg, path, sessions, None, Clock::test(None), crate::START).unwrap()
     }
-    /// A runtime serving `root`, once it is ready.
     fn served(root: &Path) -> thread::JoinHandle<Result<()>> {
         let root = root.to_owned();
         let (ready, receive) = mpsc::sync_channel(1);
@@ -796,18 +789,15 @@ mod tests {
         receive.recv_timeout(HANG).unwrap();
         join
     }
-    /// A created sessions directory under `root`, and its session "one".
     fn one_session(root: &Path) -> (PathBuf, PathBuf) {
         let sessions = root.join("sessions");
         file::create_dir(&sessions).unwrap();
         let path = sessions.join("one");
         (sessions, path)
     }
-    /// The configuration under `root` aimed at `peer`'s chat endpoint.
     fn aimed_at(root: &Path, peer: &Peer) -> Config {
         config_at(root, &format!("{}/chat/completions", peer.url))
     }
-    /// The value `ready` yields, waiting at most the hang bound.
     fn spin<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         let clock = Clock::default();
         let end = clock.now() + HANG;
@@ -819,25 +809,21 @@ mod tests {
             thread::yield_now();
         }
     }
-    /// The first question `client` polls.
     fn asked(client: &Client) -> Question {
         spin("question was not published", || {
             client.status(true).unwrap().questions.into_iter().next()
         })
     }
-    /// The claiming status `client` polls once its session is idle.
     fn idle(client: &Client, what: &str) -> Status {
         spin(what, || {
             Some(client.status(true).unwrap()).filter(|s| s.busy.is_none())
         })
     }
-    /// Joins the runtime at `root` once it removed its socket.
     fn exited(root: &Path, join: thread::JoinHandle<Result<()>>) {
         let gone = || (!socket_path(root).unwrap().exists()).then_some(());
         spin("authority did not exit", gone);
         join.join().unwrap().unwrap();
     }
-    /// The authority lock `name` under `root`, held.
     fn held(root: &Path, name: &str) -> fs::File {
         let lock = Directory::open(root)
             .unwrap()
@@ -846,7 +832,6 @@ mod tests {
         assert!(file::lock(&lock).unwrap());
         lock
     }
-    /// Whether `root`'s authority lock is free.
     fn free(root: &Path) -> bool {
         let lock = Directory::open(root)
             .unwrap()
@@ -864,7 +849,6 @@ mod tests {
             name: None,
         }
     }
-    /// The user messages the session at `path` logged.
     fn users(path: &Path) -> Vec<String> {
         let records = lh_testkit::records(&path.join("conversation.jsonl"));
         let user = |r: &serde_json::Value| r["type"] == "message" && r["message"]["role"] == "user";
@@ -873,7 +857,6 @@ mod tests {
             .map(|r| r["message"]["content"].as_str().unwrap().to_owned())
             .collect()
     }
-    /// The user messages of the model request `body`.
     fn sent_users(body: &[u8]) -> Vec<String> {
         let body: serde_json::Value = serde_json::from_slice(body).unwrap();
         let messages = body["messages"].as_array().unwrap().iter();
@@ -956,8 +939,8 @@ mod tests {
                 .len()
         };
         let facts0 = facts();
-        // A valid Edit larger than one 8MiB transport frame, not a new limit:
-        // nine answers, each within the 1MiB text limit.
+        // A valid edit larger than one 8MiB transport frame, not a new limit: nine answers, each
+        // within the 1MiB text limit.
         let added = 9;
         let answer = || {
             Entry::New(Box::new(Message::text(
@@ -973,8 +956,8 @@ mod tests {
         };
         let encoded = json::encode(&edit, ASSEMBLY_BYTES).unwrap();
         assert!(encoded.len() > FRAME && encoded.len() < ASSEMBLY_BYTES);
-        // Deliberately split the first multibyte scalar, then retain full
-        // 64KiB parts. Each envelope must preserve bytes, not decode UTF-8.
+        // This deliberately splits the first multibyte scalar and then keeps full 64KiB parts,
+        // because each envelope must preserve bytes, not decode UTF-8.
         let split = encoded.iter().position(|&byte| byte == 0xc3).unwrap() + 1;
         assert!(split < FRAGMENT_BYTES);
         assert_eq!(&encoded[split - 1..=split], "é".as_bytes());
@@ -1015,7 +998,6 @@ mod tests {
             assert_eq!(decoded, fragment);
             decoded
         };
-        // Wire decoding enforces the per-fragment bound before staging.
         let mut oversized = serde_json::to_value(Action::Write { fragment: make(0) }).unwrap();
         oversized["fragment"]["bytes"] =
             lh_core::base64::encode(&vec![0; FRAGMENT_BYTES + 1]).into();
@@ -1072,7 +1054,6 @@ mod tests {
         }
         let after = facts();
         assert_eq!((after.messages, after.prompts), (2 + added as u64, 1));
-        // Replaying the completed upload cannot reapply it against a new fold.
         for offset in offsets {
             let part = round_trip(make(offset));
             let complete = part.next.is_none();
@@ -1189,8 +1170,8 @@ mod tests {
         prompt(&client, "initial", Some(0)).unwrap();
         asked(&client);
         prompt(&client, "queued\nnever executed", None).unwrap();
-        // A private flag avoids changing the unit suite's process-wide signal
-        // handlers. Production passes the flag installed by cancel::Signals.
+        // A private flag keeps the unit suite from changing its process-wide signal
+        // handlers; production passes the flag that cancel::Signals installs.
         interrupted.store(true, Ordering::Release);
         poke.poke();
         let error = completed.recv_timeout(HANG).unwrap().unwrap_err();
@@ -1248,8 +1229,8 @@ mod tests {
             greeting.executable.path, executable.path,
             "retain launch provenance"
         );
-        // Another build: its own socket and lock, and refused should it
-        // answer on this build's name. No protocol number separates builds.
+        // Another build has its own socket and lock, and it is refused if it answers
+        // on this build's name. No protocol number separates builds.
         greeting.executable.digest[0] ^= 1;
         let other = &greeting.executable;
         assert_ne!(other.socket_name(), executable.socket_name());
@@ -1266,7 +1247,6 @@ mod tests {
             .unwrap();
         let (sent, received) = mpsc::sync_channel(1);
         let join = thread::spawn(move || sent.send(incoming(&mut reader, None)).unwrap());
-        // The idle reader blocks with no timeout at all, not a long one.
         spin("idle reader did not enter its wait", || {
             observed.read_timeout().unwrap().is_none().then_some(())
         });
@@ -1303,7 +1283,6 @@ mod tests {
         let (writer, mut reader) = UnixStream::pair().unwrap();
         drop(writer);
         assert!(incoming(&mut reader, None).unwrap().is_none());
-        // A stop shuts the socket under its idle reader.
         let (_writer, mut reader) = UnixStream::pair().unwrap();
         let closing = reader.try_clone().unwrap();
         let join = thread::spawn(move || incoming(&mut reader, None));
@@ -1321,12 +1300,10 @@ mod tests {
         let theirs = socket(tmp.path(), &older).unwrap();
         assert_ne!(socket_path(tmp.path()).unwrap(), theirs);
         assert_ne!(ours.lock_name(), older.lock_name());
-        // A live runtime of another build: its socket and its lock.
         let held = held(tmp.path(), &older.lock_name());
         let listener = UnixListener::bind(&theirs).unwrap();
         assert!(startup_available(tmp.path(), &ours, None, 0).unwrap());
         assert!(!startup_available(tmp.path(), &older, None, 0).unwrap());
-        // The upgrade path: this build starts its own runtime beside it.
         let join = served(tmp.path());
         let (sessions, path) = one_session(tmp.path());
         let mut connection = connect(tmp.path(), &Clock::test(None), crate::START).unwrap();
@@ -1412,7 +1389,7 @@ mod tests {
             let tmp = tempdir();
             let (sessions, _) = one_session(tmp.path());
             let model = Clock::test(None);
-            // Only the shutdown deadline is driven by hand; an idle exit
+            // Only the shutdown deadline is driven by hand, because an idle exit
             // lingers in real time.
             let lifecycle = match timeout {
                 Some(true) => Clock::test(None),
@@ -1513,7 +1490,6 @@ mod tests {
         let opened = connection.call(opening(&path, &sessions)).unwrap();
         assert!(matches!(opened, Reply::Opened { busy: None, .. }));
         drop(connection);
-        // The authority exits after its last idle view.
         exited(tmp.path(), join);
     }
     #[test]
@@ -1553,8 +1529,8 @@ mod tests {
         file::create_dir(&sessions).unwrap();
         let path = sessions.join(OsString::from_vec(b"session-\xfe".to_vec()));
         assert!(sessions.to_str().is_none() && path.to_str().is_none());
-        // Keep the config path UTF-8: this regression is specifically the
-        // Open transport, not JSON configuration.
+        // The config path stays UTF-8, because this regression is about the Open
+        // transport, not JSON configuration.
         let cfg = config_at(tmp.path(), "http://127.0.0.1:1/chat/completions");
         let join = served(&root);
         let first = open(&cfg, &path, &sessions);
@@ -1567,8 +1543,8 @@ mod tests {
             !path.exists(),
             "idle attachment must not create the session"
         );
-        // Raw bytes still reach the same canonical path validation. A bad
-        // field is refused before attachment, not replaced or decoded lossily.
+        // Raw bytes still reach the same canonical path validation, so a bad field
+        // is refused before attachment rather than replaced or decoded lossily.
         let mut connection = connect(&root, &Clock::test(None), crate::START).unwrap();
         for bad in [Vec::new(), b"invalid\0path".to_vec()] {
             let bad = PathBuf::from(OsString::from_vec(bad));
@@ -1591,7 +1567,7 @@ mod tests {
                     if approval {
                         stream.write_all(&never_executed("cancelled-ask")).unwrap();
                     } else {
-                        // No final event, EOF, or natural completion: only
+                        // No final event, EOF or natural completion, so only
                         // cancellation permits the next request.
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\n\r\n").unwrap();
                     }
@@ -1623,8 +1599,8 @@ mod tests {
             let two = prompt(&client, "queued two", None).unwrap();
             assert!(one.queued && two.queued);
             assert!(!client.send_now(first.run + 1).unwrap());
-            // Accepted follow-up work must not reload the mutable config or use
-            // the queueing view's next launch instead of the original one.
+            // Accepted follow-up work must not reload the mutable config, and it must
+            // not use the queueing view's next launch instead of the original one.
             fs::write(tmp.path().join("config.json"), b"invalid configuration").unwrap();
             assert!(client.send_now(first.run).unwrap());
             assert_eq!(arrival.recv_timeout(HANG).unwrap(), 1);
@@ -1659,8 +1635,6 @@ mod tests {
             );
             release.send(()).unwrap();
             let update = idle(&client, "forced follow-up did not finish");
-            // The status names the last run that ended: the follow-up, not
-            // the cancelled one before it.
             let finished = update.failure.as_ref().expect("the follow-up ended");
             assert_eq!((finished.run, finished.recorded), (next, true));
             assert_eq!(finished.outcome, Some(Outcome::Completed));
@@ -1714,7 +1688,6 @@ mod tests {
         assert_eq!(second.stop(receipt.run + 1).unwrap(), Stop::Ended);
         assert!(answer(receipt.run, Approval::Deny));
         assert!(!answer(receipt.run, Approval::AllowOnce));
-        // The first answer settles the question for every view.
         let again = third
             .answer(receipt.run, question.id, Approval::Deny)
             .unwrap();
@@ -1747,7 +1720,7 @@ mod tests {
     #[test]
     fn explicit_prompt_targets_preserve_observed_idle_run_and_incarnation_after_poll() {
         let tmp = tempdir();
-        // Call IDs are unique across this conversation, not just one turn.
+        // Call IDs are unique across this conversation, not just within one turn.
         let replies = (0..2).flat_map(|index| {
             let ask = call(0, &format!("asked-{index}"), "printf never-executed");
             [response(&chat(Some(json!([ask])))), response(&chat(None))]
@@ -1917,8 +1890,6 @@ mod tests {
         exited(tmp.path(), join);
         assert_eq!(peer.finish().len(), 3);
     }
-    /// Waits until `client` is idle, asserting no poll offers input back,
-    /// and that its own run completed.
     fn completed(client: &Client, what: &str) {
         let update = spin(what, || {
             let update = client.status(true).unwrap();
@@ -1972,8 +1943,8 @@ mod tests {
             let beyond = first.acknowledge(offered.returned[0].sequence + 1);
             assert_eq!(beyond.unwrap_err().name(), "RuntimeCursor");
             let second = open(&cfg, &path, &sessions);
-            // The unacknowledged holder must not block independent work that
-            // fits alongside its still-reserved full recovery text.
+            // The unacknowledged holder must not block independent work that fits
+            // alongside its still-reserved full recovery text.
             scripted(
                 &second,
                 Task::Prompt("independent".into()),
@@ -1997,7 +1968,7 @@ mod tests {
             assert_eq!(&recovered.returned[0].receipt, input);
             assert_eq!(recovered.returned[0].text, text);
             let through = recovered.returned[0].sequence;
-            // Represent complete foreground UI application, never socket output.
+            // This represents a complete foreground UI application, never socket output.
             receiver.acknowledge(through).unwrap();
             receiver.acknowledge(through).unwrap(); // frees once
             // The durable acknowledgment is itself a log change to observe.
@@ -2025,8 +1996,8 @@ mod tests {
         let join = served(tmp.path());
         let (sessions, path) = (tmp.path().join("sessions"), tmp.path().join("sessions/one"));
         let clients: Vec<_> = (0..CLIENTS).map(|_| open(&cfg, &path, &sessions)).collect();
-        // At the physical connection cap, a scripted follower must still work.
-        // Zero due time forces FIFO Watch/Wake interruption without wall sleeps.
+        // At the physical connection cap, a scripted follower must still work, and
+        // zero due time forces FIFO Watch/Wake interruption without wall sleeps.
         let wake = Wake::new().unwrap();
         let watch = |since| {
             clients[0]
@@ -2048,8 +2019,8 @@ mod tests {
             json!({"status":"refused", "value":"RuntimeClientLimit"})
         );
         assert!(incoming(&mut stream, Some(WAIT)).unwrap().is_none());
-        // The real client must preserve the static refusal, not retry discovery
-        // until it turns into RuntimeStartup or attempt an autostart.
+        // The real client must preserve the static refusal, neither retrying
+        // discovery until it turns into RuntimeStartup nor attempting an autostart.
         let excess = sessions.join("excess");
         let opened = Client::open(
             &cfg,
@@ -2114,9 +2085,9 @@ mod tests {
         let (sessions, path) = one_session(tmp.path());
         let join = served(tmp.path());
         let client = open(&cfg, &path, &sessions);
-        // A poll that meets the runtime's own maintenance holding the owner
-        // skips loading recovery, and the next one loads it: a change. Watch
-        // from a status that holds it, the log end it publishes.
+        // A poll that meets the runtime's own maintenance holding the owner skips
+        // loading recovery, and the next poll loads it, which is a change. The watch
+        // starts from a status that holds it, at the log end it publishes.
         let (version, status) = spin("the session's recovery never loaded", || {
             let (version, status) = client.watch(0, true).unwrap();
             status.seen.is_some().then_some((version, status))
@@ -2184,7 +2155,6 @@ mod tests {
             version
         };
         let version = changed(watching(&mut watch, 0));
-        // Another view's wake answers the waiting watch with a newer version.
         let (mut watch, answered) = thread::scope(|scope| {
             let waiting = scope.spawn(move || {
                 let reply = watching(&mut watch, version);
@@ -2198,15 +2168,12 @@ mod tests {
         });
         let woken = changed(answered);
         assert!(woken > version);
-        // A wake with no watch waiting answers the next one.
         assert!(matches!(
             commands.call(Action::Wake).unwrap(),
             Reply::Accepted(true)
         ));
         let version = changed(watching(&mut watch, woken));
         assert!(version > woken);
-        // A view whose command connection closes ends the watch it left; the
-        // watch names the newest version, so it waits rather than answers.
         let ended = thread::scope(|scope| {
             let waiting = scope.spawn(|| watching(&mut watch, version));
             drop(commands);

@@ -6,8 +6,8 @@ use lh_core::usage::Cost;
 use lh_core::trace::{Build, Origin, Trace};
 
 /// The trace a turn writes, from the config it runs and the build running
-/// it: the program's own version and revision, which its build script
-/// knows, not this crate's.
+/// it: the program's own version and revision, from its build script, not
+/// this crate's.
 pub fn turn(cfg: &Config, build: Build, cost: Option<Cost>, origin: Option<Origin>) -> Trace {
     Trace {
         build,

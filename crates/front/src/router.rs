@@ -1,4 +1,5 @@
-//! The one configured key router. Hosts supply capabilities and time, never shortcuts.
+//! The one configured key router. Hosts supply capabilities and time, and never
+//! shortcuts.
 use crate::{
     machine::snippet_word,
     pick::Kind,
@@ -87,9 +88,9 @@ impl View {
             }
         }
         if waiting_approval {
-            // An applicable twice-only approval owns its first press, including
-            // printable text. Do not edit the draft or invalidate its paint.
-            // Unpainted input is swallowed but cannot arm later consent.
+            // An applicable twice-only approval owns its first press, printable
+            // text included: no draft edit, no paint invalidation, and unpainted
+            // input is swallowed without arming later consent.
             if self.consent() {
                 self.local.armed = Some((key, now));
                 self.local.armed_approval = self.presentation();
@@ -101,10 +102,10 @@ impl View {
             self.filter_commands();
             return Action::None;
         }
-        // Only a successful no-op arms a second press. Edits and history
-        // navigation update lists; an ignored key must not reopen one.
-        // A textarea owns its visual caret geometry. Native input instead
-        // uses the exact wrapped rows drawn by the terminal projection.
+        // Only a successful no-op arms a second press: an edit or a history
+        // move updates the lists, and an ignored key must not reopen one. A
+        // textarea owns its visual caret geometry, so native input uses the
+        // wrapped rows the terminal projection draws.
         let moved = self.capabilities != Capabilities::PAGE
             && matches!(
                 key.code,
@@ -147,7 +148,8 @@ impl View {
     pub fn help(&mut self) {
         self.core.help_for(self.capabilities);
     }
-    /// Side-effect-free capture query, using the same applicability table as routing.
+    /// Answers whether a key is captured, with no side effects, using the same
+    /// applicability table as routing.
     pub fn captures(&self, key: Key) -> bool {
         self.core
             .keys
@@ -215,8 +217,9 @@ impl View {
         }
     }
     /// A chained hint offers a direct pointer only when its first applicable
-    /// entry is an unconditional send. Do not execute routes to discover this;
-    /// a preceding applicable twice-entry is not a single-click send promise.
+    /// entry is an unconditional send. This must not execute routes to discover
+    /// that, and a preceding applicable twice-entry is not a single-click send
+    /// promise.
     pub(crate) fn queued_hint_action(&self) -> Option<crate::Act> {
         if self.local.confirm.is_some() {
             return None;
@@ -397,9 +400,9 @@ impl View {
             self.local.pick = None;
             return Action::None;
         };
-        // Enter on the palette runs the command it names, leaving the draft
-        // as it was before the palette opened: a draft in hand is not lost to
-        // a command, and the letters that found it leave with the list.
+        // Enter on the palette runs the command it names and leaves the draft
+        // as it was before the palette opened; the letters that found it leave
+        // with the list.
         if (self.local.pick.as_ref()).is_some_and(|pick| pick.kind == Kind::Palette) && run {
             self.core.close_pick(&mut self.local);
             return self.route_run_choice(&item.value);
@@ -525,7 +528,6 @@ mod tests {
             child: None,
         }
     }
-    /// The one approval the routing tests answer.
     fn approval() -> AuthorityEvent {
         ask("literal", 3, "call", "printf literal")
     }
@@ -557,7 +559,6 @@ mod tests {
         v.frame();
         v.presented(v.presentation());
     }
-    /// A view of `caps` whose keys are `pairs`, asking the painted approval.
     fn asking(caps: Capabilities, pairs: &[(&str, &[&str])]) -> View {
         let mut v = view(caps);
         v.core.keys = bindings(pairs);
@@ -1135,9 +1136,9 @@ mod tests {
                     assert_eq!((v.core.prompt.cursor, v.core.prompt.scroll), caret);
                 }
             }
-            // Enter's editing fallback is a newline, not an arming no-op.
-            // Keep that existing meaning for unbound/twice-only configurations;
-            // neither can advertise a first-press queued-send control.
+            // Enter's editing fallback is a newline, not an arming no-op. That
+            // meaning stays for unbound and twice-only configurations; neither
+            // can advertise a first-press queued-send control.
             for actions in [&[][..], &["twice:prompt.send"]] {
                 let mut v = queued(caps, actions);
                 assert!(v.core.queued_hint(false).is_none());

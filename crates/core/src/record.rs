@@ -74,14 +74,12 @@ pub enum Record {
         input: Option<u64>,
     },
     Policy(PolicyRecord),
-    /// The conversation as the user rewrote it.
     Edit {
         messages: Vec<Entry>,
         /// One checked editor transaction, never a separate instructions save.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame: Option<Frame>,
     },
-    /// What the model sees from here on besides the messages.
     Frame(Frame),
     /// What `/name`, `/profile`, or `/effort` changed.
     Settings(Settings),
@@ -105,7 +103,6 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch: Option<Dispatch>,
     },
-    /// The end of a turn.
     Done {
         outcome: Option<Outcome>,
         error: Option<String>,
@@ -183,10 +180,8 @@ pub enum Entry {
 #[serde(deny_unknown_fields)]
 pub struct PolicyRecord {
     pub tool_call_id: String,
-    /// A shell call's command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// An `mcp` call's server, tool, and arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpRecord>,
     /// The profile of the child an `agent` call sends a message to: the
@@ -252,7 +247,6 @@ pub struct Frame {
     pub model: String,
     pub effort: Option<Effort>,
     pub max_tokens: Option<u32>,
-    /// The system message.
     pub instructions: String,
     pub tools: Vec<Value>,
     pub extra_body: Option<Map<String, Value>>,
@@ -267,11 +261,9 @@ impl Frame {
             && self.max_tokens != Some(0)
             && self.tools.iter().all(named)
     }
-    /// The system message it makes.
     pub fn system(&self) -> Message {
         Message::text(Role::System, self.instructions.trim_end().to_owned())
     }
-    /// The tool named `name`, if it offers one.
     pub fn tool(&self, name: &str) -> Option<&Value> {
         (self.tools.iter()).find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
     }
@@ -336,7 +328,7 @@ impl Attempt {
     }
     /// The server's timing, else decode measured from the stream. Reasoning
     /// counted apart may be hidden, generated before the answer streams, so
-    /// then only the answer and its tokens are timed. A span under a second is
+    /// only the answer and its tokens are timed. A span under a second is
     /// a burst, not a measurement, and yields no rate.
     pub fn speed(&self) -> Speed {
         crate::wire::RecordedAttempt::from(self).speed()

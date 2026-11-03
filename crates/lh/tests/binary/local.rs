@@ -249,8 +249,6 @@ impl Read for Connection {
         }
     }
 }
-/// The first control a page's own event stream names: what the page posts
-/// against. An idle one names no run.
 fn control(stream: TcpStream) -> (Value, TcpStream) {
     let mut connection = Connection {
         stream,
@@ -485,7 +483,6 @@ fn local_cli_uses_a_private_capability_file_before_any_session_control_or_mutati
     unauthorized(&local, fresh, Some((&log, &before)));
     // A listener collision must be diagnosed before --model can append a
     // frame to the completed session. Reuse the held, actual ephemeral port.
-    // A second serve on `port` fails as in use, and records nothing.
     let in_use = |port: u16| {
         let mut serve = crate::lh(tmp.path());
         serve

@@ -72,7 +72,6 @@ pub struct Profile {
     pub agents: Vec<String>,
     pub max_running_agents: Int<1, 64>,
     pub extra_body: Option<Map<String, Value>>,
-    /// The command that prints a new session's shell.
     pub shell: String,
 }
 
@@ -104,7 +103,6 @@ pub struct File {
 pub struct UiSettings {
     pub colors: Colors,
     pub keys: Bindings,
-    /// The other names the `/` commands answer to.
     pub commands: Aliases,
     pub notify: bool,
     pub snippets: Vec<PathBuf>,
@@ -123,7 +121,6 @@ fn shell(command: Option<String>) -> Result<String> {
     }
 }
 impl File {
-    /// The settings of `layer`, merged, leaving its profile fields.
     fn take(layer: &mut Layer) -> Result<Self> {
         Ok(Self {
             cache_warming: need(layer.cache_warming, "cache_warming")?,
@@ -156,7 +153,6 @@ impl File {
     }
 }
 impl UiSettings {
-    /// The views' settings of `layer`, merged.
     fn take(layer: &mut Layer) -> Result<Self> {
         Ok(Self {
             colors: layer.colors.take().unwrap_or_default(),
@@ -177,7 +173,6 @@ impl Profile {
         self.cost.filter(|_| self.configured_model == model)
     }
 
-    /// The provider and model fields of `layer`, merged.
     fn take(layer: &mut Layer) -> Result<Self> {
         let endpoint = need(layer.endpoint.take(), "endpoint")?;
         let model = need(layer.model.take(), "model")?;
@@ -220,11 +215,9 @@ impl Profile {
         }
         servers
     }
-    /// Whether this profile shows `tool` of `server` to the model.
     pub fn shows(&self, server: &str, tool: &str) -> bool {
         (self.mcp.iter()).any(|entry| *entry.server == *server && entry.tools.matches(tool))
     }
-    /// The cache TTL sent, on the wire that takes one.
     pub fn effective_cache_ttl(&self) -> Option<CacheTtl> {
         (self.wire == Wire::AnthropicMessages).then(|| self.cache_ttl.unwrap_or_default())
     }
@@ -315,7 +308,6 @@ impl Profile {
         Ok(())
     }
 }
-/// An effort refused, naming the ones `offered`.
 pub fn invalid_effort(offered: &[Effort]) -> Error {
     let labels = offered
         .iter()
@@ -336,7 +328,6 @@ fn valid_efforts(efforts: &[Effort], default: Option<Effort>) -> bool {
 }
 
 /// One selected profile and the shared settings, with paths resolved.
-/// One selected profile and the shared settings, with paths resolved.
 #[derive(Clone)]
 pub struct Config {
     source: Arc<str>,
@@ -344,8 +335,7 @@ pub struct Config {
     /// them, so editing one never changes a session past.
     includes: Vec<(PathBuf, Arc<str>)>,
     pub name: String,
-    /// The profiles lh offers, by name: all but the hidden ones, and the
-    /// current one.
+    /// The profiles lh offers: all but the hidden ones, and the current one.
     pub profiles: Vec<String>,
     pub profile: Profile,
     /// The effort chosen over the profile's, if any: `/effort`, `--effort`,
@@ -434,8 +424,8 @@ impl Config {
             .collect()
     }
 
-    /// The names of the profiles the documents give that lh offers.
-    /// `current` is always offered.
+    /// The profiles the documents give that lh offers; `current` is always
+    /// offered.
     pub fn shown(documents: &[Document], current: &str) -> Vec<String> {
         shown(&fold(documents).profiles.unwrap_or_default(), current)
     }

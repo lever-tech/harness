@@ -1,6 +1,6 @@
-//! Serial admission and a resident session thread. It alone holds the engine
-//! and journal, including between turns and for idle metadata/warming appends.
-//! Transport threads keep bounded commands and published projections only.
+//! Serial admission and a resident session thread, which alone holds the engine and journal,
+//! between turns too, and for idle metadata and warming appends. Transport threads keep bounded
+//! commands and published projections only.
 mod admission;
 mod children;
 mod read;
@@ -43,15 +43,15 @@ use std::{
     time::Duration,
 };
 
-// The session journal; Accepted is hidden durable input, not a transcript row.
+// This is the session journal. Accepted input is hidden durable input, not a transcript row.
 use lh_host::session::LOG;
 const REPLAY_COUNT: usize = 256;
 const QUESTIONS: usize = 65;
 const QUESTION_BYTES: usize = 1024 * 1024;
 const RETURNED: usize = 128;
 const RETURNED_BYTES: usize = 2 * PROMPT_LIMIT;
-// Never reuse a run id when an idle, unattached session is evicted. The
-// authority incarnation changes on restart; within it ids are process-unique.
+// A run id is never reused when an idle, unattached session is evicted. The
+// authority incarnation changes on restart, and within it ids are process-unique.
 static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 static NEXT_DELIVERY: AtomicU64 = AtomicU64::new(0);
 // Warning cursors survive owner eviction and switches within this authority.
@@ -59,16 +59,16 @@ static NEXT_WARNING: AtomicU64 = AtomicU64::new(0);
 fn next_run() -> Result<u64> {
     next(&NEXT_RUN, "RuntimeRunLimit")
 }
-/// The next of `counter`'s process-unique ids, or `limit` once they run out.
+/// The next process-unique id of `counter`, or `limit` once they run out.
 fn next(counter: &AtomicU64, limit: &'static str) -> Result<u64> {
     (counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)))
         .map(|n| n + 1)
         .map_err(|_| Error::new(limit))
 }
 
-/// A session's version: bumped on any change a view shows (a record, live
-/// output, a question, settings, warming, busy, returned input), waited on by
-/// watches, and passed up to a parent's views and to the authority's loop.
+/// A session's version. It is bumped on any change a view shows (a record, live output, a question,
+/// settings, warming, busy or returned input), waited on by watches, and passed up to a parent's
+/// views and to the authority's loop.
 #[derive(Default)]
 struct Versions {
     view: u64,
@@ -145,7 +145,7 @@ impl Signal {
     fn engine_version(&self) -> u64 {
         lock(&self.version).engine
     }
-    /// Every waiter looks at its `stop` again; nothing changed.
+    /// Every waiter looks at its `stop` again, because nothing changed.
     fn wait_change(&self, since: u64) {
         let mut version = lock(&self.version);
         while version.engine == since {
@@ -156,9 +156,9 @@ impl Signal {
         }
     }
     pub(crate) fn nudge(&self) {
-        // A read/waiter-detach wakes engine work without inventing a session
-        // change. Otherwise a view's Facts query would wake its own watch
-        // forever, burning idle CPU and repeatedly querying every child.
+        // A read or a waiter detaching wakes engine work without inventing a session
+        // change: otherwise a view's Facts query would wake its own watch forever, burning
+        // idle CPU and requerying every child.
         lock(&self.version).engine += 1;
         self.changed.notify_all();
         self.wake_watchers();
@@ -166,7 +166,6 @@ impl Signal {
             wake.poke();
         }
     }
-    /// Whether the engine version passed `since` within `wait`.
     fn wait_engine(&self, since: u64, wait: Duration) -> bool {
         let version = lock(&self.version);
         !self
@@ -176,11 +175,9 @@ impl Signal {
             .1
             .timed_out()
     }
-    /// Pass changes on to `parent` too, or to nobody.
     pub(crate) fn follow(&self, parent: Option<&Arc<Signal>>) {
         *lock(&self.parent) = parent.map(Arc::downgrade);
     }
-    /// The version once it passes `since`, `stop` says so, or `wait` ends.
     pub(crate) fn wait(&self, since: u64, wait: Duration, stop: &dyn Fn() -> bool) -> u64 {
         let clock = Clock::default();
         let end = clock.now() + wait;
@@ -222,7 +219,6 @@ pub(super) struct Session {
     pub(crate) signal: Arc<Signal>,
     /// The status every view shares, built once per version.
     cache: Mutex<Option<(u64, Status)>>,
-    /// How many times that status was built, for tests.
     #[cfg(test)]
     builds: std::sync::atomic::AtomicUsize,
     own: Weak<Session>,
@@ -240,7 +236,6 @@ pub(super) struct Session {
     /// Refuses this session's next run id, as an exhausted counter would.
     #[cfg(test)]
     run_limit: std::sync::atomic::AtomicBool,
-    /// Refuses this session's next child admission-key allocation.
     #[cfg(test)]
     child_key_error: Mutex<Option<Error>>,
 }
@@ -249,8 +244,8 @@ struct Machine {
     servers: Option<Arc<Servers>>,
     variables: Option<Arc<Variables>>,
     pending: SettingsChange,
-    /// Counts merges into `pending`, so a write of an older snapshot never
-    /// clears a newer change.
+    /// Counts merges into `pending`, so a write of an older snapshot never clears a
+    /// newer change.
     revision: u64,
     clock: Clock,
     pin: Option<Pin>,
@@ -260,9 +255,9 @@ struct Pin {
     link: Link,
     on_end: Arc<dyn Fn() + Send + Sync>,
 }
-/// Child progress is part of the real owner's state, not a second promise,
-/// cancellation flag or condition variable. The owner's Signal wakes every
-/// admission/completion waiter. A token prevents retargeting a later child.
+/// Child progress is part of the real owner's state, never a second promise, cancellation flag or
+/// condition variable. The owner's Signal wakes every admission and completion waiter, and a token
+/// prevents retargeting a later child.
 struct ChildProgress {
     interval: u64,
     stopping: bool,
@@ -303,9 +298,8 @@ struct Offer {
     epoch: u64,
     inputs: Vec<Receipt>,
 }
-/// A waiting or returned input. Returned ones share the ledger's immutable
-/// bytes: only a status response materializes owned transport text, and
-/// eviction loses no delivery fact.
+/// A waiting or returned input. Returned ones share the ledger's immutable bytes; only a
+/// status response materializes owned transport text, and eviction loses no delivery fact.
 struct Prompt {
     recipient: Option<String>,
     receipt: Receipt,
@@ -337,8 +331,8 @@ impl Prompt {
         }
     }
 }
-/// Bounded uncommitted envelopes and reply routes. Accepted bodies belong to
-/// History; this table is released after the serialized journal transaction.
+/// Bounded uncommitted envelopes and reply routes. Accepted bodies belong to History, and
+/// this table is released after the serialized journal transaction.
 #[derive(Default)]
 struct Admissions {
     next: u64,
@@ -357,7 +351,6 @@ struct AdmissionRoute {
     reply: std::sync::mpsc::SyncSender<Result<AdmitReply>>,
 }
 impl Admissions {
-    /// Queues a view's prompt `text`, sent at `at_ms`, for `route`'s reply.
     fn push(&mut self, text: String, at_ms: u64, route: AdmissionRoute) -> Result<()> {
         if self.routes.len() == lh_core::input::PENDING_LIMIT
             || self.bytes + text.len() > lh_core::input::PENDING_BYTES
@@ -380,7 +373,6 @@ impl Admissions {
         self.routes.insert(self.next, route);
         Ok(())
     }
-    /// Where the first queued admission for a running turn waits.
     fn busy_queued(&self) -> Option<usize> {
         (self.queued.iter()).position(|(id, _)| self.routes.get(id).is_some_and(|r| !r.initial))
     }
@@ -427,8 +419,8 @@ struct State {
     // Protect a fast-tracked run until its initial prompt is recorded.
     restarted: Option<u64>,
     log_end: Option<u64>,
-    /// Run association and read-side projection only. Bodies are copied from
-    /// the ledger after sync and are never a source for engine delivery.
+    /// Run association and read-side projection only. Bodies are copied from the ledger after
+    /// sync and are never a source for engine delivery.
     launch: Option<lh_core::input::Key>,
     pending: VecDeque<Prompt>,
     inserting: Option<lh_engine::input::Id>,
@@ -439,16 +431,15 @@ struct State {
     recovery_epoch: u64,
     questions: BTreeMap<u64, Pending>,
     question_bytes: usize,
-    /// The warnings published so far, with their sequence. Memory only: a
-    /// warning may echo the provider or the request, which no file holds.
+    /// The warnings published so far, with their sequence. Memory only: a warning may echo the
+    /// provider or the request, which no file holds.
     warnings: VecDeque<(u64, String)>,
-    /// The run that ended last.
     last: Option<Failure>,
     views: BTreeMap<String, View>,
     returned: VecDeque<Prompt>,
     returned_bytes: usize,
     settings_pending: bool,
-    /// A run faulted the session's log; the next run reopens it.
+    /// A run faulted the session's log, and the next run reopens it.
     log_failed: bool,
     /// Why the last idle refresh billing was dropped, said once.
     warming_error: Option<&'static str>,
@@ -551,8 +542,8 @@ impl Session {
         let state = lock(&self.state);
         state.busy == Some(run) && !state.shutting_down && !state.cancelling()
     }
-    /// `run` still parents its linked children: a first cancel stops only
-    /// the run's own work, so its children go on acting.
+    /// Whether `run` still parents its linked children: a first cancel stops only the run's own
+    /// work, so its children go on acting.
     pub(crate) fn parenting(&self, run: u64) -> bool {
         let state = lock(&self.state);
         state.busy == Some(run) && !state.shutting_down && !state.unlinked()
@@ -638,7 +629,6 @@ impl Session {
     pub(crate) fn busy(&self) -> Option<u64> {
         lock(&self.state).busy
     }
-    /// How long until this owner's warming timer can change something.
     pub(crate) fn next_tick(&self) -> Option<Duration> {
         self.warming.next_tick()
     }
@@ -655,9 +645,9 @@ impl Session {
         }
         self.signal.bump();
     }
-    /// Runs on a shutdown worker, outside the authority deadline loop. Even
-    /// idle views may still hold this Session, so release MCP resources here
-    /// rather than depending on the last transport thread's eventual drop.
+    /// Runs on a shutdown worker, outside the authority deadline loop. Even idle views may
+    /// still hold this Session, so release MCP resources here, not with the last transport
+    /// thread's eventual drop.
     pub(crate) fn shutdown(&self) {
         self.interrupt();
         loop {
@@ -672,16 +662,16 @@ impl Session {
                 .wait(version, Duration::from_millis(100), &|| false);
         }
     }
-    /// Reserve before releasing this owner's last set reference. Normal
-    /// eviction also checks idle/unattached under the registry map lock.
-    /// Full cleanup capacity leaves MCP resources with this owner; warming
-    /// is stopped before retirement and pending billing must be saved first.
+    /// Reserves before releasing this owner's last set reference; normal eviction also checks
+    /// idle and unattached under the registry map lock. Full cleanup capacity leaves MCP
+    /// resources with this owner, warming stops before retirement, and pending billing must be
+    /// saved first.
     pub(crate) fn retire(&self) -> bool {
         let Some(mut machine) = try_lock(&self.machine) else {
             return false;
         };
-        // The worker publishes idle only after returning its writer borrow and
-        // all approval callbacks. It never joins a parent waiting on a child.
+        // The worker publishes idle only after it returns its writer borrow and all approval
+        // callbacks, and it never joins a parent waiting on a child.
         if lock(&self.state).busy.is_some() || self.resident_pending() {
             return false;
         }
@@ -696,8 +686,8 @@ impl Session {
             machine.servers = None;
         }
         if self.writer.present() && self.own.strong_count() != 0 {
-            // Never close a journal or join its thread under the registry map
-            // lock. Keep the owner mapped until the resident confirms closure.
+            // A journal is never closed, and its thread never joined, under the registry map lock;
+            // the owner stays mapped until the resident confirms closure.
             let _ = self.dispatch(Operation::RetireJournal);
             return false;
         }
@@ -709,9 +699,9 @@ impl Session {
         drop(state);
         retained || self.warming.retained() || self.resident_pending()
     }
-    /// Maintenance never owns inference or completion: it only propagates
-    /// linked cancellation, ticks warming, persists idle metadata/settings,
-    /// and releases finished pins. Warming timers alone retain no owner.
+    /// Maintenance never owns inference or completion: it propagates linked cancellation, ticks
+    /// warming, persists idle metadata and settings, and releases finished pins. Warming timers
+    /// alone retain no owner.
     pub(crate) fn maintain(&self) {
         self.maintain_settings(true);
     }
@@ -743,7 +733,7 @@ impl Session {
             machine.pin = None;
             lock(&self.state).pinned = false;
         }
-        // No authority lock is held across the disk below.
+        // No authority lock is held across the disk access below.
         drop(machine);
         let (active, attached, stopping, cancelled) = {
             let state = lock(&self.state);
@@ -754,15 +744,15 @@ impl Session {
                 state.cancelling(),
             )
         };
-        // Another process may have written the log since this owner did.
-        // Look only when an idle refresh is due, never on every status.
+        // Another process may have written the log since this owner did, so the log is looked at
+        // only when an idle refresh is due, never on every status.
         let log_end = (!active && self.warming.due())
             .then(|| std::fs::metadata(self.path.join(LOG)).map_or(0, |m| m.len()));
         let before = self.warming.status();
         self.warming
             .tick(active, attached, stopping, cancelled, log_end);
-        // A refresh worker that failed while idle is said here, once: no
-        // turn is running to say it (M18F4).
+        // A refresh worker that failed while idle is said here, once, because no turn
+        // is running to say it (M18F4).
         if let Some(content) = self.warming.unsaid() {
             let _ = lock(&self.state).warn(content);
             self.signal.bump();
@@ -774,9 +764,9 @@ impl Session {
             self.schedule_maintenance();
         }
     }
-    // Idle refresh billing goes through the owner's one writer. The worker
-    // appends what finishes while it holds the writer; billing the log
-    // cannot take is dropped, with one warning, and never holds the owner.
+    // Idle refresh billing goes through the owner's one writer. The worker appends what
+    // finishes while it holds the writer; billing the log cannot take is dropped with one
+    // warning, never held.
     fn idle_warming(&self, host: &mut NativeHost) {
         if lock(&self.state).busy.is_some() {
             return;
@@ -817,8 +807,8 @@ impl Session {
     }
     pub(crate) fn acknowledge(&self, client: &str, returned: u64) -> Result<()> {
         if returned != 0 {
-            // Revalidate the current journal BEFORE accepting even a completed
-            // generation retry. A replacement must not inherit its capability.
+            // The current journal is revalidated BEFORE even a completed generation retry is
+            // accepted, so a replacement never inherits its capability.
             self.load_recovery()?;
         }
         if lock(&self.state)
@@ -944,8 +934,8 @@ impl Session {
         self.signal.bump();
     }
     fn service_on(&self, host: &mut NativeHost) {
-        // At idle this is the same serialized engine/journal as a run. During
-        // an effect the ordinary engine stack drains these commands instead.
+        // At idle this is the same serialized engine and journal as a run; during an effect the
+        // ordinary engine stack drains these commands instead.
         for command in self.acknowledgements() {
             let result = (|| {
                 let mut writer = host.writer(&self.path, &lh_host::cancel::Flag::new(false))?;
@@ -1006,8 +996,8 @@ impl Session {
             ),
             Err(e) if e.name() == Error::FILE_NOT_FOUND => (Vec::new(), 0),
             Err(_) => {
-                // An unreadable journal holds no recoverable input; its
-                // refusal reaches views through the run that met it.
+                // An unreadable journal holds no recoverable input, and its refusal reaches views
+                // through the run that met it.
                 host.release();
                 return Ok(());
             }
@@ -1080,8 +1070,8 @@ impl Session {
                 return Ok(());
             }
         }
-        // A contended machine is an admission in progress: a later poll
-        // recovers. A published poll never waits on it.
+        // A contended machine is an admission in progress, so a later poll recovers, and a
+        // published poll never waits on it.
         let Some(machine) = try_lock(&self.machine) else {
             return Ok(());
         };
@@ -1097,7 +1087,6 @@ impl Session {
             .recv()
             .map_err(|_| Error::new("RuntimeEngineFailed"))?
     }
-    /// The one admission: see [`Admit`].
     #[cfg(test)]
     pub(crate) fn admit(
         self: &Arc<Self>,
@@ -1135,8 +1124,8 @@ impl Session {
             handle: RunControl::new(id, &self.state, &self.signal),
         }
     }
-    /// Publish this run and recover input in one transaction. A follow-up
-    /// keeps the worker's full configuration, environment and MCP set.
+    /// Publishes this run and recovers input in one transaction. A follow-up keeps the worker's
+    /// full configuration, environment and MCP set.
     fn next_run(&self) -> Result<u64> {
         #[cfg(test)]
         if self.run_limit.load(Ordering::Relaxed) {
@@ -1144,8 +1133,8 @@ impl Session {
         }
         next_run()
     }
-    /// Publish an engine-selected transition. Native admission may revoke a
-    /// racing stop or fail to allocate a run; it never invents a follow-up.
+    /// Publishes an engine-selected transition. Native admission may revoke a racing stop or fail
+    /// to allocate a run, but it never invents a follow-up.
     fn publish(
         &self,
         run: &mut Run,
@@ -1158,8 +1147,8 @@ impl Session {
         let mut state = lock(&self.state);
         assert_eq!(state.busy, Some(run.id));
         let (next, stopped) = self.accept_continuation(&machine, &mut state, run, offered, forced);
-        // The engine still borrows the resident journal. Final idle publication
-        // waits for run/effect cleanup, even when a racing stop revoked next.
+        // The engine still borrows the resident journal, so final idle publication waits for run
+        // and effect cleanup, even when a racing stop revoked next.
         if !idle && next.is_none() {
             return None;
         }
@@ -1175,9 +1164,8 @@ impl Session {
         }
         let mut prompts = std::mem::take(&mut state.pending);
         state.launch = None;
-        // An unwind cancels native tasks through their run flag. That
-        // teardown signal is not an explicit Stop and must not hide the
-        // original engine failure from a linked parent.
+        // An unwind cancels native tasks through their run flag. That teardown signal is not an
+        // explicit Stop, so it must not hide the original engine failure from a linked parent.
         let result = if stopped && end.error.as_deref() != Some("RuntimeEngineFailed") {
             Err(Error::new(Error::CANCELLED))
         } else if let Some(error) = &end.error {
@@ -1314,7 +1302,7 @@ impl Session {
         }
         state.send_now = Some(run);
         let handle = state.handle.clone().expect("running handle");
-        // Stop removes the questions and answers their channels under state.
+        // A stop removes the questions and answers their channels under the state lock.
         drop(state);
         self.warming.stop();
         handle.stop();
@@ -1336,14 +1324,14 @@ impl Session {
         if !override_send && handle.stopped() {
             return Stop::AlreadyStopping;
         }
-        // Ordinary stop overrides send-now even if that intent stopped the
-        // same handle already. Never carry restart authorization past Ctrl-C.
+        // An ordinary stop overrides send-now, even when that intent stopped the same handle
+        // already: restart authorization never survives Ctrl-C.
         self.warming.stop();
         handle.stop();
         Stop::Stopped
     }
-    /// What no view can read from the session's files, whole, with no
-    /// children: an owner on its own, for tests.
+    /// What no view can read from the session's files, as a whole and with no children: an owner
+    /// on its own, for tests.
     #[cfg(test)]
     pub(crate) fn status(
         &self,
@@ -1355,10 +1343,9 @@ impl Session {
         self.view(client, returned, warnings, claim, &|_| Vec::new())
             .map(|(_, status)| status)
     }
-    /// `client`'s status, with the version it was built at. The part every
-    /// view shares is built once per version, with `children`'s questions
-    /// for the run holding the session; only this view's input, own run end
-    /// and new warnings are its own.
+    /// `client`'s status, with the version it was built at. The part every view shares is built
+    /// once per version, with `children`'s questions for the run holding the session; only this
+    /// view's input, own run end and new warnings are its own.
     pub(crate) fn view(
         &self,
         client: &str,
@@ -1375,21 +1362,20 @@ impl Session {
             }
             && !self.resident_pending()
         {
-            // Cold nonclaiming followers need an owner-validated boundary too.
-            // Do not recover/claim returned input just to publish a read fence.
-            // A resident still at work publishes its own: never wait on it.
+            // A cold nonclaiming follower needs an owner-validated boundary too, but
+            // returned input is never recovered or claimed just to publish a read
+            // fence, and a resident at work publishes its own: never wait on it.
             self.read(lh_core::projection::Read::Facts)?;
         }
         if claim {
             self.load_recovery()?;
         }
         let (version, mut status) = self.shared(children);
-        // A run's end, its idle state and the input it returned are published
-        // together: read after the shared part, none is older than the busy
-        // it shows.
+        // A run's end, its idle state and the input it returned are published together, so read
+        // after the shared part: none is older than the busy it shows.
         let mut state = lock(&self.state);
-        // A valid cursor can precede this owner's recreation or come
-        // from another session in the same authority.
+        // A valid cursor can precede this owner's recreation, or come from another
+        // session in the same authority.
         if warnings > NEXT_WARNING.load(Ordering::Relaxed) {
             return Err(Error::new("RuntimeCursor"));
         }
@@ -1399,10 +1385,10 @@ impl Session {
         status.warnings.retain(|(sequence, _)| *sequence > warnings);
         Ok((version, status))
     }
-    /// The status every view shares at the current version.
     fn shared(&self, children: &dyn Fn(u64) -> Vec<Question>) -> (u64, Status) {
         let mut cache = lock(&self.cache);
-        // Read before building: a change during the build makes a newer one.
+        // The version is read before building, because a change during the build makes
+        // a newer one.
         let version = self.signal.version();
         if let Some((built, status)) = cache.as_ref()
             && *built == version
@@ -1451,9 +1437,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.warming.stop();
-        // At strong-count zero no operation can upgrade this owner. Closing
-        // the mailbox lets its resident drop the host even when Drop runs on
-        // that very thread; never dispatch cleanup and wait for ourselves.
+        // At strong-count zero no operation can upgrade this owner. Closing the mailbox
+        // lets its resident drop the host even when Drop runs on that very thread, so
+        // cleanup is never dispatched and awaited by itself.
         self.resident
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -1466,21 +1452,20 @@ impl Drop for Session {
         if machine.servers.is_none() {
             return;
         }
-        // Registry removal first retires idle owners; Registry destruction
-        // transfers remaining owners to its one cleanup worker. Standalone
-        // unit owners use this cooperative fallback; no worker is joined.
+        // Registry removal first retires idle owners, and Registry destruction transfers
+        // the remaining owners to its one cleanup worker. A standalone unit owner uses this
+        // cooperative fallback, and no worker is joined.
         self.shutdown();
     }
 }
 impl State {
-    /// Whether reads, acknowledgements or busy admissions wait for the run.
     fn commands_waiting(&self) -> bool {
         !self.reads.is_empty()
             || !self.acknowledgements.queued.is_empty()
             || self.admissions.busy_queued().is_some()
     }
-    /// Whether the run is being stopped: by its own stop, its child stop, or
-    /// its parent's link.
+    /// Whether the run is being stopped: by its own stop, its child stop, or its
+    /// parent's link.
     fn cancelling(&self) -> bool {
         self.handle.as_ref().is_some_and(RunControl::stopped) || self.unlinked()
     }
@@ -1644,7 +1629,7 @@ impl State {
         );
         Ok(())
     }
-    /// Publishes `event`; a record's ends the log at `log_end`.
+    /// Publishes `event`, and a record's end sets the log end to `log_end`.
     fn event(&mut self, event: Event, log_end: u64) -> Result<()> {
         if let Event::Warning { content } = &event {
             // No file may hold a warning: it can echo the provider's words.
@@ -1656,8 +1641,8 @@ impl State {
         }
         Ok(())
     }
-    /// The one thing no file may hold: a warning can echo what the provider
-    /// said or what was asked. Memory only, bounded, and never on disk.
+    /// The one thing no file may hold: a warning can echo what the provider said or what was
+    /// asked. Memory only, bounded, never on disk.
     fn warn(&mut self, content: String) -> Result<()> {
         let sequence = next(&NEXT_WARNING, "RuntimeEventLimit")?;
         self.warnings.push_back((sequence, content));
@@ -1879,8 +1864,8 @@ impl Mailbox {
         self.owner.signal.bump();
     }
     pub(crate) fn before_idle(&mut self) {
-        // Tests inject last-boundary admissions before this transaction seals
-        // them; callbacks run without the hook or admission locks held.
+        // Tests inject last-boundary admissions before this transaction seals them, and
+        // callbacks run without the hook or admission locks held.
         #[cfg(test)]
         {
             let before = lock(&self.owner.before_finish).take();
@@ -2014,9 +1999,9 @@ impl Mailbox {
         }
         self.owner.signal.bump();
     }
-    /// Engine unwind uses the same nonjoining cancellation as Stop, including
-    /// captured child work and pending approvals. Failure publication remains
-    /// RuntimeEngineFailed; this is teardown, not a new user intent.
+    /// Engine unwind uses the same nonjoining cancellation as Stop, including captured child
+    /// work and pending approvals. Failure publication stays RuntimeEngineFailed: this is
+    /// teardown, not a new user intent.
     pub(crate) fn cancel_effects(&self) {
         if let Some(registry) = self.owner.registry.upgrade() {
             registry.halt(&self.owner, self.run.id);
@@ -2027,14 +2012,14 @@ impl Mailbox {
     pub(crate) fn child_signal(&self) -> Arc<Signal> {
         self.owner.signal.clone()
     }
-    /// Probe completion wakes its effect waiter without fabricating a child
-    /// or parent change that would immediately re-trigger the child watch.
+    /// Probe completion wakes its effect waiter without fabricating a child or parent change that
+    /// would immediately re-trigger the child watch.
     pub(crate) fn probe_wake(&self) -> Arc<dyn Fn() + Send + Sync> {
         let signal = self.owner.signal.clone();
         Arc::new(move || signal.nudge())
     }
-    /// Work that ends a child wait; a `stopped` run's wait is not ended by
-    /// the stop it already had.
+    /// Work that ends a child wait. A `stopped` run's wait is not ended by the stop it already
+    /// had.
     pub(crate) fn child_work(&self, stopped: bool) -> bool {
         let state = lock(&self.owner.state);
         state.commands_waiting()
@@ -2069,8 +2054,8 @@ impl Mailbox {
         self.effect_version = self.owner.signal.engine_version();
     }
     pub(crate) fn effect_wait(&self) {
-        // Check commands as well as the captured effect version: an admission
-        // can arrive after the engine drained commands but before poll_post.
+        // Commands are checked as well as the captured effect version, because an admission can
+        // arrive after the engine drained commands but before poll_post.
         if !lock(&self.owner.state).commands_waiting() {
             self.owner.signal.wait_change(self.effect_version);
         }
@@ -2123,8 +2108,8 @@ impl Mailbox {
         }
     }
     pub(crate) fn delivering(&mut self, id: &lh_engine::input::Id) -> Result<()> {
-        // The same lock order as send_now: a Force wins before insertion, or
-        // the insertion claims its fence. No lock crosses journal I/O.
+        // This keeps the same lock order as send_now: a Force wins before insertion, or the
+        // insertion claims its fence. No lock crosses journal I/O.
         let machine = lock(&self.owner.machine);
         let mut state = lock(&self.owner.state);
         if state.shutting_down
@@ -2175,8 +2160,8 @@ impl Mailbox {
             log_end,
             sequence: 0,
         };
-        // Final idle publication waits for run/effect cleanup. The engine and
-        // journal remain on this resident thread; follow-ups need no handoff.
+        // Final idle publication waits for run and effect cleanup. The engine and journal remain on
+        // this resident thread, and follow-ups need no handoff.
         if next.is_none() {
             self.final_end = Some(end);
             return Ok(None);
@@ -2205,7 +2190,6 @@ mod tests {
     use serde_json::json;
     use std::{fs, path::Path, sync::atomic::AtomicBool, thread, time::Instant};
     const REPLAY_BYTES: usize = 2 * 1024 * 1024;
-    /// The log's length, as the writer reports it after an append.
     fn log_len(path: &Path) -> u64 {
         fs::metadata(path.join(LOG)).map_or(0, |meta| meta.len())
     }
@@ -2234,7 +2218,6 @@ mod tests {
     fn prompt_admit(text: &str, seen: Option<u64>, expected: Option<u64>) -> Admit {
         order(Task::Prompt(text.into()), seen, expected, false)
     }
-    /// Asserts `receiver` holds nothing yet: its sender still waits.
     fn unanswered<T>(receiver: &std::sync::mpsc::Receiver<T>) {
         let empty = std::sync::mpsc::TryRecvError::Empty;
         assert!(matches!(receiver.try_recv(), Err(error) if error == empty));
@@ -2289,10 +2272,10 @@ mod tests {
         }
     }
 
-    /// What a view reads, from `status` alone, in the shape these tests
-    /// check: the run ends after run `after` (the last run end, which
-    /// status keeps), and this view's delivery cursor. The authority's loop
-    /// maintains its owners; here the reader stands in for it first.
+    /// What a view reads, from `status` alone, in the shape these tests check: the run ends
+    /// after run `after` (the last run end, which status keeps), and this view's delivery
+    /// cursor. The authority's loop maintains its owners; here the reader stands in for it
+    /// first.
     struct Update {
         questions: Vec<Question>,
         finished: Vec<Finished>,
@@ -2302,7 +2285,6 @@ mod tests {
         log_end: Option<u64>,
         finished_cursor: u64,
         returned_cursor: u64,
-        /// The status it was read from, as the socket carries it.
         status: Status,
     }
     fn update(session: &Session, client: &str, after: u64, status: Status) -> Update {
@@ -2337,7 +2319,6 @@ mod tests {
             status: whole,
         }
     }
-    /// The admission of the prompt `text`; the same busy run queues it.
     fn submit(
         session: &Arc<Session>,
         client: &str,
@@ -2349,24 +2330,20 @@ mod tests {
     ) -> Result<Admission> {
         session.admit(client, id, prompt_admit(text, seen, expected), launch)
     }
-    /// The owner of `root`'s "session", under `root`'s "sessions".
     fn owner_at(root: &Path) -> Arc<Session> {
         opened(root.join("session"), root)
     }
-    /// That owner, with the view "view" attached and receiving.
     fn viewed(root: &Path) -> Arc<Session> {
         let session = owner_at(root);
         views(&session, &["view"]);
         session
     }
-    /// One authority loop tick over `owner`.
     fn tick(owner: &Session) {
         owner.maintain();
         if owner.busy().is_none() {
             owner.resident_facts();
         }
     }
-    /// A new log at `path`, begun with `cfg`'s shell and frame.
     fn started_log(path: &Path, cfg: &Config) -> session::Session {
         let shell = cfg.shell.clone().unwrap();
         let header = lh_core::record::Header {
@@ -2384,12 +2361,11 @@ mod tests {
         log.start(header, frame).unwrap();
         log
     }
-    /// The digest client id the transport derives for `view`.
     fn client_of(view: &str) -> String {
         lh_core::digest::hex(&lh_host::file::sha256(view.as_bytes())[..8])
     }
-    /// A last-boundary fixture submits an uncommitted command, never calls
-    /// Engine recursively and never waits for/acknowledges RAM acceptance.
+    /// A last-boundary fixture submits an uncommitted command, never calls Engine recursively and
+    /// never waits for/acknowledges RAM acceptance.
     fn queue_at_boundary(session: &Arc<Session>, client: &str, id: u64, text: &str) {
         let machine = lock(&session.machine);
         let mut state = lock(&session.state);
@@ -2435,7 +2411,6 @@ mod tests {
         projection_ack(session, client, returned)?;
         poll_claim(session, client, after, 0, claim)
     }
-    /// The returned texts of a projection poll by `client`.
     fn returned_texts(session: &Session, client: &str, returned: u64) -> Vec<String> {
         let update = projection_poll(session, client, 0, returned).unwrap();
         update.returned.into_iter().map(|r| r.text).collect()
@@ -2478,8 +2453,6 @@ mod tests {
         let (_, status) = registry.status(session, client, 0, 0, true).unwrap();
         update(session, client, 0, status)
     }
-    /// What `ready` yields, by yielding the thread until it does or the hang
-    /// bound passes, which fails as `what`.
     fn spin<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         let end = Instant::now() + HANG;
         loop {
@@ -2490,7 +2463,6 @@ mod tests {
             thread::yield_now();
         }
     }
-    /// The first question `client` polls.
     fn asked(session: &Session, client: &str) -> Question {
         spin("approval was not published", || {
             poll(session, client, 0, 0)
@@ -2500,15 +2472,12 @@ mod tests {
                 .next()
         })
     }
-    /// A thread running `work`, and where it sends what `work` returned.
     fn sent<T: Send + 'static>(
         work: impl FnOnce() -> T + Send + 'static,
     ) -> (std::sync::mpsc::Receiver<T>, thread::JoinHandle<()>) {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         (receive, thread::spawn(move || send.send(work()).unwrap()))
     }
-    /// `session` busy with `run` at its last delivery: `cfg` set and
-    /// `pending` queued.
     fn busy_at(
         session: &Session,
         run: u64,
@@ -2523,7 +2492,6 @@ mod tests {
         state.busy = Some(run);
         state.pending.extend(pending);
     }
-    /// Whether `request` carried a user message `text`.
     fn asked_with(request: &lh_testkit::Captured, text: &str) -> bool {
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         let messages = body["messages"].as_array().unwrap();
@@ -2531,13 +2499,10 @@ mod tests {
             .iter()
             .any(|m| m["role"] == "user" && m["content"] == text)
     }
-    /// Installs `hook` as `session`'s before-finish hook, given the session.
     fn before_finish(session: &Arc<Session>, hook: impl Fn(Arc<Session>) + Send + 'static) {
         let weak = Arc::downgrade(session);
         *lock(&session.before_finish) = Some(Box::new(move || hook(weak.upgrade().unwrap())));
     }
-    /// A log at `path` where the inputs `accepted` were taken and a turn of
-    /// those `started` was cancelled.
     fn cancelled_log(path: &Path, cfg: &Config, accepted: Vec<Record>, started: Vec<u64>) {
         let mut seed = started_log(path, cfg);
         for record in accepted {
@@ -2551,8 +2516,8 @@ mod tests {
         seed.append(Record::done(&Err(Error::new(Error::CANCELLED)), 0))
             .unwrap();
     }
-    /// A peer sending `replies` in order; request `held` first says it arrived,
-    /// then waits for its release.
+    /// A peer sending `replies` in order; request `held` first says it arrived, then waits for its
+    /// release.
     fn held_peer(
         replies: Vec<Vec<u8>>,
         held: usize,
@@ -2576,17 +2541,14 @@ mod tests {
     fn chats(count: usize) -> Vec<Vec<u8>> {
         vec![response(&chat(None)); count]
     }
-    /// The settings `path`'s log saved.
     fn saved(path: &Path) -> Settings {
         folded(path).settings.unwrap()
     }
-    /// How many user messages of `text` `records` hold.
     fn messages(records: &[serde_json::Value], text: &str) -> usize {
         let user =
             |r: &&serde_json::Value| r["type"] == "message" && r["message"]["content"] == text;
         records.iter().filter(user).count()
     }
-    /// A registry under `tmp`'s "sessions" and its idle child session "c".
     fn idle_child(tmp: &Path) -> (Arc<Registry>, Arc<Session>) {
         let registry = registry(tmp);
         lh_host::file::create_dir(&tmp.join("sessions/parent/agents")).unwrap();
@@ -2598,7 +2560,6 @@ mod tests {
     fn user(text: &str) -> Message {
         Message::text(Role::User, text.into())
     }
-    /// The log, ending at `end`, took `message`, the input `id` if any.
     fn deliver(state: &mut State, id: Option<&lh_engine::input::Id>, message: Message, end: u64) {
         if let Some(id) = id {
             state.consumed(id, end);
@@ -2619,8 +2580,6 @@ mod tests {
     fn receipts<'a>(prompts: impl IntoIterator<Item = &'a Prompt>) -> Vec<Receipt> {
         prompts.into_iter().map(|p| p.receipt.clone()).collect()
     }
-    /// `session`'s child work, pinned by a "child" link: the work, its link,
-    /// and how many times it ended.
     fn counted_work(session: &Arc<Session>) -> ((Arc<Session>, u64), Link, Arc<AtomicU64>) {
         let work = session.fixture_child();
         let ended = Arc::new(AtomicU64::new(0));
@@ -2631,21 +2590,18 @@ mod tests {
         });
         (work, link, ended)
     }
-    /// The pending initial `text` of `run`, from a parent or the "view".
     fn initial(run: u64, text: &str, parent: bool) -> Prompt {
         let mut initial = prompt(run, text);
         initial.parent = parent;
         initial.receipt.client = if parent { "parent" } else { "view" }.into();
         initial
     }
-    /// A FIFO at `path`.
     fn fifo(path: &Path) {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: live NUL-terminated synthetic path, no retained pointer.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     }
-    /// The configuration of `cfg`'s file after `edit`, loaded again.
     fn edited(cfg: &Config, edit: impl FnOnce(&mut serde_json::Value)) -> Config {
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&cfg.path).unwrap()).unwrap();
@@ -2653,7 +2609,6 @@ mod tests {
         fs::write(&cfg.path, serde_json::to_vec(&value).unwrap()).unwrap();
         crate::test_support::loaded(&cfg.path, None)
     }
-    /// The view "initial" admits `text` on a thread, as client `0..01`.
     fn admit_initial(
         owner: &Arc<Session>,
         text: &'static str,
@@ -2666,19 +2621,15 @@ mod tests {
         let admit = prompt_admit(text, Some(0), None);
         sent(move || owner.admit_key_report("initial", key("0000000000000001", 1), admit, &launch))
     }
-    /// The name of the error `result` holds.
     fn refusal<T>(result: Result<T>) -> &'static str {
         result.err().expect("an error").name()
     }
-    /// The name of the error `receiver` gets within the hang bound.
     fn refused_by<T>(receiver: &std::sync::mpsc::Receiver<Result<T>>) -> &'static str {
         refusal(receiver.recv_timeout(HANG).unwrap())
     }
-    /// The returned inputs a claiming status offers `view`.
     fn offered(owner: &Session, view: &str) -> Vec<Returned> {
         owner.status(view, 0, 0, true).unwrap().returned
     }
-    /// An accepted view input of the client `0..01`.
     fn accepted(input: u64, text: impl Into<String>) -> Record {
         let (client, text) = ("0000000000000001".into(), text.into());
         let origin = lh_core::record::InputOrigin::View;
@@ -2701,7 +2652,6 @@ mod tests {
             flag,
         }
     }
-    /// Pins `owner` to the child `interval` its `link` holds.
     fn pin(owner: &Session, interval: u64, link: &Link, on_end: impl Fn() + Send + Sync + 'static) {
         let (link, on_end) = (link.clone(), Arc::new(on_end));
         lock(&owner.machine).pin = Some(Pin {
@@ -2710,7 +2660,6 @@ mod tests {
             on_end,
         });
     }
-    /// The interactive start of the child at `path` with "parent prompt".
     fn child_start(
         cfg: Config,
         path: &Path,
@@ -2729,8 +2678,8 @@ mod tests {
         }
     }
 
-    // Synthetic post-turn boundaries exercise the production finish step;
-    // only a real follow-up needs a worker, since no preceding turn ran here.
+    // Synthetic post-turn boundaries exercise the production finish step; only a real follow-up
+    // needs a worker, since no preceding turn ran here.
     #[derive(Default)]
     struct Completion {
         recorded: bool,
@@ -2757,8 +2706,8 @@ mod tests {
             ..Default::default()
         }
     }
-    /// The production finish step of `run`; with `seed`, an eligible follow-up
-    /// first has its queued input made durable. The follow-up's text, if any.
+    /// The production finish step of `run`; with `seed`, an eligible follow-up first has its queued
+    /// input made durable. The follow-up's text, if any.
     fn conclude(
         session: &Session,
         run: &mut Run,
@@ -2796,10 +2745,10 @@ mod tests {
             None
         };
         if eligible && let Some(cfg) = cfg {
-            // This fixture starts a real follow-up. Handwrite the durable
-            // Accepted prefix of what stays queued; a fabricated RAM projection
-            // is not input. The follow-up's own prompt is admitted as it opens,
-            // as an idle admission's is: a pending one is a refused retry.
+            // This fixture starts a real follow-up. Handwrite the durable Accepted
+            // prefix of what stays queued; a fabricated RAM projection is not input.
+            // The follow-up's own prompt is admitted as it opens, as an idle
+            // admission's is: a pending one is a refused retry.
             end.seen = Some(seed_fixture_inputs(session, &cfg));
         }
         let input = (eligible.then(|| {
@@ -2964,14 +2913,12 @@ mod tests {
         let stopped = run.handle.stopped();
         conclude(session, run, stopped, end, false)
     }
-    /// Cancels `run`, which starts nothing.
     fn cancel_run(session: &Session, run: &mut Run) {
         assert_eq!(
             finish_run(session, run, false, None, Some("Cancelled")),
             None
         );
     }
-    /// The records run `run`'s view reads from `start` through `end`.
     fn interval(session: &Session, run: u64, start: u64, end: u64) -> Vec<(u64, Record)> {
         use lh_core::projection::{Follow, Item};
         let mut cursor = Follow {
@@ -2995,7 +2942,6 @@ mod tests {
             }
         }
     }
-    /// Whether `records` hold a user message `text`.
     fn said(records: &[(u64, Record)], text: &str) -> bool {
         records.iter().any(|(_, record)| {
             matches!(record, Record::Message { message, .. } if message.content.as_deref() == Some(text))
@@ -3190,7 +3136,6 @@ mod tests {
         let tmp = tempdir();
         let (owner, clock) = warming_owner(tmp.path());
         views(&owner, &["view", "other"]);
-        // The first tick takes in the attached views.
         tick(&owner);
         let view = || owner.view("view", 0, 0, false, &|_| Vec::new()).unwrap();
         let (version, _) = view();
@@ -3258,13 +3203,11 @@ mod tests {
         drop(log);
         (owner, base)
     }
-    /// Settles `now` while the busy run 7 defers it.
     fn defer(owner: &Session, base: &Settings, now: &Settings) {
         lock(&owner.state).busy = Some(7);
         assert_eq!(owner.settle(Some(7), Some(base), now, None).unwrap(), None);
         lock(&owner.state).busy = None;
     }
-    /// The pending `now` applies, and the log holds it.
     fn applies(owner: &Session, now: &Settings) {
         let (applied, range) = owner.apply_settings().unwrap();
         assert!(applied && range.is_some());
@@ -3405,8 +3348,6 @@ mod tests {
         assert_eq!(lock(&owner.state).log_end, Some(log_len(&owner.path)));
         assert_eq!(folded(&owner.path).warm_requests, 1, "appended once");
     }
-    /// N1: real native Run/POST/scope containment, with no provider release or
-    /// clock advancement. The full case observes Raw's actual blocked producer.
     #[test]
     fn native_post_unwind_abandons_full_queue_and_headers_releases_writer_and_resolves_routes() {
         use std::{
@@ -3502,9 +3443,9 @@ mod tests {
                 "RuntimeEngineFailed",
                 "unwind resolves admission"
             );
-            // The unwind dropped the journal. Its reload is a new recovery
-            // epoch: the offered acknowledgment is obsolete, never applied
-            // to what may be another log; the input is offered again.
+            // The unwind dropped the journal. Its reload is a new recovery epoch: the
+            // offered acknowledgment is obsolete, never applied to what may be another
+            // log, and the input is offered again.
             assert_eq!(refused_by(&ack), "RecoveryObsolete");
             lh_testkit::joined(pending);
             lh_testkit::joined(acknowledging_thread);
@@ -3745,7 +3686,6 @@ mod tests {
         assert_eq!(panicking.finish().len(), 1);
         assert_eq!(running.finish().len(), 1);
     }
-    /// The run 9 of `owner`, whose worker panics when it would ask.
     fn panicking_run(owner: &Session) -> Run {
         {
             // As admission does: the launch input is not a follow-up.
@@ -3757,14 +3697,12 @@ mod tests {
         lock(&owner.state).panic_on_ask = true;
         run
     }
-    /// `owner`'s interactive worker running `text` as `run`.
     fn run_worker(owner: &Arc<Session>, cfg: Config, text: &str, run: Run) {
         let host = &mut NativeHost::default();
         owner
             .clone()
             .work(cfg, Task::Prompt(text.into()), None, run, true, None, host);
     }
-    /// A parent call's identity for children these tests start directly.
     fn fixture_dispatch() -> lh_core::record::Dispatch {
         lh_core::record::Dispatch {
             turn: 1,
@@ -3849,14 +3787,11 @@ mod tests {
             },
         )
     }
-    /// The interactive configuration of the tree's `profile`.
     fn profile(cfg: &Config, profile: &str) -> Launch {
         let mut cfg = crate::test_support::loaded(&cfg.path, Some(profile));
         cfg.variables = Arc::new(Variables::new(Vec::new()));
         Launch::capture(&cfg).unwrap()
     }
-    /// A tree's registry and its root, whose view "root-view" admitted
-    /// `text`; the admission.
     fn tree_root(tmp: &Path, cfg: &Config, text: &str) -> (Arc<Registry>, Arc<Session>, Admission) {
         let registry = registry(tmp);
         let root = registry.session(&tmp.join("sessions/root")).unwrap();
@@ -4124,7 +4059,6 @@ mod tests {
             cancel_run(&session, &mut run);
         }
     }
-    /// `session`'s child work, pinned by a "child" link: the work and its flag.
     fn linked_work(session: &Arc<Session>) -> ((Arc<Session>, u64), Arc<lh_host::cancel::Flag>) {
         let work = session.fixture_child();
         let parent = flag();
@@ -4460,12 +4394,10 @@ mod tests {
             let admit = |id, text, seen, expected| {
                 submit(&child, "view", id, text, seen, expected, &launch)
             };
-            // A stale explicit run is not retargeted, even for normal submit.
             assert_eq!(
                 refusal(admit(2, "stale", None, Some(asked.run - 1))),
                 "RuntimeChanged"
             );
-            // An idle-only start also must not become a queued prompt.
             assert_eq!(
                 refusal(admit(3, "start only", None, None)),
                 "RuntimeChanged"
@@ -4598,7 +4530,6 @@ mod tests {
         assert_eq!(root_peer.finish().len(), 1);
         assert_eq!(child_peer.finish().len(), 1);
     }
-    /// The returned texts of `update`.
     fn texts_of(update: &Update) -> Vec<&str> {
         update.returned.iter().map(|r| r.text.as_str()).collect()
     }
@@ -4896,7 +4827,6 @@ mod tests {
             "preflight errors must not request inference"
         );
     }
-    /// The first idle poll by `view` of the run ends after `after`.
     fn idle_after(session: &Session, view: &str, after: u64) -> Update {
         spin("preflight refusal did not finish", || {
             Some(poll(session, view, after, 0).unwrap()).filter(|update| update.busy.is_none())
@@ -5101,7 +5031,6 @@ mod tests {
         );
         assert!(diagnostic.files.is_none());
         assert!(!format!("{failed:?}").contains("found: 0"));
-        // An unreadable log never becomes a published boundary.
         assert_eq!(failed.log_end, None);
         use lh_core::error::Fact::Detail;
         let next = "format 0: open with the previous lh build";
@@ -5146,13 +5075,11 @@ mod tests {
             update.returned[0].receipt.client,
             update.returned[1].receipt.client
         );
-        // The last resident op replies before it counts as done.
         session.resident_facts();
         assert!(
             !session.retained(),
             "journal-backed recovery does not pin the owner"
         );
-        // Losing this response did not remove recovery state.
         assert_eq!(returned_texts(&session, "reader", 0).len(), 2);
         // The delivery claim this view took does not expire: polling again
         // with the same returned cursor leaves the text with its holder.
@@ -5163,7 +5090,6 @@ mod tests {
                 .returned
                 .is_empty()
         );
-        // The poll's read replies before its resident op counts as done.
         session.resident_facts();
         assert!(!session.retained());
         assert!(!session.answer(1, 1, Approval::AllowOnce));
@@ -5333,14 +5259,12 @@ mod tests {
             original.returned[0].sequence
         );
         assert_eq!(recovered.returned[0].text, "second\nfull text");
-        // The last resident op replies before it counts as done.
         session.resident_facts();
         assert!(
             !session.retained(),
             "journal-backed recovery does not pin the owner"
         );
         assert!(returned_texts(&session, "recovery", recovered.returned_cursor).is_empty());
-        // The poll's read replies before its resident op counts as done.
         session.resident_facts();
         assert!(!session.retained());
     }
@@ -5478,9 +5402,9 @@ mod tests {
                     .all(|(_, warning)| !warning.starts_with(turn::LOG_FAILED))
             );
             assert_eq!(status.queued, [queued.prompt_receipt().unwrap().clone()]);
-            // x is consumed in this run. Once its byte/slot is free, y arrives
-            // after the last delivery and must start a durable-Done follow-up.
-            // Recovered seed inputs must not be run in either interval.
+            // x is consumed in this run. Once its byte/slot is free, y arrives after
+            // the last delivery and must start a durable-Done follow-up. Recovered seed
+            // inputs must not run in either interval.
             let weak = Arc::downgrade(&owner);
             *lock(&owner.before_finish) = Some(Box::new(move || {
                 queue_at_boundary(&weak.upgrade().unwrap(), "view", 4, "y");
@@ -5682,7 +5606,6 @@ mod tests {
         let idle = session.settle(None, Some(&base), &renamed(&base, "idle rename"), None);
         assert_eq!(refusal(idle), "IoError");
         assert!(!lock(&session.state).settings_pending);
-        // The last resident op replies before it counts as done.
         session.resident_facts();
         assert!(!session.retained(), "a failed save holds the runtime");
         restore(&session.path);
@@ -5805,7 +5728,6 @@ mod tests {
         assert_eq!(edits[1]["type"], json!("frame"));
         let end = log_len(&session.path);
         assert_eq!(poll(&session, "reader", 0, 0).unwrap().log_end, Some(end));
-        // The poll's read replies before its resident op counts as done.
         session.resident_facts();
         assert!(!session.retained());
     }
@@ -5822,7 +5744,6 @@ mod tests {
             .settle(None, None, &settings(None, cfg.name.clone()), None)
             .unwrap();
         assert!(!session.path.exists());
-        // The last resident op replies before it counts as done.
         session.resident_facts();
         assert!(!session.retained());
         let launch = Launch::capture(&cfg).unwrap();
@@ -6086,7 +6007,6 @@ mod tests {
             Some(poll(&session, "reader", 0, 0).unwrap()).filter(|update| update.busy.is_none())
         });
         assert!(update.returned.is_empty());
-        // Status keeps the last run end: the follow-up's.
         assert_eq!(update.finished.len(), 1);
         assert!(update.finished[0].run > initial_run);
         assert_eq!(update.finished[0].outcome, Some(Outcome::Completed));
@@ -6160,7 +6080,6 @@ mod tests {
             );
             Some(ended).filter(|ended| ended.busy.is_none())
         });
-        // Status keeps the last run end: the follow-up's.
         assert_eq!(ended.finished.len(), 1);
         assert_eq!(ended.finished[0].run, followup);
         assert_eq!(ended.finished[0].outcome, Some(Outcome::ApprovalRequired));
@@ -6223,8 +6142,6 @@ mod tests {
         let effort = &lh_testkit::body(&requests[0])["reasoning_effort"];
         assert_eq!(effort, "low", "accepted work must keep its original effort");
     }
-    /// M21R1: an arrival observed after a tool-producing response is still
-    /// forceable during its approval. Only actual insertion claims it.
     #[test]
     fn buffered_input_can_force_a_held_approval_and_stop_revokes_the_followup() {
         for stop in [false, true] {
@@ -6293,7 +6210,6 @@ mod tests {
         }
     }
 
-    /// W03: no refresh is paid for while an approval waits.
     #[test]
     fn a_pending_approval_keeps_warming_inactive() {
         let tmp = tempdir();
@@ -6356,7 +6272,6 @@ mod tests {
         assert_eq!(status.seen, update.log_end);
         assert_eq!(update.questions.len(), 1);
         assert_eq!(update.questions[0].id, asked.id);
-        // It is answered after the reattach.
         assert!(session.answer(asked.run, asked.id, Approval::Deny));
         let update = finished(&session, "late");
         assert!(update.questions.is_empty());
@@ -6555,8 +6470,6 @@ mod tests {
         assert!(state.questions.is_empty());
         assert_eq!(state.question_bytes, 0);
     }
-    /// M22 liveness oracle: receipt precedes provider release, both before
-    /// headers and inside a partial SSE line; exact retry precedes run guards.
     #[test]
     fn durable_admission_pumps_headers_and_partial_lines_and_deduplicates_before_guards() {
         use std::{io::Write, sync::mpsc::channel};
@@ -6672,8 +6585,6 @@ mod tests {
         finished(&owner, "view");
         assert_eq!(peer.finish().len(), 2);
     }
-    /// H4: opening once, a second independent run and an idle settings write
-    /// keep the exact same journal, folded prefix and session thread.
     #[test]
     fn resident_engine_reads_one_prefix_and_keeps_all_appends_on_its_thread() {
         let tmp = tempdir();
@@ -6963,7 +6874,6 @@ mod tests {
             assert!(!session.path.exists());
         }
     }
-    /// Every compaction order: plain or scripted, with or without text and `seen`.
     fn compactions(end: u64) -> Vec<Admit> {
         let mut orders = Vec::new();
         for scripted in [false, true] {

@@ -5,7 +5,6 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 const KEY: &str = "sk-or-synthetic-secret";
 
-/// `dir/config.yaml` with the fields of `file`; every command asks.
 fn configure(dir: &Path, file: Value) {
     let mut config = json!({"allow_http":true});
     config
@@ -14,7 +13,6 @@ fn configure(dir: &Path, file: Value) {
         .extend(file.as_object().unwrap().clone());
     write(&dir.join("config.yaml"), config);
 }
-/// `lh run` in `dir` with its configuration and `dir/session`.
 fn run(dir: &Path) -> Command {
     let mut command = lh(dir);
     command.args(["run", "--config", "config.yaml", "--session", "./session"]);
@@ -48,8 +46,6 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     let written = fs::read(&config).unwrap();
     let mode = fs::metadata(&config).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    // The config alone, as the prompts are built in: its one rule allows
-    // agent calls, and shell and mcp calls ask.
     let names: Vec<_> = (fs::read_dir(&dir).unwrap())
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -69,7 +65,6 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
             "{stdout}"
         );
     }
-    // Each field, and where it comes from.
     let show = output(lh(tmp.path()).args(["config", "show", "--profile", "openrouter"]));
     lh_testkit::succeeded(&show);
     let shown = String::from_utf8_lossy(&show.stdout);
@@ -79,7 +74,6 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
         assert!(shown.contains(&format!("\n{row}\n")), "{shown}");
     }
 
-    // Again, nothing changes; a changed file stays unless forced.
     let again = init(false);
     lh_testkit::succeeded(&again);
     assert!(String::from_utf8_lossy(&again.stdout).contains("is the default already"));
@@ -88,7 +82,6 @@ fn init_writes_the_default_starter_and_keeps_what_it_replaces() {
     assert_eq!(second.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&second.stderr).contains("PathAlreadyExists"));
     assert_eq!(fs::read(&config).unwrap(), b"{}");
-    // Forced, the old file is kept beside it, once.
     lh_testkit::succeeded(&init(true));
     assert_eq!(fs::read(&config).unwrap(), written);
     assert_eq!(fs::read(dir.join("config.yaml.old")).unwrap(), b"{}");
@@ -150,8 +143,6 @@ fn auth_finds_its_login_and_config_without_paths() {
     assert!(String::from_utf8_lossy(&login.stderr).contains("InvalidCertificate"));
 }
 
-/// A run sends the key its command prints, never shows it, and merges the
-/// profile's extra body into the request.
 #[test]
 fn run_sends_the_key_the_command_prints_and_merges_extra_body() {
     let tmp = lh_testkit::tempdir();
@@ -182,7 +173,6 @@ fn run_sends_the_key_the_command_prints_and_merges_extra_body() {
     assert_eq!(sent["metadata"]["trace"], "t");
 }
 
-/// A key refused with 401 is fetched again; the same key is not sent again.
 #[test]
 fn the_same_key_after_a_401_fails_at_once() {
     let tmp = lh_testkit::tempdir();

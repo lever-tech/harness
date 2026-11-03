@@ -189,11 +189,9 @@ fn messages(request: &lh_testkit::Captured) -> Vec<Value> {
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     body["messages"].as_array().unwrap().clone()
 }
-/// The records of one `kind`.
 fn of<'a>(records: &'a [Value], kind: &str) -> Vec<&'a Value> {
     records.iter().filter(|r| r["type"] == kind).collect()
 }
-/// The user prompts a request sent.
 fn prompts(request: &lh_testkit::Captured) -> Vec<Value> {
     let users = messages(request)
         .into_iter()
@@ -294,8 +292,6 @@ fn another_view_answers_while_the_owner_is_in_an_editor_without_stale_approval()
     }));
 }
 
-/// Another view queues multiline input once into the running turn; accepted
-/// work finishes with no views, and a new view reads the result.
 #[test]
 fn another_view_queues_input_and_accepted_work_finishes_with_no_views() {
     let tmp = lh_testkit::tempdir();
@@ -320,7 +316,6 @@ fn another_view_queues_input_and_accepted_work_finishes_with_no_views() {
     assert_eq!(users(&log(&session)), ["initial shared prompt"]);
     provider.reply();
     provider.arrived(1, &mut [&mut a, &mut b]);
-    // Both views leave before the accepted request completes.
     a.quit();
     b.quit();
     provider.reply();
@@ -345,7 +340,6 @@ fn another_view_queues_input_and_accepted_work_finishes_with_no_views() {
         records.iter().find(reply).unwrap()["message"]["role"],
         "assistant"
     );
-    // No view started duplicate inference.
     let requests = provider.finish();
     assert_eq!(requests.len(), 2);
     assert_eq!(prompts(&requests[1]), ["initial shared prompt", queued]);
@@ -468,9 +462,6 @@ fn an_idle_turn_uses_the_submitting_views_path_marker_and_environment() {
     }
 }
 
-/// Switching sessions keeps both turns running and other views on their own
-/// selection. A turn that runs while the view is in another session shows its
-/// phase and counted seconds on the way back, and `ctrl-c` still cancels it.
 #[test]
 fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     let tmp = lh_testkit::tempdir();
@@ -533,7 +524,6 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     let before = seconds(&a.shown());
     lh_testkit::advance(tmp.path(), Duration::from_secs(3));
     a.until(&format!("{}s", before + 3));
-    // The key the rule names still stops it.
     a.send(b"\x03");
     a.until("cancelled \u{b7} ");
     a.idle();
@@ -549,7 +539,6 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     assert_eq!(users(&log(second)), ["second session work"]);
     assert_eq!(settings(&first)["name"], "switch-first");
     assert_eq!(settings(second)["name"], "switch-second");
-    // Switching neither duplicates inference nor shares history.
     let requests = provider.finish();
     assert_eq!(requests.len(), 2);
     for (request, expected) in requests
@@ -560,7 +549,6 @@ fn switching_sessions_keeps_both_turns_running_and_other_views_selected() {
     }
 }
 
-/// A session another view runs is marked in `/session`, spinner and word both.
 #[test]
 fn a_running_session_is_marked_in_the_session_list() {
     let tmp = lh_testkit::tempdir();
@@ -571,7 +559,6 @@ fn a_running_session_is_marked_in_the_session_list() {
     busy.send(b"work\r");
     provider.arrived(0, &mut [&mut busy]);
     busy.until_running();
-    // A second view lists the sessions while that turn waits for its reply.
     let mut other = Pty::start(tmp.path(), &[]);
     other.until(&ready());
     other.send(b"/session\r");
@@ -590,7 +577,6 @@ fn a_running_session_is_marked_in_the_session_list() {
     provider.finish();
 }
 
-/// The whole seconds the top rule counts beside its phase.
 fn seconds(shown: &str) -> u64 {
     let row = (shown.lines())
         .find(|row| row.contains("\u{2500}\u{2500}\u{2500}") && row.contains("s \u{2500}"))
@@ -767,7 +753,6 @@ fn a_running_delegated_child_shares_approval_with_its_parent_and_another_cli() {
     let parent_requests = lead.finish();
     let child_requests = worker.finish();
     assert_eq!(parent_requests.len(), 2);
-    // Opening a child duplicated no inference.
     assert_eq!(child_requests.len(), 2);
     let waited = tool_text(&parent_requests[1], "wait");
     let says = waited.contains("w (worker): done")
@@ -831,10 +816,8 @@ fn direct_multiline_child_input_is_delivered_once_before_the_parent_wait_finishe
     let parent_requests = lead.finish();
     let child_requests = worker.finish();
     assert_eq!(parent_requests.len(), 2);
-    // Direct child input duplicated no inference.
     assert_eq!(child_requests.len(), 2);
     assert_eq!(prompts(&child_requests[1]), both);
-    // The parent resumed only after the accepted follow-up work finished.
     let waited = tool_text(&parent_requests[1], "wait");
     assert!(
         waited.contains("child handled the complete multiline intervention"),
@@ -887,7 +870,6 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     // top rule, folded under its block's header.
     controller.until_running();
     let _cleanup = CancelOnPanic::new(&[(&controller, &parent), (&b, &child)]);
-    // The first cancel leaves the linked child running; the second stops it.
     controller.send(b"\x03");
     controller.until("stopping · 1 child still running · cancel again to stop them");
     worker.stream_text(0, "linked child goes on after the first cancel");
@@ -946,11 +928,9 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
     let both = ["linked child assignment", "independent child user task"];
     assert_eq!(users(&child_records), both);
     assert_eq!(lead.finish().len(), 2);
-    // Child navigation restarted no inference.
     assert_eq!(worker.finish().len(), 2);
 }
 
-/// Whether an I/O result is a nonblocking read or accept with nothing ready.
 fn blocked<T>(result: &std::io::Result<T>) -> bool {
     matches!(result, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
 }
@@ -1089,8 +1069,6 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
             // provider response, not merely after the whole task ended.
             b.quit();
             assert_alive(&mut lifetime);
-            // The first cancel leaves the running child alone; the second
-            // stops it too.
             a.send(b"\x03");
             a.until("stopping · 1 child still running · cancel again to stop them");
             a.send(b"\x03");
@@ -1133,7 +1111,6 @@ fn linked_child_keeps_one_actual_mcp_process_across_turns_and_views_then_reaps_i
         let parent_requests = lead.finish();
         let child_requests = worker.finish();
         assert_eq!(parent_requests.len(), if cancel { 2 } else { 3 });
-        // Viewing a child duplicated no inference.
         assert_eq!(child_requests.len(), 4);
         assert!(tool_text(&child_requests[1], "echo-one").contains("mcp-turn-one"));
         assert!(tool_text(&child_requests[3], "echo-two").contains("mcp-turn-two"));

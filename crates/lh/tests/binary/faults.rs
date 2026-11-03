@@ -13,7 +13,6 @@ const SAID: &str = "fault said\nthis";
 /// Text in a reply that fails for good: never recorded.
 const LOST: &str = "never kept";
 
-/// What the provider does with one request.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     /// The text answer, which ends the turn.
@@ -72,7 +71,6 @@ impl Fault {
             _ => Refused,
         }
     }
-    /// The bytes sent for the `n`th request.
     fn reply(self, rng: &mut Rng, wire: &str, n: usize) -> Vec<u8> {
         let calls = json!([call(0, &format!("call-{n}"), "printf x")]);
         let chat = wire == "chat_completions";
@@ -81,7 +79,6 @@ impl Fault {
         let started = json!({"type":"message_start","message":{"id":"m","type":"message",
             "role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}});
         let stop = |reason: &str| json!({"type":"message_delta","delta":{"stop_reason":reason}});
-        // Text the user saw, before the reply went wrong.
         let shown = |end: Value| match wire {
             "chat_completions" => events(&[
                 json!({"choices":[{"index":0,"delta":{"content":LOST}}]}),
@@ -273,7 +270,6 @@ fn predict(faults: &[Fault], retry_max: u64) -> (Vec<Expected<'static>>, i32) {
     unreachable!("a run longer than its plan");
 }
 
-/// Each request repeats or extends the one before.
 fn extends(wire: &str, requests: &[Captured]) {
     let key = match wire {
         "openai_responses" => "input",
@@ -288,7 +284,6 @@ fn extends(wire: &str, requests: &[Captured]) {
     }
 }
 
-/// Every file in `dir`, and its subdirectories.
 fn files(dir: &Path) -> Vec<Vec<u8>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
@@ -304,8 +299,6 @@ fn files(dir: &Path) -> Vec<Vec<u8>> {
 #[test]
 fn random_provider_faults_end_as_the_retry_rules_say() {
     let seen = Mutex::new(BTreeSet::new());
-    // Fewer cases than when the retry count was drawn: each now retries
-    // the full `RETRY_MAX` times.
     fuzz_parallel!(28, |rng| {
         let wire = *rng.pick(&["chat_completions", "openai_responses", "anthropic_messages"]);
         let retry_max = ::lh_config::settings::RETRY_MAX.into();
@@ -415,7 +408,6 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 let id = format!("request id req-{n}");
                 assert!(detail.split(" · ").any(|part| part == id), "{detail}");
             }
-            // A failed status also names the wait that counts.
             if let Status(status, _, wait) = faults[n] {
                 let detail = attempt["detail"].as_str().unwrap();
                 match wait.filter(|_| matches!(status, 429 | 500..=599)) {
@@ -424,10 +416,7 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 }
             }
         }
-        // The next run runs the key command again.
         assert_eq!(key(&requests[count]), expected[count - 1].key + 1);
-        // One body, one hash: a fingerprint of 16 hex digits that tells
-        // repeats apart from changed requests.
         for (a, x) in attempts.iter().zip(requests) {
             let hash = a["body_sha256"].as_str().unwrap();
             assert!(hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()));
@@ -435,7 +424,6 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
                 assert_eq!(x.body == y.body, a["body_sha256"] == b["body_sha256"]);
             }
         }
-        // The provider's message is shown once per reply that had one.
         let said = |fault: &Fault| match *fault {
             Status(status, true, _) => Some(format!("provider {status}: fault said this")),
             Streamed => Some("provider: fault said this".into()),

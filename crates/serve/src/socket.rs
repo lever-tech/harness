@@ -1,6 +1,6 @@
-//! Private HTTP backend for a same-user authenticated TLS proxy. No TLS or
-//! authentication is implemented here; the private socket prevents bypass by
-//! other OS users. Same-user host programs remain trusted.
+//! A private HTTP backend for a same-user authenticated TLS proxy. No TLS, no
+//! authentication: the private socket prevents bypass by other OS users, and
+//! same-user host programs remain trusted.
 use lh_core::error::{Error, Result};
 use lh_host::{
     file::{self, Directory},
@@ -8,8 +8,6 @@ use lh_host::{
 };
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
-/// Binds the backend at `path`, whose parent must be this user's own 0700
-/// directory below stable ancestors, under the lock `<name>.lock` beside it.
 pub(super) fn bind(path: &Path) -> Result<PrivateSocket> {
     let absolute = file::absolute(path)?;
     let parent = absolute.parent().ok_or(Error::new("InvalidPath"))?;
@@ -17,8 +15,8 @@ pub(super) fn bind(path: &Path) -> Result<PrivateSocket> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(Error::new("InvalidPath"))?;
-    // Refuse a linked final parent before canonicalizing trusted aliases
-    // such as /var -> /private/var. No existing permissions are repaired.
+    // A linked final parent is refused before trusted aliases such as /var ->
+    // /private/var are canonicalized, and no existing permissions are repaired.
     let original = Directory::open(parent)?;
     let parent = fs::canonicalize(original.path())?;
     let directory = Directory::open(&parent)?;
@@ -34,11 +32,9 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    /// Whether `path` itself is a symbolic link.
     fn is_link(path: &Path) -> bool {
         fs::symlink_metadata(path).unwrap().file_type().is_symlink()
     }
-    /// The permission bits of `path`.
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o7777
     }

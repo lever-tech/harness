@@ -7,7 +7,6 @@ pub struct Event {
     pub name: String,
     pub data: Vec<u8>,
 }
-/// The events in `input`, each at most `limit` bytes.
 pub struct Events<R> {
     input: R,
     limit: usize,
@@ -24,7 +23,6 @@ impl<R: BufRead> Events<R> {
             first: true,
         }
     }
-    /// The next event, or `None` at the end of input.
     pub fn event(&mut self) -> Result<Option<Event>> {
         let (mut name, mut data, mut seen) = (String::new(), Vec::new(), false);
         while let Some(mut line) = self.line()? {

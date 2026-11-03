@@ -1,12 +1,12 @@
-//! What a turn adds to the transcript: streamed text, messages, calls and
-//! their results, and the records a turn writes. The fold is the core's; these
-//! bridges give it this view's clock.
+//! What a turn adds to the transcript: streamed text, messages, calls and their
+//! results, and the records a turn writes. The core owns the fold; these bridges
+//! give it this view's clock.
 use super::*;
 
 impl State {
-    /// Apply an event a reader took from the session's files: a turn this
-    /// view did not start shows as running here, timed from the clock the
-    /// record carries.
+    /// Applies an event a reader took from the session's files: a turn this view
+    /// did not start still shows as running, timed from the clock the record
+    /// carries.
     pub(crate) fn followed(&mut self, event: Event, end: u64) {
         if let Event::Record(Record::Started { at_ms, .. }) = &event
             && self.since.is_none()

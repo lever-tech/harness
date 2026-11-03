@@ -45,7 +45,6 @@ impl Proxies {
                 .collect(),
         })
     }
-    /// The proxy for `url`, if any.
     pub(super) fn get(&self, url: &Url) -> Option<&Url> {
         let host = url.name();
         let direct = self.direct.iter().any(|entry| {

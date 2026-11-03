@@ -1,5 +1,5 @@
-//! One bounded session map for socket views and in-process/headless hosts.
-//! Never call an engine, a waiter, or a join while holding the map lock.
+//! One bounded session map for socket views and in-process or headless hosts. Nothing
+//! calls an engine, waits or joins while it holds the map lock.
 use super::{
     owner::{Session, Signal},
     reaper::Reaper,
@@ -40,8 +40,8 @@ pub(super) struct Link {
     pub(crate) flag: Arc<Flag>,
 }
 
-/// Shared presentation budget, so aggregating linked descendants cannot
-/// overflow a root view's bounded reply. Reservations never imply approval.
+/// A shared presentation budget, so aggregating linked descendants cannot overflow a
+/// root view's bounded reply. A reservation never implies approval.
 #[derive(Default)]
 pub(super) struct QuestionBudget(Mutex<(usize, usize)>);
 pub(super) struct Charge {
@@ -75,8 +75,8 @@ type StartChild = Box<dyn Fn(ChildStart) -> Result<(Arc<Session>, u64)> + Send>;
 
 pub(super) struct Registry {
     entries: Mutex<BTreeMap<PathBuf, Arc<Session>>>,
-    /// Owner appearance/eviction can change how a child's Busy is observed.
-    /// A watch subscribes before lookup, without creating historical owners.
+    /// Owner appearance and eviction change how a child's Busy is observed, so a watch
+    /// subscribes before its lookup, without creating historical owners.
     pub(crate) changes: Arc<Signal>,
     sessions: Option<PathBuf>,
     clock: Clock,
@@ -85,12 +85,12 @@ pub(super) struct Registry {
     settings_cursor: AtomicUsize,
     pub(crate) budget: Arc<QuestionBudget>,
     pub(crate) reaper: Arc<Reaper>,
-    /// Poked by every owner change and cleanup step: the loop that
-    /// maintains this registry sleeps on it until the next due moment.
+    /// Every owner change and cleanup step pokes it; the registry's maintenance loop sleeps
+    /// on it until the next due moment.
     pub(crate) wake: Arc<Wake>,
     incarnation: String,
-    /// Runs between this pass's snapshot and its eviction, so a test can
-    /// create an owner the way a concurrent caller gives birth to one.
+    /// Runs between this pass's snapshot and its eviction, so a test can create an owner the
+    /// way a concurrent caller does.
     #[cfg(test)]
     after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -103,7 +103,7 @@ impl Registry {
         approvals: bool,
     ) -> Result<Arc<Self>> {
         let wake = Wake::new()?;
-        // Lifecycle cleanup must not consume the model/test clock.
+        // Lifecycle cleanup must not consume the model or test clock.
         let reaper = Reaper::new(Clock::default(), Some(wake.clone()))?;
         Self::with_reaper(sessions, clock, approvals, reaper, wake)
     }
@@ -125,8 +125,8 @@ impl Registry {
             settings_cursor: AtomicUsize::new(0),
             budget: Arc::new(QuestionBudget::default()),
             reaper,
-            // One authority per registry, and a registry is one runtime: the
-            // socket server greets clients with it.
+            // One authority per registry, and a registry is one runtime: the socket server greets
+            // clients with this incarnation.
             incarnation: lh_host::file::random()?,
             #[cfg(test)]
             after_snapshot: Mutex::new(None),
@@ -150,16 +150,16 @@ impl Registry {
         let directory = inode(&path);
         for (other, session) in entries.iter() {
             if identity.is_some() && identity == self::identity(other) {
-                // A hard-linked log in a different directory is not a full
-                // session alias: its artifacts and child paths differ. Refuse
-                // it rather than admitting a second engine or a broken view.
+                // A hard-linked log in a different directory is not a full session alias: its
+                // artifacts and child paths differ. Refuse it rather than admitting a second engine
+                // or a broken view.
                 if inode(&path) != inode(other) {
                     return Err(Error::new("RuntimePathAlias"));
                 }
                 return Ok(session.clone());
             }
-            // Preserve pre-creation alias safety without rejecting two
-            // already distinct directories on a case-sensitive filesystem.
+            // This keeps alias safety before a log exists, without rejecting two already distinct
+            // directories on a case-sensitive filesystem.
             if path
                 .as_os_str()
                 .as_bytes()
@@ -208,16 +208,16 @@ impl Registry {
             path = path.join("agents").join(name);
         }
         let path = lh_host::client::canonical(&path)?;
-        // Resident-only: the transport must not covertly validate historical
-        // children while materializing another view's seed. No map lock is
-        // held while the existing owner services this bounded request.
+        // Resident-only: the transport must not validate historical children while it
+        // materializes another view's seed. No map lock is held while the existing owner
+        // services this bounded request.
         let child = lock(&self.entries)
             .get(&path)
             .cloned()
             .ok_or(Error::new("ProjectionUnavailable"))?;
         child.read(lh_core::projection::Read::Facts)
     }
-    /// Resident lookup only: a passive control must not create or reopen an owner.
+    /// A resident lookup only: a passive control must not create or reopen an owner.
     pub(crate) fn resident(&self, path: &Path) -> Result<Arc<Session>> {
         lock(&self.entries)
             .get(path)
@@ -229,14 +229,14 @@ impl Registry {
     }
     pub(crate) fn maintain(&self) {
         let sessions = self.snapshot();
-        // One synchronous settings attempt per pass, fair across idle owners.
-        // Accepts and signals run again before the next authority pass.
+        // One synchronous settings attempt per pass, fair across idle owners, and accepts and
+        // signals run again before the next authority pass.
         let settings = self.settings_cursor.fetch_add(1, Ordering::Relaxed) % sessions.len().max(1);
         for (index, session) in sessions.iter().enumerate() {
             session.maintain_settings(index == settings);
         }
-        // This pass's own references end here, so from now on one strong
-        // count means the map alone holds the owner.
+        // This pass's own references end here, so from now on a strong count of one means the
+        // map alone holds the owner.
         drop(sessions);
         #[cfg(test)]
         {
@@ -250,11 +250,10 @@ impl Registry {
             let idle: Vec<_> = entries
                 .iter()
                 .filter(|(_, session)| {
-                    // Only the map holds this owner. A caller that created it
-                    // and still holds it is about to start its first run, and
-                    // the map alone never starts one: evicting under that
-                    // caller leaves the run it admits outside the registry,
-                    // where no view or parent can route to it.
+                    // Only the map holds this owner. A caller that created it and still holds it is
+                    // about to start its first run, and the map alone never starts one: evicting
+                    // under that caller would leave the run it admits outside the registry, where
+                    // no view or parent can route to it.
                     Arc::strong_count(session) == 1
                         && !session.attached()
                         && !session.retained()
@@ -266,7 +265,7 @@ impl Registry {
                 .filter_map(|path| entries.remove(&path))
                 .collect::<Vec<_>>()
         };
-        // Each removed owner has handed off its set; its destructor is cheap.
+        // Each removed owner has handed off its server set, so its destructor is cheap.
         let changed = !removed.is_empty();
         drop(removed);
         if changed {
@@ -314,7 +313,7 @@ impl Registry {
     pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
-    /// Read another owner's bounded projection. Activity never creates an owner.
+    /// Reads another owner's bounded projection. Activity never creates an owner.
     pub(crate) fn read(self: &Arc<Self>, path: &Path, request: Read) -> Result<Reply> {
         if matches!(request, Read::Busy) {
             let path = lh_host::client::canonical(path)?;
@@ -329,7 +328,7 @@ impl Registry {
         }
         self.session(path)?.read(request)
     }
-    /// A session's facts; a never-created reservation is not a session.
+    /// A session's facts. A never-created reservation is not a session.
     pub(crate) fn facts(self: &Arc<Self>, path: &Path) -> Result<lh_core::projection::Facts> {
         match self.read(path, lh_core::projection::Read::Facts)? {
             lh_core::projection::Reply::Facts(facts) if facts.header.is_none() => {
@@ -358,9 +357,9 @@ impl Registry {
         };
         Ok(lh_core::projection::assemble(revision, index, read)?.0)
     }
-    /// An idle session's last answer. An owner that reloads (a fresh epoch)
-    /// or edits between the facts and this read changes the revision: read
-    /// both again rather than fail the caller.
+    /// An idle session's last answer. An owner that reloads (a fresh epoch) or edits
+    /// between the facts and this read changes the revision, so read both again rather than
+    /// fail the caller.
     pub(crate) fn last_reply(
         self: &Arc<Self>,
         path: &Path,
@@ -449,8 +448,8 @@ impl Registry {
         }
         found
     }
-    /// A view's status, with every running descendant's approvals merged
-    /// in, and the version it stands at.
+    /// A view's status, with every running descendant's approvals merged in, and the version
+    /// the view stands at.
     pub(crate) fn status(
         &self,
         session: &Session,
@@ -486,7 +485,7 @@ impl Registry {
         let mut run = run;
         let mut visited = BTreeSet::new();
         loop {
-            // The target itself takes work; its ancestors need only parent it.
+            // The target itself takes work, and its ancestors need only parent it.
             let live = match visited.is_empty() {
                 true => target.accepting(run),
                 false => target.parenting(run),
@@ -518,8 +517,8 @@ impl Registry {
             .is_some_and(|target| self.accepting(&target, run) && target.answer(run, id, approval))
     }
     pub(crate) fn send_now(&self, session: &Arc<Session>, run: u64) -> bool {
-        // Unlike approval/stop routing, this action belongs only to the
-        // attached session, never a descendant whose run happened to match.
+        // Unlike approval and stop routing, this action belongs only to the attached session,
+        // never to a descendant whose run happened to match.
         if session.busy() != Some(run) {
             return false;
         }
@@ -536,13 +535,13 @@ impl Registry {
         }
         true
     }
-    /// A user's cancel. The first stops the run's own work while its
-    /// running children go on, and says how many; the run ends when they
-    /// do. Another, while it still stops, stops them too.
+    /// A user's cancel. The first stops the run's own work while its running children go on,
+    /// and says how many; the run ends when they do. Another still-stopping cancel stops them
+    /// too.
     pub(crate) fn stop(&self, session: &Arc<Session>, run: u64) -> Stop {
         self.stop_run(session, run, false)
     }
-    /// Stop the run and its children at once: teardown, not a user's cancel.
+    /// Stops the run and its children at once: teardown, not a user's cancel.
     pub(crate) fn halt(&self, session: &Arc<Session>, run: u64) {
         self.stop_run(session, run, true);
     }
@@ -567,9 +566,9 @@ impl Registry {
                 stop => stop,
             };
         }
-        // Captured work handles cannot retarget independent idle starts.
-        // Close their admission/approval gates now; maintenance stops the
-        // exact engines and their accepted follow-ups without waiting here.
+        // Captured work handles cannot retarget an independent idle start, so this closes their
+        // admission and approval gates now; maintenance stops the exact engines and their accepted
+        // follow-ups without waiting here.
         for (work, _) in linked {
             work.0.stop_child_interval(work.1);
         }
@@ -583,9 +582,9 @@ impl Drop for Registry {
                 .get_mut()
                 .unwrap_or_else(|error| error.into_inner()),
         );
-        // Even exceptional teardown keeps unfinished owners and live MCP
-        // sets off the dropping thread. The existing owner cap bounds this
-        // handoff; retirement still uses the worker's 32-set reservation.
+        // Even an exceptional teardown keeps unfinished owners and live MCP sets off the
+        // dropping thread. The owner cap bounds this handoff, and retirement still uses the
+        // worker's 32-set reservation.
         self.reaper.close(entries.into_values().collect());
     }
 }
@@ -608,7 +607,6 @@ mod tests {
         "{\"type\":\"session\",\"version\":15,\"shell\":[\"/bin/sh\",\"-c\"],\"created_ms\":0}\n",
         "{\"type\":\"frame\",\"endpoint\":\"http://127.0.0.1:1/model\",\"wire\":\"chat_completions\",\"model\":\"literal\",\"instructions\":\"rules\",\"tools\":[],\"effort\":null,\"max_tokens\":null,\"extra_body\":null,\"cache_ttl\":null}\n",
     );
-    /// A session at `path` whose log is the literal header, then `rest`.
     fn logged(path: &Path, rest: &str) {
         fs::create_dir(path).unwrap();
         fs::write(path.join(lh_host::session::LOG), format!("{HEAD}{rest}")).unwrap();
@@ -616,14 +614,12 @@ mod tests {
     fn registry() -> Arc<Registry> {
         Registry::new(None, Clock::test(None), true).unwrap()
     }
-    /// A registry whose cleanup runs on `reaper`.
     fn reaped() -> (Arc<Registry>, Arc<Reaper>) {
         let wake = Wake::new().unwrap();
         let reaper = Reaper::new(Clock::test(None), Some(wake.clone())).unwrap();
         let registry = Registry::with_reaper(None, Clock::test(None), true, reaper.clone(), wake);
         (registry.unwrap(), reaper)
     }
-    /// Pauses `reaper` inside the retirement of a first server set.
     fn blocked(reaper: &Reaper) -> std::sync::mpsc::SyncSender<()> {
         let (entered, release) = reaper.pause();
         retire(reaper);
@@ -650,7 +646,7 @@ mod tests {
             ),
         );
         let registry = registry();
-        // What a reload between the two reads leaves the caller holding.
+        // This is what a reload between the two reads leaves the caller holding.
         let mut stale = registry.facts(&path).unwrap();
         stale.revision[0] += 1;
         let index = stale.last_assistant.unwrap();

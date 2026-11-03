@@ -54,10 +54,8 @@ pub struct ModelRequest<'a> {
     pub cache_key: &'a str,
 }
 
-/// One model request: its decoded result, the text and reasoning shown
-/// before it ended, its HTTP status, the wait it asked for, its size, and
-/// when its output and its answer alone first and last grew, in ms since it
-/// began.
+/// `output_ms` and `answer_ms` give when all output, and the answer alone, first
+/// and last grew, in ms since the call began.
 pub struct Exchange {
     pub result: Result<ModelResult>,
     /// Completely framed accounting survives semantic reply errors. The same
@@ -81,10 +79,9 @@ impl Engine {
     /// One model call: up to `retry_max + 1` attempts, plus one after a 401
     /// with the credential renewed. After a broken stream the text so far is
     /// recorded as an assistant message, so the next attempt continues from
-    /// exactly what the user saw; otherwise every attempt sends the same
-    /// body. Claude takes no reply to continue, so there a retry drops that
-    /// text. A failure of the request itself marks the run's
-    /// `request_failed`.
+    /// what the user saw; otherwise every attempt sends the same body. Claude
+    /// takes no reply to continue, so there a retry drops that text. A failure
+    /// of the request itself marks the run's `request_failed`.
     pub fn call(&self, host: &mut dyn Host, run: &mut Run) -> Result<ModelResult> {
         host.credential(false)?;
         let frame = frame(host).clone();
@@ -256,7 +253,6 @@ pub(crate) fn frame(host: &dyn Host) -> &Frame {
     (host.history().frame.as_ref()).expect("a session starts with a frame")
 }
 
-/// Appends `record`, then reports it.
 pub(crate) fn log(host: &mut dyn Host, record: Record) -> Result<()> {
     host.append(record.clone())?;
     host.observe(Event::Record(record))

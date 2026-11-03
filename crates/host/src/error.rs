@@ -6,7 +6,8 @@ use lh_core::error::{Error, Fact};
 
 use std::path::Path;
 
-/// The place a report shows for `path`: unescaped, so `Fact::Path` escapes it.
+/// The place a report shows for `path`. The text stays unescaped here, because
+/// `Fact::Path` escapes it.
 fn place(path: &Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     match (home.as_deref()).and_then(|home| path.strip_prefix(home).ok()) {
@@ -16,13 +17,13 @@ fn place(path: &Path) -> String {
     }
 }
 
-/// `path` with the home directory shown as `~`.
+/// Shows `path` with the home directory as `~`.
 pub fn home(path: &Path) -> String {
     plain(&place(path))
 }
 
-/// `Error::path` for the host's places: `path` becomes a `Fact::Path` label,
-/// `$HOME` showing as `~`.
+/// `Error::path` for the host's places: `path` becomes a `Fact::Path` label, with
+/// `$HOME` shown as `~`.
 pub trait PathLabel {
     fn path(self, path: impl AsRef<Path>) -> Self;
 }

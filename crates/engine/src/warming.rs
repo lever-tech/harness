@@ -89,10 +89,7 @@ pub struct Snapshot {
     pub source: u64,
 }
 
-/// What the host saw at a tick: whether a turn writes, whether anyone
-/// watches, whether the owner stops or the run was cancelled, where the log
-/// ends (`None` when it did not look), and whether billing waits to be
-/// appended.
+/// What the host saw at a tick; `log_end` is `None` when it did not look.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tick {
     pub active: bool,
@@ -118,8 +115,8 @@ struct Running {
 
 /// One bounded replay lane. Only a real request changes the snapshot or its
 /// safety horizon; refreshes never enter conversation history. Times are
-/// the host's monotonic milliseconds, except the wall time a status shows,
-/// which is fixed when the real request is sent.
+/// the host's monotonic milliseconds, but for the wall time a status shows,
+/// fixed when the real request is sent.
 #[derive(Debug)]
 pub struct Lane {
     mode: Mode,
@@ -197,7 +194,6 @@ impl Lane {
     pub fn active(&self) -> bool {
         self.active
     }
-    /// The run pauses, or resumes, its own work (W03).
     pub fn pause(&mut self, paused: bool) {
         self.set_active(!paused);
         self.paused = paused;
@@ -506,7 +502,6 @@ mod tests {
             cache_write_usd_per_million: write,
         })
     }
-    /// A streaming decision with a known price.
     fn eval(tokens: u64, cost: Cost, explicit: bool) -> Decision {
         evaluate(tokens, Some(cost), Phase::Streaming, explicit)
     }

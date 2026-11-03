@@ -1,5 +1,5 @@
-//! A child's native event sources, registered before the engine's snapshot.
-//! No engine policy, periodic timer, journal, or owner-retaining kernel task.
+//! A child's native event sources, all registered before the engine's snapshot: no
+//! engine policy, periodic timer, journal or owner-retaining kernel task.
 use super::Turn;
 use crate::owner::Signal;
 use lh_core::{
@@ -36,7 +36,7 @@ impl WaitSet {
             subscribe(&mut signals, &wake, commands.signal.clone())?;
         }
         if let Some(registry) = &turn.start.registry {
-            // Covers direct owners created after our resident-only lookup.
+            // This covers direct owners created after our resident-only lookup.
             subscribe(&mut signals, &wake, registry.changes.clone())?;
         }
         let logs: Vec<_> = names
@@ -82,8 +82,8 @@ impl WaitSet {
                         locks.push(watch);
                         covered.insert(name.clone());
                     }
-                    // Replacement/removal is reported by the path watch or
-                    // by an uncovered Busy snapshot, never treated as idle.
+                    // A replacement or removal arrives from the path watch or an uncovered Busy
+                    // snapshot, and is never treated as idle.
                     Err(error)
                         if matches!(error.name(), Error::FILE_NOT_FOUND | "ChildChanged") =>
                     {
@@ -104,9 +104,9 @@ impl WaitSet {
         })
     }
     pub(super) fn observe(&mut self, facts: &lh_engine::ChildActivity) {
-        // A foreign writer can acquire an already-open idle log without any
-        // path event between registration and capture. An uncovered Busy
-        // fact MUST re-arm, even if that writer unlocked before this poll.
+        // A foreign writer can acquire an already-open idle log with no path event between
+        // registration and capture, so an uncovered Busy fact MUST re-arm, even if that writer
+        // unlocked before this poll.
         self.dirty |= facts
             .external
             .iter()
@@ -124,9 +124,9 @@ impl WaitSet {
             .chain(self.locks.iter().map(LockWatch::fd))
             .collect();
         loop {
-            // Remove stale probe nudges BEFORE checking captured generations.
-            // A change after this drain either changes a generation or leaves
-            // the shared wake readable when wait_on registers its poll.
+            // Stale probe nudges are removed BEFORE the captured generations are checked: a
+            // change after this drain either changes a generation or leaves the shared wake
+            // readable when wait_on registers its poll.
             self.wake.wait_on(&[], Some(Duration::ZERO));
             if flag.is_some_and(|flag| cancel::check(flag).is_err())
                 || self.dirty
@@ -190,7 +190,7 @@ mod tests {
         let signal = Signal::new(None);
         let mut set = registered(&flag, std::slice::from_ref(&signal));
         signal.nudge();
-        // A child's completion is real: its wait takes real time, so keep it short.
+        // A child's completion is real, so its wait takes real time and stays short.
         let deadline = Moment::from_millis(50);
         set.wait(&clock, Some(&flag), Some(deadline), || false)
             .unwrap();

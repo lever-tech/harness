@@ -43,7 +43,6 @@ pub struct View {
     pub capabilities: crate::router::Capabilities,
     presentation_epoch: u64,
     presented: Option<Presentation>,
-    /// The moment this view shows the turn at, from the last `tick`.
     pub now: Moment,
     /// The authority this view may control. A stale one is refused, never
     /// retargeted, so a late event cannot act on a newer process.
@@ -133,7 +132,6 @@ impl View {
         view.rebuilt();
         view
     }
-    /// The screen this view is shown on.
     pub fn size(&self) -> Size {
         Size {
             width: self.local.width.min(usize::from(u16::MAX)) as u16,
@@ -194,7 +192,6 @@ impl View {
         self.local.height = usize::from(size.height.max(1));
         self.core.banner(&mut self.local, &self.program);
     }
-    /// The moment the view shows the running turn at.
     pub fn tick(&mut self, now_ms: u64) {
         self.now = Moment::from_millis(now_ms);
     }
@@ -843,7 +840,6 @@ impl View {
             self.core.note("the view was reset");
         }
     }
-    /// A log record, as the wire carries it, folded by the core.
     pub(crate) fn fold(&mut self, record: Recorded) {
         if matches!(&record, Recorded::Message { message } if message.role == lh_core::conversation::Role::Assistant && message.content.as_deref().is_some_and(|text| !text.trim().is_empty()))
         {
@@ -878,7 +874,6 @@ impl View {
             self.core.since = Some(self.now);
         }
     }
-    /// One live line of the run writing it.
     /// Text the authority did not send comes back to the prompt, once per
     /// sequence, however often a status repeats it.
     fn restored(&mut self, sequence: u64, text: String) {
@@ -891,8 +886,8 @@ impl View {
         }
     }
     /// The run that ended, as a status reports it when the log holds no `Done`
-    /// of its own: its record ends the turn on screen, and the failure names
-    /// itself on the status line.
+    /// of its own: its record ends the turn on screen, and the failure's name
+    /// goes on the status line.
     fn failed(&mut self, failure: &wire::Failed) {
         if !failure.recorded
             && let Some(done) = &failure.done
@@ -926,8 +921,6 @@ impl View {
     }
 }
 
-/// One transcript row as the document contract carries it: its id and kind,
-/// its runs, and the links its text holds.
 /// The colours a page starts from: only RGB crosses, since a palette index
 /// belongs to the terminal that draws it. The accent is the one the session's
 /// id picks, as in the terminal, so every view of one session wears the same.
@@ -986,7 +979,6 @@ mod view_tests {
     ) -> Fragment {
         projection::fragment(value, revision, index, source, offset).unwrap()
     }
-    /// A page of `window` bytes seeded with `records` at their indexes.
     fn seeded(window: usize, head: &lh_core::Head, records: &[(&Recorded, Source)]) -> View {
         let mut page = view();
         page.core.window = window;
@@ -1007,7 +999,6 @@ mod view_tests {
         };
         LiveLine { at, live }
     }
-    /// Follows `line` as run 3 from byte zero; returns its end.
     fn follow(page: &mut View, line: &LiveLine) -> u64 {
         let end = serde_json::to_vec(line).unwrap().len() as u64 + 1;
         let position = LivePosition {
@@ -1019,7 +1010,6 @@ mod view_tests {
         page.core.followed_live(event, line.at, position, page.now);
         end
     }
-    /// Prepends one canonical user row of `text` that claims 1024 bytes.
     fn prepend_canonical(page: &mut View, text: String) {
         let mut row = Row::new(0, RowKind::User, Line::raw(Style::User, text));
         row.origin = Some(Origin {
@@ -1063,8 +1053,6 @@ mod view_tests {
         }
         (payloads, decodes)
     }
-    /// Page from the window's seam as a page host does, answering its
-    /// descriptor read with `head`.
     pub(super) fn begin(page: &mut View, head: &lh_core::Head, newer: bool) {
         assert!(page.page(newer, true).unwrap());
         if let Some(Read::Before { .. } | Read::After { .. }) = page.need() {
@@ -1093,7 +1081,6 @@ mod view_tests {
         assert!(page.core.text_replay_stats().is_some());
         (page, head, wire, source)
     }
-    /// The bounds every cached page keeps.
     fn assert_bounded(page: &View, window: usize) {
         assert!(page.core.body_bytes <= window);
         assert!(page.core.row_metadata_bytes() <= 4 * 1024 * 1024);
@@ -1460,7 +1447,6 @@ mod view_tests {
         begin(&mut view, &head, false);
         give(&mut view, frag(&wire, head.revision, 0, source, 0)).unwrap();
         view.core.display = Some(([3, 6], 0, 1));
-        // A stale page is dropped unadopted, not folded.
         give(&mut view, frag(&wire, head.revision, 0, source, offset)).unwrap();
         assert_eq!(view.core.body, old);
         assert!(view.page.is_none());
@@ -1559,8 +1545,6 @@ mod view_tests {
         assert!(older(&mut page).is_none());
     }
 
-    /// The read an older page would start, when the doc offers one: the
-    /// index it asks before, and the live source of a provisional seam.
     fn older(page: &mut View) -> Option<(u64, Option<projection::LiveSource>)> {
         let at = page.core.origin();
         page.doc().older.then(|| {
@@ -1568,7 +1552,6 @@ mod view_tests {
             (page.core.before_index(at), page.core.live_before_source(at))
         })
     }
-    /// The live source a newer page would read, when the doc offers one.
     fn newer(page: &mut View) -> Option<Option<projection::LiveSource>> {
         let at = page.core.newer_origin();
         page.doc()
@@ -1597,7 +1580,6 @@ mod view_tests {
         page.core.prompt.cursor = 8;
         (page, line)
     }
-    /// The two validated fragments of a provisional readback's live source.
     fn readback_parts(page: &View, line: &LiveLine) -> (projection::LiveSource, [Fragment; 2]) {
         let source = page.core.live_source().unwrap();
         let span = src(0, source.through, source.run);
@@ -1738,7 +1720,6 @@ mod view_tests {
             frag(&wire, head.revision, 0, Source::default(), 0),
         )
         .unwrap();
-        // The empty canonical interval continues into live text at once.
         assert!(matches!(
             page.need(),
             Some(Read::Live { source: asked, .. }) if asked == source
@@ -1776,7 +1757,6 @@ mod view_tests {
             assert_eq!(page.get("accent").cloned(), accent, "{id}");
         }
         assert_eq!(page_colors(&lh_core::color::Colors::default(), "one"), None);
-        // The facts carry the config's colours as it spells them.
         let back = serde_json::from_value(serde_json::to_value(&colors).unwrap()).unwrap();
         assert_eq!(colors, back);
     }
@@ -1978,7 +1958,6 @@ mod view_tests {
         }
     }
 
-    /// A reload of two records, as an owner seeds it, and its fragments.
     fn reload() -> (Snapshot, Vec<Fragment>) {
         let mut next = snapshot();
         next.head = head(40, 2, [3, 5]);
@@ -2119,7 +2098,6 @@ mod view_tests {
         for fragment in &parts {
             project(&mut view, fragment);
         }
-        // Question 7 was answered elsewhere meanwhile: no one announces it.
         assert!(view.core.asking.is_empty(), "no stale question survives");
         view.apply(ask(8));
         let open: Vec<_> = view.core.asking.iter().map(|a| a.question.id).collect();
@@ -2156,7 +2134,6 @@ mod view_tests {
         let second = serde_json::to_value(view.doc()).unwrap();
         assert!(second["rows"].as_array().unwrap().is_empty(), "{second}");
         assert_eq!(second["gen"], first["gen"], "no rebuild between polls");
-        // A rebuild sends the window again, under a new generation.
         view.apply(AuthorityEvent::Reset {
             snapshot: snapshot(),
         });
@@ -2197,8 +2174,8 @@ mod view_tests {
     fn a_reasoning_delta_shows_as_activity_and_no_row() {
         let mut view = view();
         view.apply(started());
-        // The wire redacts the text itself; a view that was handed one anyway
-        // still shows no row of it, because the fold reads only its presence.
+        // The wire redacts the text; a view handed one anyway still shows no
+        // row of it, because the fold reads only its presence.
         view.apply(live(Chunk::Reasoning, "synthetic-secret".into(), 20));
         let shown = rows(&mut view);
         let working = shown.iter().any(|row| row.contains("working"));
@@ -2252,7 +2229,6 @@ mod view_tests {
         let state = state(&mut view);
         assert_eq!(state["session"]["name"], "renamed");
         assert_eq!(state["session"]["auto"], true);
-        // A meta with no name clears the one before it.
         view.apply(AuthorityEvent::Meta {
             facts: Meta::default(),
             auto: false,
@@ -2330,7 +2306,6 @@ mod view_tests {
         }
     }
 
-    /// The view's projected usage for these turn and session totals.
     fn projected(turn: UsageTotal, total: UsageTotal, cost: bool) -> (View, crate::Ui) {
         let mut v = view();
         v.core.meta.cost = cost;
@@ -2475,7 +2450,6 @@ mod view_tests {
         view.apply(status(4, "lost the stream"));
         assert_eq!(view.core.message, "lost the stream");
         view.core.message.clear();
-        // The same warning again, and an older one, say nothing.
         view.apply(status(4, "lost the stream"));
         assert_eq!(view.core.message, "");
         view.apply(status(2, "an older warning"));
@@ -2502,7 +2476,6 @@ mod view_tests {
             &serde_json::Value::Null,
             "no draft rides a steady poll"
         );
-        // A key is news again.
         let input = crate::input::Input::Key(Key::new(Code::Char('a')));
         view.dispatch(crate::machine::Msg::Input { at_ms: 2, input });
         let typed = state(&mut view);
@@ -2806,7 +2779,6 @@ impl std::ops::Deref for View {
 }
 #[cfg(test)]
 impl View {
-    /// A built 80×24 view of a default environment.
     pub(crate) fn sample() -> Self {
         Self::new(
             Env::default(),

@@ -51,7 +51,6 @@ impl AgentCall {
 pub struct McpCall {
     pub tool_call_id: String,
     pub server: String,
-    /// The server's program and arguments, as configured.
     pub program: PathBuf,
     pub args: Vec<String>,
     /// Variables the server gets even where commands do not, by name.
@@ -62,7 +61,6 @@ pub struct McpCall {
     pub output: Option<String>,
 }
 
-/// A call checked against the tools offered.
 enum Checked {
     Shell(ShellCall),
     Mcp(McpCall),
@@ -76,8 +74,8 @@ impl Engine {
     /// A call that cannot run gets an `invalid` result that says why. Every
     /// call is decided before any runs, so a stop anywhere in the batch
     /// stops it before its first effect, and no server starts for a call
-    /// policy refuses. Original decisions remain durable facts; a subsequent
-    /// cancellation/failure is represented by truthful NotRun results.
+    /// policy refuses. Original decisions remain durable facts; a later
+    /// cancellation or failure shows as truthful NotRun results.
     pub fn batch(
         &self,
         host: &mut dyn Host,
@@ -85,7 +83,7 @@ impl Engine {
         calls: &[Call],
         replaced: &[(String, String)],
     ) -> Result<bool> {
-        // Check the entire immutable batch before consulting policy or spawning anything.
+        // Check the immutable batch before consulting policy or spawning anything.
         let checked: Vec<_> = (calls.iter())
             .map(|call| {
                 let why = replaced.iter().find(|(id, _)| *id == call.id);
@@ -139,7 +137,6 @@ impl Engine {
             Some(error) => Err(error),
         }
     }
-    /// The call to run, or why it cannot run.
     fn prepare(&self, host: &dyn Host, call: &Call) -> std::result::Result<Checked, String> {
         let cfg = &self.settings;
         // What the model was offered is in the frame.
@@ -203,7 +200,6 @@ impl Engine {
             Tool::Agent(args) => Ok(Checked::Agent(call.id.clone(), args)),
         }
     }
-    /// Answer a call that cannot run with why.
     fn invalid(&self, host: &mut dyn Host, id: String, why: &str) -> Result<Option<Error>> {
         let result = ToolResult::invalid(why);
         let text = result.headline();
@@ -339,7 +335,6 @@ impl Engine {
         let answer = self.answer(host, message)?;
         Ok(stop.or(answer))
     }
-    /// Record a call's result. Returns why the batch stops.
     fn answer(&self, host: &mut dyn Host, message: Message) -> Result<Option<Error>> {
         match crate::model::log(
             host,
@@ -482,9 +477,6 @@ fn no_tool(server: &str, tool: &str) -> String {
     format!("server {server:?} has no tool {tool:?}; list them with {{\"server\":{server:?}}}")
 }
 
-/// What policy and the user decided about one call: the action, the rule's
-/// number, the approval, a program's reason for a deny, and why the batch
-/// stops.
 #[derive(Default)]
 pub(crate) struct Decided {
     pub(crate) decision: Option<Action>,
@@ -497,7 +489,6 @@ pub(crate) struct Decided {
     pub(crate) stop: Option<Error>,
 }
 impl Decided {
-    /// Whether the batch stops here: an error, or an `ask` no one answered.
     fn stops(&self) -> bool {
         self.stop.is_some() || (self.decision == Some(Action::Ask) && self.approval.is_none())
     }

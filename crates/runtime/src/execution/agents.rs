@@ -1,8 +1,8 @@
-//! The children a turn starts with `agent`: sessions of their own in the
-//! parent's `agents` directory, admitted through the host's same session
-//! authority as directly opened views, with each child's profile and policy. A
-//! message returns at once; `wait` reads how they stand from their logs, so
-//! a child the user drives from another window reads the same.
+//! The children a turn starts with `agent` are sessions of their own in the parent's
+//! `agents` directory, admitted through the host's same session authority as directly
+//! opened views, with each child's profile and policy. A message returns at once, and
+//! `wait` reads how they stand from their logs, so a child the user drives from another
+//! window reads the same.
 use super::{AgentCall, ChildStart, Task, Turn};
 use lh_core::conversation::{AgentAction, AgentArguments, Message, PROMPT_LIMIT, Status};
 use lh_core::error::{Error, Fact, Result};
@@ -31,8 +31,8 @@ use std::{
     },
 };
 
-/// The turn retains work handles, not engines or MCP sets. The authority
-/// publishes an outcome at session idle; no parent join is needed to publish it.
+/// The turn retains work handles, not engines or MCP sets. The authority publishes an
+/// outcome at session idle, so no parent join is needed to publish it.
 pub(super) struct Agents {
     running: HashMap<String, Running>,
     failed: HashMap<String, String>,
@@ -47,7 +47,7 @@ struct Running {
     owner: Arc<crate::owner::Session>,
     interval: u64,
     reported: bool,
-    /// A stop reached it running; the next `stop` call reports it once.
+    /// A stop reached it while running, and the next `stop` call reports it once.
     stopped: bool,
 }
 impl Default for Agents {
@@ -99,8 +99,8 @@ impl Agents {
         for running in self.running.values() {
             running.owner.stop_child_interval(running.interval);
         }
-        // Child owners, not this reporting handle, retain unfinished native
-        // work. Never join a child from a parent's drop or effect worker.
+        // Child owners, not this reporting handle, retain unfinished native work, and a parent's
+        // drop or effect worker never joins a child.
         self.reap();
     }
 }
@@ -111,11 +111,9 @@ impl Drop for Agents {
 }
 
 impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
-    /// Where the child `name` keeps its session.
     fn child(&self, name: &str) -> PathBuf {
         self.path.join("agents").join(name)
     }
-    /// The child `name` runs a turn, here or in another window.
     pub(super) fn probe_children(
         &mut self,
         names: &[String],
@@ -179,15 +177,13 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             running.owner.stop_child_interval(running.interval);
         }
     }
-    /// The `agent` call `args` makes, checked against the children and the
-    /// profiles this one may start; or why it cannot run.
     pub(super) fn agent_call(
         &self,
         id: &str,
         args: &AgentArguments,
     ) -> std::result::Result<AgentCall, String> {
-        // The engine resolved all child policy from asynchronous activity.
-        // This adapter only opens the saved input it selected.
+        // The engine resolved all child policy from asynchronous activity, so this adapter only
+        // opens the saved input it selected.
         let mut call = AgentCall {
             tool_call_id: id.into(),
             action: args.action.clone(),
@@ -270,8 +266,8 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
     }
 }
 
-/// Effect-only child resources. The parent resolves artifact/provenance and
-/// child profiles on its session thread; completion returns facts, not writes.
+/// Effect-only child resources. The parent resolves artifacts, provenance and child
+/// profiles on its session thread; a completion returns facts, not writes.
 pub(super) struct AgentJob<'a> {
     agents: Agents,
     cfg: lh_host::config::Config,
@@ -311,8 +307,8 @@ impl AgentJob<'_> {
     fn failed(&self, id: String, error: Error) -> (Message, Option<Error>) {
         lh_host::executor::output_failed(&self.dir, self.number, id, error)
     }
-    /// Run one `agent` call. What it gives is saved and read like a
-    /// command's output. Returns why the batch stops.
+    /// Runs one `agent` call. What it gives is saved and read like a command's output, and it
+    /// answers why the batch stops.
     pub(super) fn agent(&mut self, call: &AgentCall) -> (Message, Option<Error>) {
         let id = call.tool_call_id.clone();
         let number = self.number;
@@ -355,8 +351,6 @@ impl AgentJob<'_> {
         let stop = result.stop();
         (Message::tool(id, result, text), stop)
     }
-    /// Start the child `name` on `prompt`, or give it its next message;
-    /// what the model reads, and whether it failed.
     fn send(&mut self, name: &str, profile: &str, prompt: &str) -> Result<(String, bool)> {
         let path = self.child(name);
         let facts = self
@@ -425,8 +419,8 @@ impl AgentJob<'_> {
         );
         Ok((text, false))
     }
-    /// A snapshot report only: wait completion was decided by the engine.
-    /// A wait that ended on one child says how to wait for the rest.
+    /// A snapshot report only, because the engine decided wait completion. A wait
+    /// that ended on one child says how to wait for the rest.
     fn report(&mut self, names: &[String]) -> Result<(String, bool)> {
         self.agents.reap();
         let mut text = String::new();
@@ -457,8 +451,7 @@ impl AgentJob<'_> {
         text.push('\n');
         Ok((text, false))
     }
-    /// How the child `name` stands, in a line, then its last answer when it
-    /// is idle.
+    /// How the child `name` stands, in a line, then its last answer when it is idle.
     fn section(&mut self, name: &str) -> Result<String> {
         let path = self.child(name);
         let Some(child) = self.children.get(name) else {
@@ -503,11 +496,10 @@ impl AgentJob<'_> {
         let mut parts = vec![state, plural(facts.turns, "turn")];
         let mut cost = facts.usage.clone();
         cost.spent(&facts.warming);
-        // Same bounded totals cache as the terminal. The root's facts came
-        // from the existing owner above; no second root fold or unbounded
-        // directory vector hides inside this wait/report path.
-        // Bounded per-command report cache, not one growing tree per child
-        // name ever mentioned. Eviction loses only a cache, never owner facts.
+        // The same bounded totals cache as the terminal. The root's facts came from the existing
+        // owner above, so no second root fold and no unbounded directory vector hides inside this
+        // wait or report path. This is a bounded per-command report cache, not one growing tree per
+        // child name ever mentioned, and eviction loses only a cache, never owner facts.
         if !self.agents.spending.contains_key(name) && self.agents.spending.len() == 32 {
             let oldest = self
                 .agents
@@ -565,8 +557,6 @@ impl AgentJob<'_> {
         }
         Ok(section)
     }
-    /// Stop the child `name`'s turn; what the model reads, and whether it
-    /// failed.
     fn halt(&mut self, name: &str) -> (String, bool) {
         self.agents.reap();
         if let Some(running) = self
@@ -607,9 +597,9 @@ impl AgentJob<'_> {
     }
 }
 
-/// A child keeps the shell it saved, or starts with its parent's.
-/// Reloading its profile must not replace the parent's submitting variables
-/// with the shared runtime's startup environment.
+/// A child keeps the shell it saved, or starts with its parent's. Reloading its profile
+/// must not replace the parent's submitting variables with the shared runtime's startup
+/// environment.
 fn configuration_from(
     parent: &lh_host::config::Config,
     profile: &str,
@@ -659,7 +649,7 @@ fn plural(count: u64, word: &str) -> String {
     format!("{count} {word}{s}")
 }
 
-/// Count from the exact parent-delivery boundary under a captured end.
+/// Counts from the exact parent-delivery boundary under a captured end.
 fn typed_since(path: &Path, since: u64) -> Result<u64> {
     session::typed_since(path, since)
 }
@@ -674,7 +664,6 @@ mod tests {
     use lh_testkit::{tempdir, write};
     use serde_json::json;
 
-    /// The call `id` of the agent tool with `arguments`.
     fn agent(id: &str, arguments: String) -> Call {
         let function = Function {
             name: "agent".into(),
@@ -686,13 +675,10 @@ mod tests {
             function,
         }
     }
-    /// The engine for `cfg`'s settings.
     fn engine(settings: lh_engine::settings::EngineSettings) -> lh_engine::Engine {
         lh_engine::Engine::open(settings, lh_host::file::sha256, b"fixture")
     }
 
-    /// Literal result/profile/byte facts, through the native readiness and
-    /// checked journal paths; no provider or actual child execution is needed.
     #[test]
     fn batch_profiles_are_first_established_and_missing_profiles_are_call_invalid() {
         use lh_core::{conversation::Skip, policy::Action, record::PolicyRecord};
@@ -826,8 +812,8 @@ mod tests {
                 };
                 assert_eq!(dispatch.unwrap().parent_bytes, policy_end);
             }
-            // Independent native cutover regression: a durable admission
-            // after the next fence must not change that batch's provenance.
+            // An independent native cutover regression: a durable admission after the
+            // next fence must not change that batch's provenance.
             let next = call("next", json!({"name":"w","prompt":"four"}));
             let mut assistant = Message::text(Role::Assistant, String::new());
             assistant.tool_calls.push(next);
@@ -1061,8 +1047,8 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(&parent.variables, &child.variables));
         assert!(child.variables.fetched(OsStr::new(parent_secret)));
-        // The child's turn fetches a different key; its tools must also hide
-        // the parent's key under ordinary, explicitly passed names.
+        // The child's turn fetches a different key, and its tools must also hide the parent's key
+        // under ordinary, explicitly passed names.
         check_tools(&child, &child_path);
         assert!(parent.variables.fetched(OsStr::new(child_secret)));
         check_tools(&parent, &tmp.path().join("parent"));
@@ -1139,9 +1125,8 @@ mod tests {
             };
             turn.agents.running.insert("child".into(), running);
             commands.push("new user input").unwrap();
-            // Without the early end, this wait runs until the child ends. The
-            // watchdog ends the child after the hang bound, so a regression fails
-            // instead of hanging.
+            // Without the early end this wait runs until the child ends, and the watchdog ends the
+            // child after the hang bound, so a regression fails instead of hanging.
             let (stop, stopped) = mpsc::channel::<()>();
             let dog = {
                 let work = work.clone();
@@ -1228,8 +1213,8 @@ mod tests {
         session.append(Record::Settings(settings)).unwrap();
         drop(session);
 
-        // A changed profile really reloads, but neither the default shell
-        // nor the runtime's ambient variables may replace inherited context.
+        // A changed profile really reloads, but neither the default shell nor the runtime's ambient
+        // variables may replace inherited context.
         file["profiles"]["child"]["model"] = json!("reloaded-child");
         write(&path, file);
         parent.variables = Arc::new(Variables::new(vec![

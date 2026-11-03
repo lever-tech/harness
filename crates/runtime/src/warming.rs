@@ -1,6 +1,6 @@
-//! The owner's driver of one warming lane: the pure [`Lane`] decides, this
-//! keeps the replay material, the current key and the client, sends each
-//! refresh on its own thread and holds its billing until it is appended.
+//! The driver of one warming lane. The pure [`Lane`] decides; the driver holds the
+//! replay material, the current key and the client, sends each refresh on its own
+//! thread, and holds its billing until it is appended.
 pub(crate) mod request;
 
 use crate::execution::Connection;
@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 pub(crate) struct Lane {
     clock: Clock,
     inner: Mutex<Inner>,
-    /// Told when a refresh finishes, so its owner looks without polling.
+    /// The owner is told when a refresh finishes, so it looks without polling.
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 struct Job {
@@ -31,42 +31,39 @@ struct Job {
 }
 struct Inner {
     lane: policy::Lane,
-    /// The replay material of the lane's snapshot: never a credential.
+    /// The replay material of the lane's snapshot. It never holds a credential.
     request: Option<Arc<Prepared>>,
-    /// The host connection the last real request went through: a refresh
-    /// reads its key and client when it sends (M18F3).
+    /// The host connection the last real request used, where a refresh reads its key and client
+    /// when it sends (M18F3).
     connection: Option<Arc<Connection>>,
     job: Option<Job>,
     // A completed job must be persisted before another can be started.
     pending: Vec<Warm>,
-    /// A worker failed and the user was not told yet: told once per lane.
+    /// A worker failed and the user has not been told yet; the lane tells once.
     unsaid: bool,
     warned: bool,
 }
 impl Inner {
-    /// Carries out what the lane decided: cancel the running refresh, drop
-    /// replay material it can no longer use.
     fn settle(&mut self) {
         if self.lane.take_cancel()
             && let Some(job) = &self.job
         {
             job.flag.store(true, Ordering::Release);
         }
-        // A running refresh took its own copies; only a real request arms
-        // the lane again, and it brings its own.
+        // A running refresh took its own copies, and only a real request arms
+        // the lane again, bringing its own.
         if !self.lane.armed() {
             self.request = None;
             self.connection = None;
         }
     }
-    /// Collects an ended job's billing.
     fn collect(&mut self, result: &Receiver<Option<(Warm, bool)>>) {
         match result.try_recv() {
             Ok(Some((record, refreshed))) => {
                 self.pending.push(record);
                 self.lane.finished(refreshed);
             }
-            // Never reached the provider: nothing to bill.
+            // The refresh never reached the provider, so there is nothing to bill.
             Ok(None) => self.lane.finished(false),
             Err(_) => {
                 self.lane.failed();
@@ -95,7 +92,6 @@ impl Lane {
             }),
         })
     }
-    /// The policy the accepted work runs by.
     pub(crate) fn configure(&self, mode: Mode) {
         self.with(|lane| lane.set_mode(mode));
     }
@@ -116,7 +112,6 @@ impl Lane {
     pub(crate) fn stop(&self) {
         self.invalidate("stopped");
     }
-    /// The real request just sent and the connection it went through.
     pub(crate) fn real_request(&self, request: Prepared, connection: Arc<Connection>) {
         let (now, wall) = (self.clock.moment(), self.clock.wall());
         let mut inner = lock(&self.inner);
@@ -143,7 +138,7 @@ impl Lane {
         let now = self.clock.moment();
         let mut inner = lock(&self.inner);
         if let Some(job) = inner.job.take_if(|job| job.handle.is_finished()) {
-            // The worker is finished; dropping its handle never joins.
+            // The worker is finished, so dropping its handle never joins.
             inner.collect(&job.result);
         }
         let seen = policy::Tick {
@@ -197,34 +192,31 @@ impl Lane {
     pub(crate) fn status(&self) -> Status {
         lock(&self.inner).lane.status().clone()
     }
-    /// Whether an idle refresh may launch at the next tick: only then does
-    /// the owner look at the log for another writer's changes.
+    /// Whether an idle refresh may launch at the next tick, the only time the owner looks at the
+    /// log for another writer's changes.
     pub(crate) fn due(&self) -> bool {
         lock(&self.inner).lane.due(self.clock.moment())
     }
-    /// How long until a tick can change something; `None` while nothing is
-    /// timed. Call it after a tick.
+    /// How long until a tick can change something, or `None` while nothing is timed. Call it after
+    /// a tick.
     pub(crate) fn next_tick(&self) -> Option<std::time::Duration> {
         let now = self.clock.moment();
         let ms = lock(&self.inner).lane.next_tick(now)?;
         Some(std::time::Duration::from_millis(ms))
     }
-    /// A running refresh holds the owner; billing it finished never does:
-    /// the owner appends it once, and drops it if the log refuses.
+    /// A running refresh holds the owner; billing it finished never does. The owner appends the
+    /// billing once, and drops it if the log refuses.
     pub(crate) fn retained(&self) -> bool {
         lock(&self.inner).job.is_some()
     }
-    /// Whether the lane may warm for the run now, for tests.
     #[cfg(test)]
     pub(crate) fn active(&self) -> bool {
         lock(&self.inner).lane.active()
     }
-    /// Billing as if refreshes had finished, for tests.
     #[cfg(test)]
     pub(crate) fn pend(&self, records: Vec<Warm>) {
         lock(&self.inner).pending.extend(records);
     }
-    /// A running refresh whose worker panics, for tests.
     #[cfg(test)]
     pub(crate) fn panicking(&self) {
         let (send, result) = mpsc::sync_channel(1);
@@ -239,9 +231,9 @@ impl Lane {
             result,
         });
     }
-    /// The finished refreshes' billing, to append; the lane forgets it.
-    /// The refresh billing to append before `record`, which then ends the
-    /// warm prefix if it is new user input or changes the frame or history.
+    /// Takes the finished refreshes' billing to append, and the lane forgets it. The
+    /// billing goes before `record`, which ends the warm prefix if it is new user input or
+    /// changes the frame or history.
     pub(crate) fn billing(&self, record: &Record) -> Vec<Warm> {
         let records = self.take_records();
         let reason = match record {
@@ -273,16 +265,15 @@ impl Lane {
         }
         std::mem::take(&mut inner.pending)
     }
-    /// The active writer calls this outside owner locks, before its Done:
-    /// the billing it then takes includes the joined refresh's. A worker
-    /// that failed is said once, as a warning: it never fails the turn.
+    /// The active writer calls this outside owner locks and before its Done, so the
+    /// billing it then takes includes the joined refresh's. A worker that failed is said
+    /// once, as a warning, and never fails the turn.
     pub(crate) fn finish_active(&self) -> (Vec<Warm>, Option<String>) {
         let warning = self.join_active();
         (self.take_records(), warning)
     }
-    /// Cancels and joins the running refresh, leaving its billing pending.
-    /// Waiting here cannot lose a capped or cancelled request's billing at
-    /// the writer handoff. The warning for a worker that failed, once.
+    /// Cancels and joins the running refresh, leaving its billing pending: waiting here cannot lose
+    /// a capped or cancelled request's billing at the writer handoff.
     pub(crate) fn join_active(&self) -> Option<String> {
         let job = {
             let mut inner = lock(&self.inner);
@@ -301,7 +292,6 @@ impl Lane {
         }
         self.unsaid()
     }
-    /// A worker failure the lane collected and has not said yet, once.
     pub(crate) fn unsaid(&self) -> Option<String> {
         std::mem::take(&mut lock(&self.inner).unsaid)
             .then(|| "cache warming failed: WarmingWorkerFailed".into())

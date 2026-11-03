@@ -24,7 +24,6 @@ const STREAM_LIMIT: usize = 16 * 1024 * 1024;
 /// taking long.
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What one refresh sends, where, and what prices its billing.
 pub struct Refresh<'a> {
     pub endpoint: &'a str,
     pub wire: Wire,

@@ -32,9 +32,9 @@ pub struct Observer {
     discarded: u64,
 }
 impl Observer {
-    /// Begin a new observation without dropping a partial escape or frame.
-    /// A frame which began before this opaque byte fence cannot satisfy it.
-    /// Byte positions also distinguish a split begin from a split end or
+    /// Begin a new observation without dropping a partial escape or frame. A
+    /// frame that began before this opaque byte fence cannot satisfy it. Byte
+    /// positions also distinguish a split begin from a split end or an
     /// unrelated escape sharing its prefix; none may skip the next new frame.
     pub fn expect(&mut self, text: &[u8]) -> u64 {
         assert!(text.len() <= 256, "performance sentinel is bounded");

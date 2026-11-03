@@ -1,5 +1,5 @@
-//! Per-listener loopback capability. Other OS users can reach TCP, but only
-//! this user's private startup file carries its random authorization secret.
+//! A per-listener loopback capability. Other OS users can reach TCP, but only this
+//! user's private startup file carries its random authorization secret.
 use lh_core::error::Result;
 use lh_host::file::{self, Directory, Open};
 use std::{
@@ -12,8 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Own both resolver destinations before a browser origin is minted. No
-/// SO_REUSEPORT: another process cannot share either live listener.
+/// Both resolver destinations are owned before a browser origin is minted, and no
+/// SO_REUSEPORT is set, so another process cannot share either live listener.
 pub(super) struct Bound {
     pub(super) ipv4: TcpListener,
     pub(super) ipv6: Option<TcpListener>,
@@ -25,8 +25,8 @@ impl Bound {
             let chosen = ipv4.local_addr()?.port();
             let ipv6 = match bind(true, chosen) {
                 Ok(listener) => Some(listener),
-                // A missing loopback address is the only allowed IPv6 exception.
-                // EADDRINUSE (including an IPv6 squatter) must fail closed.
+                // A missing loopback address is the only allowed IPv6 exception:
+                // EADDRINUSE, including from an IPv6 squatter, must fail closed.
                 Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => None,
                 Err(error)
                     if port == 0 && error.kind() == io::ErrorKind::AddrInUse && attempt < 7 =>
@@ -57,9 +57,9 @@ fn bind(ipv6: bool, port: u16) -> io::Result<TcpListener> {
     if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    // Reuse only dead TCP connections on restart, never a live listener.
-    // SO_REUSEPORT stays disabled; both exact-address LISTEN sockets exclude
-    // other binders before origin creation.
+    // Only dead TCP connections are reused on restart, never a live listener.
+    // SO_REUSEPORT stays disabled, and both exact-address LISTEN sockets exclude
+    // other binders before an origin is created.
     let one: libc::c_int = 1;
     // SAFETY: a live owned socket and an exactly sized integer option.
     if unsafe {
@@ -133,8 +133,8 @@ fn bind(ipv6: bool, port: u16) -> io::Result<TcpListener> {
     }
     Ok(TcpListener::from(owned))
 }
-/// 160 independent random bits, in one DNS-valid label; never derived from
-/// the Bearer secret. Called only after both resolver endpoints are owned.
+/// 160 independent random bits in one DNS-valid label, never derived from the
+/// Bearer secret. Call it only after both resolver endpoints are owned.
 pub(super) fn host(port: u16) -> Result<String> {
     let mut bytes = [0u8; 20];
     file::fill(&mut bytes)?;
@@ -154,8 +154,8 @@ impl Capability {
         let digest = file::sha256(secret.as_bytes());
         Ok(Self { secret, digest })
     }
-    /// One exact Bearer field; callers reject duplicates through header().
-    /// Compare fixed-length digests, never a secret-dependent string prefix.
+    /// Accepts one exact Bearer field; callers reject duplicates through `header()`.
+    /// This compares fixed-length digests, never a secret-dependent string prefix.
     pub(super) fn accepts(&self, authorization: Option<&str>) -> bool {
         authorization
             .and_then(|value| value.strip_prefix("Bearer "))
@@ -170,14 +170,14 @@ impl Capability {
     pub(super) fn link(&self, state_root: &Path, port: u16, host: &str) -> Result<Link> {
         let root = file::absolute(state_root)?;
         file::create_dir(&root)?;
-        // Refuse a linked final directory before resolving trusted aliases.
+        // A linked final directory is refused before trusted aliases are resolved.
         let original = Directory::open(&root)?;
         let root = fs::canonicalize(original.path())?;
         let directory = Directory::open(&root)?;
         lh_host::socket::safe_ancestors(&root)?;
         let name = format!("serve-127.0.0.1-{port}.html");
-        // Atomic replacement is confined to an owned private regular file.
-        // Never follow or replace a symlink, device, or foreign file.
+        // Atomic replacement is confined to an owned private regular file, so this
+        // never follows or replaces a symlink, device or foreign file.
         drop(file::missing(directory.file(&name, Open::Read))?);
         let entry = serde_json::to_string(&format!("http://{host}/#cap={}", self.secret))?;
         let html = include_str!("startup.html").replace("{{ENTRY}}", &entry);
@@ -202,13 +202,13 @@ impl Capability {
     }
 }
 
-/// Remove only this startup file, never a replacement left by another start.
-/// Abrupt process death may leave a private stale link; a new start replaces
-/// it atomically and its independent capability invalidates the old secret.
+/// Removes only this startup file, never a replacement left by another start.
+/// Abrupt process death may leave a private stale link, but a new start replaces
+/// it atomically, and its independent capability invalidates the old secret.
 pub(super) struct Link {
     directory: Directory,
     name: String,
-    // Keep the inode alive even if unlinked, so a replacement cannot reuse it.
+    // The inode stays alive even if unlinked, so a replacement cannot reuse it.
     held: fs::File,
 }
 impl Link {
@@ -232,16 +232,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    /// Whether `path` itself is a symbolic link.
     fn is_link(path: &Path) -> bool {
         fs::symlink_metadata(path).unwrap().file_type().is_symlink()
     }
-    /// The permission bits of `path`.
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o7777
     }
 
-    /// An integer socket option of `socket`; the call must succeed.
     fn option(socket: &impl AsRawFd, level: libc::c_int, name: libc::c_int) -> libc::c_int {
         let mut value: libc::c_int = -1;
         let mut len = std::mem::size_of_val(&value) as libc::socklen_t;

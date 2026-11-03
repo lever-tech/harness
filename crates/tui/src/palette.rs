@@ -1,11 +1,11 @@
 //! The colors the terminal draws: the config's, as this terminal shows them.
-//! NO_COLOR makes all of them the terminal's own. Without truecolor, each
+//! NO_COLOR makes them all the terminal's own. Without truecolor, each
 //! `#rrggbb` becomes its nearest 256-color entry.
 use lh_core::color::{Color, Colors};
 use std::ffi::OsStr;
 
-/// The colors of one frame: the config's, as this terminal shows them, with
-/// this session's accent picked from its pool.
+/// One frame's colors: the config's as this terminal shows them, with the session's accent picked
+/// from its pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Drawn {
     pub(crate) background: Color,
@@ -14,8 +14,6 @@ pub(crate) struct Drawn {
     pub(crate) accent: Color,
 }
 impl Default for Drawn {
-    /// The built-in colors, with the pool's first entry for the accent: what
-    /// a frame with no config and no session draws.
     fn default() -> Self {
         let colors = Colors::default();
         Self {
@@ -27,16 +25,13 @@ impl Default for Drawn {
     }
 }
 
-/// What the environment asks of colors, read once when the UI starts.
+/// Holds what the environment asks of colors, read as the UI starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Env {
-    /// NO_COLOR is set and not empty.
     no_color: bool,
-    /// COLORTERM is `truecolor` or `24bit`.
     truecolor: bool,
 }
 impl Env {
-    /// The values of NO_COLOR and COLORTERM, each if set.
     pub(crate) fn new(no_color: Option<&OsStr>, colorterm: Option<&OsStr>) -> Self {
         Self {
             no_color: no_color.is_some_and(|value| !value.is_empty()),
@@ -49,8 +44,8 @@ impl Env {
             std::env::var_os("COLORTERM").as_deref(),
         )
     }
-    /// `colors` as the terminal draws them, with `seed`'s accent from the
-    /// pool: a session picks once and keeps it.
+    /// Draws `colors` as the terminal shows them, with the accent `seed` picks from the pool: a
+    /// session picks once and keeps it.
     pub(crate) fn colors(self, colors: &Colors, seed: &str) -> Drawn {
         let accent = colors.accent.pick(seed);
         if self.no_color {
@@ -75,9 +70,9 @@ impl Env {
     }
 }
 
-/// The palette entry nearest `rgb` by squared distance, of 16–255: the
-/// 6x6x6 cube and the grayscale ramp. Entries 0–15 follow the terminal's
-/// theme, so they are never chosen. Ties go to the lower index.
+/// Returns the palette entry nearest `rgb` by squared distance, of 16-255: the
+/// 6x6x6 cube and the grayscale ramp. Entries 0-15 follow the terminal's theme and
+/// are never chosen; a tie goes to the lower index.
 fn nearest(rgb: [u8; 3]) -> u8 {
     let target = rgb.map(i32::from);
     let mut best = (i32::MAX, 16);
@@ -94,7 +89,6 @@ fn nearest(rgb: [u8; 3]) -> u8 {
     best.1
 }
 
-/// The RGB value of palette entry `index`, 16–255.
 fn entry(index: u8) -> [i32; 3] {
     const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
     match index {
@@ -127,8 +121,8 @@ mod tests {
             accent: color,
         }
     }
-    /// A config of one color four times over, its accent pool a single
-    /// entry, so the tests read the mapping and not the pick.
+    /// A config of one color four times over, its accent pool a single entry, so the tests read the
+    /// mapping and not the pick.
     fn every(color: Color) -> Colors {
         Colors {
             background: color,
@@ -137,8 +131,7 @@ mod tests {
             accent: color.into(),
         }
     }
-    /// A config whose accent pool is one color, so the tests read the
-    /// mapping and not the pick.
+    /// A config whose accent pool is one color, so the tests read the mapping and not the pick.
     fn one(color: Color) -> Colors {
         Colors {
             accent: color.into(),
@@ -221,12 +214,9 @@ mod tests {
         let term = env(None, Some("truecolor"));
         let pool = lh_core::color::ACCENTS;
         assert_eq!(colors.accent.pool(), pool, "the bright entries by default");
-        // One session keeps one color, however often it is drawn.
         let drawn = term.colors(&colors, "9ktdh6wa");
         assert_eq!(drawn, term.colors(&colors, "9ktdh6wa"));
         assert!(pool.contains(&drawn.accent));
-        // Different sessions spread over the pool, and every color is
-        // reachable from it.
         let picked: std::collections::BTreeSet<u8> = (0..64)
             .map(
                 |n| match term.colors(&colors, &format!("session-{n}")).accent {
@@ -237,11 +227,9 @@ mod tests {
             .collect();
         assert!(picked.len() > 1, "the pool is used");
         assert!((picked.iter()).all(|index| (9..=14).contains(index)));
-        // A file that names one color gets it in every session.
         let fixed = one(Color::Index(3));
         assert_eq!(term.colors(&fixed, "a").accent, Color::Index(3));
         assert_eq!(term.colors(&fixed, "b").accent, Color::Index(3));
-        // An empty pool has no accent to pick.
         assert_eq!(one(Color::Default).accent.pick("a"), Color::Default);
     }
 

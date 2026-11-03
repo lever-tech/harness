@@ -1,5 +1,5 @@
-//! Bounded read requests share the resident engine's mailbox. Neither a socket
-//! thread nor a foreground effect ever receives a History/journal guard.
+//! Bounded read requests share the resident engine's mailbox. Neither a socket thread nor
+//! a foreground effect ever receives a History or journal guard.
 use super::{Mailbox, NativeHost, Operation, Session, Signal, lock};
 use lh_core::{
     error::{Error, Result},
@@ -24,8 +24,8 @@ fn respond(reply: SyncSender<Result<Reply>>, wake: Option<Arc<Signal>>, result: 
 }
 impl Session {
     pub(crate) fn read(&self, request: Read) -> Result<Reply> {
-        // Following needs no fold: the lines and the log through the end
-        // this runtime last published, which a failed log keeps.
+        // Following needs no fold: the lines and the log run only through the end this runtime
+        // last published, which a failed log keeps.
         if let Read::Follow {
             cursor,
             offset,
@@ -69,7 +69,7 @@ impl Session {
         self.dispatch(Operation::Service)?;
         Ok(receive)
     }
-    /// Take a bounded snapshot of one read class, retaining FIFO order in both.
+    /// Takes a bounded snapshot of one read class, keeping FIFO order in both queues.
     fn take_reads(&self, delegated: bool) -> Vec<Request> {
         let mut state = lock(&self.state);
         let mut selected = Vec::new();
@@ -89,8 +89,8 @@ impl Session {
             .iter()
             .any(|request| !matches!(&request.request, Read::Delegated { .. }))
     }
-    /// Evidence never reconciles descendants, even behind an ordinary read.
-    /// At most the existing 64 queued local lookups run before normal service.
+    /// Evidence never reconciles descendants, even behind an ordinary read, and at most the
+    /// existing 64 queued local lookups run before normal service.
     pub(super) fn service_delegated(&self, host: &mut NativeHost) {
         let requests = self.take_reads(true);
         if requests.is_empty() {
@@ -109,8 +109,8 @@ impl Session {
                 }
             }
             Err(error) => {
-                // Keep the existing never-created reservation semantics; a
-                // previously loaded/deleted log is not an empty validated fold.
+                // This keeps the existing never-created reservation semantics: a log loaded and
+                // then deleted is not an empty validated fold.
                 let reserved = (error.name() == Error::FILE_NOT_FOUND)
                     .then(|| host.reserved_history())
                     .flatten();
@@ -132,8 +132,8 @@ impl Session {
             respond(request.reply, request.wake, Err(error.clone()));
         }
     }
-    /// Only a validated/applied fold may advance an ordinary follower's fence.
-    /// Repeated read-only queries must not create watch/read feedback.
+    /// Only a validated and applied fold may advance an ordinary follower's fence, because
+    /// repeated read-only queries must not create watch or read feedback.
     fn publish_read_end(&self, end: u64) {
         let mut state = lock(&self.state);
         let changed = state.log_end != Some(end);
@@ -158,13 +158,13 @@ impl Session {
             }
         };
         self.publish_read_end(end);
-        // One quantum per engine service, after acks/admissions. An idle
+        // One quantum runs per engine service, after acks and admissions; an idle
         // Operation::Service schedules another wake for any remaining requests.
         let next = lock(&self.state).reads.pop_front();
         if let Some(request) = next {
             let run = lock(&self.state).busy;
-            // Only the resident engine services this mailbox. Move its bounded
-            // encoder slot out so no runtime mutex spans file/media I/O.
+            // Only the resident engine services this mailbox, so its bounded encoder slot moves out
+            // and no runtime mutex spans file or media I/O.
             let mut cache = std::mem::take(&mut *lock(&self.read_cache));
             let result = match request.request {
                 Read::Live {
@@ -282,11 +282,10 @@ fn answer(
                 return Err(changed());
             }
             let mut through = index + quantum(h.display[index..h.display_end].iter());
-            // A byte cut inside a closed call block would import its raw
-            // calls, then discard their later summary on the next forward
-            // step. Finish through the next safe semantic checkpoint instead.
-            // Context ranks are monotone; use the owner's existing index,
-            // not a journal scan or another display/parser cache.
+            // A byte cut inside a closed call block would import its raw calls and then discard
+            // their later summary on the next forward step, so this finishes through the next safe
+            // semantic checkpoint instead. Context ranks are monotone, so the owner's existing
+            // index answers this, without a journal scan or another display or parser cache.
             let checkpoint =
                 h.display_contexts[..h.display_end].partition_point(|context| *context < through);
             through = checkpoint.saturating_add(1).min(h.display_end);
@@ -383,8 +382,8 @@ fn answer(
     }
 }
 
-// Live data stays in the run's lines, not another History/cache. As for
-// Record, a continuation reuses only the existing bounded encoder slot.
+// Live data stays in the run's lines, never in another History or cache. As for a Record,
+// a continuation reuses only the existing bounded encoder slot.
 fn live_part(
     live: &crate::live::Live,
     h: &History,
@@ -490,9 +489,9 @@ fn facts(h: &History, end: u64, durable: u64, run: Option<u64>) -> projection::F
     }
 }
 
-/// One bounded encoded source while its continuations are being served. Without
-/// this, N fragments serialize the same giant JSON prefix N times. It is never
-/// a history/tail cache and is released as soon as the final part is produced.
+/// One bounded encoded source while its continuations are served: without this, N
+/// fragments would serialize the same giant JSON prefix N times. It is never a history or
+/// tail cache, and it is released as soon as the final part is produced.
 #[derive(Default)]
 pub(super) struct Cache {
     held: Option<Encoded>,
@@ -522,7 +521,8 @@ impl Cache {
             if first.next.is_none() {
                 return Ok(first);
             }
-            // Short reads keep the outstanding source; competing multipart reads replace it.
+            // A short read keeps the outstanding source, and a competing multipart read
+            // replaces it.
             self.held = None;
             let bytes = lh_core::json::encode(value, projection::ASSEMBLY_BYTES)
                 .map_err(|_| Error::new("ProjectionLimit"))?;
@@ -558,9 +558,9 @@ impl Cache {
     }
 }
 
-/// How many of `items`, in order, one 2MiB service quantum takes. A single
-/// legal giant source is explicit; subsequent sources wait for the next
-/// interval. Never walk an unbounded metadata suffix.
+/// How many of `items`, in order, one 2MiB service quantum takes. A single legal giant
+/// source is explicit, and later sources wait for the next interval. This never walks an
+/// unbounded metadata suffix.
 fn quantum<'a>(items: impl Iterator<Item = &'a Display>) -> usize {
     let (mut bytes, mut taken) = (0u64, 0);
     for item in items {
@@ -579,12 +579,11 @@ fn quantum<'a>(items: impl Iterator<Item = &'a Display>) -> usize {
 }
 fn head(h: &History, end: u64, through: usize, older: bool) -> lh_core::Head {
     let mut first = through - quantum(h.display[..through].iter().rev());
-    // Tool results and fold headers depend on earlier calls/Policy and spacing.
-    // Selecting by byte weight alone can silently turn them into `?` rows.
-    // Replay context is an existing owner's in-memory source interval; each
-    // transport/service step remains bounded and Core evicts as it folds.
-    // Older replay includes the boundary record and its preceding semantic
-    // context: that record may close a block whose header lies before it.
+    // Tool results and fold headers depend on earlier calls, policy and spacing, so selecting
+    // by byte weight alone can silently turn them into `?` rows. Replay context is an existing
+    // owner's in-memory source interval, each transport or service step stays bounded, and Core
+    // evicts as it folds. An older replay includes the boundary record and its preceding
+    // semantic context, because that record may close a block whose header lies before it.
     let context = if older {
         first.saturating_sub(1)
     } else {
@@ -673,7 +672,6 @@ mod tests {
             shell: None,
         }
     }
-    /// The first input, from the parent `dispatch`.
     fn delegated(text: &str, dispatch: &Dispatch) -> Record {
         let origin = InputOrigin::Parent {
             dispatch: dispatch.clone(),
@@ -695,12 +693,10 @@ mod tests {
             dispatch: None,
         }
     }
-    /// The answer to `request` over `log` at its end.
     fn answered(path: &Path, log: &Log, request: Read, cache: &mut Cache) -> Result<Reply> {
         let end = log.bytes();
         answer(path, &log.history, end, end, None, request, cache)
     }
-    /// A launch of the profile "chosen" configured under `root`.
     fn chosen(root: &Path) -> lh_host::client::Launch {
         let config = root.join("config.json");
         let chosen = json!({"model":"fixture", "endpoint":"http://127.0.0.1:1/model"});
@@ -827,8 +823,6 @@ mod tests {
         .unwrap();
         log
     }
-    /// Appends to `log` an allowed "agent" call `id` the parent never
-    /// finished: delegation of `arguments`, fenced.
     fn delegating(log: &mut Log, id: &str, arguments: String) {
         use lh_core::{policy::Action, record::PolicyRecord};
         let name = "agent".into();
@@ -1012,8 +1006,6 @@ mod tests {
             assert!(matches!(ordinary.join().unwrap().unwrap(), Reply::Facts(_)));
         });
     }
-    /// Appends a completed parent-delegated turn of `text`, first edited
-    /// away when `edited`.
     fn delegated_turn(log: &mut Log, text: &str, dispatch: &Dispatch, edited: bool) {
         log.append(delegated(text, dispatch)).unwrap();
         log.append(Record::Started {
@@ -1178,7 +1170,7 @@ mod tests {
         };
         let continuation = part.next.expect("fixture must span multiple fragments");
         drop(old);
-        // A directory without a log is not a new session: replace it whole.
+        // A directory without a log is not a new session, so it is replaced whole.
         std::fs::remove_dir_all(&path).unwrap();
         let (new, current) = framed("NEW-INSTRUCTIONS-SENTINEL ");
         let same = "only lifetime identity distinguishes this replacement";
@@ -1395,8 +1387,8 @@ mod tests {
             log.append(started()).unwrap();
             log.append(Record::Settings(settings(Some("applied later"))))
                 .unwrap();
-            // This healthy Later record is applied beyond durable. Using durable
-            // as the general snapshot fence would be independently wrong.
+            // This healthy Later record is applied beyond durable. Using durable as the general
+            // snapshot fence would be independently wrong.
             let a = log_len(&path);
             assert_eq!(log.bytes(), a);
             assert!(log.journal.durable_end() < a);
@@ -1475,8 +1467,6 @@ mod tests {
                 log: seed.head.end,
                 ..Follow::default()
             };
-            // What following through the applied length `status` names
-            // reads, and where it stays.
             let mut read = |status: &lh_host::client::Status| {
                 let end = status.seen.unwrap();
                 let read = live.follow(&path, end, cursor, 0).unwrap();
@@ -1488,7 +1478,7 @@ mod tests {
                 (items.is_empty(), at)
             };
             std::thread::scope(|scope| {
-                // Release on assertion unwind before the scope joins the writer.
+                // The release runs on assertion unwind, before the scope joins the writer.
                 let release = release;
                 let failed = scope.spawn(move || {
                     let result = if kind == "saved" {
@@ -1522,8 +1512,8 @@ mod tests {
                 assert!(log.journal.durable_end() < b);
                 assert!(log.history.open);
                 assert_eq!(log.history.warm_requests, 0);
-                // Same mailbox boundary as Host::service_reads, before releasing
-                // the active failed journal. A queued read must not succeed at B.
+                // This uses the same mailbox boundary as Host::service_reads, before the active
+                // failed journal is released: a queued read must not succeed at B.
                 let (end, durable) = (log.journal.projection_end(), log.journal.durable_end());
                 mailbox.service_reads(&log.history, end, durable);
                 let refused = receive.recv_timeout(lh_testkit::HANG).unwrap();
@@ -1673,7 +1663,8 @@ mod tests {
             }
         }
         let literal = "literal body ".repeat(20_000) + "FULL-TAIL-SENTINEL";
-        // Independent literal JSON bytes: no cache/fragment/serde encoder is the oracle.
+        // These are independent literal JSON bytes: no cache, fragment or serde encoder is the
+        // oracle.
         let mut expected = b"\"".to_vec();
         for _ in 0..20_000 {
             expected.extend_from_slice(b"literal body ");

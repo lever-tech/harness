@@ -1,5 +1,5 @@
-//! Idle two-journal reconciliation. The engine proposes only evidence-backed
-//! records; this owner performs bounded child reads and its own checked sync.
+//! This owner reconciles two journals while idle. The engine proposes only
+//! evidence-backed records; the owner does bounded child reads and its own checked sync.
 use super::{NativeHost, Session, lock};
 use lh_core::{
     error::{Error, Result},
@@ -9,9 +9,9 @@ use lh_host::{cancel::Flag, session::journal::Fence};
 use std::collections::BTreeSet;
 
 impl Session {
-    /// Wait on the existing signal, serving only local evidence in the
-    /// meantime. An ordinary read already reconciling a descendant must not
-    /// block a parent's independent evidence query or recurse into more reads.
+    /// The read waits on the existing signal and serves only local evidence meanwhile, so
+    /// a read already reconciling a descendant neither blocks a parent's independent
+    /// evidence query nor recurses into more reads.
     fn delegated_from(
         &self,
         host: &mut NativeHost,
@@ -41,7 +41,7 @@ impl Session {
     }
     pub(super) fn reconcile_children(&self, host: &mut NativeHost) -> Result<()> {
         let Some(registry) = self.registry.upgrade() else {
-            // The isolated read fixtures have no runtime/child authority.
+            // The isolated read fixtures have no runtime or child authority.
             return Ok(());
         };
         let flag = Flag::new(false);
@@ -63,7 +63,7 @@ impl Session {
                 queries,
             )))
         })();
-        // No borrowed writer or runtime lock spans a child read.
+        // No borrowed writer and no runtime lock spans a child read.
         host.release();
         let Some((revision, end, queries)) = captured? else {
             return Ok(());
@@ -214,7 +214,7 @@ impl Session {
         if !lh_core::text::valid_label(&start.label) {
             return Err(Error::new("InvalidSettings"));
         }
-        // Allocate before taking owner locks or publishing child ownership.
+        // The key is allocated before any owner lock is taken or child ownership published.
         let key = {
             #[cfg(test)]
             if let Some(error) = lock(&self.child_key_error).take() {
@@ -268,8 +268,8 @@ impl Session {
             return Err(error);
         }
         drop(machine);
-        // Parent publication follows the child's Accepted/Started sync, not
-        // a separate RAM promise. This wait runs on the parent's effect worker.
+        // Parent publication follows the child's Accepted/Started sync, not a separate RAM
+        // promise. This wait runs on the parent's effect worker.
         if prompt {
             self.wait_child_admitted(run)?;
         }

@@ -1,5 +1,5 @@
-//! The session's one long-lived execution thread. Idle operations and runs
-//! share the same native host; no transport/maintenance thread borrows it.
+//! The session's one long-lived execution thread. Idle operations and runs share the
+//! same native host; no transport or maintenance thread borrows it.
 use super::{NativeHost, Run, Session, lock};
 use crate::execution::Task;
 use lh_core::{
@@ -70,8 +70,8 @@ impl Session {
             .as_ref()
             .is_some_and(|r| r.pending.load(Ordering::Acquire) != 0)
     }
-    /// A concrete rejected-send fixture: keep the receiver for Full, or
-    /// drop it for Disconnected. No worker or production fault flag is added.
+    /// A concrete rejected-send fixture: keeping the receiver makes the send full, dropping
+    /// it makes the send disconnected, with no production fault flag.
     #[cfg(test)]
     pub(super) fn unserviced_resident(&self) -> mpsc::Receiver<Operation> {
         let (send, receive) = mpsc::sync_channel(0);
@@ -169,8 +169,8 @@ impl Session {
                                 let _ = reply.try_send(result);
                             }
                             Operation::RetireJournal => {
-                                // A lookup/attachment or a newly queued operation can
-                                // cancel eviction; never close underneath accepted work.
+                                // A lookup, an attachment or a newly queued operation can cancel
+                                // eviction, so the journal never closes under accepted work.
                                 let close = {
                                     let state = lock(&owner.state);
                                     (state.shutting_down || state.views.is_empty())
@@ -262,14 +262,12 @@ impl Session {
         }
         Ok(())
     }
-    /// Lets `host`'s log go; a failed journal marks the log failed.
     pub(super) fn release(&self, host: &mut NativeHost) {
         if host.release() {
             lock(&self.state).log_failed = true;
         }
     }
-    /// Asks the resident writer for one idle write and waits for its answer.
-    /// Busy is refused here too, so no resident thread starts for it.
+    /// Busy is refused here so that no resident thread starts for an idle write.
     fn request<T>(
         &self,
         operation: impl FnOnce(mpsc::SyncSender<Result<T>>) -> Operation,
@@ -433,8 +431,8 @@ impl Session {
         if lock(&self.state).busy.is_some() {
             return;
         }
-        // Only real pending work wakes the thread. A warming timer alone is
-        // not retention, and a status poll never starts a writer thread.
+        // Only real pending work wakes the thread: a warming timer alone is not
+        // retention, and a status poll never starts a writer thread.
         if !self.warming.pending_records() && !lock(&self.state).settings_pending {
             return;
         }

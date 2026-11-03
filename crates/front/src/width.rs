@@ -1,6 +1,6 @@
-//! Unicode column widths for atomic display clusters, including combining
-//! marks, VS16, modifiers, regional pairs, Hangul and pinned script/emoji
-//! contractions. This is a terminal display policy, not full UAX #29 segmentation.
+//! Unicode column widths for atomic display clusters: combining marks, VS16,
+//! modifiers, regional pairs, Hangul, and pinned script and emoji contractions.
+//! This is a terminal display policy, not full UAX #29 segmentation.
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn char_columns(ch: char) -> usize {
@@ -10,8 +10,9 @@ pub fn columns(text: &str) -> usize {
     text.width()
 }
 
-/// Borrowed display clusters, with no per-character strings. Width-zero marks
-/// attach to their base; the pinned sequence widths decide which parts join.
+/// Display clusters borrowed from `text`, with no per-character strings. A
+/// width-zero mark attaches to its base, and pinned sequence widths decide
+/// which parts join.
 pub fn clusters(text: &str) -> impl Iterator<Item = &str> {
     let mut parts = parts(text);
     let mut end = 0;
@@ -19,14 +20,14 @@ pub fn clusters(text: &str) -> impl Iterator<Item = &str> {
         let first = parts.next()?;
         let start = end;
         end += first.len();
-        // ASCII resets the pinned width state; CRLF is already one part.
+        // ASCII resets the pinned width state, and CRLF is one part.
         if first.is_ascii() {
             return Some(first);
         }
-        // Keep an emoji base with its modifier/ZWJ, not just the last part.
-        // Two-part lookahead also exposes a three-part Tifinagh contraction.
-        // Mark runs stay in raw parts, so these fixed windows take linear
-        // work and constant storage, even for arbitrarily long joined text.
+        // An emoji base keeps its modifier or ZWJ, and two parts of lookahead
+        // also expose a three-part Tifinagh contraction. Mark runs stay in raw
+        // parts, so the fixed window costs linear work and constant storage
+        // even for arbitrarily long joined text.
         let mut starts = [start; 3];
         let mut held = 1;
         loop {
@@ -37,9 +38,9 @@ pub fn clusters(text: &str) -> impl Iterator<Item = &str> {
             for count in 1..=2 {
                 let Some(part) = ahead.next() else { break };
                 right_end += part.len();
-                // Compare across this boundary, not against scalar sums:
-                // x + (lam-alef) must not absorb x merely because the tail
-                // contracts independently. Retain its own string width.
+                // Compare across the boundary, not with scalar sums: x plus
+                // (lam-alef) must not absorb x just because the tail
+                // contracts on its own.
                 if columns(&text[starts[0]..right_end])
                     < left_width + columns(&text[end..right_end])
                 {
@@ -65,8 +66,8 @@ pub fn clusters(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Mark, regional and Hangul parts. A ZWJ remains with its preceding part;
-/// the outer iterator decides whether it actually joins the following one.
+/// A ZWJ stays with the part before it, and the outer iterator decides whether
+/// it joins the part after it.
 fn parts(text: &str) -> impl Iterator<Item = &str> + Clone {
     let mut rest = text;
     std::iter::from_fn(move || {
@@ -108,7 +109,6 @@ fn hangul(a: char, b: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The clusters of `text`, checked to rebuild it and sum to its width.
     fn split(text: &str) -> Vec<&str> {
         let held: Vec<_> = clusters(text).collect();
         assert_eq!(held.concat(), text);

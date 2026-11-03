@@ -43,7 +43,6 @@ fn settings(fields: Value) -> EngineSettings {
 fn engine() -> Engine {
     Engine::open(settings(json!({})), lh_testkit::sha256, b"session")
 }
-/// An engine that retries `retry_max` times.
 fn retrying(retry_max: u32) -> Engine {
     let mut engine = engine();
     engine.settings.file.retry_max = retry_max;
@@ -87,7 +86,6 @@ fn shell_host(replies: Vec<Reply>) -> SyntheticHost {
     frame.tools = vec![lh_core::conversation::shell_schema("shell", 60, &[])];
     SyntheticHost::new(frame, replies)
 }
-/// A reply of exactly the bytes `raw`.
 fn raw(raw: String) -> Reply {
     Reply {
         raw: Some(raw),
@@ -125,7 +123,6 @@ fn refused(engine: Engine, wire: Wire, replies: Vec<Reply>, expected: &str) -> O
 fn count(host: &SyntheticHost, matches: impl Fn(&Record) -> bool) -> usize {
     host.records.iter().filter(|r| matches(r)).count()
 }
-/// The result recorded for the call `id`.
 fn result<'a>(host: &'a SyntheticHost, id: &str) -> &'a ToolResult {
     let answers = |m: &Message| m.tool_call_id.as_deref() == Some(id);
     (host.records.iter())
@@ -967,7 +964,6 @@ fn child_validation_is_portable_exact_case_profile_bound_and_checks_live_capacit
     assert_eq!(call.profile(), Some("allowed"));
 }
 
-/// Activity whose running children are `names`.
 fn running(names: &[&str]) -> ChildActivity {
     ChildActivity {
         running: self::names(names),

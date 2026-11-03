@@ -1,5 +1,6 @@
-//! Styled runs, not per-cell strings. Only changed rows become ANSI; selection
-//! geometry and copy text are computed from borrowed display clusters on demand.
+//! The canvas keeps styled runs, not per-cell strings: only changed rows become
+//! ANSI, and selection geometry and copy text come on demand from borrowed
+//! display clusters.
 use super::{palette::Drawn, state::Selection};
 use lh_core::color::Color;
 use lh_front::{
@@ -53,8 +54,8 @@ impl Canvas {
                 } else {
                     colors.background
                 };
-                // Only a prompt and a badge fill their rows; elsewhere the
-                // cells past the text keep the terminal's own background.
+                // A prompt and a badge fill their rows; elsewhere cells past the text keep the
+                // terminal's background.
                 let fill = match row.fill {
                     Fill::User => ink(Style::User, colors, background),
                     Fill::Badge => ink(Style::Badge, colors, background),
@@ -135,8 +136,8 @@ impl Canvas {
                 used += cells;
                 offset += cluster.len();
             }
-            // Autowrap is off. Padding, including the vacated half of a wide
-            // glyph, overwrites the previous row rather than leaving a ghost.
+            // Autowrap is off: padding, including a wide glyph's vacated half, overwrites the
+            // previous row instead of leaving a ghost.
             while used < self.width {
                 let mut ink = row.fill;
                 if self
@@ -213,7 +214,6 @@ fn ink(style: Style, colors: &Drawn, background: Color) -> Ink {
         ..Default::default()
     };
     match style {
-        // The accent behind the name, its text in the row's background.
         Style::Name if colors.accent != Color::Default && background != Color::Default => {
             ink.foreground = background;
             ink.background = colors.accent;
@@ -272,7 +272,6 @@ mod tests {
         let lines = lines.iter().map(|s| Line::raw(Style::Plain, (*s).into()));
         canvas(lines.collect(), width.into())
     }
-    /// What copying from cell `start` to cell `end` takes, rows joined by `breaks`.
     fn copied(
         canvas: &Canvas,
         start: (usize, usize),

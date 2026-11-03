@@ -35,7 +35,6 @@ impl Budget {
     fn fresh(&self) -> bool {
         (self.records, self.bytes) == (CHUNK_RECORDS, CHUNK_BYTES)
     }
-    /// Spends `bytes` on one item; false when the allowance cannot take it.
     pub fn take(&mut self, bytes: u64) -> bool {
         if self.full() || bytes > self.bytes {
             return false;

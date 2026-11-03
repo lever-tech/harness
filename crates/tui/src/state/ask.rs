@@ -1,10 +1,10 @@
-//! Exact authority questions, answered only after a flushed presentation,
-//! with one notification per wait, which the core writes. These bridges give
-//! it this view's width and clock.
+//! Authority questions are answered only after a flushed presentation, one
+//! notification per wait, written by the core. These bridges give the core this
+//! view's width and clock.
 use super::*;
 
 impl State {
-    /// Exercise the same checked presentation as the runtime, without I/O.
+    /// Exercises the runtime's checked presentation without I/O.
     #[cfg(test)]
     pub(crate) fn ask(
         &mut self,
@@ -24,22 +24,21 @@ impl State {
             now,
         );
     }
-    /// Show the checked presentation and retain its exact authority target.
-    /// Closing this view cannot approve or cancel that question.
+    /// Keeps the question's exact authority target, so closing this view cannot approve or cancel
+    /// it.
     pub(crate) fn ask_display(&mut self, question: lh_core::authority::Question, now: Instant) {
         let moment = self.clock.moment_at(now);
         self.view
             .core
             .ask_display(&self.view.local, question, moment)
     }
-    /// Present the next question after any blocking answer call returns.
+    /// Presents the next question once a blocking answer call returns.
     pub(crate) fn show(&mut self, now: Instant) {
         let moment = self.clock.moment_at(now);
         self.view.core.show(&self.view.local, moment)
     }
-    /// An answer in another view resolves this exact call. Keep unrelated
-    /// descendant questions and redraw the next one without treating any
-    /// buffered key as its answer.
+    /// An answer in another view resolves this exact call: unrelated descendant
+    /// questions stay, and the next one draws without taking a buffered key as its answer.
     pub(crate) fn resolved(&mut self, run: u64, id: u64, now: Instant) {
         let moment = self.clock.moment_at(now);
         self.view.core.resolved(&self.view.local, run, id, moment)

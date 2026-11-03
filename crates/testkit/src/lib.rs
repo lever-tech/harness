@@ -83,10 +83,10 @@ pub struct Captured {
     pub head: String,
     pub body: Vec<u8>,
 }
-/// How long a test waits for a program that should already be done. Only a
-/// hung program reaches it, so it costs a failing run and nothing else. It is
-/// well under the gate's smallest window that runs these tests, so a hung
-/// test fails and names itself before the window kills the run.
+/// How long a test waits for a program that should be done. Only a hung
+/// program reaches it, so it costs a failing run and nothing else. It is well
+/// under the gate's smallest window that runs these tests, so a hung test fails
+/// and names itself before the window kills the run.
 pub const HANG: Duration = Duration::from_secs(8);
 
 /// A server that answers each request with the next reply. Dropped, it stops
@@ -161,9 +161,9 @@ impl Peer {
             .unwrap_or_default()
     }
     /// The reader, once it stopped or the hang bound passed. A test that
-    /// failed leaves its handler waiting for a gate that will never open, and
-    /// a failed test must report, not hang: a reader still going stays with
-    /// the process, and the requests it took are not here to be read.
+    /// failed leaves its handler waiting for a gate that never opens, and a
+    /// failed test must report, not hang: a reader still going stays with the
+    /// process, and the requests it took are not here to read.
     fn taken(&mut self) -> Option<JoinHandle<Vec<Captured>>> {
         let reader = self.thread.take()?;
         until(|| reader.is_finished()).then_some(reader)
@@ -179,7 +179,6 @@ impl Drop for Peer {
         }
     }
 }
-/// The next connection to `listener`.
 pub fn accept(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let mut taken = None;
@@ -210,7 +209,7 @@ pub fn until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 /// What `thread` returned, once it ended within the hang bound: a thread that
-/// reads a pipe a stray process still holds fails the test, it does not hold
+/// reads a pipe a stray process still holds fails the test rather than holding
 /// it.
 pub fn joined<T>(thread: JoinHandle<T>) -> T {
     assert!(until(|| thread.is_finished()), "a thread never ended");
@@ -315,7 +314,6 @@ pub fn advance(dir: &Path, by: Duration) {
 pub fn write(path: &Path, value: impl std::borrow::Borrow<Value>) {
     fs::write(path, serde_json::to_vec(value.borrow()).unwrap()).unwrap();
 }
-/// The JSON lines of a file.
 pub fn records(path: &Path) -> Vec<Value> {
     (fs::read_to_string(path).unwrap().lines())
         .map(|line| serde_json::from_str(line).unwrap())
@@ -336,7 +334,6 @@ pub fn events(values: &[Value]) -> String {
         .map(|value| format!("data: {value}\n\n"))
         .collect()
 }
-/// A chat completions tool call to shell `command`.
 pub fn call(index: usize, id: &str, command: &str) -> Value {
     json!({"index":index,"id":id,"type":"function","function":{"name":"shell","arguments":serde_json::to_string(&json!({"command":command})).unwrap()}})
 }
@@ -420,7 +417,6 @@ pub fn stream(wire: &str, calls: Option<Value>) -> String {
         _ => responses(calls),
     }
 }
-/// The JSON body of a request.
 pub fn body(captured: &Captured) -> Value {
     serde_json::from_slice(&captured.body).unwrap()
 }

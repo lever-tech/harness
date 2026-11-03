@@ -1,8 +1,8 @@
-//! Idle/deferred settings transactions on the sole resident writer.
+//! Settings transactions run idle or deferred on the sole resident writer.
 use super::*;
 impl Session {
-    /// Accepts a settings change: idle, writes it now and answers the log
-    /// range written; busy, keeps it for when the run lets the log go.
+    /// Accepts a settings change: while idle it writes it now and answers the log range; while busy
+    /// it keeps it for when the run releases the log.
     pub(crate) fn settle(
         &self,
         expected: Option<u64>,
@@ -11,7 +11,7 @@ impl Session {
         effort: Option<Effort>,
     ) -> Result<Option<(u64, u64)>> {
         let change = SettingsChange::new(base, now, effort)?;
-        // Read before the owner's locks: no disk under them.
+        // The read happens before the owner's locks, because no disk access goes under them.
         let exists = self.path.join(LOG).exists();
         let mut machine = lock(&self.machine);
         let state = lock(&self.state);
@@ -26,8 +26,8 @@ impl Session {
         }
         machine.pending.merge(change);
         machine.revision += 1;
-        // A pre-first-turn name needs no empty session or lingering runtime.
-        // Once a log/work exists, failed deferred writes must stay recoverable.
+        // A name set before the first turn needs no empty session and no lingering
+        // runtime. Once a log or work exists, a failed deferred write must stay recoverable.
         lock(&self.state).settings_pending = !machine.pending.empty() && (busy.is_some() || exists);
         if busy.is_some() {
             return Ok(None);
@@ -35,9 +35,9 @@ impl Session {
         drop(machine);
         self.apply_settings().map(|(_, written)| written)
     }
-    /// Writes the pending settings through the owner's writer, unless the
-    /// worker holds it; the change stays pending until a write takes it.
-    /// Says whether it applied, and the log range it wrote.
+    /// Writes the pending settings through the owner's writer unless the worker holds
+    /// it: the change stays pending until a write takes it. Reports whether it applied,
+    /// and the log range it wrote.
     pub(super) fn apply_settings(&self) -> Result<(bool, Option<(u64, u64)>)> {
         let machine = lock(&self.machine);
         if machine.pending.empty() || lock(&self.state).busy.is_some() {
@@ -68,10 +68,9 @@ impl Session {
             if machine.pending.empty() {
                 return Ok((true, None));
             }
-            // The fallback never takes a new session's shell: a settlement
-            // of a name edit must not write a config value into a session
-            // whose header already holds its own. Before any run here, the
-            // view's own change names the profile.
+            // The fallback never supplies a new session's shell: settling a name edit must not
+            // write a config value into a session whose header holds its own. A view's own
+            // change names the profile before any run here.
             let fallback = (machine.cfg.as_ref())
                 .map(|cfg| (cfg.name.clone(), cfg.effort))
                 .or_else(|| Some((machine.pending.profile.clone()?, None)))
@@ -132,7 +131,7 @@ impl Session {
         result
     }
     /// A resident completion or rejected dispatch owns only its captured
-    /// revision. Never discard a newer merge while publishing an older result.
+    /// revision, so publishing an older result never discards a newer merge.
     pub(super) fn settings_finished(
         &self,
         revision: u64,
@@ -159,9 +158,9 @@ impl Session {
     }
 }
 
-/// Appends `settings` and `frame` where they change the session, noting each
-/// record with its end, then fences Saved: even a no-op retry may have
-/// reopened a readable suffix from a failed save.
+/// Appends `settings` and `frame` where they change the session, noting each record
+/// with its end. It then fences Saved, because even a no-op retry may have reopened a
+/// readable suffix from a failed save.
 pub(super) fn write(
     writer: &mut lh_host::session::Writer<'_>,
     settings: Settings,

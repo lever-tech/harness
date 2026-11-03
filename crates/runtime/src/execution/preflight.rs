@@ -1,7 +1,7 @@
-//! Before the first session exists, a refused key leaves no empty session.
-//! Another prompt arriving during that wait may itself justify creation: its
-//! Accepted sync precedes its receipt, without accepting the original draft.
-//! The credential worker never owns the fold or journal, even in this seam.
+//! Before the first session exists, a refused key leaves no empty session. Another
+//! prompt arriving during that wait may itself justify creation: its Accepted sync
+//! precedes its receipt, without accepting the original draft. The credential worker
+//! never owns the fold or journal, even here.
 use super::{Connection, effects, frame, host};
 use lh_core::{
     error::{Error, Result},
@@ -35,8 +35,8 @@ pub(super) fn credential<'scope>(
     clock: &Clock,
     effects: &effects::Effects<'scope>,
 ) -> Result<(Option<String>, Option<u64>)> {
-    // This seam is entered only for an absent session with no journal. A
-    // previous failed/replaced session's fold is not this new log's ledger.
+    // This seam runs only for an absent session with no journal, so a previous failed or replaced
+    // session's fold is not this new log's ledger.
     *history = History::default();
     let _cancel = effects::CancelOnUnwind(flag);
     let wake = mailbox.as_ref().map(|mailbox| mailbox.effect_wake());
@@ -50,8 +50,8 @@ pub(super) fn credential<'scope>(
     let mut invalidated: Option<Error> = None;
     loop {
         if let Some(mailbox) = mailbox.as_mut() {
-            // No recovery from this new log has been offered yet. Drain stale
-            // cursors rather than acknowledging a prior file or busy-spinning.
+            // This new log has offered no recovery yet, so stale cursors are drained with an error
+            // rather than acknowledging a prior file or busy-spinning.
             for command in mailbox.acknowledgements() {
                 let end = journal.as_ref().map_or(0, |journal| journal.durable_end());
                 mailbox.acknowledged(command.route, Err(Error::new("RuntimeCursor")), end);
@@ -98,7 +98,7 @@ pub(super) fn credential<'scope>(
                 })();
                 if journal.as_ref().is_some_and(|journal| journal.failed) {
                     mailbox.log_failed();
-                    // Stop the native key program, but still await its cleanup.
+                    // Stop the native key program here, but still await its cleanup.
                     flag.store(true, Ordering::Release);
                 }
                 let fresh = result
@@ -112,8 +112,8 @@ pub(super) fn credential<'scope>(
                     .and_then(|input| history.inputs.get(*input));
                 mailbox.receipt(command.route, result, end, fresh, projected);
             }
-            // Reads share this stack even before creation. A query cannot
-            // create a session or leave effect_wait spinning on its queue.
+            // Reads share this stack even before creation: a query cannot create a session, and
+            // cannot leave effect_wait spinning on its queue.
             let end = if let Some(error) = &invalidated {
                 Err(error.clone())
             } else {

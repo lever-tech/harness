@@ -25,7 +25,6 @@ use crate::record::{
     WHY_LIMIT,
 };
 
-/// The conversation a log holds: its records applied in order.
 #[derive(Default)]
 pub struct History {
     header: Option<Header>,
@@ -34,8 +33,8 @@ pub struct History {
     /// One past the last potentially visible record. Trailing refresh bills
     /// have no rows and must not force an initial scan through a dense suffix.
     pub display_end: usize,
-    /// In-memory semantic replay start for each display item. It is part of
-    /// the sole fold, rebuilt on Edit, never another disk index or renderer.
+    /// In-memory semantic replay start for each display item. Part of the sole
+    /// fold, rebuilt on Edit, never another disk index or renderer.
     pub display_contexts: Vec<usize>,
     // Conservatively retain call/thinking context until a user boundary. The
     // owner does not implement Markdown to guess whether a reply closes it.
@@ -75,7 +74,6 @@ pub struct History {
     pub warm_requests: usize,
     /// The newest frame: what requests carry besides the messages.
     pub frame: Option<Frame>,
-    /// The newest settings, if any were recorded.
     pub settings: Option<Settings>,
     /// Turns begun, and whether the last one has no `done` yet.
     pub turns: u64,
@@ -213,7 +211,6 @@ impl History {
         };
         self.output(name).map(artifact).or_else(attached)
     }
-    /// The session record: the shell it began with.
     pub fn header(&self) -> Option<&Header> {
         self.header.as_ref()
     }
@@ -557,8 +554,8 @@ impl History {
             }
         }
     }
-    /// An edit replaces the conversation; the records of what it dropped
-    /// must not be shown again. Keep one message record per message it left,
+    /// An edit replaces the conversation, and the records of what it dropped
+    /// must not be shown again: keep one message record per message it left,
     /// oldest first, within the tail limit.
     fn rebuild_tail(&mut self) {
         self.tail.clear();
@@ -716,7 +713,6 @@ impl History {
         }
         policy::skip_reason(policy.decision, policy.approval).map(drop)
     }
-    /// The call `id`, if it is pending.
     fn pending(&self, id: &str) -> Option<&Call> {
         let pending = self.transcript.pending();
         if !pending.iter().any(|pending| pending == id) {
@@ -894,7 +890,6 @@ pub(crate) mod tests {
     use crate::usage::{Rate, Speed, Usage};
     use serde_json::{Value, json};
 
-    /// Records as the log holds them.
     pub(crate) fn log<T: serde::de::DeserializeOwned>(value: Value) -> T {
         serde_json::from_value(value).unwrap()
     }
@@ -906,7 +901,6 @@ pub(crate) mod tests {
             history.apply(record).unwrap();
         }
     }
-    /// A kept history whose frame has `instructions`.
     pub(crate) fn framed(instructions: &str) -> History {
         let shell = vec!["/bin/sh".into(), "-c".into()].try_into().unwrap();
         let mut history = History::new(Header {

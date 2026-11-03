@@ -79,11 +79,10 @@ impl Usage {
         };
         Ok(usage.sanitize())
     }
-    /// This response's cost at local rates, those of its prompt's size.
-    /// `None` when a reported cache component has no rate, so a missing price
-    /// is never counted as zero.
-    /// With a `ttl`, the write rate is that TTL's, so writes of another TTL,
-    /// or of one not reported, are unknown too.
+    /// This response's cost at local rates, those of its prompt's size. `None`
+    /// when a reported cache component has no rate, so a missing price is never
+    /// counted as zero. With a `ttl`, the write rate is that TTL's, so writes of
+    /// another TTL, or of one not reported, are unknown too.
     pub fn estimate(&self, cost: &Cost, ttl: Option<CacheTtl>) -> Option<f64> {
         let (prompt, write) = (self.prompt_tokens, self.cache_write_tokens.unwrap_or(0));
         let cost = cost.rates(prompt);
@@ -139,7 +138,7 @@ impl Usage {
     /// The same reply accounted twice. A provider may repeat the accounting
     /// exactly, or fill in a breakdown the first frame left out (OpenCode Go
     /// reports the cache counts only on the trailing frame). A repeat may add
-    /// detail; it may not change a count already reported, which is a fault.
+    /// detail, never change a count already reported, which is a fault.
     pub fn refine(self, other: Self) -> Option<Self> {
         if self.prompt_tokens != other.prompt_tokens
             || self.completion_tokens != other.completion_tokens
@@ -359,8 +358,8 @@ impl UsageTotal {
 }
 /// Dollars, in cents from half of one (`$0.12`, `$3.40`, `$0.01`), and below
 /// that down to the first digit that is not zero (`$0.002`, `$0.0004`). Every
-/// amount is rounded up, never down, so a spend never reads as less than it
-/// was and never as `$0.00`.
+/// amount rounds up, never down, so a spend never reads as less than it was,
+/// and never as `$0.00`.
 pub fn dollars(cost: f64) -> String {
     if !cost.is_finite() || cost <= 0.0 {
         return "$0.00".into();
@@ -418,7 +417,6 @@ pub struct Above {
     pub cache_write_usd_per_million: Option<f64>,
 }
 impl Cost {
-    /// The rates that price a request of `prompt_tokens`, with no tier.
     pub fn rates(&self, prompt_tokens: u64) -> Self {
         match self.above {
             Some(above) if prompt_tokens > u64::from(above.tokens.0) => Self {
@@ -455,7 +453,6 @@ const MAX_RATE: f64 = 1_000_000.0;
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    /// A value as the log holds it.
     fn log<T: serde::de::DeserializeOwned>(value: Value) -> T {
         serde_json::from_value(value).unwrap()
     }

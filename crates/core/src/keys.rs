@@ -140,7 +140,6 @@ impl Key {
         };
         if ok { Ok(key) } else { Err(invalid()) }
     }
-    /// The key as config writes it, for a hint on screen.
     pub fn name(&self) -> String {
         let mut name = String::new();
         for (prefix, set) in [
@@ -187,12 +186,9 @@ pub enum Bound {
     ApprovalAllow,
     ApprovalDeny,
     ApprovalView,
-    /// Close the open list.
     ListClose,
-    /// Move the list's choice up or down.
     ListUp,
     ListDown,
-    /// Put the list's choice in the prompt and send it, or run it.
     ListPick,
     /// Put the list's choice in the prompt without sending it.
     ListFill,
@@ -208,7 +204,6 @@ pub enum Bound {
     PromptClear,
     /// Exit, on an empty prompt.
     AppQuit,
-    /// Cancel the running turn.
     TurnCancel,
     /// Edit the whole conversation in `$VISUAL` or `$EDITOR`.
     EditorOpen,
@@ -353,7 +348,6 @@ pub struct Entry {
     pub twice: bool,
 }
 
-/// Each key's actions, in the order they are tried.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bindings(BTreeMap<Key, Vec<Entry>>);
 
@@ -390,7 +384,6 @@ impl Bindings {
         }
         Ok(Self(bindings))
     }
-    /// The actions for `key`, in the order they are tried.
     pub fn chain(&self, key: Key) -> &[Entry] {
         self.0.get(&key.for_binding()).map_or(&[], Vec::as_slice)
     }
@@ -456,7 +449,7 @@ impl Bindings {
     }
     /// Context-specific wording for one action, retaining its complete chain.
     /// Return the selected key too: a surface checks that exact chain against
-    /// routing applicability before offering its semantic pointer action.
+    /// routing applicability before it offers its semantic pointer action.
     /// `include` selects eligible occurrences, never removes surrounding entries.
     pub fn hint_with(
         &self,

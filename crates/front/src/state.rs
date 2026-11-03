@@ -227,9 +227,7 @@ pub fn answers(row: &Line, id: Option<u64>, keys: &Bindings) -> Vec<Hit> {
 /// clock and no terminal is in it.
 #[derive(Default)]
 pub struct Core {
-    /// The session's portable facts, as its banner shows them.
     pub meta: Meta,
-    /// The text typed, its cursor, and the prompts sent before.
     pub prompt: Prompt,
     /// The last failure's name, as the status line shows it.
     pub message: String,
@@ -242,9 +240,7 @@ pub struct Core {
     /// A turn another view of the session started and did not end: it shows
     /// as running here until a `Done`, or `busy`, says it is not.
     pub following: bool,
-    /// What each key does, from config.
     pub keys: Bindings,
-    /// The names a config gives the `/` commands.
     pub aliases: lh_core::command::Aliases,
     pub usage: UsageTotal,
     /// Cache refreshes are billed separately from inference context and speed.
@@ -317,13 +313,11 @@ pub struct Core {
     /// turn's end, is not the block's.
     refill: Option<String>,
     sealed: bool,
-    /// The id the next appended row takes.
     next_row: u64,
     /// The smallest id the window holds: a page drops every row below it.
     pub window_first: u64,
     /// The log offset the oldest row kept began at.
     first_start: u64,
-    /// How many rows the window budget has dropped.
     pub dropped: u64,
     /// Nothing older is left to read back.
     pub exhausted: bool,
@@ -363,7 +357,6 @@ pub struct Core {
     /// The calls waiting for an answer, the session's own and its children's,
     /// in the order they came; the first is shown.
     pub asking: VecDeque<Ask>,
-    /// A compaction runs inside the turn.
     pub compacting: bool,
     /// Replies whose thinking the last request left out.
     pub unsent: usize,
@@ -467,7 +460,6 @@ pub enum Click {
     Pick(usize),
 }
 
-/// One clickable span of a frame row: from `start`, before `end`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub start: usize,
@@ -475,8 +467,6 @@ pub struct Hit {
     pub click: Click,
 }
 
-/// The rows pinned under the transcript, the cursor's place among them, and
-/// what a click on each row does.
 pub struct Pinned {
     pub rows: Vec<Line>,
     pub row: usize,
@@ -499,8 +489,6 @@ impl Pinned {
     }
 }
 
-/// One token of the status line: the words, how they are styled, what a click
-/// on them does, and how soon a narrow line gives them up.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Token {
     pub text: String,
@@ -566,8 +554,6 @@ impl Call {
     }
 }
 
-/// One child agent of the session, as the strip above the prompt shows it:
-/// its name, the word for what it is doing, and when its turn began.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Child {
     /// The child's session id, as `/session` names it.
@@ -648,7 +634,7 @@ fn group_key(group: &Group) -> String {
 }
 
 /// Closed interaction metadata. The materialized header and expanded rows are
-/// charged ONCE, in body. Reopening rereads the captured owner's sources.
+/// charged once, in the body. Reopening rereads the captured owner's sources.
 #[derive(Clone)]
 struct Details {
     origin: Option<Origin>,
@@ -1076,7 +1062,6 @@ impl Core {
         rows.push(keys);
         rows
     }
-    /// The whole call a question waits on, as the pager shows it.
     pub fn approval_text(&self) -> String {
         let lines: Vec<String> = self.approval_lines().iter().map(Line::text).collect();
         lines.join("\n")
@@ -1116,7 +1101,6 @@ impl Core {
         }
         text
     }
-    /// The activity while a turn makes progress.
     pub fn working(&self) -> &'static str {
         if self.compacting {
             "compacting"
@@ -1175,7 +1159,7 @@ impl Core {
         self.body_gen = self.body_gen.wrapping_add(1);
         self.live_gen = self.live_gen.wrapping_add(1);
     }
-    /// Resolve a source-referenced destination using the SAME logical-row parser.
+    /// Resolves a source-referenced destination with the same logical-row parser.
     /// The host supplies a revision/source-fenced owner record, never a log scan.
     #[cfg(test)]
     pub fn resolve_link(
@@ -1228,9 +1212,10 @@ impl Core {
         self.body_metadata + self.body.unused_bytes() + self.text_metadata
     }
     /// The owner must answer Before/After before this call. Its descriptor
-    /// revalidates the edit revision; the exact visible seam includes Source.
-    /// A hit moves the sole source/index into a staged page, without Record reads.
-    /// A miss keeps ordinary semantic-context replay in the adapter.
+    /// revalidates the edit revision, and the exact visible seam includes the
+    /// source. A hit moves the sole source and index into a staged page without
+    /// record reads, and a miss keeps ordinary semantic-context replay in the
+    /// adapter.
     pub(crate) fn canonical_page(
         &mut self,
         head: &lh_core::Head,
@@ -1303,11 +1288,11 @@ impl Core {
         replay.visit(key, range, |row| core.replay_text_row(row))?;
         core.source = None;
         core.text_replay = Some(replay);
-        // No seed_end: these rows do NOT prove a complete owner interval.
+        // No seed_end: these rows do not prove a complete owner interval.
         Ok(Some(core))
     }
     /// A forward context fold already has a complete indexed source, but its
-    /// bounded rows stop INSIDE that source. Adopt now, without decoding a
+    /// bounded rows stop inside that source. Adopt now, without decoding a
     /// second source or claiming the descriptor's unvisited suffix as complete.
     pub fn partial_text_page(&self) -> bool {
         self.after.is_some()
@@ -1358,8 +1343,9 @@ impl Core {
             .as_ref()
             .map(|replay| (replay.counts(), replay.allocation()))
     }
-    /// Import the preceding contiguous interval into this same window. Older
-    /// movement evicts the NEWER edge; it never builds a detached, unbounded head.
+    /// Imports the preceding contiguous interval into this same window. Older
+    /// movement evicts the newer edge, and it never builds a detached, unbounded
+    /// head.
     pub fn prepend(&mut self, mut chunk: Core, start: u64) {
         self.preview_rows = 0;
         let before_scan = chunk.before_scan;
@@ -1409,7 +1395,7 @@ impl Core {
             self.folds.remove(&row.id);
         }
         // Every imported target is correlated before ids are rebased. Existing
-        // rows keep their targets, even when two headers look exactly alike.
+        // rows keep their targets, even when two headers look alike.
         let mut targets: Vec<_> = body.iter().map(|row| folds.remove(&row.id)).collect();
         targets.extend(
             self.body[range.end..]
@@ -1465,7 +1451,7 @@ impl Core {
     pub fn origin(&self) -> Option<Origin> {
         self.body.iter().find_map(|row| row.origin)
     }
-    /// A header may summarize sources NEWER than its own origin. Refill the
+    /// A header may summarize sources newer than its own origin. Refill the
     /// complete block before slicing a byte prefix of its materialized header.
     pub fn before_index(&self, origin: Origin) -> u64 {
         if let Some(scan) = self.before_scan.filter(|scan| {
@@ -1678,7 +1664,7 @@ impl Core {
             return Vec::new();
         }
         let mut rows = Vec::new();
-        // Provisional text is already in the SAME bounded body. Only
+        // Provisional text is already in the same bounded body. Only
         // independently bounded running calls and pending prompts live here.
         let asked = self
             .asking
@@ -1968,9 +1954,8 @@ impl Core {
                 .map(|row| row.space),
         };
         let key = group_key(&group);
-        // Moving expanded rows, rather than cloning them, ensures that even
-        // giant commands have exactly one resting owner. The header they
-        // stood under is rebuilt.
+        // Moving expanded rows, not cloning them, leaves even giant commands
+        // with one resting owner. The header they stood under is rebuilt.
         let mut expanded = self.body.split_off(keep.min(self.body.len()));
         expanded.retain(|row| match self.folds.get(&row.id) == Some(&key) {
             true => {
@@ -2237,7 +2222,7 @@ impl Core {
         core.retain_older = true;
         crate::replay::Replay::records(crate::replay::Target::Detail(query), None, head, core)
     }
-    /// Adopt only a COMPLETED refill whose header still exists. Old responses
+    /// Adopts only a completed refill whose header still exists. Old responses
     /// cannot consume a newer click, edit revision, or imported target.
     pub fn detail_end(&mut self, mut replay: crate::replay::Replay) -> Result<()> {
         let query = replay
@@ -2269,7 +2254,7 @@ impl Core {
             .ok_or(Error::new("ProjectionChanged"))?;
         let mut end = first + headers;
         // Derive the visible extent from sources, not a historical piece count:
-        // prepend/eviction may have split this SAME expanded block's header.
+        // prepend/eviction may have split this same expanded block's header.
         while let Some(row) = self.body.get(end) {
             if !matches!(row.kind, RowKind::Call { .. })
                 || self.folds.contains_key(&row.id)
@@ -2449,7 +2434,7 @@ impl Core {
         self.trim_edge(self.retain_older);
     }
     /// Byte and metadata bounds apply to imports and expansion as well as
-    /// appends. The direction is the edge the reader moved TOWARD, not an id.
+    /// appends. The direction is the edge the reader moved toward, not an id.
     fn trim_edge(&mut self, older: bool) {
         let mut edge = if older { self.body.len() } else { 0 };
         let mut bytes = self.body_bytes;
@@ -2892,8 +2877,6 @@ impl Core {
     }
     /// A turn another view of the session runs: shown as running here, timed
     /// from the record's own clock, which the turn wrote.
-    /// A turn another view of the session runs: shown as running here from
-    /// the mark the record's own clock gives it.
     pub fn running(&mut self, since: Moment) {
         self.activity = Some(self.working());
         self.since = Some(since);
@@ -3321,8 +3304,8 @@ impl Core {
         }
     }
     /// A forward record after completed materialization. Hidden records have
-    /// no display rank. Its end is known here; exact physical start remains
-    /// with the owner until queried, so zero explicitly means unknown start.
+    /// no display rank. Its end is known here; its physical start stays with
+    /// the owner until queried, so zero means unknown start.
     pub fn followed_record(&mut self, record: Record, end: u64, now: Moment) {
         // A frame moves no display rank, but the owner's fold counts it as a
         // revision: count it too, so reads of the ranks shown stay current.
@@ -5450,7 +5433,7 @@ mod window_tests {
         };
         for index in 0..LINES {
             core.stream(Style::Plain, "\n");
-            // Observe the EMPTY completed-line scratch: allocator address reuse
+            // Observe the empty completed-line scratch: allocator address reuse
             // after dropping/reallocating a String cannot satisfy this oracle.
             assert!(core.stream.is_empty());
             same(&core);

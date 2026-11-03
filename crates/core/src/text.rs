@@ -72,12 +72,12 @@ pub fn push(out: &mut String, ch: char, keep: &[char]) {
     }
 }
 
-/// A bounded list of texts, oldest first, with a cursor between them that
-/// rests at the end: the prompts sent before and how far Up went, and the
-/// prompts queued for a turn. It holds at most `COUNT` texts and `BYTES` bytes; past that the
-/// oldest before the cursor go, though one stays even when alone it is
-/// larger. Texts after the cursor never go, so with the cursor at the start
-/// the list may be one text over.
+/// A bounded list of texts, oldest first, with a cursor that rests at the end:
+/// the prompts sent before and how far Up went, and the prompts queued for a
+/// turn. It holds at most `COUNT` texts and `BYTES` bytes; past that the oldest
+/// before the cursor go, though one stays even when alone it is larger. Texts
+/// after the cursor never go, so with the cursor at the start the list may be
+/// one text over.
 #[derive(Default)]
 pub struct Texts<T, const COUNT: usize, const BYTES: usize> {
     items: VecDeque<T>,
@@ -104,7 +104,6 @@ impl<T: AsRef<str>, const COUNT: usize, const BYTES: usize> Texts<T, COUNT, BYTE
     pub fn fits(&self, bytes: usize) -> bool {
         self.items.len() < COUNT && self.bytes + bytes <= BYTES
     }
-    /// Put the cursor at `index`, at most the end.
     pub fn seek(&mut self, index: usize) {
         self.cursor = index.min(self.items.len());
     }
@@ -122,14 +121,12 @@ impl<T: AsRef<str>, const COUNT: usize, const BYTES: usize> Texts<T, COUNT, BYTE
         self.cursor = self.items.len();
         self.trim();
     }
-    /// Take the oldest text.
     pub fn pop(&mut self) -> Option<T> {
         let item = self.items.pop_front()?;
         self.bytes -= item.as_ref().len();
         self.cursor = self.cursor.saturating_sub(1);
         Some(item)
     }
-    /// Take every text, oldest first.
     pub fn take(&mut self) -> Vec<T> {
         (self.bytes, self.cursor) = (0, 0);
         self.items.drain(..).collect()

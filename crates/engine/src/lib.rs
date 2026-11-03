@@ -1,7 +1,7 @@
 //! The portable session engine: model streams, retry and credential renewal,
 //! whole-batch policy and tools, compaction, input and durable-Done follow-ups.
-//! Every effect goes through [`host::Host`]: the native resource adapter or
-//! `SyntheticHost` (feature `testing`) for the in-process scenario runner.
+//! Every effect goes through [`host::Host`]: the native resource adapter, or
+//! `SyntheticHost` (feature `testing`) for in-process scenarios.
 //! No file, socket, process, thread, lock, environment or clock access.
 #![deny(unreachable_pub, clippy::pub_use)]
 
@@ -25,10 +25,10 @@ pub mod warming;
 use lh_core::digest::Digest;
 use settings::EngineSettings;
 
-/// What one session's runs share, for the session's life: the settings they
-/// run by, the digest the host supplies, and the
-/// session's prompt-cache key. The session's History is the host's: the
-/// engine reads and appends it only through [`host::Host`].
+/// What one session's runs share for the session's life: the settings they run
+/// by, the digest the host supplies, the session's prompt-cache key. The
+/// session's History is the host's: the engine reads and appends it only
+/// through [`host::Host`].
 pub struct Engine {
     settings: EngineSettings,
     digest: Digest,
@@ -43,8 +43,8 @@ impl Engine {
             digest,
         }
     }
-    /// The settings the next run goes by: the session's engine outlives
-    /// a settings change, its prompt-cache key does not change with them.
+    /// The settings the next run goes by: the engine outlives a settings
+    /// change, and its prompt-cache key does not change with them.
     pub fn configure(&mut self, settings: EngineSettings) {
         self.settings = settings;
     }
@@ -52,7 +52,7 @@ impl Engine {
         &self.settings
     }
     /// The per-session ID prompt caches and backends route by: stable across
-    /// runs and restarts, and it does not reveal what names the session.
+    /// runs and restarts, revealing nothing that names the session.
     pub fn cache_key(&self) -> &str {
         &self.cache_key
     }
@@ -71,8 +71,8 @@ pub struct Run {
     request_failed: bool,
     /// A compaction failed on its own in this run: no automatic one again.
     compaction_failed: bool,
-    /// The user stopped the run while its children ran: it waits for them,
-    /// and only a close or a force ends its boundaries now.
+    /// The user stopped the run while its children ran: it waits for them, and
+    /// only a close or a force ends its boundaries.
     stopped: bool,
 }
 impl Run {

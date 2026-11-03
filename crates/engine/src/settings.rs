@@ -1,5 +1,5 @@
-//! What the engine runs by: the shared settings, the selected profile and
-//! the prompts, taken from a parsed configuration (M11F1).
+//! What the engine runs by: the shared settings, the selected profile, the
+//! prompts, from a parsed configuration (M11F1).
 use lh_config::{
     prompts::Prompts,
     settings::{Config, File, Profile},

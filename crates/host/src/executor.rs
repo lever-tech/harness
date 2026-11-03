@@ -35,7 +35,7 @@ use std::{
 /// one's fetched keys are scrubbed from both. This is process-local state:
 /// another process capturing the same values has no remembered keys.
 ///
-/// Retention is bounded by the distinct values already in this environment;
+/// Retention is bounded by the distinct values in this environment;
 /// dropping the last Arc releases it. Equality compares only launch values,
 /// never the mutable redaction state. Deliberately not Debug: values are secret.
 pub struct Variables {
@@ -76,7 +76,6 @@ impl Variables {
 /// differ in them, so whether a process started for one serves the other
 /// leaves them out. The shell, not `PWD`, says where commands run.
 const VOLATILE: [&str; 5] = ["PWD", "OLDPWD", "TERM_SESSION_ID", "SHLVL", "_"];
-/// Whether `name` is one each terminal sets for itself.
 pub fn volatile(name: &OsStr) -> bool {
     VOLATILE.iter().any(|volatile| name == *volatile)
 }
@@ -114,7 +113,7 @@ pub struct Input {
 /// alone says where. Stdout and stderr go to `sink`, and
 /// about `keep` bytes from their start and end stay in memory. With
 /// `call.view`, stdout goes to `file` instead, up to `FILE_LIMIT`. Stdin is
-/// `stdin`, the input's file itself, so a command that reads none of it, or
+/// `stdin`, the input's own file, so a command that reads none of it, or
 /// stops early, is never waited on.
 pub fn execute(
     (call, stdin): (&ShellCall, Option<&File>),
@@ -169,8 +168,8 @@ pub enum Streams<'a> {
 /// Runs `command` in its own process group, with `stdin` if given, else an
 /// empty one, and copies at most `limit` bytes of its text (see `Streams`)
 /// to `sink`, keeping the first quarter of `keep` and the last of the rest.
-/// The group is stopped when the leader exits, after `timeout`, or when
-/// `flag` is set.
+/// The group is stopped when the leader exits, after `timeout`, or on
+/// `flag`.
 pub fn supervise(
     (mut command, stdin): (Command, Option<File>),
     streams: Streams<'_>,
@@ -603,7 +602,6 @@ impl<'a> Capture<'a> {
     fn streams(&mut self) -> impl Iterator<Item = &mut Stream<'a>> {
         std::iter::once(&mut self.text).chain(&mut self.file)
     }
-    /// Whether every pipe has ended.
     fn eof(&self) -> bool {
         self.text.eof && self.file.as_ref().is_none_or(|s| s.eof)
     }
@@ -879,7 +877,7 @@ fn only_zombies(pid: libc::pid_t) -> bool {
             .iter()
             .all(|&p| p == 0 || zombie(p))
 }
-/// Whether `pid` is a zombie, or already gone.
+/// Whether `pid` is a zombie, or gone.
 #[cfg(target_os = "macos")]
 fn zombie(pid: libc::pid_t) -> bool {
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
@@ -899,7 +897,6 @@ fn zombie(pid: libc::pid_t) -> bool {
 type End = (Status, Option<&'static str>);
 const EXITED: End = (Status::Exited, None);
 const CLEANUP: End = (Status::Failed, Some(CLEANUP_FAILED));
-/// The end of a capture that stopped with `error`.
 fn failed(error: &Error) -> End {
     match error.name() {
         name @ ("OutputLimit" | "FileLimit") => (Status::Limit, Some(name)),

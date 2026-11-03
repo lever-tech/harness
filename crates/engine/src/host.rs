@@ -32,7 +32,7 @@ pub enum Boundary {
     /// Cancellable backoff: waits until the moment or a stop/force intent.
     Until(Moment),
     /// Child changes, admissions or control, with only the caller's deadline.
-    /// A `stopped` run waits on for its children: only another stop of them,
+    /// A `stopped` run waits for its children: only another stop of them,
     /// a close or a force ends this wait, never the stop it already had.
     Child {
         watch: ChildWatch,
@@ -103,7 +103,6 @@ pub trait Host {
         forced: bool,
     ) -> Result<bool>;
 
-    /// The shell the session's commands run through.
     fn shell(&self) -> &lh_core::argv::Argv;
     fn sync_decisions(&mut self) -> Result<()>;
     fn sync_inputs(&mut self) -> Result<()>;
@@ -135,7 +134,7 @@ pub trait Host {
     /// The credential, or with `renew` the source run again after the
     /// provider refused it.
     fn credential(&mut self, renew: bool) -> Result<Renewal>;
-    /// A policy program's ruling on `input`.
+    /// Asks a policy program for its ruling on `input`.
     fn consult(
         &mut self,
         program: &lh_core::argv::Argv,
@@ -162,7 +161,7 @@ pub trait Host {
     fn drain(&mut self) -> Result<()>;
     /// Only terminal, completely framed accounting may arm warming.
     fn metering(&mut self, usage: Option<lh_core::usage::Usage>);
-    /// `error`, a refused credential, with how to fix it.
+    /// Rewrites `error`, a refused credential, to say how to fix it.
     fn credential_failure(&self, error: Error) -> Error;
 }
 
@@ -175,10 +174,10 @@ pub struct Head {
     pub request_id: Option<String>,
     pub affinity: Option<String>,
 }
-/// A call's result and why the batch stops if it does, or why the host
-/// cannot start the call, for the call's result.
+/// A call's message and the reason the batch stops, or the host's reason for
+/// not starting it.
 pub type Ran = std::result::Result<(lh_core::conversation::Message, Option<Error>), String>;
-/// The engine-owned reader beneath the unchanged framing/decoder stack.
+/// The engine-owned reader beneath the unchanged framing and decoder stack.
 pub trait Reply: std::io::Read {
     fn head(&self) -> Head;
     fn bytes(&self) -> usize;

@@ -90,11 +90,8 @@ pub const STARTS: usize = 3;
 const STARTUP_POLL: Duration = Duration::from_millis(2);
 const STARTUP_LOOKS: usize = 2500;
 
-/// Everything a view cannot read from the session's files, asked whole: the
-/// authority it belongs to, the run holding the session, the log length that
-/// run published, the prompts waiting to be delivered, the complete set of
-/// approvals waiting for an answer, and the inputs sent back to it. There is
-/// no cursor: a view that joined late reads the reply and the turn's live
+/// Everything a view cannot read from the session's files, asked whole: there is
+/// no cursor, so a view that joined late reads the reply and the turn's live
 /// file, and asks again.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Status {
@@ -240,7 +237,7 @@ impl Inspection {
     pub fn client(&self) -> &Client {
         &self.client
     }
-    /// Keep the very same attachment and owner lease after profile selection.
+    /// Keep the same attachment and owner lease after profile selection.
     /// No reconnect, replay, or second view is involved.
     pub fn into_client(mut self, cfg: &Config) -> Result<Client> {
         self.client.configure(cfg)?;
@@ -524,7 +521,7 @@ impl Client {
         let (message, _, bytes) = self.assemble(revision, index, read)?;
         Ok((message, bytes))
     }
-    /// The editor's independent scratch allowance:64MiB encoded messages,
+    /// The editor's independent scratch allowance: 64MiB encoded messages,
     /// <=8192 message structures. Released with the modal, never at-rest view
     /// state. Refuse overflow explicitly; no truncated conversation is editable.
     pub fn conversation(
@@ -648,7 +645,6 @@ impl Client {
     pub fn busy(&self) -> bool {
         self.current_run().is_some()
     }
-    /// The run the last reply said holds the session.
     pub fn current_run(&self) -> Option<u64> {
         lock(&self.cursors).run
     }
@@ -845,7 +841,6 @@ impl Client {
             ..self.clone()
         }
     }
-    /// Whether both handles are the same attached view.
     pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.commands, &other.commands)
     }
@@ -1146,8 +1141,8 @@ pub struct Command {
     pub id: u64,
     pub action: Action,
 }
-/// Private modal payloads share one64KiB fragment/16MiB Assembly path. A large
-/// legal frame or Edit never needs an oversized8MiB transport frame.
+/// Private modal payloads share one 64KiB fragment/16MiB Assembly path. A large
+/// legal frame or Edit never needs an oversized 8MiB transport frame.
 #[derive(Serialize, Deserialize)]
 #[serde(
     tag = "kind",

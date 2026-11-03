@@ -106,7 +106,6 @@ fn zero(n: &u32) -> bool {
     *n == 0
 }
 impl Media {
-    /// Its file in the session directory.
     pub fn file(&self) -> String {
         format!("media-{}.{}", self.sha256, self.kind.extension())
     }

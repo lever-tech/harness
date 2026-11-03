@@ -1,4 +1,4 @@
-//! Trace the actual checkout, not a synthetic runtime-only revision.
+//! The provenance trace covers the actual checkout, not a synthetic runtime-only revision.
 #[path = "../../scripts/provenance.rs"]
 mod provenance;
 fn main() {

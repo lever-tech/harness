@@ -1,4 +1,4 @@
-//! Native execution scope and publication after its effects have returned.
+//! The native execution scope publishes only after its effects have returned.
 use super::*;
 impl Session {
     #[allow(clippy::too_many_arguments)]
@@ -153,9 +153,9 @@ impl Session {
         };
         drop(servers.take());
         self.publish(&mut mailbox.run, end, None, false, true);
-        // Publish completion and return the writer before replying to an
-        // initial refusal. The caller can immediately inspect idle status;
-        // the original transient Done/facts survive without a RAM receipt.
+        // Completion is published and the writer returned before the reply to an
+        // initial refusal, so the caller inspects idle status at once and the transient
+        // Done/facts survive without a RAM receipt.
         for id in refused {
             let route = lock(&self.state).admissions.remove(id);
             if let Some(route) = route {

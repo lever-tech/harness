@@ -61,8 +61,8 @@ impl Clock {
             None => Self::default(),
         }
     }
-    /// A clock that stands at [`TEST_START_MS`] until the number of
-    /// milliseconds in `file` grows, the program sleeps, or a test calls
+    /// A clock that stands at [`TEST_START_MS`] until the milliseconds in
+    /// `file` grow, the program sleeps, or a test calls
     /// [`advance`](Self::advance).
     pub fn test(file: Option<PathBuf>) -> Self {
         Self {
@@ -117,7 +117,6 @@ impl Clock {
     pub fn wall(&self) -> Wall {
         Wall::from_millis(self.wall_ms())
     }
-    /// The time since `then`, a time this clock gave.
     pub fn since(&self, then: Instant) -> Duration {
         self.now().saturating_duration_since(then)
     }
@@ -186,8 +185,8 @@ impl Clock {
     }
     /// `wait_on`, for an event another process or thread makes, such as a
     /// child's completion: even a test clock gives it the real time its
-    /// deadline leaves, and moves to the deadline only when nothing came,
-    /// neither `others` nor a poke of `wake`.
+    /// deadline leaves, and moves to the deadline only when neither `others`
+    /// nor a poke of `wake` came.
     pub fn wait_real_on(&self, wake: &Wake, others: &[RawFd], until: Option<Moment>) {
         let left = until.map(|until| Duration::from_millis(until.since(self.moment())));
         let woken = wake.poll(others, left).is_some();
@@ -211,7 +210,6 @@ impl Clock {
         }
     }
 
-    /// Moves a test clock forward by `duration`.
     pub fn advance(&self, duration: Duration) {
         let test = self.test.as_ref().expect("a test clock");
         let mut time = test.time();
@@ -340,7 +338,7 @@ impl Wake {
         Some(ready > 0 && fds[1..].iter().any(|fd| fd.revents != 0))
     }
 }
-/// One byte to a wake pipe; async-signal-safe.
+/// Writes one byte to a wake pipe; this is async-signal-safe.
 pub fn poke(fd: RawFd) {
     // Signal handlers may interrupt a syscall just before its caller reads
     // errno. A full/invalid wake pipe must not replace that syscall's error.

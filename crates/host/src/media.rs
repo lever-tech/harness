@@ -9,7 +9,6 @@ use crate::file;
 /// `Media::store` for the host: an inherent method cannot be added to the
 /// core's `Media` from here.
 pub trait Store {
-    /// Store `bytes`, the file, in a session's directory.
     fn store(&self, dir: &file::Directory, bytes: &[u8]) -> lh_core::error::Result<()>;
 }
 impl Store for Media {

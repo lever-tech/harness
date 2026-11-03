@@ -1,6 +1,6 @@
-//! Replay material for one real request: its refresh body, with only the
-//! output cap changed, and where and how it goes. Never a credential: the
-//! driver attaches the current key when it sends.
+//! This module holds the replay material for one real request: its refresh body,
+//! with only the output cap changed, and where and how it goes. It never holds a
+//! credential, because the driver attaches the current key when it sends.
 use lh_core::error::{Error, Result};
 use lh_core::{
     record::{Frame, Warm},
@@ -12,7 +12,6 @@ use lh_engine::warming::Snapshot;
 use lh_host::{cancel::Flag, config::Config, http::Client, warm};
 use std::sync::Arc;
 
-/// What a refresh of one real request sends, and what schedules it.
 pub(crate) struct Prepared {
     pub(crate) snapshot: Snapshot,
     body: Arc<[u8]>,
@@ -20,13 +19,11 @@ pub(crate) struct Prepared {
     backend: Option<String>,
     wire: Wire,
     cache_ttl: Option<CacheTtl>,
-    /// The session's prompt-cache key, which backends route by.
+    /// This is the session's prompt-cache key, which backends route by.
     session: Arc<str>,
     pub(super) sha256: String,
 }
 
-/// The replay of the real request `frame` made, as its refresh body `warm`.
-/// A profile changed since, or an unknown lifetime or price, refuses it.
 pub(crate) fn prepare(
     cfg: &Config,
     frame: &Frame,
@@ -44,7 +41,7 @@ pub(crate) fn prepare(
         .profile
         .prompt_cache_lifetime(frame)
         .ok_or_else(|| Error::new("WarmCacheLifetimeUnknown"))?;
-    // A known cheap price is still a snapshot: only the lane decides economics.
+    // A known cheap price is still a snapshot, so only the lane decides economics.
     let explicit_writes = frame.wire == Wire::AnthropicMessages
         || frame
             .extra_body
@@ -74,8 +71,8 @@ pub(crate) fn prepare(
     })
 }
 
-/// Prompt size is not known yet. Keep any complete pricing tier, including
-/// zero rates; the lane selects the actual tier once ordinary usage arrives.
+/// Prompt size is not known yet, so any complete pricing tier qualifies, including zero rates; the
+/// lane selects the tier once ordinary usage arrives.
 fn priced(cost: Cost, explicit_writes: bool) -> bool {
     let known = |rates: Cost| {
         rates.cache_read_usd_per_million.is_some()
@@ -85,8 +82,8 @@ fn priced(cost: Cost, explicit_writes: bool) -> bool {
 }
 
 impl Prepared {
-    /// Sends the refresh once, with `key` and the backend's headers but
-    /// never the real turn's routing token.
+    /// Sends the refresh once with `key` and the backend's headers, but never the real turn's
+    /// routing token.
     pub(crate) fn send(
         &self,
         key: Option<&str>,
@@ -192,14 +189,12 @@ mod tests {
             &Flag::new(cancelled),
         )
     }
-    /// The prepared refresh of `wire` a peer answers once with `reply`.
     fn served(wire: Wire, reply: Vec<u8>) -> (Peer, TempDir, Prepared) {
         let peer = Peer::start(vec![reply]);
         let (dir, cfg, frame, body) = fixture(wire, &peer.url);
         let snapshot = prepared(&cfg, &frame, &body);
         (peer, dir, snapshot)
     }
-    /// The name of the error preparing `cfg`'s refresh ends with.
     fn refusal(cfg: &Config, frame: &Frame, warm: &Arc<[u8]>, source: u64) -> &'static str {
         prepare(cfg, frame, warm, "s", source).err().unwrap().name()
     }
@@ -221,8 +216,7 @@ mod tests {
             assert_eq!((facts.ttl_s, facts.source), (300, 77));
             assert_eq!(Some(facts.cost), cfg.profile.cost);
             assert_eq!(facts.explicit_writes, wire == Wire::AnthropicMessages);
-            // Replay material never holds a credential: the key comes with
-            // each send.
+            // The replay material never holds a credential: the key comes with each send.
             assert!(!String::from_utf8_lossy(&snapshot.body).contains("synthetic-secret"));
             cfg.profile.model = "another-model".into();
             let warm = Arc::from(&b"{}"[..]);
@@ -482,8 +476,8 @@ mod tests {
         assert!(!confirmed && warm.valid());
         assert_eq!(warm.exchange.usage, None);
         assert_eq!(peer.finish().len(), 1);
-        // Cancelled before it connected: nothing reached the provider, so
-        // there is nothing to bill.
+        // The refresh was cancelled before it connected, so nothing reached the
+        // provider and there is nothing to bill.
         assert!(send(&snapshot, Phase::Idle, true).is_none());
     }
 

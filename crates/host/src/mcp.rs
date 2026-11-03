@@ -152,7 +152,6 @@ impl Servers {
         }
         Ok(Arc::clone(server.tools.as_ref().expect("listed")))
     }
-    /// Calls `tool` of server `name` with `arguments`: its result.
     pub fn call(
         &self,
         name: &str,
@@ -205,13 +204,11 @@ enum Incoming {
     /// The server broke the protocol; in words. Nothing follows.
     Broken(String),
 }
-/// One running server.
 struct Server {
     name: String,
     launch: Settings,
     /// Until it is stopped: once reaped, its group is never signalled again.
     child: Option<Child>,
-    /// How it exited, once stopped.
     exit: Option<ExitStatus>,
     /// To the writer thread; dropped, it closes the server's stdin.
     writer: Option<SyncSender<Vec<u8>>>,
@@ -225,7 +222,6 @@ struct Server {
     clock: Clock,
 }
 impl Server {
-    /// Starts and initializes server `name`.
     fn start(
         name: &str,
         launch: &Launch,
@@ -374,8 +370,8 @@ impl Server {
         )))
     }
     /// Sends request `method` and waits for its answer, until the deadline
-    /// or the flag; then tells the server lh stopped waiting. One already
-    /// past them is not sent.
+    /// or the flag; then tells the server lh stopped waiting. One past them
+    /// is not sent.
     fn request(
         &mut self,
         method: &str,
@@ -580,13 +576,11 @@ impl Drop for Server {
     }
 }
 
-/// `message` as one line.
 fn line(message: &Value) -> Vec<u8> {
     let mut line = message.to_string().into_bytes();
     line.push(b'\n');
     line
 }
-/// The result of a reply, or its error in words.
 fn reply(mut message: Map<String, Value>) -> Result<Value, Failure> {
     if let Some(error) = message.remove("error") {
         let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
