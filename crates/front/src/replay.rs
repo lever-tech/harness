@@ -286,7 +286,11 @@ impl View {
         }
         core.notification = std::mem::take(&mut old.notification);
         self.core = core;
-        self.seen = seed.head.end;
+        // A native read ends at its head; a stream's snapshot may name more.
+        self.seen = match open {
+            Some(_) => seed.head.end,
+            None => self.seen.max(seed.head.end),
+        };
         self.local.scroll = 0;
         self.local.anchor = None;
         self.local.wrap_width = 0;
