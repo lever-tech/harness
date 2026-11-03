@@ -1,7 +1,32 @@
 {
-  "replies": [{"hold": true}],
-  "steps": [{"start": "wait for it"}, {"arrived": 1}, {"interrupt": true}, {"exit": 130}],
+  "replies": [
+    {
+      "hold": true
+    }
+  ],
+  "steps": [
+    {
+      "start": "wait for it"
+    },
+    {
+      "arrived": 1
+    },
+    {
+      "interrupt": true
+    },
+    {
+      "exit": 130
+    }
+  ],
   "requests": 1,
-  "records": ["session", "frame", "settings", "started", "message:user", "attempt:Cancelled",
-    "done:Cancelled"]
+  "records": [
+    "session",
+    "frame",
+    "settings",
+    "accepted",
+    "started",
+    "message:user",
+    "attempt:Cancelled",
+    "done:Cancelled"
+  ]
 }

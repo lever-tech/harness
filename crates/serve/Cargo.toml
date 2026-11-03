@@ -1,0 +1,27 @@
+[package]
+name = "lh-serve"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Authenticated browser views and bounded local HTTP ingress"
+
+[lib]
+doctest = false
+
+[dependencies]
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+lh-core = { path = "../core" }
+lh-config = { path = "../config" }
+lh-front = { path = "../front" }
+lh-host = { path = "../host" }
+
+[dev-dependencies]
+lh-runtime = { path = "../runtime", features = ["testing"] }
+lh-host = { path = "../host", features = ["testing"] }
+lh-testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

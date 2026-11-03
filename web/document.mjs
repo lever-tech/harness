@@ -1,3 +1,4 @@
+import { stringify } from "./json.mjs";
 // The transcript as a document: logical rows in, elements out. A row carries
 // its kind, its runs and its links; this module groups the rows a page reads
 // as one block and paints them. No width, no grid, no `innerHTML`.
@@ -41,7 +42,7 @@ export function groups(rows) {
   for (const row of rows ?? []) {
     const kind = family(row);
     const last = out[out.length - 1];
-    if (last && merges(kind) && last.family === kind) last.rows.push(row);
+    if (last && (merges(kind) || row.joins) && last.family === kind) last.rows.push(row);
     else out.push({ family: kind, rows: [row] });
   }
   return out;
@@ -90,11 +91,15 @@ export function covering(links, start, end) {
  * poll's rows and the window's first id.
  */
 export class Transcript {
-  constructor(document, { root, onArtifact, onCopy } = {}) {
+  constructor(document, { root, onArtifact, onCopy, onLink, onRow, labels = {} } = {}) {
+    this.model=[];this.modelLive=null;this.pendingLive=false;this.epoch=null;this.resetPending=false;this.modelFirst=0;this.modelEarlier=null;this.labels=labels;
+    this.bodyDirty=false;this.earlierDirty=false;
     this.document = document;
     this.root = root;
     this.onArtifact = onArtifact;
+    this.onRow = onRow;
     this.onCopy = onCopy;
+    this.onLink = onLink;
     this.groups = [];
     this.first = 0;
     this.live = null;
@@ -105,6 +110,41 @@ export class Transcript {
     // A reader who has not scrolled away is at the newest row, and the page
     // keeps them there: a document grows where the session does.
     this.follow = true;
+  }
+
+  /** Apply every delta to one bounded logical model before the next RAF. */
+  accept(doc) {
+    const reset = doc.gen !== this.epoch;
+    if (reset) {
+      this.epoch=doc.gen;this.model=[];this.resetPending=true;
+      this.modelLive=null;this.pendingLive=true;
+    }
+    if (reset || doc.window_first !== this.modelFirst || doc.first_changed != null || doc.rows.length !== 0) {
+      this.modelFirst=doc.window_first;
+      this.model=this.model.filter(row=>row.id>=doc.window_first&&(doc.first_changed==null||row.id<doc.first_changed));
+      this.model.push(...doc.rows);this.bodyDirty=true;
+    }
+    if (doc.earlier !== this.modelEarlier) {
+      this.modelEarlier=doc.earlier;this.earlierDirty=true;
+    }
+    if(doc.live!==null){this.modelLive=doc.live;this.pendingLive=true;}
+  }
+  flush() {
+    if (!this.bodyDirty && !this.earlierDirty && !this.pendingLive) return;
+    const anchor=this.follow?null:this.capture();
+    if(this.resetPending){this.reset();this.resetPending=false;}
+    if (this.bodyDirty) {
+      const old=this.groups.flatMap(group=>group.rows).filter(row=>row.id>=this.modelFirst);
+      // Retained prefix objects survive accept; a replacement, even at the
+      // same logical id, must be reconciled rather than mistaken for no change.
+      let common=0;while(common<old.length&&common<this.model.length&&old[common]===this.model[common])common++;
+      const cut=old[common]?.id??this.model[common]?.id??null;
+      this.update(this.model.slice(common),this.modelFirst,cut);
+    }
+    if (this.bodyDirty || this.earlierDirty) this.setEarlier(this.modelEarlier);
+    this.bodyDirty=false;this.earlierDirty=false;
+    if(this.pendingLive){this.setLive(this.modelLive??[]);this.pendingLive=false;}
+    this.restore(anchor);
   }
 
   /** Drop every transcript element: the window was rebuilt. The banner is
@@ -134,7 +174,7 @@ export class Transcript {
       this.earlier.className = "lh-note";
     }
     if (this.earlier.textContent !== text) this.earlier.textContent = text;
-    const before = this.groups[0]?.element ?? this.host;
+    const before = this.groups.find(group=>group.element.parentNode===this.root)?.element ?? this.host;
     if (before && this.root.insertBefore) {
       if (this.earlier.nextSibling !== before) this.root.insertBefore(this.earlier, before);
     } else if (this.earlier.parentNode !== this.root) this.root.append?.(this.earlier);
@@ -145,17 +185,17 @@ export class Transcript {
    * the elements that hold them leave, and the scroll is compensated when the
    * document was stuck to the bottom.
    */
-  update(rows, windowFirst = 0) {
+  update(rows, windowFirst = 0, firstChanged = null) {
     if (!Array.isArray(rows)) return;
     // A steady poll carries no rows and does not move the window: nothing to
     // walk. This keeps a large transcript's idle poll off the group list.
-    if (rows.length === 0 && windowFirst <= this.first) return;
+    if (rows.length === 0 && windowFirst <= this.first && firstChanged == null) return;
     const kept = [];
     let heightBefore = 0;
     const stuck = this.stuck();
     if (stuck) heightBefore = this.root.scrollHeight;
     for (const group of this.groups) {
-      const remaining = group.rows.filter((row) => row.id >= windowFirst);
+      const remaining = group.rows.filter((row) => row.id >= windowFirst && (firstChanged == null || row.id < firstChanged));
       if (remaining.length === 0) {
         group.element.remove?.();
         continue;
@@ -178,6 +218,8 @@ export class Transcript {
       if (family(row) === "paragraph" && textOf(row) === "" && (row.links ?? []).length === 0) {
         const last = this.groups[this.groups.length - 1];
         if (last) last.open = false;
+        const element=this.document.createElement("div");element.hidden=true;
+        this.groups.push({family:"blank",rows:[row],element,open:false});
         continue;
       }
       this.#append(row);
@@ -188,6 +230,30 @@ export class Transcript {
       const delta = this.root.scrollHeight - heightBefore;
       if (delta) this.root.scrollTop += delta;
     }
+  }
+
+  /** Capture/restore the visible source slice, independent of rebased hit ids. */
+  capture() {
+    const bounds = this.root.getBoundingClientRect?.();
+    if (!bounds) return null;
+    for (const node of this.root.querySelectorAll?.("[data-lh-source]") ?? []) {
+      const rect = node.getBoundingClientRect?.();
+      if (rect && rect.bottom > bounds.top && rect.top < bounds.bottom) {
+        return { source: node.getAttribute("data-lh-source"), top: rect.top };
+      }
+    }
+    return null;
+  }
+  restore(anchor) {
+    if (!anchor) return false;
+    for (const node of this.root.querySelectorAll?.("[data-lh-source]") ?? []) {
+      if (node.getAttribute("data-lh-source") !== anchor.source) continue;
+      const rect = node.getBoundingClientRect?.();
+      if (!rect) return false;
+      this.root.scrollTop += rect.top - anchor.top;
+      return true;
+    }
+    return false;
   }
 
   /** Whether the reader is at the newest row, where new rows may follow. */
@@ -204,13 +270,19 @@ export class Transcript {
     if (!Array.isArray(rows)) return;
     const stuck = this.stuck();
     const before = this.root.scrollHeight;
-    const host = this.host ?? this.#liveHost();
     const nodes = [];
     for (const row of rows) {
       if (family(row) === "paragraph" && textOf(row) === "" && (row.links ?? []).length === 0) continue;
       nodes.push(this.#build({ family: family(row), rows: [row], open: true }, true));
     }
-    host.replaceChildren(...nodes);
+    if (nodes.length) {
+      const host = this.host ?? this.#liveHost();
+      host.replaceChildren(...nodes);
+    } else {
+      // live:[] clears the projection, including its otherwise empty block.
+      this.host?.remove?.();
+      this.host = null;
+    }
     if (this.follow) this.root.scrollTop = this.root.scrollHeight;
     else if (stuck) {
       const delta = this.root.scrollHeight - before;
@@ -241,7 +313,7 @@ export class Transcript {
     // One list holds one marker kind: a row that changes it opens a block of
     // its own, and every group keeps the single element it was built with.
     const same = kind !== "list" || (last && last.rows[last.rows.length - 1]?.ordered === row.ordered);
-    if (last && merges(kind) && last.family === kind && same && last.open !== false) {
+    if (last && (merges(kind) || row.joins) && last.family === kind && same && last.open !== false) {
       this.#grow(last, row);
       last.rows.push(row);
       return;
@@ -253,8 +325,12 @@ export class Transcript {
 
   /** A group with its element built from every row it holds. */
   #make(rows) {
-    const group = { family: family(rows[0]), rows, element: null, open: true };
+    const group = { family: family(rows[0]), rows: [rows[0]], element: null, open: true };
     group.element = this.#build(group, false);
+    for (const row of rows.slice(1)) {
+      this.#grow(group, row);
+      group.rows.push(row);
+    }
     return group;
   }
 
@@ -312,7 +388,7 @@ export class Transcript {
         group.code = code;
         group.open = first.kind !== "fence_close";
         for (const row of group.rows) {
-          if (row.kind === "fence_body") code.textContent = `${code.textContent ?? ""}${textOf(row)}\n`;
+          if (row.kind === "fence_body") this.#code(code, row);
         }
         group.open = group.rows[group.rows.length - 1]?.kind !== "fence_close";
         return wrap;
@@ -333,13 +409,13 @@ export class Transcript {
         return wrap;
       }
       default: {
-        const el = this.#single(make, first);
+        const el = this.#single(make, first, group);
         return el;
       }
     }
   }
 
-  #single(make, row) {
+  #single(make, row, group) {
     const d = this.document;
     switch (row.kind) {
       case "heading": {
@@ -352,7 +428,8 @@ export class Transcript {
         if (name) heading.setAttribute?.("aria-label", name);
         // The marker is the terminal's cue and the level is the element's: a
         // page keeps the marker, muted, so the row still reads as the log.
-        const marker = heading.childNodes?.[0];
+        const first = heading.childNodes?.[0];
+        const marker = first?.getAttribute?.("data-lh-source") ? first.childNodes?.[0] : first;
         if (marker && /^#{1,6}$/.test(String(marker.textContent ?? ""))) {
           marker.className = "lh-heading-marker";
           // A reader hears the heading, not the marker the terminal needs.
@@ -363,14 +440,22 @@ export class Transcript {
       case "call": {
         const line = make("div");
         line.className = `lh-call lh-${row.status ?? "done"}`;
-        this.#paint(line, row);
-        line.append(this.#copy(() => textOf(row)));
+        const content = d.createElement(row.fold ? "button" : "span");
+        group.callText = content;
+        if (row.fold) {
+          const toggle = content;
+          toggle.type = "button";
+          this.#paint(toggle, row);
+          toggle.addEventListener?.("click", () => this.onRow?.(row.action));
+          line.append(toggle);
+        } else { this.#paint(content, row); line.append(content); }
+        line.append(this.#copy(() => group.rows.map(textOf).join("")));
         if (row.artifact) {
           const save = d.createElement("button");
           save.type = "button";
           save.className = "lh-save";
-          save.tabIndex = -1;
-          save.textContent = "save output";
+          save.tabIndex = 0;
+          save.textContent = this.labels.save;
           save.addEventListener?.("click", () => this.onArtifact?.(row.artifact));
           line.append(save);
         }
@@ -399,29 +484,32 @@ export class Transcript {
 
   /** Add one more row to a group already on the page. */
   #grow(group, row) {
+    // A storage slice continues its logical row, never a Markdown soft break.
+    const continued = row.joins;
     switch (group.family) {
       case "paragraph": {
         // A paragraph's soft rows read as one line: a copy gives one line.
-        group.element.append(this.document.createTextNode(" "));
+        if (!continued) group.element.append(this.document.createTextNode(" "));
         this.#runs(group.element, row);
         break;
       }
       case "list": {
         // One list holds one marker kind: a row that changes it opens a block
         // of its own, so no element is left behind by a switch.
-        group.element.append(this.#item(row, row.ordered === true));
+        if (continued) this.#runs(group.element.childNodes[group.element.childNodes.length - 1], row);
+        else group.element.append(this.#item(row, row.ordered === true));
         break;
       }
       case "user":
       case "quote": {
         // Every line is a row, and each one keeps its own line here.
-        group.element.append(this.document.createElement("br"));
+        if (!continued) group.element.append(this.document.createElement("br"));
         this.#paint(group.element, row);
         break;
       }
       case "fence": {
         if (row.kind === "fence_body") {
-          group.code.textContent = `${group.code.textContent ?? ""}${textOf(row)}\n`;
+          this.#code(group.code, row);
         }
         group.open = row.kind !== "fence_close";
         break;
@@ -430,35 +518,53 @@ export class Transcript {
         this.#row(group, row);
         break;
       }
+      case "call": {
+        if (continued) this.#runs(group.callText, row);
+        break;
+      }
       default: {
-        // A row of another kind never joins this group: `#append` opens one.
+        // A heading/note/output can also have several source slices.
+        if (continued) this.#runs(group.element, row);
         break;
       }
     }
   }
 
-  /** A copy button, out of the tab order: `onCopy` gets the text it names. */
+  #code(code, row) {
+    this.#runs(code, row);
+    if (!row.part || row.part.end === row.part.total) code.append(this.document.createTextNode("\n"));
+  }
+
+  /** A keyboard-reachable copy button: `onCopy` gets the text it names. */
   #copy(text) {
     const button = this.document.createElement("button");
     button.type = "button";
     button.className = "lh-copy";
-    button.tabIndex = -1;
-    button.textContent = "copy";
-    button.setAttribute?.("aria-label", "copy this block");
+    button.tabIndex = 0;
+    button.textContent = this.labels.copy;
+    button.setAttribute?.("aria-label", this.labels.copy);
     button.addEventListener?.("click", () => this.onCopy?.(String(text() ?? "")));
     return button;
   }
 
   #row(table, row) {
     const d = this.document;
-    const tr = d.createElement("tr");
+    const continued = row.joins && table.lastRow;
+    const tr = continued ? table.lastRow : d.createElement("tr");
+    if (!continued) table.lastCells = new Map();
     for (const cell of row.cells ?? []) {
-      const td = d.createElement(row.header ? "th" : "td");
-      if (row.header) td.scope = "col";
-      for (const run of cell ?? []) inner(td, this.document, run);
-      tr.append(td);
+      let td = table.lastCells.get(cell.column);
+      if (!td) {
+        td = d.createElement(row.header ? "th" : "td");
+        if (row.header) td.scope = "col";
+        td.setAttribute?.("aria-colindex", String(cell.column + 1));
+        table.lastCells.set(cell.column, td);
+        tr.append(td);
+      }
+      this.#runs(td, { ...row, runs: cell.runs, links: cell.links, cell: cell.column });
     }
-    (row.header ? table.head : table.body).append(tr);
+    if (!continued) (row.header ? table.head : table.body).append(tr);
+    table.lastRow = tr;
   }
 
   #item(row, ordered) {
@@ -467,8 +573,8 @@ export class Transcript {
     if (row.depth) li.style?.setProperty?.("--lh-depth", String(row.depth));
     const marker = this.document.createElement("span");
     marker.className = "lh-marker";
-    marker.textContent = row.marker ?? (ordered ? "" : "\u2013");
-    li.append(marker, this.document.createTextNode(" "));
+    marker.textContent = row.part?.start > 0 ? "" : (row.marker ?? (ordered ? "" : "\u2013"));
+    if (!(row.part?.start > 0) && marker.textContent) li.append(marker, this.document.createTextNode(" "));
     this.#runs(li, row);
     return li;
   }
@@ -485,12 +591,23 @@ export class Transcript {
    * either. Every other run keeps its style.
    */
   #runs(el, row) {
+    if (row.origin) {
+      const slice = this.document.createElement("span");
+      slice.setAttribute?.("data-lh-source", stringify([row.revision, row.origin.index, row.origin.row, row.part?.start ?? 0, row.cell ?? null]));
+      el.append(slice);
+      el = slice;
+    }
     const runs = row.runs ?? [];
     const links = row.links ?? [];
     const bounds = new Set([0]);
+    const spans = [];
     let at = 0;
     for (const run of runs) {
-      at += bytes(run.t);
+      const text = String(run.t ?? "");
+      const encoded = encoder.encode(text);
+      const end = at + encoded.length;
+      spans.push({ run, text, encoded, start: at, end });
+      at = end;
       bounds.add(at);
     }
     for (const link of links) {
@@ -498,24 +615,31 @@ export class Transcript {
       bounds.add(link.end);
     }
     const points = [...bounds].filter((point) => point >= 0 && point <= at).sort((a, b) => a - b);
-    const runAt = (offset) => {
-      let start = 0;
-      for (const run of runs) {
-        const end = start + bytes(run.t);
-        if (offset >= start && offset < end) return { run, start };
-        start = end;
-      }
-      return null;
-    };
+    // Boundaries increase: cross each run once, including empty runs. Keep
+    // its UTF-8 bytes for link cuts instead of re-encoding whole prefixes.
+    let runIndex = 0;
     for (let index = 0; index + 1 < points.length; index += 1) {
       const from = points[index];
       const to = points[index + 1];
-      const found = runAt(from);
+      while (runIndex < spans.length && from >= spans[runIndex].end) runIndex++;
+      const found = spans[runIndex];
       if (!found) continue;
-      const text = slice(found.run.t, from - found.start, to - found.start);
+      const text = from === found.start && to === found.end ? found.text
+        : decoder.decode(found.encoded.subarray(from - found.start, to - found.start));
       if (!text) continue;
       const link = covering(links, from, to);
       if (link) {
+        if (link.target != null && row.origin && row.revision) {
+          const anchor = this.document.createElement("a");
+          anchor.href = "#";
+          anchor.textContent = text;
+          anchor.addEventListener?.("click", (event) => {
+            event.preventDefault?.();
+            this.onLink?.({ revision: row.revision, origin: row.origin, cell: row.cell ?? null, ordinal: link.target, live: row.live_source ?? null });
+          });
+          el.append(anchor);
+          continue;
+        }
         const safe = href(link.href);
         if (!safe) {
           el.append(this.document.createTextNode(text));

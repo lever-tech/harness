@@ -1,14 +1,39 @@
 {
-  "config": {"policy": {"mcp": "allow"}},
+  "config": {
+    "policy": {
+      "mcp": "allow"
+    }
+  },
   "mcp": true,
   "replies": [
-    {"raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"echo-1\",\"type\":\"function\",\"function\":{\"name\":\"mcp\",\"arguments\":\"{\\\"server\\\":\\\"fake\\\",\\\"tool\\\":\\\"echo\\\",\\\"arguments\\\":{\\\"marker\\\":\\\"scenario-marker\\\"}}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"},
+    {
+      "raw": "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"echo-1\",\"type\":\"function\",\"function\":{\"name\":\"mcp\",\"arguments\":\"{\\\"server\\\":\\\"fake\\\",\\\"tool\\\":\\\"echo\\\",\\\"arguments\\\":{\\\"marker\\\":\\\"scenario-marker\\\"}}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    },
     {}
   ],
-  "steps": [{"run": "echo through MCP", "exit": 0}],
+  "steps": [
+    {
+      "run": "echo through MCP",
+      "exit": 0
+    }
+  ],
   "requests": 2,
-  "records": ["session", "frame", "settings", "started", "message:user", "attempt:200",
-    "message:assistant", "policy:allow", "message:tool", "attempt:200", "message:assistant",
-    "done:completed"],
-  "results": ["scenario-marker"]
+  "records": [
+    "session",
+    "frame",
+    "settings",
+    "accepted",
+    "started",
+    "message:user",
+    "attempt:200",
+    "message:assistant",
+    "policy:allow",
+    "message:tool",
+    "attempt:200",
+    "message:assistant",
+    "done:completed"
+  ],
+  "results": [
+    "scenario-marker"
+  ]
 }

@@ -295,9 +295,7 @@ hr {
 .lh-sep { opacity: 0.6; }
 
 .lh-chip {
-  position: fixed;
-  right: 16px;
-  bottom: 96px;
+  position: static;
   font: inherit;
   color: var(--lh-bg);
   background: var(--lh-accent-text);
@@ -305,6 +303,7 @@ hr {
   border-radius: 999px;
   padding: 6px 12px;
   cursor: pointer;
+  margin-bottom: 8px;
 }
 
 .lh-approval {
@@ -365,7 +364,6 @@ hr {
   .lh-name { font-size: 1em; }
   .lh-banner .lh-facts { display: none; }
   .lh-send { min-width: 44px; }
-  .lh-chip { bottom: 84px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -380,3 +378,7 @@ hr {
     outline-offset: -2px;
   }
 }
+
+.lh-pager { max-width: 90vw; max-height: 85dvh; color: var(--lh-fg); background: var(--lh-bg); border: 1px solid var(--lh-line); }
+.lh-pager-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.lh-queue { max-height: 20dvh; overflow: auto; }

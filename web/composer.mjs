@@ -64,177 +64,51 @@ export function diff(before, after) {
  * itself. Everything else is the core's: history, completion, the palette and
  * the queue are one fold, and the field only shows what it says.
  */
+const CODES = { Enter:"enter", Escape:"esc", Tab:"tab", Backspace:"backspace", Delete:"delete", ArrowLeft:"left", ArrowRight:"right", ArrowUp:"up", ArrowDown:"down", Home:"home", End:"end", PageUp:"page_up", PageDown:"page_down" };
+/** Vocabulary translation only; the configured core decides actions. */
+export function keyboard(event) {
+  if (event.isComposing || event.keyCode === 229 || event.metaKey) return null;
+  const name = String(event.key ?? "");
+  const code = CODES[name] ?? (Array.from(name).length === 1 ? { char: name } : null);
+  if (code == null) return null;
+  const control=Boolean(event.ctrlKey), alt=Boolean(event.altKey);
+  // A character already includes Shift/Caps Lock's text result. Match the
+  // core's bare-character identity without erasing real modified shortcuts.
+  const shift=Boolean(event.shiftKey) && (typeof code === "string" || control || alt);
+  return { code, control, alt, shift };
+}
 export class Composer {
-  constructor(field, { onChange, onSend, onKey, onEscape, onCancel } = {}) {
-    this.field = field;
-    this.held = field.value ?? "";
-    this.composing = false;
-    this.pending = null;
-    this.onChange = onChange;
-    this.onSend = onSend;
-    this.onKey = onKey;
-    this.onEscape = onEscape;
-    this.onCancel = onCancel;
-    this.cancelledAt = 0;
-
-    field.addEventListener("input", () => {
-      if (this.composing) return;
-      this.#changed();
+  constructor(field, { onChange, onKey, onReconcile, onApplied } = {}) {
+    this.field=field;this.held=field.value??"";this.composing=false;this.pending=null;
+    this.onChange=onChange;this.onKey=onKey;this.onReconcile=onReconcile;this.onApplied=onApplied;
+    field.addEventListener("input",()=>{if(!this.composing)this.changed();});
+    field.addEventListener("compositionstart",()=>{this.composing=true;this.base=this.held;});
+    field.addEventListener("compositionend",()=>{
+      const text=String(field.value??"");const base=this.base;
+      this.composing=false;this.pending=null;
+      this.onReconcile?.({base,text});this.onApplied?.();
     });
-    field.addEventListener("compositionstart", () => {
-      this.composing = true;
+    field.addEventListener("keydown",event=>{
+      const key=keyboard(event);if(!key||this.composing)return;
+      if(key.control&&key.code?.char==="c"&&field.selectionStart!==field.selectionEnd)return;
+      const at=field.selectionStart??0;const text=String(field.value??"");
+      const edge=key.code==="up"?!text.slice(0,at).includes("\n"):key.code==="down"?!text.slice(at).includes("\n"):true;
+      const captured=this.onKey?.({key,cursor:bytesOf(text,at),edge});
+      if(captured)event.preventDefault?.();
     });
-    field.addEventListener("compositionend", () => {
-      // Composition never reaches the core: one diff says what it left. A
-      // core change that arrived while the reader composed is the authority,
-      // and applies here rather than being dropped.
-      this.composing = false;
-      const pending = this.pending;
-      this.pending = null;
-      if (pending) this.sync(pending[0], pending[1]);
-      else this.#changed();
-    });
-    field.addEventListener("keydown", (event) => this.#key(event));
-    field.addEventListener("paste", (event) => {
-      // The core owns the prompt: a paste is its insert, never ours.
-      const text = event.clipboardData?.getData?.("text/plain") ?? "";
-      if (!text) return;
-      event.preventDefault?.();
-      this.onKey?.({ paste: text });
-    });
+    // Native paste/undo and composition remain textarea edits, never a second reducer.
   }
-
-  /**
-   * The core's draft, as a change the field applies in one edit. A poll that
-   * says what the field already says touches no text and no caret: the reader
-   * typing is the one who decides where the caret is.
-   */
-  sync(text, cursor) {
-    // A steady state poll carries no draft: the field keeps the one it has.
-    if (text == null) return;
-    // A composition owns the field until it ends: keep the latest core text
-    // and apply it then, or the reader's composition would hide it forever.
-    if (this.composing) {
-      this.pending = [String(text), typeof cursor === "number" ? cursor : null];
-      return;
-    }
-    const next = String(text);
-    if (next === this.field.value) {
-      this.held = next;
-      return;
-    }
-    const change = diff(this.field.value, next);
-    this.field.setRangeText?.(change.text, change.start, change.end, "preserve");
-    if (typeof cursor === "number") {
-      const at = indexOfBytes(next, cursor);
-      this.field.setSelectionRange?.(at, at);
-    }
-    this.held = next;
+  sync(text,cursor) {
+    if(text==null)return false;
+    if(this.composing){this.pending=[String(text),cursor];return false;}
+    const next=String(text);const change=diff(this.field.value,next);
+    if(this.field.value!==next)this.field.setRangeText?.(change.text,change.start,change.end,"preserve");
+    if(typeof cursor==="number") {const at=indexOfBytes(next,cursor);this.field.setSelectionRange?.(at,at);}
+    this.held=next;this.onApplied?.();return true;
   }
-
-  /** The draft the core holds, before this field changed it: a `TextEdit`
-   * whose offsets are bytes of the core's own prompt. */
-  #changed() {
-    const next = String(this.field.value ?? "");
-    const at = diff(this.held, next);
-    const change = {
-      start: bytesOf(this.held, at.start),
-      end: bytesOf(this.held, at.end),
-      text: at.text,
-    };
-    this.held = next;
-    this.onChange?.(change);
-  }
-
-  #key(event) {
-    // An input method owns Enter while it composes: the keystroke that ends a
-    // candidate list is not a send.
-    if (event.isComposing || event.keyCode === 229) return;
-    const noModifiers = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
-    // Enter sends; Shift-Enter and Ctrl-J keep the newline.
-    if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-      event.preventDefault?.();
-      this.onSend?.();
-      return;
-    }
-    if (event.key === "Enter" && (event.shiftKey || event.ctrlKey) && !event.metaKey) {
-      if (event.key === "Enter" && event.ctrlKey) event.preventDefault?.();
-      return;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault?.();
-      this.onEscape?.();
-      return;
-    }
-    if (event.key === "Tab") {
-      // Tab is the browser's unless a completion applies or a list is open:
-      // the page says which, and it says so before the key moves focus.
-      if (this.onKey?.({ capture: true, key: { code: "tab" } }) === true) {
-        event.preventDefault?.();
-        this.onKey?.({ key: { code: "tab" } });
-      }
-      return;
-    }
-    if (event.ctrlKey && !event.metaKey && !event.altKey) {
-      const code = event.key.toLowerCase();
-      if (code === "c") {
-        // A selection is the browser's to copy; otherwise Ctrl-C cancels,
-        // and twice within a second clears the draft.
-        if (String(this.field.value ?? "") !== "" && this.field.selectionStart !== this.field.selectionEnd) {
-          return;
-        }
-        event.preventDefault?.();
-        const now = Date.now();
-        const twice = now - this.cancelledAt < 1000;
-        this.cancelledAt = now;
-        if (twice) {
-          this.field.value = "";
-          this.#changed();
-          return;
-        }
-        this.onCancel?.();
-        return;
-      }
-      if (code === "j") {
-        event.preventDefault?.();
-        const start = this.field.selectionStart ?? this.field.value.length;
-        const end = this.field.selectionEnd ?? start;
-        this.field.setRangeText?.("\n", start, end, "end");
-        this.#changed();
-        return;
-      }
-      if (code === "k" || code === "p") {
-        event.preventDefault?.();
-        this.onKey?.({ key: { code: { char: code }, control: true } });
-        return;
-      }
-      if (code === "a") return;
-      // Ctrl-W and Ctrl-U are the prompt's own keys: the page sends them and
-      // keeps the browser's tab-closing shortcuts out of it.
-      if (code === "w" || code === "u") {
-        event.preventDefault?.();
-        this.onKey?.({ key: { code: { char: code }, control: true } });
-        return;
-      }
-    }
-    if (noModifiers && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-      const up = event.key === "ArrowUp";
-      // A list open under the prompt owns the arrows, wherever the caret is.
-      if (this.onKey?.({ capture: true, key: { code: up ? "up" : "down" } }) === true) {
-        event.preventDefault?.();
-        this.onKey?.({ key: { code: up ? "up" : "down" } });
-        return;
-      }
-      // Otherwise history is the core's only at the first and last row;
-      // inside the draft the caret is the browser's.
-      const at = this.field.selectionStart ?? 0;
-      const text = String(this.field.value ?? "");
-      const edge = up ? !text.slice(0, at).includes("\n") : !text.slice(at).includes("\n");
-      if (edge) {
-        event.preventDefault?.();
-        this.onKey?.({ key: { code: up ? "up" : "down" } });
-      }
-      return;
-    }
+  changed() {
+    const next=String(this.field.value??"");const at=diff(this.held,next);
+    const change={start:bytesOf(this.held,at.start),end:bytesOf(this.held,at.end),text:at.text};
+    this.held=next;this.onChange?.(change);
   }
 }

@@ -1,3 +1,4 @@
+import { parse, stringify } from "./json.mjs";
 // The page's authorized transport: one session base, the capability this tab
 // was handed, the event stream the core folds, and the three POSTs its
 // commands name. A capability never enters a URL, an error message, or a log
@@ -5,7 +6,7 @@
 
 const CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
 // The stream's cursor: the authority that wrote the session, the log length,
-// and the live file's run and offset. Opaque, so it is checked, never read.
+// and the run and count of its live lines read. Opaque, so it is checked, never read.
 const CURSOR = /^[A-Za-z0-9_-]{43}(:[0-9]{1,20}){3}$/;
 /** Where a tab keeps the capability it was handed, per origin. */
 const KEY = "lh:capability";
@@ -17,7 +18,7 @@ export const BACKOFF_MIN = 500;
 export const BACKOFF_MAX = 10_000;
 
 /** The session `session()` armed: what `request` and `stream` speak for. */
-let armed = { base: "", capability: null, local: true, fetch: null };
+let armed = { base: "", capability: null, local: true, fetch: null, recipient:null };
 
 /** The session one page is: its base, its capability, and how it is authorized. */
 export function session(location = globalThis.location, realm = {}) {
@@ -53,7 +54,7 @@ export function session(location = globalThis.location, realm = {}) {
       throw new Error("open the private startup link printed by lh to authorize this tab");
     }
   }
-  armed = { base, capability, local, fetch: realm.fetch ?? null };
+  armed = { base, capability, local, fetch: realm.fetch ?? null, recipient:null };
   return { base, capability, local };
 }
 
@@ -67,6 +68,7 @@ export function request(path, options = {}) {
     throw new Error("open the private startup link to authorize this tab");
   }
   const headers = { ...(options.headers ?? {}) };
+  if(armed.recipient)headers["x-lh-view"]=armed.recipient;
   if (armed.local) headers.authorization = `Bearer ${armed.capability}`;
   const send = armed.fetch ?? ((...args) => globalThis.fetch(...args));
   return send(path, {
@@ -100,7 +102,7 @@ export function sse({ onEvent, onCursor } = {}) {
     if (!json) return;
     let event;
     try {
-      event = JSON.parse(json);
+      event = parse(json);
     } catch (error) {
       throw new Error("the stream frame is not JSON");
     }
@@ -144,13 +146,14 @@ export function sse({ onEvent, onCursor } = {}) {
 }
 
 /**
- * Read `GET {base}/view` until the signal aborts, folding every event into
- * `onEvent`. A lost or refused stream is reopened with a backoff capped at
+ * Refresh the private recipient before each `GET {base}/view`, then fold
+ * every event into `onEvent`. A lost stream is reopened with a backoff capped at
  * 10 s, and the place it read to travels as both `?from=` and `Last-Event-ID`,
  * so a reconnect resumes instead of replaying.
  *
  * `onOpen` and `onLost(ms)` say what the stream itself is doing; `onCursor`
- * receives each frame's cursor after its event was folded.
+ * receives each frame's cursor after its event was folded. Permanent refusal
+ * stops; a recipient lost to eviction/replacement refreshes on the next retry.
  */
 export async function stream({
   from = "0",
@@ -158,50 +161,76 @@ export async function stream({
   onEvent,
   onOpen,
   onLost,
+  onRefused,
   onCursor,
   min = BACKOFF_MIN,
   max = BACKOFF_MAX,
 } = {}) {
   let cursor = typeof from === "string" && (from === "0" || CURSOR.test(from)) ? from : "0";
   let wait = 0;
+  const owner = armed;
   for (;;) {
-    if (signal?.aborted) return;
+    if (signal?.aborted || owner !== armed) return;
     const control = new AbortController();
     const abort = () => control.abort();
     signal?.addEventListener?.("abort", abort);
     try {
+      await receive(owner.base, owner.recipient, { signal: control.signal });
+      if (control.signal.aborted || owner !== armed) return;
       const response = await request(
-        `${armed.base}/view?from=${encodeURIComponent(cursor)}`,
+        `${owner.base}/view?from=${encodeURIComponent(cursor)}`,
         {
           signal: control.signal,
           headers: cursor === "0" ? {} : { "last-event-id": cursor },
         },
       );
-      if (!response.ok) throw new Error(`the stream was refused (${response.status})`);
+      if (control.signal.aborted || owner !== armed) return;
+      if (!response.ok) {
+        let reason="StreamRefused";
+        try {const body=parse(await response.text());if(/^[A-Z][A-Za-z0-9]{0,127}$/.test(body?.error??""))reason=body.error;} catch {}
+        if (control.signal.aborted || owner !== armed) return;
+        throw Object.assign(new Error(reason), { status: response.status });
+      }
       const type = String(response.headers?.get?.("content-type") ?? "").split(";")[0].trim().toLowerCase();
-      if (type !== "text/event-stream") throw new Error("the stream is not an event stream");
+      if (type !== "text/event-stream") {onRefused?.("InvalidStream");return;}
       const wire = response.headers?.get?.("x-lh-wire");
-      if (wire && wire !== "lh-wire-1") throw new Error("the stream speaks a wire this page does not");
+      if (wire && wire !== "lh-wire-1") {onRefused?.("IncompatibleStream");return;}
       const reader = response.body.getReader();
       wait = 0;
       onOpen?.();
-      const consume = sse({ onEvent, onCursor: (id) => { cursor = id; onCursor?.(id); } });
+      const consume = sse({
+        onEvent: event => { if (!control.signal.aborted && owner === armed) onEvent?.(event); },
+        onCursor: id => {
+          if (control.signal.aborted || owner !== armed) return;
+          cursor=id;onCursor?.(id);
+        },
+      });
       try {
         for (;;) {
+          if (control.signal.aborted || owner !== armed) return;
           const { value, done } = await reader.read();
+          if (control.signal.aborted || owner !== armed) return;
           if (done) break;
-          consume(value);
+          try { consume(value); } catch {
+            if (!control.signal.aborted && owner === armed) onRefused?.("InvalidStream");
+            return;
+          }
         }
       } finally {
         await reader.cancel?.().catch?.(() => {});
       }
     } catch (error) {
-      // A refused, dropped, or unreadable stream is the same news: reopen it.
+      if (signal?.aborted || owner !== armed) return;
+      if (error?.status >= 400 && error.status < 500 && error.message !== "RuntimeCursor") {
+        const reason = /^[A-Z][A-Za-z0-9]{0,127}$/.test(error.message) ? error.message : "StreamRefused";
+        onRefused?.(reason);return;
+      }
+      // Only the stream loop retries discovery/receipt refresh, never admissions.
       // Network detail and the request itself never reach a message.
     } finally {
       signal?.removeEventListener?.("abort", abort);
     }
-    if (signal?.aborted) return;
+    if (signal?.aborted || owner !== armed) return;
     wait = wait ? Math.min(wait * 2, max) : min;
     onLost?.(wait);
     await sleep(wait, signal);
@@ -233,22 +262,24 @@ export function cancel(base, { incarnation, run } = {}) {
   return post(`${base}/cancel`, { incarnation, run });
 }
 
-async function post(path, body) {
+export function sendNow(base,target){return post(`${base}/send-now`,target);}
+export async function post(path, body, { signal } = {}) {
   const response = await request(path, {
     method: "POST",
+    signal,
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: stringify(body),
   });
   const text = typeof response.text === "function" ? await response.text() : "";
   let parsed = null;
   try {
-    parsed = text ? JSON.parse(text) : null;
+    parsed = text ? parse(text) : null;
   } catch (error) {
     parsed = null;
   }
   if (!response.ok) {
     const name = parsed && typeof parsed.error === "string" ? parsed.error : `the request failed (${response.status})`;
-    throw new Error(name);
+    const error=new Error(name);error.status=response.status;error.uncertain=response.status>=500 && name!=="RuntimeDisconnected";throw error;
   }
   return parsed ?? {};
 }
@@ -274,6 +305,7 @@ function browserStorage() {
 }
 
 function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(at);
@@ -284,3 +316,13 @@ function sleep(ms, signal) {
     signal?.addEventListener?.("abort", done);
   });
 }
+
+export async function receive(base, recipient = null, { signal } = {}) {
+  const owner = armed;
+  const answer = await post(`${base}/receive`, recipient, { signal });
+  if (!CAPABILITY.test(answer.recipient ?? "")) throw Object.assign(new Error("InvalidStream"), { status: 400 });
+  // An aborted/old page cannot publish a late refresh over its successor.
+  if (!signal?.aborted && owner === armed) owner.recipient = answer.recipient;
+  return answer.recipient;
+}
+export function acknowledge(base,ack){return post(`${base}/ack`,ack);}
