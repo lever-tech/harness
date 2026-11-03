@@ -2,11 +2,11 @@
 // The page's source guard: what a session's own words must never be built by,
 // and what the page may never own. A page that writes HTML, evaluates a
 // string, or keeps a command list of its own fails here, not in review.
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 /** The page's own modules: everything a browser can execute. */
-export const MODULES = ["app.mjs", "document.mjs", "composer.mjs", "transport.mjs", "lh.mjs", "boot.mjs", "render.mjs"];
+export const MODULES = (await readdir(new URL("../web/",import.meta.url))).filter(file=>file.endsWith(".mjs")&&!file.endsWith(".test.mjs"));
 
 /**
  * Each rule is a pattern, what it forbids, and the files it applies to. A
@@ -23,8 +23,14 @@ const RULES = [
   { pattern: /\bsetTimeout\s*\(\s*["'`]/, why: "a string timer runs text as code", files: MODULES },
   { pattern: /\bsetAttribute\s*\(\s*["']on/, why: "an inline handler attribute is code in a string", files: MODULES },
   { pattern: /javascript:/, why: "a javascript: URL is code in a link", files: MODULES },
+  // Words cannot be moved to another executable module to escape ownership.
+  {pattern:/\b(?:textContent|innerText|title)\s*=\s*["'`][^"'`]*[A-Za-z][^"'`]*["'`]/,why:"visible words must be core data",files:MODULES},
+  {pattern:/setAttribute\??\.?\(\s*["'](?:aria-label|aria-description|title)["']\s*,\s*["'`][^"'`]*[A-Za-z]/,why:"accessibility words must be core data",files:MODULES},
+  {pattern:/\bel\(\s*["'][^"']+["']\s*,\s*["'][^"']*["']\s*,\s*["'`][^"'`]*[A-Za-z]/,why:"element words must be core data",files:MODULES},
+  {pattern:/\bannounce\(\s*["'`][^"'`]*[A-Za-z]/,why:"announcements must be core data",files:MODULES},
+  {pattern:/`[^`]*(?:characters copied|not sent|turn|total|more waiting)[^`]*`/,why:"page-side count or outcome formatting is a second owner",files:MODULES},
   // The command list is the core's: a page that names one has two owners.
-  { pattern: /["'`]\/(session|new|name|profile|remove|rewind|compact|effort)\b/, why: "a page-side command list is a second owner", files: ["app.mjs", "document.mjs", "composer.mjs"] },
+  { pattern: /["'`]\/(session|new|name|profile|remove|rewind|compact|effort)\b/, why: "a page-side command list is a second owner", files: MODULES },
 ];
 
 /** Every hit in one source, as `{line, why, text}`. */
@@ -108,6 +114,16 @@ export function declared(sheet) {
 
 if (process.argv.includes("--self-test")) {
   const cases = [
+    // Both the visible-word and count-formatting guards apply to these lines.
+    ['node.textContent = `and ${count} more waiting`;', "transport.mjs", 2],
+    ['node.setAttribute("aria-label", "skip this call");', "document.mjs", 1],
+    ['node.textContent = ui.labels.send;', "app.mjs", 0],
+    ['node.textContent = `lh · ${state.name}`;', "app.mjs", 1],
+    ['el("p", "lh-status", `${turn}/${total} tokens`);', "app.mjs", 2],
+    ['node.textContent = "reconnecting; this answer is unavailable";', "transport.mjs", 1],
+    ['button.textContent = "copy";', "document.mjs", 1],
+    ['announce("not sent");', "composer.mjs", 1],
+    ['announce(ui.announce);', "app.mjs", 0],
     ['const a = "<div>" + text + "</div>";', "app.mjs", 0],
     ['el.innerHTML = row.text;', "document.mjs", 1],
     ['el.textContent = row.text;', "document.mjs", 0],

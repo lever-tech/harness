@@ -1,0 +1,26 @@
+[package]
+name = "lh-engine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The session engine: a run's model calls, retry, credential renewal and compaction, over a Host that does every effect"
+
+[lib]
+doctest = false
+
+[features]
+# `SyntheticHost` and the in-process scenario runner.
+testing = ["dep:lh-testkit"]
+
+[dependencies]
+lh-testkit = { path = "../testkit", optional = true }
+lh-config = { path = "../config" }
+lh-core = { path = "../core" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+lh-engine = { path = ".", features = ["testing"] }
+lh-testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

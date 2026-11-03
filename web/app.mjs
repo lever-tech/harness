@@ -1,533 +1,182 @@
-// The page's controller: one core in WebAssembly, one authorized stream, one
-// dispatch and one poll per frame. The core owns every word, the transcript,
-// the prompt, the picker and the approval; this file owns the page's own
-// elements and nothing else. No framework, no build step, no host I/O.
-import { Transcript } from "./document.mjs";
-import { Composer } from "./composer.mjs";
-import { byteLength } from "./composer.mjs";
+// One portable View: synchronously fold every message, paint at most once per RAF.
+import { Transcript, href } from "./document.mjs";
+import { Composer, keyboard, bytesOf } from "./composer.mjs";
 import { load } from "./lh.mjs";
+import { parse, stringify } from "./json.mjs";
 import * as transport from "./transport.mjs";
-
-/** How often the page ticks while a turn runs, and while it is idle. */
-const BUSY_MS = 16;
-const IDLE_MS = 120;
-/** The window this page keeps: a page holds less than a terminal. */
-const WINDOW = 1024 * 1024;
-/** Keys and their core names, as a page spells them. */
-const SPECIAL = {
-  Enter: "enter",
-  Escape: "esc",
-  Tab: "tab",
-  ArrowUp: "up",
-  ArrowDown: "down",
-  ArrowLeft: "left",
-  ArrowRight: "right",
-  Home: "home",
-  End: "end",
-  Backspace: "backspace",
-  Delete: "delete",
-  PageUp: "page_up",
-  PageDown: "page_down",
-};
-
-/**
- * The three answers an approval's buttons send. The core names a hit the way
- * its scene does, in one word per kind: an approval answered in any other
- * spelling reaches no question at all.
- */
-export const HITS = { allow: "AnswerYes", deny: "AnswerNo", cancel: "Cancel" };
-
-/** A session page the authority may send this tab to: one or more segments,
- * a trailing slash, and nothing else. */
 export const SESSION_PAGE = /^\/s\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\/?$/;
-
-/**
- * Where a `/prompt` reply sends the tab: another session's page, or the same
- * page again, and nothing else. A reply that names anything else moves no tab.
- */
 export function target(answer) {
-  if (answer?.reload === true) return { reload: true };
-  const navigate = typeof answer?.navigate === "string" ? answer.navigate : "";
-  // A page file is no session: the tab goes to the session's own page.
-  if (!SESSION_PAGE.test(navigate) || /\/app\.html\/?$/.test(navigate)) return null;
-  return { navigate };
+  if(answer?.reload===true)return {reload:true};
+  const navigate=typeof answer?.navigate==="string"?answer.navigate:"";
+  return SESSION_PAGE.test(navigate)&&!/\/app\.html\/?$/.test(navigate)?{navigate}:null;
 }
-
-/** The styles a status token or a run can take, as a class name. */
-const classOf = (name) => `lh-${String(name ?? "plain").replace(/[^a-z_]/g, "")}`;
-
-/** A plain sentence from anything a page may throw. */
-function plain(error) {
-  const text = error && typeof error.message === "string" ? error.message : String(error ?? "");
-  return text.split("\n")[0].slice(0, 200) || "the page failed";
-}
-
-/**
- * Mount the page at `options.root` (or `#lh`) and drive one core. Returns a
- * `stop` function; a stopped page holds no timer, no stream and no core.
- */
-export async function start(options = {}) {
-  const document = options.document ?? globalThis.document;
-  const wire = options.wire ?? transport;
-  const media = (query) =>
-    (options.matchMedia ?? win?.matchMedia?.bind(win) ?? globalThis.matchMedia?.bind(globalThis))?.(query);
-  const win = options.window ?? globalThis.window;
-  const storage = options.storage ?? safeStorage(win);
-  const root = options.root ?? document.querySelector?.("#lh") ?? document.body;
-  const fetch = options.fetch ?? globalThis.fetch;
-  const meta = (name) => document.querySelector?.(`meta[name="${name}"]`)?.getAttribute?.("content") ?? "";
-
-  const page = shell(document, root, {
-    program: meta("lh-program"),
-    title: meta("lh-title"),
-    version: meta("lh-version"),
-  });
-
-  let base = "";
-  let guest = null;
-  let transcript = null;
-  let composer = null;
-  let controller = null;
-  let stopped = false;
-  let timer = 0;
-  let paused = false;
-  let lastGen = -1;
-  let lastLive = -1;
-  let approvalId = null;
-  // The cursor lives with this document: a fresh page reads the session from
-  // the start, where the authority answers with a snapshot, and only a
-  // reconnect inside this page resumes where it left off.
-  let cursor = "0";
-  let wasBusy = null;
-  let wasConnection = null;
-  let wasMessage = null;
-
-  const announce = (text) => {
-    if (!text) return;
-    page.announce.textContent = "";
-    page.announce.textContent = text;
+const classOf=name=>`lh-${String(name??"plain").replace(/[^a-z_]/g,"")}`;
+const keyName=key=>stringify([key.code,Boolean(key.control),Boolean(key.alt),Boolean(key.shift)]);
+// Canonical unpadded base64 carries floor(length * 3 / 4) decoded bytes.
+const fragmentBytes=part=>Math.floor(part.bytes.length*3/4);
+export async function start(options={}) {
+  const document=options.document??globalThis.document;
+  const win=options.window??globalThis.window;
+  const wire=options.wire??transport;
+  const fetch=options.fetch??globalThis.fetch;
+  const meta=name=>document.querySelector?.(`meta[name="${name}"]`)?.getAttribute?.("content")??"";
+  const root=options.root??document.querySelector?.("#lh")??document.body;
+  const page=shell(document,root);
+  const raf=options.requestAnimationFrame??win?.requestAnimationFrame?.bind(win)??(fn=>setTimeout(fn,16));
+  const cancelRaf=options.cancelAnimationFrame??win?.cancelAnimationFrame?.bind(win)??clearTimeout;
+  let base,guest,transcript,composer,ui=null,displayed=null;
+  let stopped=false,paused=false,frame=null,timer=null,controller=null,cursor="0";
+  let older=null,newer=null,detached=false,quantum=0;
+  let pendingAnnouncement=null;
+  let ackInFlight=null,acked=null;
+  const announce=text=>{if(text)pendingAnnouncement=text;};
+  const paint=()=>{
+    if(stopped||paused||document.visibilityState==="hidden"||frame!==null)return;
+    frame=raf(()=>{frame=null;transcript.flush();const shown=ui;page.chrome(shown,act);displayed=shown;if(pendingAnnouncement){page.announce.textContent=pendingAnnouncement;pendingAnnouncement=null;}tell({type:"presented",presentation:page.pagerOpen?null:shown.presentation??null});});
   };
-
-  /** One command the core asked for, as the authority speaks it. */
-  const run = async (cmd) => {
-    const identity = { incarnation: cmd.incarnation, run: cmd.run ?? null, seen: cmd.seen };
-    // A `/new` or `/session` reply names the page the tab goes to; the page
-    // follows only a session's own, and never a URL it was handed blind.
-    const moved = (answer) => {
-      const where = target(answer);
-      if (!where) return;
-      if (where.reload) win?.location?.reload?.();
-      else win?.location?.assign?.(where.navigate);
-    };
-    switch (cmd.type) {
-      case "submit":
-        moved(await wire.prompt(base, cmd.text, identity));
-        return true;
-      case "command":
-        moved(await wire.prompt(base, `/${cmd.command.name}${cmd.command.arg ? ` ${cmd.command.arg}` : ""}`, identity));
-        return true;
-      case "answer":
-        await wire.answer(base, {
-          incarnation: cmd.incarnation,
-          run: cmd.run,
-          id: cmd.question,
-          choice: cmd.choice,
-        });
-        return true;
-      case "cancel":
-        await wire.cancel(base, { incarnation: cmd.incarnation, run: cmd.run });
-        return true;
-      default:
-        // A page runs no editor, no pager, no timer and no clipboard command.
-        return false;
-    }
+  const report=_error=>{if(guest&&!stopped)tell({type:"host_error",error:"AdapterFailed"});};
+  const act=action=>tell({type:"act",action});
+  const tell=message=>{
+    if(stopped||!guest)throw new Error("ViewClosed");
+    const packet=guest.step(message); // Decode/fold failure propagates: the SSE cursor does not advance.
+    transcript.accept(packet.doc);older=packet.doc.older;newer=packet.doc.newer;detached=packet.doc.detached;
+    ui=packet.ui;transcript.labels=ui.labels;
+    if(ui.prompt.changed)composer.sync(ui.prompt.text,ui.prompt.cursor);
+    colors(document,ui.session.colors);document.title=ui.title;
+    announce(ui.announce);if(message.type!=="presented")paint();
+    maybeAck();
+    if(ui.turn.busy&&timer===null&&!paused&&document.visibilityState!=="hidden")timer=setTimeout(()=>{timer=null;tell({type:"tick",now_ms:Date.now()});},100);
+    if(!ui.turn.busy&&timer!==null){clearTimeout(timer);timer=null;}
+    for(const command of packet.commands)void run(command,guest).catch(report);
+    return packet;
   };
-
-  /** Dispatch one message and run what it asked for: whether a command
-   * failed, and whether the core took the prompt. */
-  const tell = async (message) => {
-    if (!guest) return { failed: false, submitted: false };
-    let failed = false;
-    let submitted = false;
+  function maybeAck(){
+    const ack=ui?.delivery_ack;
+    if(!ack||!composer||composer.composing||ui.prompt.conflict||stopped)return;
+    const key=stringify(ack);if(acked===key||ackInFlight===key)return;
+    ackInFlight=key;
+    void wire.acknowledge(base,ack).then(()=>{acked=key;}).catch(()=>{}).finally(()=>{if(ackInFlight===key)ackInFlight=null;});
+  }
+  const complete=(origin,id,reply)=>{if(!stopped&&origin===guest)tell({type:"done",id,reply});};
+  const run=async(cmd,origin)=>{
+    let answer=null;
     try {
-      guest.dispatch(message);
-    } catch (error) {
-      announce(plain(error));
-      return { failed: true, submitted: false };
-    }
-    for (const cmd of guest.commands()) {
-      if (cmd.type === "submit" || cmd.type === "command") submitted = true;
-      try {
-        await run(cmd);
-      } catch (error) {
-        failed = true;
-        announce(`not sent: ${plain(error)}`);
+      const observed={incarnation:cmd.incarnation,run:cmd.run??null,seen:cmd.seen};
+      switch(cmd.type) {
+        case "pager":
+          tell({type:"unpresented"});await page.pager(cmd.text,ui.labels.transcript);complete(origin,cmd.id,{type:"ok"});paint();return;
+        case "pick": {
+          const response=await wire.request(`${base}/pick`,{method:"POST",headers:{"content-type":"application/json"},body:stringify({name:cmd.name,argument:cmd.argument})});
+          if(!response.ok)throw Object.assign(new Error("ChoicesRefused"),{uncertain:false});
+          complete(origin,cmd.id,{type:"choices",reply:parse(await response.text())});return;
+        }
+        case "submit": answer=await wire.prompt(base,cmd.text,observed);complete(origin,cmd.id,answer.receipt?{type:"submitted",reply:{receipt:answer.receipt,queued:answer.queued,log_end:answer.log_end}}:{type:"ok"});break;
+        case "command":
+          answer=await wire.prompt(base,`/${cmd.command.name}${cmd.command.arg?` ${cmd.command.arg}`:""}`,observed);
+          if(cmd.command.name==="rewind") {
+            if(answer?.ok!==true||typeof answer.rewound!=="string")throw new Error("InvalidRewindReply");
+            complete(origin,cmd.id,{type:"rewound",reply:answer.rewound});return;
+          }
+          complete(origin,cmd.id,{type:"ok"});break;
+        case "answer": answer=await wire.answer(base,{incarnation:cmd.incarnation,run:cmd.run,id:cmd.question,choice:cmd.choice});complete(origin,cmd.id,{type:"answered",reply:answer.ok===true});break;
+        case "cancel": answer=await wire.cancel(base,{incarnation:cmd.incarnation,run:cmd.run});complete(origin,cmd.id,answer?.children?{type:"stopping",reply:answer.children}:{type:"ok"});break;
+        case "send_now": await wire.sendNow(base,{incarnation:cmd.incarnation,run:cmd.run});complete(origin,cmd.id,{type:"ok"});break;
+        case "latest": follow();return;
+        case "scroll":
+          transcript.follow=false;
+          page.transcript.scrollTop=Math.max(0,page.transcript.scrollTop+(cmd.back?-1:1)*page.transcript.clientHeight/2);
+          transcript.follow=transcript.stuck();page.chipButton.hidden=transcript.follow;
+          if(cmd.back&&page.transcript.scrollTop<48)backfill();
+          else if(!cmd.back&&transcript.follow&&detached&&newer)backfill(true);
+          return;
+        case "notify": {
+          const Notification=options.Notification??globalThis.Notification;
+          if(document.visibilityState==="hidden"&&Notification?.permission==="granted")new Notification(cmd.title,{body:cmd.body});return;
+        }
+        case "read": {
+          // A reset or reattach fences the answer; the core fences its seam.
+          const generation=transcript.epoch,incarnation=ui.identity?.incarnation;
+          const current=()=>!stopped&&!paused&&origin===guest&&transcript.epoch===generation&&ui.identity?.incarnation===incarnation;
+          const failed=()=>{if(!stopped&&origin===guest)tell({type:"read_failed",serial:cmd.serial});};
+          // Yield to the page after each 2MiB of decoded fragments.
+          if(quantum>=2*1024*1024){quantum=0;await new Promise(resolve=>setTimeout(resolve,0));}
+          let reply;
+          try{if(!current())throw new Error("ReadInterrupted");reply=await read(cmd.read);}catch(error){const reported=current();failed();if(reported)throw error;return;}
+          if(!current()){failed();return;}
+          if(reply.kind==="fragment")quantum+=fragmentBytes(reply.value);
+          tell({type:"read",serial:cmd.serial,reply});return;
+        }
+        default: if(cmd.id!=null)tell({type:"failed",id:cmd.id,error:"UnsupportedEffect",uncertain:false});return;
       }
-    }
-    return { failed, submitted };
+      const moved=target(answer);
+      // Complete the originating command before navigation/disposal.
+      if(moved&&!stopped&&origin===guest){if(moved.reload)win?.location?.reload?.();else win?.location?.assign?.(moved.navigate);}
+    }catch(error){if(cmd.id!=null&&!stopped&&origin===guest)tell({type:"failed",id:cmd.id,error:String(error?.message??"TransportFailed"),uncertain:error?.uncertain!==false});else throw error;}
   };
-
-  const follow = () => {
-    if (transcript) transcript.follow = true;
-    page.latest();
+  const follow=()=>{transcript.follow=true;if(detached){cursor="0";startStream();}page.latest();};
+  const read=async query=>{
+    const response=await wire.request(`${base}/read`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(query)});
+    if(!response.ok)throw new Error("ProjectionChanged");return parse(await response.text());
   };
-
-  /** One poll of each: the rows that follow, then the chrome. */
-  const paint = () => {
-    if (!guest || stopped) return;
-    const doc = guest.doc();
-    if (doc.gen !== lastGen) {
-      lastGen = doc.gen;
-      transcript.reset();
-      lastLive = -1;
-    }
-    transcript.update(doc.rows, doc.window_first);
-    transcript.setEarlier(doc.earlier);
-    if (doc.live && doc.live_gen !== lastLive) {
-      lastLive = doc.live_gen;
-      transcript.setLive(doc.live);
-    }
-    const state = guest.state();
-    chrome(state);
-  };
-
-  /** The page's chrome, from the core's state packet. */
-  const chrome = (state) => {
-    page.banner(state);
-    page.tokens(state, { cancel: () => tell({ type: "hit", kind: HITS.cancel }).then(paint) });
-    page.picker(state, (index, take) => {
-      tell({ type: "choose", index, take }).then(paint);
-    });
-    // An answer names the question it was drawn for: the core refuses one
-    // whose question is no longer the one waiting.
-    const answer = (kind) => (id) => tell({ type: "hit", kind, value: String(id) }).then(paint);
-    page.approval(state, {
-      allow: answer(HITS.allow),
-      deny: answer(HITS.deny),
-      cancel: answer(HITS.cancel),
-    });
-    const approval = state.approval?.id ?? null;
-    if (approval !== approvalId) {
-      const before = approvalId;
-      approvalId = approval;
-      // A question that appears takes the focus when the draft is empty, and
-      // gives it back to the composer when it closes.
-      const draft = String(composer.field.value ?? "");
-      if (approval !== null) {
-        announce("a call waits for your answer");
-        if (!draft.trim() && fine) page.focusApproval();
-      } else if (before !== null && !draft.trim()) {
-        page.focusComposer();
-      }
-    }
-    const busy = state.turn?.busy === true;
-    const connection = state.connection !== false;
-    const message = String(state.message ?? "");
-    // Only news reaches a reader: the core's own sentence when it says
-    // something new, the end of a turn, and the stream coming or going.
-    if (wasMessage !== null && message && message !== wasMessage) announce(message);
-    else if (wasBusy === true && !busy) announce("turn finished");
-    if (wasConnection !== null && connection !== wasConnection) {
-      announce(connection ? "connected" : "reconnecting\u2026");
-    }
-    wasBusy = busy;
-    wasConnection = connection;
-    wasMessage = message;
-    if (state.title && document.title !== state.title) document.title = state.title;
-    if (state.session?.colors) colors(document, state.session.colors);
-    // The draft crosses one way: the core says it, the field shows it. A
-    // steady packet carries no draft, and `sync` leaves the field alone.
-    // The core sends the draft when it changed, and only then: a steady poll
-    // carries none, and touches neither text nor caret.
-    if (state.prompt?.changed && typeof state.prompt.text === "string") {
-      composer.sync(state.prompt.text, state.prompt.cursor);
-    }
-    // A page with no stream to post to cannot send, and says so.
-    const armed = Boolean(state.identity?.incarnation) && connection;
-    page.send.disabled = !armed;
-    page.send.setAttribute?.("aria-disabled", String(!armed));
-  };
-
-  // The one loop: a tick, then the dispatch it asked for, then one poll of
-  // each, so the state describes the frame that was just drawn.
-  const step = () => {
-    if (stopped || paused) return;
-    timer = 0;
-    tell({ type: "tick", now_ms: Date.now() })
-      .then(paint)
-      .finally(() => {
-        if (stopped || paused) return;
-        const wait = page.busy() ? BUSY_MS : IDLE_MS;
-        timer = setTimeout(step, wait);
-      });
-  };
-
-  const edited = (change) => tell({ type: "edit", start: change.start, end: change.end, text: change.text });
-  const keyed = (key) => tell({ type: "input", at_ms: Date.now(), input: { key } }).then(paint);
-
-  const key = (event) => {
-    const code = SPECIAL[event.key] ?? (/^[a-zA-Z0-9]$/.test(event.key) ? { char: event.key } : null);
-    if (!code) return false;
-    const payload = { key: { code } };
-    if (event.ctrlKey && !event.metaKey && !event.altKey) payload.key.control = true;
-    if (event.shiftKey && !event.ctrlKey && !event.altKey) payload.key.shift = true;
-    if (event.altKey && !event.ctrlKey && !event.metaKey) payload.key.alt = true;
-    // Tab is the browser's unless a list is open or a completion applies.
-    if (event.key === "Tab" && !page.completes()) return false;
-    keyed(payload.key);
-    return true;
-  };
-
-  const send = async () => {
-    const text = composer.field.value ?? "";
-    if (!text.trim()) {
-      // An empty send is the core's own: it cancels a running turn.
-      await keyed({ code: "enter" });
-      return;
-    }
-    const before = text;
-    const { failed, submitted } = await tell({ type: "input", at_ms: Date.now(), input: { key: { code: "enter" } } });
-    follow();
-    if (!failed && submitted && composer.field.value === before) {
-      // The core took the draft and cleared its own prompt. The page must
-      // empty the field here too: a send and its edit can both happen between
-      // two polls, so the state packet may see no net change to report. A
-      // malformed `/` line emits no command, keeps its text, and stays put.
-      composer.sync("", 0);
-    }
-    if (failed) {
-      // The core cleared its prompt to send it, and the send failed: one edit
-      // puts the draft back where the field already has it, so the next Enter
-      // sends it again instead of cancelling an empty turn.
-      await tell({ type: "edit", start: 0, end: 0, text: before });
-      composer.sync(before, byteLength(before));
-      announce("not sent");
-    }
-    paint();
-  };
-
-  const escape = () => {
-    const state = guest?.state();
-    if (state?.pick) {
-      keyed({ code: "esc" });
-      return;
-    }
-    // A waiting call has its own buttons. Esc is not a third, unlabelled
-    // answer: it moves the reader to the newest row and nothing else.
-    if (state?.approval) {
-      follow();
-      return;
-    }
-    follow();
-    keyed({ code: "esc" });
-  };
-
-  const cancel = () => keyed({ code: { char: "c" }, control: true });
-
-  // The core asks the host which snippet a `$word` names, and this host
-  // answers no such request: the page claims no `$` completion, and Tab in
-  // `$word` stays the browser's.
-  composer = new Composer(page.field, {
-    onChange: edited,
-    onSend: send,
-    onKey: (message) => {
-      if (message.paste) {
-        tell({ type: "input", at_ms: Date.now(), input: { paste: message.paste } }).then(paint);
-        return true;
-      }
-      if (message.capture) return page.completes();
-      return keyed(message.key);
-    },
-    onEscape: escape,
-    onCancel: cancel,
-  });
-
-  /** The stream, from the cursor this tab kept. */
-  const open = (signal) => {
-    wire
-      .stream({
-        from: cursor,
-        signal,
-        onEvent: (event) => {
-          tell({ type: "authority", event }).then(paint);
-        },
-        onOpen: () => tell({ type: "transport", connected: true }).then(paint),
-        onLost: () => tell({ type: "transport", connected: false }),
-        onCursor: (id) => {
-          cursor = id;
-        },
-      })
-      .catch(() => {});
-  };
-
-  const startStream = () => {
-    controller?.abort?.();
-    controller = new AbortController();
-    open(controller.signal);
+  // Page from the window's own seam; the core names each read it needs.
+  const backfill=(forward=false)=>{
+    if(!(forward?newer:older)||stopped||paused)return;
+    if(forward)transcript.follow=false;
+    tell({type:"page",newer:forward});
   };
 
   try {
-    base = wire.session(options.location ?? globalThis.location, {
-      document,
-      history: options.history ?? globalThis.history,
-      storage,
-      fetch,
-    }).base;
-  } catch (error) {
-    page.fail(plain(error));
-    return () => {};
-  }
-  try {
-    const source = options.core ? null : (options.wasm ?? (await wasmSource(fetch)));
-    guest =
-      options.core ??
-      (await load(source, {
-        width: 80,
-        height: 24,
-        window: WINDOW,
-        // The id is the URL's: the rest arrives with the first state packet,
-        // authenticated, so a public shell names no session.
-        meta: { id: pathId(options.location ?? globalThis.location) },
-        program: { name: meta("lh-program"), title: meta("lh-title"), version: meta("lh-version") },
-      }));
-  } catch (error) {
-    page.fail(`this build serves no working core: ${plain(error)}`);
-    return () => {};
-  }
-
-  transcript = new Transcript(document, {
-    root: page.transcript,
-    onArtifact: async (name) => {
-      try {
-        const response = await wire.request(`${base}/artifact/${encodeURIComponent(name)}`);
-        if (!response.ok) throw new Error("the artifact was refused");
-        const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = String(name);
-        link.click?.();
-        // The reader's own download may still be starting: free the copy
-        // after it, never in the same tick that started it.
-        setTimeout(() => URL.revokeObjectURL?.(url), 30_000);
-      } catch (error) {
-        announce(plain(error));
-      }
+    base=wire.session(options.location??globalThis.location,{document,history:options.history??globalThis.history,storage:options.storage??safeStorage(win),fetch}).base;
+    const settingsResponse=await wire.request(`${base}/ui`);
+    if(!settingsResponse.ok)throw new Error("UiSettings");
+    const settings=parse(await settingsResponse.text());
+    guest=options.core??await load(options.wasm??await wasmSource(fetch),{width:80,height:24,window:1024*1024,settings,meta:{id:pathId(options.location??globalThis.location)},program:{name:meta("lh-program"),title:meta("lh-title"),version:meta("lh-version")}});
+  }catch(error){page.fail(meta("lh-unavailable"));return ()=>{};}
+  transcript=new Transcript(document,{root:page.transcript,onRow:action=>act(action),
+    onArtifact:async name=>{
+      try {const response=await wire.request(`${base}/artifact/${encodeURIComponent(name)}`);if(!response.ok)throw new Error("ArtifactRefused");
+        const url=URL.createObjectURL(await response.blob());const link=document.createElement("a");link.href=url;link.download=String(name);link.click?.();setTimeout(()=>URL.revokeObjectURL(url),30_000);
+      }catch(error){report(error);}
     },
-    onCopy: async (text) => {
-      try {
-        await (options.clipboard ?? globalThis.navigator?.clipboard)?.writeText?.(text);
-        announce(`${text.length} characters copied`);
-      } catch (error) {
-        announce(`not copied: ${plain(error)}`);
-      }
+    onLink:async link=>{
+      try {const response=await wire.request(`${base}/link`,{method:"POST",headers:{"content-type":"application/json"},body:stringify(link)});if(!response.ok)throw new Error("ProjectionChanged");const safe=href(parse(await response.text()).href);if(safe)win?.open?.(safe,"_blank","noopener,noreferrer");}catch(error){report(error);}
     },
+    onCopy:async text=>{try {await (options.clipboard??globalThis.navigator?.clipboard)?.writeText(text);announce(ui.labels.copied);paint();}catch(error){announce(ui.labels.copy_failed);paint();}},
   });
-
-  // One subscription keeps the transcript from being replaced wholesale: the
-  // page follows the newest row until the reader scrolls away.
-  page.onScroll(() => {
-    transcript.follow = transcript.stuck();
-    page.chip(transcript.follow);
-  });
-
-  page.send.addEventListener?.("click", () => send());
-  page.chipButton.addEventListener?.("click", () => follow());
-  page.skip.addEventListener?.("click", (event) => {
-    event.preventDefault?.();
-    page.field.focus?.();
-  });
-
-  // A tab in the back/forward cache keeps its core and its document: the
-  // stream and the tick pause, and a restored page starts them again.
-  const onHide = () => pause();
-  const onShow = (event) => {
-    if (event?.persisted) resume();
+  const keyed=({key,cursor:at,edge=true})=>{
+    if(key.code==="up"||key.code==="down") {if(!ui.pick&&!edge)return false;}
+    if(!ui.bound.some(bound=>keyName(bound)===keyName(key)))return false;
+    tell({type:"key",key,cursor:at,at_ms:Date.now()});return true;
   };
-  // A tab that is hidden is not a reader: stop its tick and its stream, and
-  // start them again when it is on screen. `pagehide` covers the same ground
-  // for a page that is about to leave.
-  const onVisibility = () => {
-    if (document.visibilityState === "hidden") pause();
-    else if (paused) resume();
+  composer=new Composer(page.field,{onChange:edit=>ui.prompt.conflict?tell({type:"reconcile",base:"",text:String(page.field.value)}):tell({type:"edit",...edit}),onKey:keyed,onReconcile:change=>tell({type:"reconcile",...change}),onApplied:()=>maybeAck()});
+  function startStream() {
+    if(stopped||paused)return;
+    controller?.abort?.();controller=new AbortController();
+    void wire.stream({from:cursor,signal:controller.signal,onEvent:event=>tell({type:"authority",event}),onOpen:()=>tell({type:"transport",connected:true}),onLost:()=>tell({type:"transport",connected:false}),onRefused:reason=>tell({type:"transport",connected:false,refused:reason}),onCursor:id=>{cursor=id;}}).catch(report);
+  }
+  page.onScroll(()=>{transcript.follow=transcript.stuck();page.chipButton.hidden=transcript.follow;if(transcript.follow&&detached&&newer)backfill(true);else if(!transcript.follow&&page.transcript.scrollTop<48)backfill();});
+  page.send.addEventListener?.("click",()=>{if(displayed)act(displayed.send);});
+  page.chipButton.addEventListener?.("click",()=>act({type:"latest"}));
+  page.skip.addEventListener?.("click",event=>{event.preventDefault?.();page.field.focus?.();});
+  const onKeydown=event=>{
+    if(document.activeElement===page.field||event.key!=="Escape")return;
+    const key=keyboard(event);if(!key)return;event.preventDefault?.();keyed({key,cursor:bytesOf(page.field.value,page.field.selectionStart??0)});
   };
-  win?.addEventListener?.("pagehide", onHide);
-  win?.addEventListener?.("pageshow", onShow);
-  document.addEventListener?.("visibilitychange", onVisibility);
-  const onKeydown = (event) => {
-    if (event.key !== "Escape" || document.activeElement === page.field) return;
-    if (page.completes()) {
-      event.preventDefault?.();
-      key(event);
-      return;
-    }
-    // A selection in the document is the browser's: Esc puts it away, and
-    // the reader is back at the newest row, where the page follows again.
-    document.getSelection?.()?.removeAllRanges?.();
-    event.preventDefault?.();
-    follow();
+  function suspend(){paused=true;controller?.abort?.();controller=null;if(frame!==null)cancelRaf(frame);frame=null;if(timer!==null)clearTimeout(timer);timer=null;}
+  function pause(){if(stopped)return;suspend();tell({type:"unpresented"});}
+  function resume(){if(stopped)return;paused=false;startStream();paint();if(ui.turn.busy&&timer===null)tell({type:"tick",now_ms:Date.now()});}
+  const onHide=()=>pause();const onShow=event=>{if(event.persisted)resume();};const onVisibility=()=>{if(document.visibilityState==="hidden"){tell({type:"unpresented"});if(frame!==null)cancelRaf(frame);frame=null;if(timer!==null)clearTimeout(timer);timer=null;}else if(!paused)tell({type:"tick",now_ms:Date.now()});};
+  document.addEventListener?.("keydown",onKeydown);document.addEventListener?.("visibilitychange",onVisibility);win?.addEventListener?.("pagehide",onHide);win?.addEventListener?.("pageshow",onShow);
+  tell({type:"tick",now_ms:Date.now()});startStream();
+  return ()=>{
+    if(stopped)return;
+    stopped=true;suspend();
+    // Disposal revokes the whole view, even when it can no longer fold. Never
+    // require another Unpresented/HostError step to release a broken instance.
+    try {guest.dispose();}
+    finally {document.removeEventListener?.("keydown",onKeydown);document.removeEventListener?.("visibilitychange",onVisibility);win?.removeEventListener?.("pagehide",onHide);win?.removeEventListener?.("pageshow",onShow);}
   };
-  document.addEventListener?.("keydown", onKeydown);
-
-  /** Stop reading: no stream, no tick, and nothing forgotten. */
-  function pause() {
-    if (stopped) return;
-    paused = true;
-    if (timer) clearTimeout(timer);
-    timer = 0;
-    controller?.abort?.();
-    controller = null;
-  }
-
-  /** Start the stream, the tick and one paint. */
-  function resume() {
-    if (!guest || stopped) return;
-    paused = false;
-    startStream();
-    if (!timer) step();
-    paint();
-  }
-
-  function stop() {
-    if (stopped) return;
-    stopped = true;
-    paused = true;
-    if (timer) clearTimeout(timer);
-    timer = 0;
-    controller?.abort?.();
-    controller = null;
-    guest?.dispose?.();
-    guest = null;
-    win?.removeEventListener?.("pagehide", onHide);
-    win?.removeEventListener?.("pageshow", onShow);
-    document.removeEventListener?.("keydown", onKeydown);
-    document.removeEventListener?.("visibilitychange", onVisibility);
-  }
-
-  // Loading shows the facts a page already has and one line that says so,
-  // and the first paint of the core's own state replaces them.
-  // A finger is not asked for a keyboard it did not call for, and a pointer
-  // that cannot hover is not sent a focus jump either.
-  const coarse = media("(pointer: coarse)")?.matches === true;
-  const fine = media("(pointer: fine)")?.matches === true;
-  const visible = document.visibilityState !== "hidden";
-  page.connecting();
-  resume();
-  paint();
-  // A reader joins the session where it is now, not where it began.
-  follow();
-  // A reader who has not touched anything is at the draft: the composer takes
-  // the focus. A tab that is not on screen takes nothing.
-  const untouched = !document.activeElement || document.activeElement === document.body;
-  if (!coarse && visible && untouched && !page.hasApproval && (composer.field.value ?? "") === "") {
-    composer.field.focus?.({ preventScroll: true });
-  }
-  return stop;
 }
-
-/** The session id the page is served under, from `/s/ID/`. An id may hold
- * a parent: `/s/parent/child/` and `/s/parent/child/app.html` both name
- * `parent/child`, which is what the authority's snapshot confirms. */
 export function pathId(location) {
   const parts = String(location?.pathname ?? "").split("/").filter(Boolean);
   if (parts[0] !== "s" || parts.length < 2) return "";
@@ -538,9 +187,9 @@ export function pathId(location) {
 
 /** The module bytes, from the origin, once. */
 async function wasmSource(fetch) {
-  const response = await fetch("/lh.wasm", { cache: "no-store", credentials: "same-origin" });
+  const response = await fetch(new URL("./lh.wasm", import.meta.url), { credentials: "same-origin" });
   if (!response.ok) throw new Error("the core is missing from this build");
-  return response.arrayBuffer();
+  return response;
 }
 
 function safeStorage(win) {
@@ -623,343 +272,65 @@ export function colors(document, session) {
   set("bg", hex(session?.background));
 }
 
-/** The page's elements, once, and the chrome that reads the state packet. */
-function shell(document, root, facts) {
-  const el = (tag, className, text) => {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text != null) node.textContent = text;
-    return node;
-  };
-  root.replaceChildren?.();
-
-  const skip = el("a", "lh-skip", "skip to composer");
-  skip.href = "#lh-composer";
-  const main = el("main", "lh-main");
-  main.id = "lh-main";
-  const banner = el("header", "lh-banner");
-  const transcript = el("div", "lh-transcript");
-  transcript.id = "lh-transcript";
-  transcript.setAttribute?.("role", "log");
-  transcript.setAttribute?.("aria-live", "off");
-  transcript.setAttribute?.("aria-relevant", "additions");
-  transcript.setAttribute?.("aria-label", "transcript");
-  // The transcript scrolls itself: a reader on a keyboard needs it to be a
-  // stop, or the arrow keys belong to the page. The banner is its first
-  // block, so it scrolls away with the session it names.
-  transcript.tabIndex = 0;
-  transcript.append(banner);
-  main.append(transcript);
-
-  const foot = el("footer", "lh-foot");
-  const approval = el("section", "lh-approval");
-  approval.id = "lh-approval";
-  approval.setAttribute?.("aria-labelledby", "lh-approval-q");
-  approval.hidden = true;
-  const picker = el("div", "lh-picker");
-  picker.id = "lh-picker";
-  picker.hidden = true;
-  const promptRow = el("div", "lh-prompt");
-  const label = el("label", "lh-hint", "message");
-  label.setAttribute?.("for", "lh-composer");
-  label.hidden = true;
-  const field = el("textarea", "lh-field");
-  field.id = "lh-composer";
-  field.rows = 1;
-  field.setAttribute?.("autocomplete", "off");
-  field.setAttribute?.("autocapitalize", "off");
-  field.setAttribute?.("spellcheck", "false");
-  // The hint is there for the sighted reader and for the skip link; the field
-  // names itself for a reader that never sees it.
-  field.setAttribute?.("aria-label", "message");
-  field.setAttribute?.("aria-haspopup", "listbox");
-  field.setAttribute?.("aria-expanded", "false");
-  const send = el("button", "lh-send", "send");
-  send.type = "button";
-  promptRow.append(label, field, send);
-  const status = el("div", "lh-status");
-  status.id = "lh-status";
-  const chip = el("button", "lh-chip", "\u2193 latest");
-  chip.type = "button";
-  chip.hidden = true;
-  foot.append(approval, picker, promptRow, status, chip);
-  const announce = el("p", "lh-announce", "");
-  announce.setAttribute?.("role", "status");
-  announce.setAttribute?.("aria-live", "polite");
-  announce.setAttribute?.("aria-atomic", "true");
-  // The composer's row is the page's footer, beside the document rather than
-  // a part of it: `contentinfo` belongs to the page.
-  root.append(skip, main, foot, announce);
-
-  let was = "";
-  // What each part of the chrome last drew: a poll that says the same thing
-  // builds nothing, so a reader's focus, caret and selection stay put.
-  let shown = { tokens: null, picker: null, approval: null };
-  // Whether a question waits: the composer takes the focus only when none is.
-  const page = {
-    skip,
-    main,
-    banner,
-    transcript,
-    approval,
-    picker,
-    field,
-    send,
-    status,
-    chipButton: chip,
-    announce,
-    busy: () => page.working === true,
-    working: false,
-    hasApproval: false,
-    question: null,
-    completes: () => page.hasPick === true,
-    latest,
-    onScroll(handler) {
-      transcript.addEventListener?.("scroll", handler, { passive: true });
-    },
-    /** The facts a page already has, before the core says anything. */
-    connecting() {
-      banner.replaceChildren(
-        el("p", "lh-program", `${facts.title || facts.program || "lh"} ${facts.version || ""}`.trim()),
-        el("p", "lh-note", "connecting\u2026"),
-      );
-      page.status.replaceChildren(el("span", "lh-secondary", "connecting\u2026"));
-    },
-    fail(text) {
-      banner.replaceChildren(el("p", "lh-program", `${facts.title || "lh"}`));
-      page.status.replaceChildren(el("span", "lh-accent", String(text)));
-      field.disabled = true;
-      send.disabled = true;
-    },
-    banner(state) {
-      const session = state.session ?? {};
-      const name = session.name || session.id || "";
-      const head = session.head ? [session.head] : [];
-      const auto = session.auto ? ["auto"] : [];
-      const rows = [
-        el("h1", "lh-name", name || session.program || "lh"),
-        el("p", "lh-program", `${session.title || session.program || "lh"} ${session.version || ""}`.trim()),
-        el("p", "lh-facts", [head.concat(auto).join(" \u00b7 "), session.environment].filter(Boolean).join(" \u00b7 ")),
-      ];
-      const key = rows.map((row) => row.textContent).join("\u0000");
-      if (key !== was) {
-        was = key;
-        banner.replaceChildren(...rows);
-      }
-    },
-    tokens(state, act) {
-      page.working = state.turn?.busy === true;
-      page.hasPick = Boolean(state.pick);
-      const width = document.documentElement?.clientWidth ?? 1024;
-      const live = state.connection === false ? "reconnecting" : "";
-      // The core's own order, and its own words: the phase first, then what
-      // the session is, and one word for a stream that is not there.
-      const tokens = [];
-      for (const token of state.status ?? []) {
-        if (String(token.text ?? "").trim()) tokens.push(token);
-      }
-      const used = usage(state.usage);
-      if (used) tokens.push({ text: used, style: "secondary", action: null, rank: 5 });
-      // The core names a stream it lost itself; one word for it is enough.
-      const said = tokens.some((token) => /reconnect|connect/i.test(String(token.text ?? "")));
-      if (live && !said) tokens.push({ text: live, style: "warn", action: null, rank: 9 });
-      // A narrow line gives up its lowest-ranked words first, as a terminal
-      // does: the phase and a failure stay, a key hint goes.
-      const shownTokens = tokens.slice();
-      while (shownTokens.length > 1) {
-        const used = shownTokens.reduce((sum, token) => sum + String(token.text ?? "").length + 3, 0) - 3;
-        if (used <= Math.max(8, Math.floor(width / 8))) break;
-        let drop = 0;
-        for (let at = 1; at < shownTokens.length; at += 1) {
-          if ((shownTokens[at].rank ?? 0) > (shownTokens[drop].rank ?? 0)) drop = at;
-        }
-        if ((shownTokens[drop].rank ?? 0) === 0) break;
-        shownTokens.splice(drop, 1);
-      }
-      const key = JSON.stringify(shownTokens.map((token) => [token.text, token.style, token.action, token.rank]));
-      if (key === shown.tokens) return;
-      shown.tokens = key;
-      const nodes = [];
-      shownTokens.forEach((token, index) => {
-        if (index > 0) nodes.push(el("span", "lh-sep", "\u00b7"));
-        if (token.action === "cancel") {
-          const button = el("button", `lh-token lh-cancel-token ${classOf(token.style)}`, String(token.text));
-          button.type = "button";
-          button.addEventListener?.("click", () => act?.cancel?.());
-          nodes.push(button);
-        } else {
-          nodes.push(el("span", `lh-token ${classOf(token.style)}`, String(token.text)));
-        }
+function shell(document,root) {
+  const el=(tag,css,text)=>{const node=document.createElement(tag);if(css)node.className=css;if(text!=null)node.textContent=text;return node;};
+  const skip=el("a","lh-skip");skip.href="#lh-composer";
+  const main=el("main","lh-main");const transcript=el("div","lh-transcript");transcript.id="lh-transcript";transcript.tabIndex=0;
+  transcript.setAttribute?.("role","log");transcript.setAttribute?.("aria-live","off");
+  const banner=el("header","lh-banner");transcript.append(banner);main.append(transcript);
+  const foot=el("footer","lh-foot");const approval=el("section","lh-approval");const picker=el("div","lh-picker");
+  const prompt=el("div","lh-prompt");const field=el("textarea","lh-field");field.id="lh-composer";field.rows=1;
+  field.setAttribute?.("autocomplete","off");field.setAttribute?.("spellcheck","false");
+  const send=el("button","lh-send");send.type="button";prompt.append(field,send);
+  const status=el("div","lh-status");const chipButton=el("button","lh-chip");chipButton.type="button";chipButton.hidden=true;
+  const announce=el("p","lh-announce");announce.setAttribute?.("role","status");announce.setAttribute?.("aria-live","polite");
+  foot.append(chipButton,approval,picker,prompt,status);root.replaceChildren(skip,main,foot,announce);
+  const textLine=runs=>{const line=el("p");for(const run of runs??[])line.append(el("span",classOf(run.s),run.t));return line;};
+  let held={};
+  const surface={skip,transcript,field,send,chipButton,announce,pagerOpen:false,
+    pager(text,label) {
+      const dialog=el("dialog","lh-pager");const body=el("pre","lh-pager-text",text);
+      body.tabIndex=0;dialog.setAttribute?.("aria-label",label);dialog.append(body);root.append(dialog);
+      if(typeof dialog.showModal!=="function"){dialog.remove?.();return Promise.reject(Object.assign(new Error("UnsupportedEffect"),{uncertain:false}));}
+      return new Promise(resolve=>{
+        dialog.addEventListener?.("keydown",event=>{if(event.key==="Escape")event.stopPropagation?.();});
+        dialog.addEventListener?.("close",()=>{surface.pagerOpen=false;dialog.remove?.();resolve();},{once:true});
+        surface.pagerOpen=true;dialog.showModal();body.focus?.();
       });
-      status.replaceChildren(...nodes);
     },
-    picker(state, choose) {
-      const pick = state.pick;
-      if (!pick) {
-        const had = picker.contains?.(document.activeElement) === true;
-        field.setAttribute?.("aria-expanded", "false");
-        field.removeAttribute?.("aria-activedescendant");
-        if (shown.picker === "") return;
-        shown.picker = "";
-        picker.hidden = true;
-        picker.replaceChildren();
-        // A list that closes while it holds the focus gives it back to the
-        // draft, rather than leaving a keyboard reader on the body.
-        if (had) field.focus?.({ preventScroll: true });
-        return;
-      }
-      // The list is redrawn only when it says something else, and the row the
-      // reader was on keeps the focus when it is.
-      const key = JSON.stringify([
-        pick.head,
-        pick.first,
-        pick.selected,
-        pick.matches,
-        (pick.items ?? []).map((item) => [item.label, item.detail]),
-      ]);
-      if (key === shown.picker) return;
-      const had = picker.contains?.(document.activeElement) === true;
-      shown.picker = key;
-      picker.hidden = false;
-      const head = el("p", "lh-pick-head", String(pick.head ?? ""));
-      // A list the keyboard walks: the list itself holds the focus, and
-      // `aria-activedescendant` says which row it is on.
-      const list = el("div", "lh-pick-list");
-      list.id = "lh-pick";
-      list.tabIndex = -1;
-      list.setAttribute?.("role", "listbox");
-      list.setAttribute?.("aria-label", String(pick.head ?? "choices"));
-      const options = [];
-      (pick.items ?? []).forEach((item, index) => {
-        const at = (pick.first ?? 0) + index;
-        const row = el("div", "lh-pick-item lh-pick-button");
-        row.setAttribute?.("role", "option");
-        row.id = `lh-pick-${at}`;
-        row.tabIndex = -1;
-        row.setAttribute?.("aria-selected", String(at === pick.selected));
-        if (at === pick.selected) row.classList?.add?.("lh-current");
-        row.append(
-          el("span", "lh-pick-label", String(item.label ?? "")),
-          el("span", "lh-pick-detail", String(item.detail ?? "")),
-        );
-        // A pointer chooses the row it lands on and takes it: a click is an
-        // answer, not a selection to confirm.
-        row.addEventListener?.("click", () => choose(at, true));
-        options.push(row);
-        list.append(row);
-      });
-      const current = options[(pick.selected ?? 0) - (pick.first ?? 0)];
-      field.setAttribute?.("aria-expanded", "true");
-      if (current) field.setAttribute?.("aria-activedescendant", current.id);
+    latest:()=>{transcript.scrollTop=transcript.scrollHeight;chipButton.hidden=true;},
+    onScroll:handler=>transcript.addEventListener?.("scroll",handler,{passive:true}),
+    fail:text=>{status.replaceChildren(el("span","lh-accent",text));field.disabled=true;send.disabled=true;},
+    chrome(ui,act) {
+      if(!ui)return;
+      send.textContent=ui.labels.send;skip.textContent=ui.labels.skip;chipButton.textContent=ui.labels.latest;
+      field.setAttribute?.("aria-label",ui.labels.prompt);transcript.setAttribute?.("aria-label",ui.labels.transcript);status.setAttribute?.("aria-label",ui.labels.status);
+      send.disabled=!ui.can_send;
+      approval.setAttribute?.("aria-label",ui.labels.approval);picker.setAttribute?.("aria-label",ui.labels.picker);picker.id="lh-picks";picker.setAttribute?.("role","listbox");
+      field.setAttribute?.("role","combobox");field.setAttribute?.("aria-autocomplete","list");
+      field.setAttribute?.("aria-controls",picker.id);field.setAttribute?.("aria-expanded",String(Boolean(ui.pick)));
+      if(ui.pick)field.setAttribute?.("aria-activedescendant",`lh-pick-${ui.pick.revision}-${ui.pick.selected}`);
       else field.removeAttribute?.("aria-activedescendant");
-      const count = el("p", "lh-pick-count", pick.matches ? `${(pick.selected ?? 0) + 1}/${pick.matches}` : "0/0");
-      picker.replaceChildren(head, list, count);
-      if (had) list.focus?.();
-    },
-    approval(state, act) {
-      const approvalState = state.approval;
-      if (!approvalState) {
-        if (shown.approval === "") return;
-        shown.approval = "";
-        shown.approvalId = null;
-        page.hasApproval = false;
-        approval.hidden = true;
-        approval.replaceChildren();
-        return;
+      for(const [name,data] of [["banner",ui.banner],["status",ui.status],["approval",ui.approval],["pick",ui.pick]]) {
+        const key=stringify(data);if(held[name]===key)continue;held[name]=key;
+        if(name==="banner")banner.replaceChildren(...ui.banner.map(textLine));
+        if(name==="status")status.replaceChildren(...ui.status.map(token=>{const node=el(token.action?"button":"span",classOf(token.style),token.text);if(token.action)node.addEventListener?.("click",()=>act(token.action));return node;}));
+        if(name==="approval") {
+          approval.hidden=!ui.approval;if(!ui.approval){approval.replaceChildren();continue;}
+          const ask=ui.approval;const nodes=ask.lines.map(textLine);
+          if(ask.further_label)nodes.push(el("p","lh-note",ask.further_label));
+          if(ask.explanation)nodes.push(el("p","lh-note",ask.explanation));
+          for(const choice of ask.choices){const button=el("button","lh-button",choice.label);button.type="button";button.disabled=ask.stale;button.addEventListener?.("click",()=>act(choice.action));nodes.push(button);}
+          approval.replaceChildren(...nodes);
+        }
+        if(name==="pick") {
+          picker.hidden=!ui.pick;if(!ui.pick){picker.replaceChildren();continue;}
+          const pick=ui.pick;const nodes=pick.items.map((item,index)=>{const row=el("button","lh-pick-item");row.type="button";row.id=`lh-pick-${pick.revision}-${pick.first+index}`;row.tabIndex=-1;row.setAttribute?.("role","option");row.setAttribute?.("aria-selected",String(pick.selected===pick.first+index));row.append(el("span","lh-pick-label",item.label),el("span","lh-pick-detail",item.detail));row.addEventListener?.("click",()=>act({type:"pick",revision:pick.revision,index:pick.first+index,take:true}));return row;});
+          nodes.push(el("p","lh-pick-count",pick.count));picker.replaceChildren(...nodes);
+        }
       }
-      // An approval for another run is one this view may no longer answer:
-      // it stays on screen, marked as out of reach.
-      const stale = state.identity?.run !== approvalState.run;
-      const key = JSON.stringify([approvalState.id, approvalState.run, approvalState.further, approvalState.lines, stale]);
-      const fresh = approvalState.id !== shown.approvalId;
-      shown.approvalId = approvalState.id;
-      if (key === shown.approval) return;
-      shown.approval = key;
-      approval.hidden = false;
-      const lines = (approvalState.lines ?? []).map((line) => {
-        const pre = el("pre");
-        pre.append(...line.map((run) => {
-          const span = el("span", classOf(run.s), String(run.t ?? ""));
-          return span;
-        }));
-        return pre;
-      });
-      const title = el("p", "lh-approval-q", "a call waits for your answer");
-      title.id = "lh-approval-q";
-      // The heading takes the focus, never a button: a held Enter must not
-      // answer the question drawn after the one it answered.
-      title.tabIndex = -1;
-      const presented = approvalState.id;
-      const further = approvalState.further ? el("p", "lh-note", `and ${approvalState.further} more waiting`) : null;
-      const buttons = el("div", "lh-approval-buttons");
-      for (const [label, action, className] of [
-        ["allow", act.allow, "lh-allow"],
-        ["skip this call", act.deny, "lh-deny"],
-        ["cancel turn", act.cancel, "lh-cancel"],
-      ]) {
-        const button = el("button", `lh-button ${className}`, label);
-        button.type = "button";
-        if (stale) button.setAttribute?.("aria-disabled", "true");
-        button.addEventListener?.("click", () => {
-          if (!stale) action(presented);
-        });
-        buttons.append(button);
-      }
-      approval.replaceChildren(title, ...lines, buttons);
-      if (further) approval.append(further);
-      page.question = title;
-      page.hasApproval = true;
     },
-    /** The question's heading: a reader reads it before answering. */
-    focusApproval() {
-      (page.question ?? approval).focus?.();
-    },
-    /** The draft, once the question it stood beside is gone. */
-    focusComposer() {
-      field.focus?.({ preventScroll: true });
-    },
-  };
-  /** Show or hide the way back to the newest row. */
-  page.chip = (stuck) => {
-    chip.hidden = stuck === true;
-  };
-  function latest() {
-    transcript.scrollTop = transcript.scrollHeight;
-    chip.hidden = true;
-  }
-  return page;
+  };return surface;
 }
-
-/** A token count in the words a status line uses: `840`, `1.2k`, `3.4M`. */
-export function count(n) {
-  const value = Math.max(0, Math.round(Number(n ?? 0)));
-  if (value < 1000) return String(value);
-  if (value < 1_000_000) return `${(value / 1000).toFixed(1)}k`;
-  return `${(value / 1_000_000).toFixed(1)}M`;
-}
-
-/** What the session has spent: the turn's tokens and the whole session's,
- * when either is known. Nothing is said about a session that spent nothing. */
-export function usage(totals) {
-  const turn = Number(totals?.turn ?? 0);
-  const total = Number(totals?.total ?? 0);
-  if (turn <= 0 && total <= 0) return "";
-  const parts = [];
-  if (turn > 0) parts.push(`${count(turn)} turn`);
-  if (total > 0) parts.push(`${count(total)} total`);
-  return parts.join(" \u00b7 ");
-}
-
-// The shell has no inline script to call `start`, so the page starts itself.
-// A host that mounts its own root calls `start` and never reaches this: a
-// document with no `#lh` is not a page.
-const booted = globalThis.document?.querySelector?.("#lh") ?? null;
-if (booted) {
-  start({ root: booted }).catch((error) => {
-    const line = globalThis.document?.createElement?.("p");
-    if (line) {
-      line.textContent = plain(error);
-      booted.append(line);
-    }
-  });
-}
+const booted=globalThis.document?.querySelector?.("#lh");
+if(booted)void start({root:booted});

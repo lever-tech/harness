@@ -1,0 +1,48 @@
+[package]
+name = "lh"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Lever Harness: a small native agent — streaming inference, rule-checked shell commands, and private conversation logs"
+# The test targets are the two below: `tests/worker.rs` is a module of
+# `spawn`, not a target of its own.
+autotests = false
+
+# Bin-only keeps the CLI and control unit tests in the native bin harness.
+[[bin]]
+name = "lh"
+path = "src/main.rs"
+test = true
+
+# The tests that run the built binary, as one crate.
+[[test]]
+name = "binary"
+path = "tests/binary/main.rs"
+
+# The tests that start processes. Their child is this binary again, run as
+# `tests/worker.rs`, so it has its own `main` instead of libtest's, which
+# would take the worker's words for its own arguments.
+[[test]]
+name = "spawn"
+path = "tests/spawn.rs"
+harness = false
+
+[dependencies]
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+lh-config = { path = "../config" }
+lh-core = { path = "../core" }
+lh-host = { path = "../host" }
+lh-runtime = { path = "../runtime" }
+lh-serve = { path = "../serve" }
+lh-tui = { path = "../tui" }
+
+[dev-dependencies]
+lh-runtime = { path = "../runtime", features = ["testing"] }
+lh-host = { path = "../host", features = ["testing"] }
+lh-testkit = { path = "../testkit" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints]
+workspace = true

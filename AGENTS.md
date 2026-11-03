@@ -1,11 +1,10 @@
 # Agent guide
 
-Read [CONVENTIONS](CONVENTIONS.md), [README](README.md),
-and the `plan/` file for the task.
+Read [README](README.md) and the `plan/` file for the task.
 
 `plan/` is local and gitignored, one file per pending piece of work. When the
-work is done or rejected, move lasting rules into CONVENTIONS and behavior
-into its relevant tracked reference, then delete the file. Never commit plans.
+work is done or rejected, delete the file. Never commit plans, and never add
+other markdown files.
 
 ## Commands
 
@@ -19,8 +18,9 @@ mk fmt      # format
 the devshell: `scripts/budget` needs GNU `date` and `timeout`. Each step runs
 inside a wall window and a step over its window fails naming itself: that is
 a slow test to fix, never a window to raise. Each cargo step first runs the
-same command untimed (tests with `--no-run`), so a window times the work, not
-the compiler; `test` has one step per test target.
+same command untimed (tests choosing none), so a window times the work, not
+the compiler or a new executable's first start; `test` has one step per test
+target.
 
 Slow work is last-step work: `mk test-release`, `mk fuzz`, `mk ci`, a release
 build, anything measured in minutes. Run one only when you believe the task is
@@ -47,3 +47,15 @@ note says which of fmt, clippy, and test could not run and why.
   `session-*/`, `.lh-chatgpt/`, `.harness-chatgpt/`.
 - Search with `git ls-files`, or exclude `.cargo-home/` and `target/`.
 - Commit only when asked.
+
+## Design rules
+
+- Bound every buffer, request, retry and wait, and test each limit.
+- Nothing wakes without a cause: wait on the event, never poll. Tests never
+  sleep or read the wall clock; they use the test clock.
+- One writer per session log, and its lock is innermost. A format change bumps
+  `session::VERSION`, with no converters.
+- Credentials never reach errors, logs, argv or child environments.
+- Crate edges point down. The portable crates (core, config, engine, front) do
+  no I/O; their `clippy.toml` enforces it.
+- A behavior change updates `lh --help`, `config.yaml` or `config.md`.

@@ -9,10 +9,8 @@ state checked before replay. Media read through shell commands, MCP results and
 delegated child results feed back into session history and accounting. Policies
 control calls; they are not a sandbox.
 
-Experimental. See [tested platforms and deployment limits](USAGE.md#deployment).
+Experimental: tested on macOS arm64 only.
 
-- [Usage, setup and safety](USAGE.md)
-- [Default configuration](crates/lh-config/src/config.yaml)
-- [Offline session audits and tracing](crates/lh-host/examples/session_audit/README.md)
-- [Dependencies](DEPENDENCIES.md)
-- [Engineering conventions](CONVENTIONS.md) and [agent guide](AGENTS.md)
+- [Open decisions](NOTES.md)
+- [Default configuration](crates/config/src/config.yaml); `lh config help` prints the manual
+- [Agent guide](AGENTS.md)

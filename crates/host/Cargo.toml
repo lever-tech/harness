@@ -1,0 +1,31 @@
+[package]
+name = "lh-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "lh's native host: files, clock, cancellation, processes, MCP, HTTPS, credentials, the session log on disk, the config loader, private sockets and the runtime client"
+
+[lib]
+doctest = false
+
+[features]
+# Test-only helpers that other crates' tests call: a synthetic TLS server,
+# the runtime client's poll snapshot and severed connection, and socket peer PID.
+testing = []
+
+[dependencies]
+httparse = { version = "1.10.1", default-features = false, features = ["std"] }
+libc = "0.2"
+lh-config = { path = "../config" }
+lh-core = { path = "../core" }
+ring = { version = "0.17", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+lh-testkit = { path = "../testkit" }
+
+[lints]
+workspace = true
