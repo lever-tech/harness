@@ -127,7 +127,7 @@ pub struct SyntheticHost {
 impl SyntheticHost {
     pub fn new(frame: Frame, replies: Vec<Reply>) -> Self {
         let header = Header {
-            environment: vec!["/bin/sh".into(), "-c".into()]
+            shell: vec!["/bin/sh".into(), "-c".into()]
                 .try_into()
                 .expect("fixture launcher"),
             created_ms: 0,
@@ -521,7 +521,7 @@ impl Host for SyntheticHost {
                     name: None,
                     profile: settings.name.clone(),
                     effort: None,
-                    environment: None,
+                    shell: None,
                 }),
             )?;
         }
@@ -599,8 +599,8 @@ impl Host for SyntheticHost {
         }
         Ok(next.is_some())
     }
-    fn environment(&self) -> &lh_core::argv::Argv {
-        &self.history.header().expect("started session").environment
+    fn shell(&self) -> &lh_core::argv::Argv {
+        &self.history.header().expect("started session").shell
     }
 
     fn sync_inputs(&mut self) -> Result<()> {

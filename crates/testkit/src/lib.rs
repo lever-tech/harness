@@ -469,7 +469,7 @@ pub fn config(value: Value) -> Value {
         "media",
         "mcp",
         "rules",
-        "environment",
+        "shell",
     ] {
         if let Some(field) = map.remove(key) {
             profile.insert(key.into(), field);
@@ -477,6 +477,20 @@ pub fn config(value: Value) -> Value {
     }
     map.insert("profiles".into(), json!({"fixture": profile}));
     Value::Object(map)
+}
+
+/// A profile's `shell` command that prints `words`, a JSON array of
+/// strings, one per line: the shell a new session starts with.
+pub fn shell(words: &Value) -> Value {
+    let quote = |word: &Value| format!("'{}'", word.as_str().unwrap().replace('\'', r"'\''"));
+    let words: Vec<String> = words.as_array().unwrap().iter().map(quote).collect();
+    Value::String(format!("printf '%s\\n' {}", words.join(" ")))
+}
+
+/// The fixtures' `shell` command: commands run in the directory lh runs in,
+/// through the POSIX shell, so a machine without bash runs them too.
+pub fn sh() -> Value {
+    Value::String(r#"printf '%s\n' env -C "$PWD" /bin/sh -c"#.into())
 }
 
 /// A small seeded generator (SplitMix64): one seed, one sequence, on every

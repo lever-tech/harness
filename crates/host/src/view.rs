@@ -1,7 +1,8 @@
 //! Native view preparation over the resident owner's bounded projections.
 //! Views never own a History or acquire a journal to preview/apply settings.
-use crate::{clock::Clock, config::Config};
+use crate::{clock::Clock, config::Config, error::PathLabel};
 use lh_core::{
+    argv::Argv,
     error::{Error, Result},
     record::Settings,
     wire::Effort,
@@ -22,7 +23,7 @@ pub fn apply(cfg: &Config, client: &crate::client::Client) -> Result<Option<Stri
         name: logged.and_then(|s| s.name.clone()),
         profile: cfg.name.clone(),
         effort: cfg.effort,
-        environment: logged.and_then(|s| s.environment.clone()),
+        shell: logged.and_then(|s| s.shell.clone()),
     };
     client.apply_configuration(
         &facts,
@@ -72,8 +73,8 @@ pub fn resume(
 }
 /// `cfg` continuing a session at `effort`, when its profile offers it. The
 /// profile cannot change where the session's work happens: an existing turn
-/// takes its launcher from the loaded header, or the one `/environment`
-/// recorded after it.
+/// takes its shell from the loaded header, or the one `/shell` recorded
+/// after it.
 pub fn continued(mut cfg: Config, effort: Option<Effort>) -> Result<Config> {
     if let Some(effort) = effort
         && cfg.efforts().contains(&effort)
@@ -84,25 +85,21 @@ pub fn continued(mut cfg: Config, effort: Option<Effort>) -> Result<Config> {
 }
 
 /// Session settings as displayed by a native view, not a write decision.
-pub fn settings(
-    cfg: &Config,
-    name: Option<String>,
-    environment: Option<lh_core::argv::Argv>,
-) -> Settings {
+pub fn settings(cfg: &Config, name: Option<String>, shell: Option<Argv>) -> Settings {
     Settings {
         name,
         profile: cfg.name.clone(),
         effort: cfg.effort,
-        environment,
+        shell,
     }
 }
-/// Follow recorded changes without adopting a profile's launcher or writing
+/// Follow recorded changes without adopting a profile's shell or writing
 /// back a setting that the user did not change. No reload on an unchanged value.
 pub fn follow(
     cfg: &mut Config,
     config: &Path,
     name: &mut Option<String>,
-    launcher: &mut Option<lh_core::argv::Argv>,
+    launcher: &mut Option<Argv>,
     settled: &mut Option<Settings>,
     recorded: Settings,
 ) -> Vec<String> {
@@ -110,7 +107,7 @@ pub fn follow(
         return Vec::new();
     }
     let mut notes = Vec::new();
-    launcher.clone_from(&recorded.environment);
+    launcher.clone_from(&recorded.shell);
     if *name != recorded.name {
         name.clone_from(&recorded.name);
         notes.push(
@@ -124,6 +121,7 @@ pub fn follow(
         {
             Ok(mut next) => {
                 next.auto = cfg.auto;
+                next.shell = cfg.shell.take();
                 if next.name != cfg.name {
                     notes.push(format!("profile {}", next.name));
                 }
@@ -145,20 +143,53 @@ pub fn follow(
     *settled = Some(settings(cfg, name.clone(), launcher.clone()));
     notes
 }
-/// The effective launcher always comes from recorded session authority first.
+/// The shell in effect: the one recorded after the header, else the
+/// header's, else the one a new session starts with.
 pub fn launcher<'a>(
     cfg: &'a Config,
-    override_: Option<&'a lh_core::argv::Argv>,
-    header: Option<&'a lh_core::argv::Argv>,
-) -> &'a lh_core::argv::Argv {
-    override_.or(header).unwrap_or(&cfg.profile.environment)
+    override_: Option<&'a Argv>,
+    header: Option<&'a Argv>,
+) -> Option<&'a Argv> {
+    override_.or(header).or(cfg.shell.as_ref())
+}
+/// The shell a new session starts with: what the profile's `shell` command
+/// prints, one word per line, run here, in this process's directory with its
+/// variables. A failure, or words a session cannot keep, names the field.
+pub fn shell(cfg: &Config, clock: &Clock) -> Result<Argv> {
+    let located = |error: Error| {
+        (error.with(lh_core::error::Fact::Detail("profile", cfg.name.clone())))
+            .field("shell")
+            .path(&cfg.path)
+    };
+    let timeout = std::time::Duration::from_secs(cfg.file.command_timeout_s.0.into());
+    let flag = crate::cancel::Flag::new(false);
+    let bytes = crate::auth::printed(
+        &cfg.profile.shell,
+        &std::env::current_dir()?,
+        &cfg.variables,
+        (2 * lh_core::argv::LAUNCHER_LIMIT, timeout),
+        "ShellFailed",
+        (&flag, clock),
+    )
+    .map_err(located)?;
+    let text = String::from_utf8(bytes).map_err(|_| located(Error::new("ShellFailed")))?;
+    Argv::read(&text).map_err(located)
+}
+/// Choose the shell the session at `path` starts with, while it has no log
+/// and none is chosen: what the profile's command prints. A session with a
+/// log keeps its own.
+pub fn start(cfg: &mut Config, path: &Path, clock: &Clock) -> Result<()> {
+    if cfg.shell.is_none() && !path.join(crate::session::LOG).exists() {
+        cfg.shell = Some(shell(cfg, clock)?);
+    }
+    Ok(())
 }
 /// Shared banner facts; renderers decide only how to paint them.
 pub fn banner(
     cfg: &Config,
     name: Option<String>,
     id: String,
-    environment: &lh_core::argv::Argv,
+    shell: Option<&Argv>,
     colors: Option<lh_core::color::Colors>,
 ) -> lh_core::meta::Meta {
     let mut head = cfg.name.clone();
@@ -177,7 +208,7 @@ pub fn banner(
         cost: cfg.profile.cost.is_some(),
         notify: cfg.ui.notify,
         id,
-        environment: environment.line(),
+        shell: shell.map(Argv::line).unwrap_or_default(),
         auto: cfg.auto,
         colors,
     }
@@ -297,7 +328,7 @@ pub fn effort(
         deferred: false,
     })
 }
-/// A profile switch explicitly replaces the launcher and names it in its cost question.
+/// A profile switch keeps the session's shell: only `/shell` changes it.
 pub fn profile(cfg: &Config, config: &Path, name: &str) -> Result<(Config, Option<Effort>)> {
     let mut next = Config::load(config, Some(name))?;
     let dropped = cfg.effort.filter(|effort| !next.efforts().contains(effort));
@@ -305,6 +336,7 @@ pub fn profile(cfg: &Config, config: &Path, name: &str) -> Result<(Config, Optio
         next.set_effort(effort)?;
     }
     next.auto = cfg.auto;
+    next.shell.clone_from(&cfg.shell);
     Ok((next, dropped))
 }
 
@@ -550,6 +582,63 @@ mod choice_tests {
                     .name(),
                 error
             );
+        }
+    }
+
+    #[test]
+    fn a_new_session_takes_the_shell_its_command_prints_once_or_the_one_it_comes_from() {
+        let tmp = lh_testkit::tempdir();
+        let path = tmp.path().join("config.json");
+        let write = |shell: &str| {
+            lh_testkit::write(
+                &path,
+                serde_json::json!({"profiles": {"a": {
+                    "endpoint": "http://127.0.0.1:1/model", "model": "m", "shell": shell,
+                    "command_timeout_s": 5}}}),
+            )
+        };
+        let clock = Clock::test(None);
+        let session = tmp.path().join("new");
+        let runs = tmp.path().join("runs");
+        // It runs once, here, and its lines are the words; a later start
+        // keeps the chosen shell.
+        write(&format!(
+            "echo >> {}; printf '%s\\n' env -C \"$PWD\" 'a b'",
+            runs.display()
+        ));
+        let mut cfg = Config::load(&path, None).unwrap();
+        start(&mut cfg, &session, &clock).unwrap();
+        let here = std::env::current_dir().unwrap();
+        let words = cfg.shell.as_ref().unwrap().words();
+        assert_eq!(words, ["env", "-C", here.to_str().unwrap(), "a b"]);
+        start(&mut cfg, &session, &clock).unwrap();
+        assert_eq!(
+            std::fs::read(&runs).unwrap().len(),
+            1,
+            "the command ran once"
+        );
+        // A session with a log keeps its own: nothing runs.
+        std::fs::create_dir(&session).unwrap();
+        std::fs::write(session.join(crate::session::LOG), "").unwrap();
+        let mut existing = Config::load(&path, None).unwrap();
+        start(&mut existing, &session, &clock).unwrap();
+        assert_eq!(
+            (existing.shell, std::fs::read(&runs).unwrap().len()),
+            (None, 1)
+        );
+        // A failure, no words, or a program a session cannot keep names the
+        // field and starts nothing.
+        for bad in ["exit 3", "true", "printf '%s\\n' ./relative -c"] {
+            write(bad);
+            let mut cfg = Config::load(&path, None).unwrap();
+            let error = start(&mut cfg, &tmp.path().join("other"), &clock).unwrap_err();
+            assert!(
+                error
+                    .facts()
+                    .contains(&lh_core::error::Fact::Field("shell")),
+                "{bad}: {error}"
+            );
+            assert_eq!(cfg.shell, None);
         }
     }
 }

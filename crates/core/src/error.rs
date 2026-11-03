@@ -287,7 +287,7 @@ impl Class {
             | "UnknownProfile"
             | "InvalidContentType"
             | "UnsupportedCommand"
-            | "EditorUnavailable"
+            | "InvalidArgv"
             | "NothingToRewind"
             | "InvalidSession"
             | "SessionProfileMismatch" => Self::Invalid,

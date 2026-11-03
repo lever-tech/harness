@@ -528,7 +528,7 @@ pub(crate) mod tests {
     fn state() -> State {
         let meta = Meta {
             head: "fast".into(),
-            environment: "bash -c".into(),
+            shell: "bash -c".into(),
             cost: true,
             ..Meta::default()
         };
@@ -647,7 +647,7 @@ pub(crate) mod tests {
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(Line::text).collect()
     }
-    fn environment(argv: &[&str]) -> lh_core::argv::Argv {
+    fn words(argv: &[&str]) -> lh_core::argv::Argv {
         let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
         argv.try_into().unwrap()
     }
@@ -794,7 +794,7 @@ pub(crate) mod tests {
     /// A session log at `path`, started with the fixture's header and frame.
     pub(crate) fn started(path: &std::path::Path, argv: &[&str]) -> lh_host::session::Session {
         let mut log = lh_host::session::Session::open(path).unwrap().0;
-        let header = de!({"environment": argv, "created_ms": 0});
+        let header = de!({"shell": argv, "created_ms": 0});
         let frame = de!({"endpoint": "http://127.0.0.1:1/model", "wire": "chat_completions",
             "model": "fixture", "effort": null, "max_tokens": null, "tools": [],
             "instructions": "fixture instructions\n", "extra_body": null, "cache_ttl": null});
@@ -828,7 +828,7 @@ pub(crate) mod tests {
     ) -> (State, lh_front::View) {
         let meta = Meta {
             head: "fast".into(),
-            environment: "bash -c".into(),
+            shell: "bash -c".into(),
             id: "abcd1234".into(),
             ..Meta::default()
         };
@@ -2273,7 +2273,7 @@ pub(crate) mod tests {
         Request::Shell(ShellCall {
             tool_call_id: id.into(),
             command: command.into(),
-            environment: environment(launcher),
+            shell: words(launcher),
             timeout: 1,
             input: input.map(Into::into),
             output: None,
@@ -2621,7 +2621,7 @@ pub(crate) mod tests {
             String::new(),
             format!("      {a}    {a}  lever harness v0.0.0"),
             format!("    {b}  {b}  session parser \u{b7} k7m2x9qd"),
-            format!("  {c}{c}  environment bash -c"),
+            format!("  {c}{c}  shell bash -c"),
             String::new(),
         ];
         assert_eq!(texts(&ui.local.head), head);
@@ -2632,10 +2632,7 @@ pub(crate) mod tests {
         // two cells at each side; 42 keeps them on one row at the left edge.
         ui.local.width = 42;
         replay(&mut ui, &[]);
-        let row = format!(
-            "{} · parser · k7m2x9qd · environment bash -c",
-            lh_host::NAME
-        );
+        let row = format!("{} · parser · k7m2x9qd · shell bash -c", lh_host::NAME);
         assert_eq!(texts(&ui.local.head), [row.clone(), String::new()]);
         // A screen too short shows it too, however wide it is.
         (ui.local.width, ui.local.height) = (80, 11);

@@ -1107,7 +1107,8 @@ mod tests {
             let tmp = tempdir();
             let path = tmp.path().join("config.json");
             lh_testkit::write(&path, lh_testkit::config(fields));
-            let cfg = Config::load(&path, None).unwrap();
+            let mut cfg = Config::load(&path, None).unwrap();
+            cfg.shell = Some(vec!["/bin/sh".into(), "-c".into()].try_into().unwrap());
             let sessions = tmp.path().join("sessions");
             lh_host::file::create_dir(&sessions).unwrap();
             let (session, clock) = (sessions.join("shared"), Clock::test(None));

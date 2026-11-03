@@ -42,7 +42,7 @@ use std::{
 /// The log's file name inside its session directory.
 pub const LOG: &str = "conversation.jsonl";
 /// The only session format accepted by this build; older logs are never converted.
-pub const VERSION: u64 = 14;
+pub const VERSION: u64 = 15;
 const RECORD_LIMIT: usize = 16 * 1024 * 1024;
 /// The session record itself is far smaller than a general record; bound the
 /// header-only read independently so listing many sessions stays cheap.
@@ -777,7 +777,7 @@ mod tests {
 
     fn header() -> Header {
         Header {
-            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+            shell: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             created_ms: 0,
         }
     }
@@ -868,7 +868,7 @@ mod tests {
             name,
             profile: profile.into(),
             effort: None,
-            environment: None,
+            shell: None,
         })
     }
     /// Appends `record` if the session takes it, else writes it as it is.
@@ -1121,14 +1121,14 @@ mod tests {
         drop(start(&crashed));
         assert_eq!(prompts(&read(&crashed).unwrap()), 0);
         // A header the picker could not read is never written.
-        let environment = vec!["/bin/sh".to_owned(), "\u{1}".repeat(100_000)];
+        let shell = vec!["/bin/sh".to_owned(), "\u{1}".repeat(100_000)];
         let escaped = Header {
-            environment: environment.try_into().unwrap(),
+            shell: shell.try_into().unwrap(),
             ..header()
         };
         let (mut session, _) = Session::open(&tmp.path().join("escaped")).unwrap();
         let refused = session.start(escaped, frame());
-        assert_eq!(refused.unwrap_err().name(), "JsonLimit");
+        assert_eq!(refused.unwrap_err().name(), "InvalidArgv");
     }
 
     #[test]
@@ -1641,7 +1641,7 @@ mod tests {
     fn a_recorded_launcher_is_bounded_and_never_empty() {
         let (_tmp, _, mut session) = fresh();
         turn(&mut session, "one");
-        let settings = |environment: Value| json!({"type":"settings","name":null,"profile":"fixture","effort":null,"environment":environment});
+        let settings = |shell: Value| json!({"type":"settings","name":null,"profile":"fixture","effort":null,"shell":shell});
         for invalid in [
             json!([]),
             json!([""]),
@@ -1667,13 +1667,10 @@ mod tests {
     fn the_saved_launcher_is_required_has_unambiguous_program_paths_and_counts_toward_the_limit() {
         let mut value = header_line(VERSION);
         let parse = |value: &Value| parse_header(&serde_json::to_vec(value).unwrap());
-        for environment in [json!(["ssh", "-T", "box"]), json!(["/bin/sh", "-c"])] {
-            value["environment"] = environment.clone();
+        for shell in [json!(["ssh", "-T", "box"]), json!(["/bin/sh", "-c"])] {
+            value["shell"] = shell.clone();
             let parsed = parse(&value).unwrap();
-            assert_eq!(
-                serde_json::to_value(parsed.environment).unwrap(),
-                environment
-            );
+            assert_eq!(serde_json::to_value(parsed.shell).unwrap(), shell);
         }
         for invalid in [
             json!([]),
@@ -1688,15 +1685,15 @@ mod tests {
             json!("sh"),
             json!({"program":"sh","args":[]}),
         ] {
-            value["environment"] = invalid.clone();
+            value["shell"] = invalid.clone();
             assert!(parse(&value).is_err(), "{invalid}");
         }
         // No record names a directory: a header that still has one is unknown.
-        value["environment"] = json!(["/bin/sh", "-c"]);
+        value["shell"] = json!(["/bin/sh", "-c"]);
         value["cwd"] = json!("/srv/project");
         assert!(parse(&value).is_err());
         value.as_object_mut().unwrap().remove("cwd");
-        value.as_object_mut().unwrap().remove("environment");
+        value.as_object_mut().unwrap().remove("shell");
         assert!(parse(&value).is_err());
 
         use std::ffi::OsString;
@@ -1704,30 +1701,27 @@ mod tests {
         let tmp = tempdir();
         let (mut session, _) = Session::open(&tmp.path().join("invalid")).unwrap();
         let mut invalid = header();
-        invalid.environment.program = OsString::from_vec(b"/bad/\xff".to_vec()).into();
+        invalid.shell.program = OsString::from_vec(b"/bad/\xff".to_vec()).into();
         let error = session.start(invalid, frame()).unwrap_err();
         assert_eq!(error.name(), "InvalidArgv");
-        assert_eq!(error.facts(), [Fact::Field("environment")]);
+        assert_eq!(error.facts(), [Fact::Field("shell")]);
         assert_eq!(session.journal.log.metadata().unwrap().len(), 0);
         assert!(session.history.header().is_none());
-        // The launcher counts toward the header's byte limit.
-        let mut saved = header();
-        saved.environment.args = vec![String::new()];
-        let mut value = serde_json::to_value(&saved).unwrap();
-        value["type"] = "session".into();
-        value["version"] = VERSION.into();
-        let overhead = serde_json::to_vec(&value).unwrap().len() + 1;
-        for bytes in [HEADER_LIMIT - 1, HEADER_LIMIT, HEADER_LIMIT + 1] {
+        // A shell holds at most `LAUNCHER_LIMIT` bytes.
+        let limit = lh_core::argv::LAUNCHER_LIMIT;
+        let saved = header();
+        let room = limit - saved.shell.bytes();
+        for bytes in [room, room + 1] {
             let mut saved = saved.clone();
-            saved.environment.args[0] = "a".repeat(bytes - overhead);
+            saved.shell.args.push("a".repeat(bytes));
             let (mut session, _) = Session::open(&tmp.path().join(bytes.to_string())).unwrap();
             let result = session.start(saved.clone(), frame());
-            if bytes <= HEADER_LIMIT {
+            if bytes == room {
                 result.unwrap();
                 assert_eq!(session.history.header(), Some(&saved));
                 assert_eq!(recorded(session.journal.dir.path()).unwrap().0, saved);
             } else {
-                assert_eq!(result.unwrap_err().name(), "JsonLimit");
+                assert_eq!(result.unwrap_err().name(), "InvalidArgv");
                 assert_eq!(session.journal.log.metadata().unwrap().len(), 0);
             }
         }
@@ -2781,7 +2775,7 @@ mod typed_count_tests {
         let dir = lh_testkit::tempdir();
         let mut bytes = Vec::new();
         for line in [
-            json!({"type":"session", "version":14, "environment":["/bin/sh","-c"], "created_ms":0}),
+            json!({"type":"session", "version":15, "shell":["/bin/sh","-c"], "created_ms":0}),
             json!({"type":"accepted", "input":1, "client":"hidden-client", "id":1, "text":"not delivered", "at_ms":0}),
             json!({"type":"message", "message":{"role":"user","content":"first é"}}),
             json!({"type":"message", "message":{"role":"user","content":"harness", "prompt":"compact"}}),

@@ -9,7 +9,7 @@ pub struct ShellCall {
     pub command: String,
     /// What the command runs through: it is the last argument, never
     /// parsed here.
-    pub environment: Argv,
+    pub shell: Argv,
     pub timeout: u32,
     /// Stdout is a file for the model to look at, and stderr the text.
     pub view: bool,

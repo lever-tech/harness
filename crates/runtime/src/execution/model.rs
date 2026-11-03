@@ -260,8 +260,8 @@ impl Host for Turn<'_, '_, '_> {
         Ok(true)
     }
 
-    fn environment(&self) -> &lh_core::argv::Argv {
-        &self.environment
+    fn shell(&self) -> &lh_core::argv::Argv {
+        &self.shell
     }
     fn sync_inputs(&mut self) -> Result<()> {
         self.session
@@ -730,10 +730,10 @@ mod tests {
                 "endpoint": CODEX, "model": "fixture", "wire": "openai_responses",
                 "proxy_env": true, "tracing": true,
                 "ca_file": concat!(env!("CARGO_MANIFEST_DIR"), "/../host/src/http/testdata/chatgpt.pem"),
-                "environment": ["/bin/sh", "-c"], "policy": {"shell": "allow"}
+                "policy": {"shell": "allow"}
             })),
         );
-        let mut cfg = Config::load(&path, None).unwrap();
+        let mut cfg = crate::test_support::loaded(&path, None);
         cfg.file.retry_max = 1;
         cfg.variables = Arc::new(Variables::new(vec![
             ("HOME".into(), root.into()),
@@ -858,7 +858,7 @@ mod tests {
         let fixture =
             json!({"endpoint": "http://127.0.0.1:1/model", "model": "fixture", "allow_http": true});
         write(&config_path, config(fixture));
-        let cfg = Config::load(&config_path, None).unwrap();
+        let cfg = crate::test_support::loaded(&config_path, None);
         in_turn(&cfg, &tmp.path().join("session"), |_, _, turn| {
             let old = turn.watch_children(&[]).unwrap();
             turn.flag.store(true, Ordering::Release);

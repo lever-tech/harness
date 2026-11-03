@@ -1,17 +1,15 @@
-//! A program and its arguments, as a config names an MCP server or a profile's
-//! launcher, and what a session record keeps of it. Reading, resolving, and
-//! running one is the host's.
+//! A program and its arguments, as a config names an MCP server or a session
+//! keeps its shell. Resolving and running one is the host's.
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::PathBuf;
 
-/// Bytes of a launcher's whole text, as `/environment` bounds what an editor
-/// may hand back and a session record keeps.
+/// Bytes of a shell's whole text, as a session record keeps it.
 pub const LAUNCHER_LIMIT: usize = 4096;
-/// A program and its arguments, as a config names an MCP server or a
-/// profile's `environment` for the commands to run through, such as
-/// `["bash", "-c"]` or `["ssh", "-T", "host"]`. The program is never empty,
-/// and no part holds a NUL.
+/// A program and its arguments, as a config names an MCP server or a session
+/// keeps the shell its commands run through, such as `["bash", "-c"]` or
+/// `["ssh", "-T", "host"]`. The program is never empty, and no part holds a
+/// NUL.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Vec<String>")]
 pub struct Argv {
@@ -63,7 +61,45 @@ impl Argv {
             .chain(self.args.iter().cloned())
             .collect()
     }
-    /// The launcher as one row shows it: its words, shell-quoted, one after
+    /// A shell as text: one word per line, the program first. One word per
+    /// line is the only grammar a shell has, since a word may hold spaces and
+    /// quotes and nothing else would say where it ends. `read` takes it back.
+    pub fn text(&self) -> String {
+        self.words()
+            .iter()
+            .map(|word| format!("{word}\n"))
+            .collect()
+    }
+    /// The shell `text` names: one word per line, empty lines dropped, and
+    /// one a session can keep.
+    pub fn read(text: &str) -> Result<Self> {
+        let words: Vec<String> = (text.lines())
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let argv = Self::try_from(words)?;
+        argv.shell()?;
+        Ok(argv)
+    }
+    /// Whether a session can keep it as its shell: no empty program, no NUL,
+    /// at most `LAUNCHER_LIMIT` bytes, and a program named by path named
+    /// absolute and plain: no `.` or `..` part, no doubled or trailing `/`.
+    pub fn shell(&self) -> Result<()> {
+        use std::path::Component;
+        self.validate()?;
+        let program = &self.program;
+        let plain = || {
+            program.is_absolute()
+                && (program.components())
+                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+                && program.components().collect::<PathBuf>().as_os_str() == program.as_os_str()
+        };
+        if self.bytes() > LAUNCHER_LIMIT || (program.to_str().unwrap().contains('/') && !plain()) {
+            return Err(Error::new("InvalidArgv"));
+        }
+        Ok(())
+    }
+    /// The shell as one row shows it: its words, shell-quoted, one after
     /// the next.
     pub fn line(&self) -> String {
         (self.words().iter())
@@ -101,5 +137,38 @@ mod tests {
         ] {
             assert_eq!(parse(argv).unwrap().takes_dash(), dash, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_shell_is_one_word_per_line_and_reads_back_as_it_was_written() {
+        let argv = |words: &[&str]| {
+            Argv::try_from(words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>()).unwrap()
+        };
+        // A word may hold a space or a quote: a line ends only at a newline.
+        for words in [
+            &["/bin/sh", "-c"][..],
+            &["ssh", "-T", "box 1"][..],
+            &["sh", "-c", "cd /srv && exec \"$@\"", "sh", "bash", "-c"][..],
+        ] {
+            let text = argv(words).text();
+            assert_eq!(text.lines().collect::<Vec<_>>(), words);
+            assert_eq!(Argv::read(&text).unwrap(), argv(words));
+        }
+        // A word holding a line break cannot round-trip: it reads as two.
+        let split = argv(&["/bin/sh", "a\nb"]);
+        assert_ne!(Argv::read(&split.text()).unwrap(), split);
+        // Empty lines are dropped, as a trailing newline leaves one.
+        let read = Argv::read("env\n\n-C\n/srv\n").unwrap();
+        assert_eq!(read, argv(&["env", "-C", "/srv"]));
+        // No program, a NUL, and more bytes than a record keeps are refused.
+        for bad in ["", "\n\n", "/bin/sh\nbad\0arg", "/bin/sh\n"] {
+            assert_eq!(Argv::read(bad).is_ok(), bad == "/bin/sh\n", "{bad:?}");
+        }
+        let long = |n| format!("/bin/sh\n{}", "a".repeat(n));
+        assert_eq!(
+            Argv::read(&long(LAUNCHER_LIMIT)).unwrap_err().name(),
+            "InvalidArgv"
+        );
+        assert!(Argv::read(&long(LAUNCHER_LIMIT - 8)).is_ok());
     }
 }

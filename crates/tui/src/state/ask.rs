@@ -58,7 +58,7 @@ mod tests {
         let request = lh_engine::tools::Request::Shell(lh_core::tool::ShellCall {
             tool_call_id: "call".into(),
             command: "true".into(),
-            environment: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
+            shell: vec!["/bin/sh".into(), "-c".into()].try_into().unwrap(),
             timeout: 1,
             input: None,
             output: None,

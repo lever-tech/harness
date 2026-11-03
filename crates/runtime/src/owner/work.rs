@@ -54,9 +54,9 @@ impl Session {
             }
             result
         };
-        let pending = lock(&self.machine).pending.environment.clone().flatten();
-        if let Some(launcher) = pending {
-            cfg.profile.environment = launcher;
+        let pending = lock(&self.machine).pending.shell.clone().flatten();
+        if let Some(shell) = pending {
+            cfg.shell = Some(shell);
         }
         self.warming.configure(cfg.file.cache_warming);
         let mut faulted = false;

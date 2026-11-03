@@ -341,8 +341,8 @@ mod tests {
                     log.write_all(bytes).unwrap();
                     written += bytes.len() as u64;
                 };
-                append(&line(json!({"type":"session", "version":14,
-                    "environment":["/bin/sh","-c"], "created_ms":index + 1})));
+                append(&line(json!({"type":"session", "version":15,
+                    "shell":["/bin/sh","-c"], "created_ms":index + 1})));
                 append(&line(
                     json!({"type":"frame", "endpoint":"http://127.0.0.1:1/model",
                     "wire":"chat_completions", "model":"fixture", "instructions":"literal inventory",
@@ -350,7 +350,7 @@ mod tests {
                 ));
                 append(&line(
                     json!({"type":"settings", "name":null, "profile":"fixture",
-                    "effort":null, "environment":null}),
+                    "effort":null, "shell":null}),
                 ));
                 for turn in 0..4 {
                     append(&line(
@@ -480,7 +480,8 @@ mod tests {
             ("malformed", serde_json::json!("13")),
         ] {
             let dir = crate::file::Directory::create(&tmp.path().join(name)).unwrap();
-            let mut header = serde_json::json!({"type":"session", "environment":["/bin/sh","-c"], "created_ms":0});
+            let mut header =
+                serde_json::json!({"type":"session", "shell":["/bin/sh","-c"], "created_ms":0});
             if !version.is_null() {
                 header["version"] = version;
             }
@@ -497,8 +498,8 @@ mod tests {
         use std::io::Write;
         let tmp = lh_testkit::tempdir();
         let log = tmp.path().join(LOG);
-        let header = serde_json::json!({"type":"session", "version":super::super::VERSION, "environment":["/bin/sh","-c"], "created_ms":0});
-        crate::file::create_file(&log, format!("{header}\n{{\"type\":\"settings\",\"name\":null,\"profile\":\"found\",\"effort\":null,\"environment\":null}}\n").as_bytes()).unwrap();
+        let header = serde_json::json!({"type":"session", "version":super::super::VERSION, "shell":["/bin/sh","-c"], "created_ms":0});
+        crate::file::create_file(&log, format!("{header}\n{{\"type\":\"settings\",\"name\":null,\"profile\":\"found\",\"effort\":null,\"shell\":null}}\n").as_bytes()).unwrap();
         let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         for _ in 0..300 {
             file.write_all(&vec![b'x'; 64 * 1024]).unwrap();
@@ -512,7 +513,7 @@ mod tests {
         let path = tmp.path();
         let log = path.join(LOG);
         let header = serde_json::json!({"type": "session", "version": super::super::VERSION,
-            "environment": ["/bin/sh", "-c"], "created_ms": 0});
+            "shell": ["/bin/sh", "-c"], "created_ms": 0});
         crate::file::create_file(&log, format!("{header}\n").as_bytes()).unwrap();
         let append = |record: Record| {
             let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
@@ -568,7 +569,7 @@ mod tests {
             name: None,
             profile: "found".into(),
             effort: None,
-            environment: None,
+            shell: None,
         });
         let line = format!("{}\n", serde_json::to_string(&record).unwrap());
         let chunk = 64 * 1024;

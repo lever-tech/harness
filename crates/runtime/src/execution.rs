@@ -237,6 +237,13 @@ pub(crate) fn run(
 
 /// Times `done` from `began`, the run's invocation, and stamps its wall
 /// time when the profile traces.
+/// The shell a new session starts with: the one its client chose, since only
+/// the client runs the profile's `shell` command, where the user is.
+fn new_shell(cfg: &Config) -> Result<lh_core::argv::Argv> {
+    cfg.shell
+        .clone()
+        .ok_or_else(|| Error::new("ShellMissing").field("shell"))
+}
 fn stamp(done: &mut Record, cfg: &Config, clock: &Clock, began: Option<lh_core::time::Moment>) {
     if let Record::Done { ms, at_ms, .. } = done {
         if let Some(began) = began {
@@ -288,9 +295,9 @@ struct Turn<'a, 'b: 'scope, 'scope> {
     clock: Clock,
     session: lh_host::session::Writer<'a>,
     path: PathBuf,
-    /// The launcher the session's commands run through, frozen from the
+    /// The shell the session's commands run through, frozen from the
     /// loaded session's settings record, else its header.
-    environment: Argv,
+    shell: Argv,
     /// The key requests carry, fetched once the cheap refusals passed.
     key: Option<String>,
     name: Option<String>,
@@ -413,7 +420,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         // A session is never left without its header, even by a cancel.
         if created {
             let header = Header {
-                environment: cfg.profile.environment.clone(),
+                shell: new_shell(cfg)?,
                 created_ms: clock.wall_ms(),
             };
             session.start(header, frame(cfg, &[]))?;
@@ -421,18 +428,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             // Cut short before its frame: nothing else can follow the header.
             session.frame(frame(cfg, &[]))?;
         }
-        let header = session
-            .history
-            .header()
-            .expect("a started session has a header");
-        // A launcher `/environment` recorded after the header is the one in
-        // effect; the header keeps what the session began with.
-        let recorded = session
-            .history
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.environment.clone());
-        let environment = recorded.unwrap_or_else(|| header.environment.clone());
+        let shell = (session.history.shell().cloned()).expect("a started session has a header");
         // The key comes after every refusal that needs none (TRN08) and before
         // the input is accepted, so a refused key leaves a scripted caller its
         // prompt; from the host while it has one for this profile. A changed
@@ -454,7 +450,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
             clock: clock.clone(),
             session,
             path: path.clone(),
-            environment,
+            shell,
             key,
             name: None,
             agents: agents::Agents::default(),
@@ -701,7 +697,7 @@ mod tests {
     /// The configuration `path` holds once written with `fields`.
     fn configured(path: &Path, fields: serde_json::Value) -> Config {
         write(path, config(fields));
-        Config::load(path, None).unwrap()
+        crate::test_support::loaded(path, None)
     }
     fn fixture(path: &Path) -> Config {
         configured(
@@ -1014,7 +1010,7 @@ mod tests {
         let cfg = configured(
             &tmp.path().join("config.json"),
             json!({"endpoint": format!("{}/model", peer.url), "model": "fixture",
-            "allow_http": true, "environment": ["/bin/sh", "-c"], "policy": {"shell": "allow"}}),
+            "allow_http": true, "policy": {"shell": "allow"}}),
         );
         let clock = Clock::test(None);
         let session = tmp.path().join("session");
@@ -1161,7 +1157,7 @@ mod tests {
                 name: None,
                 profile,
                 effort: None,
-                environment: None,
+                shell: None,
             }),
             Record::Started {
                 inputs: Vec::new(),
@@ -1233,8 +1229,7 @@ mod tests {
             &host.join("config.json"),
             json!({
                 "endpoint": "http://provider.invalid/model", "model": "fixture",
-                "api_key_command": ". ./key", "allow_http": true, "proxy_env": true,
-                "environment": ["/bin/sh", "-c"]
+                "api_key_command": ". ./key", "allow_http": true, "proxy_env": true
             }),
         );
         let homes = [

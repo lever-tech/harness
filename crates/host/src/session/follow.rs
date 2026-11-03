@@ -171,14 +171,14 @@ mod tests {
     }
     fn header(version: u64) -> Vec<u8> {
         line(&serde_json::json!({"type":"session", "version":version,
-            "environment":["/bin/sh","-c"], "created_ms":0}))
+            "shell":["/bin/sh","-c"], "created_ms":0}))
     }
     fn settings(name: &str) -> Record {
         Record::Settings(Settings {
             name: Some(name.into()),
             profile: "fixture".into(),
             effort: None,
-            environment: None,
+            shell: None,
         })
     }
 

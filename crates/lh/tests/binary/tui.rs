@@ -730,7 +730,7 @@ pub(super) fn configure(root: &Path, endpoint: &str) {
             json!({"version":1,"endpoint":endpoint,"model":"fixture","allow_http":true,
                    // Commands run through the POSIX shell, as in agent.rs:
                    // only a test that says so needs bash.
-                   "environment":["/bin/sh","-c"],
+                   "shell":lh_testkit::sh(),
                    "policy":{"shell":{(ALLOW):"allow"}},
                    // The status line measures against the threshold, not the
                    // window: 1.1k of 8k here, a reply this fixture never
@@ -1770,7 +1770,7 @@ fn the_banner_the_title_and_the_badge_show_the_session() {
     tui.until("session parser \u{b7} ");
     // The banner is a blank row, then the screen's next three rows: the logo
     // and the program and version, then the session with its id, eight
-    // characters, then the launcher, inset two cells from each side.
+    // characters, then the shell, inset two cells from each side.
     let shown = tui.shown();
     let rows: Vec<&str> = shown.lines().collect();
     assert_eq!(rows.first().copied(), Some(""), "{shown:?}");
@@ -1785,8 +1785,8 @@ fn the_banner_the_title_and_the_badge_show_the_session() {
     assert_eq!(id.len(), 8, "{session:?}");
     assert!(
         rows.get(3)
-            .is_some_and(|row| row.ends_with("environment /bin/sh -c")),
-        "the launcher is the third row: {shown:?}"
+            .is_some_and(|row| row.contains("  shell env -C ")),
+        "the shell is the third row: {shown:?}"
     );
     // The name is in the title, which the frame writes before its rows, and
     // on the badge: the row's background sets its text, and the accent the
@@ -1922,8 +1922,8 @@ fn paging_up_shows_older_rows_and_keeps_the_input_live() {
     peer.finish();
 }
 
-/// The launcher a session's commands run through, as a program `/environment`
-/// points the session at: it names itself in `dir/ran`, then runs the command.
+/// A shell a session's commands run through, as a program `/shell` points
+/// the session at: it names itself in `dir/ran`, then runs the command.
 fn launcher(dir: &Path, name: &str, tag: &str) -> String {
     let path = dir.join(name);
     let ran = dir.join("ran").display().to_string();
@@ -1933,12 +1933,16 @@ fn launcher(dir: &Path, name: &str, tag: &str) -> String {
     );
     path.to_str().unwrap().into()
 }
+/// `/shell TEXT`, pasted: one word per line.
+fn set_shell(tui: &mut Pty, program: &str) {
+    tui.send(format!("\x1b[200~/shell {program}\n-c\x1b[201~\r").as_bytes());
+}
 
-/// `/environment` shows the launcher in effect in `$EDITOR`, one word per
-/// line, and keeps what comes back: before the first turn the header records
-/// it, and a `/profile` writes that profile's launcher to the record instead.
+/// `/shell` sets the shell this session's commands run through: before the
+/// first turn the header records it; after, a settings record does. A
+/// `/profile` keeps it.
 #[test]
-fn environment_edits_the_launcher_this_sessions_commands_run_through() {
+fn shell_sets_what_this_sessions_commands_run_through() {
     let tmp = lh_testkit::tempdir();
     let (one, two) = (
         batch(&[("one", "printf done")]),
@@ -1951,37 +1955,26 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     let edited = launcher(tmp.path(), "launcher-edited", "edited");
     let there = launcher(tmp.path(), "launcher-there", "there");
     let (path, mut config) = config_file(tmp.path());
-    config["profiles"]["fixture"]["environment"] = json!([first.clone(), "-c"]);
+    config["profiles"]["fixture"]["shell"] = lh_testkit::shell(&json!([first, "-c"]));
     // A second place, the same provider and model, so a switch asks nothing.
     config["default"] = json!("fixture");
     config["profiles"]["there"] = json!({"endpoint": format!("{}/model", peer.url),
-        "model": "fixture", "environment": [there.clone(), "-c"]});
+        "model": "fixture", "shell": lh_testkit::shell(&json!([there, "-c"]))});
     // The view says when it learns a turn ended, which a switch waits for.
     config["notify"] = json!(true);
     write(&path, config);
-    // What the editor was shown, and what it leaves: one word per line.
-    let shown = tmp.path().join("shown");
-    let copy = format!("cp \"$1\" '{}'\n", shown.display());
-    let editor = format!("{copy}printf '%s\\n-c\\n' '{edited}' > \"$1\"\n");
-    fs::write(tmp.path().join("editor.sh"), editor).unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
-    tui.send(b"/environment\r");
-    tui.until("launcher-edited");
+    set_shell(&mut tui, &edited);
     tui.idle();
-    // The editor shows the launcher in effect.
-    assert_eq!(
-        fs::read_to_string(&shown).unwrap(),
-        format!("{first}\n-c\n")
-    );
-    // The edit alone writes nothing: a session not yet started has no log.
+    // The change alone writes nothing: a session not yet started has no log.
     let sessions = fs::read_dir(tmp.path().join("state/lh/sessions"));
     assert!(
         sessions
             .map(|mut entries| entries.next().is_none())
             .unwrap_or(true)
     );
-    // The first turn records the launcher the session now runs through, and
+    // The first turn records the shell the session now runs through, and
     // the next turn's call runs through it.
     tui.send(b"first prompt\r");
     tui.until("first reply");
@@ -1992,23 +1985,22 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     tui.until("second reply");
     tui.idle();
     let session = session_path(tmp.path());
-    assert_eq!(log(&session)[0]["environment"], json!([edited, "-c"]));
+    assert_eq!(log(&session)[0]["shell"], json!([edited, "-c"]));
     let ran = || fs::read_to_string(tmp.path().join("ran")).unwrap();
     assert_eq!(ran(), "edited\n");
-    // The header took the launcher, so no settings record overrides it.
-    assert_eq!(settings(&session)["environment"], Value::Null);
-    // A switch is the user's too, and replaces the edit with its own profile's
-    // launcher: the record says so and the next call runs through it. A
-    // command that changes the session needs a view that holds no turn, and
-    // the view learns that from its next poll, then says so.
-    tui.idle();
+    // The header took the shell, so no settings record overrides it.
+    assert_eq!(settings(&session)["shell"], Value::Null);
+    // A switch keeps the session's shell; `/shell` after the header is a
+    // settings record, and the next call runs through it. A command that
+    // changes the session needs a view that holds no turn, and the view
+    // learns that from its next poll, then says so.
     tui.send(b"/profile there\r");
     tui.until("profile there");
     tui.idle();
-    let launcher = json!([there, "-c"]);
-    assert!(lh_testkit::until(
-        || settings(&session)["environment"] == launcher
-    ));
+    set_shell(&mut tui, &there);
+    let shell = json!([there, "-c"]);
+    assert!(lh_testkit::until(|| settings(&session)["shell"] == shell));
+    assert_eq!(settings(&session)["profile"], "there");
     tui.send(b"third prompt\r");
     tui.until("third reply");
     tui.idle();
@@ -2017,10 +2009,10 @@ fn environment_edits_the_launcher_this_sessions_commands_run_through() {
     peer.finish();
 }
 
-/// A call that is already running keeps the launcher the turn froze: the
-/// edit is the next turn's.
+/// A call that is already running keeps the shell the turn froze: the change
+/// is the next turn's.
 #[test]
-fn a_running_call_keeps_the_launcher_the_turn_froze() {
+fn a_running_call_keeps_the_shell_the_turn_froze() {
     let tmp = lh_testkit::tempdir();
     let go = tmp.path().join("go");
     let hold = format!(
@@ -2032,19 +2024,17 @@ fn a_running_call_keeps_the_launcher_the_turn_froze() {
     let first = launcher(tmp.path(), "launcher-first", "first");
     let edited = launcher(tmp.path(), "launcher-edited", "edited");
     let (path, mut config) = config_file(tmp.path());
-    config["profiles"]["fixture"]["environment"] = json!([first, "-c"]);
+    config["profiles"]["fixture"]["shell"] = lh_testkit::shell(&json!([first, "-c"]));
     write(&path, config);
-    let editor = format!("printf '%s\\n-c\\n' '{edited}' > \"$1\"\n");
-    fs::write(tmp.path().join("editor.sh"), editor).unwrap();
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.send(b"hold prompt\r");
     tui.until("printf held");
-    tui.send(b"/environment\r");
+    set_shell(&mut tui, &edited);
     tui.until("launcher-edited");
     fs::write(&go, "").unwrap();
     tui.until("held reply");
-    // The running call kept the launcher the turn froze.
+    // The running call kept the shell the turn froze.
     assert_eq!(
         fs::read_to_string(tmp.path().join("ran")).unwrap(),
         "first\n"

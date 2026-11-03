@@ -73,7 +73,8 @@ export async function start(options={}) {
         case "submit": answer=await wire.prompt(base,cmd.text,observed);complete(origin,cmd.id,answer.receipt?{type:"submitted",reply:{receipt:answer.receipt,queued:answer.queued,log_end:answer.log_end}}:{type:"ok"});break;
         case "command":
           answer=await wire.prompt(base,`/${cmd.command.name}${cmd.command.arg?` ${cmd.command.arg}`:""}`,observed);
-          if(cmd.command.name==="rewind") {
+          // `/rewind`, and `/shell` alone, return text to the prompt.
+          if(cmd.command.name==="rewind"||(cmd.command.name==="shell"&&!cmd.command.arg)) {
             if(answer?.ok!==true||typeof answer.rewound!=="string")throw new Error("InvalidRewindReply");
             complete(origin,cmd.id,{type:"rewound",reply:answer.rewound});return;
           }

@@ -234,7 +234,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
         Ok(AgentJob {
             agents: std::mem::take(&mut self.agents),
             cfg: self.cfg.clone(),
-            environment: self.environment.clone(),
+            shell: self.shell.clone(),
             path: self.path.clone(),
             children: self
                 .session
@@ -275,7 +275,7 @@ impl<'a, 'b: 'scope, 'scope> Turn<'a, 'b, 'scope> {
 pub(super) struct AgentJob<'a> {
     agents: Agents,
     cfg: lh_host::config::Config,
-    environment: lh_core::argv::Argv,
+    shell: lh_core::argv::Argv,
     path: PathBuf,
     children: std::collections::BTreeMap<String, String>,
     dir: lh_host::file::Directory,
@@ -365,9 +365,9 @@ impl AgentJob<'_> {
             .ok_or(Error::new(Error::FILE_NOT_FOUND))?
             .facts(&path);
         let cfg = match facts {
-            Ok(facts) => configuration_from(&self.cfg, profile, &self.environment, Some(&facts)),
+            Ok(facts) => configuration_from(&self.cfg, profile, &self.shell, Some(&facts)),
             Err(error) if error.name() == Error::FILE_NOT_FOUND => {
-                configuration_from(&self.cfg, profile, &self.environment, None)
+                configuration_from(&self.cfg, profile, &self.shell, None)
             }
             Err(error) => Err(error),
         };
@@ -607,24 +607,21 @@ impl AgentJob<'_> {
     }
 }
 
-/// A child keeps the launcher it saved, or starts with its parent's.
+/// A child keeps the shell it saved, or starts with its parent's.
 /// Reloading its profile must not replace the parent's submitting variables
 /// with the shared runtime's startup environment.
 fn configuration_from(
     parent: &lh_host::config::Config,
     profile: &str,
-    environment: &lh_core::argv::Argv,
+    shell: &lh_core::argv::Argv,
     facts: Option<&lh_core::projection::Facts>,
 ) -> Result<lh_host::config::Config> {
     let mut cfg = lh_host::config::Config::load(&parent.path, Some(profile))?;
     if let Some(facts) = facts {
         cfg = lh_host::view::continued(cfg, facts.settings.as_ref().and_then(|s| s.effort))?;
-        cfg.profile.environment = facts
-            .settings
-            .as_ref()
-            .and_then(|s| s.environment.clone())
-            .or_else(|| facts.header.as_ref().map(|h| h.environment.clone()))
-            .ok_or(Error::new("InvalidSession"))?;
+        let recorded = (facts.settings.as_ref()).and_then(|s| s.shell.clone());
+        let shell = recorded.or_else(|| facts.header.as_ref().map(|h| h.shell.clone()));
+        cfg.shell = Some(shell.ok_or(Error::new("InvalidSession"))?);
         if facts
             .endpoint
             .as_ref()
@@ -635,7 +632,7 @@ fn configuration_from(
                 .path(&cfg.path));
         }
     } else {
-        cfg.profile.environment.clone_from(environment);
+        cfg.shell = Some(shell.clone());
     }
     cfg.variables = parent.variables.clone();
     cfg.auto = parent.auto;
@@ -646,7 +643,7 @@ fn configuration(
     parent: &lh_host::config::Config,
     path: &Path,
     profile: &str,
-    environment: &lh_core::argv::Argv,
+    shell: &lh_core::argv::Argv,
 ) -> Result<lh_host::config::Config> {
     let host = crate::Host::new(None, lh_host::clock::Clock::test(None))?;
     let facts = match host.registry.facts(path) {
@@ -654,7 +651,7 @@ fn configuration(
         Err(error) if error.name() == Error::FILE_NOT_FOUND => None,
         Err(error) => return Err(error),
     };
-    configuration_from(parent, profile, environment, facts.as_ref())
+    configuration_from(parent, profile, shell, facts.as_ref())
 }
 
 fn plural(count: u64, word: &str) -> String {
@@ -713,7 +710,7 @@ mod tests {
                 }
             }),
         );
-        let cfg = Config::load(&config, None).unwrap();
+        let cfg = crate::test_support::loaded(&config, None);
         let path = tmp.path().join("session");
         let clock = Clock::test(None);
         let servers = lh_host::mcp::Servers::new(clock.clone());
@@ -970,13 +967,12 @@ mod tests {
                 "env":["PARENT_HOLDER","PARENT_ALIAS","CHILD_HOLDER","CHILD_ALIAS"]}},
             "profiles":{
                 "parent":{"model":"parent","agents":["child"],
-                    "environment":["/bin/sh","-c"],
                     "api_key_command":"printf '%s' \"$PARENT_HOLDER\""},
                 "child":{"model":"child","api_key_command":"printf '%s' \"$CHILD_HOLDER\""}
             }
         });
         write(&path, file.clone());
-        let mut parent = Config::load(&path, None).unwrap();
+        let mut parent = crate::test_support::loaded(&path, None);
         let homes = [
             "HOME",
             "XDG_CONFIG_HOME",
@@ -1056,8 +1052,13 @@ mod tests {
         let parent_key = parent.profile.api_key_command.as_deref().unwrap();
         lh_host::auth::api_key(&parent, parent_key, &flag, &clock).unwrap();
         let child_path = tmp.path().join("child");
-        let child =
-            configuration(&parent, &child_path, "child", &parent.profile.environment).unwrap();
+        let child = configuration(
+            &parent,
+            &child_path,
+            "child",
+            parent.shell.as_ref().unwrap(),
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(&parent.variables, &child.variables));
         assert!(child.variables.fetched(OsStr::new(parent_secret)));
         // The child's turn fetches a different key; its tools must also hide
@@ -1069,8 +1070,13 @@ mod tests {
         // Reloading with no own key must still hide both remembered values.
         file["profiles"]["child"]["api_key_command"] = serde_json::Value::Null;
         write(&path, file);
-        let reloaded =
-            configuration(&parent, &child_path, "child", &parent.profile.environment).unwrap();
+        let reloaded = configuration(
+            &parent,
+            &child_path,
+            "child",
+            parent.shell.as_ref().unwrap(),
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(&parent.variables, &reloaded.variables));
         assert!(reloaded.profile.api_key_command.is_none());
         check_tools(&reloaded, &child_path);
@@ -1083,7 +1089,7 @@ mod tests {
         let path = tmp.path().join("config.json");
         let fields = json!({"endpoint": "http://127.0.0.1:1/model", "model": "fixture"});
         write(&path, lh_testkit::config(fields));
-        let mut cfg = Config::load(&path, None).unwrap();
+        let mut cfg = crate::test_support::loaded(&path, None);
         cfg.variables = Arc::new(Variables::new(Vec::new()));
         cfg.profile.agents = vec![cfg.name.clone()];
         let clock = lh_host::clock::Clock::test(None);
@@ -1188,25 +1194,25 @@ mod tests {
             "default": "parent",
             "profiles": {
                 "parent": {"endpoint":"http://127.0.0.1:1/model", "model":"parent",
-                    "agents":["child"], "environment": ["/unused/config-launcher"]},
+                    "agents":["child"]},
                 "child": {"endpoint":"http://127.0.0.1:1/model", "model":"child"}
             }
         });
         write(&path, file.clone());
-        let mut parent = Config::load(&path, None).unwrap();
+        let mut parent = crate::test_support::loaded(&path, None);
         parent.variables = Arc::new(Variables::new(vec![
             ("PATH".into(), "/parent/bin".into()),
             ("SSH_AUTH_SOCK".into(), "/parent/agent".into()),
         ]));
-        let environment = Argv::try_from(vec!["/saved/launcher".into(), "-c".into()]).unwrap();
+        let shell = Argv::try_from(vec!["/saved/launcher".into(), "-c".into()]).unwrap();
         let child_path = tmp.path().join("child");
-        let child = configuration(&parent, &child_path, "child", &environment).unwrap();
-        assert_eq!(child.profile.environment, environment);
+        let child = configuration(&parent, &child_path, "child", &shell).unwrap();
+        assert_eq!(child.shell.as_ref(), Some(&shell));
         assert!(Arc::ptr_eq(&child.variables, &parent.variables));
 
         let (mut session, _) = Session::open(&child_path).unwrap();
         let header = Header {
-            environment: environment.clone(),
+            shell: shell.clone(),
             created_ms: 42,
         };
         session
@@ -1217,12 +1223,12 @@ mod tests {
             name: None,
             profile,
             effort: None,
-            environment: None,
+            shell: None,
         };
         session.append(Record::Settings(settings)).unwrap();
         drop(session);
 
-        // A changed profile really reloads, but neither its default launcher
+        // A changed profile really reloads, but neither the default shell
         // nor the runtime's ambient variables may replace inherited context.
         file["profiles"]["child"]["model"] = json!("reloaded-child");
         write(&path, file);
@@ -1234,9 +1240,9 @@ mod tests {
         let resumed = configuration(&parent, &child_path, "child", &changed_default).unwrap();
         assert_eq!(resumed.profile.model, "reloaded-child");
         // A reloaded profile cannot replace the launcher the header recorded.
-        assert_eq!(resumed.profile.environment, environment);
+        assert_eq!(resumed.shell.as_ref(), Some(&shell));
         let (header, _) = session::list::recorded(&child_path).unwrap();
-        assert_eq!(header.environment, environment);
+        assert_eq!(header.shell, shell);
         assert!(Arc::ptr_eq(&resumed.variables, &parent.variables));
         assert!(!Arc::ptr_eq(&resumed.variables, &child.variables));
     }

@@ -82,7 +82,7 @@ pub fn show(
         };
         let source = match &shown {
             Some((_, source)) => source.as_str(),
-            None if name == "environment" => "default",
+            None if name == "shell" => "default",
             None => "derived",
         };
         match FILE_ONLY.contains(&name) {
@@ -145,10 +145,7 @@ fn resolved(name: &str, layer: &Layer) -> Option<String> {
     };
     match name {
         "policy" => layer.policy.as_ref().map(|policy| policy.json()),
-        "environment" => layer
-            .environment
-            .as_ref()
-            .map(|argv| json!(argv.words()).to_string()),
+        "shell" => layer.shell.as_ref().map(|shell| json!(shell).to_string()),
         "keys" => layer.keys.as_ref().map(|keys| {
             let keys: BTreeMap<String, Vec<String>> = keys
                 .iter()

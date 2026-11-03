@@ -8,41 +8,13 @@
 //! for reading. Unchanged messages are kept exactly as they were, so the
 //! cached prefix stays.
 use lh_core::conversation::{Call, Message, Prompt, Role, Status, ToolResult};
-use lh_core::{argv::Argv, media::Media};
+use lh_core::media::Media;
 use lh_core::{record::Entry, wire};
 use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 
 /// The largest text read back from the editor.
 pub(crate) const LIMIT: usize = 64 * 1024 * 1024;
-
-/// The launcher as `/environment` shows it: its program first, then each
-/// argument, one word per line. One word per line is the only grammar this
-/// value has, since a word may hold spaces and quotes and nothing else
-/// would say where it ends.
-pub(crate) fn launcher(argv: &Argv) -> String {
-    let mut text = String::new();
-    for word in argv.words() {
-        text += &word;
-        text.push('\n');
-    }
-    text
-}
-
-/// The launcher `text` names: one word per line, empty lines dropped. An
-/// empty program and a NUL are refused, as is one past the bound the session
-/// record that keeps it holds to.
-pub(crate) fn argv(text: &str) -> lh_core::error::Result<Argv> {
-    let words: Vec<String> = (text.lines())
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let argv = Argv::try_from(words)?;
-    if argv.bytes() > lh_core::argv::LAUNCHER_LIMIT {
-        return Err(lh_core::error::Error::new("InvalidArgv"));
-    }
-    Ok(argv)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -1290,38 +1262,5 @@ mod tests {
                 lh_core::conversation::Transcript::authored(conversation.iter().skip(1)).unwrap();
             assert!(transcript.pending().is_empty());
         });
-    }
-
-    #[test]
-    fn a_launcher_is_one_word_per_line_and_reads_back_as_it_was_written() {
-        let argv = |words: &[&str]| {
-            Argv::try_from(words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>()).unwrap()
-        };
-        // A word may hold a space or a quote: a line ends only at a newline.
-        for words in [
-            &["/bin/sh", "-c"][..],
-            &["ssh", "-T", "box 1"][..],
-            &["sh", "-c", "cd /srv && exec \"$@\"", "sh", "bash", "-c"][..],
-        ] {
-            let text = super::launcher(&argv(words));
-            assert_eq!(text.lines().collect::<Vec<_>>(), words);
-            assert_eq!(super::argv(&text).unwrap(), argv(words));
-        }
-        // A word holding a line break cannot round-trip: the editor shows two
-        // words and lh would run something else, so `/environment` refuses it.
-        let split = argv(&["/bin/sh", "a\nb"]);
-        assert_ne!(super::argv(&super::launcher(&split)).unwrap(), split);
-        // Empty lines are dropped, as a trailing newline leaves one.
-        let read = super::argv("env\n\n-C\n/srv\n").unwrap();
-        assert_eq!(read, argv(&["env", "-C", "/srv"]));
-        // No program, a NUL, and more bytes than a record keeps are refused.
-        for bad in ["", "\n\n", "/bin/sh\nbad\0arg", "/bin/sh\n"] {
-            let fits = super::argv(bad).is_ok();
-            assert_eq!(fits, bad == "/bin/sh\n", "{bad:?}");
-        }
-        let long = |n| format!("/bin/sh\n{}", "a".repeat(n));
-        let over = super::argv(&long(lh_core::argv::LAUNCHER_LIMIT));
-        assert_eq!(over.unwrap_err().name(), "InvalidArgv");
-        assert!(super::argv(&long(lh_core::argv::LAUNCHER_LIMIT - 8)).is_ok());
     }
 }

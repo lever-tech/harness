@@ -365,9 +365,8 @@ impl From<&PolicyRecord> for RecordedPolicy {
     }
 }
 
-/// What `/name`, `/profile`, or `/effort` set. The launcher its commands run
-/// through stays in the authority: it is a program and its arguments, not
-/// something a view shows.
+/// What `/name`, `/profile`, or `/effort` set. The shell `/shell` sets
+/// reaches views in the banner's facts, as one line.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedSettings {
@@ -1126,7 +1125,7 @@ mod recorded_tests {
             {"type":"frame","endpoint":"https://provider.invalid/v1","wire":"chat_completions",
                 "model":"m","effort":null,"max_tokens":1024,"instructions":format!("you are {SECRET}"),
                 "tools":[{"description":SECRET,"name":SECRET}],"extra_body":null,"cache_ttl":null},
-            {"type":"settings","name":"own","profile":"work","effort":"low","environment":[SECRET]},
+            {"type":"settings","name":"own","profile":"work","effort":"low","shell":[SECRET]},
             {"type":"started","at_ms":7},
             merged(json!({"type":"attempt"}), attempt()),
             {"type":"trace","build":{"version":"0.0.0","revision":null,"dirty":null},"cost":null,

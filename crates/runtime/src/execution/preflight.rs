@@ -80,7 +80,7 @@ pub(super) fn credential<'scope>(
                                 }
                                 writer.start(
                                     Header {
-                                        environment: cfg.profile.environment.clone(),
+                                        shell: super::new_shell(cfg)?,
                                         created_ms: clock.wall_ms(),
                                     },
                                     frame(cfg, &[]),

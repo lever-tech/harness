@@ -682,7 +682,7 @@ impl View {
                 id: meta.id.clone(),
                 name: meta.name.clone(),
                 head: meta.head.clone(),
-                environment: meta.environment.clone(),
+                shell: meta.shell.clone(),
                 compact_at: meta.compact_at,
                 auto: meta.auto,
                 http: meta.http,
@@ -1785,7 +1785,7 @@ mod view_tests {
         let meta = Meta {
             id: "abcd1234".into(),
             name: Some("parser".into()),
-            environment: "bash -c".into(),
+            shell: "bash -c".into(),
             ..Meta::default()
         };
         sized(meta, program(), 40, 10)
@@ -2664,7 +2664,7 @@ mod view_tests {
     fn the_banner_is_the_frames_first_row() {
         let meta = Meta {
             id: "abcd1234".into(),
-            environment: "bash -c".into(),
+            shell: "bash -c".into(),
             ..Meta::default()
         };
         let mut view = sized(meta, program(), 60, 24);
