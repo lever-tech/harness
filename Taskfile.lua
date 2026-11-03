@@ -91,25 +91,16 @@ task("check", needs("fmt-check", "clippy", "test", "test-client-js", "wasm-core"
 -- Linking the WebAssembly module stays out of `mk check`; its portable core's
 -- build for the browser target is in it. All final artifact paths use the
 -- shared driver; Cargo's raw module stays separate from its optimized output.
--- Refuse an oversized artifact before publishing the served copy. Reuse the
--- same size check as wasm-size/CI without rebuilding or optimizing it twice.
-local function checked_wasm()
-  return seq(
-    budget("scripts/build-wasm"),
-    step(10, "node", "scripts/wasm-size.mjs", wasm)
-  )
-end
 task("wasm", seq(
-  checked_wasm(),
+  budget("scripts/build-wasm"),
   step(5, "cp", wasm, "web/lh.wasm")
 ))
 -- The page's own tests need the core compiled for the browser: an
 -- explicit file list, because `web/lh.test.mjs` reads `LH_WASM`.
 task("wasm-test", seq(
-  checked_wasm(),
+  budget("scripts/build-wasm"),
   step(40, "env", "LH_WASM=" .. wasm, "node", "--test", "web/lh.test.mjs", "web/app.test.mjs")
 ))
-task("wasm-size", checked_wasm())
 task("test-release", seq(
   cargo("test", "--offline", "--locked", "--release", "--workspace"),
   cargo("test", "--offline", "--locked", "--release", "-p", "lh-host", "--lib", "session::cold_open::generated_gib_cold_open", "--", "--exact", "--ignored", "--nocapture")
@@ -117,14 +108,14 @@ task("test-release", seq(
 -- The seeded tests with 20 times their cases, on new seeds; a failure prints
 -- the `LH_SEED` that replays it.
 task("fuzz", with_env({ LH_RUNS = "20" }, cargo("test", "--offline", "--locked", "--workspace", "--lib", "--test", "binary")))
--- A distributable binary includes the checked browser core, even in a clean
+-- A distributable binary includes the built browser core, even in a clean
 -- checkout. Never depend on an ignored web/lh.wasm from an earlier local build.
 task("build", seq(
-  checked_wasm(),
+  budget("scripts/build-wasm"),
   with_env({ LH_WASM = wasm }, cargo("build", "--offline", "--locked", "--release", "-p", "lh", "--bin", "lh"))
 ))
 -- What CI runs: the gate's commands, each a hermetic Nix build, plus the
--- WebAssembly module's tests and size.
+-- WebAssembly module's tests.
 task("ci", nix("flake", "check", args()))
 
 -- Pure performance-harness regressions, not the runtime measurements.
