@@ -31,9 +31,8 @@ Each worktree builds in its own `target/`, cargo's default, so one
 worktree's tests never run another worktree's `lh`. A cold build is paid once
 per worktree.
 
-Use `mk` tasks from `Taskfile.lua`, not ad-hoc scripts. Never fetch, update
-locks, or install without approval. The user's shell is fish: wrap multi-step
-commands in `sh -c '...'`.
+Use `mk` tasks from `Taskfile.lua`, not ad-hoc scripts. The user's shell is
+fish: wrap multi-step commands in `sh -c '...'`.
 
 The devshell has `rustfmt` and `clippy`; crates come from the default cargo
 home, which `mk fetch` filled. A change is done when `mk` passes, or the
