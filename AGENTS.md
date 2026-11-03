@@ -9,7 +9,7 @@ other markdown files.
 ## Commands
 
 ```text
-nix develop --offline --no-update-lock-file
+nix develop --no-update-lock-file
 mk          # the fast gate: fmt-check, clippy, test, test-client-js, wasm-core, lint
 mk fmt      # format
 ```
