@@ -2114,6 +2114,26 @@ impl Core {
         }
         line
     }
+    /// The block a header row folds or opens. `None` for a row that names
+    /// nothing, and for a finished call whose artifact a click opens instead.
+    pub fn fold_key(&self, id: u64) -> Option<String> {
+        match id {
+            LIVE_HEADER => self.live_header().map(group_key),
+            _ => {
+                let row = self.body.iter().find(|row| row.id == id)?;
+                if matches!(
+                    row.kind,
+                    RowKind::Call {
+                        artifact: Some(_),
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                self.folds.get(&id).cloned()
+            }
+        }
+    }
     /// A click on the transcript row `id`: the file a finished call wrote, or
     /// the block of calls a header row folds or opens. `Relay` says the rows
     /// changed under the reader, which is how a folded block comes back and an
@@ -4326,7 +4346,37 @@ impl Core {
             })
             && let Some(start) = local.starts.get(index)
         {
-            local.scroll = total.saturating_sub(viewport + head_len + start + offset);
+            // The anchor is the first body row of the viewport. A pinned
+            // user row takes the screen's first row, so the anchor stands
+            // one row lower and the offset keeps it there.
+            let at = head_len + start + offset;
+            let pinned = local.sticky.is_some()
+                || sticky_at(
+                    local.user_screen,
+                    total,
+                    viewport.saturating_sub(1),
+                    total.saturating_sub(viewport + at),
+                )
+                .is_some();
+            local.scroll = (total + usize::from(pinned)).saturating_sub(viewport + at);
+        }
+        // A fold the reader opened keeps its header where the click found
+        // it: the rows the block adds belong under it, not a screen away.
+        if let Some((key, screen)) = local.hold.take() {
+            let applies = local.seen.1.1 == layout.1 && self.body_gen != local.seen.1.0;
+            if applies {
+                if let Some((index, _)) = self
+                    .body
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| self.folds.get(&row.id) == Some(&key))
+                    && let Some(start) = local.starts.get(index)
+                {
+                    local.scroll = (total + screen).saturating_sub(viewport + head_len + start);
+                }
+            } else if self.detail_query().is_some() {
+                local.hold = Some((key, screen));
+            }
         }
         let mut scroll = local.scroll.min(total.saturating_sub(viewport));
         let mut sticky = sticky_at(local.user_screen, total, viewport, scroll);
@@ -4482,6 +4532,9 @@ pub struct Local {
     pub sticky: Option<usize>,
     /// Last visible logical row and its wrapped offset, independent of hit-id rebases.
     pub anchor: Option<(u64, Option<Origin>, usize)>,
+    /// A fold header the reader clicked, its block's key and the screen row
+    /// it must keep once the reshaped block lands.
+    pub hold: Option<(String, usize)>,
     /// The next draw replaces the screen: the transcript was replayed after
     /// an edit or a session switch, so rows it dropped must leave the screen.
     pub repaint: bool,
@@ -6418,6 +6471,30 @@ mod tests {
         assert_eq!(second.shown.0, first.shown.0, "the rows read stay put");
         assert_eq!(second.rows[0].text(), first.rows[0].text());
         assert_eq!(local.scroll, 11);
+    }
+
+    #[test]
+    fn a_scrolled_reader_keeps_the_rows_it_reads_across_streamed_rows() {
+        let mut core = Core::default();
+        core.user("mine");
+        for n in 0..30 {
+            core.row(Line::raw(Style::Plain, format!("row {n}")));
+        }
+        let mut local = Local {
+            scroll: 6,
+            ..local(40, 12)
+        };
+        let first = core.frame(&mut local, Moment::default(), &program());
+        assert!(local.sticky.is_some(), "the user row is pinned");
+        let before: Vec<String> = first.rows.iter().map(Line::text).collect();
+        // A streamed row clears and re-adds its preview, changing the body's
+        // generation without adding a row above the reader's place.
+        core.stream(Style::Plain, "a reply that goes on");
+        core.frame(&mut local, Moment::default(), &program());
+        core.stream(Style::Plain, " and on\nand another line");
+        let second = core.frame(&mut local, Moment::default(), &program());
+        let after: Vec<String> = second.rows.iter().map(Line::text).collect();
+        assert_eq!(after, before, "the rows being read stay put");
     }
 
     #[test]
