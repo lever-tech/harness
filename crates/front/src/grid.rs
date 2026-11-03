@@ -398,8 +398,16 @@ impl CopyLayout {
                 .iter()
                 .map(|(_, text)| text.len())
                 .sum::<usize>();
-        let indent = text.bytes().take_while(|byte| *byte == b' ').count();
-        let indent = if indent < width.max(1) { indent } else { 0 };
+        // A wrapped row's hang: cells on screen, bytes in its text.
+        let (indent, hang) =
+            match crate::line::stem(&text).filter(|stem| columns(stem) < width.max(1)) {
+                Some(stem) => (columns(stem), stem.len()),
+                None => {
+                    let indent = text.bytes().take_while(|byte| *byte == b' ').count();
+                    let indent = if indent < width.max(1) { indent } else { 0 };
+                    (indent, indent)
+                }
+            };
         let mut offsets = Vec::with_capacity(source.len());
         let mut last = 0;
         let (_, height) = line.wrap_range(width, 0..0, |index, byte| {
@@ -453,7 +461,7 @@ impl CopyLayout {
             for (index, (start, line)) in starts.into_iter().zip(wrapped).enumerate() {
                 let screen = requested.start + index;
                 let end = start + line.0.iter().map(|(_, text)| text.len()).sum::<usize>()
-                    - if screen == 0 { 0 } else { indent };
+                    - if screen == 0 { 0 } else { hang };
                 lines.push((screen, start..end));
             }
             at = end;

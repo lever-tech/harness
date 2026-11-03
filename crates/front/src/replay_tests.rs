@@ -116,15 +116,7 @@ fn one_blank_line_sets_a_call_block_apart_from_the_reply_text() {
     let (core, _) = replayed(60, &two_calls("looking", "run", Some(600)));
     assert_eq!(
         texts(&core.body),
-        [
-            "go",
-            "",
-            "looking",
-            "",
-            "▸ 2 calls · 1.2s · run",
-            "",
-            "done"
-        ],
+        ["go", "", "looking", "", " ▸ 2 calls 1.2s", "", "done"],
         "a block of calls is set apart from the text on either side"
     );
     // A call block still ends the turn with nothing after it.
@@ -132,7 +124,7 @@ fn one_blank_line_sets_a_call_block_apart_from_the_reply_text() {
     let (core, _) = replayed(60, &[go, calling("", &[("one", "true")])]);
     assert_eq!(
         texts(&core.body),
-        ["go", "", "$ true  no result: it may have run"],
+        ["go", "", " ▸ 1 call"],
         "a call is separated from the user message"
     );
 }
@@ -144,7 +136,7 @@ fn a_block_of_calls_folds_into_one_row_and_a_click_opens_it() {
     // A session opens with the transcript read once, as the view reads
     // it: the row a folded block folds into is the one a click acts on.
     let (mut core, mut local) = replayed(60, &messages);
-    let folded = "▸ 2 calls · 1.2s · run";
+    let folded = " ▸ 2 calls 1.2s";
     let closed = ["go", "", folded, "", "done"];
     assert_eq!(texts(&core.body), closed);
     let fold = |core: &mut Core| texts(&core.folded(&records).body);
@@ -153,15 +145,23 @@ fn a_block_of_calls_folds_into_one_row_and_a_click_opens_it() {
     // come back under it, and its arrow turns over.
     let mut click = |core: &mut Core, text| click_row(core, &mut local, 80, text, 0, &records);
     assert_eq!(click(&mut core, folded), Action::Relay);
-    let opened = "▾ 2 calls · 1.2s · run";
+    let opened = " ▾ 2 calls 1.2s";
     assert_eq!(
         fold(&mut core),
-        ["go", "", opened, "$ run  0.6s", "$ run  0.6s", "", "done"],
+        [
+            "go",
+            "",
+            opened,
+            " ├ $ run  0.6s",
+            " └ $ run  0.6s",
+            "",
+            "done"
+        ],
         "opening it shows the rows it folded"
     );
     // A row that folds nothing does what a row of the transcript does,
     // and the opened row folds it again.
-    assert_eq!(click(&mut core, "$ run"), Action::None);
+    assert_eq!(click(&mut core, " ├ $ run"), Action::None);
     assert_eq!(click(&mut core, opened), Action::Relay);
     assert_eq!(fold(&mut core), closed);
 }
@@ -170,20 +170,9 @@ fn a_block_of_calls_folds_into_one_row_and_a_click_opens_it() {
 fn a_wrapped_fold_header_opens_on_a_click() {
     let messages = two_calls("", &"l".repeat(60), None);
     let (mut core, mut local) = replayed(80, &messages);
-    let action = click_row(
-        &mut core,
-        &mut local,
-        40,
-        "▸ 2 calls",
-        1,
-        &records(&messages),
-    );
+    let action = click_row(&mut core, &mut local, 8, " ▸ 2", 1, &records(&messages));
     assert_eq!(action, Action::Relay);
-    let frame = core.frame(&mut local, Moment::default(), &Program::default());
-    let opened = frame
-        .rows
-        .iter()
-        .any(|line| line.text().starts_with("▾ 2 calls"));
+    let opened = texts(&core.body).iter().any(|row| row == " ▾ 2 calls");
     assert!(opened, "the block opened");
 }
 
@@ -224,14 +213,37 @@ fn replay_shows_calls_without_a_result() {
     let reply = calling("", &[("a", "pwd"), ("b", "ls")]);
     let mut result = Message::text(Role::Tool, "exit 0".into());
     result.tool_call_id = Some("a".into());
-    let (core, _) = replayed(80, &[Message::text(Role::User, "q".into()), reply, result]);
-    let lines = &core.body;
+    let messages = [Message::text(Role::User, "q".into()), reply, result];
+    let mut records = records(&messages);
+    records.push(Record::Done {
+        outcome: None,
+        error: Some("Cancelled".into()),
+        detail: None,
+        at: None,
+        ms: 0,
+        at_ms: None,
+    });
+    let mut core = Core::default();
+    let mut local = local(80);
+    core.seed_log(&mut local, &records);
+    // The call the turn left without a result is the block's, before the
+    // turn's end, and opening the block shows it.
+    let closed = texts(&core.body);
+    assert_eq!(closed[..3], ["q", "", " ▸ 2 calls"]);
+    let end = closed.last().unwrap().clone();
+    assert!(end.starts_with("cancelled"), "{closed:?}");
+    click_row(&mut core, &mut local, 80, " ▸ 2 calls", 0, &records);
+    let lines = texts(&core.body);
     let pending = |text: &str| {
-        let line = lines.iter().find(|line| line.text().starts_with(text));
-        line.unwrap().text().contains("  no result")
+        let line = lines.iter().find(|line| line.starts_with(text));
+        line.unwrap().contains("  no result")
     };
-    assert!(pending("$ ls") && !pending("$ pwd"));
-    assert!(lines.last().unwrap().text().starts_with("$ ls  no result"));
+    assert!(pending(" └ $ ls") && !pending(" ├ $ pwd"), "{lines:?}");
+    assert_eq!(
+        lines.iter().filter(|line| **line == end).count(),
+        1,
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -319,16 +331,22 @@ fn finished_tool_logs_leave_wrapping_to_the_view() {
         let mut core = Core::default();
         let reply = calling("", &[("one", description)]);
         core.record_event(record(reply), Moment::default());
+        // The block's header stands in the live rows while the call runs;
+        // opened, it shows the call when it finishes.
+        assert!(core.body.is_empty());
+        assert_eq!(texts(&core.tail(Moment::default())), [" ▸ 1 call"]);
+        assert_eq!(core.row_click(crate::state::LIVE_HEADER), Action::Relay);
         let result = Message::tool("one".into(), exited(Some(100)), String::new());
         core.record_event(record(result), Moment::default());
         // The row is one line whatever the width: the view breaks it, not
         // the log.
         let finished = &core.body;
-        assert_eq!(finished.len(), 1, "{width}");
-        let line = finished[0].text();
-        assert!(line.contains(&format!("$ {description}")), "{line:?}");
+        assert_eq!(finished.len(), 2, "{width}");
+        assert_eq!(finished[0].text(), " ▾ 1 call 0.1s");
+        let line = finished[1].text();
+        assert!(line.contains(&format!(" └ $ {description}")), "{line:?}");
         assert!(line.contains("0.1s"), "{line:?}");
-        let wraps = finished[0].line.wrap(width).len() > 1;
+        let wraps = finished[1].line.wrap(width).len() > 1;
         assert!(wraps || width == 120, "{width}");
     }
 }

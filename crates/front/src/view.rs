@@ -79,7 +79,9 @@ pub struct View {
     pub(crate) editor_conflict: bool,
     pub(crate) pending: std::collections::BTreeMap<u64, crate::machine::Pending>,
     /// The live block's generation as the last poll carried it.
-    doc_live: Option<u64>,
+    /// The live rows the page holds: their generation and, while calls
+    /// run, the spinner's step, so their times grow on the page too.
+    doc_live: Option<(u64, u64)>,
     /// The prompt as the last state packet carried it: `text` crosses only
     /// when it changed.
     pub(crate) prompt_held: Option<(String, usize)>,
@@ -514,11 +516,24 @@ impl View {
             })
             .collect();
         self.doc_ids = rows.iter().map(|row| row.id).collect();
-        let live = if self.doc_live == Some(self.core.live_gen) {
+        let step = match self.core.calls.is_empty() {
+            true => 0,
+            false => self.now.millis() / crate::state::SPIN.as_millis() as u64,
+        };
+        let live = if self.doc_live == Some((self.core.live_gen, step)) {
             None
         } else {
-            self.doc_live = Some(self.core.live_gen);
-            Some(self.core.tail(self.now).iter().map(DocRow::new).collect())
+            self.doc_live = Some((self.core.live_gen, step));
+            let rows = self.core.tail(self.now);
+            let rows = rows.iter().map(|row| {
+                let mut projected = DocRow::new(row);
+                if self.core.is_header(row.id) {
+                    projected.fold = true;
+                    projected.action = Some(crate::Act::Open { id: row.id });
+                }
+                projected
+            });
+            Some(rows.collect())
         };
         Doc {
             schema: SCHEMA,

@@ -910,7 +910,7 @@ fn approval_is_explicit_once_only_and_deny_continues_without_changing_config() {
     tui.until("approval completed");
     tui.idle();
     // The reply folds the batch; opening it shows the declined call.
-    tui.click_row("▸ 3 calls");
+    tui.click_row(" ▸ 3 calls");
     tui.until("$ mkdir once  not run: the user declined");
     tui.quit();
     assert!(tmp.path().join("once").is_dir());
@@ -1208,10 +1208,9 @@ fn default_flow_streams_shows_output_edits_continues_and_restores_terminal() {
     tui.until("hello");
     tui.until("world");
     tui.until("Checking.");
-    // The finished call is the row the reply folds: `$` and its metadata
-    // while it stands, `▸ 1 call · …` once the text below it arrives. Either
-    // way its output never comes with it.
-    tui.until("sh -c 'for w in top");
+    // The call stands folded under its block's header, which counts it:
+    // neither its command nor its output shows until the reader opens it.
+    tui.until(" ▸ 1 call");
     tui.until("plain reply");
     // Each turn ends with its time, tokens, and cost.
     // A cost rounds up: 2k in and 200 out is $0.0024, shown as $0.003.
@@ -1272,17 +1271,17 @@ fn a_block_of_calls_folds_into_one_row_a_click_opens() {
     // with the call it holds rather than the command's own row.
     let shown = tui.shown();
     assert!(
-        !shown.lines().any(|row| row.starts_with("$ printf one")),
+        !shown.lines().any(|row| row.contains("$ printf one")),
         "{shown:?}"
     );
     // A press on that row opens it: the rows it folded come back under it.
-    tui.click_row("▸ 1 call · printf one");
-    tui.until("▾ 1 call · printf one");
+    tui.click_row(" ▸ 1 call");
+    tui.until(" ▾ 1 call");
     tui.until("$ printf one");
     tui.idle();
     // A press on the opened row folds it again.
-    tui.click_row("▾ 1 call · printf one");
-    tui.until("▸ 1 call · printf one");
+    tui.click_row(" ▾ 1 call");
+    tui.until(" ▸ 1 call");
     tui.idle();
     tui.quit();
     // Opening a row asks the model nothing.
@@ -2029,7 +2028,7 @@ fn a_running_call_keeps_the_shell_the_turn_froze() {
     let mut tui = Pty::start(tmp.path(), &[]);
     tui.until(&ready());
     tui.send(b"hold prompt\r");
-    tui.until("printf held");
+    tui.until(" ▸ 1 call");
     set_shell(&mut tui, &edited);
     tui.until("launcher-edited");
     fs::write(&go, "").unwrap();

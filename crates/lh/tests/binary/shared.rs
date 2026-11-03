@@ -883,9 +883,9 @@ fn parent_cancellation_stops_linked_but_not_later_independent_child_work() {
         assert!(of(&log(session), "done").is_empty());
     }
     let mut controller = Pty::start(tmp.path(), &["--session", parent.to_str().unwrap()]);
-    // The parent's turn runs: the call it waits on is an unfinished row, which
-    // the transcript draws with the spinner rather than as a call that has run.
-    controller.until("agent wait for w");
+    // The parent's turn runs: the call it waits on keeps the phase in the
+    // top rule, folded under its block's header.
+    controller.until_running();
     let _cleanup = CancelOnPanic::new(&[(&controller, &parent), (&b, &child)]);
     // The first cancel leaves the linked child running; the second stops it.
     controller.send(b"\x03");

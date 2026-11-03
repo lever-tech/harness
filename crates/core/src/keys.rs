@@ -196,6 +196,9 @@ pub enum Bound {
     ListPick,
     /// Put the list's choice in the prompt without sending it.
     ListFill,
+    /// Hide the children of the list's choice, or of its parent; show them.
+    ListFold,
+    ListUnfold,
     /// Send or queue the prompt; empty input interrupts and sends queued
     /// prompts immediately. Closes a list.
     PromptSend,
@@ -235,6 +238,8 @@ pub const NAMES: &[(&str, Bound)] = &[
     ("list.down", Bound::ListDown),
     ("list.pick", Bound::ListPick),
     ("list.fill", Bound::ListFill),
+    ("list.fold", Bound::ListFold),
+    ("list.unfold", Bound::ListUnfold),
     ("prompt.send", Bound::PromptSend),
     ("prompt.complete", Bound::PromptComplete),
     ("prompt.clear", Bound::PromptClear),
@@ -263,6 +268,8 @@ impl Bound {
             Self::ListDown => "next choice",
             Self::ListPick => "take and run choice",
             Self::ListFill => "fill choice without running",
+            Self::ListFold => "fold choice's children",
+            Self::ListUnfold => "unfold choice's children",
             Self::PromptSend => "send message or send queued messages now",
             Self::PromptComplete => "complete command or snippet",
             Self::PromptClear => "clear draft (Up restores it)",
@@ -318,6 +325,9 @@ pub const DEFAULTS: &[(&str, &[&str])] = &[
     ("tab", &["list.fill", "prompt.complete"]),
     ("up", &["list.up"]),
     ("down", &["list.down"]),
+    // A child session folds under its parent; else they move the cursor.
+    ("left", &["list.fold"]),
+    ("right", &["list.unfold"]),
     ("ctrl+p", &["list.up", "palette.open"]),
     ("ctrl+n", &["list.down"]),
     ("pgup", &["scroll.up"]),

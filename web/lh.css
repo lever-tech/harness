@@ -176,6 +176,13 @@ h4.lh-heading, h5.lh-heading, h6.lh-heading { font-size: 1.02em; }
   color: var(--lh-dim);
 }
 .lh-call.lh-attention { border-left-color: var(--lh-bad); }
+/* A block's tree stays joined: no gap under its header or between its items,
+   wrapped rows hang under the item's text, and a branch's stem runs on. */
+.lh-call.lh-fold:has(+ .lh-branch, + .lh-last), .lh-call.lh-branch { margin-bottom: 0; }
+.lh-call.lh-branch, .lh-call.lh-last { padding-left: calc(10px + 5ch); text-indent: -5ch; }
+.lh-call.lh-branch {
+  background: linear-gradient(var(--lh-dim), var(--lh-dim)) no-repeat calc(10px + 1.5ch) 0 / 1px 100%;
+}
 .lh-call.lh-running { border-left-color: var(--lh-accent); }
 .lh-copy, .lh-save {
   margin-left: 8px;

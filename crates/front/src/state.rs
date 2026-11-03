@@ -76,6 +76,15 @@ const WINDOW_METADATA: usize = 4 * 1024 * 1024;
 /// Logical rows per call block. Details live only in the row window; a closed
 /// header keeps source coordinates, never a second copy of its commands.
 const BLOCK: usize = 256;
+/// The tree a block draws: its header stands one column in, and each item
+/// hangs off the header's arrow, the last with a corner. The grid carries the
+/// stem down an item's wrapped rows.
+const BRANCH: &str = " ├ ";
+const LAST: &str = " └ ";
+/// The id of the header a folded block shows while its calls run: it stands
+/// in the live rows, where its time grows, until the block's last call
+/// lands. JavaScript reads it whole, so it is no wider than 53 bits.
+pub const LIVE_HEADER: u64 = (1 << 53) - 1;
 /// The logo, six rows of art drawn two rows to a cell with half blocks: `#`
 /// is foreground and `.` background.
 ///
@@ -303,6 +312,11 @@ pub struct Core {
     refill_full: bool,
     detail: Option<Detail>,
     detail_serial: u64,
+    /// On a refill canvas, the block it rebuilds: once that block closes,
+    /// the canvas is sealed, and what the same record shows after it, a
+    /// turn's end, is not the block's.
+    refill: Option<String>,
+    sealed: bool,
     /// The id the next appended row takes.
     next_row: u64,
     /// The smallest id the window holds: a page drops every row below it.
@@ -575,9 +589,10 @@ struct Group {
     /// The first call's id: with the count and the label, what the row the
     /// block folds into is keyed by.
     first: String,
-    /// The calls, not the thinking rows: a block without one has nothing to
-    /// fold.
+    /// The calls answered, and those announced but not yet answered: the
+    /// tail shows the running ones under the header.
     calls: usize,
+    running: usize,
     /// The rows the block printed, as they were printed.
     rows: usize,
     origin: Option<Origin>,
@@ -587,10 +602,42 @@ struct Group {
     start: usize,
     /// What the calls took, as their results timed them.
     elapsed: Duration,
-    /// The last thing the block ran: the command's first line.
-    label: String,
+    /// How often the model reasoned in the block, for how long, and the
+    /// tokens it spent.
+    thoughts: usize,
+    thinking: Duration,
+    thought: u64,
     /// A call failed, an exit code or an edit the user cannot see folded away.
     attention: bool,
+}
+
+/// A block's header row: a call row, marked when a call in it failed.
+fn header_kind(group: &Group) -> RowKind {
+    RowKind::Call {
+        tool: CallTool::Shell,
+        status: match group.attention {
+            true => CallStatus::Attention,
+            false => CallStatus::Done,
+        },
+        artifact: None,
+    }
+}
+
+/// An item of a block: it hangs off the tree, a corner when it is the last.
+fn branch(line: Line, last: bool) -> Line {
+    let glyph = if last { LAST } else { BRANCH };
+    let mut out = Line::raw(Style::Secondary, glyph.into());
+    out.0.extend(line.0);
+    out
+}
+
+/// `4s · 1.2k tokens`: what reasoning took.
+fn thinking(took: Duration, thought: u64) -> String {
+    let mut text = duration(took, false);
+    if thought > 0 {
+        text.push_str(&format!(" · {} tokens", tokens(thought)));
+    }
+    text
 }
 
 /// What a block of calls is keyed by: its first call, its count and the last
@@ -1121,6 +1168,8 @@ impl Core {
         self.opened.clear();
         self.groups.clear();
         self.folds.clear();
+        self.refill = None;
+        self.sealed = false;
         self.generation = self.generation.wrapping_add(1);
         self.body_gen = self.body_gen.wrapping_add(1);
         self.live_gen = self.live_gen.wrapping_add(1);
@@ -1634,9 +1683,25 @@ impl Core {
             .asking
             .front()
             .map(|ask| ask.question.tool_call_id.as_str());
-        let calls: Vec<Row> = (self.calls.iter())
-            .filter(|call| Some(call.id.as_str()) != asked)
-            .map(|call| {
+        let running = (self.calls.iter()).filter(|call| Some(call.id.as_str()) != asked);
+        // A folded block counts its running calls in its header, and its
+        // time grows with theirs; no command shows until the reader opens it.
+        if let Some(group) = self.live_header() {
+            let mut group = group.clone();
+            group.elapsed += (self.calls.iter())
+                .map(|call| Duration::from_millis(now.since(call.since)))
+                .sum::<Duration>();
+            if self.last.is_some_and(|last| last != Spacing::Call) {
+                rows.push(Row::new(0, RowKind::Paragraph, Line(Vec::new())));
+            }
+            let mut header = Row::new(LIVE_HEADER, header_kind(&group), self.header(&group, false));
+            header.origin = group.origin;
+            rows.push(header);
+        }
+        let running = running.filter(|_| self.live_header().is_none());
+        let count = running.clone().count();
+        let calls: Vec<Row> = (running.enumerate())
+            .map(|(index, call)| {
                 let elapsed = Duration::from_millis(now.since(call.since));
                 let note = Line::raw(Style::Secondary, format!("  {}", duration(elapsed, false)));
                 // The spinner stands where the `$` of its finished row will.
@@ -1654,7 +1719,7 @@ impl Core {
                         status: CallStatus::Running,
                         artifact: call.output.clone(),
                     },
-                    line,
+                    branch(line, index + 1 == count),
                 )
             })
             .collect();
@@ -1778,20 +1843,17 @@ impl Core {
             line,
         );
     }
-    /// One row of a block of calls: the block the rows since the last row
-    /// the user can read fold into when one arrives.
+    /// One row of a block of calls: it folds under the block's header at
+    /// once, and shows only while the reader holds the block open.
     fn call_row(&mut self, call: &Call, line: Line, elapsed: Option<u64>, attention: bool) {
         if self.detached {
             return;
         }
-        let label = call.command.lines().next().unwrap_or("").to_owned();
         let group = self.open_group(Some(&call.id));
         group.calls += 1;
+        group.running = group.running.saturating_sub(1);
         group.attention |= attention;
         group.elapsed += Duration::from_millis(elapsed.unwrap_or(0));
-        if !label.is_empty() {
-            group.label = label;
-        }
         let kind = RowKind::Call {
             tool: CallTool::of(call.tool),
             status: match attention {
@@ -1800,14 +1862,29 @@ impl Core {
             },
             artifact: call.output.clone(),
         };
-        self.block_row(Spacing::Call, kind, line);
+        self.block_row(Spacing::Call, kind, branch(line, false));
         if let Some(group) = &mut self.group {
             group.rows += 1;
         }
+        self.refold();
+    }
+    /// Calls a reply asks for: the block's header counts them from the
+    /// start, and the tail shows them running under it.
+    fn announce(&mut self, calls: &[lh_core::conversation::Call]) {
+        let Some(first) = calls.first() else {
+            return;
+        };
+        if self.detached {
+            return;
+        }
+        let group = self.open_group(Some(&first.id));
+        group.running += calls.len();
+        self.refold();
     }
     /// A row of the model's thinking between calls: part of the same block,
-    /// which is why it costs no room once the block folds.
-    fn think_row(&mut self, line: Line) {
+    /// which is why it costs no room once the block folds, and its header
+    /// counts what the thinking took.
+    fn think_row(&mut self, took: Duration, thought: u64) {
         if self.detached {
             return;
         }
@@ -1816,11 +1893,20 @@ impl Core {
             status: CallStatus::Done,
             artifact: None,
         };
-        self.open_group(None);
-        self.block_row(Spacing::Call, kind, line);
+        let group = self.open_group(None);
+        group.thoughts += 1;
+        group.thinking += took;
+        group.thought = group.thought.saturating_add(thought);
+        let text = format!("thought {}", thinking(took, thought));
+        self.block_row(
+            Spacing::Call,
+            kind,
+            branch(Line::raw(Style::Secondary, text), false),
+        );
         if let Some(group) = &mut self.group {
             group.rows += 1;
         }
+        self.refold();
     }
     /// The block the next row of calls belongs to, opened with a call's id
     /// when it has none yet. A block keeps `BLOCK` rows at most: what it
@@ -1832,6 +1918,7 @@ impl Core {
         let start = self.body.len();
         let origin = self.source;
         let context = self.context;
+        let next = self.next_row;
         let group = self.group.get_or_insert_with(|| Group {
             start,
             origin,
@@ -1839,9 +1926,12 @@ impl Core {
             ..Group::default()
         });
         if group.first.is_empty() {
-            group.first = match group.origin {
-                Some(at) => format!("{}:{}", at.index, at.row),
-                None => key.unwrap_or_default().to_owned(),
+            // A diagnostic canvas's block of thinking alone has no source:
+            // the id its header takes keys it.
+            group.first = match (group.origin, key) {
+                (Some(at), _) => format!("{}:{}", at.index, at.row),
+                (None, Some(key)) => key.to_owned(),
+                (None, None) => format!("#{next}"),
             };
         }
         if let Some(at) = origin {
@@ -1849,21 +1939,20 @@ impl Core {
         }
         group
     }
-    /// The block of calls ends: a row the user can read follows it, so the
-    /// rows it printed fold into the one row that opens it.
-    fn close_group(&mut self) {
+    /// Fold the open block again: its header, rebuilt from what the block
+    /// holds now, stands over the rows it printed, which stay only while the
+    /// reader holds the block open. The header is there from the block's
+    /// first row, and counts what runs while the turn does.
+    fn refold(&mut self) {
         if self.detached {
             return;
         }
-        let Some(group) = self.group.take() else {
+        let Some(group) = self.group.clone() else {
             return;
         };
-        if group.calls == 0 {
-            return;
-        }
         // The blank that sets the block apart stays where it is; the header
         // takes the place of the calls under it. Without one, the row before
-        // the block keeps its spacing, and `block_row` adds the blank.
+        // the block keeps its spacing, and `block` adds the blank.
         let apart = self
             .body
             .get(group.start)
@@ -1877,27 +1966,61 @@ impl Core {
                 .and_then(|index| self.body.get(index))
                 .map(|row| row.space),
         };
+        let key = group_key(&group);
         // Moving expanded rows, rather than cloning them, ensures that even
-        // giant commands have exactly one resting owner.
+        // giant commands have exactly one resting owner. The header they
+        // stood under is rebuilt.
         let mut expanded = self.body.split_off(keep.min(self.body.len()));
+        expanded.retain(|row| match self.folds.get(&row.id) == Some(&key) {
+            true => {
+                self.folds.remove(&row.id);
+                false
+            }
+            false => true,
+        });
         self.body_bytes = (self.body.iter()).map(Row::bytes).sum();
         self.body_metadata = self.body.iter().map(Row::metadata_bytes).sum();
-        let key = group_key(&group);
-        let header = self.header(&group, self.opened.contains(&key));
-        let kind = RowKind::Call {
-            tool: CallTool::Shell,
-            status: match group.attention {
-                true => CallStatus::Attention,
-                false => CallStatus::Done,
-            },
-            artifact: None,
-        };
         let opened = self.opened.contains(&key);
-        self.last = last;
-        let mut header = Row::new(0, kind, header);
+        if opened {
+            // The last item turns the tree's corner, unless calls still run
+            // under it.
+            let mut items: Vec<_> = (expanded.iter_mut())
+                .filter_map(|row| row.line.0.first_mut())
+                .filter(|span| span.1 == BRANCH || span.1 == LAST)
+                .collect();
+            let count = items.len();
+            for (index, span) in items.iter_mut().enumerate() {
+                let corner = index + 1 == count && group.running == 0;
+                span.1 = if corner { LAST } else { BRANCH }.into();
+            }
+        }
+        self.live_gen = self.live_gen.wrapping_add(1);
+        if self.live_header().is_some() {
+            // The live rows show the header while the calls run.
+            self.last = last;
+            self.groups.insert(
+                key,
+                Details {
+                    origin: group.origin,
+                    context: group.context,
+                    through: group.through,
+                },
+            );
+            self.prune_groups();
+            self.generation = self.generation.wrapping_add(1);
+            self.body_gen = self.body_gen.wrapping_add(1);
+            return;
+        }
+        let kind = header_kind(&group);
+        // The blank before the block is not the header a click turns.
+        if last.is_some_and(|last| last != Spacing::Call) {
+            self.spacer();
+        }
+        self.last = Some(Spacing::Call);
+        let mut header = Row::new(0, kind, self.header(&group, opened));
         header.origin = group.origin;
         let first_header = self.next_row;
-        self.block(Spacing::Call, header);
+        self.append_row(header);
         for row in &self.body {
             if row.id >= first_header {
                 self.folds.insert(row.id, key.clone());
@@ -1907,9 +2030,6 @@ impl Core {
             for row in expanded.drain(..) {
                 self.append_piece(row);
             }
-        }
-        if opened {
-            self.opened.insert(key.clone());
         }
         self.groups.insert(
             key,
@@ -1924,34 +2044,87 @@ impl Core {
         self.generation = self.generation.wrapping_add(1);
         self.body_gen = self.body_gen.wrapping_add(1);
     }
-    /// What a block of calls folds into: how many it made, what they took, the
-    /// last thing they ran, and the arrow a click turns. A call that failed
-    /// stays in the accent, so folding never hides it.
-    fn header(&self, group: &Group, opened: bool) -> Line {
-        let attention = match group.attention {
-            true => Style::Accent,
-            false => Style::Plain,
+    /// The block ends: a row the user can read follows it. Calls it announced
+    /// and never answered leave its count, and a block that answered nothing
+    /// leaves no header at all.
+    fn close_group(&mut self) {
+        if self.detached {
+            return;
+        }
+        let Some(group) = &mut self.group else {
+            return;
         };
+        self.sealed |= self.refill.as_ref() == Some(&group.first);
+        if group.running > 0 {
+            group.running = 0;
+            match group.rows {
+                0 => self.unfold_header(),
+                _ => self.refold(),
+            }
+        }
+        self.group = None;
+    }
+    /// Take the open block's header, and the blank it brought, back out of
+    /// the window: nothing it announced was answered in it.
+    fn unfold_header(&mut self) {
+        let Some(group) = self.group.as_ref() else {
+            return;
+        };
+        let key = group_key(group);
+        for row in self.body.split_off(group.start.min(self.body.len())) {
+            self.folds.remove(&row.id);
+        }
+        self.body_bytes = (self.body.iter()).map(Row::bytes).sum();
+        self.body_metadata = self.body.iter().map(Row::metadata_bytes).sum();
+        self.last = self.body.last().map(|row| row.space);
+        self.groups.remove(&key);
+        self.prune_groups();
+        self.generation = self.generation.wrapping_add(1);
+        self.body_gen = self.body_gen.wrapping_add(1);
+    }
+    /// What a block folds into: how many calls it made and what they took,
+    /// how often and long the model thought between them and the tokens it
+    /// spent, and the arrow a click turns. A call that failed keeps the count
+    /// in the accent, so folding never hides it.
+    /// The block whose header the live rows show: folded, with calls still
+    /// running.
+    fn live_header(&self) -> Option<&Group> {
+        let group = self.group.as_ref()?;
+        (!self.detached && group.running > 0 && !self.opened.contains(&group_key(group)))
+            .then_some(group)
+    }
+    fn header(&self, group: &Group, opened: bool) -> Line {
         let count = match group.attention {
             true => Style::Accent,
             false => Style::Secondary,
         };
-        let mut parts = vec![
-            (attention, if opened { "▾ " } else { "▸ " }.to_owned()),
-            (count, plural(group.calls, "call")),
-        ];
-        if group.elapsed > Duration::ZERO {
-            parts.push((Style::Secondary, duration(group.elapsed, true)));
+        let arrow = if opened { " ▾ " } else { " ▸ " };
+        let mut line = Line::raw(Style::Secondary, arrow.into());
+        let calls = group.calls + group.running;
+        let mut parts = Vec::new();
+        if calls > 0 {
+            let mut part = vec![(count, plural(calls, "call"))];
+            if group.elapsed > Duration::ZERO {
+                part.push((
+                    Style::Secondary,
+                    format!(" {}", duration(group.elapsed, true)),
+                ));
+            }
+            parts.push(part);
         }
-        if !group.label.is_empty() {
-            parts.push((Style::Secondary, safe(&group.label)));
+        if group.thoughts > 0 {
+            let text = format!(
+                "{} {}",
+                plural(group.thoughts, "thought"),
+                thinking(group.thinking, group.thought)
+            );
+            parts.push(vec![(Style::Secondary, text)]);
         }
-        let mut line = Line(Vec::new());
-        for (index, (style, text)) in parts.into_iter().enumerate() {
-            if index > 1 {
+        for (index, part) in parts.into_iter().enumerate() {
+            if index > 0 {
                 line.0.push((Style::Secondary, " · ".into()));
             }
-            line.0.push((style, text));
+            line.0.extend(part);
         }
         line
     }
@@ -1960,17 +2133,23 @@ impl Core {
     /// changed under the reader, which is how a folded block comes back and an
     /// open one folds.
     pub fn row_click(&mut self, id: u64) -> Action {
-        let Some(row) = self.body.iter().find(|row| row.id == id) else {
-            return Action::None;
+        let key = match id {
+            LIVE_HEADER => self.live_header().map(group_key),
+            _ => {
+                let Some(row) = self.body.iter().find(|row| row.id == id) else {
+                    return Action::None;
+                };
+                if let RowKind::Call {
+                    artifact: Some(artifact),
+                    ..
+                } = &row.kind
+                {
+                    return Action::View(artifact.clone());
+                }
+                self.folds.get(&id).cloned()
+            }
         };
-        if let RowKind::Call {
-            artifact: Some(artifact),
-            ..
-        } = &row.kind
-        {
-            return Action::View(artifact.clone());
-        }
-        let Some(key) = self.folds.get(&id).cloned() else {
+        let Some(key) = key else {
             return Action::None;
         };
         let Some(details) = self.groups.get(&key) else {
@@ -1980,7 +2159,10 @@ impl Core {
             // A diagnostic canvas has no source owner. Its caller may refold
             // its own explicit input; production views always carry origins.
             if !self.opened.remove(&key) {
-                self.opened.insert(key);
+                self.opened.insert(key.clone());
+            }
+            if self.group.as_ref().is_some_and(|group| group.first == key) {
+                self.refold();
             }
             return Action::Relay;
         };
@@ -2005,11 +2187,20 @@ impl Core {
         });
         Action::Relay
     }
+    /// Hold the block keyed `key` open before it begins: its rows show as
+    /// they land, as if the reader had opened it. A block without a source
+    /// is keyed by its first call's id.
+    pub fn open_block(&mut self, key: &str) {
+        self.opened.insert(key.into());
+    }
     pub fn detail_query(&self) -> Option<&Detail> {
         self.detail.as_ref()
     }
     pub fn is_header(&self, id: u64) -> bool {
-        self.folds.contains_key(&id)
+        match id {
+            LIVE_HEADER => self.live_header().is_some(),
+            _ => self.folds.contains_key(&id),
+        }
     }
     pub fn detail_failed(&mut self, query: &Detail) {
         if self.detail.as_ref() == Some(query) {
@@ -2041,6 +2232,7 @@ impl Core {
         }
         core.after = Some(query.origin.position());
         core.detail = Some(query.clone());
+        core.refill = Some(query.key.clone());
         core.retain_older = true;
         crate::replay::Replay::records(crate::replay::Target::Detail(query), None, head, core)
     }
@@ -2100,6 +2292,14 @@ impl Core {
         // Expanding an older block keeps its beginning, evicting the newer
         // edge. The missing latest edge returns only through its owner seed.
         self.adopt(first..end, chunk, true);
+        // The block still open counts what runs now, which its refill cannot.
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| group.first == query.key)
+        {
+            self.refold();
+        }
         Ok(())
     }
 
@@ -2167,7 +2367,7 @@ impl Core {
         self.append_row(Row::new(0, kind, line));
     }
     fn append_row(&mut self, mut row: Row) {
-        if self.detached {
+        if self.detached || self.sealed {
             return;
         }
         if row.origin.is_none() {
@@ -2309,7 +2509,9 @@ impl Core {
     /// releases that block's retained details without disabling other headers.
     fn prune_groups(&mut self) {
         let keys: BTreeSet<_> = self.folds.values().collect();
-        self.groups.retain(|key, _| keys.contains(key));
+        let live = self.group.as_ref().map(group_key);
+        self.groups
+            .retain(|key, _| keys.contains(key) || live.as_ref() == Some(key));
         self.opened.retain(|key| {
             keys.contains(key)
                 || self.detail.as_ref().is_some_and(|query| &query.key == key)
@@ -2830,6 +3032,7 @@ impl Core {
                     }
                     self.calls.push(shown);
                 }
+                self.announce(&message.tool_calls);
             }
             Role::Tool => {
                 let index = self
@@ -3018,8 +3221,11 @@ impl Core {
                     && let Some(ms) = attempt.thinking()
                 {
                     self.flush();
-                    let text = format!("Thinking {}", duration(Duration::from_millis(ms), false));
-                    self.think_row(Line::raw(Style::Secondary, text));
+                    let thought = attempt
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.reasoning_tokens);
+                    self.think_row(Duration::from_millis(ms), thought.unwrap_or(0));
                 }
                 if live && attempt.retry_ms.is_some() {
                     self.activity = Some("retrying");
@@ -3075,6 +3281,10 @@ impl Core {
             }) => {
                 self.model_stopped();
                 self.flush();
+                // The end of a turn makes an unanswered call one that may
+                // have run; only then is its row drawn, in its block, before
+                // the turn's end.
+                self.unanswered();
                 self.end(outcome, error.as_deref(), ms);
                 // Only a live, measured Done decides completion attention.
                 // Replay and later status/finalization never ring a second time.
@@ -3092,9 +3302,6 @@ impl Core {
                     self.note(&detail);
                 }
                 if live {
-                    // The end of a turn makes an unanswered call one that may
-                    // have run; only then is its row drawn.
-                    self.unanswered();
                     self.unfollowed();
                 }
             }
@@ -4244,6 +4451,9 @@ pub struct Local {
     pub head_key: Option<(Vec<Line>, usize)>,
     pub live_key: Option<(u64, usize, u64, Option<u64>, bool)>,
     pub live_rows: Vec<Line>,
+    /// The live rows the running block's header takes, a click on which
+    /// folds or opens it.
+    pub live_header: std::ops::Range<usize>,
     /// Exact question and dimensions included in the last assembled frame.
     pub question: Option<(u64, u64, Size)>,
     pub user_line: Option<Line>,
@@ -4342,7 +4552,15 @@ impl Local {
             core.detached,
         );
         if self.live_key != Some(key) {
-            self.live_rows = grid::rows(&core.tail(now), self.limit());
+            let tail = core.tail(now);
+            self.live_rows = grid::rows(&tail, self.limit());
+            self.live_header = match tail.iter().position(|row| row.id == LIVE_HEADER) {
+                Some(at) => {
+                    grid::rows(&tail[..at], self.limit()).len()
+                        ..grid::rows(&tail[..=at], self.limit()).len()
+                }
+                None => 0..0,
+            };
             self.live_key = Some(key);
         }
     }
@@ -4363,7 +4581,8 @@ impl Local {
         };
         let index = absolute.checked_sub(self.head_rows.len())?;
         if index >= self.row_total {
-            return None;
+            let live = index - self.row_total;
+            return self.live_header.contains(&live).then_some(LIVE_HEADER);
         }
         let body = self
             .starts
@@ -4659,10 +4878,7 @@ mod window_tests {
             core.text_replay.is_none(),
             "the preceding call group forbids indexing"
         );
-        assert_eq!(
-            texts(&core),
-            ["U", "", "▸ 1 call · printf safe", "", "first", "second"]
-        );
+        assert_eq!(texts(&core), ["U", "", " ▸ 1 call", "", "first", "second"]);
         let header = core.body.iter().find(|row| core.is_header(row.id)).unwrap();
         let origin = header.origin.unwrap();
         let before = lh_core::Head {
@@ -5955,7 +6171,7 @@ mod tests {
         let placeholder = *chunk.folds.keys().next().unwrap();
         let spacer = Row::new(placeholder, RowKind::Paragraph, Line(Vec::new()));
         chunk.body.splice(0..0, vec![spacer]);
-        let headers = chunk.body.iter().filter(|r| r.text() == "▸ 1 call · same");
+        let headers = chunk.body.iter().filter(|r| r.text() == " ▸ 1 call");
         assert_eq!(headers.count(), 2);
         // Equal-looking headers still retain distinct targets and failure attention.
         assert!(chunk.body.iter().any(|r| matches!(
@@ -5974,7 +6190,7 @@ mod tests {
                 folds.find(|(_, key)| key.starts_with(id) && (!exact || key.len() == id.len()));
             found.map(|(id, _)| *id).unwrap()
         };
-        for (id, artifact) in [("1:0", "tool-1.bin"), ("4:0", "tool-2.bin")] {
+        for (id, artifact) in [("0:0", "tool-1.bin"), ("3:0", "tool-2.bin")] {
             let spacing = core.last;
             assert_eq!(core.row_click(header(&core, id, false)), Action::Relay);
             detail_tests::refill(&mut core, &records);
@@ -5996,7 +6212,7 @@ mod tests {
             );
         }
         // Re-keying the suffix while toggling one block must not retire the other.
-        for id in ["1:0", "4:0"] {
+        for id in ["0:0", "3:0"] {
             assert_eq!(core.row_click(header(&core, id, true)), Action::Relay);
             detail_tests::refill(&mut core, &records);
         }
@@ -6060,10 +6276,7 @@ mod tests {
         ]);
         core.prepend(old, 1);
         core.display = Some(([0, 0], 0, 4));
-        let archived = core
-            .body
-            .iter()
-            .find(|row| row.text() == "▸ 1 call · archive");
+        let archived = core.body.iter().find(|row| row.text() == " ▸ 1 call");
         assert_eq!(core.row_click(archived.unwrap().id), Action::Relay);
         core.record_event(says("answer"), Moment::default());
         let text = texts(&core);
@@ -6072,7 +6285,7 @@ mod tests {
             text.iter().any(|line| line == "prefix"),
             "closing the live block cannot truncate preceding content"
         );
-        assert!(text.iter().any(|line| line == "▸ 1 call · new"));
+        assert!(text.iter().any(|line| line == " ▸ 1 call"));
         assert_eq!(text.last().unwrap(), "answer");
     }
 

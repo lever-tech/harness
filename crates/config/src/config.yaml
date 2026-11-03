@@ -141,7 +141,7 @@ colors:
 # Approval actions: approval.allow, approval.deny, approval.view; they apply
 # only to the exact presented question, with an empty draft and no picker
 # or confirmation. Other actions: list.close, list.up, list.down, list.pick,
-# list.fill, prompt.send, prompt.complete, prompt.clear, app.quit,
+# list.fill, list.fold, list.unfold, prompt.send, prompt.complete, prompt.clear, app.quit,
 # turn.cancel, editor.open, palette.open, scroll.up, scroll.down,
 # scroll.latest, input.up, input.down, session.previous, session.next.
 # Approval bindings are configurable; separate command confirmations keep
@@ -173,6 +173,10 @@ keys:
     - list.up
   down:
     - list.down
+  left:
+    - list.fold
+  right:
+    - list.unfold
   ctrl+p:
     - list.up
     - palette.open
