@@ -577,7 +577,8 @@ pub struct Child {
     pub busy: bool,
     /// What it is doing now, in the phases a turn's rule names.
     pub activity: Option<&'static str>,
-    /// When the turn it runs began, on the session's clock.
+    /// When the turn it runs began, on this view's clock: converted from the
+    /// child's record, which times it on the wall clock.
     pub since: Option<Moment>,
 }
 
